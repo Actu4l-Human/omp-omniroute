@@ -74,8 +74,3 @@ export function createOmniRouteStream(deps:AdapterDependencies) {
     return output;
   };
 }
-const noControls={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
-/** Backward-compatible opt-in reported-cost entry point. */
-export const streamOmniRoute=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:true,inspectRequests:false})});
-/** Native behavior for cached custom-API rows when all adapter features are disabled. */
-export const streamNative=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:false})});

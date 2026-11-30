@@ -8,6 +8,8 @@ test('derived endpoints preserve proxy prefix and refuse arbitrary destinations'
  assert.equal(gatewayUrl(config,'meStatus'),'https://example.test/prefix/v1/me/status');
  assert.equal(gatewayUrl(config,'sessions'),'https://example.test/prefix/v1/me/sessions');
  assert.throws(()=>gatewayUrl(config,'sessions','/../../admin'),/Invalid OmniRoute session id/);
+ for(const suffix of ['/..','/.','/%2e%2e'])assert.throws(()=>gatewayUrl(config,'sessions',suffix),/Invalid OmniRoute session id/);
+ assert.equal(gatewayUrl(config,'sessions','/key%3Aabc'),'https://example.test/prefix/v1/me/sessions/key%3Aabc');
  assert.throws(()=>gatewayUrl(config,'https://evil.test' as any));
 });
 test('GET uses bearer, no redirects, bounds and sanitizes failures',async()=>{

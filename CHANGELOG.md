@@ -1,21 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Fixes
-
-- Correct the pinned Release Please action and document approval-required bot-PR checks.
-- Isolate Bun fixture startup from dotenv, inherited credentials, telemetry and host caches.
-- Redact normalized usage labels before truncation and prevent account/quota identity collisions.
-- Preserve catalog rows with control-only names and avoid reselection caused only by rebuilt header resolver functions.
-- Enforce catalog deadlines through the shared bounded GET helper, including fetch/body implementations that ignore cancellation.
-- Resolve the development Zod advisory through a scoped Puppeteer 25.x update with its supported BiDi/Zod dependency chain.
-
-### Licensing and documentation
-
-- Adopt AGPL-3.0-or-later with the license included in release packages.
-- Document dependency-license obligations, native image-download and pricing limitations, and supported development Node versions.
-
 ## [1.6.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.5.0...v1.6.0) (2026-11-10)
 
 
@@ -41,6 +25,18 @@
 ### Bug Fixes
 
 * hardened catalog, usage, and Bun test isolation ([e894d7d](https://github.com/Actu4l-Human/omp-omniroute/commit/e894d7d2744b6ccb1a862a1fb74d5d3fb8330704))
+* isolated Bun fixture startup from dotenv, inherited credentials, telemetry and host caches
+* corrected the pinned Release Please action and documented approval-required bot-PR checks
+* redacted normalized usage labels before truncation and prevented account/quota identity collisions
+* preserved catalog rows with control-only names and avoided reselection caused only by rebuilt header resolver functions
+* enforced catalog deadlines through the shared bounded GET helper, including fetch/body implementations that ignore cancellation
+* resolved the development Zod advisory through a scoped Puppeteer 25.x update with its supported BiDi/Zod dependency chain
+
+
+### Licensing and documentation
+
+* adopted AGPL-3.0-or-later with the license included in release packages
+* documented dependency-license obligations, native image-download and pricing limitations, and supported development Node versions
 
 ## [1.4.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.4.0...v1.4.1) (2026-11-08)
 
@@ -76,7 +72,3 @@
 ### Features
 
 * automate semantic releases and GitHub Packages publishing ([5e219b1](https://github.com/Actu4l-Human/omp-omniroute/commit/5e219b1eca744e49240eb2fd5620f5b3a6ee8c3e))
-
-## Changelog
-
-Release Please adds versioned release notes here from Conventional Commits. The existing `1.1.0` package version is the automation baseline, not a claim that it has been published to GitHub Packages. See [the release process](docs/development.md#releases-and-github-packages).

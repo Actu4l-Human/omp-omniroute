@@ -42,11 +42,11 @@ function strings(value:unknown,allowed:string[]):void {
 function validate(value:unknown):ModelOverrides {
   const all=record(value);
   for(const [id,candidate] of Object.entries(all)) {
-    if(!id||id.length>512||/[\x00-\x1f\x7f]/.test(id)) fail();
+    if(!id||id.length>512||/[\x00-\x1f\x7f-\x9f]/.test(id)) fail();
     const row=record(candidate);
     for(const [key,v] of Object.entries(row)) {
       if(!fields.has(key)) fail();
-      if(key==='name'&&(typeof v!=='string'||!v.trim()||v.length>240||/[\x00-\x1f\x7f]/.test(v))) fail();
+      if(key==='name'&&(typeof v!=='string'||!v.trim()||v.length>240||/[\x00-\x1f\x7f-\x9f]/.test(v))) fail();
       if(key==='type') choices(v,['chat','text','completion','embedding','image']);
       if(key==='api') choices(v,Object.keys(apis));
       if(key==='pricingStatus') choices(v,['estimated','unknown','variable']);
@@ -82,7 +82,7 @@ export async function loadOverrides(path?:string):Promise<ModelOverrides> {
       }
       if(total>MAX_BYTES) throw new OverrideError('Model overrides file exceeds 256 KiB; reduce the file configured by OMNIROUTE_OVERRIDES_FILE.');
       let parsed:unknown;
-      try {parsed=JSON.parse(bytes.subarray(0,total).toString('utf8'));} catch {throw new OverrideError('Model overrides file is not valid JSON; correct the JSON in OMNIROUTE_OVERRIDES_FILE.');}
+      try {parsed=JSON.parse(bytes.subarray(0,total).toString('utf8').replace(/^\uFEFF/,''));} catch {throw new OverrideError('Model overrides file is not valid JSON; correct the JSON in OMNIROUTE_OVERRIDES_FILE.');}
       return validate(parsed);
     } finally {await handle.close();}
   } catch(error) {
@@ -103,11 +103,4 @@ export function applyOverridesToRow(row:Record<string,unknown>,overrides:ModelOv
   }
   if(applied.api) effective.type=apis[applied.api];
   return {effective,applied};
-}
-/** Retains the envelope and never inserts models absent from the gateway. */
-export function applyOverrides(payload:unknown,overrides:ModelOverrides):unknown {
-  if(!payload||typeof payload!=='object'||Array.isArray(payload)) return payload;
-  const envelope=payload as Record<string,unknown>;
-  if(!Array.isArray(envelope.data)) return payload;
-  return {...envelope,data:envelope.data.map(row=>row&&typeof row==='object'&&!Array.isArray(row)?applyOverridesToRow(row,overrides).effective:row)};
 }

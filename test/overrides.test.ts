@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadOverrides, applyOverrides, applyOverridesToRow, auditOverrides } from '../src/overrides.ts';
+import { loadOverrides, applyOverridesToRow, auditOverrides } from '../src/overrides.ts';
 async function withFile(contents:string, run:(path:string)=>Promise<void>) {
   const dir=await mkdtemp(join(tmpdir(),'omp-overrides-'));
   try { const path=join(dir,'overrides.json'); await writeFile(path,contents); await run(path); }
@@ -23,17 +23,19 @@ test('merges exact existing rows only, preserves originals and false/zero values
     assert.deepEqual(result.effective.capabilities,{reasoning:false,tool_calling:true});
     assert.deepEqual(result.effective.pricing,{input:0,output:5});
     assert.deepEqual(result.applied,overrides['vendor/a']); assert.deepEqual(row,before);
-    assert.deepEqual((applyOverrides({data:[row,{id:'other'}]},overrides) as any).data,[result.effective,{id:'other'}]);
   });
 });
 test('rejects invalid fields, identifiers, nested values and prototype pollution',async()=>{
-  const invalid=[{'x':{endpoint:'https://evil'}},{'x':{id:'other'}},{'x':{api:'arbitrary'}},{'x':{type:'audio'}},{'x':{context_length:0}},{'x':{max_output_tokens:1.1}},{'x':{pricing:{input:-1}}},{'x':{pricing:{input:'1'}}},{'x':{pricing:{input:Infinity}}},{'x':{capabilities:{vision:'yes'}}},{'x':{capabilities:{effort_tiers:['extreme']}}},{'x':{input_modalities:['binary']}},{'x':{pricingStatus:'free'}},{'x':{capabilities:{headers:{}}}},{'':{}},[]];
+  const invalid=[{'x':{endpoint:'https://evil'}},{'x':{id:'other'}},{'x':{api:'arbitrary'}},{'x':{type:'audio'}},{'x':{context_length:0}},{'x':{max_output_tokens:1.1}},{'x':{pricing:{input:-1}}},{'x':{pricing:{input:'1'}}},{'x':{pricing:{input:Infinity}}},{'x':{capabilities:{vision:'yes'}}},{'x':{capabilities:{effort_tiers:['extreme']}}},{'x':{input_modalities:['binary']}},{'x':{pricingStatus:'free'}},{'x':{capabilities:{headers:{}}}},{'':{}},{'x':{name:'a\u009bb'}},{'a\u009bb':{}},[]];
   for(const value of invalid) await withFile(JSON.stringify(value),async path=>{await assert.rejects(loadOverrides(path),/override/i);});
   for(const contents of ['{"__proto__":{}}','{"x":{"capabilities":{"constructor":true}}}','{"x":{"pricing":{"__proto__":0}}}'])
     await withFile(contents,async path=>{await assert.rejects(loadOverrides(path),/override/i);});
 });
 test('rejects oversized files and malformed JSON',async()=>{
   for(const contents of ['{broken',' '.repeat(262145)]) await withFile(contents,async path=>{await assert.rejects(loadOverrides(path),/override/i);});
+});
+test('a UTF-8 byte order mark does not make overrides invalid JSON',async()=>{
+  await withFile('\uFEFF{"x":{"context_length":100}}',async path=>{assert.deepEqual(await loadOverrides(path),{x:{context_length:100}});});
 });
 test('supported native API override sets matching type and rejects contradictions',async()=>{
   await withFile('{"x":{"api":"openai-images"}}',async path=>{const result=applyOverridesToRow({id:'x'},await loadOverrides(path)); assert.equal(result.effective.type,'image');});

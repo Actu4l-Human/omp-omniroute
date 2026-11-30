@@ -124,8 +124,8 @@ Local packaging smoke (no credentials or publication):
 ```sh
 mkdir -p dist
 npm pack --ignore-scripts --pack-destination dist
-npm run test:cli -- dist/actu4l-human-omp-omniroute-1.1.0.tgz
-npm publish ./dist/actu4l-human-omp-omniroute-1.1.0.tgz --dry-run --ignore-scripts
+npm run test:cli -- dist/*.tgz
+npm publish ./dist/*.tgz --dry-run --ignore-scripts
 ```
 
 Use the filename printed by `npm pack` after a version bump. On PowerShell, create the directory with `New-Item -ItemType Directory -Force dist` and use `npm.cmd`. Keep registry credentials in the user-level npm login/secret store; never commit tokens or copy the gateway `.env` into a package.

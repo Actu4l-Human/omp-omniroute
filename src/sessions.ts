@@ -9,7 +9,7 @@ export interface AgentSessionSummary {
   costUsd?:number; unpricedCount?:number;
 }
 export interface AgentSessionsReport {total:number; limit:number; offset:number; sessions:AgentSessionSummary[]; }
-export interface AgentSessionDetail {session:AgentSessionSummary; recentRequests:unknown[];}
+export interface AgentSessionDetail {session:AgentSessionSummary; recentRequests:AgentSessionRequest[];}
 const num=(v:unknown):number|undefined=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:undefined;
 const str=(v:unknown,max=120):string|undefined=>typeof v==='string'&&v.trim()?safeLabel(v,'').slice(0,max)||undefined:undefined;
 
@@ -18,7 +18,7 @@ export function mapSessions(payload:unknown):AgentSessionsReport {
   if(!root || !Array.isArray(root.sessions)) throw new Error('OmniRoute sessions response has an invalid shape');
   const sessions:AgentSessionSummary[]=[];
   for(const candidate of root.sessions) {
-    const s=asRecord(candidate);if(!s || typeof s.id!=='string' || !s.id)continue;
+    const s=asRecord(candidate);if(!s || typeof s.id!=='string' || !s.id || s.id.length>256 || /[\x00-\x1f\x7f-\x9f]/.test(s.id))continue;
     const t=asRecord(s.tokens);
     sessions.push({
       id:s.id,
@@ -55,7 +55,7 @@ export async function fetchSessionDetail(config:Config,key:string|undefined,id:s
   return {session:mapped.sessions[0], recentRequests:mapRecentRequests(root.recentRequests)};
 }
 /** Bounded, redacted projection of the gateway's recent-request rows; connection ids stay behind the account-quota scope. */
-export function mapRecentRequests(rows:unknown):AgentSessionRequest[] {
+function mapRecentRequests(rows:unknown):AgentSessionRequest[] {
   if(!Array.isArray(rows))return [];
   const out:AgentSessionRequest[]=[];
   for(const candidate of rows){

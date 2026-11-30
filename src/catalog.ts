@@ -141,7 +141,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const original = record(candidate);
     const id = original?.id;
     const {effective:row,applied}=original?applyOverridesToRow(original,overrides):{effective:undefined,applied:undefined};
-    if (!row || typeof id !== 'string' || !id || id.length > 512 || /[\x00-\x1f\x7f]/.test(id)) { reject('invalid'); continue; }
+    if (!row || typeof id !== 'string' || !id || id.length > 512 || /[\x00-\x1f\x7f-\x9f]/.test(id)) { reject('invalid'); continue; }
     if (metadata.has(id)) { reject('duplicate', id); continue; }
     if (include.length > 0 && !include.some(pattern => pattern.test(id))) { reject('include', id); continue; }
     if (exclude.some(pattern => pattern.test(id))) { reject('exclude', id); continue; }
@@ -170,14 +170,14 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       cacheRead: price(pricing, 'cached', 'input_cache_read'), cacheWrite: price(pricing, 'cache_creation', 'input_cache_write'),
     };
     const missingPriceFields = Object.entries(rates).filter(([,value]) => value === undefined).map(([key]) => key);
-    const variable = row.owned_by === 'combo' || row.type === 'combo' || pricing.variable === true || pricing.type === 'variable' || variablePrice.some(pattern => pattern.test(id));
+    const variable = row.owned_by === 'combo' || pricing.variable === true || pricing.type === 'variable' || variablePrice.some(pattern => pattern.test(id));
     const pricingStatus = applied?.pricingStatus==='unknown' ? 'unknown' : applied?.pricingStatus==='variable' ? 'variable' :
       variable && applied?.pricingStatus!=='estimated' ? 'variable' : rates.input===undefined || rates.output===undefined ? 'unknown' : 'estimated';
     const unpriced=pricingStatus!=='estimated';
     const defaultsUsed: string[] = [];
     const contextWindow = positiveInt(row.context_length) ?? (defaultsUsed.push('context_length=8192'), diagnostics.fallbacks[kind].contextWindow++, 8192);
     const maxTokens = Math.min(positiveInt(row.max_output_tokens) ?? (defaultsUsed.push('max_output_tokens=2048'), diagnostics.fallbacks[kind].maxTokens++, 2048), contextWindow);
-    const cleanedName = typeof row.name === 'string' ? row.name.replace(/[\x00-\x1f\x7f]/g,'').slice(0,240) : '';
+    const cleanedName = typeof row.name === 'string' ? row.name.replace(/[\x00-\x1f\x7f-\x9f]/g,'').slice(0,240) : '';
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]`;
     models.push({

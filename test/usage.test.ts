@@ -146,3 +146,14 @@ test('absent provider quota snapshots are explained; present ones are not',async
  const shown=await fetchUsageSnapshot(config,'secret',response({allowed:true,providers:[{provider:'claude',connectionId:'a',quotas:{session:{usedPercentage:10}}}]}));
  assert.doesNotMatch(shown.notes!.join(' '),/self:account-quota/);
 });
+test('self-status limits have stable identities independent of usage and truthful notes',async()=>{
+ const run=async(used:number)=>fetchUsageSnapshot(config,'secret',(async(url:unknown)=>String(url).endsWith('/me/status')?Response.json({usage:{cost:{usedUsd:2,limitUsd:8,listPriceUsd:5,resetAt:'2026-12-01T00:00:00Z'},tokens:{inputTokens:10,outputTokens:4}},limits:[{type:'requests',label:'Requests',used,limit:100},{type:'requests',label:'Requests',used:1,limit:10},{label:'ignored'}]}):Response.json({allowed:true})) as typeof fetch);
+ const a=await run(1),b=await run(50);
+ const monthly=a.limits.find(l=>l.id==='status:monthly')!;
+ assert.deepEqual(monthly.amount,{unit:'usd',used:2,limit:8,usedFraction:.25,remaining:6,remainingFraction:.75});assert.equal(monthly.window?.resetsAt,Date.parse('2026-12-01T00:00:00Z'));
+ const rest=a.limits.filter(l=>l.id!=='status:monthly'),restB=b.limits.filter(l=>l.id!=='status:monthly');
+ assert.equal(rest.length,2);assert.notEqual(rest[0].id,rest[1].id);
+ assert.deepEqual(rest.map(l=>l.id),restB.map(l=>l.id));
+ assert.equal(rest[0].amount.usedFraction,.01);assert.equal(restB[0].amount.usedFraction,.5);assert.equal(rest[0].scope.windowId,rest[0].id);
+ assert.match(a.notes!.join(' '),/input: 10, output: 4, list-price: 5/);assert.doesNotMatch(a.notes!.join(' '),/No usable usage data/);
+});

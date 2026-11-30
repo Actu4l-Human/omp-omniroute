@@ -25,6 +25,19 @@ test('optional missing health does not invalidate successful basic catalog',asyn
 test('invalid catalog is reported, not silently accepted',async()=>{
  const r=await runDoctor(config,'secret',(async()=>Response.json({data:[{id:99}]})) as typeof fetch);assert.equal(r.checks.find(c=>c.id==='models')?.status,'error');
 });
+test('rows without a usable ID warn like discovery instead of failing the whole doctor run',async()=>{
+ const r=await runDoctor(config,'secret',(async(url)=>String(url).includes('/health')?Response.json({data:[{id:'good',state:'ok'}]}):Response.json({data:[{id:'good'},{id:''},{noId:true}]})) as typeof fetch);
+ const models=r.checks.find(c=>c.id==='models')!;
+ assert.equal(models.status,'warning');assert.match(models.message,/2 row\(s\) lack a usable model ID/);assert.equal(r.modelCount,3);
+ assert.deepEqual(r.health?.coverage,{catalog:1,matched:1,unobserved:0,healthOnly:0});assert.ok(r.checks.some(c=>c.id==='sessions'));
+});
+test('session attribution wording follows the transport actually used',async()=>{
+ const fetchImpl=(async(url:unknown)=>String(url).includes('/me/sessions')?Response.json({sessions:[],total:0,limit:20,offset:0}):Response.json({data:[{id:'a'}]})) as typeof fetch;
+ const wrapped=await runDoctor(config,'secret',fetchImpl);
+ assert.match(wrapped.checks.find(c=>c.id==='sessions')!.message,/Chat requests carry X-OmniRoute-Session-Id/);
+ const native=await runDoctor({...config,inspectRequests:false},'secret',fetchImpl);
+ assert.match(native.checks.find(c=>c.id==='sessions')!.message,/carry no X-OmniRoute-Session-Id/);
+});
 test('doctor shows validated endpoint and transport before other checks',async()=>{
  const r=await runDoctor(config,'secret',(async()=>Response.json({data:[]})) as typeof fetch);
  assert.equal(r.checks[0].id,'endpoint');assert.match(r.checks[0].message,/https:\/\/example.test\/v1/);assert.match(r.checks[0].message,/HTTPS/);

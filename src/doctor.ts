@@ -1,4 +1,4 @@
-import type {Config} from './catalog.ts';
+import {usesChatAdapter,type Config} from './catalog.ts';
 import {getGatewayJson,GatewayError,asRecord,gatewayUrl} from './gateway.ts';
 import {loadOverrides,auditOverrides,type ModelOverrides,type OverrideDiagnostics} from './overrides.ts';
 export interface DoctorCheck {id:string;status:'ok'|'warning'|'error';message:string}
@@ -24,9 +24,11 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  if(!endpointValid)return report;
  try {
   const {payload,headers}=await getGatewayJson(config,'models',key,fetchImpl);const root=asRecord(payload);
-  if(!Array.isArray(root?.data) || root.data.some(row=>typeof asRecord(row)?.id!=='string' || !(asRecord(row)!.id as string).trim()))throw new GatewayError('OmniRoute models response has an invalid data array','invalid-shape');
-  for(const row of root.data)catalogIds.add(asRecord(row)!.id as string);
-  report.modelCount=root.data.length;report.checks.push({id:'models',status:'ok',message:`Authenticated catalog GET succeeded (${report.modelCount} models). Inference was not tested.`});
+  if(!Array.isArray(root?.data))throw new GatewayError('OmniRoute models response has an invalid data array','invalid-shape');
+  let malformed=0;
+  for(const row of root.data){const id=asRecord(row)?.id;if(typeof id==='string' && id.trim())catalogIds.add(id);else malformed++;}
+  if(root.data.length && !catalogIds.size)throw new GatewayError('OmniRoute models response has an invalid data array','invalid-shape');
+  report.modelCount=root.data.length;report.checks.push({id:'models',status:malformed?'warning':'ok',message:`Authenticated catalog GET succeeded (${report.modelCount} models${malformed?`; ${malformed} row(s) lack a usable model ID and are skipped by discovery`:''}). Inference was not tested.`});
   const version=headers.get('x-omniroute-version');
   if(version===null)report.checks.push({id:'version',status:'ok',message:'Catalog does not advertise a deployment version; inference was not tested.'});
   else if(version && /^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) && version.length<80){report.version=version;report.checks.push({id:'version',status:'ok',message:`Deployment reports version ${version}.`});}
@@ -47,13 +49,14 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   report.health={total:root.data.length,states,coverage};
   report.checks.push({id:'health',status:healthIds.size===0 || Object.keys(states).some(s=>s!=='ok')?'warning':'ok',message:`${healthIds.size===0?'No health observations received.':'Read-only model health received.'} Coverage (unique exact IDs): ${matched}/${coverage.catalog} catalog IDs matched, ${coverage.unobserved} unobserved, ${coverage.healthOnly} health-only. Unobserved catalog IDs are not evidence of unhealthy models. "ok" means no pause observed by this instance, not guaranteed upstream availability; connection-level pauses may be absent.`});
  }catch(error){const unsupported=error instanceof GatewayError && [404,405,501].includes(error.status??0);report.checks.push({id:'health',status:'warning',message:unsupported?'Optional model health endpoint is unsupported; the basic catalog GET succeeded.':error instanceof GatewayError?`Optional health check failed: ${error.message}`:'Optional health check failed.'});}
+ const attribution=usesChatAdapter(config)?'Chat requests carry X-OmniRoute-Session-Id':'Chat requests use the native transport because every wrapper feature is off, so they carry no X-OmniRoute-Session-Id';
  try{
   await getGatewayJson(config,'sessions',key,fetchImpl);
-  report.checks.push({id:'sessions',status:'ok',message:'Agent-session attribution endpoint available (OmniRoute 3.8.54+). Chat requests carry X-OmniRoute-Session-Id; /omniroute-sessions lists attributed sessions.'});
+  report.checks.push({id:'sessions',status:'ok',message:`Agent-session attribution endpoint available (OmniRoute 3.8.54+). ${attribution}; /omniroute-sessions lists attributed sessions.`});
  }catch(error){
   const status=error instanceof GatewayError?error.status:undefined;
-  if(status===403)report.checks.push({id:'sessions',status:'warning',message:'Agent-session endpoints refused (HTTP 403): the key lacks the self:usage scope. Attribution headers are still sent; ask your gateway administrator for the scope if you want /omniroute-sessions.'});
-  else if(status===404)report.checks.push({id:'sessions',status:'warning',message:'Agent-session endpoints not found: deployment predates OmniRoute 3.8.54. Attribution headers are still sent but ignored by the gateway.'});
+  if(status===403)report.checks.push({id:'sessions',status:'warning',message:`Agent-session endpoints refused (HTTP 403): the key lacks the self:usage scope. ${attribution}; ask your gateway administrator for the scope if you want /omniroute-sessions.`});
+  else if(status===404)report.checks.push({id:'sessions',status:'warning',message:`Agent-session endpoints not found: deployment predates OmniRoute 3.8.54. ${usesChatAdapter(config)?'Attribution headers are still sent but ignored by the gateway.':'No attribution header is sent.'}`});
   else report.checks.push({id:'sessions',status:'warning',message:'Optional agent-session attribution check failed; /omniroute-sessions may not work on this deployment.'});
  }
  try{

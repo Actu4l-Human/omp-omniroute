@@ -38,8 +38,11 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
   let alertBaseline:Catalog|undefined;let lastChanges:{at:string;changes:CatalogDiff}|undefined;
   let lastRequest:RequestRecord|undefined;let sessionId:string=randomUUID();
   const show=(ctx:ExtensionContext,data:unknown,type:'info'|'warning'|'error'='info')=>{
-    const message=typeof data==='string'?data:JSON.stringify(data,null,2);
-    ctx.ui.notify(env.OMNIROUTE_API_KEY?message.split(env.OMNIROUTE_API_KEY).join('[redacted]'):message,type);
+    // JSON.stringify escapes C0 controls but not DEL/C1 (including CSI U+009B). Strip the same bytes from the
+    // key before matching, so an echoed key containing them is still redacted.
+    const message=(typeof data==='string'?data:JSON.stringify(data,null,2)).replace(/[\x7f-\x9f]/g,'');
+    const key=env.OMNIROUTE_API_KEY?.replace(/[\x7f-\x9f]/g,'');
+    ctx.ui.notify(key?message.split(key).join('[redacted]'):message,type);
   };
   let pending: Promise<void>|undefined;
   let pendingGeneration=0;let sessionGeneration=0;
@@ -127,11 +130,11 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
       setModelUpdate(ctx,id,'pending');
       // agent_end can precede the host becoming idle. A managed timer also covers
       // discovery completing during that unwind, without another catalog request.
-      const timer=ctx.setTimeout(()=>{
+      const idleTimer=ctx.setTimeout(()=>{
         cancelIdleRebind=undefined;
         return rebindSelected(ctx,id,generation);
       },100);
-      cancelIdleRebind=()=>ctx.clearTimer(timer);
+      cancelIdleRebind=()=>ctx.clearTimer(idleTimer);
       return;
     }
     let state:'rejected'|'failed'|undefined;

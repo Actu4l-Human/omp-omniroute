@@ -73,3 +73,12 @@ test('discarded attempts accumulate across response resets and bucket unknown re
   assert.deepEqual(p.finish({},10).discardedAttempts,{count:1,reasons:{other:1},tokens:0});
   assert.equal(createRequestObserver('m','unknown',0).finish({},10).discardedAttempts,undefined);
 });
+test('a discarded attempt keeps its own reported cost',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.response({status:200,headers:{}});o.sse('{"usage":{"cost":0.001}}');
+  o.discarded({usage:{totalTokens:5}},'empty-completion');
+  assert.equal(o.reportedCost,undefined);
+  o.discarded({},'provider-error');
+  const r=o.finish({stopReason:'error'},10);
+  assert.equal(r.discardedAttempts?.reportedUsd,0.001);assert.deepEqual(r.cost,{source:'unknown'});
+});
