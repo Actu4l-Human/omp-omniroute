@@ -140,3 +140,9 @@ for(const native of [false,true]){
   assert.deepEqual(report.limits.map(limit=>limit.amount.usedFraction),[.25,1,.5]);
  });
 }
+test('absent provider quota snapshots are explained; present ones are not',async()=>{
+ const hidden=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5},provider:null,providers:[]}));
+ assert.match(hidden.notes!.join(' '),/self:account-quota/);
+ const shown=await fetchUsageSnapshot(config,'secret',response({allowed:true,providers:[{provider:'claude',connectionId:'a',quotas:{session:{usedPercentage:10}}}]}));
+ assert.doesNotMatch(shown.notes!.join(' '),/self:account-quota/);
+});

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { readReportedCost } from './cost.ts';
 
-export interface RequestControls { stickySessions:boolean; bypassCache:boolean; bypassMemory:boolean; }
+export interface RequestControls { stickySessions:boolean; bypassCache:boolean; bypassMemory:boolean; noLog:boolean; }
 export interface RequestRecord {
   requestedModel:string; servedModel?:string; responseModel?:string; upstreamProvider?:string; requestId?:string;
   routingDecision?:string; gatewayVersion?:string; status?:number; observedResponses:number;
@@ -11,6 +11,7 @@ export interface RequestRecord {
   cost:{source:'reported'|'estimated'|'unknown';usd?:number};
   gatewayCostHeaderUsd?:number; ompTotalUsd?:number; cacheHit?:boolean;
   rateLimits?:Record<string,string>;
+  discardedAttempts?:{count:number;reasons:Record<string,number>;tokens:number;reportedUsd?:number};
 }
 const obj=(v:unknown):Record<string,unknown> => v && typeof v==='object' && !Array.isArray(v)?v as Record<string,unknown>:{};
 const nonnegative=(v:unknown):number|undefined=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:undefined;
@@ -31,11 +32,14 @@ export function buildRequestHeaders(controls:RequestControls,sessionId?:string,h
   }
   if(controls.bypassCache)set('X-OmniRoute-No-Cache','true');
   if(controls.bypassMemory)set('x-omniroute-no-memory','true');
+  if(controls.noLog)set('x-omniroute-no-log','true');
   return result;
 }
 export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[]) {
   let reported:number|undefined;
   let info:Partial<RequestRecord>={};let attempts=0;
+  // Not reset by response(): discarded attempts precede the delivered one.
+  let discardedCount=0,discardedTokens=0,discardedUsd:number|undefined;const discardedReasons:Record<string,number>={};
   const text=(v:unknown)=>typeof v==='string'&&v.length>0?redactText(v,secrets):undefined;
   return {
     response(response:ProviderResponseMetadata) {
@@ -64,6 +68,14 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         const event=obj(payload);info.responseModel??=text(event.model);info.upstreamProvider??=text(event.provider);info.requestId??=text(event.id);
       }catch{}
     },
+    /** Host-discarded attempt (empty completion / provider error). Keeps only a count, a bounded reason, tokens and reported cost. */
+    discarded(message:unknown,reason:unknown):void {
+      discardedCount++;
+      const bucket=reason==='empty-completion'||reason==='provider-error'?reason:'other';
+      discardedReasons[bucket]=(discardedReasons[bucket]??0)+1;
+      discardedTokens+=nonnegative(obj(obj(message).usage).totalTokens)??0;
+      if(reported!==undefined)discardedUsd=(discardedUsd??0)+reported;
+    },
     get reportedCost(){return reported;},
     finish(message:unknown,ended=Date.now()):RequestRecord {
       const m=obj(message);const usage=obj(m.usage);const cost=obj(usage.cost);const estimate=nonnegative(cost.total);
@@ -73,6 +85,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         outcome:text(m.stopReason)??'error',
         tokens:{input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens)},
         ompTotalUsd:estimate,
+        ...(discardedCount>0?{discardedAttempts:{count:discardedCount,reasons:{...discardedReasons},tokens:discardedTokens,...(discardedUsd!==undefined?{reportedUsd:discardedUsd}:{})}}:{}),
         cost:{source,...(source==='reported'?{usd:reported}:source==='estimated'?{usd:estimate}:{})},
       };
     },

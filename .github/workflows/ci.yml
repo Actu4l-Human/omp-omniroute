@@ -177,3 +177,48 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
           retention-days: 14
+
+  host-binary:
+    name: Host binary smoke (OMP release, linux-x64)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26'
+          check-latest: true
+          cache: npm
+      - name: Install pinned package manager
+        run: npm install --global npm@12.2.2
+      - name: Install dependencies
+        run: npm ci
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: npm-package
+          path: dist
+      - name: Download and verify the OMP release binary matching the pinned SDK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; console.log(JSON.parse(readFileSync('package.json','utf8')).devDependencies['@oh-my-pi/pi-coding-agent'])")
+          dir="$RUNNER_TEMP/omp"
+          mkdir -p "$dir"
+          gh release download "v$version" --repo can1357/oh-my-pi --pattern omp-linux-x64 --pattern SHA256SUMS.txt --dir "$dir"
+          expected=$(gh api "repos/can1357/oh-my-pi/releases/tags/v$version" --jq '.assets[] | select(.name == "omp-linux-x64") | .digest')
+          actual="sha256:$(sha256sum "$dir/omp-linux-x64" | cut -d' ' -f1)"
+          test -n "$expected"
+          test "$actual" = "$expected"
+          (cd "$dir" && grep ' omp-linux-x64$' SHA256SUMS.txt | sha256sum --check --strict)
+          chmod +x "$dir/omp-linux-x64"
+          test "$("$dir/omp-linux-x64" --version)" = "omp/$version"
+          echo "OMNIROUTE_SMOKE_CLI=$dir/omp-linux-x64" >> "$GITHUB_ENV"
+      - name: Exercise the packed extension with the release binary
+        shell: bash
+        run: npm run test:cli -- dist/*.tgz

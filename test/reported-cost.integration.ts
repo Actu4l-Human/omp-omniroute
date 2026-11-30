@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { streamOmniRoute,streamNative } from '../src/reported-cost.ts';
+import { streamOmniRoute,streamNative,rejectRedirects } from '../src/reported-cost.ts';
 import type { Model, Context } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
@@ -30,15 +30,13 @@ for(const reported of [0,0.0123,undefined]) {
 }
 
 import {createOmniRouteStream} from '../src/reported-cost.ts';
-import {registerCustomApi,unregisterCustomApis,streamSimple,__providerInFlightForTesting} from '@oh-my-pi/pi-ai';
+import {registerCustomApi,unregisterCustomApis,streamSimple} from '@oh-my-pi/pi-ai';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 for(const [mode,adapter] of [['reported',streamOmniRoute],['disabled',streamNative]] as const) {
 test(`registered ${mode} adapter completes under a one-request provider cap and dispatches once`,async()=>{
-  const root=await mkdtemp(join(tmpdir(),'omp-inflight-'));
-  __providerInFlightForTesting.setRoot(root);
   let dispatches=0,fetches=0;
   registerCustomApi('omniroute-chat',adapter,'omniroute-regression');
   try {
@@ -55,14 +53,12 @@ test(`registered ${mode} adapter completes under a one-request provider cap and 
     expect(fetches).toBe(1);expect(dispatches).toBe(1);
   } finally {
     unregisterCustomApis('omniroute-regression');
-    __providerInFlightForTesting.setRoot(undefined);
-    await rm(root,{recursive:true,force:true});
   }
 });
 }
 test('adapter sends optional controls and records sanitized routing/cost metadata without changing native accounting',async()=>{
   let headers:Headers|undefined;let inspection:any;
-  const stream=createOmniRouteStream({getSettings:()=>({reportedCost:false,inspectRequests:true,stickySessions:true,bypassCache:true,bypassMemory:true}),getPricingStatus:()=> 'estimated',getSessionId:()=> 'session1',onRequest:r=>inspection=r,getSecrets:()=>['test-key']});
+  const stream=createOmniRouteStream({getSettings:()=>({reportedCost:false,inspectRequests:true,stickySessions:true,bypassCache:true,bypassMemory:true,noLog:true}),getPricingStatus:()=> 'estimated',getSessionId:()=> 'session1',onRequest:r=>inspection=r,getSecrets:()=>['test-key']});
   const events=stream(model,context,{apiKey:'test-key',fetch:async(_url,init)=>{
     headers=new Headers(init?.headers);
     return new Response(frame({id:'r',model:'served',provider:'p',choices:[{index:0,delta:{content:'hello'},finish_reason:null}]})+
@@ -79,12 +75,51 @@ test('adapter sends optional controls and records sanitized routing/cost metadat
   expect(JSON.stringify(inspection)).not.toContain('hello');expect(JSON.stringify(inspection)).not.toContain('test-key');
 });
 test('disabled controls and observer errors never prevent response delivery',async()=>{
-  const stream=createOmniRouteStream({getSettings:()=>({reportedCost:true,inspectRequests:true,stickySessions:false,bypassCache:false,bypassMemory:false}),onRequest:()=>{throw new Error('observer error');}});
+  const stream=createOmniRouteStream({getSettings:()=>({reportedCost:true,inspectRequests:true,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false}),onRequest:()=>{throw new Error('observer error');}});
   const events=stream(model,context,{apiKey:'key',fetch:async(_url,init)=>{
-    expect(new Headers(init?.headers).has('x-session-id')).toBe(false);
+    const sent=new Headers(init?.headers);
+    // OMP 19 itself adds a random generic x-session-id; the extension must add neither its session tag nor any control header.
+    expect(sent.get('x-session-id')??'').not.toStartWith('omp-');
+    for(const name of ['x-omniroute-session-id','x-omniroute-no-cache','x-omniroute-no-memory'])expect(sent.has(name)).toBe(false);
     return new Response(frame({id:'r',choices:[{index:0,delta:{content:'safe'},finish_reason:'stop'}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2,cost:0}})+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
   }});
   for await(const _ of events){}expect((await events.result()).usage.cost.total).toBe(0);
+});
+test('discarded empty attempts are counted in the inspection record and still reach the caller hook',async()=>{
+  let inspection:any;let fetches=0;const discarded:unknown[]=[];
+  const stream=createOmniRouteStream({getSettings:()=>({reportedCost:false,inspectRequests:true,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false}),onRequest:r=>inspection=r});
+  const events=stream(model,context,{apiKey:'key',onDiscardedAttempt:(_message,reason)=>{discarded.push(reason);},fetch:async()=>{
+    fetches++;
+    const body=fetches===1
+      ?frame({id:'e',choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:5,completion_tokens:0,total_tokens:5,cost:0.001}})
+      :frame({id:'r',choices:[{index:0,delta:{content:'second try'},finish_reason:'stop'}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2,cost:0}});
+    return new Response(body+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+  }});
+  for await(const _ of events){}
+  const result=await events.result();
+  expect(fetches).toBe(2);expect(result.stopReason).toBe('stop');expect(JSON.stringify(result.content)).toContain('second try');
+  expect(discarded).toEqual(['empty-completion']);
+  expect(inspection.discardedAttempts).toEqual({count:1,reasons:{'empty-completion':1},tokens:5,reportedUsd:0.001});
+},5000);
+test('the redirect guard refuses 3xx responses without following them or naming the target',async()=>{
+  const seen:(RequestRedirect|undefined)[]=[];
+  const guarded=rejectRedirects((async(_url,init)=>{seen.push(init?.redirect);return new Response(null,{status:307,headers:{location:'https://elsewhere.example/secret-path'}});}) as typeof fetch);
+  const error=await guarded('https://router.example/v1/chat/completions',{redirect:'follow'}).then(()=>undefined,e=>e as Error);
+  expect(error?.message).toMatch(/redirected/);expect(error?.message).not.toContain('elsewhere');expect(seen).toEqual(['manual']);
+  const ok=await rejectRedirects((async()=>new Response('fine')) as typeof fetch)('https://router.example/x');
+  expect(await ok.text()).toBe('fine');
+});
+test('chat requests stay on the gateway host with redirects set to manual',async()=>{
+  const calls:{url:string;redirect?:RequestRedirect}[]=[];const abort=new AbortController();
+  const stream=createOmniRouteStream({getSettings:()=>({reportedCost:true,inspectRequests:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false})});
+  const events=stream(model,context,{apiKey:'key',signal:abort.signal,fetch:async(url,init)=>{
+    calls.push({url:String(url),redirect:init?.redirect});setTimeout(()=>abort.abort(),20);
+    return new Response(null,{status:307,headers:{location:'https://elsewhere.example/v1/chat/completions'}});
+  }});
+  let stopReason='';
+  for await(const event of events){if(event.type==='error')stopReason=event.reason;}
+  expect(stopReason).not.toBe('');expect(calls.length).toBeGreaterThan(0);
+  for(const call of calls){expect(new URL(call.url).host).toBe('router.example');expect(call.redirect).toBe('manual');}
 });
 test('a cache-bypass change during native rebinding reaches the next real adapter request',async()=>{
   const entered=Promise.withResolvers<void>();const gate=Promise.withResolvers<void>();

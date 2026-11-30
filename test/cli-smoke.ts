@@ -36,7 +36,7 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
     try{
       assert.equal(request.method,'POST');
       const body=record(await request.json());assert.equal(body.model,'fixture-chat');
-      assert.deepEqual(records(body.tools).map(tool=>record(tool.function).name),['read']);
+      assert.deepEqual(records(body.tools).map(tool=>record(tool.function).name).filter(name=>name!=='report_issue'),['read']);
       toolScenario.requests++;
       const messages=records(body.messages);const results=messages.filter(message=>message.role==='tool');
       if(toolScenario.requests===1){
@@ -107,7 +107,7 @@ try {
     const text=JSON.stringify(models);
     for(const name of ['fixture-chat','fixture-embedding','fixture-image'])assert.ok(text.includes(name));
     assert.deepEqual(models.models.map((m:any)=>m.kind).sort(),['chat','embedding','image']);
-    const response=await run(['--no-extensions','-e',extension,'--no-tools','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],reported);
+    const response=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],reported);
     assert.ok(response.includes('OmniRoute smoke passed.'),response);
     if(reported)assert.ok(response.includes('0.0123'),response);
     console.log(`CLI chat mode reported-cost=${reported}: passed`);
@@ -119,15 +119,15 @@ try {
     toolScenario=undefined;
   }
   const overridesPath=join(root,'overrides.json');await writeFile(overridesPath,JSON.stringify({'fixture-chat':{context_length:16384,capabilities:{vision:true},pricing:{input:3,output:4}}}));
-  const controlled=await run(['--no-extensions','-e',extension,'--no-tools','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],true,{OMNIROUTE_OVERRIDES_FILE:overridesPath,OMNIROUTE_STICKY_SESSIONS:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true'});
+  const controlled=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],true,{OMNIROUTE_OVERRIDES_FILE:overridesPath,OMNIROUTE_STICKY_SESSIONS:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'});
   assert.ok(controlled.includes('OmniRoute smoke passed.'));
-  assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-cache'),'true');assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-memory'),'true');assert.match(requestHeaders.at(-1)?.get('x-session-id')??'',/^omp-[a-f0-9]{32}$/);
+  assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-cache'),'true');assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-memory'),'true');assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-log'),'true');assert.match(requestHeaders.at(-1)?.get('x-session-id')??'',/^omp-[a-f0-9]{32}$/);
   const overridden=JSON.parse(await run(['models','omniroute','--kind','all','--json','--no-extensions','-e',extension],true));
   assert.equal(overridden.models.find((m:any)=>m.id==='fixture-chat').contextWindow,16384);
   console.log('Actual CLI request controls and persisted override mapping: passed');
   // Reuse the persisted custom-API catalog with cost mode now disabled and discovery down.
   failModels=true;
-  const cached=await run(['--no-extensions','-e',extension,'--no-tools','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],false);
+  const cached=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],false);
   assert.ok(cached.includes('OmniRoute smoke passed.'));assert.ok(!cached.includes('0.0123'));
   console.log('Cached custom-API fallback after disabling reported-cost mode: passed');
   assert.ok(calls.includes('/v1/models'));assert.ok(calls.includes('/v1/chat/completions'));

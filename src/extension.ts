@@ -1,10 +1,12 @@
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from '@oh-my-pi/pi-coding-agent';
 import type {Model} from '@oh-my-pi/pi-ai';
 import { PROVIDER, readConfig, fetchCatalog, mapCatalog, type Catalog, type CatalogSkipReason, type Config } from './catalog.ts';
+import {classifyGatewayError,type GatewayFailure} from './gateway.ts';
 import {loadOverrides} from './overrides.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {createUsageProvider,fetchUsageSnapshot} from './usage.ts';
 import {fetchSessions,fetchSessionDetail} from './sessions.ts';
+import {fetchSpend,SPEND_RANGES,type SpendRange} from './spend.ts';
 import {runDoctor} from './doctor.ts';
 import type {RequestRecord} from './telemetry.ts';
 import {randomUUID} from 'node:crypto';
@@ -32,7 +34,7 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
     return;
   }
   let catalog: Catalog=mapCatalog({data:[]},config);
-  let lastSuccess: number|undefined; let lastError: string|undefined;
+  let lastSuccess: number|undefined; let lastError: string|undefined; let lastFailure: GatewayFailure|undefined;
   let alertBaseline:Catalog|undefined;let lastChanges:{at:string;changes:CatalogDiff}|undefined;
   let lastRequest:RequestRecord|undefined;let sessionId:string=randomUUID();
   const show=(ctx:ExtensionContext,data:unknown,type:'info'|'warning'|'error'='info')=>{
@@ -62,10 +64,10 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
         // Intentionally do not store the key or put auth on individual catalog rows.
         const overrides=await loadOverrides(config.overridesFile);
         const next=mapCatalog(await fetchCatalog(config,key,fetchImpl),config,overrides);
-        catalog=next;lastSuccess=Date.now();lastError=undefined;
+        catalog=next;lastSuccess=Date.now();lastError=undefined;lastFailure=undefined;
         return next.models;
       } catch (error) {
-        lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
+        lastError=error instanceof Error?error.message:'OmniRoute discovery failed';lastFailure=classifyGatewayError(error);
         // Throw rather than return []: OMP retains its last successful catalog.
         throw error;
       }
@@ -94,12 +96,14 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
       .map(([kind,counts])=>`${kind}: ${counts.contextWindow} context, ${counts.maxTokens} output`).join('; ');
     const unmatched=catalog.diagnostics.overrides.unmatched.length;
     const update=currentModelUpdate(ctx);
-    return `${catalog.models.length} model(s), ${catalog.skipped} skipped${skipped?` (${skipped})`:''}. Last success: ${lastSuccess?new Date(lastSuccess).toISOString():'not fetched in this session'}. ${lastError?`Refresh failed: ${lastError}. Retaining last successful catalog.`:'Catalog costs are estimates; unknown/variable costs are not free.'}${fallbacks?` Fallback limits (${fallbacks}). Use /omniroute-model <id> and exact-ID overrides to supply verified limits.`:''}${unmatched?` ${unmatched} override key(s) matched no gateway model. Use /omniroute-doctor for exact IDs and suggestions.`:''}${update?` ${modelUpdateMessages[update.state]}`:''}`;
+    const hint=lastFailure==='unauthorized'?' The gateway rejected the API key; check OMNIROUTE_API_KEY and its permissions.':lastFailure==='unreachable'?' The gateway was unreachable or overloaded; this is usually transient.':'';
+    return `${catalog.models.length} model(s), ${catalog.skipped} skipped${skipped?` (${skipped})`:''}. Last success: ${lastSuccess?new Date(lastSuccess).toISOString():'not fetched in this session'}. ${lastError?`Refresh failed: ${lastError}.${hint} Retaining last successful catalog.`:'Catalog costs are estimates; unknown/variable costs are not free.'}${fallbacks?` Fallback limits (${fallbacks}). Use /omniroute-model <id> and exact-ID overrides to supply verified limits.`:''}${unmatched?` ${unmatched} override key(s) matched no gateway model. Use /omniroute-doctor for exact IDs and suggestions.`:''}${update?` ${modelUpdateMessages[update.state]}`:''}`;
   };
   function updateStatus(ctx:ExtensionContext):void {
     const update=currentModelUpdate(ctx);
     const unmatched=catalog.diagnostics.overrides.unmatched.length;
-    if(ctx.hasUI)ctx.ui.setStatus('omniroute',lastError?'OmniRoute: catalog stale':`OmniRoute: ${catalog.models.length} models${unmatched?`; ${unmatched} unmatched overrides`:''}${update?`; selected model ${update.state}`:''}`);
+    const stale=lastFailure==='unauthorized'?'OmniRoute: credentials rejected':lastFailure==='unreachable'?'OmniRoute: gateway unreachable':'OmniRoute: catalog stale';
+    if(ctx.hasUI)ctx.ui.setStatus('omniroute',lastError?stale:`OmniRoute: ${catalog.models.length} models${unmatched?`; ${unmatched} unmatched overrides`:''}${update?`; selected model ${update.state}`:''}`);
   }
   function setModelUpdate(ctx:ExtensionContext,id:string,state:NonNullable<typeof modelUpdate>['state']):void {
     const previous=currentModelUpdate(ctx);
@@ -157,7 +161,7 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
         clearIdleRebind();
         const selected=ctx.models.current();
         if(!lastError && selected?.provider===PROVIDER)await rebindSelected(ctx,selected.id,generation);
-      } catch(error) {lastError=error instanceof Error?error.message:'OmniRoute refresh failed';}
+      } catch(error) {lastError=error instanceof Error?error.message:'OmniRoute refresh failed';lastFailure=classifyGatewayError(error);}
       if(generation!==sessionGeneration)return;
       if(lastError){clearIdleRebind();modelUpdate=undefined;}
       if(!lastError) {
@@ -205,6 +209,16 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
         show(ctx,report);
       }catch(error){show(ctx,error instanceof Error?error.message:'Sessions lookup failed','warning');}
     }});
+  pi.registerCommand('omniroute-spend',{description:'Show key-scoped usage and cost totals (OmniRoute release/v3.8.55-line builds): /omniroute-spend [1d|7d|30d|90d]',
+    getArgumentCompletions:prefix=>{
+      const matches=SPEND_RANGES.filter(value=>value.startsWith(prefix.trimStart())).map(value=>({value,label:value}));
+      return matches.length?matches:null;
+    },handler:async(args,ctx)=>{
+      const input=args.trim()||'30d';
+      if(!(SPEND_RANGES as readonly string[]).includes(input)){show(ctx,'Usage: /omniroute-spend [1d|7d|30d|90d]','warning');return;}
+      try{show(ctx,await fetchSpend(config,env.OMNIROUTE_API_KEY,input as SpendRange,fetchImpl));}
+      catch(error){show(ctx,error instanceof Error?error.message:'Spend lookup failed','warning');}
+    }});
   pi.registerCommand('omniroute-doctor',{description:'Validate local overrides and read-only authenticated catalog, version and health checks',handler:async(_args,ctx)=>{
     const report=await runDoctor(config,env.OMNIROUTE_API_KEY,fetchImpl);
     show(ctx,report,report.checks.some(c=>c.status==='error')?'error':report.checks.some(c=>c.status==='warning')?'warning':'info');
@@ -215,7 +229,7 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
   pi.registerCommand('omniroute-changes',{description:'Show the latest meaningful catalog change',handler:async(_args,ctx)=>{
     show(ctx,lastChanges??'No catalog changes observed after the initial successful discovery.');
   }});
-  const controls={'sticky':'stickySessions','cache-bypass':'bypassCache','memory-bypass':'bypassMemory','inspect':'inspectRequests','alerts':'catalogAlerts'} as const;
+  const controls={'sticky':'stickySessions','cache-bypass':'bypassCache','memory-bypass':'bypassMemory','no-log':'noLog','inspect':'inspectRequests','alerts':'catalogAlerts'} as const;
   const skipDescriptions:Record<CatalogSkipReason,string>={
     invalid:'Invalid catalog row or model ID',duplicate:'Duplicate model ID',
     include:'Does not match OMNIROUTE_INCLUDE',exclude:'Matches OMNIROUTE_EXCLUDE',
@@ -230,14 +244,14 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
     },handler:async(args,ctx)=>{
     const parts=args.trim().split(/\s+/).filter(Boolean);
     if(parts.length) {
-      if(parts.length!==2 || !Object.hasOwn(controls,parts[0]) || !['on','off'].includes(parts[1])) {show(ctx,'Usage: /omniroute-controls [sticky|cache-bypass|memory-bypass|inspect|alerts] [on|off]','warning');return;}
+      if(parts.length!==2 || !Object.hasOwn(controls,parts[0]) || !['on','off'].includes(parts[1])) {show(ctx,'Usage: /omniroute-controls [sticky|cache-bypass|memory-bypass|no-log|inspect|alerts] [on|off]','warning');return;}
       if(ctx.isIdle && !ctx.isIdle()){show(ctx,'Change request controls when the current turn is idle.','warning');return;}
       const field=controls[parts[0] as keyof typeof controls];const enabled=parts[1]==='on';
       if(field!=='catalogAlerts' && config[field]!==enabled)controlRevision++;
       config[field]=enabled;
       if(field!=='catalogAlerts')await refresh(ctx);
     }
-    show(ctx,{stickySessions:config.stickySessions,bypassCache:config.bypassCache,bypassMemory:config.bypassMemory,inspectRequests:config.inspectRequests,catalogAlerts:config.catalogAlerts,scope:'Chat requests in this OMP process only; environment defaults return on reload.',...(lastError?{warning:'Discovery failed; native cached models may not use new controls until a successful refresh.'}:{})});
+    show(ctx,{stickySessions:config.stickySessions,bypassCache:config.bypassCache,bypassMemory:config.bypassMemory,noLog:config.noLog,inspectRequests:config.inspectRequests,catalogAlerts:config.catalogAlerts,scope:'Chat requests in this OMP process only; environment defaults return on reload.',...(lastError?{warning:'Discovery failed; native cached models may not use new controls until a successful refresh.'}:{})});
   }});
   pi.registerCommand('omniroute-model',{description:'Inspect accepted or skipped metadata: /omniroute-model <model id or provider/id>',
     getArgumentCompletions:prefix=>{

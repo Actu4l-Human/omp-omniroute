@@ -235,3 +235,88 @@ The deployment under review runs OmniRoute 3.8.54 (its release branch tip is now
 | `npm.cmd run test:cli` | Passed all scenarios including native/scoped chat round trips with the unconditional attribution header |
 
 These are local fixture results against SDK 18.18.6. Live 3.8.54 gateway behavior for the new endpoints was not exercised in this pass.
+
+## SDK 19.3.0 migration (2026-11-29)
+
+Both SDK development pins moved from 18.18.6 to the npm `latest`, **19.3.0** (OMP tag `v19.3.0`, commit [`828ffec8b1250c7da95df78d6ce27857ae9a8df7`](https://github.com/can1357/oh-my-pi/tree/828ffec8b1250c7da95df78d6ce27857ae9a8df7)); `engines.bun >=1.4.4` is still satisfied by the Bun 1.4.4 pin. The two SDK sources were compared at both tags for every symbol this extension uses.
+
+| Surface | 19.3.0 status |
+| --- | --- |
+| `ProviderConfig` | Unchanged body; additionally extends optional `stream`, `generateImage`, `webSearch`, `discoverModels`, `rules` |
+| `ProviderModelConfig` | `reasoning` optional; new optional `snapcompactShape`, `maxContextWindow`; still no `pricingStatus` |
+| Extension context/API members used (`ui.notify`, `ui.setStatus`, `models.current()`, `modelRegistry`, `isIdle`, timers, `sessionManager`, `setModel`, `registerCommand`, `session_start`/`session_shutdown`) | Signatures unchanged |
+| `streamSimple` options | Unchanged. Custom-API dispatch still passes `waitForTerminalDrain` and owns the permit and `beforeDispatch`, so the inner delegation guard stays correct |
+| `onDiscardedAttempt(message, reason)` | Present; the OpenAI-completions transport retries an empty completion or one provider error and reports the discarded attempt. Adopted for `/omniroute-last` |
+| `__providerInFlightForTesting` | `setRoot` removed (19.2.0 dropped the cross-process lease directory); only `setWaitObserver` remains. The one-request-cap regression test now relies on `maxInFlightRequests` alone |
+| Usage types, `embed`, custom-API registry, `AuthStorage`, `ModelRegistry` | Present with the fields used here unchanged |
+| `generateImage` | A provider hook is consulted first; otherwise the native `openai-images` transport as before |
+| CLI `--no-tools` | Since 19.2.0 a `--no-tools` session loads no extensions and combining it with `-e` is a usage error (`--no-tools cannot be combined with --extension, -e, --hook, or --trusted-extension`). `test/cli-smoke.ts` now passes `--tools=`. 19.3.0 still sends the host-managed `report_issue` tool, so the tool-name assertion ignores it |
+| `omp models <provider> --kind all --json`, `omp usage`, `PI_CODING_AGENT_DIR`, `omp.extensions` | Unchanged |
+
+Also observed: 19.3.0 adds its own generic `x-session-id` header (a random UUID when the caller supplies none), so the test that asserted the header's absence now asserts only that this extension adds none of its own tag or control headers.
+
+The root `overrides` block (scoped to `@oh-my-pi/pi-coding-agent@18.18.6`) was deleted. `npm.cmd ls zod --all` shows the only Zod reached from the SDK is `chromium-bidi@157.0.8090-0` → `zod@4.6.7` via the SDK's own `puppeteer-core@25.18.1`, which is at or above the advisory fix (4.6.6).
+
+Status of the three upstream limitations recorded earlier, rechecked against 19.3.0:
+
+1. **Selection race:** unchanged; `extension-ui-controller.ts` `setModel` still awaits authentication and then replaces the selection unconditionally.
+2. **`pricingStatus` propagation:** unchanged; extension rows (`ProviderModelConfig`) do not carry it.
+3. **Image-download policy:** a provider-owned `generateImage` hook exists since 19.1.0, so an extension could own image generation; not adopted here because it would replace the native image transport.
+
+| Local check (Windows x64, package-local Bun 1.4.4, after the last code edit) | Observed outcome |
+| --- | --- |
+| `npm.cmd ls @oh-my-pi/pi-ai @oh-my-pi/pi-coding-agent` | Both 19.3.0, transitives deduped |
+| `npm.cmd run typecheck` | Passed |
+| `npm.cmd test` | 125 passed, 0 failed |
+| `npm.cmd run test:integration` | 14 passed, 0 failed |
+| `npm.cmd run test:cli` (package CLI) | Passed all scenarios |
+| `npm.cmd pack --ignore-scripts`, then `test:cli -- <tarball>` (package CLI) | Passed |
+| Same tarball with `OMNIROUTE_SMOKE_CLI=omp` (installed `omp/19.3.0`) | Passed |
+
+The Actions `host-binary` job (official linux-x64 release binary, digest-verified) and the five `verify` lanes were not run; they need a hosted runner after the branch is pushed. Live gateway behavior was not exercised.
+
+## OmniRoute `release/v3.8.55` development review (2026-11-29)
+
+OmniRoute 3.8.55 is **unreleased**: no tag, GitHub release, or npm version exists. It exists only as the default branch `release/v3.8.55`, tip [`90d1950b8e974891e8937ab0ed10b9f4e05a3947`](https://github.com/cheaper-inference/OmniRoute/tree/90d1950b8e974891e8937ab0ed10b9f4e05a3947) when read; stable remains v3.8.54 (`1c880c5c95b3f0240d5e4c6c8f0947ec46b5d25e`). The deployment image `ghcr.io/cheaper-inference/omniroute:next-web-bun` is the mutable `next` channel built from that default branch and carries no source-revision label, so its exact commit cannot be derived from the tag. This is a review of a development line, not of a released server.
+
+| Upstream file (v3.8.54 → tip) | Result | Client impact |
+| --- | --- | --- |
+| `src/app/api/v1/models/catalogPricing.ts`, `catalogPagination.ts` | Byte-identical | None |
+| `src/app/api/usage/om-usage/route.ts` | Byte-identical | None |
+| `src/app/api/v1/me/status/route.ts`, `me/sessions/route.ts`, `me/sessions/[id]/route.ts` | Byte-identical | None |
+| `src/lib/modelMetadataRegistry.ts` | Image rows force `tool_calling`/`reasoning` false; Antigravity `-low/-medium/-high` IDs no longer synthesize `effort_tiers`; schema id still `model-metadata-v1` | None (the tools-required filter applies to chat kind only) |
+| `src/app/api/v1/models/catalog.ts`, `catalogRequest.ts`, `catalogResponse.ts`, `catalogCache.ts` | Bare `x-api-key` catalog scoping, launch-view plumbing | None (the extension sends `Authorization: Bearer`) |
+| `src/app/api/v1/models/health/route.ts` | Rows may add `attempted_at` | None (doctor reads `id`/`state`) |
+| `src/lib/usage/internalUsageCommand.ts` | JSON om-usage returns `provider: null, providers: []` unless the key holds `self:account-quota` or a management scope | No parse break; provider quota rows disappear for other keys. Usage now adds an explanatory note |
+
+**Not exhaustively diffed:** the GitHub compare API caps at 300 files of a roughly 12.5k-commit range, so the chat SSE pipeline that emits `x-omniroute-*` response headers and `usage.cost` was not diffed in full; no change was observed in the files read.
+
+Four 3.8.55-line capabilities were adopted; each degrades on stable 3.8.54:
+
+| Capability | Extension change | On stable 3.8.54 |
+| --- | --- | --- |
+| `GET /v1/me/usage?range=1d\|7d\|30d\|90d` (gate order: `QUOTA_SELF_PANEL` flag off → 404, bad key → 401, no `self:usage` → 403, bad range → 400) | `/omniroute-spend` and the doctor `self-usage` check | 404: the command names the build it needs; doctor reports informational `ok` |
+| Request header `x-omniroute-no-log` (PR #20096): call-log row kept, payloads not stored | `OMNIROUTE_NO_LOG` and `/omniroute-controls no-log` | Header ignored; not a privacy guarantee |
+| Hidden provider quotas for keys without `self:account-quota` | Conditional note in usage reports; native usage cache version 5 | No note change in behavior; note appears whenever no snapshot is returned |
+| `costUsd` billed vs `listPriceUsd` list price | Both shown by `/omniroute-spend` | Not available |
+
+Sources at the pinned tip: [`modelMetadataRegistry.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/lib/modelMetadataRegistry.ts), [`catalog.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/app/api/v1/models/catalog.ts), [`health/route.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/app/api/v1/models/health/route.ts), [`internalUsageCommand.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/lib/usage/internalUsageCommand.ts), [`me/usage/route.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/app/api/v1/me/usage/route.ts), [`usageHandler.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/server/selfService/usageHandler.ts), [`auth.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/server/selfService/auth.ts), [`selfUsage.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/src/shared/schemas/selfUsage.ts), [`headers.ts`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/open-sse/handlers/chatCore/headers.ts), [`API_REFERENCE.md`](https://github.com/cheaper-inference/OmniRoute/blob/90d1950b8e974891e8937ab0ed10b9f4e05a3947/docs/reference/API_REFERENCE.md). If the deployment later behaves differently, re-read these at the new tip before changing parsers. Live gateway behavior was not exercised.
+
+## OMP-OmniRoute-Provider review (2026-11-29)
+
+Reviewed `Actu4l-Human/OMP-OmniRoute-Provider` at `7e644cb5deccf90f63b7325c5e2a7cb76d0c3412`: a fork of `CruxExperts/OMP-OmniRoute-Provider` (`@cruxexperts/cruxomni-omp-client` 1.0.5), MIT © 2026 Crux Experts LLC, with brand `assets/` all-rights-reserved. Its design differs from this extension's (native `/login` and setup wizard, private `config.json`, static model re-registration, a buffering reconnect wrapper, optional external catalogs, an admin runtime). Its own OMP 19 evidence is weak: its `standalone-package` workflow, which owns the 19.x host-smoke matrix, concluded `failure` at that commit, and its dev SDK pins were still 18.12.5.
+
+| Sibling idea | Verdict here |
+| --- | --- |
+| `onDiscardedAttempt` reporting | Adapted: `discardedAttempts` in `/omniroute-last` |
+| Host-smoke CI against real OMP release binaries | Adapted: `host-binary` job |
+| Typed transport error codes, JSON depth bound, health classification | Adapted: `GatewayError.code`, a 64-level iterative depth bound, `classifyGatewayError` and footer/status hints |
+| Single-dispatch fetch with redirect rejection | Adapted: `rejectRedirects` on scoped-adapter chat requests |
+| `omp.compatibility {host, tested}` and its test | Adapted; declarative, no OMP host reader was found |
+| Catalog mapping, readiness, identity | Already covered by `extension.ts`, `catalog.ts`, `overrides.ts`, `changes.ts` |
+| Native login, setup wizard, private config, credential store | Not applicable: this extension is environment-only and its diagnostics are GET-only |
+| External catalogs (models.dev/OpenRouter), seller pricing file | Not applicable: only the configured gateway is contacted |
+| Buffered reconnect, stale-row re-publication | Not applicable: drops live streaming, and discovery failures must throw |
+| Admin runtime, contracts, provenance, marketplace metadata, sandbox CI, brand assets | Not applicable; assets are not MIT |
+
+Everything adopted is re-implemented from the idea; no sibling source text was copied, so no MIT notice is required.

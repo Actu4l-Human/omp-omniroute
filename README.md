@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies authenticated model discovery, chat streaming and tools, embedding/image model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot, not a frozen compatibility baseline. The gateway contract review covers **OmniRoute v3.8.53** and an inspected `release/v3.8.54` development revision. See [historical source revisions and verification limits](docs/compatibility.md).
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot (currently 19.3.0), not a frozen compatibility baseline. The gateway contract review covers **OmniRoute v3.8.54** (the latest stable release) and an inspected `release/v3.8.55` development line; 3.8.55 is not yet a tagged release. See [historical source revisions and verification limits](docs/compatibility.md).
 
 Package version: **1.6.0**. <!-- x-release-please-version -->
 
@@ -98,6 +98,6 @@ Contributions are welcome under the same license. Covered distributed modificati
 
 ### Dependency license review
 
-The reviewed lockfile contains 105 development packages: MIT (56), Apache-2.0 (42), ISC (5), BSD-3-Clause (1), and MPL-2.0 (1, `axe-core`). The runtime SDK packages are MIT-licensed and supplied by OMP. The release package ships this extension's source, not `node_modules` or dependency binaries; dependency installation fetches their separately licensed packages. No dependency-license conflict was identified for this packaging arrangement. This is a technical review, not legal certification or proof of authorship.
+The reviewed lockfile contains 102 development packages: MIT (56), Apache-2.0 (39), ISC (5), BSD-3-Clause (1), and MPL-2.0 (1, `axe-core`). The runtime SDK packages are MIT-licensed and supplied by OMP. The release package ships this extension's source, not `node_modules` or dependency binaries; dependency installation fetches their separately licensed packages. No dependency-license conflict was identified for this packaging arrangement. This is a technical review, not legal certification or proof of authorship.
 
 If dependency code is later copied, bundled, or redistributed, retain its applicable copyright, license and notice files; satisfy any source-disclosure and modification-notice requirements rather than relicensing it by assumption. Apache-2.0 is [compatible with GPLv3-family licensing](https://www.gnu.org/licenses/license-list.html#apache2); MPL-2.0 has [file-level and secondary-license conditions](https://www.mozilla.org/en-US/MPL/2.0/FAQ/), including an exception for files marked incompatible with secondary licenses. Re-review the actual files and distribution when either changes.

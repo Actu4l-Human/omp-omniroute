@@ -57,6 +57,7 @@ function mapUsage(payload:unknown,key:string|undefined):UsageReport {
    report.limits.push({id:quota,label:`${provider} ${label} (raw)`,scope:{provider:PROVIDER,accountId:account,windowId:quota},window:{id:quota,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount)});
   }
  }
+ if(!snapshots.length)report.notes!.push('No provider quota snapshots were returned. OmniRoute release/v3.8.55-line builds return them only to keys holding the self:account-quota scope or a management scope.');
  if(!report.limits.length)report.notes!.push('No usable usage data is available; this does not mean zero usage.');
  return report;
 }
@@ -95,7 +96,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  catch(error){if(error instanceof GatewayError && error.status===403)throw new Error('OmniRoute usage requires allowUsageCommand for this API key (HTTP 403); ask your gateway administrator to enable it if desired');if(error instanceof GatewayError && error.status===401)throw new Error('OmniRoute usage authentication failed (HTTP 401); check your API key');throw error;}
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch):UsageProvider{
- return {id:PROVIDER,cacheVersion:4,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:5,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:(params,ctx)=>fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal)};
 }

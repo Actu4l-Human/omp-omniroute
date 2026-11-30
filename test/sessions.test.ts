@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fetchSessions,fetchSessionDetail,mapSessions} from '../src/sessions.ts';
-const config={baseUrl:'https://example.test/v1',refreshMs:300000,timeoutMs:1000,include:[],exclude:[],variablePrice:[],requireTools:true,reportedCost:false,inspectRequests:true,catalogAlerts:true,stickySessions:false,bypassCache:false,bypassMemory:false};
+const config={baseUrl:'https://example.test/v1',refreshMs:300000,timeoutMs:1000,include:[],exclude:[],variablePrice:[],requireTools:true,reportedCost:false,inspectRequests:true,catalogAlerts:true,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
 const response=(payload:unknown)=>(async()=>new Response(JSON.stringify(payload),{headers:{'content-type':'application/json'}})) as unknown as typeof fetch;
 const session={id:'key:abc',client:'omp',projectName:'demo',lastModel:'m',firstSeenAt:'2026-11-09T00:00:00Z',lastSeenAt:'2026-11-10T00:00:00Z',requestCount:4,errorCount:1,tokens:{input:100,output:10,cacheRead:40,cacheCreation:5,uncachedInput:55,total:110},costUsd:1.5,unpricedCount:0};
 test('sessions map cached-token breakdown and totals without fabricating fields',async()=>{
