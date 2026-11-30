@@ -175,7 +175,7 @@ test('authenticated discovery forbids redirects and bounds request time',async()
 });
 test('missing key, HTTP errors, malformed JSON and oversized data fail without credential leakage',async()=>{
   await assert.rejects(()=>fetchCatalog(config(),undefined),/API_KEY/);
-  await assert.rejects(()=>fetchCatalog(config(),'secret',async()=>new Response('secret',{status:401})),/^Error: OmniRoute models request failed \(HTTP 401\)/);
+  await assert.rejects(()=>fetchCatalog(config(),'secret',async()=>new Response('secret',{status:401})),/^GatewayError: OmniRoute models request failed \(HTTP 401\)/);
   await assert.rejects(()=>fetchCatalog(config(),'secret',async()=>new Response('{')),/valid JSON/);
   await assert.rejects(()=>fetchCatalog(config(),'secret',async()=>new Response('{}',{headers:{'content-length':'99999999'}})),/too large/);
 });
@@ -198,6 +198,10 @@ test('native chat identifier is retained when all adapter features are disabled'
   const opts=readConfig({...env,OMNIROUTE_INSPECT_REQUESTS:'false'});
   assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'openai-completions');
   opts.stickySessions=true;assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'omniroute-chat');
+});
+test('request no-log alone routes chat rows through the scoped adapter',()=>{
+  const opts=readConfig({...env,OMNIROUTE_INSPECT_REQUESTS:'false',OMNIROUTE_NO_LOG:'true'});
+  assert.equal(opts.noLog,true);assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'omniroute-chat');
 });
 test('override diagnostics audit raw IDs even when mapping filters reject every model',()=>{
   const rows=[{id:'vendor/a'},{id:'vendor/a'},{id:'omniroute/vendor/b'},{id:'vendor/b'},{id:'vendor/no-tools',capabilities:{tool_calling:false}}];

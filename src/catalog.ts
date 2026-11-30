@@ -18,6 +18,7 @@ export interface Config {
   stickySessions: boolean;
   bypassCache: boolean;
   bypassMemory: boolean;
+  noLog: boolean;
   overridesFile?: string;
 }
 export interface ModelMetadata {
@@ -82,11 +83,12 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     stickySessions: booleanSetting('OMNIROUTE_STICKY_SESSIONS', env.OMNIROUTE_STICKY_SESSIONS, false),
     bypassCache: booleanSetting('OMNIROUTE_BYPASS_CACHE', env.OMNIROUTE_BYPASS_CACHE, false),
     bypassMemory: booleanSetting('OMNIROUTE_BYPASS_MEMORY', env.OMNIROUTE_BYPASS_MEMORY, false),
+    noLog: booleanSetting('OMNIROUTE_NO_LOG', env.OMNIROUTE_NO_LOG, false),
     ...(env.OMNIROUTE_OVERRIDES_FILE?{overridesFile:env.OMNIROUTE_OVERRIDES_FILE}:{}),
   };
 }
 export function usesChatAdapter(config:Config):boolean {
-  return config.reportedCost || config.inspectRequests || config.stickySessions || config.bypassCache || config.bypassMemory;
+  return config.reportedCost || config.inspectRequests || config.stickySessions || config.bypassCache || config.bypassMemory || config.noLog;
 }
 function compileGlob(glob: string): RegExp {
   const pattern = glob.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
@@ -200,10 +202,10 @@ export async function fetchCatalog(config: Config, key?: string, fetchImpl: type
   try {
     ({payload}=await getGatewayJson(config,'models',key,fetchImpl));
   } catch(error) {
-    if(error instanceof GatewayError)throw new Error(error.message.replace(/^OmniRoute /,'OmniRoute models '));
+    if(error instanceof GatewayError)throw new GatewayError(error.message.replace(/^OmniRoute /,'OmniRoute models '),error.code,error.status);
     throw error;
   }
   const envelope=record(payload);
-  if (!envelope || !Array.isArray(envelope.data)) throw new Error('OmniRoute models response must contain a data array');
+  if (!envelope || !Array.isArray(envelope.data)) throw new GatewayError('OmniRoute models response must contain a data array','invalid-shape');
   return envelope as {data:unknown[]};
 }

@@ -4,7 +4,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/v1'});
 test('doctor only GETs models, health and sessions, exposes sanitized checks and version',async()=>{
  const urls:string[]=[];const r=await runDoctor(config,'secret',(async(url,init)=>{urls.push(String(url));assert.equal(init?.method,'GET');return String(url).endsWith('/me/sessions')?Response.json({sessions:[],total:0,limit:20,offset:0}):String(url).includes('/health')?Response.json({data:[{id:'a',state:'ok'},{id:'b',state:'cooling'}]}):Response.json({data:[{id:'a'}]},{headers:{'x-omniroute-version':'3.8.54'}});}) as typeof fetch);
- assert.deepEqual(urls,['https://example.test/v1/models','https://example.test/v1/models/health','https://example.test/v1/me/sessions']);assert.equal(r.version,'3.8.54');assert.equal(r.modelCount,1);assert.equal(r.health?.states.cooling,1);assert.match(r.checks.map(c=>c.message).join(' '),/no pause observed/i);assert.equal(r.checks.find(c=>c.id==='sessions')?.status,'ok');
+ assert.deepEqual(urls,['https://example.test/v1/models','https://example.test/v1/models/health','https://example.test/v1/me/sessions','https://example.test/v1/me/usage?range=1d']);assert.equal(r.version,'3.8.54');assert.equal(r.modelCount,1);assert.equal(r.health?.states.cooling,1);assert.match(r.checks.map(c=>c.message).join(' '),/no pause observed/i);assert.equal(r.checks.find(c=>c.id==='sessions')?.status,'ok');
 });
 test('catalog schema identity is not a deployment version or an unhealthy gateway',async()=>{
  const r=await runDoctor(config,'secret',(async(url)=>String(url).includes('/health')?Response.json({data:[{id:'a',state:'ok'}]}):Response.json({data:[{id:'a'}]},{headers:{'X-Model-Catalog-Version':'model-metadata-v1:static'}})) as typeof fetch);
@@ -59,6 +59,16 @@ test('empty health observations warn even when the catalog is empty',async()=>{
   assert.equal(r.checks.find(c=>c.id==='health')?.status,'warning');
  }
 });
+test('self-usage check is informational when absent, warns on missing scope or failure',async()=>{
+ for(const [status,expected] of [[404,'ok'],[403,'warning'],[500,'warning']] as const){
+  const r=await runDoctor(config,'secret',(async(url)=>String(url).includes('/me/usage')?new Response('never expose',{status}):Response.json({data:[{id:'a'}]})) as typeof fetch);
+  const check=r.checks.find(c=>c.id==='self-usage')!;
+  assert.equal(check.status,expected);assert.ok(!check.message.includes('never expose'));
+  assert.equal(r.checks.find(c=>c.id==='models')?.status,'ok');
+ }
+ const ok=await runDoctor(config,'secret',(async(url)=>String(url).includes('/me/usage')?Response.json({summary:{}}):Response.json({data:[{id:'a'}]})) as typeof fetch);
+ assert.equal(ok.checks.find(c=>c.id==='self-usage')?.status,'ok');assert.match(ok.checks.find(c=>c.id==='self-usage')!.message,/available/);
+});
 test('doctor leaves override checks absent when no file is configured',async()=>{
  const r=await runDoctor(config,'secret',(async()=>Response.json({data:[]})) as typeof fetch);
  assert.equal(r.overrides,undefined);assert.ok(!r.checks.some(c=>c.id.startsWith('overrides')));
@@ -73,7 +83,7 @@ test('doctor validates overrides independently and continues network checks afte
    const r=await runDoctor({...config,overridesFile:path},'private-key',(async(url)=>{urls.push(String(url));return Response.json({data:[{id:'a',state:'ok'}]});}) as typeof fetch);
    const check=r.checks.find(c=>c.id==='overrides-file')!;
    assert.equal(check.status,'error');assert.match(check.message,/OMNIROUTE_OVERRIDES_FILE/);assert.match(check.message,expected);
-   assert.deepEqual(urls,['https://example.test/v1/models','https://example.test/v1/models/health','https://example.test/v1/me/sessions']);
+   assert.deepEqual(urls,['https://example.test/v1/models','https://example.test/v1/models/health','https://example.test/v1/me/sessions','https://example.test/v1/me/usage?range=1d']);
    assert.equal(r.checks.find(c=>c.id==='models')?.status,'ok');assert.equal(r.checks.find(c=>c.id==='health')?.status,'ok');assert.equal(r.overrides,undefined);
    for(const privateText of [dir,path,'private-key','private-model','private-field','private-value'])assert.ok(!JSON.stringify(r).includes(privateText));
   }

@@ -25,6 +25,7 @@ Existing nonempty process variables take precedence over OMP's dotenv loader. OM
 | `OMNIROUTE_STICKY_SESSIONS` | `false` | Send an opaque, stable session-affinity tag on chat requests |
 | `OMNIROUTE_BYPASS_CACHE` | `false` | Ask the gateway to bypass its semantic cache for chat |
 | `OMNIROUTE_BYPASS_MEMORY` | `false` | Skip gateway memory/skills injection for chat |
+| `OMNIROUTE_NO_LOG` | `false` | Ask the gateway to keep the call-log row but store no request/response payloads (`x-omniroute-no-log`; OmniRoute `release/v3.8.55`-line builds, ignored by older servers) |
 | `OMNIROUTE_ALLOW_INSECURE_HTTP` | `false` | Allow plaintext HTTP on a trusted network; loopback HTTP is already allowed |
 
 Booleans accept literal `true` or `false`; an empty value uses the default. Globs support `*` only. For example, `OMNIROUTE_INCLUDE='openai/*,anthropic/*,auto/*'` filters by full gateway ID, not display name. Filters are not an access-control boundary.
@@ -40,12 +41,13 @@ HTTPS is recommended. URLs with embedded credentials, query parameters, or fragm
 | `/omniroute-model <ID or selector>` | Show accepted-model metadata and override guidance, or explain why the exact gateway ID was skipped |
 | `/omniroute-usage` | Fetch key-scoped usage and provider quota snapshots, augmented with 3.8.54+ self-service monthly spend, token totals (including cache/reasoning splits) and limit entries when the key has the self:usage scope; personal limit rows honor explicit exceeded flags |
 | `/omniroute-sessions [id]` | List agent sessions the gateway attributes to this API key (OmniRoute 3.8.54+, self:usage key scope); with an id, show that session and its recent requests including cached-token breakdowns |
-| `/omniroute-doctor` | Validate local overrides and perform read-only endpoint, authentication, catalog, version-header, optional health, and agent-session attribution checks |
+| `/omniroute-spend [1d\|7d\|30d\|90d]` | Show key-scoped request, token, billed-cost (`costUsd`) and list-price (`listPriceUsd`) totals with per-provider and top-model breakdowns (default `30d`). Needs an OmniRoute `release/v3.8.55`-line build with the `QUOTA_SELF_PANEL` feature flag and the self:usage key scope |
+| `/omniroute-doctor` | Validate local overrides and perform read-only endpoint, authentication, catalog, version-header, optional health, agent-session attribution, and self-service usage checks |
 | `/omniroute-last` | Show the last inspected chat request's routing/cost metadata |
 | `/omniroute-changes` | Show the latest meaningful catalog change |
 | `/omniroute-controls` | Show local settings; append a control and `on`/`off` to change it |
 
-Controls are `sticky`, `cache-bypass`, `memory-bypass`, `inspect`, and `alerts`. Change them when the current turn is idle. Transport-affecting controls trigger discovery; if a changed control joins an older refresh, the command waits for a trailing pass that includes the new settings. Multiple callers share that pass; unchanged controls retain ordinary coalescing. Discovery failure still warns and retains cached models rather than retrying automatically. Changes apply to subsequent requests, not an active stream. Environment defaults return on reload.
+Controls are `sticky`, `cache-bypass`, `memory-bypass`, `no-log`, `inspect`, and `alerts`. Change them when the current turn is idle. Transport-affecting controls trigger discovery; if a changed control joins an older refresh, the command waits for a trailing pass that includes the new settings. Multiple callers share that pass; unchanged controls retain ordinary coalescing. Discovery failure still warns and retains cached models rather than retrying automatically. Changes apply to subsequent requests, not an active stream. Environment defaults return on reload.
 
 Tab completion supplies control names with `on`/`off`, and known accepted or rejected model IDs. `/omniroute-model` accepts either a raw gateway ID or a copied `omniroute/<gateway ID>` selector. Exact gateway IDs take precedence if an ID itself starts with `omniroute/`; use the raw ID to resolve an ambiguous selector.
 
@@ -55,7 +57,7 @@ After successful discovery, an idle session rebinds its selected OmniRoute model
 
 OMP recreates request-time header resolver functions during discovery. Their object identity alone does not constitute a metadata change; resolver presence and all other exposed model fields, including static headers, still participate in comparison. Refresh does not execute resolvers merely to compare credentials.
 
-**Upstream limitation:** OMP 18.18.2's `setModel` awaits authentication before unconditionally replacing the selection. A user selection or session change during that authentication await can still be overwritten. The public API has no atomic conditional replacement; a post-call check cannot prevent it. Reliable remediation requires an upstream guard on both the expected current selection and session after authentication. The extension does not attempt restoration that could overwrite another newer choice.
+**Upstream limitation (checked against OMP 19.3.0):** `setModel` awaits authentication before unconditionally replacing the selection. A user selection or session change during that authentication await can still be overwritten. The public API has no atomic conditional replacement; a post-call check cannot prevent it. Reliable remediation requires an upstream guard on both the expected current selection and session after authentication. The extension does not attempt restoration that could overwrite another newer choice.
 
 Catalog freshness and selected-model updates are separate. A rejected or failed model update warns without marking a successfully fetched catalog stale or suppressing catalog change reporting. Status distinguishes metadata waiting for idle (`pending`), unavailable model authentication (`rejected`), update errors (`failed`), and a selected model absent from the latest discovered catalog (`missing`). Resolve authentication or retry `/omniroute-refresh` while idle as directed.
 
@@ -84,7 +86,7 @@ Chat requests always carry an opaque, stable `X-OmniRoute-Session-Id` derived fr
 
 Missing limits use 8192 context tokens and 2048 output tokens, recorded in `defaultsUsed`; these are placeholders, not model-specific guarantees. Missing/empty effort tiers do not invent a reasoning dial. Unsupported effort names and unknown fields remain in the raw metadata. Image and embedding models have their own roles, not chat-picker entries.
 
-**Native image download boundary:** OMP 18.18.2 requests base64 images, but its native decoder also accepts a response's `data.url` and downloads that destination, following redirects. That second request does not carry the gateway Bearer token. The extension's bounded, redirect-rejecting gateway GET helper does not govern these image downloads. Use a trusted gateway; a compromised or untrusted response could select another network destination. The public image API has no provider-scoped destination/redirect/size policy hook. Enforcement is deferred to an upstream mechanism rather than replacing native transport or breaking valid CDN URLs.
+**Native image download boundary:** OMP 19.3.0 requests base64 images, but its native decoder also accepts a response's `data.url` and downloads that destination, following redirects. That second request does not carry the gateway Bearer token. The extension's bounded, redirect-rejecting gateway GET helper does not govern these image downloads. Use a trusted gateway; a compromised or untrusted response could select another network destination. Since OMP 19.1.0 a provider can register its own `generateImage` hook, so an extension could own image generation and its download policy; this extension does not, because that would replace the native image transport. Enforcement is deferred rather than breaking valid CDN URLs.
 
 The last successful accepted rows and mapping metadata are kept in memory for `/omniroute-model`. Rejected valid IDs retain rejection reasons, not their raw payloads. `/omniroute-status` counts malformed rows/IDs, accepted-ID duplicates, include/exclude filtering, unsupported types/inputs, and explicit lack of required tools. Each skipped row counts under its first rejection; one ID can accumulate distinct reasons, including a discarded duplicate after an accepted row. Malformed IDs contribute only to counts.
 
@@ -103,11 +105,13 @@ Fallback context/output counts are grouped by chat, embedding, and image kind. T
 
 Unknown and variable rates use zero-valued numeric schema placeholders. **Zero placeholders do not mean free.** Credit/per-request pricing cannot be represented faithfully in token-rate fields.
 
-OMP 18.18.2's public custom-model registration does not propagate structured `pricingStatus`. Its native zero-price classification without that field is **unknown**, not free; explicit free, variable and unknown zero-priced rows cannot all be distinguished there. The extension preserves its display-name annotations and inspection metadata. Full native classification awaits upstream field propagation; it does not justify impersonating a built-in provider.
+OMP 19.3.0's public custom-model registration (`ProviderModelConfig`) still does not propagate structured `pricingStatus`. Its native zero-price classification without that field is **unknown**, not free; explicit free, variable and unknown zero-priced rows cannot all be distinguished there. The extension preserves its display-name annotations and inspection metadata. Full native classification awaits upstream field propagation; it does not justify impersonating a built-in provider.
 
 Enable `OMNIROUTE_REPORTED_COST=true` to replace final chat totals with reported USD costs. OMP 18.18.1 only applies native chat reported costs automatically for its built-in `openrouter` and `cline-pass` provider names. The extension instead delegates through its own `omniroute-chat` wrapper to OMP's real OpenAI adapter, without replacing global transports or impersonating a provider.
 
-Inspection is enabled by default, so default chat models use the wrapper even with reported-cost accounting off. To retain the exact `openai-completions` API identifier, disable inspection and keep reported cost, sticky sessions, and both bypass controls false, then refresh successfully. The wrapper remains registered to support previously cached custom-API models.
+Inspection is enabled by default, so default chat models use the wrapper even with reported-cost accounting off. To retain the exact `openai-completions` API identifier, disable inspection and keep reported cost, sticky sessions, no-log, and both bypass controls false, then refresh successfully. The wrapper remains registered to support previously cached custom-API models.
+
+Chat requests through the wrapper do not follow redirects: a 3xx response fails the request with a message that names no destination, so the API key never reaches another origin. This applies only to rows using `omniroute-chat`; rows using the native `openai-completions` API (all adapter features off), embeddings and images do not pass through the wrapper and are not guarded. The host may word the final failure differently.
 
 OMP's outer custom-stream dispatcher owns the provider concurrency permit and `beforeDispatch` check. Inner delegation avoids acquiring them twice. Bounded socket cleanup can outlive a completed logical request by up to 2.5 seconds; the permit does not strictly count still-draining sockets.
 
@@ -168,15 +172,23 @@ Personal daily/weekly amounts use USD. When both spending and a positive limit a
 
 Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance. Missing, empty, or refused data is not zero; gateway tracking is not a settled provider bill.
 
-Usage labels remove terminal controls, redact normalized credential echoes, then truncate. Account and quota identifiers are opaque hashes of namespaced raw identities rather than display labels, so truncation, control removal and provider-name collisions do not merge unrelated limits. Named identities survive response reordering; snapshots without a connection ID use position-dependent anonymous identifiers. Native usage cache version 3 invalidates the former identity representation without changing personal limit IDs, user configuration or catalog caches.
+Usage labels remove terminal controls, redact normalized credential echoes, then truncate. Account and quota identifiers are opaque hashes of namespaced raw identities rather than display labels, so truncation, control removal and provider-name collisions do not merge unrelated limits. Named identities survive response reordering; snapshots without a connection ID use position-dependent anonymous identifiers. Native usage cache version 5 invalidates earlier cached reports (identity representation in version 3, the hidden-quota note in version 5) without changing personal limit IDs, user configuration or catalog caches.
+
+OmniRoute `release/v3.8.55`-line builds return provider quota snapshots in the legacy usage JSON only to keys holding the `self:account-quota` scope or a management scope. When no snapshot is returned, the report adds a note saying so; the two cases (not permitted, nothing to report) look the same on the wire, so the note is worded conditionally.
 
 For a configured API path `/prefix/v1`, inference/catalog routes stay under `/prefix/v1/*`, but usage resolves to `/prefix/api/usage/om-usage?format=json`. Forward that sibling path separately. Preserve `Authorization` and SSE through the proxy; do not redirect API traffic to a dashboard login. No alternate usage-origin setting is needed or provided.
 
+### Key-scoped spend (`/omniroute-spend`)
+
+`/omniroute-spend` reads `GET /v1/me/usage?range=…` (a sibling of `/v1/me/status` and `/v1/me/sessions`, under the configured API root, so a proxy prefix is preserved). The endpoint exists only on OmniRoute `release/v3.8.55`-line builds with the `QUOTA_SELF_PANEL` feature flag, and the key needs the `self:usage` scope. Stable v3.8.54 answers 404; the command then says which build it needs. `costUsd` is billed cost (flat-rate subscriptions count $0); `listPriceUsd` is the same usage at list price; totals can be partial for unpriced requests. The report is bounded: at most 20 providers and 10 models, with `byModelTruncated` set when more exist; daily series are not shown. The requested range is displayed, not the one the server echoes.
+
 ## Doctor and health
 
-Doctor validates the configured endpoint and any local override file, GETs `/v1/models`, and optionally GETs `/v1/models/health`. Override-file errors do not suppress the network checks. It does not perform inference or visit management endpoints.
+Doctor validates the configured endpoint and any local override file, GETs `/v1/models`, and optionally GETs `/v1/models/health`, the agent-session endpoint and the self-service usage endpoint. Override-file errors do not suppress the network checks. It does not perform inference or visit management endpoints.
 
 An absent `x-omniroute-version` produces an informational `ok` check with no `version` value. A present bounded semantic version is reported; malformed or empty values warn without echoing their contents. `X-Model-Catalog-Version`, such as `model-metadata-v1:static`, identifies the metadata schema, **not the deployed server release**.
+
+The `self-usage` check is `ok` when `/v1/me/usage?range=1d` answers, `warning` for HTTP 403 (the key lacks `self:usage`) or another failure, and `ok` with an informational message for HTTP 404 (stable 3.8.54, or the feature flag is off): absence is expected there and does not fail the run.
 
 Health states other than `ok` warn. Unknown states normalize to `unknown`; unsupported health endpoints and empty observations warn without invalidating successful catalog authentication. `health.coverage` reports unique raw-catalog IDs (`catalog`), the exact-ID intersection (`matched`), catalog IDs without observations (`unobserved`), and health IDs outside that catalog (`healthOnly`). These counts are independent of local model filters; row totals/state counts can include duplicates.
 
@@ -184,7 +196,7 @@ Partial or disjoint coverage is informational: unobserved IDs are not evidence o
 
 ## Inspector, alerts, and request controls
 
-`/omniroute-last` keeps only the latest inspected chat request's metadata in memory: requested model, available routing identifiers, request ID, status, elapsed time, tokens, and cost provenance. It retains no messages, prompts, tool arguments, arbitrary headers, API keys, or cookies.
+`/omniroute-last` keeps only the latest inspected chat request's metadata in memory: requested model, available routing identifiers, request ID, status, elapsed time, tokens, and cost provenance. When the host discards and retries an attempt (an empty completion or a provider error), `discardedAttempts` adds a count, a bounded reason bucket (`empty-completion`, `provider-error`, `other`), the discarded tokens, and any reported USD for those attempts. That cost is not added to the delivered message's cost; the host accounts for discarded attempts itself. It retains no messages, prompts, tool arguments, arbitrary headers, API keys, or cookies.
 
 `servedModel` comes from routing headers when available; `responseModel` may merely be an alias. `observedResponses` counts OMP response callbacks, not every internal attempt/failover. Some failure metadata is unavailable. `gatewayCostHeaderUsd` stays separate because it can be an estimate or an unpriced zero. `ompTotalUsd` can differ from a reported total when reported-cost accounting is off. Native image/embedding requests are not inspected.
 
@@ -196,15 +208,18 @@ After the first successful baseline, catalog changes track additions/removals an
 /omniroute-controls sticky on
 /omniroute-controls cache-bypass on
 /omniroute-controls memory-bypass on
+/omniroute-controls no-log on
 ```
 
 Sticky sessions send a hash of the OMP session ID in `X-Session-Id` and `X-OmniRoute-Session-Id`; subrequests use their own ID when supplied by OMP. No raw session path is sent. Affinity is a hint, not an availability guarantee.
 
 Cache bypass sends `X-OmniRoute-No-Cache: true`; memory bypass sends `x-omniroute-no-memory: true`. They are separate from the model catalog cache, can increase cost/change injected context, and default off. They affect chat in this process, not server-global settings. Revert with `off`.
 
+No-log sends `x-omniroute-no-log: true`. On `release/v3.8.55`-line builds the gateway still records the call-log row (timestamp, model, status, duration, tokens) but stores no request or response payloads; the header is stripped before the upstream call and is independent of memory and semantic cache. Older servers ignore it, so it is not a privacy guarantee there.
+
 ## Cache limitations and troubleshooting
 
-OMP 18.18.1 caches extension catalogs by provider name without an extension configuration-specific key or cached-row transform. The extension forces online discovery at session start, but an outage can restore models from an earlier configuration. New filters, capability requirements, variable-price patterns, or transport settings may not apply until discovery succeeds. `omp models` can use a cached roster without opening a session. Raw metadata, last-request data, and change baselines are not persisted by the extension.
+OMP caches extension catalogs by provider name without an extension configuration-specific key or cached-row transform (observed through 19.3.0). The extension forces online discovery at session start, but an outage can restore models from an earlier configuration. New filters, capability requirements, variable-price patterns, or transport settings may not apply until discovery succeeds. `omp models` can use a cached roster without opening a session. Raw metadata, last-request data, and change baselines are not persisted by the extension.
 
 **After changing configuration, confirm a successful `/omniroute-refresh` before selecting a model.** Use separate OMP profiles for separate gateways when cache isolation matters, and gateway API-key permissions for access control.
 
@@ -222,4 +237,5 @@ OMP 18.18.1 caches extension catalogs by provider name without an extension conf
 | Usage 404 behind a prefix | Separate forwarding for the sibling `/api/usage/om-usage` route |
 | Version unavailable | Informational when absent; schema headers cannot identify a deployment release |
 | Health warns | Inspect actual state or optional-endpoint support; a catalog success is not inference proof |
+| Footer says `credentials rejected` / `gateway unreachable` | Discovery got HTTP 401/403, or a timeout, network error, 408, 429 or 5xx. Check `OMNIROUTE_API_KEY` and its permissions, or retry later; `catalog stale` means the response was malformed |
 | Specialty model lists but does not run live | Verify the corresponding deployed endpoint and model permission; local transport fixtures do not prove deployment availability |

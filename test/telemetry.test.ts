@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildRequestHeaders, createRequestObserver, redactText} from '../src/telemetry.ts';
-const off={stickySessions:false,bypassCache:false,bypassMemory:false};
+const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
 test('request controls preserve other headers and use stable opaque session attribution',()=>{
   const a=buildRequestHeaders({...off,stickySessions:true,bypassCache:true,bypassMemory:true},'private/path/session',{Authorization:'Bearer secret','X-Test':'ok'});
   const b=buildRequestHeaders({...off,stickySessions:true},'private/path/session');
@@ -15,6 +15,7 @@ test('request controls preserve other headers and use stable opaque session attr
   assert.equal(plain['X-OmniRoute-Session-Id'],b['X-OmniRoute-Session-Id']);assert.equal(plain['X-Session-Id'],undefined);
   assert.deepEqual(buildRequestHeaders(off,'session'),{'X-OmniRoute-Session-Id':buildRequestHeaders(off,'session')['X-OmniRoute-Session-Id']});
   assert.deepEqual(buildRequestHeaders(off),{});
+  assert.equal(buildRequestHeaders({...off,noLog:true})['x-omniroute-no-log'],'true');assert.equal(a['x-omniroute-no-log'],undefined);
 });
 test('observer records whitelisted metadata, separates reported from estimated and excludes prompts/headers',()=>{
   const o=createRequestObserver('auto/fast','variable',100);
@@ -59,4 +60,16 @@ test('estimated cost is labeled and inspection strings remove controls and secre
   assert.equal(r.cost.source,'estimated');assert.equal(r.cost.usd,0.2);
   assert.equal(redactText('hi\u001b[31m secret\nline',['secret']).includes('secret'),false);
   assert.ok(!redactText('hi\u001b[31m secret\nline',['secret']).includes('\u001b'));
+});
+test('discarded attempts accumulate across response resets and bucket unknown reasons',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.response({status:200,headers:{}});o.sse('{"usage":{"cost":0.001}}');
+  o.discarded({usage:{totalTokens:5}},'empty-completion');
+  o.response({status:200,headers:{}});
+  o.discarded({usage:{totalTokens:7}},'provider-error');
+  o.response({status:200,headers:{}});
+  assert.deepEqual(o.finish({stopReason:'stop'},10).discardedAttempts,{count:2,reasons:{'empty-completion':1,'provider-error':1},tokens:12,reportedUsd:0.001});
+  const p=createRequestObserver('m','unknown',0);p.discarded({},'something-new');
+  assert.deepEqual(p.finish({},10).discardedAttempts,{count:1,reasons:{other:1},tokens:0});
+  assert.equal(createRequestObserver('m','unknown',0).finish({},10).discardedAttempts,undefined);
 });

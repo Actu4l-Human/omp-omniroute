@@ -179,7 +179,26 @@ test('registers usage and doctor commands without making background management r
   await h.install();assert.equal(typeof h.provider.usage.fetchUsage,'function');assert.equal(paths.length,0);
   await h.commands.get('omniroute-usage').handler('',h.ctx);assert.match(h.notices.at(-1)!,/Personal daily/);
   await h.commands.get('omniroute-doctor').handler('',h.ctx);assert.match(h.notices.at(-1)!,/Inference was not tested/);
-  assert.ok(paths.every(p=>p==='/v1/models'||p==='/v1/models/health'||p==='/api/usage/om-usage'||p==='/v1/me/status'||p==='/v1/me/sessions'));
+  assert.ok(paths.every(p=>p==='/v1/models'||p==='/v1/models/health'||p==='/api/usage/om-usage'||p==='/v1/me/status'||p==='/v1/me/sessions'||p==='/v1/me/usage'));
+});
+test('/omniroute-spend validates the range and requests the key-scoped usage endpoint',async()=>{
+  const urls:string[]=[];
+  const h=harness(async(url)=>{urls.push(String(url));
+    if(new URL(String(url)).pathname==='/v1/me/usage')return Response.json({range:'7d',summary:{requests:2,costUsd:1.5,listPriceUsd:4},byProvider:[],byModel:[],byModelTruncated:false});
+    return Response.json({data:[{id:'m'}]});
+  });
+  await h.install();
+  await h.commands.get('omniroute-spend').handler('2d',h.ctx);
+  assert.match(h.notices.at(-1)!,/Usage: \/omniroute-spend/);assert.equal(h.noticeTypes.at(-1),'warning');assert.equal(urls.length,0);
+  await h.commands.get('omniroute-spend').handler('7d',h.ctx);
+  assert.deepEqual(urls,['https://router.example/v1/me/usage?range=7d']);
+  assert.match(h.notices.at(-1)!,/"range": "7d"/);assert.match(h.notices.at(-1)!,/"costUsd": 1.5/);assert.match(h.notices.at(-1)!,/"listPriceUsd": 4/);
+  assert.deepEqual(h.commands.get('omniroute-spend').getArgumentCompletions('3'),[{value:'30d',label:'30d'}]);
+});
+test('/omniroute-spend explains a missing endpoint',async()=>{
+  const h=harness(async(url)=>new URL(String(url)).pathname==='/v1/me/usage'?new Response('',{status:404}):Response.json({data:[{id:'m'}]}));
+  await h.install();await h.commands.get('omniroute-spend').handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/release\/v3\.8\.55-line build/);assert.equal(h.noticeTypes.at(-1),'warning');
 });
 test('catalog alerts suppress baseline and unchanged refresh, then summarize real changes',async()=>{
   let model='one';const h=harness(async()=>Response.json({data:[{id:model}]}));
@@ -307,6 +326,17 @@ test('selection warnings do not follow a different selected model or survive a f
   await h.commands.get('omniroute-status').handler('',h.ctx);
   assert.equal(h.noticeTypes.at(-1),'info');assert.equal(h.statuses.at(-1),'OmniRoute: 1 models');
   h.ctx.model=selected;await h.timers[0]();fail=true;await h.timers[0]();
-  assert.equal(h.statuses.at(-1),'OmniRoute: catalog stale');assert.equal(h.ctx.model,selected);
+  assert.equal(h.statuses.at(-1),'OmniRoute: gateway unreachable');assert.equal(h.ctx.model,selected);
+  await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+test('discovery failures are classified as rejected credentials or an invalid response',async()=>{
+  let response=()=>new Response('',{status:401});
+  const h=harness(async()=>response());
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  assert.equal(h.statuses.at(-1),'OmniRoute: credentials rejected');
+  await h.commands.get('omniroute-status').handler('',h.ctx);assert.match(h.notices.at(-1)!,/OMNIROUTE_API_KEY/);
+  response=()=>new Response('not json',{status:200});await h.timers[0]();
+  assert.equal(h.statuses.at(-1),'OmniRoute: catalog stale');
+  await h.commands.get('omniroute-status').handler('',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/rejected the API key|unreachable or overloaded/);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });

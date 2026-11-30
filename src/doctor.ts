@@ -24,7 +24,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  if(!endpointValid)return report;
  try {
   const {payload,headers}=await getGatewayJson(config,'models',key,fetchImpl);const root=asRecord(payload);
-  if(!Array.isArray(root?.data) || root.data.some(row=>typeof asRecord(row)?.id!=='string' || !(asRecord(row)!.id as string).trim()))throw new GatewayError('OmniRoute models response has an invalid data array');
+  if(!Array.isArray(root?.data) || root.data.some(row=>typeof asRecord(row)?.id!=='string' || !(asRecord(row)!.id as string).trim()))throw new GatewayError('OmniRoute models response has an invalid data array','invalid-shape');
   for(const row of root.data)catalogIds.add(asRecord(row)!.id as string);
   report.modelCount=root.data.length;report.checks.push({id:'models',status:'ok',message:`Authenticated catalog GET succeeded (${report.modelCount} models). Inference was not tested.`});
   const version=headers.get('x-omniroute-version');
@@ -39,9 +39,9 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  }
  try{
   const {payload}=await getGatewayJson(config,'health',key,fetchImpl);const root=asRecord(payload);
-  if(!Array.isArray(root?.data))throw new GatewayError('OmniRoute health response has an invalid data array');
+  if(!Array.isArray(root?.data))throw new GatewayError('OmniRoute health response has an invalid data array','invalid-shape');
   const states:Record<string,number>={},healthIds=new Set<string>();
-  for(const row of root.data){const r=asRecord(row);if(typeof r?.id!=='string' || typeof r.state!=='string')throw new GatewayError('OmniRoute health response has an invalid row');healthIds.add(r.id);const state=['ok','cooling','disabled','unavailable','unknown','blocked'].includes(r.state)?r.state:'unknown';states[state]=(states[state]??0)+1;}
+  for(const row of root.data){const r=asRecord(row);if(typeof r?.id!=='string' || typeof r.state!=='string')throw new GatewayError('OmniRoute health response has an invalid row','invalid-shape');healthIds.add(r.id);const state=['ok','cooling','disabled','unavailable','unknown','blocked'].includes(r.state)?r.state:'unknown';states[state]=(states[state]??0)+1;}
   let matched=0;for(const id of healthIds)if(catalogIds.has(id))matched++;
   const coverage={catalog:catalogIds.size,matched,unobserved:catalogIds.size-matched,healthOnly:healthIds.size-matched};
   report.health={total:root.data.length,states,coverage};
@@ -55,6 +55,15 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   if(status===403)report.checks.push({id:'sessions',status:'warning',message:'Agent-session endpoints refused (HTTP 403): the key lacks the self:usage scope. Attribution headers are still sent; ask your gateway administrator for the scope if you want /omniroute-sessions.'});
   else if(status===404)report.checks.push({id:'sessions',status:'warning',message:'Agent-session endpoints not found: deployment predates OmniRoute 3.8.54. Attribution headers are still sent but ignored by the gateway.'});
   else report.checks.push({id:'sessions',status:'warning',message:'Optional agent-session attribution check failed; /omniroute-sessions may not work on this deployment.'});
+ }
+ try{
+  await getGatewayJson(config,'meUsage',key,fetchImpl,undefined,'','?range=1d');
+  report.checks.push({id:'self-usage',status:'ok',message:'Self-service usage endpoint available (OmniRoute release/v3.8.55-line builds). /omniroute-spend reports key-scoped usage and cost.'});
+ }catch(error){
+  const status=error instanceof GatewayError?error.status:undefined;
+  if(status===403)report.checks.push({id:'self-usage',status:'warning',message:'Self-service usage refused (HTTP 403): the key lacks the self:usage scope. /omniroute-spend is unavailable until the scope is granted.'});
+  else if(status===404)report.checks.push({id:'self-usage',status:'ok',message:'Self-service usage endpoint not available: it needs an OmniRoute release/v3.8.55-line build with the QUOTA_SELF_PANEL feature flag enabled. /omniroute-spend is unavailable; other checks are unaffected.'});
+  else report.checks.push({id:'self-usage',status:'warning',message:'Optional self-service usage check failed; /omniroute-spend may not work on this deployment.'});
  }
  return report;
 }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readConfig } from '../src/catalog.ts';
-import { getGatewayJson, gatewayUrl } from '../src/gateway.ts';
+import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError } from '../src/gateway.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
 test('derived endpoints preserve proxy prefix and refuse arbitrary destinations',()=>{
  assert.equal(gatewayUrl(config,'usage'),'https://example.test/prefix/api/usage/om-usage?format=json');
@@ -33,4 +33,24 @@ test('external cancellation rejects promptly even if fetch ignores its signal',a
  controller.abort();
  const outcome=await Promise.race([pending.then(()=> 'resolved',error=>String(error)),new Promise<string>(resolve=>setImmediate(()=>resolve('still waiting')))]);
  assert.match(outcome,/cancelled/);
+});
+test('failures carry typed codes and over-deep JSON is rejected iteratively',async()=>{
+ const code=async(fetchImpl:typeof fetch)=>getGatewayJson(config,'models','secret',fetchImpl).then(()=>undefined,e=>e as GatewayError);
+ const http=await code((async()=>new Response('x',{status:403})) as typeof fetch);assert.equal(http?.code,'http');assert.equal(http?.status,403);
+ assert.equal((await code((async()=>{throw new Error('x');}) as typeof fetch))?.code,'network');
+ assert.equal((await code((async()=>new Response(new Uint8Array(5*1024*1024+1))) as typeof fetch))?.code,'too-large');
+ assert.equal((await code((async()=>new Response('{')) as typeof fetch))?.code,'invalid-json');
+ const nested=(depth:number)=>'['.repeat(depth)+']'.repeat(depth);
+ const deep=await code((async()=>new Response(nested(65))) as typeof fetch);assert.equal(deep?.code,'too-deep');assert.match(deep!.message,/nested too deeply/);
+ await getGatewayJson(config,'models','secret',(async()=>new Response(nested(64))) as typeof fetch);
+ // A hostile 100k-level payload fails the JSON parser or the depth bound, never the call stack.
+ assert.ok(await code((async()=>new Response(nested(100000))) as typeof fetch));
+});
+test('gateway failures classify into credential, availability and shape problems',()=>{
+ const e=(code:GatewayError['code'],status?:number)=>new GatewayError('x',code,status);
+ assert.equal(classifyGatewayError(e('http',401)),'unauthorized');assert.equal(classifyGatewayError(e('http',403)),'unauthorized');
+ assert.equal(classifyGatewayError(e('http',503)),'unreachable');assert.equal(classifyGatewayError(e('http',429)),'unreachable');
+ assert.equal(classifyGatewayError(e('timeout')),'unreachable');assert.equal(classifyGatewayError(e('network')),'unreachable');
+ assert.equal(classifyGatewayError(e('http',404)),'invalid');assert.equal(classifyGatewayError(e('too-deep')),'invalid');assert.equal(classifyGatewayError(e('invalid-json')),'invalid');
+ assert.equal(classifyGatewayError(e('cancelled')),undefined);assert.equal(classifyGatewayError(new Error('x')),undefined);
 });
