@@ -74,7 +74,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const bucket=reason==='empty-completion'||reason==='provider-error'?reason:'other';
       discardedReasons[bucket]=(discardedReasons[bucket]??0)+1;
       discardedTokens+=nonnegative(obj(obj(message).usage).totalTokens)??0;
-      if(reported!==undefined)discardedUsd=(discardedUsd??0)+reported;
+      if(reported!==undefined){discardedUsd=(discardedUsd??0)+reported;reported=undefined;}
     },
     get reportedCost(){return reported;},
     finish(message:unknown,ended=Date.now()):RequestRecord {

@@ -221,7 +221,7 @@ The deployment under review runs OmniRoute 3.8.54 (its release branch tip is now
 
 | Upstream feature | Extension change |
 | --- | --- |
-| Agent-session attribution (#14833) | Chat requests always send an opaque `X-OmniRoute-Session-Id` tag (same derivation as sticky affinity); sticky mode additionally pins `X-Session-Id` |
+| Agent-session attribution (#14833) | Chat requests through the `omniroute-chat` wrapper send an opaque `X-OmniRoute-Session-Id` tag (same derivation as sticky affinity); sticky mode additionally pins `X-Session-Id` |
 | `GET /v1/me/sessions` (#14840) | New `/omniroute-sessions [id]` command lists key-scoped agent sessions; detail shows recent requests with cached-token breakdowns. Requires the key's self:usage scope; 401/403/404 get friendly errors |
 | Cached input token reporting (#16452) | Session rows map `cacheRead`/`cacheCreation`/`uncachedInput`; per-request inspection already recorded `cacheRead`/`cacheWrite` |
 | Personal exceeded flags (#14771 self-service) | `dailyExceeded`/`weeklyExceeded: true` marks the matching limit `exhausted` even when raw ratios read lower |
@@ -232,7 +232,7 @@ The deployment under review runs OmniRoute 3.8.54 (its release branch tip is now
 | `npm.cmd run typecheck` | Passed |
 | `npm.cmd test` | 108 passed, 0 failed (new sessions suite, exceeded-flag and rate-limit-header cases; updated session-header pins) |
 | `npm.cmd run test:integration` | 11 passed, 0 failed; 67 expect calls |
-| `npm.cmd run test:cli` | Passed all scenarios including native/scoped chat round trips with the unconditional attribution header |
+| `npm.cmd run test:cli` | Passed all scenarios including native/scoped chat round trips; the smoke asserts the session tag only in the sticky-controls case |
 
 These are local fixture results against SDK 18.18.6. Live 3.8.54 gateway behavior for the new endpoints was not exercised in this pass.
 

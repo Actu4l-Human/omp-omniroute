@@ -27,3 +27,7 @@ test('ignores ordering of semantic sets and reports meaningful capability change
   b.metadata.get('a')!.tools=false;
   assert.deepEqual(diffCatalog(a,b)?.changed[0]?.categories,['capabilities']);
 });
+test('local transport controls do not read as catalog changes',()=>{
+  const rows=[row('a')];
+  assert.equal(diffCatalog(mapCatalog({data:rows},config),mapCatalog({data:rows},{...config,inspectRequests:false})),undefined);
+});

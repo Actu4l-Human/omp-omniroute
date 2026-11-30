@@ -24,8 +24,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   title:
+    timeout-minutes: 2
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:

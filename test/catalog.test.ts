@@ -42,6 +42,11 @@ test('sanitizes display names before falling back to the unchanged gateway ID',(
     ['named','Readable name'],['bounded','x'.repeat(240)],
   ]);
 });
+test('C1 control characters are removed from names and reject IDs',()=>{
+  const result=mapCatalog({data:[chat({id:'c1',name:'Read\u009bable'}),chat({id:'bad\u009bid'})]},config());
+  assert.deepEqual(result.models.map(({id,name})=>[id,name]),[['c1','Readable']]);
+  assert.equal(result.diagnostics.skippedByReason.invalid,1);
+});
 test('selects embedding and image transports and excludes unsupported types', () => {
   const {models} = mapCatalog({data:[chat({id:'embed',type:'embedding'}),chat({id:'image',type:'image'}),chat({id:'audio',type:'audio'})]},config());
   assert.deepEqual(models.map(x => [x.id,x.api,x.kind]), [['embed','openai-embeddings','embedding'],['image','openai-images','image']]);

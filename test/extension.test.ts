@@ -340,3 +340,44 @@ test('discovery failures are classified as rejected credentials or an invalid re
   await h.commands.get('omniroute-status').handler('',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/rejected the API key|unreachable or overloaded/);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
+test('toggling a transport control does not raise a catalog-change alert',async()=>{
+  const h=harness(async()=>Response.json({data:[{id:'a'},{id:'b'}]}));
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  await h.commands.get('omniroute-controls').handler('inspect off',h.ctx);
+  assert.equal(h.registry[0].api,'openai-completions');
+  assert.ok(!h.notices.some(n=>/catalog changed/.test(n)));
+  await h.commands.get('omniroute-changes').handler('',h.ctx);assert.match(h.notices.at(-1)!,/No catalog changes observed/);
+  await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+test('/omniroute-sessions lists, shows detail and refuses dot-segment ids without a request',async()=>{
+  const urls:string[]=[];
+  const h=harness(async(url)=>{
+    const path=new URL(String(url)).pathname;urls.push(path);
+    if(path==='/v1/me/sessions')return Response.json({sessions:[{id:'key:abc',requestCount:2}],total:1,limit:20,offset:0});
+    if(path==='/v1/me/sessions/key%3Aabc')return Response.json({session:{id:'key:abc'},recentRequests:[{model:'m',status:200}]});
+    return new Response('',{status:404});
+  });
+  await h.install();
+  const run=(args:string)=>h.commands.get('omniroute-sessions').handler(args,h.ctx);
+  await run('');assert.equal(JSON.parse(h.notices.at(-1)!).sessions[0].id,'key:abc');
+  await run('key:abc');assert.equal(JSON.parse(h.notices.at(-1)!).recentRequests[0].model,'m');
+  const count=urls.length;
+  for(const id of ['..','.']){await run(id);assert.match(h.notices.at(-1)!,/Invalid OmniRoute session id/);assert.equal(h.noticeTypes.at(-1),'warning');}
+  assert.equal(urls.length,count);
+});
+test('DEL and C1 controls in raw gateway metadata never reach notifications',async()=>{
+  const h=harness(async()=>Response.json({data:[{id:'m',note:'a\u009bb'}]}));
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  await h.commands.get('omniroute-model').handler('m',h.ctx);
+  assert.match(h.notices.at(-1)!,/"note"/);assert.ok(!h.notices.at(-1)!.includes('\u009b'));
+  await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+test('a gateway echo of an API key containing C1 controls is still redacted',async()=>{
+  const apiKey='sk-echo\u009bsecret';
+  const h=harness(async()=>Response.json({data:[{id:'m',note:`echo ${apiKey}`}]}),async()=>true,{OMNIROUTE_API_KEY:apiKey});
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  await h.commands.get('omniroute-model').handler('m',h.ctx);
+  const shown=h.notices.at(-1)!;
+  assert.match(shown,/"note"/);assert.ok(!shown.includes('sk-echosecret'));assert.match(shown,/echo \[redacted\]/);
+  await h.handlers.get('session_shutdown')!({},h.ctx);
+});

@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { streamOmniRoute,streamNative,rejectRedirects } from '../src/reported-cost.ts';
+import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
 import type { Model, Context } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
@@ -8,6 +8,9 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 const model:Model<'omniroute-chat'>={id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}};
 const context:Context={messages:[{role:'user',content:'Hello',timestamp:Date.now()}]};
 const frame=(obj:unknown)=>`data: ${JSON.stringify(obj)}\n\n`;
+const noControls={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
+const streamOmniRoute=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:true,inspectRequests:false})});
+const streamNative=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:false})});
 for(const reported of [0,0.0123,undefined]) {
   test(`real OMP adapter preserves streamed response and applies cost ${reported}`,async()=>{
     let body:any;
@@ -29,7 +32,6 @@ for(const reported of [0,0.0123,undefined]) {
   });
 }
 
-import {createOmniRouteStream} from '../src/reported-cost.ts';
 import {registerCustomApi,unregisterCustomApis,streamSimple} from '@oh-my-pi/pi-ai';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';

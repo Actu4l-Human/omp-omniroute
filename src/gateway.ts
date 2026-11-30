@@ -36,7 +36,12 @@ export function gatewayUrl(config: Config, endpoint: GatewayEndpoint, suffix = '
   else if(endpoint==='usage'){base.pathname=path.slice(0,-3)+'/api/usage/om-usage';base.search='?format=json';}
   else if(endpoint==='meStatus')base.pathname=path+'/me/status';
   else if(endpoint==='meUsage'){base.pathname=path+'/me/usage';base.search=query??'';}
-  else if(endpoint==='sessions'){base.pathname=path+'/me/sessions'+suffix;base.search=query??'';}
+  else if(endpoint==='sessions'){
+    const expected=path+'/me/sessions'+suffix;base.pathname=expected;
+    // The URL setter resolves dot segments; any change means the id escaped /me/sessions.
+    if(base.pathname!==expected)throw new GatewayError('Invalid OmniRoute session id','config');
+    base.search=query??'';
+  }
   else throw new GatewayError('Unsupported OmniRoute endpoint','config');
   return base.toString();
 }
