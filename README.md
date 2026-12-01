@@ -4,7 +4,7 @@ Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` pro
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot (currently 19.4.0), not a frozen compatibility baseline. The gateway contract review covers **OmniRoute v3.8.54** (the latest stable release) and an inspected `release/v3.8.55` development line; 3.8.55 is not yet a tagged release. See [historical source revisions and verification limits](docs/compatibility.md).
 
-Package version: **1.6.0**. <!-- x-release-please-version -->
+Package version: **1.7.0**. <!-- x-release-please-version -->
 
 ## GitHub Packages
 
