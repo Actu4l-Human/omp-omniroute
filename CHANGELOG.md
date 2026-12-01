@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.7.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.6.0...v1.7.0) (2026-12-01)
+
+
+### Features
+
+* support OMP 19.3.0 and the OmniRoute release/v3.8.55 line ([#9](https://github.com/Actu4l-Human/omp-omniroute/issues/9)) ([bc29b37](https://github.com/Actu4l-Human/omp-omniroute/commit/bc29b374fdd10aae2aa64eb65968c65ba33943eb))
+* support OMP 19.4.0, real thinking-off, image budgets and speech/transcription/rerank models ([#12](https://github.com/Actu4l-Human/omp-omniroute/issues/12)) ([603ed7a](https://github.com/Actu4l-Human/omp-omniroute/commit/603ed7a80fd140f385c904da6e26270a9ed5144e))
+
+
+### Bug Fixes
+
+* remediate review findings in catalog alerts, sessions, doctor and usage ([#11](https://github.com/Actu4l-Human/omp-omniroute/issues/11)) ([e0ee534](https://github.com/Actu4l-Human/omp-omniroute/commit/e0ee534a3ed6fb946d1f62fdace6042f73844186))
+
 ## [1.6.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.5.0...v1.6.0) (2026-11-10)
 
 
