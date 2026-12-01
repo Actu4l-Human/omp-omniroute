@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-This TypeScript extension registers a self-hosted OmniRoute gateway as OMP provider `omniroute`. It supplies dynamic model discovery, chat/tool streaming, embedding/image model kinds, diagnostics, and optional usage reporting. It is not a gateway server or an OMP built-in provider; preserve gateway model IDs and avoid provider impersonation.
+This TypeScript extension registers a self-hosted OmniRoute gateway as OMP provider `omniroute`. It supplies dynamic model discovery, chat/tool streaming, embedding/image/speech/transcription/rerank model kinds, diagnostics, and optional usage reporting. It is not a gateway server or an OMP built-in provider; preserve gateway model IDs and avoid provider impersonation.
 
 ## Architecture & Data Flow
 
 - Root `index.ts` re-exports the default factory from `src/extension.ts`. Keep this single entry point and `package.json`'s `omp.extensions: ["./index.ts"]`; helpers are not independently loadable extensions.
 - `extension.ts` coordinates registration, commands, session events, and refreshes. Discovery loads validated overrides, fetches `/v1/models`, then calls `catalog.ts`'s `mapCatalog` to produce OMP models plus in-memory raw/mapping metadata. `changes.ts` compares successful catalogs for alerts.
-- Chat uses native `openai-completions` when interception features are off. Otherwise `reported-cost.ts` delegates through provider-owned `omniroute-chat`, using `telemetry.ts` for controls/inspection and `cost.ts` for reported accounting. Embeddings/images retain native `openai-embeddings`/`openai-images` APIs.
+- Chat uses native `openai-completions` when interception features are off. Otherwise `reported-cost.ts` delegates through provider-owned `omniroute-chat`, using `telemetry.ts` for controls/inspection and `cost.ts` for reported accounting. Embeddings, images, speech, transcription and rerank retain the native `openai-embeddings`/`openai-images`/`openai-speech`/`openai-transcriptions`/`openrouter-rerank` APIs.
 - Preserve the inner delegation guard in `reported-cost.ts`: OMP's outer dispatcher already owns the provider permit and dispatch callback. Acquiring them twice can deadlock at concurrency one. Keep the scoped adapter registered for cached custom-API rows.
 - `gateway.ts` implements bounded authenticated GETs and prefix-preserving URLs for `doctor.ts` and `usage.ts`. Usage is a sibling `/api/usage/om-usage` route, not under `/v1`; preserve friendly 403 handling for keys without `allowUsageCommand`.
 
@@ -71,7 +71,7 @@ Runtime installation needs `index.ts`, `package.json`, and `src/`, not extension
 ## Testing & QA
 
 - `test/*.test.ts`: `node:test` with `node:assert/strict`; injected fetch/lifecycle fixtures plus temporary-file override cases.
-- `test/*.integration.ts`: `bun:test`; real SDK streaming/cost/concurrency checks and authenticated loopback embedding/image calls.
+- `test/*.integration.ts`: `bun:test`; real SDK streaming/cost/concurrency checks, the thinking-off and image-budget registry check, and authenticated loopback embedding/image/speech/transcription/rerank calls.
 - `test/cli-smoke.ts`: real OMP CLI in a disposable profile, without extension-local dependencies. With an optional tarball path, extract and test the packaged extension instead of source copies. Preserve fresh-profile automatic discovery, explicit loading, both real read-tool round trips, controls/overrides, and outage fallback.
 
 For runtime changes, run unit tests and typecheck, then the affected integration/CLI paths. Keep fixtures credential-free, loopback-only, bounded by timeouts, and cleaned up in `finally`/teardown hooks. Assert consumer-visible behavior and failure boundaries; mock registration alone does not prove transport or agent-loop compatibility. Fixtures do not prove live availability, settled billing, or native usage UI rendering. For documentation-only changes, validate referenced commands, paths, and links without contacting the gateway.

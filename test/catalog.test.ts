@@ -52,6 +52,34 @@ test('selects embedding and image transports and excludes unsupported types', ()
   assert.deepEqual(models.map(x => [x.id,x.api,x.kind]), [['embed','openai-embeddings','embedding'],['image','openai-images','image']]);
   assert.equal(models[0].reasoning,false);
 });
+test('none effort tier enables real thinking-off without becoming a selectable effort', () => {
+  const caps=(effort_tiers:string[])=>({reasoning:true,tool_calling:true,effort_tiers});
+  const {models}=mapCatalog({data:[chat({id:'a',capabilities:caps(['none','low','high'])}),chat({id:'b',capabilities:caps(['none'])})]},config());
+  assert.deepEqual(models[0].thinking?.efforts,['low','high']);
+  assert.equal(models[0].compat?.reasoningDisableMode,'none-effort');
+  assert.equal(models[1].thinking,undefined);
+  assert.equal(models[1].compat?.supportsReasoningEffort,false);
+  assert.equal('reasoningDisableMode' in models[1].compat!,false);
+});
+test('image count budget applies only to vision chat rows, override before environment', () => {
+  const rows={data:[chat({id:'vision'}),chat({id:'text',input_modalities:['text'],capabilities:{reasoning:true,tool_calling:true,vision:false}}),chat({id:'img',type:'image'})]};
+  const budgeted=readConfig({...env,OMNIROUTE_IMAGE_COUNT_BUDGET:'40'});
+  const {models}=mapCatalog(rows,budgeted);
+  assert.equal(models[0].imageCountBudget,40);
+  assert.equal('imageCountBudget' in models[1],false);
+  assert.equal('imageCountBudget' in models[2],false);
+  assert.equal(mapCatalog(rows,budgeted,{vision:{image_count_budget:90}}).models[0].imageCountBudget,90);
+  assert.equal('imageCountBudget' in mapCatalog(rows,config()).models[0],false);
+  assert.equal('imageCountBudget' in mapCatalog({data:[chat({id:'vision',image_count_budget:7})]},config()).models[0],false);
+  for(const bad of ['0','2001','1.5','abc']) assert.throws(()=>readConfig({...env,OMNIROUTE_IMAGE_COUNT_BUDGET:bad}),/IMAGE_COUNT_BUDGET/);
+});
+test('registers speech, transcription and rerank rows; ambiguous audio stays rejected', () => {
+  const result=mapCatalog({data:[{id:'tts',type:'audio',subtype:'speech'},{id:'stt',type:'audio',subtype:'transcription',input_modalities:['audio']},{id:'rr',type:'rerank'},{id:'both',type:'audio'}]},config());
+  assert.deepEqual(result.models.map(x=>[x.id,x.api,x.kind]),[['tts','openai-speech','tts'],['stt','openai-transcriptions','stt'],['rr','openrouter-rerank','rerank']]);
+  assert.deepEqual([...result.rejections],[['both',['unsupported-type']]]);
+  assert.deepEqual(result.diagnostics.fallbacks,{chat:{contextWindow:0,maxTokens:0},embedding:{contextWindow:0,maxTokens:0},image:{contextWindow:0,maxTokens:0}});
+  for(const model of result.models){assert.deepEqual(model.input,['text']);assert.deepEqual(result.metadata.get(model.id)?.defaultsUsed,[]);}
+});
 test('preserves explicit empty effort tiers and false capabilities', () => {
   const {models,metadata} = mapCatalog({data:[chat({capabilities:{reasoning:true,tool_calling:false,vision:false,effort_tiers:[]}, input_modalities:['text']})]},config());
   assert.equal(models.length,0);

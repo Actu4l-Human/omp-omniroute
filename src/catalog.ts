@@ -20,6 +20,7 @@ export interface Config {
   bypassMemory: boolean;
   noLog: boolean;
   overridesFile?: string;
+  imageCountBudget?: number;
 }
 export interface ModelMetadata {
   raw: Record<string, unknown>;
@@ -29,8 +30,10 @@ export interface ModelMetadata {
   missingPriceFields: string[];
   defaultsUsed: string[];
 }
-// The current OMP runtime accepts supportsTools; its public extension type omits it.
-export type OmniRouteModel = ProviderModelConfig & {supportsTools?: boolean};
+// The current OMP runtime accepts supportsTools and imageCountBudget; its public extension type omits them.
+export type OmniRouteModel = ProviderModelConfig & {supportsTools?: boolean; imageCountBudget?: number};
+type ModelKind = 'chat' | 'embedding' | 'image' | 'tts' | 'stt' | 'rerank';
+const API_BY_KIND = {embedding: 'openai-embeddings', image: 'openai-images', tts: 'openai-speech', stt: 'openai-transcriptions', rerank: 'openrouter-rerank'} as const;
 export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' | 'unsupported-type' | 'tools-required' | 'unsupported-input';
 export interface Catalog {
   models: OmniRouteModel[];
@@ -85,6 +88,7 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     bypassMemory: booleanSetting('OMNIROUTE_BYPASS_MEMORY', env.OMNIROUTE_BYPASS_MEMORY, false),
     noLog: booleanSetting('OMNIROUTE_NO_LOG', env.OMNIROUTE_NO_LOG, false),
     ...(env.OMNIROUTE_OVERRIDES_FILE?{overridesFile:env.OMNIROUTE_OVERRIDES_FILE}:{}),
+    ...(env.OMNIROUTE_IMAGE_COUNT_BUDGET?{imageCountBudget:interval('OMNIROUTE_IMAGE_COUNT_BUDGET',env.OMNIROUTE_IMAGE_COUNT_BUDGET,0,1,2000)}:{}),
   };
 }
 export function usesChatAdapter(config:Config):boolean {
@@ -146,19 +150,24 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     if (include.length > 0 && !include.some(pattern => pattern.test(id))) { reject('include', id); continue; }
     if (exclude.some(pattern => pattern.test(id))) { reject('exclude', id); continue; }
     const type = typeof row.type === 'string' ? row.type.toLowerCase() : 'chat';
-    const kind = type === 'embedding' ? 'embedding' : type === 'image' ? 'image' : type === 'chat' || type === 'text' || type === 'completion' ? 'chat' : undefined;
+    const subtype = typeof row.subtype === 'string' ? row.subtype.toLowerCase() : undefined;
+    const kind: ModelKind | undefined = type === 'embedding' ? 'embedding' : type === 'image' ? 'image' : type === 'rerank' ? 'rerank'
+      : type === 'audio' ? (subtype === 'speech' ? 'tts' : subtype === 'transcription' ? 'stt' : undefined)
+      : type === 'chat' || type === 'text' || type === 'completion' ? 'chat' : undefined;
     if (!kind) { reject('unsupported-type', id); continue; }
+    const specialty = kind === 'tts' || kind === 'stt' || kind === 'rerank';
     const caps = record(row.capabilities) ?? {};
     const tools = typeof caps.tool_calling === 'boolean' ? caps.tool_calling : null;
     if (kind === 'chat' && config.requireTools && tools === false) { reject('tools-required', id); continue; }
     const tiers = Array.isArray(caps.effort_tiers) ? caps.effort_tiers : Array.isArray(row.effort_tiers) ? row.effort_tiers : [];
     const efforts = EFFORTS.filter(e => tiers.includes(e)) as Effort[];
+    const acceptsNone = tiers.includes('none');
     const overrideCaps=applied?.capabilities;
     const explicitReasoning = [overrideCaps?.reasoning,overrideCaps?.thinking,overrideCaps?.supportsThinking,caps.reasoning, caps.thinking, caps.supportsThinking].find(x => typeof x === 'boolean');
     const reasoning = kind === 'chat' && (explicitReasoning === true || (explicitReasoning === undefined && efforts.length > 0));
     const modalities = Array.isArray(row.input_modalities) ? row.input_modalities : undefined;
-    const input: ('text'|'image')[] = modalities ? ['text','image'].filter(x => modalities.includes(x)) as ('text'|'image')[] : caps.vision === true ? ['text','image'] : ['text'];
-    if (!applied?.input_modalities && overrideCaps?.vision!==undefined) {
+    const input: ('text'|'image')[] = specialty ? ['text'] : modalities ? ['text','image'].filter(x => modalities.includes(x)) as ('text'|'image')[] : caps.vision === true ? ['text','image'] : ['text'];
+    if (!specialty && !applied?.input_modalities && overrideCaps?.vision!==undefined) {
       if (overrideCaps.vision && !input.includes('image'))input.push('image');
       if (!overrideCaps.vision && input.includes('image'))input.splice(input.indexOf('image'),1);
     }
@@ -175,22 +184,37 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       variable && applied?.pricingStatus!=='estimated' ? 'variable' : rates.input===undefined || rates.output===undefined ? 'unknown' : 'estimated';
     const unpriced=pricingStatus!=='estimated';
     const defaultsUsed: string[] = [];
-    const contextWindow = positiveInt(row.context_length) ?? (defaultsUsed.push('context_length=8192'), diagnostics.fallbacks[kind].contextWindow++, 8192);
-    const maxTokens = Math.min(positiveInt(row.max_output_tokens) ?? (defaultsUsed.push('max_output_tokens=2048'), diagnostics.fallbacks[kind].maxTokens++, 2048), contextWindow);
+    // Token limits do not apply to speech, transcription or rerank rows: use placeholders without reporting fallbacks.
+    const tracked = kind === 'chat' || kind === 'embedding' || kind === 'image' ? kind : undefined;
+    let contextWindow = positiveInt(row.context_length);
+    if (contextWindow === undefined) {
+      contextWindow = 8192;
+      if (tracked) { defaultsUsed.push('context_length=8192'); diagnostics.fallbacks[tracked].contextWindow++; }
+    }
+    let outputLimit = positiveInt(row.max_output_tokens);
+    if (outputLimit === undefined) {
+      outputLimit = 2048;
+      if (tracked) { defaultsUsed.push('max_output_tokens=2048'); diagnostics.fallbacks[tracked].maxTokens++; }
+    }
+    const maxTokens = Math.min(outputLimit, contextWindow);
+    // Read the budget from the reviewed override, never from an unreviewed gateway field of the same name.
+    const imageCountBudget = kind === 'chat' && input.includes('image') ? applied?.image_count_budget ?? config.imageCountBudget : undefined;
     const cleanedName = typeof row.name === 'string' ? row.name.replace(/[\x00-\x1f\x7f-\x9f]/g,'').slice(0,240) : '';
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]`;
     models.push({
-      id, name, api: kind === 'embedding' ? 'openai-embeddings' : kind === 'image' ? 'openai-images' : usesChatAdapter(config) ? 'omniroute-chat' : 'openai-completions', kind,
+      id, name, api: kind === 'chat' ? usesChatAdapter(config) ? 'omniroute-chat' : 'openai-completions' : API_BY_KIND[kind], kind,
       reasoning,
       ...(kind === 'chat' && tools !== null ? {supportsTools:tools} : {}),
       ...(reasoning && efforts.length > 0 ? {thinking: {mode:'effort' as const, efforts}} : {}),
       input, contextWindow, maxTokens,
+      ...(imageCountBudget !== undefined ? {imageCountBudget} : {}),
       // OMP requires numeric costs. Zero for unknown fields is a schema placeholder,
       // NEVER an assertion that the route is free. Variable routes are all placeholders.
       cost: { input: unpriced ? 0 : rates.input ?? 0, output: unpriced ? 0 : rates.output ?? 0,
         cacheRead: unpriced ? 0 : rates.cacheRead ?? 0, cacheWrite: unpriced ? 0 : rates.cacheWrite ?? 0 },
       ...(kind === 'chat' ? {compat: {supportsReasoningEffort: reasoning && efforts.length > 0,
+        ...(reasoning && efforts.length > 0 && acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {}),
         trustExplicitThinkingOnly:true, supportsUsageInStreaming:true}} : {}),
     });
     metadata.set(id, {raw:structuredClone(original!),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,missingPriceFields,defaultsUsed});

@@ -6,6 +6,7 @@ export interface ModelOverride {
   api?: 'openai-completions' | 'openai-embeddings' | 'openai-images';
   context_length?: number;
   max_output_tokens?: number;
+  image_count_budget?: number;
   capabilities?: { reasoning?: boolean; thinking?: boolean; supportsThinking?: boolean; vision?: boolean; tool_calling?: boolean; effort_tiers?: string[] };
   input_modalities?: string[];
   pricing?: {input?: number; output?: number; cached?: number; cache_creation?: number};
@@ -25,7 +26,7 @@ export function auditOverrides(overrides:ModelOverrides,ids:Iterable<string>):Ov
 }
 const MAX_BYTES=256*1024;
 const forbidden=new Set(['__proto__','prototype','constructor']);
-const fields=new Set(['name','type','api','context_length','max_output_tokens','capabilities','input_modalities','pricing','pricingStatus']);
+const fields=new Set(['name','type','api','context_length','max_output_tokens','image_count_budget','capabilities','input_modalities','pricing','pricingStatus']);
 const apis={'openai-completions':'chat','openai-embeddings':'embedding','openai-images':'image'} as const;
 class OverrideError extends Error {}
 function fail():never {throw new OverrideError('Invalid model overrides in OMNIROUTE_OVERRIDES_FILE: unsupported field or value; use only supported override fields and values.');}
@@ -51,9 +52,10 @@ function validate(value:unknown):ModelOverrides {
       if(key==='api') choices(v,Object.keys(apis));
       if(key==='pricingStatus') choices(v,['estimated','unknown','variable']);
       if(['context_length','max_output_tokens'].includes(key)&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<=0)) fail();
+      if(key==='image_count_budget'&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<1||v>2000)) fail();
       if(key==='input_modalities') strings(v,['text','image']);
       if(key==='capabilities') for(const [cap,c] of Object.entries(record(v))) {
-        if(cap==='effort_tiers') strings(c,['minimal','low','medium','high','xhigh','max']);
+        if(cap==='effort_tiers') strings(c,['none','minimal','low','medium','high','xhigh','max']);
         else if(!['reasoning','thinking','supportsThinking','vision','tool_calling'].includes(cap)||typeof c!=='boolean') fail();
       }
       if(key==='pricing') for(const [rate,n] of Object.entries(record(v))) {

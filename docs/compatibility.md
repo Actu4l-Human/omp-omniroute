@@ -320,3 +320,45 @@ Reviewed `Actu4l-Human/OMP-OmniRoute-Provider` at `7e644cb5deccf90f63b7325c5e2a7
 | Admin runtime, contracts, provenance, marketplace metadata, sandbox CI, brand assets | Not applicable; assets are not MIT |
 
 Everything adopted is re-implemented from the idea; no sibling source text was copied, so no MIT notice is required.
+
+## SDK 19.4.0 migration and integration improvements (2026-11-30)
+
+Both SDK development pins moved from 19.3.0 to the npm `latest`, **19.4.0** (OMP tag `v19.4.0`, commit [`b28a3d938dfc2dc51a94c4e068e7f5041f77379a`](https://github.com/can1357/oh-my-pi/tree/b28a3d938dfc2dc51a94c4e068e7f5041f77379a)); `engines.bun >=1.4.4` is still satisfied by the Bun 1.4.4 pin. `omp.compatibility.tested` now lists 19.3.0 and 19.4.0. Scheduled CI on `main` had already passed typecheck, unit tests, SDK integrations and the packed CLI smoke against 19.4.0 in its `sdk:latest` lanes; only `sdk-policy` failed, on the stale pin, so no runtime source change was needed for the migration itself. Gateway references: stable v3.8.54 is `1c880c5c95b3f0240d5e4c6c8f0947ec46b5d25e`; the development tip read is `90d1950b8e974891e8937ab0ed10b9f4e05a3947`.
+
+| Surface the extension uses | 19.3.0 → 19.4.0 |
+| --- | --- |
+| `ProviderConfig`, `ProviderModelConfig`, `registerProvider`, `registerCommand`, `on`, `setModel` | Unchanged. `extensions/types.ts` only moved the `ToolResultEvent` types to `shared-events.ts` (re-exported) and factored `SessionControlContext` out of `ExtensionCommandContext` |
+| `ctx.models.current()`, managed timers | `extensions/model-api.ts` identical |
+| `refreshDiscoverableProviders`, `find` | Unchanged. Discovery now passes an abort signal into the model-cache write, so a timed-out pass no longer overwrites the cached roster; `fetchDynamicModels(apiKey)` is unchanged and receives no signal |
+| `streamSimple`, `SimpleStreamOptions`, event stream | Unchanged; `types.ts` only adds `messageImageBlocks` |
+| Custom-API dispatch | Still passes `waitForTerminalDrain` and owns the permit and `beforeDispatch`; the inner delegation guard stays correct |
+| `onResponse`, `onSseEvent`, `onDiscardedAttempt` | Same payloads; the SSE observer moved into `openAIRawSseObserver` with identical behavior |
+| Native reported cost | Still only `openrouter` and `cline-pass` |
+| Usage types, `embed`, `generateImage`, speech, transcription, rerank modules | Identical between the tags |
+| Host `x-session-id` | `inference-headers.ts` identical |
+| CLI `--no-tools` with `-e` | Still a usage error; `--tools=` stays valid |
+| 19.4.0 breaking changes | Jinja-style prompt templates and `task.maxRecursionDepth` default 1 do not touch this extension |
+
+These comparisons were read from source at both tags, not exercised beyond the checks below.
+
+Behavior added in the same change, each checked against source:
+
+- **Thinking "Off".** OmniRoute's effort vocabulary is `none|low|medium|high|xhigh|max` (stable v3.8.54 and the `release/v3.8.55` line). The mapper used to drop `none`, so OMP resolved its lowest-effort disable mode and a session with thinking off still sent `reasoning_effort: "low"`. A `none` tier now sets `reasoningDisableMode: 'none-effort'` on reasoning rows that also have an effort, so OMP sends `reasoning_effort: "none"`. `none` is never offered as a selectable effort, is accepted in override `effort_tiers`, and a change in it is reported by `/omniroute-changes` as a capability change.
+- **Image limit.** OMP's image limit is rule data keyed by provider; `omniroute` has none, so every model gets the fallback of 5 images per request. A row field `imageCountBudget` overrides it and is copied through extension rows, although the public `ProviderModelConfig` type omits it. It is set from the exact-ID override `image_count_budget`, then `OMNIROUTE_IMAGE_COUNT_BUDGET` (integers 1 to 2000; 2000 is the highest budget seen in OMP's catalog rules, which were sampled, not read exhaustively), only for chat rows that accept images. It is local configuration and is deliberately not part of catalog-change detection.
+- **Speech, transcription and rerank rows.** `type: "audio"` with `subtype: "speech"` maps to kind `tts` (`openai-speech`), `subtype: "transcription"` to `stt` (`openai-transcriptions`), and `type: "rerank"` to `rerank` (`openrouter-rerank`). OMP's request shapes were matched against the gateway's `/v1/audio/speech`, `/v1/audio/transcriptions` and `/v1/rerank` contracts. An `audio` row with another or no subtype stays rejected as `unsupported-type`.
+
+Observed locally on Windows x64 with Node 26.13.0, host npm **12.2.3** (CI and `development.md` use 12.2.2), package-local Bun 1.4.4 and TypeScript 7.0.2, in a `git worktree` checkout on `D:` after `ovnfs new` was abandoned: `npm install` on the `O:` mount failed with `ENOTEMPTY` while removing `node_modules/@oh-my-pi/pi-utils/src`, and the same install succeeded on `D:`.
+
+| Local check (after the last edit) | Observed outcome |
+| --- | --- |
+| `npm.cmd ci` | Installed 68 packages |
+| `npm.cmd ls @oh-my-pi/pi-ai @oh-my-pi/pi-coding-agent` | Both 19.4.0, transitives deduped; every `@oh-my-pi/*` lock entry reads 19.4.0 and `yaml` 2.9.1 is present |
+| `npm.cmd test` | 141 passed, 0 failed |
+| `npm.cmd run typecheck` | Passed |
+| `npm.cmd run test:integration` | 19 passed, 0 failed; 110 expect calls. Includes, for both `omniroute-chat` and `openai-completions` rows built by the real extension in a real `ModelRegistry`, `reasoning_effort` equal to `"none"` for the row advertising a `none` tier and `"low"` for the row that does not, and `imageCountBudget` 40 on the vision row and absent on the text row; plus loopback speech, transcription and rerank transports |
+| `npm.cmd pack --ignore-scripts --pack-destination dist`, then `npm.cmd run test:cli -- dist/<tarball>` | Passed ("CLI smoke test passed") |
+| Same tarball with `OMNIROUTE_SMOKE_CLI=omp` (installed `omp/19.4.0`) | Passed |
+
+Dependency facts re-read from the new lock: Puppeteer 25.18.1, Chromium BiDi 157.0.8090-0, Zod 4.6.7, `yaml` 2.9.1 (new in 19.4.0's coding agent). The lock holds 103 development packages (MIT 56, Apache-2.0 39, ISC 6, BSD-3-Clause 1, MPL-2.0 1); the one additional package is ISC, so no new license class appears.
+
+Limits, not verified: no live gateway request was made; whether a given upstream honors `reasoning_effort: "none"` rests on the row's own advertised tier; the `tts` tool and dictation were not driven through OMP's interface, only their transports; per-upstream speech formats and voices were not checked; rerank has no consumer inside OMP's agent (2,197 coding-agent source files and the memory package were searched), so it is served only by pi-ai's `rerank()` and `omp auth-gateway`; `/schedule … reset` behavior was read from source; the hosted CI lanes (`title`, `sdk-policy`, five `Verify` lanes, `Host binary smoke`) are reported from the pull request, not run locally.
