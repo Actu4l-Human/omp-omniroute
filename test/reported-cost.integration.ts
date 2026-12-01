@@ -219,3 +219,60 @@ test('real owner registry retains sanitized names and skips unchanged authentica
     await rm(root,{recursive:true,force:true});
   }
 },10000);
+
+for(const inspect of ['true','false'] as const) {
+test(`thinking off sends reasoning_effort none only for rows advertising a none tier, and the image budget reaches the host row (inspection ${inspect})`,async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-thinking-off-'));
+  let auth:AuthStorage|undefined;let registry:ModelRegistry|undefined;
+  const handlers=new Map<string,Function>();
+  const sourceId=`omniroute-thinking-off-${inspect}`;
+  const rows=[
+    {id:'with-none',context_length:8192,max_output_tokens:1024,input_modalities:['text','image'],capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high']},pricing:{input:1,output:2}},
+    {id:'without-none',context_length:8192,max_output_tokens:1024,input_modalities:['text'],capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','high']},pricing:{input:1,output:2}},
+  ];
+  const ctx:Record<string,unknown>={models:{current:()=>undefined},isIdle:()=>true,hasUI:false,ui:{notify:()=>{}},setInterval:()=>1,clearTimer:()=>{}};
+  // The host copies imageCountBudget onto the row it runs; its public Model type omits the field.
+  const budgetOf=(model:object|undefined)=>model&&'imageCountBudget' in model&&typeof model.imageCountBudget==='number'?model.imageCountBudget:undefined;
+  try {
+    auth=await AuthStorage.create(join(root,'auth.db'));
+    registry=new ModelRegistry(auth,join(root,'models.yml'),{
+      ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
+      fetch:async()=>{throw new Error('Unexpected registry network request');},
+    });
+    ctx.modelRegistry=registry;
+    const pi={
+      on:(name:string,handler:Function)=>handlers.set(name,handler),
+      registerCommand:()=>{},
+      registerProvider:(name:string,config:ProviderConfig)=>registry!.registerProvider(name,{...config,apiKey:'fixture-key'},sourceId),
+      setModel:async()=>true,
+    };
+    await installOmniRoute(pi as unknown as ExtensionAPI,{
+      OMNIROUTE_BASE_URL:'https://router.example/v1',OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_INSPECT_REQUESTS:inspect,OMNIROUTE_IMAGE_COUNT_BUDGET:'40',
+    },async()=>Response.json({data:rows}));
+    await handlers.get('session_start')!({},ctx);
+    const bodies:Record<string,Record<string,unknown>>={};
+    for(const row of rows) {
+      const hostModel=registry.find('omniroute',row.id);
+      expect(hostModel?.api).toBe(inspect==='true'?'omniroute-chat':'openai-completions');
+      const events=streamSimple(hostModel!,context,{
+        apiKey:'fixture-key',disableReasoning:true,signal:AbortSignal.timeout(1500),
+        fetch:async(_url,init)=>{
+          bodies[row.id]=JSON.parse(String(init?.body));
+          return new Response(frame({id:'r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:null}]})+
+            frame({id:'r',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'stop'}]})+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+        },
+      });
+      for await(const _ of events){}
+      expect((await events.result()).stopReason).toBe('stop');
+    }
+    expect(bodies['with-none'].reasoning_effort).toBe('none');
+    expect(bodies['without-none'].reasoning_effort).toBe('low');
+    expect(budgetOf(registry.find('omniroute','with-none'))).toBe(40);
+    expect(budgetOf(registry.find('omniroute','without-none'))).toBeUndefined();
+  } finally {
+    await handlers.get('session_shutdown')?.({},ctx);
+    registry?.unregisterProvider('omniroute');unregisterCustomApis(sourceId);auth?.close();
+    await rm(root,{recursive:true,force:true});
+  }
+},10000);
+}

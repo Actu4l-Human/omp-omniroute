@@ -27,6 +27,11 @@ test('ignores ordering of semantic sets and reports meaningful capability change
   b.metadata.get('a')!.tools=false;
   assert.deepEqual(diffCatalog(a,b)?.changed[0]?.categories,['capabilities']);
 });
+test('a none effort tier appearing or disappearing is a capability change',()=>{
+  const caps=(tiers:string[])=>({capabilities:{reasoning:true,effort_tiers:tiers}});
+  const diff=diffCatalog(catalog([row('a',caps(['low','high']))]),catalog([row('a',caps(['none','low','high']))]));
+  assert.deepEqual(diff?.changed[0]?.categories,['capabilities']);
+});
 test('local transport controls do not read as catalog changes',()=>{
   const rows=[row('a')];
   assert.equal(diffCatalog(mapCatalog({data:rows},config),mapCatalog({data:rows},{...config,inspectRequests:false})),undefined);

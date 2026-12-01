@@ -26,10 +26,15 @@ test('merges exact existing rows only, preserves originals and false/zero values
   });
 });
 test('rejects invalid fields, identifiers, nested values and prototype pollution',async()=>{
-  const invalid=[{'x':{endpoint:'https://evil'}},{'x':{id:'other'}},{'x':{api:'arbitrary'}},{'x':{type:'audio'}},{'x':{context_length:0}},{'x':{max_output_tokens:1.1}},{'x':{pricing:{input:-1}}},{'x':{pricing:{input:'1'}}},{'x':{pricing:{input:Infinity}}},{'x':{capabilities:{vision:'yes'}}},{'x':{capabilities:{effort_tiers:['extreme']}}},{'x':{input_modalities:['binary']}},{'x':{pricingStatus:'free'}},{'x':{capabilities:{headers:{}}}},{'':{}},{'x':{name:'a\u009bb'}},{'a\u009bb':{}},[]];
+  const invalid=[{'x':{endpoint:'https://evil'}},{'x':{id:'other'}},{'x':{api:'arbitrary'}},{'x':{type:'audio'}},{'x':{context_length:0}},{'x':{max_output_tokens:1.1}},{'x':{image_count_budget:0}},{'x':{image_count_budget:2001}},{'x':{image_count_budget:1.5}},{'x':{pricing:{input:-1}}},{'x':{pricing:{input:'1'}}},{'x':{pricing:{input:Infinity}}},{'x':{capabilities:{vision:'yes'}}},{'x':{capabilities:{effort_tiers:['extreme']}}},{'x':{input_modalities:['binary']}},{'x':{pricingStatus:'free'}},{'x':{capabilities:{headers:{}}}},{'':{}},{'x':{name:'a\u009bb'}},{'a\u009bb':{}},[]];
   for(const value of invalid) await withFile(JSON.stringify(value),async path=>{await assert.rejects(loadOverrides(path),/override/i);});
   for(const contents of ['{"__proto__":{}}','{"x":{"capabilities":{"constructor":true}}}','{"x":{"pricing":{"__proto__":0}}}'])
     await withFile(contents,async path=>{await assert.rejects(loadOverrides(path),/override/i);});
+});
+test('accepts none effort tiers and a bounded image budget',async()=>{
+  await withFile('{"x":{"capabilities":{"effort_tiers":["none","low"]},"image_count_budget":90}}',async path=>{
+    assert.deepEqual(await loadOverrides(path),{x:{capabilities:{effort_tiers:['none','low']},image_count_budget:90}});
+  });
 });
 test('rejects oversized files and malformed JSON',async()=>{
   for(const contents of ['{broken',' '.repeat(262145)]) await withFile(contents,async path=>{await assert.rejects(loadOverrides(path),/override/i);});

@@ -27,7 +27,7 @@ src/
 test/
   *.test.ts                 Node unit/lifecycle fixtures
   reported-cost.integration.ts  Real SDK chat-adapter cases
-  specialty.integration.ts  Real SDK embedding/image HTTP loopback cases
+  specialty.integration.ts  Real SDK embedding/image/speech/transcription/rerank HTTP loopback cases
   cli-smoke.ts              Actual OMP CLI in a disposable profile
   run-bun.ts                Node launcher isolating Bun before startup
 docs/                       Configuration, compatibility, and this guide
@@ -43,7 +43,7 @@ Root `index.ts` only re-exports the default factory from `src/extension.ts`. Kee
 
 Development requires **Node 24.15+ (24.x) or Node 26+**, npm **12.2.2**, and the package-local **Bun 1.4.4**. The extension's runtime declaration remains Node >=24; the stricter development prerequisite comes from [npm 12.2.2's engine range](https://registry.npmjs.org/npm/12.2.2). TypeScript is pinned to **7.0.2**. Both OMP SDK development dependencies must track the published stable npm `latest` dist-tags, including major/breaking releases. Their exact pins and lockfile record the validated snapshot; they are not a frozen compatibility policy. Migrate to changed public APIs rather than downgrading or adding compatibility shims. Update Bun and its version-specific installer approval only if the SDK engine requirements demand it. Do not use an older globally installed Bun or change the user's host installation/profile.
 
-The development lockfile resolves OMP SDK 19.3.0's own Puppeteer 25.18.1, whose supported Chromium BiDi **157.0.8090-0** dependency accepts Zod 4 (patched **Zod 4.6.7** resolved). The former SDK-scoped Puppeteer override was removed with the 18.18.6 pin because it could not match another SDK version. Do not add an override that forces a Zod major into a consumer declaring another. npm ignores dependency-owned overrides when users install this extension, and runtime dependencies are supplied by their host, so this does not repair or modify an installed OMP host.
+The development lockfile resolves OMP SDK 19.4.0's own Puppeteer 25.18.1, whose supported Chromium BiDi **157.0.8090-0** dependency accepts Zod 4 (patched **Zod 4.6.7** resolved). The former SDK-scoped Puppeteer override was removed with the 18.18.6 pin because it could not match another SDK version. Do not add an override that forces a Zod major into a consumer declaring another. npm ignores dependency-owned overrides when users install this extension, and runtime dependencies are supplied by their host, so this does not repair or modify an installed OMP host.
 
 From the repository root on Windows:
 
@@ -143,7 +143,7 @@ A live inference run needs separate authorization for the model and scope. Never
 ## Refreshing the upstream contract review
 
 1. Record published OMP package versions and engine requirements separately from the exact source commit inspected. Record OmniRoute's stable release separately from its development branch/ref; do not call a development branch a release.
-2. Inspect provider registration, async factories, loading precedence, dynamic discovery/refresh, model kinds/APIs, usage hooks, tool schema, and custom-stream concurrency ownership. Check chat cost handling and exported embedding/image interfaces.
+2. Inspect provider registration, async factories, loading precedence, dynamic discovery/refresh, model kinds/APIs, usage hooks, tool schema, and custom-stream concurrency ownership. Check chat cost handling and exported embedding/image/speech/transcription/rerank interfaces.
 3. Inspect OmniRoute catalog pagination/defaults, metadata/capabilities, pricing units, Bearer authentication, health states, optional usage permission, SSE cost, and request-control headers. Compare stable and development files where claims rely on both.
 4. Reproduce a suspected incompatibility with a source-shaped fixture. Keep schema identity separate from deployment version, retain path-prefix derivation, and avoid inferred alias rules or provider impersonation.
 5. Run the pinned checks above, including the actual CLI and HTTP transports. Any approved live checks must be labeled separately from fixture results.
