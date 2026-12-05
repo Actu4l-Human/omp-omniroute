@@ -57,6 +57,20 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
   } as const;
   let timer: ReturnType<ExtensionContext['setInterval']>|undefined;
   let timerContext: ExtensionContext|undefined;
+  let nativeHook:ProviderConfig['stream'];
+  let hookInstalled=false;
+  const installNativeHook=(ctx:ExtensionContext)=>{
+    if(hookInstalled || !nativeHook || !ctx.isIdle())return;
+    const models=ctx.modelRegistry.getProviderModels(PROVIDER);
+    const selected=ctx.models.current();
+    // OMP maps options before calling a provider hook. Cached custom APIs
+    // must remain on their registered adapter until the live registry and the
+    // active selection no longer depend on it.
+    if(models.length===0 || models.some(model=>model.api==='omniroute-chat') ||
+      selected?.provider===PROVIDER && selected.api==='omniroute-chat')return;
+    pi.registerProvider(PROVIDER,{stream:nativeHook});
+    hookInstalled=true;
+  };
   const registration: ProviderConfig={
     baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl),
     // Always retain this scoped adapter so older cached custom-API rows remain runnable.
@@ -66,7 +80,7 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
       try {
         // Intentionally do not store the key or put auth on individual catalog rows.
         const overrides=await loadOverrides(config.overridesFile);
-        const next=mapCatalog(await fetchCatalog(config,key,fetchImpl),config,overrides);
+        const next=mapCatalog(await fetchCatalog(config,key,fetchImpl),config,overrides,!!nativeHook);
         catalog=next;lastSuccess=Date.now();lastError=undefined;lastFailure=undefined;
         return next.models;
       } catch (error) {
@@ -78,9 +92,17 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
   };
   if (adapter) registration.streamSimple=adapter;
   else {
+    // The Node lifecycle fixtures inject an adapter and cannot load OMP's Bun SDK.
     const {createOmniRouteStream}=await import('./reported-cost.ts');
-    registration.streamSimple=createOmniRouteStream({getSettings:()=>config,getPricingStatus:id=>catalog.metadata.get(id)?.pricingStatus,
-      getSessionId:()=>sessionId,getSecrets:()=>env.OMNIROUTE_API_KEY?[env.OMNIROUTE_API_KEY]:[],onRequest:record=>{lastRequest=record;}});
+    const {VERSION}=await import('@oh-my-pi/pi-coding-agent');
+    const [major,minor,patch]=VERSION.split('.').map(Number);
+    const nativeChat=major>19 || major===19 && (minor>4 || minor===4 && patch>=4);
+    const stream=createOmniRouteStream({getSettings:()=>config,getPricingStatus:id=>catalog.metadata.get(id)?.pricingStatus,
+      getSessionId:()=>sessionId,getSecrets:()=>env.OMNIROUTE_API_KEY?[env.OMNIROUTE_API_KEY]:[],onRequest:record=>{lastRequest=record;}},
+      // Only load the host's native adapters on versions with the tier controls.
+      nativeChat?await import('@oh-my-pi/pi-ai/providers/register-builtins'):undefined);
+    registration.streamSimple=stream;
+    nativeHook=stream.native;
   }
   pi.registerProvider(PROVIDER,registration);
 
@@ -145,6 +167,7 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
     if(latest?.provider!==PROVIDER || latest.id!==id){updateStatus(ctx);return;}
     if(state)setModelUpdate(ctx,id,state);
     else {modelUpdate=undefined;updateStatus(ctx);}
+    if(!state)installNativeHook(ctx);
   }
   async function refresh(ctx: ExtensionContext): Promise<void> {
     const generation=sessionGeneration;
@@ -164,6 +187,7 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
         clearIdleRebind();
         const selected=ctx.models.current();
         if(!lastError && selected?.provider===PROVIDER)await rebindSelected(ctx,selected.id,generation);
+        if(generation===sessionGeneration)installNativeHook(ctx);
       } catch(error) {lastError=error instanceof Error?error.message:'OmniRoute refresh failed';lastFailure=classifyGatewayError(error);}
       if(generation!==sessionGeneration)return;
       if(lastError){clearIdleRebind();modelUpdate=undefined;}

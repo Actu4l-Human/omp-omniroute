@@ -90,3 +90,116 @@ test('the gateway keepalive chunk never names the response model or request',()=
   const r=o.finish({stopReason:'stop',usage:{}},1);
   assert.deepEqual([r.responseModel,r.requestId],['served-model','real-1']);
 });
+test('requested and served tiers are distinct observations from the sent payload and the stream',()=>{
+  const o=createRequestObserver('cx/gpt','variable',0);
+  o.payload({model:'cx/gpt',messages:[{role:'user',content:'PRIVATE PROMPT'}],service_tier:'priority'});
+  o.response({status:200,headers:{}});
+  o.sse(JSON.stringify({id:'r1',object:'chat.completion.chunk',choices:[{index:0,delta:{content:'PRIVATE REPLY'},finish_reason:'stop'}],service_tier:'flex'}),'chat.completion.chunk');
+  const r=o.finish({stopReason:'stop',serviceTier:'priority'},10);
+  assert.equal(r.requestedTier,'priority');assert.equal(r.servedTier,'flex');
+  assert.ok(!JSON.stringify(r).includes('PRIVATE'));
+});
+test('requested tier distinguishes an omitted field from an unrecognized one and is absent until a payload is observed',()=>{
+  const omitted=createRequestObserver('m','unknown',0);
+  omitted.payload({model:'m',messages:[]});omitted.response({status:200,headers:{}});omitted.sse('{"id":"r","service_tier":"default"}');
+  const o=omitted.finish({},10);
+  assert.equal(o.requestedTier,'not-requested');assert.equal(o.servedTier,'default');
+  const blind=createRequestObserver('m','unknown',0);
+  blind.response({status:200,headers:{}});blind.sse('{"id":"r","service_tier":"default"}');
+  const b=blind.finish({},10);
+  assert.ok(!('requestedTier' in b));assert.equal(b.servedTier,'default');
+  const cases:[string,unknown,string][]=[
+    ['undefined is dropped by JSON',{service_tier:undefined},'not-requested'],['null is kept by JSON, so it was sent',{service_tier:null},'other'],['undefined speed',{speed:undefined},'not-requested'],
+    ['claude speed stays literal',{speed:'fast'},'fast'],['the tier field wins',{service_tier:'flex',speed:'fast'},'flex'],
+    ['unknown speed',{speed:'turbo'},'other'],['standard is not an openai tier',{service_tier:'standard'},'other'],
+    ['claude speed in the tier field',{service_tier:'fast'},'other'],['openai tier in the speed field',{speed:'priority'},'other'],
+  ];
+  for(const [label,payload,expected] of cases) {
+    const p=createRequestObserver('m','unknown',0);p.payload(payload);
+    const r=p.finish({},10);
+    assert.equal(r.requestedTier,expected,label);assert.ok(!JSON.stringify(r).includes('turbo'),label);
+  }
+});
+test('served tier is unknown when no protocol field reports one and is never inferred from the request or host message',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({model:'m',service_tier:'priority'});o.response({status:200,headers:{}});
+  o.sse('{"id":"r","model":"served","choices":[{"delta":{"service_tier":"priority"}}]}');
+  const r=o.finish({stopReason:'stop',serviceTier:'priority'},10);
+  assert.equal(r.requestedTier,'priority');assert.equal(r.servedTier,'unknown');assert.equal(r.responseModel,'served');
+  const failed=createRequestObserver('m','unknown',0);
+  failed.payload({model:'m',service_tier:'priority'});
+  const f=failed.finish({stopReason:'error'},10);
+  assert.equal(f.requestedTier,'priority');assert.equal(f.servedTier,'unknown');
+  assert.equal(createRequestObserver('m','unknown',0).finish({},10).servedTier,'unknown');
+});
+test('retries keep the current request selection and never leak a previous attempt tier',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({model:'m',service_tier:'priority'});o.response({status:200,headers:{'x-omniroute-request-id':'a1'}});
+  o.sse('{"id":"a1","service_tier":"priority","usage":{"cost":0.001}}');
+  o.discarded({usage:{totalTokens:5}},'empty-completion');
+  assert.equal(o.finish({stopReason:'error'},10).servedTier,'unknown');
+  o.response({status:200,headers:{'x-omniroute-request-id':'a2'}});
+  const kept=o.finish({stopReason:'stop'},10);
+  assert.equal(kept.requestedTier,'priority');assert.equal(kept.servedTier,'unknown');assert.equal(kept.requestId,'a2');assert.equal(kept.observedResponses,2);
+  o.payload({model:'m',service_tier:'flex'});o.response({status:200,headers:{'x-omniroute-request-id':'a3'}});o.sse('{"id":"a3","service_tier":"flex"}');
+  const r=o.finish({stopReason:'stop'},10);
+  assert.equal(r.requestedTier,'flex');assert.equal(r.servedTier,'flex');assert.equal(r.observedResponses,3);
+  assert.deepEqual(r.discardedAttempts,{count:1,reasons:{'empty-completion':1},tokens:5,reportedUsd:0.001});
+});
+test('responses terminal events supply the served tier and reported cost; earlier envelopes do not',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({model:'m',service_tier:'priority'});o.response({status:200,headers:{}});
+  o.sse(JSON.stringify({type:'response.created',response:{service_tier:'priority',usage:null}}));
+  assert.equal(o.reportedCost,undefined);assert.equal(o.finish({},10).servedTier,'unknown');
+  o.sse(JSON.stringify({type:'response.output_text.delta',response:{service_tier:'priority',usage:{cost:0}}}));
+  assert.equal(o.reportedCost,undefined);assert.equal(o.finish({},10).servedTier,'unknown');
+  o.sse(JSON.stringify({type:'response.completed',response:{service_tier:'flex',usage:{cost:0}}}));
+  const r=o.finish({stopReason:'stop'},10);
+  assert.equal(r.servedTier,'flex');assert.deepEqual(r.cost,{source:'reported',usd:0});
+  const named=createRequestObserver('m','unknown',0);
+  named.response({status:200,headers:{}});
+  named.sse(JSON.stringify({response:{service_tier:'scale',usage:{cost:0.02}}}),'response.incomplete');
+  assert.equal(named.reportedCost,0.02);assert.equal(named.finish({},10).servedTier,'scale');
+  const failedEvent=createRequestObserver('m','unknown',0);
+  failedEvent.response({status:200,headers:{}});
+  failedEvent.sse(JSON.stringify({type:'response.failed',response:{service_tier:'default',usage:{cost:0.3}}}));
+  assert.equal(failedEvent.reportedCost,0.3);assert.equal(failedEvent.finish({stopReason:'error'},10).servedTier,'default');
+});
+test('claude speed keeps its own literals from the sent field and from message_start and message_delta usage',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({model:'m',speed:'fast'});o.response({status:200,headers:{}});
+  o.sse(JSON.stringify({type:'message_start',message:{id:'msg_1',type:'message',usage:{input_tokens:3,output_tokens:1,speed:'fast',cost:0}}}),'message_start');
+  assert.equal(o.reportedCost,0);
+  o.sse(JSON.stringify({type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:4,speed:'standard',cost:0.25}}),'message_delta');
+  const r=o.finish({stopReason:'stop'},10);
+  assert.equal(r.requestedTier,'fast');assert.equal(r.servedTier,'standard');assert.equal(r.cost.usd,0.25);
+  const unrequested=createRequestObserver('m','unknown',0);
+  unrequested.payload({model:'m',messages:[]});unrequested.response({status:200,headers:{}});
+  unrequested.sse(JSON.stringify({type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:4,speed:'fast'}}),'message_delta');
+  const u=unrequested.finish({stopReason:'stop'},10);
+  assert.equal(u.requestedTier,'not-requested');assert.equal(u.servedTier,'fast');
+});
+test('hostile tier and cost values neither replace valid observations nor retain raw values',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.response({status:200,headers:{}});o.sse('{"usage":{"cost":0.5},"service_tier":"flex"}');
+  for(const data of [
+    '{"service_tier":"ultrafast-sk-secretkey"}','{"service_tier":["flex"]}','{"service_tier":{"tier":"flex"}}','{"service_tier":true}','{"service_tier":123}','{"service_tier":null}',
+    '{"service_tier":"FLEX"}','{"service_tier":" flex "}','{"service_tier":"fast"}','{"service_tier":"standard"}',
+    '{"response":{"service_tier":"priority"}}','{"message":{"usage":{"speed":"fast"}}}','{"usage":{"speed":"fast"}}','{"type":"message_start","message":{"speed":"fast"}}',
+    '{"type":"response.created","response":{"service_tier":"priority","usage":{"cost":9}}}','{"type":"response.output_text.delta","response":{"service_tier":"priority","usage":{"cost":0}}}',
+    '{"type":"message_delta","usage":{"speed":"priority"}}',
+    '{"type":"message_delta","usage":{"cost":-1}}','{"type":"message_delta","usage":{"cost":"0"}}','{"type":"message_delta","usage":{"cost":null}}','{"type":"message_delta","usage":{"cost":NaN}}',
+  ]) {
+    o.sse(data);
+    assert.equal(o.reportedCost,0.5,data);
+    assert.equal(o.finish({},10).servedTier,'flex',data);
+  }
+  const h=createRequestObserver('m','unknown',0,['sk-secretkey']);
+  h.payload('sk-secretkey');h.payload(null);h.payload(['sk-secretkey']);
+  const p=h.finish({},10);
+  assert.ok(!('requestedTier' in p));assert.ok(!JSON.stringify(p).includes('sk-'));
+  h.payload({model:'m',service_tier:'sk-secretkey',messages:[{role:'user',content:'PRIVATE PROMPT'}]});
+  const r=h.finish({stopReason:'stop'},10);
+  assert.equal(r.requestedTier,'other');assert.equal(r.servedTier,'unknown');
+  assert.ok(!JSON.stringify(r).includes('PRIVATE')&&!JSON.stringify(r).includes('sk-'));
+});

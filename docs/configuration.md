@@ -66,9 +66,23 @@ When the selected model disappears or is filtered out, the extension warns but d
 
 ### Request attribution and rate-limit visibility (OmniRoute 3.8.54+)
 
-Chat requests sent through the `omniroute-chat` wrapper carry an opaque, stable `X-OmniRoute-Session-Id` derived from the OMP session, so the gateway can attribute spend to that session in its analytics. Rows on the native `openai-completions` transport (every wrapper feature off, for example `OMNIROUTE_INSPECT_REQUESTS=false` alone) carry no tag from this extension. With `OMNIROUTE_STICKY_SESSIONS=true` the same tag additionally pins `X-Session-Id` for routing affinity; the extension's tag is a hash and never contains the session id, path, or working directory. `/omniroute-last` reports any upstream `anthropic-ratelimit-*` headers the gateway forwards under its per-key policy, redacted like other inspected metadata. `/omniroute-sessions` reads the gateway's key-scoped agent-session reports, which separate cache-read/cache-write input from uncached input. Both features degrade gracefully: deployments without session attribution or the self:usage key scope simply report nothing or a friendly error.
+Intercepted chat requests carry an opaque, stable `X-OmniRoute-Session-Id` derived from the OMP session for gateway spend attribution. With every interception feature off, the extension adds no tag to newly discovered native chat rows. `OMNIROUTE_STICKY_SESSIONS=true` also pins `X-Session-Id` to the hashed tag. `/omniroute-last` reports upstream `anthropic-ratelimit-*` headers when forwarded by the gateway. `/omniroute-sessions` separately reads key-scoped session reports; deployments without attribution or the `self:usage` key scope can report no data or a friendly error.
 
 **Host session header:** since OMP 19.2.0 the host itself adds `x-session-id`, carrying the OMP conversation id (the parent conversation's id on side requests), to OpenAI-protocol requests sent to custom hosts, unless the caller already set that header. The gateway's development line (`open-sse/services/sessionManager.ts` at `90d1950b`; stable not checked) reads `x-session-id` first as its external session id. So with sticky sessions off, requests still carry the host's header with the unhashed conversation id; with sticky sessions on, the extension's hashed tag replaces it. "No raw session id is sent" is true only of the extension's own tag.
+
+### Native speed controls
+
+On OMP 19.4.4 or later, select a Codex model and use `/fast on` (Priority), `/slow on` (Flex), or append `:fast` to its full selector, for example `omp --model omniroute/cx/gpt-6.1-sol:fast` if that exact ID is in your catalog. `/fast off` clears the session’s Fast override; it does not force Standard over a gateway default. Thinking effort is a separate control.
+
+OMP sends the requested tier as `service_tier` without changing the gateway model ID or any server settings. A fixed per-key Codex mode can override the request, and a connection can block client tier fields. The upstream account and route determine whether the tier is served. Check the requested and reported serving modes in `/omniroute-last`. OpenAI-style speed controls may appear on Copilot GPT rows because OMP classifies the underlying model, but the extension does not send those tiers to Copilot. The reviewed catalog does not report per-account Ultrafast eligibility, so the extension does not enable `/ultrafast` by guessing from model names. Native Claude Messages does not enable OMP's first-party Claude Fast controls on this relay.
+
+An older cached catalog can still stream during an outage, but previously cached custom-API rows need a successful `/omniroute-refresh` before you use a speed selector.
+
+### Native chat protocols
+
+On OMP 19.4.4 or later, rows with `api_format: "responses"` or HTTP `responses` without `chat` in `supported_endpoints` use `/v1/responses`. Claude rows with matching gateway ownership (`cc/` or `claude/` owned by `claude`, or `anthropic/` owned by `anthropic`) use `/v1/messages`. The extension preserves exact model IDs, the configured proxy path, and gateway authentication. It does not force a long-context beta, enable Responses WebSockets, or use stored-response continuation.
+
+Other chat rows keep `/v1/chat/completions`, including Claude gateway IDs with built-in effort suffixes such as `-high`, which rely on gateway translation. Use an exact-ID `api` override to opt a verified route into Responses or Messages when its catalog metadata is missing, or to keep a route on Chat Completions. The extension does not automatically resend a failed turn over another protocol. These transport choices do not change gateway-wide settings.
 
 ## Catalog-to-OMP mapping
 
@@ -76,7 +90,7 @@ Chat requests sent through the `omniroute-chat` wrapper carry an opaque, stable 
 | --- | --- |
 | `id` | Preserved unchanged; select as `omniroute/` plus the complete ID |
 | `name` | Display name; an empty or whitespace-only name after terminal-control removal falls back to the unchanged ID |
-| `type` absent, `chat`, `text`, or `completion` | Chat kind, `openai-completions`; `omniroute-chat` when interception features are enabled |
+| `type` absent, `chat`, `text`, or `completion` | Chat kind; see [native chat protocols](#native-chat-protocols). Older OMP hosts keep Chat Completions through `omniroute-chat` when interception features are enabled. |
 | `type: "embedding"` | Embedding kind, `openai-embeddings` |
 | `type: "image"` | Image kind, `openai-images` |
 | `type: "audio"` with `subtype: "speech"` | Text-to-speech kind `tts`, `openai-speech` (`POST {base}/audio/speech`) |
@@ -107,7 +121,7 @@ Fallback context/output counts are grouped by chat, embedding, and image kind. T
 - **Estimated:** known input/output catalog rates, not a settled bill. Missing cache rates are recorded separately.
 - **Unknown:** missing input/output pricing, labeled `[price unknown]`.
 - **Variable:** routing aliases/combinations, labeled `[price variable]`; a first-target price is not a fixed bill.
-- **Reported:** a finite, nonnegative SSE `usage.cost` value observed for that request, including zero.
+- **Reported:** a finite, nonnegative SSE `usage.cost` value observed for that request, including zero; also recognized in native Responses and Messages envelopes.
 
 `auto/*`, `combo/*`, `owned_by: "combo"`, and explicit variable-pricing metadata identify variable routes. OmniRoute's bare `auto` row is covered by its `owned_by: "combo"` metadata. Other aliases need explicit metadata or `OMNIROUTE_VARIABLE_PRICE`; names alone are not reliable.
 
@@ -115,13 +129,13 @@ Unknown and variable rates use zero-valued numeric schema placeholders. **Zero p
 
 OMP 19.4.0's public custom-model registration (`ProviderModelConfig`) still does not propagate structured `pricingStatus`. Its native zero-price classification without that field is **unknown**, not free; explicit free, variable and unknown zero-priced rows cannot all be distinguished there. The extension preserves its display-name annotations and inspection metadata. Full native classification awaits upstream field propagation; it does not justify impersonating a built-in provider.
 
-Enable `OMNIROUTE_REPORTED_COST=true` to replace final chat totals with reported USD costs. OMP 18.18.1 only applies native chat reported costs automatically for its built-in `openrouter` and `cline-pass` provider names. The extension instead delegates through its own `omniroute-chat` wrapper to OMP's real OpenAI adapter, without replacing global transports or impersonating a provider.
+Enable `OMNIROUTE_REPORTED_COST=true` to replace final chat totals with reported USD costs. The extension wraps OMP’s streaming adapters for its own provider, without replacing global transports or impersonating a provider.
 
-Inspection is enabled by default, so default chat models use the wrapper even with reported-cost accounting off. To retain the exact `openai-completions` API identifier, disable inspection and keep reported cost, sticky sessions, no-log, and both bypass controls false, then refresh successfully. The wrapper remains registered to support previously cached custom-API models.
+Inspection is on by default. OMP 19.4.4+ uses a provider-scoped interception hook; older hosts use the `omniroute-chat` adapter when interception is on. The legacy adapter also remains available to previously cached rows. The hook starts only once the live catalog and selected model no longer use that adapter.
 
-Chat requests through the wrapper do not follow redirects: a 3xx response fails the request with a message that names no destination, so the API key never reaches another origin. This applies only to rows using `omniroute-chat`; rows using the native `openai-completions` API (all adapter features off), embeddings and images do not pass through the wrapper and are not guarded. The host may word the final failure differently.
+Intercepted chat, native Responses, and native Claude Messages requests refuse redirects without naming the destination. Chat Completions with all interception features off and native specialty requests do not use this guard. The host may word the final failure differently.
 
-OMP's outer custom-stream dispatcher owns the provider concurrency permit and `beforeDispatch` check. Inner delegation avoids acquiring them twice. Bounded socket cleanup can outlive a completed logical request by up to 2.5 seconds; the permit does not strictly count still-draining sockets.
+OMP’s outer dispatcher owns the provider concurrency permit and `beforeDispatch` check. The extension does not acquire them a second time. Bounded socket cleanup can outlive a completed logical request by up to 2.5 seconds; the permit does not strictly count still-draining sockets.
 
 Reported cost is authoritative only when supplied; otherwise the catalog estimate or unknown placeholder remains. No extra billing request is made. Accounting buckets are allocated by their share of the estimate to keep OMP aggregators additive, including tiny positive estimates; only the reported total is authoritative, not the inferred input/output allocation. Embedding/image costs are not intercepted. Use gateway/provider accounting for a complete bill.
 
@@ -157,7 +171,7 @@ Allowed fields and constraints:
 | Object keys | Exact IDs, nonempty, at most 512 characters, no control characters |
 | `name` | Nonblank string, at most 240 characters, no control characters |
 | `type` | `chat`, `text`, `completion`, `embedding`, `image` |
-| `api` | `openai-completions`, `openai-embeddings`, `openai-images`; must agree with `type` if both supplied |
+| `api` | `openai-completions`, `openai-responses`, `anthropic-messages`, `openai-embeddings`, `openai-images`; must agree with `type` if both supplied. Responses and Messages require OMP 19.4.4 or later. |
 | `context_length`, `max_output_tokens` | Positive safe integers |
 | `image_count_budget` | Safe integer 1–2000; applied only to chat rows whose mapped input includes images. Read from the override, never from a same-named gateway field |
 | `capabilities` | Boolean `reasoning`, `thinking`, `supportsThinking`, `vision`, `tool_calling`; `effort_tiers` is a unique array of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. It replaces the gateway's list wholesale, so keep `none` there to keep the thinking-off switch |
@@ -212,6 +226,8 @@ Partial or disjoint coverage is informational: unobserved IDs are not evidence o
 If the gateway opens a slow stream with a synthetic keepalive, it does not count as the response model or request ID. Routing fields the gateway omits remain absent.
 
 `servedModel` comes from routing headers when available; `responseModel` may merely be an alias. `observedResponses` counts OMP response callbacks, not every internal attempt/failover. Some failure metadata is unavailable. `gatewayCostHeaderUsd` stays separate because it can be an estimate or an unpriced zero. `ompTotalUsd` can differ from a reported total when reported-cost accounting is off. Native embedding, image, speech, transcription and rerank requests are not inspected.
+
+`requestedTier` reports the outgoing tier or speed (`not-requested` if the observed payload omitted it). `servedTier` reports the response’s tier or speed, or `unknown` when none was observed. Some Codex responses echo `default` even when the requested tier was used. The echo, the requested value, and a successful reply are not proof of billing or a downgrade.
 
 Malformed JSON, terminal `[DONE]` events, and non-object payloads do not clear previously observed cost or routing identifiers. A valid reported zero replaces an earlier reported cost; a new response resets the observation for retries.
 

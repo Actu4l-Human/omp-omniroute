@@ -36,3 +36,8 @@ test('local transport controls do not read as catalog changes',()=>{
   const rows=[row('a')];
   assert.equal(diffCatalog(mapCatalog({data:rows},config),mapCatalog({data:rows},{...config,inspectRequests:false})),undefined);
 });
+test('reports a switch to Responses without reporting wrapper-only configuration changes',()=>{
+  const before=mapCatalog({data:[row('a')]},config,{},true);
+  const after=mapCatalog({data:[row('a',{api_format:'responses'})]},config,{},true);
+  assert.deepEqual(diffCatalog(before,after)?.changed,[{id:'a',name:'a',categories:['transport']}]);
+});

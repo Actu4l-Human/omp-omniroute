@@ -3,7 +3,7 @@ import { open } from 'node:fs/promises';
 export interface ModelOverride {
   name?: string;
   type?: 'chat' | 'text' | 'completion' | 'embedding' | 'image';
-  api?: 'openai-completions' | 'openai-embeddings' | 'openai-images';
+  api?: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'openai-embeddings' | 'openai-images';
   context_length?: number;
   max_output_tokens?: number;
   image_count_budget?: number;
@@ -27,7 +27,7 @@ export function auditOverrides(overrides:ModelOverrides,ids:Iterable<string>):Ov
 const MAX_BYTES=256*1024;
 const forbidden=new Set(['__proto__','prototype','constructor']);
 const fields=new Set(['name','type','api','context_length','max_output_tokens','image_count_budget','capabilities','input_modalities','pricing','pricingStatus']);
-const apis={'openai-completions':'chat','openai-embeddings':'embedding','openai-images':'image'} as const;
+const apis={'openai-completions':'chat','openai-responses':'chat','anthropic-messages':'chat','openai-embeddings':'embedding','openai-images':'image'} as const;
 class OverrideError extends Error {}
 function fail():never {throw new OverrideError('Invalid model overrides in OMNIROUTE_OVERRIDES_FILE: unsupported field or value; use only supported override fields and values.');}
 function record(value:unknown): Record<string,unknown> {

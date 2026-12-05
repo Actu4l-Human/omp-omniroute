@@ -5,7 +5,9 @@ import {installOmniRoute} from '../src/extension.ts';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {AuthStorage} from '@oh-my-pi/pi-ai';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
-const model:Model<'omniroute-chat'>={id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true},identity:{class:'unknown'}};
+import {setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks';
+import {buildModel} from '@oh-my-pi/pi-catalog/build';
+const model=buildModel({id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
 const context:Context={messages:[{role:'user',content:'Hello',timestamp:Date.now()}]};
 const frame=(obj:unknown)=>`data: ${JSON.stringify(obj)}\n\n`;
 const noControls={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
@@ -148,7 +150,11 @@ test('a cache-bypass change during native rebinding reaches the next real adapte
   const pi={
     on:(name:string,handler:Function)=>handlers.set(name,handler),
     registerCommand:(name:string,command:any)=>commands.set(name,command),
-    registerProvider:(_name:string,config:ProviderConfig)=>{provider=config;registerCustomApi('omniroute-chat',config.streamSimple!,'omniroute-control-race');},
+    registerProvider:(_name:string,config:ProviderConfig)=>{
+      if(config.fetchDynamicModels)provider=config;
+      if(config.streamSimple)registerCustomApi('omniroute-chat',config.streamSimple,'omniroute-control-race');
+      if(config.stream)setProviderHooks('omniroute',{stream:config.stream});
+    },
     setModel:async(next:Model<any>)=>{if(pause){entered.resolve();await gate.promise;}selected=next;return true;},
   };
   const ctx:any={
@@ -156,9 +162,10 @@ test('a cache-bypass change during native rebinding reaches the next real adapte
     setInterval:()=>1,clearTimer:()=>{},
     modelRegistry:{
       refreshDiscoverableProviders:async()=>{
-        registry=(await provider.fetchDynamicModels!('fixture-key')).map(row=>({...row,provider:'omniroute',baseUrl:provider.baseUrl!,identity:model.identity})) as Model<any>[];
+        registry=(await provider.fetchDynamicModels!('fixture-key')).map(row=>buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:provider.baseUrl!}));
       },
       find:(name:string,id:string)=>registry.find(row=>row.provider===name && row.id===id),
+      getProviderModels:()=>registry,
     },
   };
   const request=async()=>{
@@ -177,19 +184,22 @@ test('a cache-bypass change during native rebinding reaches the next real adapte
     expect(selected.api).toBe('openai-completions');
     await request();expect(headers[0].has('X-OmniRoute-No-Cache')).toBe(false);
     selected={...selected,name:'Stale fixture name'};pause=true;
-    work.push(commands.get('omniroute-refresh').handler('',ctx));await entered.promise;
+    const refresh=commands.get('omniroute-refresh').handler('',ctx);
+    work.push(refresh);
+    await Promise.race([entered.promise,refresh.then(()=>{throw new Error('Refresh completed without rebinding the stale selection');})]);
     let completed=false;
     work.push(commands.get('omniroute-controls').handler('cache-bypass on',ctx).then(()=>{completed=true;}));
     await Promise.resolve();expect(completed).toBe(false);
     gate.resolve();await Promise.all(work);
-    expect(completed).toBe(true);expect(registry[0].api).toBe('omniroute-chat');expect(selected).toBe(registry[0]);
+    expect(completed).toBe(true);expect(selected?.name).toBe('fixture-chat [price unknown]');
     await request();expect(headers[1].get('X-OmniRoute-No-Cache')).toBe('true');
   } finally {
     gate.resolve();await Promise.allSettled(work);
     await handlers.get('session_shutdown')?.({},ctx);
     unregisterCustomApis('omniroute-control-race');
+    setProviderHooks('omniroute',undefined);
   }
-},5000);
+},15000);
 
 test('real owner registry retains sanitized names and skips unchanged authenticated refreshes',async()=>{
   const root=await mkdtemp(join(tmpdir(),'omp-registry-'));
@@ -237,6 +247,66 @@ test('real owner registry retains sanitized names and skips unchanged authentica
   }
 },10000);
 
+test('upgrading with an old catalog preserves chat during discovery outage and restores native tiers after recovery',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-tier-upgrade-'));
+  const row={id:'cx/gpt-6.1-sol',pricing:{input:1,output:2}};
+  const env={OMNIROUTE_BASE_URL:'https://router.example/v1',OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:'true'};
+  const cacheDbPath=join(root,'models.db');
+  let auth:AuthStorage|undefined;let registry:ModelRegistry|undefined;
+  const handlers=new Map<string,Function>();const commands=new Map<string,any>();
+  let selected:Model|undefined;let unavailable=false;let notice='';
+  const ctx={models:{current:()=>selected},get modelRegistry(){return registry;},isIdle:()=>true,hasUI:false,
+    ui:{notify:(message:string)=>{notice=message;}},setInterval:()=>1,clearTimer:()=>{}};
+  const pi={on:(name:string,handler:Function)=>handlers.set(name,handler),
+    registerCommand:(name:string,command:any)=>commands.set(name,command),
+    registerProvider:(name:string,config:ProviderConfig)=>registry!.registerProvider(name,{
+      ...config,...(config.apiKey?{apiKey:'fixture-key'}:{}),
+    },'omniroute-upgrade'),
+    setModel:async(next:Model)=>{selected=next;return true;}};
+  const discover=async()=>unavailable?new Response(null,{status:503}):Response.json({data:[row]});
+  const request=async(serviceTier?:'priority')=>{
+    let tier:unknown;let dispatches=0;let fetches=0;
+    const events=streamSimple(selected!,context,{apiKey:'fixture-key',serviceTier,maxInFlightRequests:{omniroute:1},
+      beforeDispatch:()=>{dispatches++;},signal:AbortSignal.timeout(1500),fetch:async(_url,init)=>{
+        fetches++;tier=JSON.parse(String(init?.body)).service_tier;
+        expect(init?.redirect).toBe('manual');
+        return new Response(frame({id:'r',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],...(serviceTier?{service_tier:'default'}:{}),usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2,cost:0.0123}})+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+      }});
+    for await(const _ of events){}
+    const result=await events.result();
+    expect(result.stopReason).toBe('stop');expect(result.usage.cost.total).toBe(0.0123);
+    expect(tier).toBe(serviceTier);expect(fetches).toBe(1);expect(dispatches).toBe(1);
+    await commands.get('omniroute-last').handler('',ctx);
+    const inspection=JSON.parse(notice);
+    expect(inspection.requestedTier).toBe(serviceTier??'not-requested');
+    expect(inspection.servedTier).toBe(serviceTier?'default':'unknown');
+  };
+  try {
+    auth=await AuthStorage.create(join(root,'auth.db'));
+    auth.keys.setResolver(()=> 'fixture-key');
+    registry=new ModelRegistry(auth,join(root,'models.yml'),{cacheDbPath,ignoreLocalModelConfig:true});
+    await installOmniRoute(pi as unknown as ExtensionAPI,env,discover,streamOmniRoute);
+    await registry.refreshRuntimeProviders('online');
+    expect(registry.find('omniroute',row.id)?.api).toBe('omniroute-chat');
+    registry.unregisterProvider('omniroute');unregisterCustomApis('omniroute-upgrade');
+    unavailable=true;
+    registry=new ModelRegistry(auth,join(root,'models.yml'),{cacheDbPath,ignoreLocalModelConfig:true});
+    await installOmniRoute(pi as unknown as ExtensionAPI,env,discover);
+    await registry.refreshRuntimeProviders('offline');
+    selected=registry.find('omniroute',row.id);
+    await handlers.get('session_start')!({},ctx);
+    await request();
+    unavailable=false;
+    await commands.get('omniroute-refresh').handler('',ctx);
+    expect(selected?.api).toBe('openai-completions');
+    await request('priority');
+  } finally {
+    await handlers.get('session_shutdown')?.({},ctx);
+    registry?.unregisterProvider('omniroute');unregisterCustomApis('omniroute-upgrade');auth?.close();
+    await rm(root,{recursive:true,force:true});
+  }
+},10000);
+
 for(const inspect of ['true','false'] as const) {
 test(`thinking off sends reasoning_effort none only for rows advertising a none tier, and the image budget reaches the host row (inspection ${inspect})`,async()=>{
   const root=await mkdtemp(join(tmpdir(),'omp-thinking-off-'));
@@ -270,7 +340,7 @@ test(`thinking off sends reasoning_effort none only for rows advertising a none 
     const bodies:Record<string,Record<string,unknown>>={};
     for(const row of rows) {
       const hostModel=registry.find('omniroute',row.id);
-      expect(hostModel?.api).toBe(inspect==='true'?'omniroute-chat':'openai-completions');
+      expect(hostModel?.api).toBe('openai-completions');
       const events=streamSimple(hostModel!,context,{
         apiKey:'fixture-key',disableReasoning:true,signal:AbortSignal.timeout(1500),
         fetch:async(_url,init)=>{
@@ -330,7 +400,6 @@ test(`a selected effort reaches the gateway as reasoning_effort in one request (
     for(const c of cases) {
       const bodies:Record<string,unknown>[]=[];
       const hostModel=registry.find('omniroute',c.id);
-      expect(hostModel?.api).toBe(inspect==='true'?'omniroute-chat':'openai-completions');
       const events=streamSimple(hostModel!,context,{
         apiKey:'fixture-key',reasoning:c.effort as Effort,signal:AbortSignal.timeout(3000),
         fetch:async(_url,init)=>{

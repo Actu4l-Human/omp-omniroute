@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies authenticated model discovery, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot (currently 19.4.4), not a frozen compatibility baseline. The gateway contract review covers **OmniRoute v3.8.54** (the latest stable release) and an inspected `release/v3.8.55` development line; 3.8.55 is not yet a tagged release. See [historical source revisions and verification limits](docs/compatibility.md).
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot (currently 19.4.5), not a frozen compatibility baseline. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
 Package version: **1.7.1**. <!-- x-release-please-version -->
 
@@ -60,6 +60,10 @@ omp
 ## Select a model and check the connection
 
 Choose a chat model in OMP's picker, or pass the exact `selector` returned by the model listing to `omp --model`. Gateway IDs are unchanged: if an ID contains `/`, retain the entire ID after the `omniroute/` provider prefix. Do not use the display name or its pricing label as an ID. Explicit-only installations must also pass `--no-extensions -e /path/to/index.ts` when starting OMP.
+
+On OMP 19.4.4 or later, use OMP’s native `/fast on`, `/fast off`, or `:fast` selector suffix on eligible Codex routes. `/slow on` requests Flex. See [native speed controls](docs/configuration.md#native-speed-controls) for gateway policy and account limits.
+
+On the same hosts, OmniRoute can use native [Responses and Claude Messages](docs/configuration.md#native-chat-protocols) for eligible routes. `/omniroute-last` distinguishes the tier requested from the tier reported by the response.
 
 In the session:
 
