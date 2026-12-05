@@ -165,6 +165,9 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const overrideCaps=applied?.capabilities;
     const explicitReasoning = [overrideCaps?.reasoning,overrideCaps?.thinking,overrideCaps?.supportsThinking,caps.reasoning, caps.thinking, caps.supportsThinking].find(x => typeof x === 'boolean');
     const reasoning = kind === 'chat' && (explicitReasoning === true || (explicitReasoning === undefined && efforts.length > 0));
+    const dialsEffort = reasoning && efforts.length > 0;
+    const effortMap: Partial<Record<Effort, string>> = {};
+    if (dialsEffort) for (const effort of efforts) effortMap[effort] = effort;
     const modalities = Array.isArray(row.input_modalities) ? row.input_modalities : undefined;
     const input: ('text'|'image')[] = specialty ? ['text'] : modalities ? ['text','image'].filter(x => modalities.includes(x)) as ('text'|'image')[] : caps.vision === true ? ['text','image'] : ['text'];
     if (!specialty && !applied?.input_modalities && overrideCaps?.vision!==undefined) {
@@ -206,15 +209,17 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       id, name, api: kind === 'chat' ? usesChatAdapter(config) ? 'omniroute-chat' : 'openai-completions' : API_BY_KIND[kind], kind,
       reasoning,
       ...(kind === 'chat' && tools !== null ? {supportsTools:tools} : {}),
-      ...(reasoning && efforts.length > 0 ? {thinking: {mode:'effort' as const, efforts}} : {}),
+      ...(dialsEffort ? {thinking: {mode:'effort' as const, efforts}} : {}),
       input, contextWindow, maxTokens,
       ...(imageCountBudget !== undefined ? {imageCountBudget} : {}),
       // OMP requires numeric costs. Zero for unknown fields is a schema placeholder,
       // NEVER an assertion that the route is free. Variable routes are all placeholders.
       cost: { input: unpriced ? 0 : rates.input ?? 0, output: unpriced ? 0 : rates.output ?? 0,
         cacheRead: unpriced ? 0 : rates.cacheRead ?? 0, cacheWrite: unpriced ? 0 : rates.cacheWrite ?? 0 },
-      ...(kind === 'chat' ? {compat: {supportsReasoningEffort: reasoning && efforts.length > 0,
-        ...(reasoning && efforts.length > 0 && acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {}),
+      ...(kind === 'chat' ? {compat: {supportsReasoningEffort: dialsEffort,
+        // OmniRoute translates OpenAI reasoning_effort itself. Keep OMP from probing or rewriting the advertised tiers.
+        ...(dialsEffort ? {thinkingFormat: 'openai' as const, omitReasoningEffort: false, reasoningEffortMap: effortMap,
+          ...(acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {})} : {}),
         trustExplicitThinkingOnly:true, supportsUsageInStreaming:true}} : {}),
     });
     metadata.set(id, {raw:structuredClone(original!),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,missingPriceFields,defaultsUsed});

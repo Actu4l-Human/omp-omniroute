@@ -184,8 +184,8 @@ export async function installOmniRoute(pi: ExtensionAPI, env: Record<string,stri
     timerContext=ctx;
     sessionId=ctx.sessionManager?.getSessionId?.()??randomUUID();
     timer=ctx.setInterval(()=>refresh(ctx),config.refreshMs);
-    // Force an initial scoped refresh: OMP's default persisted TTL is 24 hours,
-    // which is too stale for a frequently changed gateway roster.
+    // Force an initial scoped refresh: OMP reuses a cached roster for up to two hours
+    // (24 hours through 19.4.0), which is too stale for a frequently changed gateway roster.
     await refresh(ctx);
     if(hasWarning(ctx))show(ctx,summary(ctx),'warning');
   });

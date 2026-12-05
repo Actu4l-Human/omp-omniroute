@@ -63,9 +63,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     sse(data:string) {
       // Read only routing identifiers and usage total. Never retain prompt/content bytes.
       try {
-        const payload:unknown=JSON.parse(data);
+        const payload:unknown=JSON.parse(data);const event=obj(payload);
+        // OmniRoute opens slow streams with a synthetic chunk that names no real model or request.
+        if(event.id==='chatcmpl-keepalive')return;
         const cost=readReportedCost(payload);if(cost!==undefined)reported=cost;
-        const event=obj(payload);info.responseModel??=text(event.model);info.upstreamProvider??=text(event.provider);info.requestId??=text(event.id);
+        info.responseModel??=text(event.model);info.upstreamProvider??=text(event.provider);info.requestId??=text(event.id);
       }catch{}
     },
     /** Host-discarded attempt (empty completion / provider error). Keeps only a count, a bounded reason, tokens and reported cost. */
