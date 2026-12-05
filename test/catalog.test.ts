@@ -23,7 +23,7 @@ test('maps gateway metadata to OMP, retaining original metadata separately', () 
   assert.deepEqual(models[0], { id: 'vendor/chat', name: 'vendor/chat', api: 'omniroute-chat', kind: 'chat',
     reasoning: true, supportsTools: true, thinking: {mode: 'effort', efforts: ['low','medium','high']}, input: ['text','image'],
     contextWindow: 32000, maxTokens: 4096, cost: {input:2,output:8,cacheRead:0.5,cacheWrite:2.5},
-    compat: {supportsReasoningEffort:true,trustExplicitThinkingOnly:true,supportsUsageInStreaming:true} });
+    compat: {supportsReasoningEffort:true,thinkingFormat:'openai',omitReasoningEffort:false,reasoningEffortMap:{low:'low',medium:'medium',high:'high'},trustExplicitThinkingOnly:true,supportsUsageInStreaming:true} });
   assert.deepEqual(metadata.get(row.id)?.raw, row);
   assert.equal(metadata.get(row.id)?.tools, true);
   assert.equal(metadata.get(row.id)?.pricingStatus, 'estimated');

@@ -1,11 +1,11 @@
 import { test, expect } from 'bun:test';
 import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
-import type { Model, Context } from '@oh-my-pi/pi-ai';
+import type { Model, Context, Effort } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {AuthStorage} from '@oh-my-pi/pi-ai';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
-const model:Model<'omniroute-chat'>={id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}};
+const model:Model<'omniroute-chat'>={id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true},identity:{class:'unknown'}};
 const context:Context={messages:[{role:'user',content:'Hello',timestamp:Date.now()}]};
 const frame=(obj:unknown)=>`data: ${JSON.stringify(obj)}\n\n`;
 const noControls={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
@@ -58,6 +58,23 @@ test(`registered ${mode} adapter completes under a one-request provider cap and 
   }
 });
 }
+test('a looping reply costs the wrapper no more upstream requests than the native transport',async()=>{
+  const loop='again and again. '.repeat(40);
+  const run=async(target:Model<any>)=>{
+    let fetches=0;
+    const events=streamSimple(target,context,{apiKey:'key',signal:AbortSignal.timeout(4000),fetch:async()=>{
+      fetches++;
+      return new Response(frame({id:'l',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:loop},finish_reason:null}]})+
+        frame({id:'l',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'stop'}]})+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+    }});
+    for await(const _ of events){}
+    return fetches;
+  };
+  const native=await run({...model,api:'openai-completions'});
+  expect(native).toBeGreaterThan(0);
+  registerCustomApi('omniroute-chat',streamOmniRoute,'omniroute-loop');
+  try{expect(await run(model)).toBe(native);}finally{unregisterCustomApis('omniroute-loop');}
+},10000);
 test('adapter sends optional controls and records sanitized routing/cost metadata without changing native accounting',async()=>{
   let headers:Headers|undefined;let inspection:any;
   const stream=createOmniRouteStream({getSettings:()=>({reportedCost:false,inspectRequests:true,stickySessions:true,bypassCache:true,bypassMemory:true,noLog:true}),getPricingStatus:()=> 'estimated',getSessionId:()=> 'session1',onRequest:r=>inspection=r,getSecrets:()=>['test-key']});
@@ -139,7 +156,7 @@ test('a cache-bypass change during native rebinding reaches the next real adapte
     setInterval:()=>1,clearTimer:()=>{},
     modelRegistry:{
       refreshDiscoverableProviders:async()=>{
-        registry=(await provider.fetchDynamicModels!('fixture-key')).map(row=>({...row,provider:'omniroute',baseUrl:provider.baseUrl!})) as Model<any>[];
+        registry=(await provider.fetchDynamicModels!('fixture-key')).map(row=>({...row,provider:'omniroute',baseUrl:provider.baseUrl!,identity:model.identity})) as Model<any>[];
       },
       find:(name:string,id:string)=>registry.find(row=>row.provider===name && row.id===id),
     },
@@ -275,4 +292,62 @@ test(`thinking off sends reasoning_effort none only for rows advertising a none 
     await rm(root,{recursive:true,force:true});
   }
 },10000);
+}
+
+for(const inspect of ['true','false'] as const) {
+test(`a selected effort reaches the gateway as reasoning_effort in one request (inspection ${inspect})`,async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-selected-effort-'));
+  let auth:AuthStorage|undefined;let registry:ModelRegistry|undefined;
+  const handlers=new Map<string,Function>();
+  const sourceId=`omniroute-effort-${inspect}`;
+  const cases=[
+    {id:'vendor/plain',effort:'high',tiers:['low','high']},
+    {id:'grok-build-0.1',effort:'xhigh',tiers:['low','medium','high','xhigh']},
+    {id:'openrouter/x-ai/grok-4.20',effort:'max',tiers:['none','low','medium','high','xhigh','max']},
+    {id:'qwen3.8-27b',effort:'high',tiers:['low','medium','high']},
+    {id:'openrouter/xiaomi/mimo-v2.6-flash-mopd',effort:'xhigh',tiers:['low','medium','high','xhigh']},
+  ];
+  const rows=cases.map(c=>({id:c.id,context_length:8192,max_output_tokens:1024,input_modalities:['text'],capabilities:{reasoning:true,tool_calling:true,effort_tiers:c.tiers},pricing:{input:1,output:2}}));
+  const ctx:Record<string,unknown>={models:{current:()=>undefined},isIdle:()=>true,hasUI:false,ui:{notify:()=>{}},setInterval:()=>1,clearTimer:()=>{}};
+  try {
+    auth=await AuthStorage.create(join(root,'auth.db'));
+    registry=new ModelRegistry(auth,join(root,'models.yml'),{
+      ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
+      fetch:async()=>{throw new Error('Unexpected registry network request');},
+    });
+    ctx.modelRegistry=registry;
+    const pi={
+      on:(name:string,handler:Function)=>handlers.set(name,handler),
+      registerCommand:()=>{},
+      registerProvider:(name:string,config:ProviderConfig)=>registry!.registerProvider(name,{...config,apiKey:'fixture-key'},sourceId),
+      setModel:async()=>true,
+    };
+    await installOmniRoute(pi as unknown as ExtensionAPI,{
+      OMNIROUTE_BASE_URL:'https://router.example/v1',OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_INSPECT_REQUESTS:inspect,
+    },async()=>Response.json({data:rows}));
+    await handlers.get('session_start')!({},ctx);
+    const observed=[];
+    for(const c of cases) {
+      const bodies:Record<string,unknown>[]=[];
+      const hostModel=registry.find('omniroute',c.id);
+      expect(hostModel?.api).toBe(inspect==='true'?'omniroute-chat':'openai-completions');
+      const events=streamSimple(hostModel!,context,{
+        apiKey:'fixture-key',reasoning:c.effort as Effort,signal:AbortSignal.timeout(3000),
+        fetch:async(_url,init)=>{
+          bodies.push(JSON.parse(String(init?.body)));
+          return new Response(frame({id:'r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:null}]})+
+            frame({id:'r',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'stop'}]})+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+        },
+      });
+      for await(const _ of events){}
+      expect((await events.result()).stopReason).toBe('stop');
+      observed.push({id:c.id,requests:bodies.length,effort:bodies.at(-1)?.reasoning_effort??null,enableThinking:Object.hasOwn(bodies.at(-1)??{},'enable_thinking')});
+    }
+    expect(observed).toEqual(cases.map(c=>({id:c.id,requests:1,effort:c.effort,enableThinking:false})));
+  } finally {
+    await handlers.get('session_shutdown')?.({},ctx);
+    registry?.unregisterProvider('omniroute');unregisterCustomApis(sourceId);auth?.close();
+    await rm(root,{recursive:true,force:true});
+  }
+},15000);
 }

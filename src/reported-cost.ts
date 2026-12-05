@@ -32,9 +32,10 @@ export function createOmniRouteStream(deps:AdapterDependencies) {
     // OMP sets this marker when dispatching a registered API. Its outer layer
     // already owns the provider permit and has called beforeDispatch. Do not
     // reacquire that permit (a cap of one would deadlock) or repeat its callback.
-    // Direct adapter calls still use the normal native concurrency handling.
+    // The outer loop guard also owns continuations; a second guard would repeat them.
+    // Direct adapter calls still use the native permit and loop guard.
     const nativeOptions:SimpleStreamOptions={...options,headers,fetch:rejectRedirects(options?.fetch??fetch),...(options?.waitForTerminalDrain!==undefined?{
-      maxInFlightRequests:{},beforeDispatch:undefined,
+      maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
     }:{})};
     if(!settings.reportedCost&&!settings.inspectRequests) return streamSimple({...model,api:'openai-completions'},context,nativeOptions);
     const output=createAssistantMessageEventStream();

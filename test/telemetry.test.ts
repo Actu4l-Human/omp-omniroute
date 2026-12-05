@@ -82,3 +82,11 @@ test('a discarded attempt keeps its own reported cost',()=>{
   const r=o.finish({stopReason:'error'},10);
   assert.equal(r.discardedAttempts?.reportedUsd,0.001);assert.deepEqual(r.cost,{source:'unknown'});
 });
+test('the gateway keepalive chunk never names the response model or request',()=>{
+  const o=createRequestObserver('vendor/chat','estimated',0,[]);
+  o.response({status:200,headers:{}});
+  o.sse('{"id":"chatcmpl-keepalive","object":"chat.completion.chunk","created":0,"model":"keepalive","choices":[]}');
+  o.sse('{"id":"real-1","model":"served-model","choices":[]}');
+  const r=o.finish({stopReason:'stop',usage:{}},1);
+  assert.deepEqual([r.responseModel,r.requestId],['served-model','real-1']);
+});

@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies authenticated model discovery, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot (currently 19.4.0), not a frozen compatibility baseline. The gateway contract review covers **OmniRoute v3.8.54** (the latest stable release) and an inspected `release/v3.8.55` development line; 3.8.55 is not yet a tagged release. See [historical source revisions and verification limits](docs/compatibility.md).
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot (currently 19.4.4), not a frozen compatibility baseline. The gateway contract review covers **OmniRoute v3.8.54** (the latest stable release) and an inspected `release/v3.8.55` development line; 3.8.55 is not yet a tagged release. See [historical source revisions and verification limits](docs/compatibility.md).
 
 Package version: **1.7.0**. <!-- x-release-please-version -->
 

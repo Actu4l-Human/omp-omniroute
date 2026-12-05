@@ -14,24 +14,31 @@ function status(amount:UsageAmount):UsageLimit['status']{
  if(ratio!==undefined)return ratio>=1?'exhausted':ratio>=.8?'warning':'ok';
  return amount.used!==undefined && amount.limit===0?'exhausted':'unknown';
 }
-function mapUsage(payload:unknown,key:string|undefined):UsageReport {
+type UsageLabeler=(value:unknown,fallback:string)=>string;
+function usageLabeler(key:string|undefined):UsageLabeler{
  const normalizedKey=key?normalizeLabel(key):'';
- const labelText=(value:unknown,fallback:string)=>{
+ return (value:unknown,fallback:string)=>{
   const normalized=typeof value==='string'?normalizeLabel(value):value;
   return safeLabel(typeof normalized==='string' && normalizedKey?normalized.split(normalizedKey).join('[redacted]'):normalized,fallback);
  };
+}
+function allowance(unit:UsageAmount['unit'],used:number|undefined,limit:number|undefined):UsageAmount{
+ const amount:UsageAmount={unit,...(used!==undefined?{used}:{}),...(limit!==undefined?{limit}:{})};
+ if(used!==undefined && limit!==undefined && limit>0){
+  amount.usedFraction=usedFraction(used,limit);amount.remaining=Math.max(0,limit-used);amount.remainingFraction=amount.remaining/limit;
+ }
+ return amount;
+}
+function mapUsage(payload:unknown,labelText:UsageLabeler):UsageReport {
  const root=asRecord(payload);if(root?.allowed===false)throw new Error('OmniRoute usage request was refused; check the key and allowUsageCommand permission');
  if(root?.allowed!==true)throw new Error('OmniRoute usage response has an invalid shape');
  const report:UsageReport={provider:PROVIDER,fetchedAt:Date.now(),limits:[],notes:['Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance. Cache observation time is not supplied.']};
  const personal=asRecord(root.personal);
- if(personal)for(const period of ['daily','weekly']){
-  const used=numeric(personal[period+'SpentUsd']),limit=numeric(personal[period+'LimitUsd']),resetsAt=reset(personal[period+'ResetAtIso']);
-  const exceeded=personal[period+'Exceeded']===true;
+ if(personal)for(const [key,period] of [['daily','daily'],['weekly','weekly'],['fiveHour','five-hour']] as const){
+  const used=numeric(personal[key+'SpentUsd']),limit=numeric(personal[key+'LimitUsd']),resetsAt=reset(personal[key+'ResetAtIso']);
+  const exceeded=personal[key+'Exceeded']===true;
   if(used===undefined && limit===undefined && !exceeded)continue;
-  const amount:UsageAmount={unit:'usd',...(used!==undefined?{used}:{}),...(limit!==undefined?{limit}:{})};
-  if(used!==undefined && limit!==undefined && limit>0){
-   amount.usedFraction=usedFraction(used,limit);amount.remaining=Math.max(0,limit-used);amount.remainingFraction=amount.remaining/limit;
-  }
+  const amount=allowance('usd',used,limit);
   // OmniRoute 3.8.54 explicitly reports whether the key exceeded each window; trust it over ratio math.
   report.limits.push({id:`personal:${period}`,label:`Personal ${period}`,scope:{provider:PROVIDER,windowId:period},window:{id:period,label:period,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:exceeded?'exhausted':status(amount)});
  }
@@ -60,47 +67,59 @@ function mapUsage(payload:unknown,key:string|undefined):UsageReport {
  if(!snapshots.length)report.notes!.push('No provider quota snapshots were returned. OmniRoute release/v3.8.55-line builds return them only to keys holding the self:account-quota scope or a management scope.');
  return report;
 }
-// OmniRoute 3.8.54 GET /v1/me/status: key-scoped monthly spend, token totals and limit entries.
-function mergeSelfStatus(report:UsageReport,payload:unknown):void{
+const limitSourceLabels:Readonly<Record<string,string>>={usage_limit:'Spend limit',budget:'Budget',token_limit:'Token limit',key_quota:'Key quota'};
+// OmniRoute 3.8.54+ key-scoped spend, token totals and limit entries.
+function mergeSelfStatus(report:UsageReport,payload:unknown,labelText:UsageLabeler):void{
  const root=asRecord(payload);if(!root)return;
  const usage=asRecord(root.usage);const cost=asRecord(usage?.cost);const tokens=asRecord(usage?.tokens);
- if(cost && numeric(cost.usedUsd)!==undefined){
-  const resetsAt=reset(String(cost.resetAt??''));
-  const limit=numeric(cost.limitUsd);const used=numeric(cost.usedUsd)!;
-  const amount:UsageAmount={unit:'usd',used,...(limit!==undefined?{limit}:{})};
-  if(limit!==undefined && limit>0){amount.usedFraction=usedFraction(used,limit);amount.remaining=Math.max(0,limit-used);amount.remainingFraction=amount.remaining/limit;}
-  report.limits.push({id:'status:monthly',label:'Monthly spend',scope:{provider:PROVIDER,windowId:'status-monthly'},window:{id:'status-monthly',label:'monthly',...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount)});
+ const usedUsd=numeric(cost?.usedUsd);
+ const limitUsd=usedUsd===undefined?undefined:numeric(cost?.limitUsd);
+ if(usedUsd!==undefined){
+  const resetsAt=reset(cost?.resetAt);
+  const period=cost?.period==='daily'||cost?.period==='weekly'?cost.period:'monthly';
+  const label=period==='daily'?'Daily spend':period==='weekly'?'Weekly spend':'Monthly spend';
+  const amount=allowance('usd',usedUsd,limitUsd);
+  report.limits.push({id:'status:monthly',label,scope:{provider:PROVIDER,windowId:'status-monthly'},window:{id:'status-monthly',label:period,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount)});
  }
- const occurrences=new Map<string,number>();
+ const seen=new Set<string>();
  for(const entry of Array.isArray(root.limits)?root.limits:[]){
-  const l=asRecord(entry);if(!l)continue;
+  const l=asRecord(entry);if(!l||typeof l.id!=='string'||!l.id.length||l.id.length>256||seen.has(l.id))continue;
   const used=numeric(l.used),limit=numeric(l.limit);if(used===undefined && limit===undefined)continue;
-  const rawType=typeof l.type==='string'?l.type:null,rawLabel=typeof l.label==='string'?l.label:null;
-  const label=safeLabel(rawLabel??rawType??'limit','Limit');
-  const occurrenceKey=JSON.stringify([rawType,rawLabel]);const occurrence=(occurrences.get(occurrenceKey)??0)+1;occurrences.set(occurrenceKey,occurrence);
-  const id='status:'+opaqueId('quota','status',rawType,rawLabel,occurrence);
-  const amount:UsageAmount={unit:'unknown',...(used!==undefined?{used}:{}),...(limit!==undefined?{limit}:{})};
-  if(used!==undefined && limit!==undefined && limit>0)amount.usedFraction=usedFraction(used,limit);
-  const resetsAt=reset(String(l.resetAt??''));
-  report.limits.push({id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id},window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount)});
+  seen.add(l.id);
+  const window=l.window==='minute'||l.window==='daily'||l.window==='weekly'||l.window==='monthly'?l.window:undefined;
+  if(l.source==='usage_limit'&&window&&report.limits.some(row=>row.id===`personal:${window}`))continue;
+  if(l.source==='budget'&&limitUsd!==undefined)continue;
+  const unit=l.metric==='usd'||l.metric==='tokens'||l.metric==='requests'?l.metric:'unknown';
+  const parts=[typeof l.source==='string'&&Object.hasOwn(limitSourceLabels,l.source)?limitSourceLabels[l.source]:'Limit'];
+  if(window)parts.push(window);
+  if(unit==='tokens'||unit==='requests')parts.push(l.tokenMetric==='input'||l.tokenMetric==='output'?`${l.tokenMetric} ${unit}`:unit);
+  const scope=asRecord(l.scope);
+  if(scope?.type==='provider'||scope?.type==='model'){
+   const value=labelText(scope.value,'');if(value)parts.push(`[${value}]`);
+  }
+  const id='status:'+opaqueId('quota','status',l.id),label=parts.join(' '),resetsAt=reset(l.resetAt);
+  const amount=allowance(unit,used,limit);
+  report.limits.push({id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id},window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:l.exceeded===true?'exhausted':status(amount)});
  }
  const parts:string[]=[];
  if(tokens)for(const [key,label] of [['inputTokens','input'],['outputTokens','output'],['cacheReadTokens','cache read'],['cacheCreationTokens','cache write'],['reasoningTokens','reasoning']] as const){const v=numeric(tokens[key]);if(v!==undefined)parts.push(`${label}: ${v}`);}
- if(cost && numeric(cost.listPriceUsd)!==undefined)parts.push(`list-price: ${numeric(cost.listPriceUsd)}`);
- if(parts.length)report.notes!.push(`Self-service monthly tokens/cost: ${parts.join(', ')}`);
+ const listPriceUsd=numeric(cost?.listPriceUsd);
+ if(listPriceUsd!==undefined)parts.push(`list-price: ${listPriceUsd}`);
+ if(parts.length)report.notes!.push(`Self-service token and list-price totals: ${parts.join(', ')}`);
 }
 export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal):Promise<UsageReport>{
  try {
-  const report=mapUsage((await getGatewayJson(config,'usage',key,fetchImpl,signal)).payload,key);
+  const labelText=usageLabeler(key);
+  const report=mapUsage((await getGatewayJson(config,'usage',key,fetchImpl,signal)).payload,labelText);
   // 3.8.54 self-service status is additive: never replace the legacy snapshot, never fail usage when it is absent.
-  try{mergeSelfStatus(report,(await getGatewayJson(config,'meStatus',key,fetchImpl,signal)).payload);}catch{}
+  try{mergeSelfStatus(report,(await getGatewayJson(config,'meStatus',key,fetchImpl,signal)).payload,labelText);}catch{}
   if(!report.limits.length)report.notes!.push('No usable usage data is available; this does not mean zero usage.');
   return report;
  }
  catch(error){if(error instanceof GatewayError && error.status===403)throw new Error('OmniRoute usage requires allowUsageCommand for this API key (HTTP 403); ask your gateway administrator to enable it if desired');if(error instanceof GatewayError && error.status===401)throw new Error('OmniRoute usage authentication failed (HTTP 401); check your API key');throw error;}
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch):UsageProvider{
- return {id:PROVIDER,cacheVersion:6,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:7,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:(params,ctx)=>fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal)};
 }

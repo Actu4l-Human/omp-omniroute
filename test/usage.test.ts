@@ -14,6 +14,16 @@ test('personal daily and weekly USD usage maps without fabricating absent fields
  assert.deepEqual(r.limits[1].amount,{unit:'usd',limit:20});
  assert.equal(r.limits[0].id,'personal:daily');assert.equal(r.limits[1].id,'personal:weekly');assert.equal(r.limits[0].scope.windowId,'daily');assert.equal(r.limits[0].window?.id,'daily');
 });
+test('personal five-hour window maps beside daily and weekly',async()=>{
+ const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,fiveHourSpentUsd:2,fiveHourLimitUsd:4,fiveHourResetAtIso:'2026-12-04T05:00:00Z',fiveHourExceeded:true}}));
+ assert.deepEqual(r.limits.map(l=>l.id),['personal:daily','personal:five-hour']);
+ const five=r.limits[1];
+ assert.deepEqual(five.amount,{unit:'usd',used:2,limit:4,usedFraction:.5,remaining:2,remainingFraction:.5});
+ assert.equal(five.status,'exhausted');assert.equal(five.label,'Personal five-hour');assert.equal(five.scope.windowId,'five-hour');
+ assert.equal(five.window?.resetsAt,Date.parse('2026-12-04T05:00:00Z'));
+ const unset=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,fiveHourLimitUsd:null}}));
+ assert.deepEqual(unset.limits.map(l=>l.id),['personal:daily']);
+});
 test('provider snapshots map explicit raw quotas and do not guess units',async()=>{
  const s={connectionId:'a',provider:'claude',quotas:{session:{usedPercentage:60,resetAt:'2026-11-09T00:00:00Z'},ambiguous:{used:10},requests:{used:5,total:10}}};
  const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,provider:s,providers:[s]}));
@@ -146,14 +156,41 @@ test('absent provider quota snapshots are explained; present ones are not',async
  const shown=await fetchUsageSnapshot(config,'secret',response({allowed:true,providers:[{provider:'claude',connectionId:'a',quotas:{session:{usedPercentage:10}}}]}));
  assert.doesNotMatch(shown.notes!.join(' '),/self:account-quota/);
 });
-test('self-status limits have stable identities independent of usage and truthful notes',async()=>{
- const run=async(used:number)=>fetchUsageSnapshot(config,'secret',(async(url:unknown)=>String(url).endsWith('/me/status')?Response.json({usage:{cost:{usedUsd:2,limitUsd:8,listPriceUsd:5,resetAt:'2026-12-01T00:00:00Z'},tokens:{inputTokens:10,outputTokens:4}},limits:[{type:'requests',label:'Requests',used,limit:100},{type:'requests',label:'Requests',used:1,limit:10},{label:'ignored'}]}):Response.json({allowed:true})) as typeof fetch);
- const a=await run(1),b=await run(50);
- const monthly=a.limits.find(l=>l.id==='status:monthly')!;
- assert.deepEqual(monthly.amount,{unit:'usd',used:2,limit:8,usedFraction:.25,remaining:6,remainingFraction:.75});assert.equal(monthly.window?.resetsAt,Date.parse('2026-12-01T00:00:00Z'));
- const rest=a.limits.filter(l=>l.id!=='status:monthly'),restB=b.limits.filter(l=>l.id!=='status:monthly');
- assert.equal(rest.length,2);assert.notEqual(rest[0].id,rest[1].id);
- assert.deepEqual(rest.map(l=>l.id),restB.map(l=>l.id));
- assert.equal(rest[0].amount.usedFraction,.01);assert.equal(restB[0].amount.usedFraction,.5);assert.equal(rest[0].scope.windowId,rest[0].id);
+test('self-status limits map the gateway entry shape: units, labels, exceeded flags, stable ids',async()=>{
+ const entry=(id:string,source:string,metric:string,window:string,used:number,limit:number,extra:object={})=>({id,source,metric,window,scope:{type:'global',value:null},limit,used,exceeded:false,resetAt:'2026-12-08T00:00:00Z',...extra});
+ const limits=(used:number)=>[
+  entry('usage_limit:weekly','usage_limit','usd','weekly',used,100),
+  entry('key_quota:tpm','key_quota','tokens','minute',10,1000),
+  entry('key_quota:rpm','key_quota','requests','minute',1,10,{exceeded:true}),
+  entry('token_limit:t1','token_limit','tokens','daily',0,0,{tokenMetric:'input',scope:{type:'model',value:'vendor/chat'}}),
+  entry('unrecognized','constructor','other','unknown',1,2,{scope:{type:'provider',value:'vendor/se\u0000cret'}}),
+  entry('key_quota:tpm','key_quota','tokens','minute',999,1000),
+  entry('budget','budget','usd','weekly',2,8),
+  entry('','key_quota','usd','monthly',1,2),
+  entry('x'.repeat(257),'key_quota','usd','monthly',1,2),
+  {id:'no-amount',exceeded:true},
+  {source:'key_quota',metric:'usd',window:'monthly',used:1,limit:2},
+ ];
+ const run=async(list:unknown[],personal?:object)=>fetchUsageSnapshot(config,'secret',(async(url:unknown)=>String(url).endsWith('/me/status')
+  ?Response.json({usage:{cost:{period:'weekly',usedUsd:2,limitUsd:8,listPriceUsd:5,resetAt:'2026-12-01T00:00:00Z'},tokens:{inputTokens:10,outputTokens:4}},limits:list})
+  :Response.json({allowed:true,...(personal?{personal}:{})})) as typeof fetch);
+ const a=await run(limits(1)),b=await run(limits(50).reverse());
+ const cost=a.limits.find(l=>l.id==='status:monthly')!;
+ assert.equal(cost.label,'Weekly spend');assert.deepEqual(cost.amount,{unit:'usd',used:2,limit:8,usedFraction:.25,remaining:6,remainingFraction:.75});
+ assert.deepEqual(cost.window,{id:'status-monthly',label:'weekly',resetsAt:Date.parse('2026-12-01T00:00:00Z')});
+ const rest=a.limits.filter(l=>l.id!=='status:monthly');
+ assert.deepEqual(rest.map(l=>[l.label,l.amount.unit,l.status]),[
+  ['Spend limit weekly (status)','usd','ok'],['Key quota minute tokens (status)','tokens','ok'],
+  ['Key quota minute requests (status)','requests','exhausted'],['Token limit daily input tokens [vendor/chat] (status)','tokens','exhausted'],
+  ['Limit [vendor/[redacted]] (status)','unknown','ok'],
+ ]);
+ assert.deepEqual(rest[0].amount,{unit:'usd',used:1,limit:100,usedFraction:.01,remaining:99,remainingFraction:.99});
+ assert.deepEqual(rest[0].window,{id:rest[0].id,label:'Spend limit weekly',resetsAt:Date.parse('2026-12-08T00:00:00Z')});
+ assert.equal(new Set(rest.map(l=>l.id)).size,5);assert.equal(rest[0].scope.windowId,rest[0].id);
+ assert.equal(rest[1].amount.used,10);assert.equal(b.limits.find(l=>l.label===rest[1].label)?.amount.used,999);
+ const ids=(r:typeof a)=>Object.fromEntries(r.limits.map(l=>[l.label,l.id]));
+ assert.deepEqual(ids(b),ids(a));assert.equal(b.limits.find(l=>l.label==='Spend limit weekly (status)')?.amount.usedFraction,.5);
+ const both=await run(limits(1),{weeklySpentUsd:1,weeklyLimitUsd:100});
+ assert.deepEqual(both.limits.map(l=>l.label).filter(label=>/weekly/i.test(label)),['Personal weekly','Weekly spend']);
  assert.match(a.notes!.join(' '),/input: 10, output: 4, list-price: 5/);assert.doesNotMatch(a.notes!.join(' '),/No usable usage data/);
 });
