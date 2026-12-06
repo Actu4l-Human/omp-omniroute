@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.8.0...v1.8.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* read the answering model from Responses and Messages envelopes ([#17](https://github.com/Actu4l-Human/omp-omniroute/issues/17)) ([10f485f](https://github.com/Actu4l-Human/omp-omniroute/commit/10f485f3fe8e1d31fb855ab6283596adb153183b))
+
 ## [1.8.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.7.1...v1.8.0) (2026-12-06)
 
 
