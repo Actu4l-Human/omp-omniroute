@@ -179,6 +179,34 @@ test('claude speed keeps its own literals from the sent field and from message_s
   const u=unrequested.finish({stopReason:'stop'},10);
   assert.equal(u.requestedTier,'not-requested');assert.equal(u.servedTier,'fast');
 });
+test('the answering model is read from the Responses and Messages envelopes, and a top-level model still wins',()=>{
+  const responses=createRequestObserver('cx/gpt-6.1-sol','unknown',0);
+  responses.response({status:200,headers:{}});
+  responses.sse(JSON.stringify({type:'response.created',response:{id:'resp_1',model:'gpt-6.1-sol',service_tier:'auto'}}),'response.created');
+  responses.sse(JSON.stringify({type:'response.completed',response:{id:'resp_1',model:'gpt-6.1-sol-2026',service_tier:'default'}}),'response.completed');
+  assert.equal(responses.finish({stopReason:'stop'},10).responseModel,'gpt-6.1-sol');
+  const messages=createRequestObserver('cc/claude-sonnet-5-5','unknown',0);
+  messages.response({status:200,headers:{}});
+  messages.sse(JSON.stringify({type:'message_start',message:{id:'msg_1',type:'message',model:'claude-sonnet-5-5',usage:{speed:'standard'}}}),'message_start');
+  messages.sse(JSON.stringify({type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:4}}),'message_delta');
+  assert.equal(messages.finish({stopReason:'stop'},10).responseModel,'claude-sonnet-5-5');
+  const chat=createRequestObserver('codex/gpt-6.1-sol','unknown',0);
+  chat.response({status:200,headers:{}});
+  chat.sse(JSON.stringify({id:'c1',model:'gpt-6.1-sol',choices:[]}));
+  chat.sse(JSON.stringify({type:'response.completed',response:{model:'other-model'}}),'response.completed');
+  assert.equal(chat.finish({stopReason:'stop'},10).responseModel,'gpt-6.1-sol');
+  const both=createRequestObserver('m','unknown',0);
+  both.response({status:200,headers:{}});
+  both.sse(JSON.stringify({type:'response.created',model:'top-level-model',response:{model:'envelope-model'}}),'response.created');
+  assert.equal(both.finish({stopReason:'stop'},10).responseModel,'top-level-model');
+  const hostile=createRequestObserver('m','unknown',0,['sk-secretkey']);
+  hostile.response({status:200,headers:{}});
+  hostile.sse(JSON.stringify({type:'response.created',response:{model:{name:'x'}}}));
+  hostile.sse(JSON.stringify({type:'message_start',message:{model:['x']}}));
+  hostile.sse(JSON.stringify({type:'response.created',response:{model:'sk-secretkey-model'}}));
+  const h=hostile.finish({stopReason:'stop'},10);
+  assert.ok(!JSON.stringify(h).includes('sk-secretkey'));
+});
 test('hostile tier and cost values neither replace valid observations nor retain raw values',()=>{
   const o=createRequestObserver('m','unknown',0);
   o.response({status:200,headers:{}});o.sse('{"usage":{"cost":0.5},"service_tier":"flex"}');
