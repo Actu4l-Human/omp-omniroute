@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { readReportedCost } from './cost.ts';
 
-/** `service_tier` values OMP sends and OpenAI echoes. `standard` is Claude's `speed` value, not an OpenAI tier. */
+/** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
 /** Anthropic `speed` literals; OMP sends `fast` for a `priority` selection and the stream may echo either. */
 const CLAUDE_SPEEDS=['fast','standard'] as const;
@@ -26,7 +26,7 @@ export interface RequestRecord {
   discardedAttempts?:{count:number;reasons:Record<string,number>;tokens:number;reportedUsd?:number};
   /** Tier sent on the wire: an OpenAI `service_tier` or Claude `speed` literal. Absent until a request payload was observed. */
   requestedTier?:RequestedTier;
-  /** Tier the stream reported serving; never inferred from the request or the host message. `unknown` when no protocol field reported one. */
+  /** Tier the response itself reported, never inferred from the request or the host message. This is what the response said, not confirmed service. `unknown` means no recognized tier was observed in this response. */
   servedTier?:ServedTier;
 }
 const obj=(v:unknown):Record<string,unknown> => v && typeof v==='object' && !Array.isArray(v)?v as Record<string,unknown>:{};
@@ -107,7 +107,9 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         const response=obj(frame.response);
         const envelope=terminal?response.usage:type==='message_start'?obj(frame.message).usage:frame.usage;
         const cost=readReportedCost(payload)??nonnegative(obj(envelope).cost);if(cost!==undefined)reported=cost;
-        info.responseModel??=text(frame.model);info.upstreamProvider??=text(frame.provider);info.requestId??=text(frame.id);
+        // Chat chunks name the model at the top level; Responses and Messages name it inside their envelope.
+        const envelopeModel=type==='message_start'?obj(frame.message).model:response.model;
+        info.responseModel??=text(frame.model)??text(envelopeModel);info.upstreamProvider??=text(frame.provider);info.requestId??=text(frame.id);
         // Latest recognized wire tier wins; never infer it from the request.
         if(terminal)noteServed(response.service_tier,OPENAI_TIERS);
         else if(type==='message_start'||type==='message_delta')noteServed(obj(envelope).speed,CLAUDE_SPEEDS);
