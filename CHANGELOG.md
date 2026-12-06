@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.7.1...v1.8.0) (2026-12-06)
+
+
+### Features
+
+* support native Responses and Claude Messages ([#15](https://github.com/Actu4l-Human/omp-omniroute/issues/15)) ([ee6ef5a](https://github.com/Actu4l-Human/omp-omniroute/commit/ee6ef5a003c1ba45c6396b2fc7716ba8b6f18302))
+
 ## [1.7.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.7.0...v1.7.1) (2026-12-05)
 
 
