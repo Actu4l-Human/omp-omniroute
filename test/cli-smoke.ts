@@ -2,14 +2,39 @@ import { mkdtemp, rm, mkdir, copyFile, cp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { RpcClient } from '@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client';
 import { testEnvironment } from './run-bun.ts';
 const externalCli=process.env.OMNIROUTE_SMOKE_CLI;
 const cliCommand=externalCli?[Bun.which(externalCli)??resolve(externalCli)]:[process.execPath,'--no-env-file',resolve('node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js')];
 const root=await mkdtemp(join(tmpdir(),'omp-omniroute-smoke-'));
 const calls:string[]=[];const requestHeaders:Headers[]=[];let failModels=false;
+const codexId='cx/gpt-6.1-sol';
+const codexRequests:{model:unknown;tier:unknown;tag:string|null}[]=[];
 const fixturePath=join(root,'tool-fixture.txt');const marker='OMNIROUTE_TOOL_FIXTURE_7b42';
 let toolScenario:{requests:number;followUp:boolean;failure?:unknown}|undefined;
+// Native-protocol rows: Responses is selected by api_format:'responses' or supported_endpoints without 'chat';
+// Messages only for verified Claude ownership. IDs are preserved verbatim on the wire, prefix included.
+// codex/ and gh/ cover the canonical and alias Responses prefixes; cx/ stays the chat-completions tier row.
+const responsesId='codex/gpt-6.1-sol';
+const responsesAliasId='gh/gpt-6.1-sol';
+const claudeId='cc/claude-sonnet-5-5';
+const anthropicId='anthropic/claude-haiku-4-5-20251001';
+type WireRequest={path:string;method:string;headers:Headers;body:Record<string,unknown>};
+const nativeRequests:WireRequest[]=[];
+const responsesCost=0.0211;const messagesCost=0.0337;
 const frame=(data:unknown)=>`data: ${JSON.stringify(data)}\n\n`;
+/** One Anthropic Messages SSE stream in canonical frame order. */
+const anthropicFrame=(type:string,payload:Record<string,unknown>)=>`event: ${type}\ndata: ${JSON.stringify({type,...payload})}\n\n`;
+function anthropicStream(messageId:string,model:string,blocks:Record<string,unknown>[],stop:'end_turn'|'tool_use',outputTokens:number,cost:number){
+  return anthropicFrame('message_start',{message:{id:messageId,type:'message',role:'assistant',model,content:[],usage:{input_tokens:120,output_tokens:1}}})+
+    blocks.flatMap((block,index)=>[
+      anthropicFrame('content_block_start',{index,content_block:block.start}),
+      ...block.deltas.map(delta=>anthropicFrame('content_block_delta',{index,delta})),
+      anthropicFrame('content_block_stop',{index}),
+    ]).join('')+
+    anthropicFrame('message_delta',{delta:{stop_reason:stop},usage:{output_tokens:outputTokens,cost}})+
+    anthropicFrame('message_stop',{});
+}
 function record(value:unknown):Record<string,unknown>{
   assert.ok(value!==null && typeof value==='object' && !Array.isArray(value),'Expected a JSON object');
   return value as Record<string,unknown>;
@@ -17,22 +42,34 @@ function record(value:unknown):Record<string,unknown>{
 function records(value:unknown):Record<string,unknown>[]{
   assert.ok(Array.isArray(value),'Expected a JSON array');return value.map(record);
 }
+let gatewayPrefix='/v1';let nativeFailure:unknown;let fastRequested=false;
 const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
-  const path=new URL(request.url).pathname;calls.push(path);
+  // A configured gateway prefix precedes /v1 on the wire; strip it so each route asserts the full path once.
+  const pathname=new URL(request.url).pathname;calls.push(pathname);
+  const path=pathname.slice(gatewayPrefix.length);
   if(request.headers.get('authorization')!=='Bearer fixture-key'){
     if(toolScenario)toolScenario.failure=new Error('Missing fixture bearer');
     return new Response('Unauthorized',{status:401});
   }
-  if(path==='/v1/models' && failModels)return new Response('Fixture outage',{status:503});
-  if(path==='/v1/models')return Response.json({data:[
+  if(path==='/models' && failModels)return new Response('Fixture outage',{status:503});
+  if(path==='/models')return Response.json({data:[
     {id:'fixture-chat',type:'chat',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true},pricing:{input:1,output:2}},
     {id:'fixture-embedding',type:'embedding',context_length:8192},
     {id:'fixture-image',type:'image'},
+    {id:codexId,type:'chat',owned_by:'cx',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true}},
+    {id:responsesId,type:'chat',owned_by:'cx',api_format:'responses',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true},pricing:{input:3,output:4}},
+    {id:responsesAliasId,type:'chat',owned_by:'gh',supported_endpoints:['responses','ws:/responses'],context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true}},
+    {id:claudeId,type:'chat',owned_by:'claude',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','high']},pricing:{input:5,output:6}},
+    {id:anthropicId,type:'chat',owned_by:'anthropic',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true}},
   ]});
-  if(path==='/v1/models/health')return Response.json({data:[{id:'fixture-chat',state:'ok'}]});
-  if(path==='/api/usage/om-usage')return Response.json({allowed:true,personal:{dailySpentUsd:1.25,dailyLimitUsd:5}});
-  if(path==='/v1/chat/completions')requestHeaders.push(request.headers);
-  if(path==='/v1/chat/completions' && toolScenario){
+  if(path==='/models/health')return Response.json({data:[{id:'fixture-chat',state:'ok'}]});
+  if(pathname===gatewayPrefix.slice(0,-3)+'/api/usage/om-usage')return Response.json({allowed:true,personal:{dailySpentUsd:1.25,dailyLimitUsd:5}});
+  if(path==='/chat/completions')requestHeaders.push(request.headers);
+  if(path==='/chat/completions'){
+    const body=record(await request.clone().json());
+    if(body.model===codexId)codexRequests.push({model:body.model,tier:body.service_tier,tag:request.headers.get('x-omniroute-session-id')});
+  }
+  if(path==='/chat/completions' && toolScenario){
     try{
       assert.equal(request.method,'POST');
       const body=record(await request.json());assert.equal(body.model,'fixture-chat');
@@ -62,18 +99,95 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
         {headers:{'content-type':'text/event-stream'}});
     }catch(error){toolScenario.failure=error;return new Response('Invalid tool scenario request',{status:400});}
   }
-  if(path==='/v1/chat/completions')return new Response(frame({id:'r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:'OmniRoute smoke passed.'},finish_reason:null}]})+
+  if(path==='/chat/completions')return new Response(frame({id:'r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:'OmniRoute smoke passed.'},finish_reason:null}]})+
     frame({id:'r',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'stop'}]})+
     frame({id:'r',object:'chat.completion.chunk',choices:[],usage:{prompt_tokens:100,completion_tokens:10,total_tokens:110,cost:0.0123}})+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+  if(path==='/responses'||path==='/messages')return nativeProtocol(path,pathname,request);
   return new Response('Not found',{status:404});
+  /** Responses and Messages round trips: a streamed read call, the real file result, then final text. */
+  async function nativeProtocol(route:'/responses'|'/messages',fullPath:string,request:Request):Promise<Response>{
+    try{
+      assert.equal(request.method,'POST');
+      const body=record(await request.json());const headers=request.headers;
+      nativeRequests.push({path:fullPath,method:request.method,headers,body});
+      const responses=route==='/responses';
+      const expectedModel=responses?(gatewayPrefix==='/v1'?responsesId:responsesAliasId):(gatewayPrefix==='/v1'?claudeId:anthropicId);
+      assert.equal(body.model,expectedModel,'Wire model ID must be the exact gateway ID');
+      assert.equal(headers.get('authorization'),'Bearer fixture-key');
+      assert.equal(headers.get('x-api-key'),null,'Bearer-only gateway must not receive x-api-key');
+      const sse={headers:{'content-type':'text/event-stream'}};
+      if(responses){
+        assert.equal(body.stream,true);assert.equal(body.store,false);assert.equal(body.previous_response_id,undefined);
+        // OMP sends `service_tier` only when a Fast tier is requested; the wrapper strips it for
+        // Copilot-shaped ids. The served-tier echo is nested in the terminal event and may downgrade.
+        const copilotShape=/^(?:gh|github)\//.test(expectedModel);
+        assert.equal(body.service_tier,fastRequested&&!copilotShape?'priority':undefined,'Unexpected service_tier for '+expectedModel);
+        const servedTier=fastRequested&&!copilotShape?'priority':'default';
+        assert.deepEqual(records(body.tools).map(tool=>tool.name).filter(name=>name!=='report_issue'),['read']);
+        const outputs=records(body.input).filter(item=>item.type==='function_call_output');
+        if(outputs.length===0){
+          const args=JSON.stringify({path:fixturePath});const split=Math.floor(args.length/2);
+          const call={type:'function_call',id:'fc_tool_1',call_id:'call_read_native_1',name:'read',arguments:args};
+          return new Response(
+            frame({type:'response.created',response:{id:'resp_tool',status:'in_progress'}})+
+            frame({type:'response.output_item.added',output_index:0,item:{...call,arguments:''}})+
+            frame({type:'response.function_call_arguments.delta',item_id:call.id,output_index:0,delta:args.slice(0,split)})+
+            frame({type:'response.function_call_arguments.delta',item_id:call.id,output_index:0,delta:args.slice(split)})+
+            frame({type:'response.function_call_arguments.done',item_id:call.id,output_index:0,arguments:args})+
+            frame({type:'response.output_item.done',output_index:0,item:call})+
+            frame({type:'response.completed',response:{id:'resp_tool',status:'completed',model:body.model,service_tier:servedTier,output:[call],usage:{input_tokens:120,output_tokens:14,total_tokens:134,cost:responsesCost}}}),sse);
+        }
+        assert.equal(outputs.length,1,'Unexpected extra Responses request');assert.equal(outputs[0].call_id,'call_read_native_1');
+        assert.ok(String(outputs[0].output).includes(marker),'Read tool did not return the file marker');
+        const message={type:'message',id:'msg_final',role:'assistant',status:'completed',content:[{type:'output_text',text:'Native fixture verified.'}]};
+        return new Response(
+          frame({type:'response.created',response:{id:'resp_final',status:'in_progress'}})+
+          frame({type:'response.output_item.added',output_index:0,item:{...message,content:[]}})+
+          frame({type:'response.output_text.delta',item_id:message.id,output_index:0,content_index:0,delta:'Native fixture verified.'})+
+          frame({type:'response.output_item.done',output_index:0,item:message})+
+          frame({type:'response.completed',response:{id:'resp_final',status:'completed',model:body.model,service_tier:servedTier,output:[message],usage:{input_tokens:130,output_tokens:9,total_tokens:139,cost:responsesCost}}}),sse);
+      }
+      // A selected effort must reach the gateway as native adaptive thinking and output_config.
+      assert.equal(body.stream,true);assert.ok(Number(body.max_tokens)>0);
+      if(expectedModel===claudeId){
+        assert.equal(record(body.thinking).type,'adaptive');
+        assert.equal(record(body.output_config).effort,'high');
+      }
+      // A gateway relay is not the first-party endpoint: no Claude Code OAuth profile or beta fingerprint.
+      const beta=headers.get('anthropic-beta')??'';
+      assert.ok(!/claude-code|oauth-|cch=/.test(beta),'Relay must not carry Claude Code/OAuth betas: '+beta);
+      assert.equal(headers.get('x-app'),null);
+      assert.equal(headers.get('anthropic-version'),'2023-06-01');
+      assert.deepEqual(records(body.tools).map(tool=>tool.name).filter(name=>name!=='report_issue'),['read']);
+      const messages=records(body.messages);
+      const blocks=(role:string)=>messages.filter(message=>message.role===role&&typeof message.content!=='string').flatMap(message=>records(message.content));
+      const results=blocks('user').filter(block=>block.type==='tool_result');
+      if(results.length===0){
+        const args=JSON.stringify({path:fixturePath});const split=Math.floor(args.length/2);
+        return new Response(anthropicStream('msg_native_tool',body.model,[
+          {start:{type:'text',text:''},deltas:[{type:'text_delta',text:'Reading the fixture.'}]},
+          {start:{type:'tool_use',id:'toolu_native_1',name:'read',input:{}},deltas:[{type:'input_json_delta',partial_json:args.slice(0,split)},{type:'input_json_delta',partial_json:args.slice(split)}]},
+        ],'tool_use',24,messagesCost),sse);
+      }
+      assert.equal(results.length,1,'Unexpected extra Messages request');
+      assert.equal(results[0].tool_use_id,'toolu_native_1');assert.equal(results[0].is_error,false);
+      assert.ok(JSON.stringify(results[0].content).includes(marker),'Read tool did not return the file marker');
+      const uses=blocks('assistant').filter(block=>block.type==='tool_use');
+      assert.equal(uses.length,1);assert.equal(uses[0].id,'toolu_native_1');assert.equal(uses[0].name,'read');
+      assert.deepEqual(uses[0].input,{path:fixturePath});
+      return new Response(anthropicStream('msg_native_final',body.model,[
+        {start:{type:'text',text:''},deltas:[{type:'text_delta',text:'Native fixture '},{type:'text_delta',text:'verified.'}]},
+      ],'end_turn',9,messagesCost),sse);
+    }catch(error){nativeFailure=error;return new Response('Invalid native scenario request',{status:400});}
+  }
 }});
-async function run(args:string[], reported:boolean,extraEnv:Record<string,string>={}) {
-  const proc=Bun.spawn([...cliCommand,...args],{
-    cwd:root,env:{...cliEnv,
-      OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/v1`,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extraEnv},
-    stdout:'pipe',stderr:'pipe',timeout:45000,
-  });
+const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`http://127.0.0.1:${server.port}/v1`)=>({...cliEnv,
+  OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extra,
+});
+async function run(args:string[], reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string) {
+  const proc=Bun.spawn([...cliCommand,...args],{cwd:root,env:cliEnvironment(reported,extraEnv,baseUrl),stdout:'pipe',stderr:'pipe',timeout:45000});
   const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);
+  if(nativeFailure)throw nativeFailure;
   assert.equal(code,0,stderr+'\n'+stdout);return stdout;
 }
 let cliEnv:NodeJS.ProcessEnv;
@@ -91,7 +205,10 @@ try {
   const extension=join(extensionDir,'index.ts');
   const discovered=JSON.parse(await run(['models','omniroute','--kind','all','--json'],false));
   assert.deepEqual(records(record(discovered).models).map(m=>({id:m.id,kind:m.kind})).sort((a,b)=>String(a.id).localeCompare(String(b.id))),[
+    {id:anthropicId,kind:'chat'},
+    {id:claudeId,kind:'chat'},{id:responsesId,kind:'chat'},{id:codexId,kind:'chat'},
     {id:'fixture-chat',kind:'chat'},{id:'fixture-embedding',kind:'embedding'},{id:'fixture-image',kind:'image'},
+    {id:responsesAliasId,kind:'chat'},
   ]);
   console.log('Automatic directory discovery in a fresh profile:',JSON.stringify(discovered));
   const usage=record(JSON.parse(await run(['usage','--provider','omniroute','--json'],false)));
@@ -106,7 +223,7 @@ try {
     console.log(`Model-list mode reported-cost=${reported}:`,JSON.stringify(models));
     const text=JSON.stringify(models);
     for(const name of ['fixture-chat','fixture-embedding','fixture-image'])assert.ok(text.includes(name));
-    assert.deepEqual(models.models.map((m:any)=>m.kind).sort(),['chat','embedding','image']);
+    assert.deepEqual(models.models.map((m:any)=>m.kind).sort(),['chat','chat','chat','chat','chat','chat','embedding','image']);
     const response=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],reported);
     assert.ok(response.includes('OmniRoute smoke passed.'),response);
     if(reported)assert.ok(response.includes('0.0123'),response);
@@ -118,6 +235,32 @@ try {
     console.log(`CLI read-tool round trip reported-cost=${reported}: two requests, file marker received, final text delivered`);
     toolScenario=undefined;
   }
+  // Native Responses and Messages read-tool round trips on the real CLI: Bearer-only auth, exact wire
+  // model IDs, a streamed read call, the real file result, then final text with a nested reported cost.
+  const nativeArgs=(model:string)=>['--no-extensions','-e',extension,'--tools','read','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model',`omniroute/${model}`,'--mode','json','-p','Read the fixture file and confirm its contents.'];
+  const nativeRoundTrips:[string,string,number][]=[[responsesId,'/v1/responses',responsesCost],[claudeId,'/v1/messages',messagesCost]];
+  for(const [model,route,cost] of nativeRoundTrips) {
+    nativeFailure=undefined;nativeRequests.length=0;fastRequested=model===responsesId;
+    const response=await run([...(model===claudeId?['--thinking','high']:[]),...nativeArgs(fastRequested?`${model}:fast`:model)],true);
+    assert.ok(response.includes('Native fixture verified.'),response);
+    assert.ok(response.includes(String(cost)),'Nested reported cost missing on '+route);
+    assert.deepEqual(nativeRequests.map(r=>r.path),[route,route],'Expected exactly two '+route+' requests');
+    assert.ok(nativeRequests.every(r=>r.method==='POST'));
+    for(const sent of nativeRequests)assert.match(sent.headers.get('x-omniroute-session-id')??'',/^omp-[a-f0-9]{32}$/);
+    console.log(`CLI native ${route} read-tool round trip: two requests, exact wire ID ${model}, Bearer only, file marker received, nested reported cost ${cost}`);
+  }
+  // A configured gateway prefix precedes /v1 on every native route; alias rows keep their exact IDs too.
+  gatewayPrefix='/gateway/v1';
+  const prefixedBase=`http://127.0.0.1:${server.port}/gateway/v1`;
+  for(const [model,route] of [[responsesAliasId,'/gateway/v1/responses'],[anthropicId,'/gateway/v1/messages']] as const) {
+    nativeFailure=undefined;nativeRequests.length=0;fastRequested=model===responsesAliasId;
+    const response=await run(nativeArgs(fastRequested?`${model}:fast`:model),true,{},prefixedBase);
+    assert.ok(response.includes('Native fixture verified.'),response);
+    assert.deepEqual(nativeRequests.map(r=>r.path),[route,route],'Prefixed '+route+' requests did not preserve the gateway path');
+  }
+  gatewayPrefix='/v1';nativeRequests.length=0;
+  assert.ok(calls.includes('/gateway/v1/models'),'Prefixed discovery did not preserve the gateway path');
+  console.log('CLI native Responses/Messages prefixed gateway path: alias rows preserved exact IDs and /gateway/v1 prefix');
   const overridesPath=join(root,'overrides.json');await writeFile(overridesPath,JSON.stringify({'fixture-chat':{context_length:16384,capabilities:{vision:true},pricing:{input:3,output:4}}}));
   const controlled=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],true,{OMNIROUTE_OVERRIDES_FILE:overridesPath,OMNIROUTE_STICKY_SESSIONS:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'});
   assert.ok(controlled.includes('OmniRoute smoke passed.'));
@@ -125,11 +268,30 @@ try {
   const overridden=JSON.parse(await run(['models','omniroute','--kind','all','--json','--no-extensions','-e',extension],true));
   assert.equal(overridden.models.find((m:any)=>m.id==='fixture-chat').contextWindow,16384);
   console.log('Actual CLI request controls and persisted override mapping: passed');
-  // Reuse the persisted custom-API catalog with cost mode now disabled and discovery down.
+  const chatArgs=['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title'];
+  const rpc=new RpcClient({args:chatArgs,model:`omniroute/${codexId}`,command:cliCommand,cwd:root,env:cliEnvironment(true)});
+  try {
+    await rpc.start();
+    assert.deepEqual(await rpc.setFastMode(true),{enabled:true,active:true});
+    const fast=await rpc.promptAndWait('Run on the fast tier.',undefined,5000);
+    assert.ok(JSON.stringify(fast).includes('0.0123'),'Reported cost missing on Fast turn');
+    assert.deepEqual(await rpc.setFastMode(false),{enabled:false,active:false});
+    await rpc.promptAndWait('Run without a tier override.',undefined,5000);
+    assert.equal(await rpc.setSlowMode(true),true);
+    await rpc.promptAndWait('Run on the flex tier.',undefined,5000);
+    await rpc.setModel('omniroute','fixture-chat');
+    await assert.rejects(rpc.setFastMode(true),/Fast mode is unavailable/);
+  } finally {await rpc.stop();}
+  const fastSelector=await run([...chatArgs,'--model',`omniroute/${codexId}:fast`,'--mode','json','-p','Run with the fast selector.'],true);
+  assert.ok(fastSelector.includes('0.0123'));
+  assert.deepEqual(codexRequests.map(r=>[r.model,r.tier]),[[codexId,'priority'],[codexId,undefined],[codexId,'flex'],[codexId,'priority']]);
+  for(const request of codexRequests)assert.match(request.tag??'',/^omp-[a-f0-9]{32}$/);
+  console.log('Native OMP Fast/Flex controls and :fast selector: passed');
+  // Reuse the persisted catalog with cost mode now disabled and discovery down.
   failModels=true;
   const cached=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],false);
   assert.ok(cached.includes('OmniRoute smoke passed.'));assert.ok(!cached.includes('0.0123'));
-  console.log('Cached custom-API fallback after disabling reported-cost mode: passed');
-  assert.ok(calls.includes('/v1/models'));assert.ok(calls.includes('/v1/chat/completions'));
-  console.log('CLI smoke test passed: automatic/explicit loading, three model kinds, chat, read-tool round trips, controls, reported cost and cached fallback.');
+  console.log('Cached catalog fallback after disabling reported-cost mode: passed');
+  assert.ok(calls.includes('/v1/models'));assert.ok(calls.includes('/v1/chat/completions'));assert.ok(calls.includes('/v1/responses'));assert.ok(calls.includes('/v1/messages'));
+  console.log('CLI smoke test passed: automatic/explicit loading, three model kinds, chat, native Responses/Messages read-tool round trips, controls, reported cost and cached fallback.');
 } finally {server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}

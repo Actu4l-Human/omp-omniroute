@@ -12,7 +12,7 @@ function signature(model:OmniRouteModel,meta:ModelMetadata|undefined):Record<Cha
     rates:[model.cost?.input,model.cost?.output,model.cost?.cacheRead,model.cost?.cacheWrite,meta?.pricingStatus,sorted(meta?.missingPriceFields)],
     capabilities:[model.reasoning,model.supportsTools,meta?.tools,sorted(model.input),model.thinking?.mode,sorted(model.thinking?.efforts),model.compat && 'supportsReasoningEffort' in model.compat ? model.compat.supportsReasoningEffort : undefined,model.compat && 'reasoningDisableMode' in model.compat ? model.compat.reasoningDisableMode : undefined],
     limits:[model.contextWindow,model.maxTokens],
-    transport:[model.kind],
+    transport:[model.kind,model.api==='omniroute-chat'?'openai-completions':model.api],
   };
 }
 const identity=(model:OmniRouteModel):CatalogModelName=>({id:model.id,name:model.name??model.id});

@@ -52,6 +52,36 @@ test('selects embedding and image transports and excludes unsupported types', ()
   assert.deepEqual(models.map(x => [x.id,x.api,x.kind]), [['embed','openai-embeddings','embedding'],['image','openai-images','image']]);
   assert.equal(models[0].reasoning,false);
 });
+test('uses Responses only on routes advertising it or explicitly overridden',()=>{
+  const rows={data:[chat({id:'cx/gpt-6.1-sol',api_format:'responses'}),
+    chat({id:'codex/gpt-6.1-sol',supported_endpoints:['responses']}),
+    chat({id:'gh/gpt-6.1-sol',supported_endpoints:['responses','ws:/responses']}),
+    chat({id:'github/gpt-6.1-sol',supported_endpoints:['chat','responses']}),
+    chat({id:'openai/gpt-6.1-sol'}),chat({id:'openrouter/openai/gpt-6.1-sol',api_format:'https://elsewhere.example/responses'}),
+  ]};
+  const overrides={'cx/gpt-6.1-sol':{api:'openai-completions'},'openai/gpt-6.1-sol':{api:'openai-responses'}} as const;
+  assert.deepEqual(mapCatalog(rows,config(),overrides,true).models.map(({id,api})=>[id,api]),[
+    ['cx/gpt-6.1-sol','openai-completions'],['codex/gpt-6.1-sol','openai-responses'],
+    ['gh/gpt-6.1-sol','openai-responses'],['github/gpt-6.1-sol','openai-completions'],
+    ['openai/gpt-6.1-sol','openai-responses'],['openrouter/openai/gpt-6.1-sol','openai-completions'],
+  ]);
+  assert.ok(mapCatalog(rows,config(),overrides).models.every(row=>row.api==='omniroute-chat'));
+});
+test('uses native Messages for verified Claude routes without converting lookalikes or mirrors',()=>{
+  const rows={data:[chat({id:'cc/claude-opus-5-5',owned_by:'claude'}),
+    chat({id:'claude/claude-haiku-4-5-20251001',owned_by:'claude'}),
+    chat({id:'anthropic/claude-opus-4.5',owned_by:'anthropic'}),
+    chat({id:'claude/claude-opus-5-5',owned_by:'openrouter'}),chat({id:'cc/claude-sonnet-5-5'}),
+    chat({id:'claude/combo/work',owned_by:'claude'}),chat({id:'cc/claude-opus-5-5-high',owned_by:'claude'})]};
+  assert.deepEqual(mapCatalog(rows,config(),{},true).models.map(({id,api,thinking})=>[id,api,thinking?.mode]),[
+    ['cc/claude-opus-5-5','anthropic-messages','anthropic-adaptive'],
+    ['claude/claude-haiku-4-5-20251001','anthropic-messages','budget'],
+    ['anthropic/claude-opus-4.5','anthropic-messages','anthropic-budget-effort'],
+    ['claude/claude-opus-5-5','openai-completions','effort'],['cc/claude-sonnet-5-5','openai-completions','effort'],
+    ['claude/combo/work','openai-completions','effort'],
+    ['cc/claude-opus-5-5-high','openai-completions','effort'],
+  ]);
+});
 test('none effort tier enables real thinking-off without becoming a selectable effort', () => {
   const caps=(effort_tiers:string[])=>({reasoning:true,tool_calling:true,effort_tiers});
   const {models}=mapCatalog({data:[chat({id:'a',capabilities:caps(['none','low','high'])}),chat({id:'b',capabilities:caps(['none'])})]},config());

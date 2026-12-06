@@ -1,4 +1,6 @@
-import {createAssistantMessageEventStream,streamSimple,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
+import {createAssistantMessageEventStream,streamSimple,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions} from '@oh-my-pi/pi-ai';
+import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
+import {usesChatAdapter} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
 import {buildRequestHeaders,createRequestObserver,type RequestControls,type RequestRecord} from './telemetry.ts';
 
@@ -10,6 +12,7 @@ export interface AdapterDependencies {
   getSecrets?():string[];
   onRequest?(record:RequestRecord):void;
 }
+type NativeChatStreams=Pick<typeof builtins,'streamOpenAICompletions'|'streamOpenAIResponses'|'streamAnthropic'>;
 type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
 /** Refuse to follow redirects on chat requests: the API key must only reach the configured gateway origin. */
 export function rejectRedirects(base:FetchImpl):FetchImpl {
@@ -24,20 +27,15 @@ export function rejectRedirects(base:FetchImpl):FetchImpl {
   if(base.preconnect)guarded.preconnect=base.preconnect;
   return guarded;
 }
-/** Provider-scoped wrapper. The native openai-completions API is never replaced. */
-export function createOmniRouteStream(deps:AdapterDependencies) {
-  return (model:Model<Api>,context:Context,options?:SimpleStreamOptions):AssistantMessageEventStream=>{
-    const settings={...deps.getSettings()};
-    const headers=buildRequestHeaders(settings,options?.sessionId??deps.getSessionId?.(),options?.headers);
-    // OMP sets this marker when dispatching a registered API. Its outer layer
-    // already owns the provider permit and has called beforeDispatch. Do not
-    // reacquire that permit (a cap of one would deadlock) or repeat its callback.
-    // The outer loop guard also owns continuations; a second guard would repeat them.
-    // Direct adapter calls still use the native permit and loop guard.
-    const nativeOptions:SimpleStreamOptions={...options,headers,fetch:rejectRedirects(options?.fetch??fetch),...(options?.waitForTerminalDrain!==undefined?{
-      maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
-    }:{})};
-    if(!settings.reportedCost&&!settings.inspectRequests) return streamSimple({...model,api:'openai-completions'},context,nativeOptions);
+/** Provider-scoped wrapper. The native API is never replaced globally. */
+export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:NativeChatStreams) {
+  // Both entry points share observation and headers; only the legacy adapter
+  // re-enters the host dispatcher to translate its simple options.
+  const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream):AssistantMessageEventStream=>{
+    const settings=deps.getSettings();
+    const headers=usesChatAdapter(settings)?buildRequestHeaders(settings,options.sessionId??deps.getSessionId?.(),options.headers):options.headers;
+    const nativeOptions={...options,headers,fetch:rejectRedirects(options.fetch??fetch)};
+    if(!settings.reportedCost&&!settings.inspectRequests) return delegate(nativeOptions);
     const output=createAssistantMessageEventStream();
     const secrets=[...(deps.getSecrets?.()??[]),...(typeof options?.apiKey==='string'?[options.apiKey]:[])];
     const observer=createRequestObserver(model.id,deps.getPricingStatus?.(model.id),Date.now(),secrets);
@@ -48,14 +46,19 @@ export function createOmniRouteStream(deps:AdapterDependencies) {
     };
     void(async()=>{
       try {
-        const inner=streamSimple({...model,api:'openai-completions'},context,{
+        const inner=delegate({
           ...nativeOptions,
+          ...(settings.inspectRequests?{onPayload:async(payload,wireModel,signal)=>{
+            const replacement=await options.onPayload?.(payload,wireModel,signal);
+            try{observer.payload(replacement===undefined?payload:replacement);}catch{/* Inspection must not break inference. */}
+            return replacement;
+          }}:{}),
           onResponse:async(response,wireModel,signal)=>{observer.response(response);await options?.onResponse?.(response,wireModel,signal);},
           onDiscardedAttempt:(message,reason)=>{
             try{observer.discarded(message,reason);}catch{/* Observability must not break inference. */}
             options?.onDiscardedAttempt?.(message,reason);
           },
-          onSseEvent:(event,wireModel)=>{observer.sse(event.data);options?.onSseEvent?.(event,wireModel);},
+          onSseEvent:(event,wireModel)=>{observer.sse(event.data,event.event);options?.onSseEvent?.(event,wireModel);},
         });
         for await(const event of inner) {
           if(event.type==='done'||event.type==='error') {
@@ -74,4 +77,40 @@ export function createOmniRouteStream(deps:AdapterDependencies) {
     })();
     return output;
   };
+  const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={}):AssistantMessageEventStream=>{
+    // The outer custom-API dispatch owns the permit, callback and loop guard.
+    const guarded=options.waitForTerminalDrain===undefined?options:{
+      ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
+    };
+    return stream(model,guarded,opts=>streamSimple({...model,api:'openai-completions'},context,opts));
+  };
+  const native=nativeStreams && ((model:Model<Api>,context:Context,options:StreamOptions)=>{
+    const tierOptions=/^(?:gh|github)\//.test(model.id)?{...options,serviceTier:undefined}:options;
+    switch(model.api) {
+      case 'openai-responses': {
+        const chat=model as Model<'openai-responses'>;
+        const responseOptions:OpenAIResponsesOptions={...tierOptions,statefulResponses:false,storeResponses:false,preferWebsockets:false};
+        return stream(chat,responseOptions,opts=>nativeStreams.streamOpenAIResponses(chat,context,opts));
+      }
+      case 'anthropic-messages': {
+        const chat=model as Model<'anthropic-messages'>;
+        const headers={...options.headers};
+        if(options.apiKey){
+          for(const name of Object.keys(headers))if(name.toLowerCase()==='authorization')delete headers[name];
+          headers.Authorization=`Bearer ${options.apiKey}`;
+        }
+        const messagesOptions:AnthropicOptions={...options,headers,isOAuth:false,omitClaudeCodeAppHeaders:true,statefulResponses:false};
+        return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,context,opts));
+      }
+      case 'openai-completions': {
+        const chat=model as Model<'openai-completions'>;
+        const completionOptions:OpenAICompletionsOptions=tierOptions;
+        const settings=deps.getSettings();
+        if(!usesChatAdapter(settings))return nativeStreams.streamOpenAICompletions(chat,context,completionOptions);
+        return stream(chat,completionOptions,opts=>nativeStreams.streamOpenAICompletions(chat,context,opts));
+      }
+      default: throw new Error('Unsupported OmniRoute chat API');
+    }
+  });
+  return Object.assign(legacy,{native});
 }

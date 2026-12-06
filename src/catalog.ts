@@ -91,7 +91,7 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     ...(env.OMNIROUTE_IMAGE_COUNT_BUDGET?{imageCountBudget:interval('OMNIROUTE_IMAGE_COUNT_BUDGET',env.OMNIROUTE_IMAGE_COUNT_BUDGET,0,1,2000)}:{}),
   };
 }
-export function usesChatAdapter(config:Config):boolean {
+export function usesChatAdapter(config:Pick<Config,'reportedCost'|'inspectRequests'|'stickySessions'|'bypassCache'|'bypassMemory'|'noLog'>):boolean {
   return config.reportedCost || config.inspectRequests || config.stickySessions || config.bypassCache || config.bypassMemory || config.noLog;
 }
 function compileGlob(glob: string): RegExp {
@@ -113,7 +113,25 @@ function price(pricing: Record<string, unknown>, perMillion: string, perToken: s
   const converted = fallback === undefined ? undefined : fallback * 1e6;
   return converted !== undefined && Number.isFinite(converted) ? converted : undefined;
 }
-export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}): Catalog {
+function chatApi(id:string,row:Record<string,unknown>,override:ModelOverride|undefined,config:Config,nativeChat:boolean) {
+  if(!nativeChat)return usesChatAdapter(config)?'omniroute-chat':'openai-completions';
+  if(override?.api==='openai-completions'||override?.api==='openai-responses'||override?.api==='anthropic-messages')return override.api;
+  // The gateway applies a Claude effort suffix only when translating from another protocol.
+  if(!/-(?:low|medium|high|xhigh|max)$/.test(id)&&((row.owned_by==='claude'&&/^(?:cc|claude)\/claude-[^/]+$/.test(id))||
+    (row.owned_by==='anthropic'&&/^anthropic\/claude-[^/]+$/.test(id))))return 'anthropic-messages';
+  const endpoints=row.supported_endpoints;
+  if(row.api_format==='responses'||Array.isArray(endpoints)&&endpoints.includes('responses')&&!endpoints.includes('chat'))return 'openai-responses';
+  return 'openai-completions';
+}
+function claudeThinkingMode(id:string) {
+  const match=/^claude-(\w+)-(\d+)(?:[.-](\d{1,2})(?:-|$)|-|$)/.exec(id.slice(id.lastIndexOf('/')+1));
+  if(!match)return 'budget';
+  const [,family,major,minor]=match;
+  const generation=Number(major)*100+Number(minor??0);
+  if(generation>=(family==='haiku'?505:406))return 'anthropic-adaptive';
+  return family==='opus'&&generation>=405?'anthropic-budget-effort':'budget';
+}
+export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = false): Catalog {
   const envelope = record(payload);
   if (!envelope || !Array.isArray(envelope.data)) throw new Error('OmniRoute models response must contain a data array');
   const include=config.include.map(compileGlob), exclude=config.exclude.map(compileGlob), variablePrice=config.variablePrice.map(compileGlob);
@@ -205,22 +223,23 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const cleanedName = typeof row.name === 'string' ? row.name.replace(/[\x00-\x1f\x7f-\x9f]/g,'').slice(0,240) : '';
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]`;
+    const api=kind==='chat'?chatApi(id,row,applied,config,nativeChat):API_BY_KIND[kind];
     models.push({
-      id, name, api: kind === 'chat' ? usesChatAdapter(config) ? 'omniroute-chat' : 'openai-completions' : API_BY_KIND[kind], kind,
+      id, name, api, kind,
       reasoning,
       ...(kind === 'chat' && tools !== null ? {supportsTools:tools} : {}),
-      ...(dialsEffort ? {thinking: {mode:'effort' as const, efforts}} : {}),
+      ...(dialsEffort ? {thinking: {mode:api==='anthropic-messages'?claudeThinkingMode(id):'effort' as const, efforts}} : {}),
       input, contextWindow, maxTokens,
       ...(imageCountBudget !== undefined ? {imageCountBudget} : {}),
       // OMP requires numeric costs. Zero for unknown fields is a schema placeholder,
       // NEVER an assertion that the route is free. Variable routes are all placeholders.
       cost: { input: unpriced ? 0 : rates.input ?? 0, output: unpriced ? 0 : rates.output ?? 0,
         cacheRead: unpriced ? 0 : rates.cacheRead ?? 0, cacheWrite: unpriced ? 0 : rates.cacheWrite ?? 0 },
-      ...(kind === 'chat' ? {compat: {supportsReasoningEffort: dialsEffort,
-        // OmniRoute translates OpenAI reasoning_effort itself. Keep OMP from probing or rewriting the advertised tiers.
-        ...(dialsEffort ? {thinkingFormat: 'openai' as const, omitReasoningEffort: false, reasoningEffortMap: effortMap,
+      ...(kind === 'chat' && api!=='anthropic-messages' ? {compat: {supportsReasoningEffort: dialsEffort,
+        ...(dialsEffort ? {omitReasoningEffort: false, reasoningEffortMap: effortMap,
           ...(acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {})} : {}),
-        trustExplicitThinkingOnly:true, supportsUsageInStreaming:true}} : {}),
+        trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),
+      ...(api==='openai-responses'?{preferWebsockets:false}:{}),
     });
     metadata.set(id, {raw:structuredClone(original!),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,missingPriceFields,defaultsUsed});
   }
