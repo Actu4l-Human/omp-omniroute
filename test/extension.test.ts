@@ -124,7 +124,7 @@ function doctorResponse(path:string):Response {
     case '/v1/models':return Response.json({data:[{id:'m'}]},{headers:{'x-omniroute-version':'3.8.56-private-marker'}});
     case '/v1/models/health':return Response.json({data:[{id:'m',state:'ok'}]});
     case '/api/usage/om-usage':return Response.json({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5}});
-    case '/v1/me/status':return Response.json({limits:[]});
+    case '/v1/me/status':return Response.json({limits:[],usage:{tokens:{totalTokens:0}}});
     case '/v1/me/sessions':return Response.json({sessions:[],total:0,limit:20,offset:0});
     case '/v1/me/usage':return Response.json({range:'1d',summary:{requests:1}});
     default:return new Response('',{status:404});

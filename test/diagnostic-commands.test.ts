@@ -11,6 +11,9 @@ const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fix
 const config=readConfig(env);
 const effectiveKey='fixture-effective';
 const secrets=[effectiveKey,env.OMNIROUTE_API_KEY];
+const paddedKey=`  ${effectiveKey}  `;
+const paddedEnv={...env,OMNIROUTE_API_KEY:`  ${env.OMNIROUTE_API_KEY}  `};
+const credentialCases=[{key:effectiveKey,environment:env},{key:paddedKey,environment:paddedEnv}];
 const noInference=()=>{throw new Error('Unexpected inference in diagnostics');};
 const session='fixture-omp-session';
 const tag=buildRequestHeaders(config,session)['X-OmniRoute-Session-Id'];
@@ -35,8 +38,8 @@ function commandHost(serve:(url:URL)=>Response,resolve:(provider:string,id?:stri
   };
   const command=(name:string)=>commands.get(`omniroute-${name}`)!;
   const run=(name:string,args='')=>command(name).handler(args,ctx);
-  const install=()=>installOmniRoute(pi,env,fetchImpl,noInference);
-  const discover=()=>provider.fetchDynamicModels!(effectiveKey);
+  const install=(environment=env)=>installOmniRoute(pi,environment,fetchImpl,noInference);
+  const discover=(key=effectiveKey)=>provider.fetchDynamicModels!(key);
   return {pi,ctx,fetchImpl,command,run,requests,notices,install,discover};
 }
 
@@ -101,9 +104,9 @@ test('project spend without a name resolves the attributed project before reques
 });
 
 test('implicit project spend never copies either credential from the attributed row into another URL',async()=>{
-  for(const secret of secrets){
-    const h=commandHost(()=>Response.json({sessions:[{...row,projectName:`team-${secret}-demo`}],total:1,limit:1,offset:0}));
-    await h.install();
+  for(const {key,environment} of credentialCases)for(const secret of secrets){
+    const h=commandHost(()=>Response.json({sessions:[{...row,projectName:`team-${secret}-demo`}],total:1,limit:1,offset:0}),async()=>key);
+    await h.install(environment);
     await h.run('spend','project');
     assert.deepEqual(h.requests.map(({url,authorization})=>[url.pathname,url.searchParams.get('clientSessionId'),url.searchParams.get('project'),authorization]),
       [['/v1/me/sessions',tag,null,`Bearer ${effectiveKey}`]]);
@@ -113,7 +116,7 @@ test('implicit project spend never copies either credential from the attributed 
 });
 
 test('session list, detail and key spend redact both credentials before clipping normalized labels',async()=>{
-  for(const secret of secrets){
+  for(const {key,environment} of credentialCases)for(const secret of secrets){
     // Leave only twelve characters of the credential inside the display limit.
     const short='t'.repeat(28)+secret.replace('-','-\x1b');
     const long='m'.repeat(108)+secret.replace('-','-\u009b');
@@ -126,11 +129,12 @@ test('session list, detail and key spend redact both credentials before clipping
           byProvider:[{provider:long,requests:3}],byModel:[{model:long,lastUsed:short,requests:3}]});
         default:return new Response('',{status:404});
       }
-    });
-    await h.install();
+    },async()=>key);
+    await h.install(environment);
     await h.run('sessions');
     await h.run('sessions',row.id);
     await h.run('spend','7d');
+    assert.deepEqual(h.requests.map(r=>r.authorization),['Bearer fixture-effective','Bearer fixture-effective','Bearer fixture-effective']);
     assert.deepEqual(h.notices.map(n=>n.type),['info','info','info']);
     for(const {message} of h.notices)assert.doesNotMatch(message,/fixture-eff|fixture-env|\\u001b/i);
     const [list,detail,spend]=h.notices.map(n=>JSON.parse(n.message));
@@ -167,6 +171,20 @@ test('discovery sanitizes cacheable names and retained nested metadata, includin
   const metadata=registration.state.catalog.metadata.get('safe');
   assert.partialDeepStrictEqual(metadata,{tools:true,raw:{extra:[{public:'retained'}]}});
   assert.doesNotMatch(JSON.stringify(metadata),/fixture-eff|fixture-env/);
+});
+
+test('trimmed echoes of padded credentials cannot become model IDs or survive in cached metadata',async()=>{
+  const h=commandHost(()=>Response.json({data:[
+    ...secrets.map(key=>({id:`route/${key}-chat`})),
+    {id:'safe',name:`Example ${effectiveKey}`,extra:[{public:'retained',note:`team-${env.OMNIROUTE_API_KEY}`,
+      [`tag-${effectiveKey}`]:'private',[`tag-${env.OMNIROUTE_API_KEY}`]:'private'}]},
+  ]}));
+  const registration=await registerOmniRouteProvider(h.pi,config,h.fetchImpl,paddedEnv,noInference);
+  const models=await h.discover(paddedKey);
+  assert.deepEqual(models.map(model=>model.id),['safe']);
+  const metadata=registration.state.catalog.metadata.get('safe');
+  assert.partialDeepStrictEqual(metadata,{raw:{extra:[{public:'retained'}]}});
+  assert.doesNotMatch(JSON.stringify({models,metadata}),/fixture-eff|fixture-env/);
 });
 
 test('model inspection cannot expose discovery credentials after OMP rotates its key',async()=>{

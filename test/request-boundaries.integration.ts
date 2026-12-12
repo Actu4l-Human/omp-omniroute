@@ -1,4 +1,5 @@
 import {expect,test} from 'bun:test';
+import {createHash} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -63,32 +64,76 @@ function responsesReply(){
   return new Response(body,{headers:{'content-type':'text/event-stream'}});
 }
 
+for(const [target,path] of [[chat!,'chat/completions'],[responses!,'responses']] as const){
+  for(const guarded of [false,true]){
+    for(const name of ['Authorization','authorization','AuThOrIzAtIoN']){
+      test(`${path} uses only the effective bearer over ${name} (${guarded?'guarded':'no controls'})`,async()=>{
+        const adapter=createOmniRouteStream({getSettings:()=>({...config,inspectRequests:guarded,noLog:guarded})},builtins);
+        const model={...target,headers:{[name]:'Bearer fixture-key','X-Model-Fixture':'model'}};
+        const requests:Request[]=[];
+        const events=adapter.native!(model,context,{
+          apiKey:'fixture-effective-key',signal:AbortSignal.timeout(2500),
+          headers:{'X-Request-Fixture':'request',...(name==='AuThOrIzAtIoN'?{AUTHORIZATION:'Bearer stale-option-key'}:{})},
+          fetch:async(input,init)=>{
+            requests.push(new Request(input,init));
+            return path==='responses'?responsesReply():chatReply('chat-auth','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10});
+          },
+        });
+        for await(const _ of events){}
+        expect((await events.result()).stopReason).toBe('stop');
+        expect(requests).toHaveLength(1);
+        const {url,headers}=requests[0]!;
+        expect(url).toBe(`${config.baseUrl}/${path}`);
+        expect(headers.get('authorization')).toBe('Bearer fixture-effective-key');
+        expect(headers.get('x-model-fixture')).toBe('model');
+        expect(headers.get('x-request-fixture')).toBe('request');
+        expect(headers.get('x-omniroute-no-log')).toBe(guarded?'true':null);
+      },5000);
+    }
+  }
+}
+
+const expectedTag=(id:string)=>'omp-'+createHash('sha256').update('omp-omniroute/session/'+id).digest('hex').slice(0,32);
+async function stickyResponse(options:{sessionId:string;parentSessionId?:string;promptCacheKey?:string}){
+  const adapter=createOmniRouteStream({getSettings:()=>({...config,stickySessions:true})},builtins);
+  const calls:{url:string;headers:Headers;body:Record<string,unknown>}[]=[];
+  const events=adapter.native!(responses!,context,{
+    apiKey:'fixture-key',signal:AbortSignal.timeout(2500),...options,cacheRetention:'short',
+    fetch:async(input,init)=>{
+      const request=new Request(input,init);
+      calls.push({url:request.url,headers:request.headers,body:await request.json() as Record<string,unknown>});
+      return responsesReply();
+    },
+  });
+  for await(const _ of events){}
+  expect((await events.result()).stopReason).toBe('stop');
+  expect(calls).toHaveLength(1);
+  const {url,headers,body}=calls[0]!;
+  expect(url).toBe(`${config.baseUrl}/responses`);
+  const tag=headers.get('x-omniroute-session-id');
+  expect(tag).toMatch(/^omp-[a-f0-9]{32}$/);
+  expect(tag).toBe(expectedTag(options.sessionId));
+  expect(headers.get('x-session-id')).toBe(tag);
+  return {body,wire:JSON.stringify({headers:[...headers],body})};
+}
+
 const sessionId='raw-child-session',parentSessionId='raw-parent-session';
 for(const promptCacheKey of [undefined,sessionId,parentSessionId]){
   test(`sticky Responses masks both session IDs on the wire (cache key: ${promptCacheKey??'implicit'})`,async()=>{
-    const adapter=createOmniRouteStream({getSettings:()=>({...config,stickySessions:true})},builtins);
-    const calls:{url:string;headers:Headers;body:Record<string,unknown>}[]=[];
-    const events=adapter.native!(responses!,context,{
-      apiKey:'fixture-key',signal:AbortSignal.timeout(2500),sessionId,parentSessionId,promptCacheKey,cacheRetention:'short',
-      fetch:async(input,init)=>{
-        const request=new Request(input,init);
-        calls.push({url:request.url,headers:request.headers,body:await request.json() as Record<string,unknown>});
-        return responsesReply();
-      },
-    });
-    for await(const _ of events){}
-    expect((await events.result()).stopReason).toBe('stop');
-    expect(calls).toHaveLength(1);
-    const {url,headers,body}=calls[0]!;
-    expect(url).toBe(`${config.baseUrl}/responses`);
-    const tag=headers.get('x-omniroute-session-id');
-    expect(tag).toMatch(/^omp-[a-f0-9]{32}$/);
-    expect(headers.get('x-session-id')).toBe(tag);
-    const wire=JSON.stringify({headers:[...headers],body});
+    const {body,wire}=await stickyResponse({sessionId,parentSessionId,promptCacheKey});
     for(const raw of [sessionId,parentSessionId]){
       expect(body.prompt_cache_key).not.toBe(raw);
       expect(wire).not.toContain(raw);
     }
+  },5000);
+}
+
+const ownerId='raw-handoff-owner';
+for(const promptCacheKey of [ownerId,'shared-prompt-cache']){
+  test(`sticky Responses handoff masks the owner but preserves unrelated keys (cache key: ${promptCacheKey})`,async()=>{
+    const {body,wire}=await stickyResponse({sessionId:`${ownerId}:side:731842596014382080`,promptCacheKey});
+    expect(wire).not.toContain(ownerId);
+    expect(body.prompt_cache_key).toBe(promptCacheKey===ownerId?expectedTag(ownerId):promptCacheKey);
   },5000);
 }
 

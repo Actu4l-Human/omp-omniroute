@@ -389,14 +389,38 @@ The [standalone CLI smoke](development.md#standalone-cli-smoke) uses an absolute
 
 ### Sessionless upgrades on OMP 19.5.1
 
-With a provider stream hook installed, [OMP's `streamSimple`](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/ai/src/stream.ts#L1154-L1164) maps options **before** calling the hook and [rejects unknown APIs](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/ai/src/stream.ts#L2079). Before registration, the extension reads only the active profile's `omniroute` roster. For `omniroute-chat` rows cached by extension 1.8.1, it defers the native hook so both `streamSimple` and raw `stream` use the scoped adapter. Native-only caches need no such transition.
+With a provider stream hook installed, [OMP's `streamSimple`](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/ai/src/stream.ts#L1154-L1164) maps options **before** calling the hook and [rejects unknown APIs](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/ai/src/stream.ts#L2079). [Registration](../src/registration.ts) reads the active profile's standard `omniroute` cache without rewriting it.
 
-Raw `stream` can also pass a legacy row to an active native hook. This does not cover mixed stale selections across catalog changes or guarantee sessionless `streamSimple` support for an SDK registry with a custom cache path: the extension factory cannot see that path before `session_start`. For [recovery](configuration.md#cache-limitations-and-troubleshooting), refresh in an interactive session and select a current row.
+- **Legacy chat only:** if no active registry needs native chat, cached 1.8.1 `omniroute-chat` rows use the scoped Chat Completions adapter even without `session_start`. Discovery keeps publishing scoped chat rows until the native hook is installed. A one-shot CLI can queue a new registration without ever applying it.
+- **Native or mixed chat:** a native row or selection in an active registry keeps the provider-wide hook in place. A stale legacy selection can then fail in `streamSimple` before inference rather than disabling interception for other sessions. Raw `stream` can still dispatch a legacy row through the hook. For [recovery](configuration.md#cache-limitations-and-troubleshooting), run `/omniroute-refresh` while idle, reselect a current chat model and check `/omniroute-status`.
+- **Custom SDK cache path:** the extension cannot see it before `session_start`. Sessionless `streamSimple` on legacy rows there may require an online refresh first.
+
+### Session identity and sticky routing
+
+[Request routing](../src/session-routing.ts) uses the model's registry and session identifiers to select the owning session. Ambiguous requests are refused. Controls and request history are shared within a registry; `/omniroute-last` is session-local. Switching or branching discards the previous binding and ignores its late completions.
+
+`/fresh` and `/clear` can rotate the primary provider session ID without changing the transcript. Current-session lookups, scoped spend and credential resolution follow the observed primary ID, not a side request's ID. If the primary ID is unavailable, retry current-session queries after the next primary chat request.
+
+[Sticky mode](../src/reported-cost.ts) masks native session headers and the implicit Responses `prompt_cache_key` on intercepted chat. It also masks explicit cache keys equal to the request or parent session ID, not unrelated keys or arbitrary payload text. `private on` does not enable sticky mode.
 
 ### Optional capability contracts
 
 These are source contracts for [three opt-in features](configuration.md#optional-judgments-web-search-and-video), not live verification or a promise that older hosts expose the same APIs. The development checks use synthetic inputs and loopback HTTP only.
 
 - **Judgments.** OmniRoute's [decision catalog](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/_shared/decisionCatalog.ts) pages both `api_format` values through `GET /v1/systemone/models`. OMP's [native judge](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/ai/src/judgment/native.ts) has distinct wires for [System One](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/systemone/route.ts) (`typesafe`) and [OpenAI Decisions](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/decisions/route.ts) (`openai-decisions`). Separate `omniroute-systemone` and `omniroute-decisions` providers let a chat row and a judge share a gateway ID without renaming either.
-- **Search.** OMP's [web role](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/coding-agent/src/config/model-roles.ts) accepts grounded chat models. Its [search dispatcher](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/coding-agent/src/web/search/index.ts) checks candidate availability before calling the provider hook. The hook runs `POST /v1/search`; [OmniRoute](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/search/route.ts) chooses a backend independently of the chosen chat ID.
+  - The [System One schema](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/shared/validation/schemas/apiV1.ts#L531-L540) requires a nonempty string or object for `state`. Wrap arrays as `{"items":[...]}` or use Decisions. OMP can send inputs to a fallback judge on failure or use the session model if no compatible native judge resolves.
+- **Search.** With `OMNIROUTE_WEB_SEARCH=true`, an eligible OmniRoute chat model in OMP's [web role](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/coding-agent/src/config/model-roles.ts) uses `POST /v1/search`. [OmniRoute](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/search/route.ts) chooses the backend independently of the chat ID. HTTP 429 triggers OMP's five-minute cooldown for automatic searches.
+  - With search disabled and the extension loaded, [the hook](../src/web-search.ts) rejects even cached search-capable rows instead of letting OMP send the query through Responses. This does not disable other providers. An empty `web` fallback list is not an allowlist: for unpinned X-only or Hacker News-only queries, [OMP can try xAI or Hacker News first](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/coding-agent/src/web/search/index.ts#L370-L375).
 - **Video.** OMP's [native video dispatcher](https://github.com/can1357/oh-my-pi/blob/v19.5.1/packages/ai/src/video/index.ts) supports only `openrouter-video`. OmniRoute's [generations endpoint](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/videos/generations/route.ts) handles [upstream polling](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/open-sse/handlers/videoGeneration.ts) itself. `/omniroute-video` uses that endpoint or the separate [Fal queue](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/fal/run/route.ts) and [job lookup](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/fal/jobs/%5Bid%5D/route.ts), not a native video model. The command accepts base64 or [gateway media](https://github.com/cheaper-inference/OmniRoute/blob/68b36bec98bfa031d391f89472a7f9b1d0182e0d/src/app/api/v1/media/%5Bid%5D/route.ts), not arbitrary provider downloads.
+
+### Local verification at `daa7241a55`
+
+Linux arm64, OMP **19.5.1**, synthetic fixtures only. No live deployment or Windows checks were run in this pass.
+
+| Local check | Observed outcome |
+| --- | --- |
+| `npm test` | 332 passed |
+| `npm run typecheck` | Passed |
+| `npm run test:integration` | 90 passed |
+| `npm run test:cli -- <tarball>` | Passed with both the package CLI and the digest-verified standalone CLI. Sessionless `auth-gateway stdio` made one private chat request from a cached 1.8.1-style `omniroute-chat` row without rediscovery or cache rewriting. |
+| Interactive video command in a PTY | The confirmation prompt showed size and timeout limits before submission to the loopback fixture. |

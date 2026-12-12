@@ -1,12 +1,18 @@
 type Secrets=readonly (string|undefined)[];
 const normalize=(value:string)=>value.replace(/[\x00-\x1f\x7f-\x9f]/g,'');
+// The gateway trims bearer padding. The remaining token also matches the raw
+// echo without consuming adjacent whitespace in labels or cached metadata.
+function credentialToken(secret:string):string {
+  const token=normalize(secret);
+  return token.trim()||token;
+}
 
 /** Compare the same control-free representation used by gateway labels, without changing routing values. */
 export function containsCredential(value:string,secrets:Secrets):boolean {
   const text=normalize(value);
   for(const secret of secrets){
     if(!secret)continue;
-    const token=normalize(secret);
+    const token=credentialToken(secret);
     if(token?text.includes(token):value.includes(secret))return true;
   }
   return false;
@@ -15,7 +21,7 @@ export function containsCredential(value:string,secrets:Secrets):boolean {
 /** Redact before clipping. Preserve unrelated raw metadata, including its original whitespace. */
 export function redactCredentials(value:string,secrets:Secrets):string {
   if(!containsCredential(value,secrets))return value;
-  const tokens=secrets.map(secret=>secret && normalize(secret)).filter((token):token is string=>!!token)
+  const tokens=secrets.map(secret=>secret && credentialToken(secret)).filter((token):token is string=>!!token)
     .sort((a,b)=>b.length-a.length);
   const mask=tokens.some(token=>'[redacted]'.includes(token))?'*':'[redacted]';
   let text=normalize(value);

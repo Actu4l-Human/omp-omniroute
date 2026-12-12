@@ -42,19 +42,27 @@ function mapPersonal(report:Report,personal:Record<string,unknown>):void{
    window:{id:period,label:period,...(resetsAt!==undefined?{resetsAt}:{})},...allowance('usd',used,limit,exceeded,reason)});
  }
 }
-type AccountReadings=Map<string,{row:UsageLimit;fetchedAt:number|undefined}>;
+type Freshness={fetchedAt:number;stale:boolean};
+type AccountReadings=Map<string,{latest:Freshness;windows:Map<string,{row:UsageLimit;snapshot:Freshness}>}>;
 function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:UsageLabeler,source:string):void{
  for(const [i,candidate] of snapshots.entries()){
-  const snapshot=asRecord(candidate);const quotas=asRecord(snapshot?.quotas);if(!snapshot || !quotas || snapshot.available===false)continue;
-  const provider=labelText(snapshot.provider,'Provider'),fetchedAt=reset(snapshot.fetchedAt);
+  const snapshot=asRecord(candidate);if(!snapshot)continue;
+  // Dated snapshots win over undated ones; self-service wins ties.
+  const current={fetchedAt:reset(snapshot.fetchedAt)??-Infinity,stale:snapshot.stale===true};
   const rawProvider=typeof snapshot.provider==='string'?snapshot.provider:null;
   const rawAccount=typeof snapshot.connectionId==='string' && snapshot.connectionId.trim()?snapshot.connectionId:undefined;
   // Missing connection IDs have only snapshot-local identity, separate from real account names.
   const account=rawAccount!==undefined?opaqueId('account',rawProvider,rawAccount):opaqueId('anonymous',source,rawProvider,i);
+  // Self-service may omit every normalized window but still report account freshness.
+  let group=readings.get(account);
+  if(!group){group={latest:current,windows:new Map()};readings.set(account,group);}
+  else if(current.fetchedAt>=group.latest.fetchedAt)group.latest=current;
+  const quotas=asRecord(snapshot.quotas);if(!quotas || snapshot.available===false)continue;
+  const provider=labelText(snapshot.provider,'Provider');
   for(const [name,value] of Object.entries(quotas)){
    const q=asRecord(value);if(!q)continue;const label=labelText(name,'Quota'),quota=opaqueId('quota',account,name);
-   const prior=readings.get(quota);
-   if(prior?.fetchedAt!==undefined && (fetchedAt===undefined || prior.fetchedAt>fetchedAt))continue;
+   const prior=group.windows.get(quota);
+   if(prior && prior.snapshot.fetchedAt>current.fetchedAt)continue;
    const used=numeric(q.used),total=numeric(q.total),usedPercent=numeric(q.usedPercentage),remainingPercent=numeric(q.remainingPercentage);
    let amount:UsageAmount={unit:'unknown'};
    if(usedPercent!==undefined){amount.unit='percent';amount.used=usedPercent;amount.limit=100;amount.usedFraction=usedFraction(usedPercent,100);}
@@ -65,10 +73,12 @@ function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:Usag
    // Self-service refreshes the legacy cache, but clamps percentages to 100
    // and rounds to two decimals. Keep matching raw counts and overages.
    const raw=prior?.row;
-   if(raw && raw.window?.resetsAt===resetsAt && raw.amount.usedFraction!==undefined &&
-    (amount.usedFraction===undefined || Number((raw.amount.usedFraction*100).toFixed(2))===usedPercent))amount=raw.amount;
-   readings.set(quota,{fetchedAt,row:{id:quota,label:`${provider} ${label} (raw)`,scope:{provider:PROVIDER,accountId:account,windowId:quota},
-    window:{id:quota,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount),...(snapshot.stale===true?{notes:['Cached snapshot is stale.']}:{})}});
+   if(raw?.amount.usedFraction!==undefined){
+    if(amount.usedFraction===undefined)continue;
+    if(raw.window?.resetsAt===resetsAt && Number((raw.amount.usedFraction*100).toFixed(2))===usedPercent)amount=raw.amount;
+   }
+   group.windows.set(quota,{snapshot:current,row:{id:quota,label:`${provider} ${label} (raw)`,scope:{provider:PROVIDER,accountId:account,windowId:quota},
+    window:{id:quota,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount)}});
   }
  }
 }
@@ -110,7 +120,9 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
     amount.used!==used || amount.limit!==limit || (l.exceeded===false && duplicate.status==='exhausted'))){
     duplicate.window={id:window,label:window,...(resetsAt!==undefined?{resetsAt}:{})};
     delete duplicate.notes;
-    Object.assign(duplicate,allowance(unit,used,limit,l.exceeded===true));
+    // The configured cap is independent of the window. Status rounds USD to six decimals.
+    const cap=amount.limit!==undefined && Number(amount.limit.toFixed(6))===limit?amount.limit:limit;
+    Object.assign(duplicate,allowance(unit,used,cap,l.exceeded===true));
     continue;
    }
    if(duplicate.window && duplicate.window.resetsAt===undefined && resetsAt!==undefined)duplicate.window.resetsAt=resetsAt;
@@ -165,13 +177,21 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  const accounts=self.data?.accountQuotas,account=self.data?.accountQuota;
  mapAccounts(readings,Array.isArray(providers)&&providers.length?providers:provider?[provider]:[],labelText,'usage');
  mapAccounts(readings,Array.isArray(accounts)&&accounts.length?accounts:account?[account]:[],labelText,'meStatus');
- for(const {row} of readings.values())report.limits.push(row);
+ const personalCount=report.limits.length;
+ for(const {latest,windows} of readings.values()){
+  for(const {row,snapshot} of windows.values()){
+   if(snapshot!==latest)row.notes=['Cached reading not confirmed by the latest account snapshot.'];
+   if(snapshot.stale || latest.stale)(row.notes??=[]).push('Cached snapshot is stale.');
+   report.limits.push(row);
+  }
+ }
+ const hasReadings=report.limits.length>personalCount;
  if(self.data)mergeSelfStatus(report,self.data,labelText);
  const usable=report.limits.length>0 || report.notes.length>0;
  if(legacy.error && !usable)throw new Error(self.error && self.error!==legacy.error?`${legacy.error}; ${self.error}`:legacy.error);
  if(legacy.error)report.notes.push(legacy.error);
  if(self.error)report.notes.push(self.error);
- if(readings.size)report.notes.push('Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance.');
+ if(hasReadings)report.notes.push('Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance.');
  else if(legacy.data)report.notes.push('No provider quota snapshots were returned. OmniRoute returns them only to keys holding the self:account-quota scope or a management scope.');
  if(!usable)report.notes.push('No usable usage data is available; this does not mean zero usage.');
  return report;
@@ -202,7 +222,7 @@ function nativeReport(report:UsageReport):UsageReport{
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- return {id:PROVIDER,cacheVersion:9,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:10,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

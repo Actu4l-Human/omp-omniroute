@@ -96,7 +96,7 @@ With chat interception ready and at least one interception feature enabled, the 
 
 **Sticky off (default):** OMP 19.5.1 can still send raw IDs in `X-Session-Id` (the parent ID on side requests), Claude's `X-Claude-Code-Session-Id` and the Responses JSON `prompt_cache_key`. An opaque attribution header alone does not mask these fields.
 
-**Sticky on:** set `OMNIROUTE_STICKY_SESSIONS=true` or run `/omniroute-controls sticky on`. For intercepted chat, this masks those session headers and the implicit Responses cache key. It also masks an explicit `promptCacheKey` equal to the request or parent session ID. Unrelated custom keys, arbitrary payload fields and prompt text are not scrubbed. `private on` does not turn on sticky mode.
+**Sticky on:** set `OMNIROUTE_STICKY_SESSIONS=true` or run `/omniroute-controls sticky on`. For intercepted chat, this masks those session headers and the implicit Responses cache key. It also masks an explicit `promptCacheKey` equal to the request or parent session ID. For an OMP handoff with ID `<owner>:side:<number>`, a cache key equal to `<owner>` uses the owner's opaque tag even without a separate parent ID. Unrelated custom keys, arbitrary payload fields and prompt text are not scrubbed. `private on` does not turn on sticky mode.
 
 Stable tags can still link requests. OmniRoute can use session hints for routing or derive its own cache key. Sticky mode does not guarantee account affinity, a cache hit, cache bypass, anonymity or any gateway or upstream retention policy.
 
@@ -174,7 +174,7 @@ An empty list disables that role's fallback chain; an unset chain uses OMP defau
 
 ### Video
 
-Set `OMNIROUTE_VIDEO=true` and use an **interactive OMP UI**. Paid `generate` and `queue` submissions are refused in headless modes such as print/JSON, where receipt notifications can be lost. Keep the session open and copy any job ID.
+Set `OMNIROUTE_VIDEO=true`. Paid `generate` and `queue` submissions require **explicit confirmation in the interactive OMP TUI**. RPC, ACP, print and JSON modes are refused even if a client can prompt for approval, because it may not display the receipt. Keep the session open and copy any job ID.
 
 **Before paying:** run `/omniroute-video` without arguments for help. A successful upstream job can still leave you without a file:
 
@@ -194,9 +194,14 @@ Use the **raw** video model ID from `GET /v1/videos/generations`, not an OMP cha
 - **Queue:** sends `POST /v1/fal/run` with the queue transport. Keep the gateway job `id`, not the upstream `request_id`. This separate workflow requires `FAL_NATIVE_ENABLED` on the gateway and permission to use the Fal connection.
 - **Poll:** checks `GET /v1/fal/jobs/<job-id>?result=true` with the owning key. For a tracked pending job, repeat `poll` later with the same ID. `SUBMITTED` can mean tracking is missing: repeated polls may return HTTP 202 indefinitely. A callback-only `generate` reference is not a Fal job ID.
 
-**Uncertain submission:** an HTTP 502 or `SUBMISSION_UNKNOWN` can mean Fal accepted a billable request. Keep any validated local receipt shown by the command (on 502, from `X-Request-ID`). It is a reference for the gateway operator, not proof of tracking or completion. Check the gateway before resubmitting, even if no ID was shown. Repeating `queue` or `generate` can incur a second charge.
+**Uncertain Fal submission:** HTTP 400, a 5xx response (including 502, 503 or 504), or `SUBMISSION_UNKNOWN` can occur after dispatch. Fal may have accepted a billable request. Keep any validated local ID the command shows (from `X-Request-ID` on those HTTP errors). It is a reference for the gateway operator, not proof of tracking or completion. Check the gateway before resubmitting, even if no ID was shown. Repeating `queue` or `generate` can incur a second charge.
 
 For `generate` and `poll`, choose a **new, plain filename** in OMP's working directory, such as `clip.mp4` or `clip.webm`. The filename must end in `.mp4` or `.webm` and match the returned format. The command does not convert video. Paths, hidden names and reserved device names are rejected. If the output already exists, `generate` stops before sending the billable request. Saving never overwrites an existing file or symlink.
+
+**Safe staging:** before sending a paid request, `generate` checks that it can use a protected staging directory on the same filesystem as the output. `queue` has no output filename and does not run this check. The same restrictions apply when `generate` or `poll` saves a file. Saving requires hard-link support; a successful preflight does not guarantee a successful save.
+
+- **Windows:** choose a working directory on the same volume as your user profile. Temporary files are staged under the profile, not in the workspace.
+- **POSIX:** the resolved working directory and its ancestors must belong to you or root. Group- or world-writable ancestors must have the sticky bit set. If the working directory itself is writable by others without the sticky bit, staging requires a protected temporary directory on the same filesystem.
 
 The command decodes inline video locally, either as raw base64 in `b64_json` or as a data URL (`data:video/mp4;base64,…` or `data:video/webm;base64,…`). For downloads, it accepts only these routes on the configured gateway origin:
 
@@ -346,11 +351,13 @@ For an API root ending in `/prefix/v1`, forward both `/prefix/v1/me/status` and 
 
 ### Reading limits and resets
 
-- **Personal spend** uses daily, weekly and rolling five-hour USD windows. If legacy and self-service weekly windows differ, the self-service enforcement window supplies the spend, cap, block and reset together. Without a configured five-hour limit, OmniRoute skips that spend scan. A zero for this disabled window is unmeasured. An active rolling reset can mean only the oldest spend ages out.
+- **Personal spend** uses daily, weekly and rolling five-hour USD windows. If legacy and self-service weekly windows differ, the self-service enforcement window supplies the spend, cap, block and reset together. When the legacy cap rounds to the same self-service value at six decimal places, the report retains its extra precision. Without a configured five-hour limit, OmniRoute skips that spend scan. A zero for this disabled window is unmeasured. An active rolling reset can mean only the oldest spend ages out.
 - **Self-service budgets** can enforce daily, weekly and monthly caps at the same time. Read each against its own spend and reset, not the spend of the summary period. The `usage.cost` summary describes one period; a matching budget should not be counted twice, and the summary does not replace other windows. With no active budget, monthly spend is not itself a cap. Token totals can include input, output, cache reads/writes and reasoning; list price is not an additional charge.
 - **Blocked allowance** takes precedence over arithmetic. If the gateway flags a window as exceeded, it has no usable headroom even if measured spend is below the limit, for example when pricing fails or unpriced usage blocks the key. The measured amount remains visible. Fractions are bounded to 0–1; missing values remain unknown and zero limits are never divisors.
 
-Use **`/omniroute-usage` for detail**. It separates spend, budgets, token and request limits, scoped limits and shared accounts. A refreshed account window can replace an older cached one. For the same window, a raw overage above 100% remains visible even when another source caps it at 100%; watch for stale warnings. Raw snapshots do not account for gateway cutoff reserves. A counter without a unit is not a percentage. If requests are unpriced, list price is a **partial subtotal**, even when it reads $0.
+Use **`/omniroute-usage` for detail**. It separates spend, budgets, token and request limits, scoped limits and shared accounts. A counter without a unit is not a percentage. If requests are unpriced, list price is a **partial subtotal**, even when it reads $0.
+
+**Shared accounts:** a refreshed window can replace a cached reading. If the refresh omits another window on that account, treat its retained reading as unconfirmed, even if it shows exhaustion. An account marked stale can have no usable windows in the refresh; the warning still applies to cached readings. For the same window, a raw overage above 100% remains visible even when another source caps it at 100%. Raw snapshots do not account for gateway cutoff reserves.
 
 **Native usage bars and reset scheduling** use actionable, capped key-wide limits. Uncapped accounting rollovers, shared accounts, provider/model limits and metered budgets are informational notes, not native reset candidates. An exhausted metered budget can still block paid routes while an eligible flat-rate subscription remains usable. OMP can apply a longer exhausted key-wide window's later reset to shorter ones. For `/schedule <when> reset`, check the key-wide resets first; use an explicit time for a particular route.
 
@@ -388,7 +395,9 @@ Use these flags on the **list** form of `/omniroute-sessions`:
 
 A list is one page. Keep filters and ordering fixed and increase `--offset` by the page size to continue. A changing roster can move rows between pages. The gateway receives filter values in the query string; use non-sensitive names, never credentials. Reports can include project and client names, gateway IDs, model names and usage for **other conversations sharing the key**.
 
-`/omniroute-sessions current` and `/omniroute-spend session` use the **primary provider session's** opaque tag (`clientSessionId`) and its OMP-resolved credential. `/fresh` and `/clear` can rotate that ID without changing the transcript. After a reset, attribution can be unavailable until the next identifiable primary chat request. Side requests can have separate gateway sessions; they do not replace the primary ID.
+`/omniroute-sessions current` and `/omniroute-spend session` use the **verified primary provider session's** opaque tag (`clientSessionId`) and its OMP-resolved credential. Side requests, including titles, task labels and advisor calls, can have their own IDs even without a parent ID. They do not replace the primary ID or its credential.
+
+`/fresh` and `/clear` can rotate that ID without changing the transcript. Immediately after a reset, current attribution is unavailable: the extension does not query the previous session. Starting a turn alone is not enough. Wait for the next identifiable foreground chat request before asking for current-session or inferred-project spend.
 
 `/omniroute-spend project` infers a project from that exact session, not your working directory. A project name echoing a known key is not reused in a query URL. To select a project explicitly, supply its non-sensitive name.
 

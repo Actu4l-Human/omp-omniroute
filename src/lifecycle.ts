@@ -254,11 +254,15 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   // /clear rotates the provider session without changing the transcript binding.
   pi.on('session_clear',()=>provider.resetWireSession());
   pi.on('session_shutdown',stop);
+  pi.on('agent_end',()=>provider.foreground(false));
   pi.on('before_agent_start',async(_event,ctx)=>{
+    const generation=sessionGeneration;
     // A picker can replace a cached selection, or a different registry can
     // clear the provider-wide hook without changing this session's roster.
     if(provider.syncModels(ctx,true))await rehydrate(ctx);
+    if(generation!==sessionGeneration)return;
     const selected=ctx.models.current();
+    provider.foreground(!selected || selected.provider===PROVIDER);
     if(selected?.provider===PROVIDER && selected.api==='omniroute-chat' && !provider.readiness(ctx)) {
       show(ctx,'This legacy OmniRoute selection cannot use the active native chat hook. Select a current chat model before retrying.','warning');
     }

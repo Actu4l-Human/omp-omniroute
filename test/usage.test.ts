@@ -151,6 +151,25 @@ test('weekly spend, cap, block and reset come from the same enforcement window i
   }
  }
 });
+test('six-decimal weekly status rounding does not exhaust a precise personal cap',async()=>{
+ const resetAt='2026-12-14T00:00:00Z';
+ const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},
+  periodStartAt:'2026-12-07T00:00:00Z',resetAt,limit:1,used:1,remaining:0,utilization:1,exceeded:false};
+ for(const native of [false,true]){
+  for(const personal of [
+   {weeklyLimitUsd:1.0000004,weeklySpentUsd:1,weeklyExceeded:false,weeklyResetAtIso:resetAt},
+   {weeklyLimitUsd:1.0000004,weeklySpentUsd:2,weeklyExceeded:true,weeklyResetAtIso:'2026-12-11T12:00:00Z'},
+  ]){
+   const report=await usageReport(native,'secret',{allowed:true,personal},{limits:[weekly]});
+   assert.deepEqual(report.limits.map(l=>[l.id,l.window?.resetsAt,l.status]),[['personal:weekly',Date.parse(resetAt),'warning']]);
+   const {amount}=report.limits[0];
+   assert.equal(amount.used,1);assert.equal(amount.limit,1.0000004);
+   assert.ok(amount.remaining!==undefined && Math.abs(amount.remaining-0.0000004)<1e-15);
+   assert.ok(amount.remainingFraction!==undefined && Math.abs(amount.remainingFraction-0.00000039999984)<1e-15);
+   assert.ok(amount.usedFraction!==undefined && Math.abs(amount.usedFraction-0.99999960000016)<1e-15);
+  }
+ }
+});
 test('uncapped accounting rollovers are visible but cannot supply a native reset',async()=>{
  const resetAt='2027-01-01T00:00:00Z';
  const self={usage:{cost:{period:'monthly',currency:'USD',usedUsd:3.25,limitUsd:null,remainingUsd:null,resetAt}},limits:[]};
@@ -279,6 +298,41 @@ test('a refreshed self-service reading replaces a conflicting cached account win
  assert.deepEqual(native.limits,[]);
  const notes=native.notes!.filter(n=>n.includes('claude weekly'));
  assert.equal(notes.length,1);assert.match(notes[0],/15%/);assert.doesNotMatch(notes[0],/125%|stale/i);
+});
+test('a partial account refresh cannot present a dropped exhausted window as current',async()=>{
+ const account={provider:'github',connectionId:'private-id'};
+ const legacy={allowed:true,providers:[{...account,quotas:{chat:{usedPercentage:70},premium_interactions:{usedPercentage:100}}}]};
+ const self={accountQuotas:[{...account,shared:true,fetchedAt:'2026-12-08T12:00:00Z',quotas:{chat:{usedPercentage:15,remainingPercentage:85}}}]};
+ const warning=/unconfirmed|not confirmed|stale/i;
+ const full=await usageReport(false,'secret',legacy,self);
+ const chat=full.limits.filter(l=>l.window?.label==='chat');
+ assert.deepEqual(chat.map(l=>[l.amount.used,l.status]),[[15,'ok']]);
+ assert.doesNotMatch(chat[0].notes?.join(' ')??'',warning);
+ for(const row of full.limits.filter(l=>l.window?.label==='premium_interactions'))assert.match(row.notes?.join(' ')??'',warning);
+ const native=await usageReport(true,'secret',legacy,self);
+ assert.deepEqual(native.limits,[]);
+ const notes=native.notes!.filter(n=>n.includes('github chat'));
+ assert.equal(notes.length,1);assert.match(notes[0],/15%/);assert.doesNotMatch(notes[0],warning);
+ for(const note of native.notes!.filter(n=>n.includes('premium_interactions')))assert.match(note,warning);
+});
+test('stale accounts without normalized quotas cannot leave apparently current cached readings',async()=>{
+ const account={provider:'github',connectionId:'private-id'};
+ const legacy={allowed:true,providers:[
+  {...account,quotas:{premium_interactions:{usedPercentage:100}}},
+  {provider:'github',connectionId:'private-other',quotas:{chat:{usedPercentage:25}}},
+ ]};
+ for(const snapshot of [{quotas:{}},{plan:'Pro'},{available:false,reason:'not_available'}]){
+  const self={accountQuota:{...account,...snapshot,shared:true,stale:true,fetchedAt:'2026-12-08T09:00:00Z'}};
+  const full=await usageReport(false,'secret',legacy,self);
+  const other=full.limits.filter(l=>l.window?.label==='chat');
+  assert.deepEqual(other.map(l=>l.amount.used),[25]);assert.doesNotMatch(other[0].notes?.join(' ')??'',/stale|unconfirmed/i);
+  for(const row of full.limits.filter(l=>l.window?.label==='premium_interactions'))assert.match(row.notes?.join(' ')??'',/stale/i);
+  const native=await usageReport(true,'secret',legacy,self);
+  assert.deepEqual(native.limits,[]);
+  const notes=native.notes!.filter(n=>n.includes('github chat'));
+  assert.equal(notes.length,1);assert.match(notes[0],/25%/);assert.doesNotMatch(notes[0],/stale|unconfirmed/i);
+  for(const note of native.notes!.filter(n=>n.includes('premium_interactions')))assert.match(note,/stale/i);
+ }
 });
 test('matching self-service copies preserve raw overages and carry the stale warning only when flagged',async()=>{
  const account={provider:'claude',connectionId:'private-id'},resetAt='2026-12-14T00:00:00Z';

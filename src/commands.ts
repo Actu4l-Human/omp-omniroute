@@ -37,7 +37,7 @@ async function credentials(ctx:ExtensionContext,sessionId:string|undefined) {
     const key=await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,sessionId);
     const value=key?.trim();
     if(!key || !value || value==='N/A' || value==='OMNIROUTE_API_KEY' || /[\r\n]/.test(key))return undefined;
-    return key;
+    return value;
   } catch {return undefined;}
 }
 

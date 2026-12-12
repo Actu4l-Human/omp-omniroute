@@ -166,6 +166,9 @@ test('malformed recognized fields and a bare allow flag are not protected authen
   ['self-status',{usage:{cost:{usedUsd:-1}}}],
   ['self-status',{usage:{daily:{requests:'private detail'}}}],
   ['self-status',{usage:{weekly:{tokens:{total:-1}}}}],
+  ['self-status',{limits:[]}],
+  ['self-status',{limits:[],usage:{}}],
+  ['self-status',{limits:[],usage:{cost:{limitUsd:null}}}],
   ['self-status',{limits:[{id:'daily',used:'private detail',limit:-1}]}],
   ['usage',{allowed:true}],
   ['usage',{allowed:true,personal:{dailySpentUsd:'private detail'}}],
@@ -204,10 +207,16 @@ test('mixed protected responses distinguish scope, invalid bearer, and access to
  assert.doesNotMatch(JSON.stringify(r),/private detail|secret/);
 });
 test('an independently valid self-status can verify the bearer even without other permissions',async()=>{
- const r=await doctorWithOnly(protectedPaths['self-status'],Response.json({usage:{cost:{usedUsd:0}}}));
- for(const id of ['self-status','authentication'])assert.equal(r.checks.find(c=>c.id===id)?.status,'ok',id);
- for(const id of ['sessions','self-usage','usage'])assert.equal(r.checks.find(c=>c.id===id)?.status,'warning',id);
- assert.match(r.checks.find(c=>c.id==='usage')!.message,/allowUsageCommand/);
+ for(const payload of [
+  {usage:{cost:{usedUsd:0}}},
+  {limits:[],usage:{tokens:{totalTokens:0}}},
+  {limits:[{id:'daily',metric:'usd',used:0,limit:10}]},
+ ]){
+  const r=await doctorWithOnly(protectedPaths['self-status'],Response.json(payload));
+  for(const id of ['self-status','authentication'])assert.equal(r.checks.find(c=>c.id===id)?.status,'ok',JSON.stringify(payload));
+  for(const id of ['sessions','self-usage','usage'])assert.equal(r.checks.find(c=>c.id===id)?.status,'warning',id);
+  assert.match(r.checks.find(c=>c.id==='usage')!.message,/allowUsageCommand/);
+ }
 });
 test('a refusal or error envelope is not a successful self-status even with plausible data',async()=>{
  for(const denial of [{allowed:false},{error:'private detail'}]){

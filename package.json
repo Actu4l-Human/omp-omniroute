@@ -24,7 +24,7 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test:integration": "node test/run-bun.ts test ./test/reported-cost.integration.ts ./test/specialty.integration.ts ./test/judgment.integration.ts ./test/search.integration.ts ./test/request-boundaries.integration.ts",
+    "test:integration": "node test/run-bun.ts test ./test/reported-cost.integration.ts ./test/specialty.integration.ts ./test/judgment.integration.ts ./test/search.integration.ts ./test/request-boundaries.integration.ts ./test/primary-wire.integration.ts",
     "test:cli": "node test/run-bun.ts test/cli-smoke.ts"
   },
   "engines": {

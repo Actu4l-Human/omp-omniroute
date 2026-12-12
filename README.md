@@ -87,7 +87,7 @@ All three are **off by default**. Set only the environment variables you need be
 | --- | --- |
 | `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays). Review fallback judges before sharing inputs. |
 | `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. Even with `web: []` in the fallback chain, OMP can try xAI or Hacker News first for unpinned X/HN searches. |
-| `OMNIROUTE_VIDEO=true` | In the interactive UI, run `/omniroute-video` for limits **before paying** for `generate` or Fal `queue`. Keep any job receipt. A timeout or missing file does not mean there was no charge. |
+| `OMNIROUTE_VIDEO=true` | Run `/omniroute-video` for limits **before paying**. `generate` and Fal `queue` require confirmation in the interactive OMP TUI, not RPC, ACP, print or JSON mode. Keep any receipt. A timeout or missing file does not mean there was no charge. |
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
@@ -104,7 +104,7 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 
 Inspection is on by default. It records metadata, not prompts or replies. `/omniroute-controls inspect off` stops future inspection; `private on` alone does not. [Sticky mode](docs/configuration.md#request-attribution-and-rate-limit-visibility-omniroute-3854) separately masks chat session headers and session-derived Responses cache keys, not all identifying data. See [retention and privacy limits](docs/configuration.md#inspector-alerts-and-request-controls).
 
-Current-session spend follows the primary provider session, which can change after `/fresh` or `/clear` even within one transcript. If attribution is ambiguous, the extension does not guess. [Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps; check `/omniroute-usage` for metered budgets, uncapped spend and scoped quotas.
+Current-session spend follows the verified primary provider session, not side requests. After `/fresh` or `/clear`, wait for the next identifiable primary chat request, even within the same transcript. If attribution is ambiguous, the extension does not guess. [Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps; check `/omniroute-usage` for metered budgets, uncapped spend and scoped quotas.
 
 ## Self-hosted gateway requirements
 

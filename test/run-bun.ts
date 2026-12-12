@@ -21,8 +21,10 @@ export async function testEnvironment(root:string,source:NodeJS.ProcessEnv=proce
 // npm prepends node_modules/.bin to PATH, where `omp` can be the package CLI.
 export function smokeCliPath():string|undefined{
   const path=process.env.OMNIROUTE_SMOKE_CLI;
-  if(path!==undefined&&!isAbsolute(path))throw new Error('OMNIROUTE_SMOKE_CLI must be an absolute executable path');
-  return path;
+  if(path===undefined)return undefined;
+  if(!isAbsolute(path))throw new Error('OMNIROUTE_SMOKE_CLI must be an absolute executable path');
+  // Bind a Windows rooted path to the caller's drive before Bun changes cwd.
+  return resolve(path);
 }
 
 function bunArguments(){

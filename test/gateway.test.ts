@@ -209,6 +209,21 @@ test('a matching last_id cannot put an echoed bearer in a second catalog GET',as
   }
  }
 });
+test('trimmed echoes of either padded credential cannot become catalog continuation URLs',async()=>{
+ const effective='fixture+effective',environment='fixture+environment';
+ for(const endpoint of ['models','judges'] as const){
+  for(const secret of [effective,environment]){
+   const id=`vendor/${secret}-chat`;
+   const urls:string[]=[];
+   await assert.rejects(getCatalogPages(local,`  ${effective}  `,async url=>{
+    urls.push(String(url));
+    return Response.json(urls.length===1?{data:[{id}],has_more:true,last_id:id}:{data:[{id:'next'}]});
+   },endpoint,`  ${environment}  `),e=>e instanceof GatewayError && e.code==='invalid-shape' && !e.message.includes(secret));
+   const path=endpoint==='models'?'models':'systemone/models';
+   assert.deepEqual(urls,[`http://127.0.0.1:8888/prefix/v1/${path}?limit=500`]);
+  }
+ }
+});
 test('a 200 error or refusal cannot publish an empty or partially successful catalog',async()=>{
  for(const failure of [{error:{message:'private rejection'}},{allowed:false}]){
   for(const [page,data] of [[1,[]],[1,[{id:'b'}]],[2,[{id:'b'}]]] as const){

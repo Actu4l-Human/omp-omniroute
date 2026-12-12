@@ -25,8 +25,10 @@ src/
   history.ts                Session inspection and bounded registry request history
   judgments.ts              System One and Decisions companion judge providers
   overrides.ts              Bounded file loading, strict validation and ID auditing
+  redaction.ts              Credential detection and redaction before clipping
   reported-cost.ts          Scoped chat wrapper delegating to OMP's native adapter
   session-query.ts          Session filters and session/project spend lookups
+  session-routing.ts        Match chat requests to registry and session owners
   sessions.ts               Key-scoped agent-session reports (OmniRoute 3.8.54+)
   spend.ts                  Key-scoped usage/cost totals (OmniRoute release/v3.8.55 line)
   telemetry.ts              Request-control headers and sanitized request metadata
@@ -35,12 +37,15 @@ src/
   web-search.ts             Native provider webSearch hook for gateway queries
 test/
   *.test.ts                 Node unit/lifecycle fixtures
-  reported-cost.integration.ts  Real SDK chat-adapter cases
-  judgment.integration.ts   Native judge loopback cases
-  search.integration.ts     Provider web search loopback cases
-  specialty.integration.ts  Real SDK embedding/image/speech/transcription/rerank HTTP loopback cases
-  cli-smoke.ts              Actual OMP CLI in a disposable profile
+  reported-cost.integration.ts       SDK chat, controls, accounting and cache upgrades
+  primary-wire.integration.ts        Primary attribution, credentials and /fresh
+  request-boundaries.integration.ts  Retry costs, sticky IDs and pricing snapshots
+  judgment.integration.ts            Native judge loopback cases
+  search.integration.ts              Provider web search loopback cases
+  specialty.integration.ts           Chat effort and specialty HTTP transports
+  cli-smoke.ts              Actual OMP CLI in disposable profiles
   run-bun.ts                Node launcher isolating Bun before startup
+  run-bun.test.ts           Launcher isolation and standalone selection regressions
 docs/                       Configuration, compatibility, and this guide
 .github/workflows/          CI and release/package publishing automation
 release-please-config.json  SemVer policy and generated documentation updates
@@ -72,11 +77,13 @@ Use `npm` instead of `npm.cmd` on POSIX. On the reviewed Windows host the Bash-r
 
 The integration and CLI scripts enter through the Node launcher `test/run-bun.ts`, not a bare Bun command. Before Bun starts, it disables automatic dotenv loading with `--no-env-file`, crash-report uploads with `DO_NOT_TRACK=1`, and the runtime transpiler cache with `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`. These are [native Bun controls](https://bun.com/docs/runtime/environment-variables). The launcher inherits only executable lookup and OS essentials (`PATH`, `SystemRoot`, `WINDIR`, `COMSPEC`, `PATHEXT`, case-insensitively), plus the explicit test-only CLI selection below. It does not forward credentials, proxy settings, `BUN_OPTIONS`, or `NODE_OPTIONS`.
 
-Each invocation creates disposable home, agent, temporary, configuration, data, and cache directories and removes them on exit. Arguments, Bun test mode, and exit status are preserved; the launcher has a ten-minute deadline. The package CLI subprocess also receives `--no-env-file` and an isolated environment. This isolation is for repository checks, not a change to users' normal extension startup or a sandbox for arbitrary test code. Run these npm scripts rather than invoking Bun directly.
+`--no-env-file` alone is not enough: importing OMP's RPC client can load `.env` from the working directory independently of Bun, and RPC children inherit `Bun.env`. The launcher resolves the script, integration test files and optional smoke tarball against the caller's directory, then starts package-local Bun **in a disposable working directory** before any SDK imports. A checkout `.env` therefore cannot supply fixture credentials or select the smoke CLI.
+
+The launcher isolates home, agent, temporary, configuration, data and cache directories and removes them on exit. It preserves script arguments, Bun test mode and exit status, with a ten-minute deadline. The package CLI subprocess also receives `--no-env-file` and an isolated environment. Use the npm scripts rather than invoking Bun directly. This isolation is for repository checks, not a change to normal extension startup or a sandbox for arbitrary test code.
 
 ### Standalone CLI smoke
 
-Leave `OMNIROUTE_SMOKE_CLI` unset for the package CLI. To test a standalone OMP binary, select its **absolute path before invoking npm**. npm prepends `node_modules/.bin` to `PATH`, so a bare `omp` can select the SDK launcher instead of the intended host. Use a trusted standalone binary, not an npm shim. Adjust these default installer paths if needed.
+Leave `OMNIROUTE_SMOKE_CLI` unset for the package CLI. To test a trusted standalone OMP binary, select its **absolute path before invoking npm**. The launcher rejects relative paths and bare names such as `omp`, which npm can shadow with `node_modules/.bin/omp`. On Windows, prefer a fully qualified path. The launcher binds a rooted path such as `\tools\omp.exe` to the caller's current drive before switching to the disposable directory, which may be on another volume. Adjust these default installer paths if needed.
 
 PowerShell on Windows:
 
@@ -107,20 +114,31 @@ Bash on Linux or macOS:
 )
 ```
 
-This selects the executable, not the user's profile: both modes use fixture credentials, a disposable agent directory, and loopback inference. Both accept `-- <tarball>` after `test:cli`.
+Before executing even `--version`, the smoke resolves links and checks for a regular file with a native executable header (Linux ELF64, Windows PE or macOS Mach-O). An absolute path to the SDK's `dist/cli.js`, a link to it or a script shim is not a standalone binary. The smoke checks the `omp/<version>` output and prints the resolved path and version. These checks distinguish launchers; they do not authenticate a binary.
+
+This selects the executable, not the user's profile: both modes use fixture credentials, disposable agent directories and loopback inference. Both accept `-- <tarball>` after `test:cli`. The full smoke targets OMP **19.5.1**, not every host in the declared `>=18.18.1` range. Native Responses, Messages and Codex speed controls require **19.4.4+**; older hosts use Chat Completions with the scoped `omniroute-chat` adapter when interception is enabled. Do not assume older hosts expose the optional APIs or the same cache behavior.
 
 npm 12 initially blocked Bun's required installer. The manifest now contains a version-specific `allowScripts` entry for `bun@1.4.4`. During setup it was approved with `npm.cmd install-scripts approve bun@1.4.4`, followed by `npm.cmd rebuild bun`. Do not bypass all installation-script checks or silently fall back to a different Bun. If installation fails, report the exact unavailable dependency/check while retaining the pins.
 
 ## What the checks exercise
 
-- `test`: Node unit/lifecycle suites for mapping, rejection/fallback and unmatched-override diagnostics, live-selection refresh races, deferred idle rebinding, selected-model failures/removal/recovery, overrides, costs, telemetry, gateway bounds, usage fractions/overages, and doctor coverage. Override-file validation remains available during catalog outages; cancellation cleanup cannot hide HTTP/size errors. Launcher regressions spawn the actual package-local Bun in synthetic dotenv fixtures, check inherited credential/options exclusion and isolated paths, exercise script/test modes and argument forwarding, and assert nonzero exit propagation and cleanup.
+- `test`: Node unit/lifecycle suites for mapping, rejection/fallback and unmatched-override diagnostics, live-selection refresh races, deferred idle rebinding, selected-model failures/removal/recovery, overrides, costs, telemetry, gateway bounds, usage fractions/overages, and doctor coverage. Override-file validation remains available during catalog outages; cancellation cleanup cannot hide HTTP/size errors. Launcher regressions use synthetic dotenv files and the real OMP RPC import, check inherited credential/options exclusion, isolated paths, argument forwarding, exit status and cleanup, and reject both a shadowed `omp` and direct or linked SDK scripts before execution.
 - `typecheck`: strict checking of the root loader and runtime modules against the pinned public SDK. Test files are not included in this compiler target.
-- `test:integration`: OMP's real chat adapter with controlled SSE/fetch responses, zero/nonzero/absent reported cost, controls and terminal events, plus a registered custom API under a one-request provider cap with one dispatch. Specialty cases call exported `embed` and `generateImage` over authenticated loopback HTTP, verifying an indexed vector/usage and exact PNG data.
-- `test:cli`: starts the actual package CLI with package-local Bun (or `OMNIROUTE_SMOKE_CLI`) against an authenticated loopback fixture. The staged profile contains `agent/extensions/omniroute/{index.ts,package.json,src/}` and no extension-local dependencies. Its first command uses automatic discovery before a catalog cache exists. Later commands exercise native personal usage fractions, explicit loading, Chat Completions, Responses and Messages, real built-in `read` tool loops, native Codex speed controls, request controls/overrides, and cached fallback during discovery outage.
+- `test:integration`: exercises OMP's real SDK with controlled streams and loopback HTTP:
+  - Chat cases cover zero, nonzero and absent reported costs, terminal events, request controls, session ownership and a single dispatch under a one-request provider cap. Both `streamSimple` and `stream` exercise sessionless legacy-cache dispatch and native recovery after online refresh.
+  - Primary-session cases check the attribution tag and credential used for current-session lookups after unparented title, advisor and task-label calls. They also check that `/fresh` prevents lookups until the next foreground dispatch on the same transcript.
+  - Request-boundary cases check that a tokenless completion's charge does not carry over to an HTTP 400 retry with inspection off, sticky Responses requests mask raw parent, child and handoff owner IDs without changing unrelated cache keys, and estimates use the dispatched model's pricing snapshot.
+  - Specialty cases cover chat effort, indexed embeddings and usage, text-to-image PNGs, speech bytes and codec fallback, multipart transcription and reranking. Judge cases exercise both native wire formats and last-good catalogs. Search cases exercise the web role, credential selection, cancellation, errors and cooldown.
+- `test:cli`: starts the package CLI with package-local Bun (or the selected standalone binary) against an authenticated loopback fixture. The staged profile contains `agent/extensions/omniroute/{index.ts,package.json,src/}` and no extension-local dependencies. Automatic discovery runs before a catalog cache exists. Later commands exercise native personal usage fractions, explicit loading, Chat Completions, Responses and Messages, gateway path prefixes, built-in `read` loops, native Codex speed controls, request controls and overrides. A separate opt-in profile checks both judge providers, the `web_search` tool and video command registration.
 - CI has five required `verify` lanes: Ubuntu/Node 26/locked, Windows/Node 26/locked, Ubuntu/Node 24/locked, Ubuntu/Node 26/latest, and Windows/Node 26/latest, plus a `host-binary` job that runs after them. Each Node major resolves its latest patch. Every lane starts with `npm ci`; latest lanes then install both SDK `@latest` tags without saving or changing the lockfile and print the installed versions. Windows uses `npm.cmd`; package validation uses explicit Bash on each runner. Every lane runs unit, typecheck, integration, allowlist and packed-CLI checks. Only locked Ubuntu/26 uploads the canonical `npm-package` artifact. `host-binary` downloads the official OMP linux-x64 release binary whose version equals the manifest's SDK pin, verifies it against the release asset digest and `SHA256SUMS.txt`, and runs the packed-extension CLI smoke with it.
 - An independent blocking `sdk-policy` job compares public latest metadata against the manifest, root lock pins and resolved lock versions; unavailable metadata fails closed. `test/manifest.test.ts` requires equal, exact SDK pins listed in `omp.compatibility.tested` in `package.json`. The field is declarative, not a runtime gate or proof of a live deployment check. Publication waits for `sdk-policy`, all five `verify` lanes and `host-binary`. Local source-folder checks remain available without a tarball argument.
 
-The CLI receives only fixture credentials, uses a temporary working directory/profile, and bounds each subprocess to 45 seconds. Tool scenarios require exactly two requests: the streamed tool call, then the real file result before final text. Specialty requests have five-second abort signals. Teardown removes the temporary profile and stops loopback servers.
+The CLI smoke distinguishes two cache cases. Count requests **within each invocation**, not across the whole smoke:
+
+- **Current roster:** disable reported cost and return HTTP 503 for discovery. The failed-discovery count must increase during that invocation, and cached chat must still succeed without applying the reported charge.
+- **Extension 1.8.1 upgrade:** in a separate profile, let OMP's `models` command persist a fixture provider's `omniroute-chat` roster in the standard `agent/models.db`. Check the stored API, replace the seed loader with the current extension and make discovery unavailable. With this fresh cache, `auth-gateway stdio` runs without `session_start` and must send exactly one `/v1/chat/completions` request **without rediscovery**. Check the reply, exact model ID, masked session tag, cache/memory/log bypass headers and unchanged cached roster. This does not cover [mixed selections or custom cache paths](configuration.md#cache-limitations-and-troubleshooting).
+
+Direct CLI invocations have a 45-second timeout. Tool scenarios require two chat requests: the streamed tool call, then the real tool result before final text. Web search also requires exactly one `/v1/search` request. Specialty requests have five-second abort signals. Teardown removes the temporary profiles and stops loopback servers.
 
 Keep [optional capability](configuration.md#optional-judgments-web-search-and-video) cases offline: start with the three switches unset, then enable them explicitly against synthetic loopback routes. Check both native judge wires with a colliding chat ID, the provider search hook through a web-role candidate, and generation versus Fal queue/poll with disposable working-directory files. Use synthetic media and reject foreign downloads without contacting any external service. Never send a real prompt, query or judgment to exercise a fixture.
 

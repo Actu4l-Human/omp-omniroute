@@ -1,6 +1,6 @@
-import { link, lstat, mkdtemp, open, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
+import { access, constants, link, lstat, mkdtemp, open, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, parse } from 'node:path';
 import type { Config } from './catalog.ts';
 import { GatewayError } from './gateway.ts';
 
@@ -134,7 +134,16 @@ async function inspectDirectory(path:string,uid:number):Promise<{dev:number;prot
 
 async function stagingParent(directory:string):Promise<string> {
   // Windows mode bits do not describe ACLs. Inherit the user profile's ACL, not the workspace's.
-  if(process.platform==='win32')return homedir();
+  if(process.platform==='win32'){
+    const profile=await realpath(homedir());
+    const output=await lstat(directory);
+    const staging=await lstat(profile);
+    if(!output.isDirectory()||!staging.isDirectory()||staging.dev!==output.dev||
+      parse(profile).root.toLowerCase()!==parse(directory).root.toLowerCase()){
+      throw new Error('No safe video staging directory');
+    }
+    return profile;
+  }
   const uid=process.geteuid?.();
   if(uid===undefined)throw new Error('Cannot establish video directory ownership');
   const output=await inspectDirectory(directory,uid);
@@ -143,6 +152,19 @@ async function stagingParent(directory:string):Promise<string> {
   const staging=await inspectDirectory(temp,uid);
   if(!staging.protected||staging.dev!==output.dev)throw new Error('No safe video staging directory');
   return temp;
+}
+
+// Advisory only: saveVideo resolves and checks the directories again after generation.
+export async function preflightVideoOutput(cwd:string):Promise<void> {
+  try {
+    const directory=await realpath(cwd);
+    const parent=await stagingParent(directory);
+    const permissions=constants.W_OK|constants.X_OK;
+    await access(directory,permissions);
+    if(parent!==directory)await access(parent,permissions);
+  } catch {
+    throw new Error('Could not verify safe video output in the working directory');
+  }
 }
 
 export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,cwd:string,filename:string,

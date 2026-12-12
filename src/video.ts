@@ -3,7 +3,7 @@ import {join} from 'node:path';
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,isModelId,type Config} from './catalog.ts';
 import {asRecord,FalSubmissionError,GatewayError,requestGateway} from './gateway.ts';
-import {saveVideo,validateVideoFilename} from './video-output.ts';
+import {preflightVideoOutput,saveVideo,validateVideoFilename} from './video-output.ts';
 
 const filenameHint='<filename.mp4|filename.webm>';
 const generationMinutes=10;
@@ -73,8 +73,9 @@ function safeReference(value:unknown,key:string,prompt:string):value is string {
     !prompt.includes(value) && !(prompt.length>=8 && value.includes(prompt));
 }
 
-function uncertainSubmission(id?:string):string {
-  return `Fal submission outcome unknown${id?` (local job ID: ${id})`:''}. You may have been charged. Do not resubmit; check with the gateway operator.`;
+function uncertainSubmission(id?:string,status?:number):string {
+  const http=status?` (HTTP ${status})`:'';
+  return `Fal submission outcome unknown${http}${id?` (local job ID: ${id})`:''}. You may have been charged. Do not resubmit; check with the gateway operator.`;
 }
 
 function failure(error:unknown,saving:boolean,action:Command['action']):string {
@@ -93,14 +94,17 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
 
 export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch):void {
   const limits=`64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
-  const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint}. Generate and queue require a UI and may incur charges. ${limits}`;
+  const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint}. Generate and queue require confirmation in the TUI and may incur charges. ${limits}`;
   pi.registerCommand('omniroute-video',{description:usage,
     handler:async(args,ctx)=>{
       const command=parseCommand(args);
       if(!command)return ctx.ui.notify(usage,'warning');
       if(command.action!=='poll'){
         if(typeof ctx.ui?.notify!=='function')return;
-        if(ctx.hasUI!==true)return ctx.ui.notify('Video generation and queue submission require an interactive UI to show the receipt. No request sent.','warning');
+        // ACP can confirm via RPC but sends notifications only to its debug log.
+        if(ctx.mode!=='tui' || ctx.hasUI!==true || typeof ctx.ui.confirm!=='function'){
+          return ctx.ui.notify('Video generation and queue submission require the TUI for confirmation and delivery of the receipt. No request sent.','warning');
+        }
       }
       const cwd=ctx.cwd;
       const session=ctx.sessionManager.getSessionId();
@@ -116,6 +120,10 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
             return ctx.ui.notify('Could not check the video output. Check current directory permissions.','error');
           }
         }
+        if(command.action==='generate'){
+          try {await preflightVideoOutput(cwd);}
+          catch {return ctx.ui.notify('Cannot safely save video in the current directory. Choose a private, writable directory. No request sent.','error');}
+        }
         if(session!==ctx.sessionManager.getSessionId())return;
       }
       let key:string|undefined;
@@ -123,8 +131,8 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
       catch {return ctx.ui.notify('Could not resolve the OmniRoute API key for this session.','error');}
       if(session!==ctx.sessionManager.getSessionId())return;
       if(!key?.trim() || ['N/A','OMNIROUTE_API_KEY'].includes(key.trim()) || /[\r\n]/.test(key))return ctx.ui.notify('Check the OmniRoute API key for this session.','error');
-      if(command.action!=='poll' && typeof ctx.ui.confirm==='function'){
-        if(!await ctx.ui.confirm('Submit a potentially billable video request?',limits))return;
+      if(command.action!=='poll'){
+        if(await ctx.ui.confirm('Submit a potentially billable video request?',limits)!==true)return;
         if(session!==ctx.sessionManager.getSessionId())return;
       }
       let saving=false;
@@ -173,7 +181,7 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
         if(session!==ctx.sessionManager.getSessionId())return;
         if(command.action==='queue' && error instanceof FalSubmissionError){
           const id=error.jobId;
-          return ctx.ui.notify(uncertainSubmission(safeReference(id,key,command.prompt)?id:undefined),'warning');
+          return ctx.ui.notify(uncertainSubmission(safeReference(id,key,command.prompt)?id:undefined,error.status),'warning');
         }
         ctx.ui.notify(failure(error,saving,command.action),'error');
       }

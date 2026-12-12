@@ -83,7 +83,7 @@ function isLimit(entry:unknown):boolean {
 
 function isSelfStatus(root:Record<string,unknown>):boolean {
  if(root.limits!==undefined && (!Array.isArray(root.limits) || !root.limits.every(isLimit)))return false;
- if(root.usage===undefined)return Array.isArray(root.limits);
+ if(root.usage===undefined)return Array.isArray(root.limits) && root.limits.length>0;
  const usage=asRecord(root.usage);
  if(!usage)return false;
  if(usage.cost!==undefined && !hasMeasurements(usage.cost,['usedUsd','limitUsd','listPriceUsd','unpricedRequests']))return false;

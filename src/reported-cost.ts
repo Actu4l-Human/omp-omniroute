@@ -28,6 +28,17 @@ export function rejectRedirects(base:FetchImpl):FetchImpl {
   if(base.preconnect)guarded.preconnect=base.preconnect;
   return guarded;
 }
+// OMP otherwise prefers a configured Authorization over the resolved request key.
+// Leave bearer construction (including the no-auth sentinel) to OMP's OpenAI transports.
+function withoutAuthorization<T extends {headers?:Record<string,string>}>(source:T):T {
+  let headers:Record<string,string>|undefined;
+  for(const name in source.headers){
+    if(name.toLowerCase()!=='authorization')continue;
+    headers??={...source.headers};
+    delete headers[name];
+  }
+  return headers?{...source,headers}:source;
+}
 function snapshotPricing(model:Model<Api>):string {
   const {input,output,cacheRead,cacheWrite}=model.cost;
   if(input>0||output>0||cacheRead>0||cacheWrite>0)return 'estimated';
@@ -54,6 +65,8 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       if(parentSessionId)nativeOptions.parentSessionId=model.api==='anthropic-messages'?undefined:sessionTag(parentSessionId);
       if(options.promptCacheKey&&options.promptCacheKey===sessionId)nativeOptions.promptCacheKey=nativeOptions.sessionId;
       else if(options.promptCacheKey&&options.promptCacheKey===parentSessionId)nativeOptions.promptCacheKey=nativeOptions.parentSessionId;
+      // Handoff compaction uses the owner's cache key but sends no parent ID.
+      else if(options.promptCacheKey&&options.promptCacheKey===sessionId?.replace(/:side:\d+$/,''))nativeOptions.promptCacheKey=sessionTag(options.promptCacheKey);
     }
     if(!settings.reportedCost&&!settings.inspectRequests) return delegate(nativeOptions);
     const output=createAssistantMessageEventStream();
@@ -133,9 +146,18 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const chat={...model,api:'openai-completions'} as Model<'openai-completions'>;
     return stream(chat,guarded,opts=>send(chat,context,opts));
   };
-  const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>
-    legacyChat(model,context,options,streamSimple);
+  const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>{
+    if(typeof options.apiKey==='string'){
+      model=withoutAuthorization(model);
+      options=withoutAuthorization(options);
+    }
+    return legacyChat(model,context,options,streamSimple);
+  };
   const native=nativeStreams && ((model:Model<Api>,context:Context,options:StreamOptions)=>{
+    if(model.api!=='anthropic-messages'&&typeof options.apiKey==='string'){
+      model=withoutAuthorization(model);
+      options=withoutAuthorization(options);
+    }
     const tierOptions=/^(?:gh|github|ghe-copilot)\//.test(model.id)?{...options,serviceTier:undefined}:options;
     switch(model.api) {
       case 'omniroute-chat':

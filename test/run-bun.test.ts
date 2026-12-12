@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { access, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { testEnvironment } from './run-bun.ts';
 
@@ -41,6 +41,20 @@ test('CLI smoke rejects a bare executable even when npm shadows omp on PATH',{ti
     await assert.rejects(access(shadow+'.ran'),{code:'ENOENT'});
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
+
+test('Bun launcher binds a drive-less rooted CLI path to the caller’s drive before changing cwd',
+  {skip:process.platform!=='win32',timeout:40000},async()=>{
+    const root=await mkdtemp(join(tmpdir(),'omp-bun-drive-'));
+    try{
+      const env=await testEnvironment(root);
+      env.OMNIROUTE_SMOKE_CLI='\\tools\\omp.exe';
+      // Inspect the raw handoff: resolving again in Bun would hide the bug on a single drive.
+      await writeFile(join(root,'probe.ts'),'console.log(process.env.OMNIROUTE_SMOKE_CLI);');
+      const result=await launch(root,env,['./probe.ts']);
+      assert.equal(result.code,0,result.stderr);
+      assert.equal(result.stdout.trim(),join(parse(root).root,'tools','omp.exe'));
+    }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+  });
 
 for(const via of ['absolute path','symlink'] as const){
   test(`CLI smoke rejects the SDK launcher by ${via} before executing it`,{timeout:40000},async()=>{

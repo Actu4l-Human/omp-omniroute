@@ -5,9 +5,15 @@ import type {RequestInspection} from './history.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
 export type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
+export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'>;
+type StateMap=NonNullable<StreamOptions['providerSessionState']>;
 export interface Session {
   id:string;
   wireId?:string;
+  foreground?:boolean;
+  stateful?:boolean;
+  wireState?:{map:StateMap;key:string;close():void};
+  ensureNative?:()=>boolean;
   synthetic:boolean;
   agent:ExtensionContext['agent']['kind'];
   selected?:()=>Model|undefined;
@@ -18,6 +24,53 @@ export interface Session {
 type Registry=ExtensionContext['modelRegistry'];
 const active=new Set<WeakRef<SessionRoutes>>();
 const known=new WeakSet<object>();
+let wireBinding=0;
+const uuidV7=/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+
+export function resetWireSession(session:Session):void {
+  const binding=session.wireState;
+  if(binding && binding.map.get(binding.key)===binding)binding.map.delete(binding.key);
+  session.wireState=undefined;
+  session.wireId=undefined;
+  session.foreground=false;
+}
+
+// /fresh closes the provider state in place, without switching transcripts.
+// A delayed close of an old binding must not invalidate its replacement.
+function trackPrimary(session:Session,id:string,map?:StateMap):void {
+  if(map && !session.wireState) {
+    const binding={map,key:`omniroute:wire:${++wireBinding}`,close(){
+      if(session.wireState===binding)resetWireSession(session);
+    }};
+    map.set(binding.key,binding);
+    session.wireState=binding;
+    session.stateful=true;
+  }
+  session.wireId=id;
+  session.foreground=false;
+}
+
+export function nativeRow(model:Model|undefined):boolean {
+  return model?.provider===PROVIDER && (model.kind??'chat')==='chat' && model.api!=='omniroute-chat';
+}
+
+// OMP resolves the snapshot's headers before both simple option mapping and
+// raw dispatch. Check after the async resolver, including for retained rows.
+type Resolver=NonNullable<Model['resolveHeaders']>;
+const guards=new WeakMap<Resolver,{owner:WeakRef<SessionRoutes>;resolve:Resolver}>();
+function guardHeaders(resolve:Resolver,owner:WeakRef<SessionRoutes>):Resolver {
+  const previous=guards.get(resolve);
+  if(previous?.owner===owner)return resolve;
+  resolve=previous?.resolve??resolve;
+  const guarded:Resolver=async function(this:unknown,signal) {
+    const headers=await resolve.call(this,signal);
+    const live=owner.deref()?.sessions.values().next().value;
+    if(!live?.ensureNative?.())throw new Error('OmniRoute cannot protect native chat; refusing dispatch.');
+    return headers;
+  };
+  guards.set(guarded,{owner,resolve});
+  return guarded;
+}
 
 export function* activeRoutes() {
   for(const ref of active) {
@@ -61,6 +114,7 @@ export class SessionRoutes {
     return false;
   }
   remember(model:Model):void {
+    if(nativeRow(model) && model.resolveHeaders)model.resolveHeaders=guardHeaders(model.resolveHeaders,this.#ref);
     this.#models.add(model).add(model.cost);
     known.add(model).add(model.cost);
     if(model.identity) {
@@ -71,9 +125,15 @@ export class SessionRoutes {
   owns(model:Model):boolean {
     if(recognized(this.#models,model))return true;
     // Picker-only discovery need not pass through the extension's syncModels.
-    if(sameRow(this.#registry?.find(PROVIDER,model.id),model))return true;
+    const current=this.#registry?.find(PROVIDER,model.id);
+    if(current && sameRow(current,model)){this.remember(current);return true;}
     for(const session of this.sessions)if(sameRow(session.selected?.(),model))return true;
     return false;
+  }
+  mirrors(model:Model):boolean {
+    const row=this.#registry?.find(PROVIDER,model.id);
+    return model.provider===PROVIDER && !!row && row.id===model.id && row.api===model.api &&
+      row.baseUrl===model.baseUrl && (row.kind??'chat')==='chat';
   }
   wireId(session:Session):string|undefined {
     const id=session.wireId;
@@ -90,39 +150,51 @@ function refuse():never {
   throw new Error('OmniRoute cannot safely identify the request session; refusing dispatch.');
 }
 
-export function routeSession(model:Model,options:Pick<StreamOptions,'sessionId'|'parentSessionId'>|undefined,cli?:Session):Session {
+// A string denotes a worker-only child: its inspection lives for one request.
+export function routeSession(model:Model,options:RouteOptions|undefined,owner:SessionRoutes,cli?:Session):Session|string {
   const id=options?.sessionId,parent=options?.parentSessionId;
   const marker=id?.indexOf(':side:')??-1;
   const primary=marker<0?id:id?.slice(0,marker);
   const candidates:Session[]=[];
-  let owned=false,identified=false;
+  let identified=false;
   for(const routes of activeRoutes()) {
     const owns=routes.owns(model);
-    if(owns && !owned){candidates.length=0;owned=true;}
     for(const session of routes.sessions) {
       if(primary && matches(session,primary))identified=true;
-      if(owns===owned)candidates.push(session);
+      if(owns)candidates.push(session);
     }
   }
-  if(!owned && recognized(known,model))return refuse(); // Retired registry.
-  if(!candidates.length)return cli??refuse();
+  if(!candidates.length) {
+    if(recognized(known,model))return refuse(); // Retired registry.
+    if(cli && !identified)return cli;
+    // OMP's worker mirror invokes the captured registration with cloned rows
+    // and no worker-local state map. Never infer its registry from a wire ID.
+    if(id && !identified && !options?.providerSessionState && owner.mirrors(model))return id;
+    return refuse();
+  }
   const direct=primary?candidates.filter(session=>matches(session,primary)):[];
   if(identified && !direct.length)return refuse(); // Registry and session disagree.
   let targets=direct;
   if(!targets.length && parent)targets=candidates.filter(session=>matches(session,parent));
   if(!targets.length) {
-    if(marker>=0 || parent || !owned)return refuse();
+    if(marker>=0 || parent)return refuse();
     targets=candidates;
-    // /fresh and /clear issue a new UUIDv7 without changing the transcript.
-    // An unparented foreground rotation must not land in a task child.
-    if(targets.length>1 && id && /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(id)) {
+    if(targets.length>1 && id && uuidV7.test(id)) {
       targets=targets.filter(session=>session.agent==='main');
     }
     if(targets.length>1)targets=targets.filter(session=>sameRow(session.selected?.(),model));
   }
   if(targets.length!==1)return refuse();
   const target=targets[0];
-  // A title, handoff or other side request owns an observation, not a primary.
-  if(id && marker<0 && !parent)target.wireId=id;
+  // Titles and advisors have independent UUIDs; advisors even share the
+  // primary's map. Only a foreground dispatch can establish a new wire ID.
+  if(id && marker<0 && !parent) {
+    const map=options?.providerSessionState;
+    if(id===target.wireId)trackPrimary(target,id,map);
+    else if(target.foreground && target.agent==='main' && uuidV7.test(id) && !target.wireState && (!target.stateful || map)) {
+      const selected=target.selected?.();
+      if(!selected || selected.provider===PROVIDER && selected.id===model.id)trackPrimary(target,id,map);
+    }
+  }
   return target;
 }

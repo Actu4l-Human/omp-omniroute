@@ -1,6 +1,6 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
@@ -29,8 +29,8 @@ function harness(t:TestContext,serve:()=>Response,resolve=async(provider:string,
   const pi={registerCommand:(name:string,command:Command)=>commands.set(name,command)} as unknown as ExtensionAPI;
   const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
   const notices:{message:string;type?:string}[]=[];
-  const ctx={cwd,sessionManager:{getSessionId:()=>'video-session'},modelRegistry:{getApiKeyForProvider:resolve},
-    ui:{notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
+  const ctx={cwd,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},modelRegistry:{getApiKeyForProvider:resolve},
+    ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   registerVideo(pi,config,async(input,init)=>{
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
       auth:new Headers(init?.headers).get('authorization')});
@@ -52,6 +52,20 @@ test('headless commands never submit a paid queue or generation request without 
     assert.deepEqual(h.files(),[]);
   }
 });
+
+for(const mode of ['rpc','json','print'] as const){
+  test(`UI approval in ${mode} mode cannot authorize paid requests without a visible receipt`,async t=>{
+    for(const args of [queue,generate]){
+      const h=paidCommand(t,args);
+      // ACP can expose confirmation over RPC while routing notifications only to debug logs.
+      h.ctx.mode=mode;
+      h.ctx.ui.confirm=async()=>true;
+      await h.run(args,true);
+      assert.deepEqual(h.requests,[]);
+      assert.deepEqual(h.files(),[]);
+    }
+  });
+}
 
 function assertDeliveryLimits(help:string) {
   assert.match(help,/64\s*MiB/i);
@@ -179,39 +193,41 @@ test('SUBMITTED without tracking retains the local reference but does not recomm
   }
 });
 
-test('an uncertain Fal submission preserves the local 502 receipt and warns against resubmission',async t=>{
-  const h=harness(t,()=>Response.json({error:{message:`upstream-id ${key} ${prompt} ${media}`}},
-    {status:502,headers:{'X-Request-ID':job}}));
-  await h.run(queue);
-  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/fal/run`]]);
-  assert.deepEqual(h.files(),[]);
-  const notice=h.notices[0];
-  assert.notEqual(notice.type,'info');
-  assert.ok(notice.message.includes(job));
-  assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
-  assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
-  assert.doesNotMatch(JSON.stringify(h.notices),/upstream-id|fixture-effective|private-prompt|https:|saved/i);
-});
-
-test('uncertain Fal errors never echo invalid, secret or prompt-matching request IDs',async t=>{
-  for(const [id,credential,input] of [
-    ['../invalid-job',key,prompt],
-    ['upstream-id',key,prompt],
-    ['sk-private-token',key,prompt],
-    [job,job,prompt],
-    [job,key,job],
-  ] as const){
-    const h=harness(t,()=>Response.json({error:{message:'private-error'}},
-      {status:502,headers:{'X-Request-ID':id}}),async()=>credential);
-    await h.run(`queue fal-ai/clip ${input}`);
-    assert.equal(h.requests.length,1);
+for(const status of [400,502,503,504]){
+  test(`an uncertain Fal submission preserves the local ${status} receipt and warns against resubmission`,async t=>{
+    const h=harness(t,()=>Response.json({error:{message:`upstream-id ${key} ${prompt} ${media}`}},
+      {status,headers:{'X-Request-ID':job}}));
+    await h.run(queue);
+    assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/fal/run`]]);
     assert.deepEqual(h.files(),[]);
-    assert.notEqual(h.notices[0].type,'info');
-    const output=JSON.stringify(h.notices);
-    assert.ok(!output.includes(id));
-    assert.doesNotMatch(output,/private-error|fixture-effective|private-prompt|omniroute-video poll/i);
-  }
-});
+    const notice=h.notices[0];
+    assert.notEqual(notice.type,'info');
+    assert.ok(notice.message.includes(job));
+    assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
+    assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
+    assert.doesNotMatch(JSON.stringify(h.notices),/upstream-id|fixture-effective|private-prompt|https:|saved/i);
+  });
+
+  test(`uncertain Fal ${status} errors never echo invalid, secret or prompt-matching request IDs`,async t=>{
+    for(const [id,credential,input] of [
+      ['../invalid-job',key,prompt],
+      ['upstream-id',key,prompt],
+      ['sk-private-token',key,prompt],
+      [job,job,prompt],
+      [job,key,job],
+    ] as const){
+      const h=harness(t,()=>Response.json({error:{message:'private-error'}},
+        {status,headers:{'X-Request-ID':id}}),async()=>credential);
+      await h.run(`queue fal-ai/clip ${input}`);
+      assert.equal(h.requests.length,1);
+      assert.deepEqual(h.files(),[]);
+      assert.notEqual(h.notices[0].type,'info');
+      const output=JSON.stringify(h.notices);
+      assert.ok(!output.includes(id));
+      assert.doesNotMatch(output,/private-error|fixture-effective|private-prompt|omniroute-video poll/i);
+    }
+  });
+}
 
 test('one poll reports pending or terminal failure without retrying, downloading, or echoing provider details',async t=>{
   for(const status of ['SUBMITTING','IN_QUEUE','QUEUED','IN_PROGRESS','FAILED','CANCELLED','SUBMISSION_UNKNOWN']){
@@ -308,6 +324,24 @@ test('existing video outputs prevent a paid generation request',async t=>{
   assert.deepEqual(h.requests,[]);
   assert.equal(h.clip().toString(),'keep');
   assert.match(h.notices[0].message,/exists|unused|new filename/i);
+});
+
+test('a writable nonsticky ancestor of a private output directory prevents paid generation',{skip:process.platform==='win32'},async t=>{
+  for(const mode of [0o770,0o707]){
+    const h=paidCommand(t,generate);
+    const shared=join(h.cwd,'shared');
+    mkdirSync(shared);
+    chmodSync(shared,mode);
+    h.ctx.cwd=join(shared,'private');
+    mkdirSync(h.ctx.cwd,{mode:0o700});
+    h.ctx.ui.confirm=async()=>true;
+    await h.run(generate);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),['shared']);
+    assert.deepEqual(readdirSync(shared),['private']);
+    assert.deepEqual(readdirSync(h.ctx.cwd),[]);
+    assert.notEqual(h.notices[0].type,'info');
+  }
 });
 
 test('a dangling output symlink also prevents a paid request',{skip:process.platform==='win32'},async t=>{

@@ -10,8 +10,8 @@ export class GatewayError extends Error {
 /** Fal can charge a failed submission. Keep only its local randomUUID, out of serialized errors. */
 export class FalSubmissionError extends GatewayError {
   readonly #jobId?:string;
-  constructor(id:string|null,key:string,body:string){
-    super('OmniRoute Fal submission outcome unknown (HTTP 502)','http',502);
+  constructor(status:number,id:string|null,key:string,body:string){
+    super(`OmniRoute Fal submission outcome unknown (HTTP ${status})`,'http',status);
     if(id && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) &&
       !id.includes(key.trim()) && !key.includes(id) && !body.includes(id))this.#jobId=id;
   }
@@ -137,7 +137,10 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     const cancel=()=>{void response.body?.cancel().catch(()=>{});};
     if(!response.ok){
       cancel();
-      if(options.falSubmit && response.status===502 && body)throw new FalSubmissionError(response.headers.get('X-Request-ID'),key,body);
+      // Fal may also report malformed upstream JSON as HTTP 400 after dispatch.
+      if(options.falSubmit && body && [400,502,503,504].includes(response.status)){
+        throw new FalSubmissionError(response.status,response.headers.get('X-Request-ID'),key,body);
+      }
       throw new GatewayError(`OmniRoute request failed (HTTP ${response.status})`,'http',response.status);
     }
     if(controller.signal.aborted){cancel();throw new GatewayError('OmniRoute request failed (timeout or cancelled)','timeout');}
