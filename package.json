@@ -24,15 +24,15 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test:integration": "node test/run-bun.ts test ./test/reported-cost.integration.ts ./test/specialty.integration.ts",
+    "test:integration": "node test/run-bun.ts test ./test/reported-cost.integration.ts ./test/specialty.integration.ts ./test/judgment.integration.ts ./test/search.integration.ts",
     "test:cli": "node test/run-bun.ts test/cli-smoke.ts"
   },
   "engines": {
     "node": ">=24"
   },
   "devDependencies": {
-    "@oh-my-pi/pi-ai": "19.4.5",
-    "@oh-my-pi/pi-coding-agent": "19.4.5",
+    "@oh-my-pi/pi-ai": "19.5.1",
+    "@oh-my-pi/pi-coding-agent": "19.5.1",
     "@types/node": "26.6.6",
     "bun": "1.4.4",
     "typescript": "7.0.2"
@@ -47,7 +47,8 @@
         "19.3.0",
         "19.4.0",
         "19.4.4",
-        "19.4.5"
+        "19.4.5",
+        "19.5.1"
       ]
     }
   },

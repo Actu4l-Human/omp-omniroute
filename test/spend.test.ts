@@ -1,14 +1,16 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {readConfig} from '../src/catalog.ts';import {gatewayUrl} from '../src/gateway.ts';
 import {fetchSpend,mapSpend} from '../src/spend.ts';
-const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
+import {scopedSpend} from '../src/session-query.ts';
+import {buildRequestHeaders} from '../src/telemetry.ts';
+const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/prefix/v1'});
 const payload=(extra:Record<string,unknown>={})=>({
   range:'7d',generatedAt:'2026-11-29T00:00:00Z',coverage:{from:'a',to:'b',retentionDays:30,truncatedByRetention:false},
   summary:{requests:3,promptTokens:10,completionTokens:5,totalTokens:15,costUsd:1.5,listPriceUsd:4,successRatePct:100,uniqueModels:1,avgLatencyMs:20,firstRequest:null,lastRequest:'2026-11-28T00:00:00Z'},
   byProvider:[{provider:'p',requests:3,costUsd:1.5}],byModel:[{model:'m',provider:'p',requests:3,costUsd:1.5,lastUsed:null}],byModelTruncated:false,...extra,
 });
 test('spend endpoint preserves the proxy prefix and range query',()=>{
-  assert.equal(gatewayUrl(config,'meUsage','','?range=7d'),'https://example.test/prefix/v1/me/usage?range=7d');
+  assert.equal(gatewayUrl(config,'meUsage','','?range=7d'),'http://127.0.0.1:20128/prefix/v1/me/usage?range=7d');
 });
 test('schema-shaped usage maps billed and list-price totals without inventing absent fields',()=>{
   const r=mapSpend(payload(),'7d');
@@ -38,4 +40,94 @@ test('an invalid range is rejected before any request',async()=>{
   let calls=0;
   await assert.rejects(fetchSpend(config,'secret','2d' as never,(async()=>{calls++;return Response.json(payload());}) as typeof fetch),/Invalid spend range/);
   assert.equal(calls,0);
+});
+test('malformed usage is not treated as an empty or free account',()=>{
+  for(const bad of [{summary:{}},{summary:{other:5}},{summary:{requests:'12'}},{summary:{requests:2,costUsd:-1}},
+    {summary:{requests:0},byModel:{}},{summary:{requests:1},byProvider:'private'}])
+    assert.throws(()=>mapSpend(bad,'1d'),/invalid shape/);
+  assert.equal(mapSpend({summary:{requests:0,costUsd:0}},'1d').summary.costUsd,0);
+});
+const sessionId='/private/session';
+const clientSessionId=buildRequestHeaders({stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false},sessionId)['X-OmniRoute-Session-Id'];
+const row={id:'as_1',clientSessionId,projectName:'R&D + C#',projectPath:'/private',apiKeyId:'private',requestCount:4,errorCount:1,
+  tokens:{input:40,output:20,cacheRead:30,cacheCreation:3,uncachedInput:7,total:60,reasoning:4},costUsd:1.5,unpricedCount:0};
+test('session spend uses actual session totals, not key usage or a sum of overlapping token buckets',async()=>{
+  let url='';
+  const report=await scopedSpend(config,'secret','session',sessionId,(async input=>{
+    url=String(input);return Response.json({sessions:[row],total:1,offset:0,limit:100});
+  }) as typeof fetch);
+  const target=new URL(url);
+  assert.equal(target.pathname,'/prefix/v1/me/sessions');assert.equal(target.searchParams.get('clientSessionId'),clientSessionId);
+  assert.equal(target.searchParams.has('project'),false);assert.doesNotMatch(url,/private/);
+  assert.equal(report.scope,'session');assert.equal(report.incomplete,false);assert.equal(report.sessionCount,1);
+  assert.deepEqual(report.summary,{requests:4,errorCount:1,promptTokens:40,completionTokens:20,totalTokens:60,
+    cacheRead:30,cacheCreation:3,uncachedInput:7,reasoning:4,costUsd:1.5,unpricedCount:0});
+  assert.doesNotMatch(JSON.stringify(report),/private|as_1|clientSessionId|listPriceUsd/);
+});
+test('implicit project resolves the current row first, then pages the exact project and flags unpriced requests',async()=>{
+  const urls:URL[]=[];
+  const report=await scopedSpend(config,'secret','project',sessionId,(async input=>{
+    const url=new URL(String(input));urls.push(url);
+    if(urls.length===1)return Response.json({sessions:[row],total:1,limit:1,offset:0});
+    const offset=Number(url.searchParams.get('offset'));
+    return Response.json({total:2,limit:1,offset,sessions:[offset===0?row:{...row,id:'as_2',clientSessionId:'other',costUsd:0,unpricedCount:2}]});
+  }) as typeof fetch);
+  assert.deepEqual(urls.map(url=>[url.searchParams.get('clientSessionId'),url.searchParams.get('project')]),[[clientSessionId,null],[null,'R&D + C#'],[null,'R&D + C#']]);
+  assert.equal(report.scope,'project');assert.equal(report.projectName,'R&D + C#');assert.equal(report.sessionCount,2);
+  assert.equal(report.summary.requests,8);assert.equal(report.summary.totalTokens,120);assert.equal(report.summary.costUsd,1.5);
+  assert.equal(report.summary.unpricedCount,2);assert.equal(report.incomplete,true);assert.match(report.notes.join(' '),/unpriced/i);
+});
+test('explicit project can be queried without a session; missing counts and costs stay unknown',async()=>{
+  let url='';
+  const report=await scopedSpend(config,'secret','project R&D + C#',undefined,(async input=>{
+    url=String(input);return Response.json({sessions:[{id:'as_1',projectName:'R&D + C#',requestCount:2}],total:1,limit:100,offset:0});
+  }) as typeof fetch);
+  assert.equal(new URL(url).searchParams.get('project'),'R&D + C#');
+  assert.equal(report.summary.requests,2);assert.equal(report.summary.costUsd,undefined);assert.equal(report.summary.unpricedCount,undefined);
+  assert.equal(report.summary.totalTokens,undefined);assert.equal(report.incomplete,true);
+});
+test('ignored filters, absent attribution, and missing endpoints never broaden spend scope',async()=>{
+  for(const [args,rows] of [
+    ['session',[{...row,clientSessionId:'wrong'}]],['session',[]],['project demo',[row]],['project demo',[]],
+    ['project',[{...row,projectName:undefined}]],['project',[{...row,projectName:'/private'}]],['project',[{...row,clientSessionId:undefined}]],
+  ] as const){
+    let calls=0;
+    await assert.rejects(scopedSpend(config,'secret',args,sessionId,(async()=>{calls++;return Response.json({sessions:rows,total:rows.length});}) as typeof fetch),
+      e=>/session|project|filter/i.test(String(e))&&!/private/.test(String(e)));
+    assert.equal(calls,1);
+  }
+  await assert.rejects(scopedSpend(config,'secret','session',sessionId,(async()=>new Response('private',{status:404})) as typeof fetch),
+    e=>/not found/i.test(String(e))&&!/private/.test(String(e)));
+});
+test('unsafe scopes and absent session ids never send a request',async()=>{
+  let calls=0;
+  const request=(async()=>{calls++;return Response.json({sessions:[]});}) as typeof fetch;
+  for(const args of ['','session','session extra','project','project ""','project ../private','project --limit 1','project a\nb','project '+'x'.repeat(121)])
+    await assert.rejects(scopedSpend(config,'secret',args,undefined,request),e=>!/private/.test(String(e)));
+  assert.equal(calls,0);
+});
+test('repeated rows and stalled pagination never inflate project totals',async()=>{
+  let calls=0;
+  const report=await scopedSpend(config,'secret','project "R&D + C#"',undefined,(async()=>{
+    return Response.json({sessions:[row],total:1000,limit:1,offset:calls++});
+  }) as typeof fetch);
+  assert.equal(calls,2);assert.equal(report.incomplete,true);assert.equal(report.sessionCount,1);assert.equal(report.summary.costUsd,1.5);
+});
+test('a larger project than the bounded page budget is labelled incomplete',async()=>{
+  let calls=0;
+  const report=await scopedSpend(config,'secret','project R&D + C#',undefined,(async()=>{
+    return Response.json({sessions:[{...row,id:`as_${calls}`}],total:1000,limit:1,offset:calls++});
+  }) as typeof fetch);
+  assert.ok(calls>1&&calls<1000);assert.equal(report.incomplete,true);assert.equal(report.summary.requests,4*calls);
+});
+test('a missing total is not reliable evidence of a complete page, and real zero charges are preserved',async()=>{
+  const report=await scopedSpend(config,'secret','session',sessionId,(async()=>Response.json({sessions:[{...row,costUsd:0}]})) as typeof fetch);
+  assert.equal(report.incomplete,true);assert.equal(report.summary.costUsd,0);assert.equal(report.summary.unpricedCount,0);
+});
+test('a mismatched continuation cannot contribute to or silently complete a project report',async()=>{
+  let calls=0;
+  await assert.rejects(scopedSpend(config,'secret','project R&D + C#',undefined,(async()=>{
+    const offset=calls++;return Response.json({sessions:[offset===0?row:{...row,id:'as_2',projectName:'private'}],limit:1,total:2,offset});
+  }) as typeof fetch),e=>/filter|match/i.test(String(e))&&!/private/.test(String(e)));
+  assert.equal(calls,2);
 });

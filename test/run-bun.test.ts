@@ -1,15 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { testEnvironment } from './run-bun.ts';
 
 const launcher=fileURLToPath(new URL('./run-bun.ts',import.meta.url));
 const blocked=['DOTENV_MARKER','INHERITED_MARKER','OMNIROUTE_API_KEY','OMNIROUTE_BASE_URL','OPENAI_API_KEY',
   'NODE_AUTH_TOKEN','GITHUB_TOKEN','HTTPS_PROXY','http_proxy','BUN_OPTIONS','NODE_OPTIONS'];
+
+test('CLI smoke rejects a bare executable even when npm shadows omp on PATH',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-bun-shadow-test-'));
+  try{
+    const env=await testEnvironment(root);
+    const bin=join(root,'node_modules','.bin');await mkdir(bin,{recursive:true});
+    const windows=process.platform==='win32';
+    const shadow=join(bin,windows?'omp.cmd':'omp');
+    await writeFile(shadow,windows?'@echo off\r\ntype nul > "%~f0.ran"\r\nexit /b 42\r\n':'#!/bin/sh\n: > "$0.ran"\nexit 42\n',{mode:0o755});
+    const pathKey=Object.keys(env).find(key=>key.toUpperCase()==='PATH')??'PATH';
+    env[pathKey]=[bin,env[pathKey]].filter(Boolean).join(delimiter);
+    env.OMNIROUTE_SMOKE_CLI='omp';
+    const smoke=fileURLToPath(new URL('./cli-smoke.ts',import.meta.url));
+    const result=spawnSync(process.execPath,[launcher,smoke],{env,encoding:'utf8',timeout:10000,killSignal:'SIGKILL'});
+    assert.ifError(result.error);
+    assert.equal(result.status,1,result.stderr);
+    assert.match(result.stderr,/OMNIROUTE_SMOKE_CLI.*absolute/i);
+    await assert.rejects(access(shadow+'.ran'),{code:'ENOENT'});
+  }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+});
 
 for(const mode of ['script','failure','test'] as const){
   test(`Bun launcher isolates startup and preserves ${mode} mode`,{timeout:40000},async()=>{

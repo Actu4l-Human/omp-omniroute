@@ -9,6 +9,21 @@ test('accepts only finite nonnegative numeric usage.cost in a parsed object payl
     assert.equal(readReportedCost(payload),undefined);
   }
 });
+test('exact USD ticks win over usage.cost, including zero and one tick',()=>{
+  assert.equal(readReportedCost({usage:{cost_in_usd_ticks:123456789,cost:9}}),0.0123456789);
+  assert.equal(readReportedCost({usage:{cost_in_usd_ticks:0,cost:9}}),0);
+  assert.equal(readReportedCost({usage:{cost_in_usd_ticks:1}}),1e-10);
+  assert.equal(readReportedCost({usage:{cost_in_usd_ticks:0.5}}),5e-11);
+  for(const invalid of [null,false,'','0',-1,NaN,Infinity,[],{}]) {
+    assert.equal(readReportedCost({usage:{cost_in_usd_ticks:invalid,cost:0.125}}),0.125);
+    assert.equal(readReportedCost({usage:{cost_in_usd_ticks:invalid,provider_credits:7}}),undefined);
+  }
+});
+test('one tick stays additive across input, output and cache buckets',()=>{
+  const cost={input:1,output:1,cacheRead:1,cacheWrite:1,total:4};
+  applyReportedCost(cost,1e-10);
+  assert.deepEqual(cost,{input:2.5e-11,output:2.5e-11,cacheRead:2.5e-11,cacheWrite:2.5e-11,total:1e-10});
+});
 test('uses the reported total, scaling estimated buckets without inventing a detailed bill',()=>{
   const cost={input:1,output:3,cacheRead:0,cacheWrite:0,total:4};
   applyReportedCost(cost,0.4);

@@ -46,6 +46,94 @@ test('supported native API override sets matching type and rejects contradiction
   await withFile('{"x":{"api":"openai-images"}}',async path=>{const result=applyOverridesToRow({id:'x'},await loadOverrides(path)); assert.equal(result.effective.type,'image');});
   await withFile('{"x":{"api":"openai-images","type":"embedding"}}',async path=>{await assert.rejects(loadOverrides(path),/override/i);});
 });
+test('specialty APIs classify untyped combos and replace contradictory gateway subtypes',async()=>{
+  await withFile(JSON.stringify({
+    read:{api:'openai-speech',speech_formats:['wav','pcm']},
+    listen:{api:'openai-transcriptions'},
+    sort:{api:'openrouter-rerank'},
+  }),async path=>{
+    const overrides=await loadOverrides(path);
+    const combo={id:'read',owned_by:'combo'};
+    assert.deepEqual(applyOverridesToRow(combo,overrides).effective,{
+      ...combo,api:'openai-speech',type:'audio',subtype:'speech',speech_formats:['wav','pcm'],
+    });
+    assert.deepEqual(applyOverridesToRow({id:'listen'},overrides).effective,{
+      id:'listen',api:'openai-transcriptions',type:'audio',subtype:'transcription',
+    });
+    assert.deepEqual(applyOverridesToRow({id:'sort'},overrides).effective,{
+      id:'sort',api:'openrouter-rerank',type:'rerank',
+    });
+    const original={id:'read',type:'audio',subtype:'transcription'};
+    assert.equal(applyOverridesToRow(original,overrides).effective.subtype,'speech');
+    assert.equal(original.subtype,'transcription');
+    assert.deepEqual(applyOverridesToRow({...original,id:'sort'},overrides).effective,{
+      id:'sort',api:'openrouter-rerank',type:'rerank',
+    });
+  });
+});
+test('explicit audio subtypes, compatible API pairs and legacy chat aliases are accepted',async()=>{
+  await withFile(JSON.stringify({
+    read:{type:'audio',subtype:'speech'},
+    listen:{type:'audio',subtype:'transcription'},
+    sort:{type:'rerank'},
+    paired:{type:'audio',api:'openai-speech'},
+    matched:{subtype:'transcription',api:'openai-transcriptions'},
+    text:{type:'text',api:'openai-responses'},
+    complete:{type:'completion',api:'openai-completions'},
+  }),async path=>{
+    const overrides=await loadOverrides(path);
+    const classify=(id:string)=>{
+      const {type,subtype}=applyOverridesToRow({id},overrides).effective;
+      return [type,subtype];
+    };
+    assert.deepEqual(classify('read'),['audio','speech']);
+    assert.deepEqual(classify('listen'),['audio','transcription']);
+    assert.deepEqual(classify('sort'),['rerank',undefined]);
+    assert.deepEqual(classify('paired'),['audio','speech']);
+    assert.deepEqual(classify('matched'),['audio','transcription']);
+    assert.deepEqual(classify('text'),['chat',undefined]);
+    assert.deepEqual(classify('complete'),['chat',undefined]);
+  });
+});
+test('input ceilings and speech formats replace only the exact row metadata',async()=>{
+  await withFile(JSON.stringify({
+    chat:{max_input_tokens:1},large:{max_input_tokens:Number.MAX_SAFE_INTEGER},
+    voice:{speech_formats:['flac','mp3','opus','wav','aac','pcm']},
+  }),async path=>{
+    const overrides=await loadOverrides(path);
+    assert.deepEqual(applyOverridesToRow({id:'chat',context_length:512,max_input_tokens:400},overrides).effective,
+      {id:'chat',context_length:512,max_input_tokens:1});
+    assert.equal(applyOverridesToRow({id:'large'},overrides).effective.max_input_tokens,Number.MAX_SAFE_INTEGER);
+    const voice={id:'voice',type:'audio',subtype:'speech',speech_formats:['wav']};
+    assert.deepEqual(applyOverridesToRow(voice,overrides).effective.speech_formats,['flac','mp3','opus','wav','aac','pcm']);
+    assert.deepEqual(voice.speech_formats,['wav']);
+    assert.deepEqual(applyOverridesToRow({id:'Voice'},overrides).effective,{id:'Voice'});
+  });
+});
+test('rejects invalid input ceilings, codec lists and incompatible specialty declarations',async()=>{
+  const invalid=[
+    ...[0,-1,1.5,Number.MAX_SAFE_INTEGER+1,'100',null].map(max_input_tokens=>({max_input_tokens})),
+    ...[[],['wav','wav'],['mp3','ogg'],['MP3'],['mp3',1],'wav',null].map(speech_formats=>({speech_formats})),
+    {subtype:'speech'},{type:'audio',subtype:'music'},{type:'audio',speech_formats:['wav']},
+    {type:'chat',subtype:'transcription'},{api:'openrouter-rerank',subtype:'speech'},
+    {api:'openai-speech',subtype:'transcription'},{api:'openai-transcriptions',type:'audio',subtype:'speech'},
+    {api:'openai-speech',type:'rerank'},{api:'openrouter-rerank',type:'audio',subtype:'speech'},
+    {api:'openai-completions',type:'audio'},{api:'openai-transcriptions',speech_formats:['mp3']},
+    {type:'audio',subtype:'transcription',speech_formats:['pcm']},{type:'rerank',speech_formats:['mp3']},
+  ];
+  for(const value of invalid) await withFile(JSON.stringify({x:value}),async path=>{
+    await assert.rejects(loadOverrides(path),/unsupported field or value/i);
+  });
+});
+test('specialty overrides cannot smuggle destinations or credentials through either loader path',async()=>{
+  for(const field of ['apiKey','api_key','authorization','headers','baseUrl','endpoint','supported_endpoints','unknown']){
+    const override={api:'openai-speech' as const,[field]:'private-value'};
+    await withFile(JSON.stringify({x:override}),async path=>{
+      await assert.rejects(loadOverrides(path),/unsupported field or value/i);
+    });
+    assert.throws(()=>applyOverridesToRow({id:'x'},{x:override}),/unsupported field or value/i);
+  }
+});
 test('audits exact unique override keys and only suggests existing stripped provider IDs',()=>{
   const overrides={'vendor/a':{},'omniroute/vendor/a':{},'omniroute/vendor/b':{},'omniroute/missing':{},'Vendor/a':{}};
   const before=structuredClone(overrides);

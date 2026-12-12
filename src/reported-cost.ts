@@ -1,4 +1,4 @@
-import {createAssistantMessageEventStream,streamSimple,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions} from '@oh-my-pi/pi-ai';
+import {createAssistantMessageEventStream,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions} from '@oh-my-pi/pi-ai';
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
@@ -10,7 +10,8 @@ export interface AdapterDependencies {
   getPricingStatus?(modelId:string):string|undefined;
   getSessionId?():string|undefined;
   getSecrets?():string[];
-  onRequest?(record:RequestRecord):void;
+  /** Session IDs route the observation locally; they are not part of the record. */
+  onRequest?(record:RequestRecord,sessionId?:string,parentSessionId?:string):void;
 }
 type NativeChatStreams=Pick<typeof builtins,'streamOpenAICompletions'|'streamOpenAIResponses'|'streamAnthropic'>;
 type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
@@ -33,60 +34,94 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
   // re-enters the host dispatcher to translate its simple options.
   const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream):AssistantMessageEventStream=>{
     const settings=deps.getSettings();
-    const headers=usesChatAdapter(settings)?buildRequestHeaders(settings,options.sessionId??deps.getSessionId?.(),options.headers):options.headers;
+    const enabled=usesChatAdapter(settings);
+    const sessionId=options.sessionId??(enabled?deps.getSessionId?.():undefined);
+    const parentSessionId=options.parentSessionId;
+    const headers=enabled?buildRequestHeaders(settings,sessionId,options.headers):options.headers;
     const nativeOptions={...options,headers,fetch:rejectRedirects(options.fetch??fetch)};
+    if(settings.stickySessions&&model.api==='anthropic-messages'){
+      // OMP sets X-Claude-Code-Session-Id after merging headers, even with app headers omitted.
+      if(sessionId)nativeOptions.sessionId=headers?.['X-Session-Id'];
+      nativeOptions.parentSessionId=undefined;
+    }
     if(!settings.reportedCost&&!settings.inspectRequests) return delegate(nativeOptions);
     const output=createAssistantMessageEventStream();
     const secrets=[...(deps.getSecrets?.()??[]),...(typeof options?.apiKey==='string'?[options.apiKey]:[])];
+    if(sessionId)secrets.push(sessionId);
+    if(parentSessionId)secrets.push(parentSessionId);
     const observer=createRequestObserver(model.id,deps.getPricingStatus?.(model.id),Date.now(),secrets);
+    const account=(message:AssistantMessage)=>{
+      const cost=message.usage.cost;
+      const originalTotal=cost.total;
+      const reported=observer.reportedCost;
+      if(settings.reportedCost&&reported!==undefined)applyReportedCost(cost,reported);
+      return originalTotal;
+    };
     let recorded=false;
-    const finish=(message:unknown)=>{
-      if(recorded||!settings.inspectRequests)return;recorded=true;
-      try{deps.onRequest?.(observer.finish(message));}catch{/* Observability must not break inference. */}
+    const finish=(message:AssistantMessage|{stopReason:string})=>{
+      if(recorded)return;recorded=true;
+      const originalTotal='usage' in message?account(message):undefined;
+      if(!settings.inspectRequests)return;
+      try{deps.onRequest?.(observer.finish(message,Date.now(),originalTotal),sessionId,parentSessionId);}catch{/* Observability must not break inference. */}
     };
     void(async()=>{
       try {
         const inner=delegate({
           ...nativeOptions,
-          ...(settings.inspectRequests?{onPayload:async(payload,wireModel,signal)=>{
-            const replacement=await options.onPayload?.(payload,wireModel,signal);
-            try{observer.payload(replacement===undefined?payload:replacement);}catch{/* Inspection must not break inference. */}
-            return replacement;
-          }}:{}),
+          ...(settings.inspectRequests?{
+            onPayload:async(payload,wireModel,signal)=>{
+              const replacement=await options.onPayload?.(payload,wireModel,signal);
+              try{observer.payload(replacement===undefined?payload:replacement);}catch{/* Inspection must not break inference. */}
+              return replacement;
+            },
+            onProviderRetry:(retry,wireModel)=>{
+              observer.retry(retry);
+              options.onProviderRetry?.(retry,wireModel);
+            },
+          }:{}),
           onResponse:async(response,wireModel,signal)=>{observer.response(response);await options?.onResponse?.(response,wireModel,signal);},
           onDiscardedAttempt:(message,reason)=>{
+            // OMP journals this attempt separately. Settle it before the observer resets.
+            account(message);
             try{observer.discarded(message,reason);}catch{/* Observability must not break inference. */}
             options?.onDiscardedAttempt?.(message,reason);
           },
           onSseEvent:(event,wireModel)=>{observer.sse(event.data,event.event);options?.onSseEvent?.(event,wireModel);},
         });
         for await(const event of inner) {
+          if(settings.inspectRequests&&(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta'))observer.delta(event.delta);
           if(event.type==='done'||event.type==='error') {
             const message=event.type==='done'?event.message:event.error;
-            if(settings.reportedCost&&observer.reportedCost!==undefined)applyReportedCost(message.usage.cost,observer.reportedCost);
             finish(message);
           }
           output.push(event);
         }
         if(!output.done) {
           const result=await inner.result();
-          if(settings.reportedCost&&observer.reportedCost!==undefined)applyReportedCost(result.usage.cost,observer.reportedCost);
           finish(result);output.end(result);
         }
       }catch(error){finish({stopReason:options?.signal?.aborted?'aborted':'error'});output.fail(error);}
     })();
     return output;
   };
-  const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={}):AssistantMessageEventStream=>{
-    // The outer custom-API dispatch owns the permit, callback and loop guard.
+  const legacyChat=<T extends SimpleStreamOptions>(model:Model<Api>,context:Context,options:T,
+    send:(chat:Model<'openai-completions'>,context:Context,options:T)=>AssistantMessageEventStream)=>{
+    // The outer dispatch owns the permit, callback and loop guard.
     const guarded=options.waitForTerminalDrain===undefined?options:{
       ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
     };
-    return stream(model,guarded,opts=>streamSimple({...model,api:'openai-completions'},context,opts));
+    const chat={...model,api:'openai-completions'} as Model<'openai-completions'>;
+    return stream(chat,guarded,opts=>send(chat,context,opts));
   };
+  const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>
+    legacyChat(model,context,options,streamSimple);
   const native=nativeStreams && ((model:Model<Api>,context:Context,options:StreamOptions)=>{
-    const tierOptions=/^(?:gh|github)\//.test(model.id)?{...options,serviceTier:undefined}:options;
+    const tierOptions=/^(?:gh|github|ghe-copilot)\//.test(model.id)?{...options,serviceTier:undefined}:options;
     switch(model.api) {
+      case 'omniroute-chat':
+        // A raw dispatch can retain an old row after recovery. Re-entering
+        // streamSimple here would run this provider hook and observe it twice.
+        return legacyChat(model,context,tierOptions,nativeStreams.streamOpenAICompletions);
       case 'openai-responses': {
         const chat=model as Model<'openai-responses'>;
         const responseOptions:OpenAIResponsesOptions={...tierOptions,statefulResponses:false,storeResponses:false,preferWebsockets:false};

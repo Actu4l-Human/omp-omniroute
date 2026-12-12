@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { constants, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export async function testEnvironment(root:string,source:NodeJS.ProcessEnv=process.env):Promise<NodeJS.ProcessEnv>{
@@ -17,11 +17,19 @@ export async function testEnvironment(root:string,source:NodeJS.ProcessEnv=proce
     DO_NOT_TRACK:'1',BUN_RUNTIME_TRANSPILER_CACHE_PATH:'0',CI:'1',NO_COLOR:'1',TERM:'dumb'};
 }
 
+// npm prepends node_modules/.bin to PATH, where `omp` can be the package CLI.
+export function smokeCliPath():string|undefined{
+  const path=process.env.OMNIROUTE_SMOKE_CLI;
+  if(path!==undefined&&!isAbsolute(path))throw new Error('OMNIROUTE_SMOKE_CLI must be an absolute executable path');
+  return path;
+}
+
 async function main(){
   const root=await mkdtemp(join(tmpdir(),'omp-omniroute-bun-'));
   try{
     const env=await testEnvironment(root);
-    if(process.env.OMNIROUTE_SMOKE_CLI!==undefined)env.OMNIROUTE_SMOKE_CLI=process.env.OMNIROUTE_SMOKE_CLI;
+    const externalCli=smokeCliPath();
+    if(externalCli!==undefined)env.OMNIROUTE_SMOKE_CLI=externalCli;
     // Bun's npm installer uses bin/bun.exe on every supported platform, including POSIX.
     const bun=fileURLToPath(new URL('../node_modules/bun/bin/bun.exe',import.meta.url));
     const args=process.argv.slice(2);

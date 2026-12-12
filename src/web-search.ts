@@ -1,0 +1,70 @@
+import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import type {SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
+import {PROVIDER,type Config} from './catalog.ts';
+import {asRecord,GatewayError,requestGateway} from './gateway.ts';
+
+function text(value:unknown,limit:number):string|undefined {
+  if(typeof value!=='string')return undefined;
+  return value.slice(0,limit).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,'').trim() || undefined;
+}
+
+function source(value:unknown):SearchSource|undefined {
+  const row=asRecord(value);
+  if(!row || typeof row.url!=='string' || row.url.length>4096 || !/^https?:\/\//i.test(row.url) || /[\s\\\x00-\x1f\x7f-\x9f]/.test(row.url))return;
+  let url:URL;
+  try{url=new URL(row.url);}catch{return;}
+  if(url.username || url.password)return;
+  const snippet=text(row.snippet,1024),publishedDate=text(row.published_at,64);
+  return {url:url.href,title:text(row.title,256)??url.hostname,...(snippet?{snippet}:{}),...(publishedDate?{publishedDate}:{})};
+}
+
+function count(value:unknown):value is number {
+  return typeof value==='number' && Number.isSafeInteger(value) && value>=0;
+}
+
+function searchResponse(payload:unknown,limit:number):SearchResponse {
+  const data=asRecord(payload);
+  if(!data || data.error || !Array.isArray(data.results))throw new GatewayError('Invalid OmniRoute search response','invalid-shape');
+  const sources:SearchSource[]=[];
+  for(const item of data.results){
+    const result=source(item);
+    if(result)sources.push(result);
+    if(sources.length===limit)break;
+  }
+  if(!sources.length)throw new GatewayError('OmniRoute search returned no usable sources','invalid-shape');
+  // OMP types only list built-in engines, but its presenter also displays extension provider IDs.
+  const response:SearchResponse={provider:PROVIDER as SearchResponse['provider'],sources};
+  if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider))response.model=data.provider;
+  const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens;
+  if(count(queries))response.usage={searchRequests:queries};
+  if(count(tokens)){
+    response.usage??={};
+    response.usage.totalTokens=tokens;
+  }
+  return response;
+}
+
+export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<ProviderConfig,'rules'|'webSearch'> {
+  return {
+    // This selects OMP's API-key availability check, not its OpenAI search transport.
+    rules:{'web-search':'openai'},
+    async webSearch(params){
+      const {model,signal,timeoutMs,recency}=params;
+      signal?.throwIfAborted();
+      if(model.provider!==PROVIDER || (model.kind && model.kind!=='chat'))throw new GatewayError('OmniRoute search requires an OmniRoute chat model','config');
+      const query=params.query.trim();
+      if(!query || query.length>500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(query)){
+        throw new GatewayError('OmniRoute search requires a query of 1 to 500 characters without control codes','config');
+      }
+      const requested=params.numSearchResults??params.limit??5;
+      const limit=Number.isFinite(requested)?Math.min(100,Math.max(1,Math.trunc(requested))):5;
+      const key=await params.authStorage.keys.get(PROVIDER,params.sessionId,{signal}).catch(()=>undefined);
+      signal?.throwIfAborted();
+      if(!key)throw new GatewayError('OmniRoute search credentials unavailable','config');
+      // Gateway model names would select search combos, not the chat model that chose this hook.
+      const body={query,max_results:limit,time_range:recency};
+      const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
+      return searchResponse(payload,limit);
+    },
+  };
+}

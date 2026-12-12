@@ -1,11 +1,14 @@
 import {test} from 'node:test'; import assert from 'node:assert/strict';
 import {readConfig} from '../src/catalog.ts'; import {fetchUsageSnapshot,createUsageProvider} from '../src/usage.ts';
-const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/v1'});
+const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
 const response=(data:unknown)=> (async()=>Response.json(data)) as typeof fetch;
-async function usageReport(native:boolean,key:string,payload:unknown){
- let calls=0;const fetchImpl=async()=>{calls++;return Response.json(payload);};
+function endpoints(legacy:()=>Response,self:()=>Response):typeof fetch{
+ return (async(url:unknown)=>String(url).endsWith('/v1/me/status')?self():legacy()) as typeof fetch;
+}
+async function usageReport(native:boolean,key:string,payload:unknown,self:unknown={}){
+ const fetchImpl=endpoints(()=>Response.json(payload),()=>Response.json(self));
  const report=native?await createUsageProvider(config,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(config,key,fetchImpl);
- assert.ok(report);assert.equal(calls,2);return report; // legacy usage snapshot + 3.8.54 self-service status
+ assert.ok(report);return report;
 }
 test('personal daily and weekly USD usage maps without fabricating absent fields',async()=>{
  const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1.25,dailyLimitUsd:5,dailyResetAtIso:'2026-11-09T00:00:00Z',weeklyLimitUsd:20}}));
@@ -18,11 +21,14 @@ test('personal five-hour window maps beside daily and weekly',async()=>{
  const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,fiveHourSpentUsd:2,fiveHourLimitUsd:4,fiveHourResetAtIso:'2026-12-04T05:00:00Z',fiveHourExceeded:true}}));
  assert.deepEqual(r.limits.map(l=>l.id),['personal:daily','personal:five-hour']);
  const five=r.limits[1];
- assert.deepEqual(five.amount,{unit:'usd',used:2,limit:4,usedFraction:.5,remaining:2,remainingFraction:.5});
+ assert.deepEqual(five.amount,{unit:'usd',used:2,limit:4,usedFraction:1,remaining:0,remainingFraction:0});
+ assert.match(five.notes!.join(' '),/exceeded/i);
  assert.equal(five.status,'exhausted');assert.equal(five.label,'Personal five-hour');assert.equal(five.scope.windowId,'five-hour');
  assert.equal(five.window?.resetsAt,Date.parse('2026-12-04T05:00:00Z'));
- const unset=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,fiveHourLimitUsd:null}}));
+ const unset=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,fiveHourLimitUsd:null,fiveHourSpentUsd:0,fiveHourResetAtIso:null,fiveHourExceeded:false}}));
  assert.deepEqual(unset.limits.map(l=>l.id),['personal:daily']);
+ const measured=await usageReport(true,'secret',{allowed:true,personal:{fiveHourLimitUsd:4,fiveHourSpentUsd:0}});
+ assert.deepEqual(measured.limits[0].amount,{unit:'usd',used:0,limit:4,usedFraction:0,remaining:4,remainingFraction:1});
 });
 test('provider snapshots map explicit raw quotas and do not guess units',async()=>{
  const s={connectionId:'a',provider:'claude',quotas:{session:{usedPercentage:60,resetAt:'2026-11-09T00:00:00Z'},ambiguous:{used:10},requests:{used:5,total:10}}};
@@ -51,7 +57,8 @@ test('OmniRoute 3.8.54 explicit exceeded flags override ratio-derived status',as
  // Exceeded true exhausts even when the ratio alone would read as ok/warning.
  const exceeded=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,dailyExceeded:true,weeklySpentUsd:2,weeklyLimitUsd:20,weeklyExceeded:true}}));
  assert.equal(exceeded.limits[0].status,'exhausted');assert.equal(exceeded.limits[1].status,'exhausted');
- assert.equal(exceeded.limits[0].amount.usedFraction,.2); // raw amounts stay informative
+ assert.deepEqual(exceeded.limits[0].amount,{unit:'usd',used:1,limit:5,usedFraction:1,remaining:0,remainingFraction:0});
+ assert.match(exceeded.limits[0].notes!.join(' '),/exceeded/i);
  // Exceeded false preserves the ratio-derived status.
  const fine=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,dailyExceeded:false}}));
  assert.equal(fine.limits[0].status,'ok');
@@ -85,6 +92,109 @@ test('empty, invalid, refused and forbidden usage are never zero',async()=>{
  await assert.rejects(fetchUsageSnapshot(config,'secret',response({})),/invalid/);
  await assert.rejects(fetchUsageSnapshot(config,'secret',(async()=>new Response('secret',{status:403})) as typeof fetch),/allowUsageCommand/);
 });
+test('self:usage alone exposes key limits with the effective credential despite legacy denial',async()=>{
+ const key='sk-session-value',requests:string[]=[];
+ const fetchImpl=(async(url:unknown,init?:RequestInit)=>{
+  const route=new URL(String(url));
+  requests.push(`${route.pathname}${route.search} ${new Headers(init?.headers).get('Authorization')}`);
+  if(route.pathname==='/api/usage/om-usage')return Response.json({allowed:false,error:{message:`private ${key}`}},{status:403});
+  return Response.json({apiKey:{id:'private-key-id',name:'private-key-name'},usage:{tokens:{inputTokens:77}},limits:[
+   {id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},limit:8,used:2,exceeded:false,resetAt:'2026-12-08T00:01:00Z'},
+  ]});
+ }) as typeof fetch;
+ const report=await createUsageProvider(config).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
+ assert.ok(report);assert.deepEqual(requests.sort(),[`/api/usage/om-usage?format=json Bearer ${key}`,`/v1/me/status Bearer ${key}`]);
+ assert.deepEqual(report.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.remaining,l.scope.shared]),[['requests',2,6,true]]);
+ assert.match(report.notes!.join(' '),/allowUsageCommand/);assert.match(report.notes!.join(' '),/input: 77/);
+ assert.doesNotMatch(JSON.stringify(report),/sk-session|private|No usable usage/);
+});
+test('usable data survives a failed sibling; no denied payload or missing amount is treated as zero',async()=>{
+ const denied=()=>Response.json({error:'private',allowed:false,usage:{cost:{usedUsd:0,limitUsd:1}}});
+ const statusOnly=await fetchUsageSnapshot(config,'secret',endpoints(denied,()=>Response.json({usage:{tokens:{outputTokens:3}}})));
+ assert.deepEqual(statusOnly.limits,[]);assert.match(statusOnly.notes!.join(' '),/output: 3/);
+ assert.doesNotMatch(statusOnly.notes!.join(' '),/No usable usage|private/);
+ const legacyOnly=await fetchUsageSnapshot(config,'secret',endpoints(()=>Response.json({allowed:true,personal:{weeklyLimitUsd:9}}),()=>new Response('private',{status:403})));
+ assert.deepEqual(legacyOnly.limits.map(l=>l.amount),[{unit:'usd',limit:9}]);
+ assert.match(legacyOnly.notes!.join(' '),/self:usage/);
+ await assert.rejects(fetchUsageSnapshot(config,'secret',endpoints(denied,denied)),/refused/);
+ for(const [legacy,self,reason] of [[403,403,/allowUsageCommand.*self:usage/],[401,401,/authentication failed.*401/],[404,403,/self:usage/]] as const){
+  await assert.rejects(fetchUsageSnapshot(config,'secret',endpoints(()=>new Response('private secret',{status:legacy}),()=>new Response('private secret',{status:self}))),error=>{
+   assert.ok(error instanceof Error);assert.match(error.message,reason);assert.doesNotMatch(error.message,/private|secret/);return true;
+  });
+ }
+ await assert.rejects(fetchUsageSnapshot(config,'secret',endpoints(()=>new Response('private',{status:403}),()=>Response.json({limits:[],usage:{cost:{usedUsd:null}}}))),/allowUsageCommand/);
+});
+test('cancelling a probe never returns a partial report or discloses the abort reason',async()=>{
+ const controller=new AbortController();
+ const fetchImpl=endpoints(()=>Response.json({allowed:true,personal:{dailySpentUsd:3}}),()=>{
+  controller.abort('private secret');return Response.json({usage:{cost:{usedUsd:2}}});
+ });
+ await assert.rejects(fetchUsageSnapshot(config,'secret',fetchImpl,controller.signal),{code:'cancelled',message:/cancelled$/});
+});
+test('only the matching primary budget merges, keeping fail-closed flags and independent resets',async()=>{
+ const budget=(id:string,window:string,used:number,limit:number,resetAt:string)=>({id,source:'budget',metric:'usd',window,scope:{type:'global',value:null},used,limit,exceeded:true,resetAt});
+ const daily=budget('budget','daily',2,10,'2026-12-09T00:00:00Z');
+ const monthly=budget('budget:monthly','monthly',7,80,'2027-01-01T00:00:00Z');
+ const run=(limits:unknown[],period='daily')=>usageReport(true,'secret',{allowed:true},{usage:{cost:{period,currency:'USD',usedUsd:2,limitUsd:10,resetAt:daily.resetAt}},limits});
+ const first=await run([daily,monthly]);
+ assert.deepEqual(first.limits.map(l=>[l.label,l.amount.used,l.amount.limit,l.window?.resetsAt]),[
+  ['Daily spend',2,10,Date.parse(daily.resetAt)],['Budget monthly (status)',7,80,Date.parse(monthly.resetAt)],
+ ]);
+ for(const row of first.limits){
+  assert.equal(row.status,'exhausted');assert.equal(row.amount.usedFraction,1);assert.equal(row.amount.remainingFraction,0);assert.equal(row.amount.remaining,0);
+  assert.match(row.notes!.join(' '),/exceeded/i);
+ }
+ assert.notEqual(first.limits[0].id,first.limits[1].id);assert.notEqual(first.limits[0].window?.id,first.limits[1].window?.id);
+ const again=await run([{...monthly,used:9},daily]);
+ assert.deepEqual(again.limits.map(l=>l.id),first.limits.map(l=>l.id));
+ const other=await run([daily,monthly],'weekly');
+ assert.deepEqual(other.limits.map(l=>l.label),['Weekly spend','Budget daily (status)','Budget monthly (status)']);
+ assert.notEqual(other.limits[0].id,first.limits[0].id);assert.equal(other.limits[2].id,first.limits[1].id);
+ const partial=await usageReport(true,'secret',{allowed:true},{usage:{cost:{period:'daily',usedUsd:2,limitUsd:null}},limits:[daily]});
+ assert.deepEqual(partial.limits.map(l=>[l.id,l.amount.limit,l.status,l.window?.resetsAt]),[['status:daily',10,'exhausted',Date.parse(daily.resetAt)]]);
+});
+test('duplicate personal spend preserves a gateway pricing block without leaking unpriced model names',async()=>{
+ const report=await usageReport(true,'secret',{allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false,weeklySpentUsd:0,weeklyLimitUsd:12,weeklyExceeded:true,weeklyHasUnpricedUsage:true,weeklyUnpricedModels:['private-name'],unpricedUsagePolicy:'fail_closed'}},
+  {limits:[{id:'usage_limit:daily',source:'usage_limit',metric:'usd',window:'daily',used:1,limit:8,exceeded:true,scope:{type:'global',value:null}}]});
+ assert.deepEqual(report.limits.map(l=>[l.id,l.status,l.amount.used,l.amount.usedFraction,l.amount.remaining]),[
+  ['personal:daily','exhausted',1,1,0],['personal:weekly','exhausted',0,1,0],
+ ]);
+ assert.match(report.limits[1].notes!.join(' '),/unpriced/i);assert.doesNotMatch(JSON.stringify(report),/private-name/);
+});
+test('only key-wide windows enter native binding and reset scheduling; scoped measurements remain visible',async()=>{
+ const account={provider:'upstream',connectionId:'private-id',quotas:{session:{usedPercentage:100,resetAt:'2027-01-01T00:00:00Z'}}};
+ const legacy={allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8,dailyResetAtIso:'2026-12-08T00:00:00Z'},providers:[account]};
+ const token={source:'token_limit',metric:'tokens',window:'weekly',limit:100,used:100,exceeded:true,resetAt:'2026-12-14T00:00:00Z'};
+ const self={limits:[
+  {...token,id:'token_limit:1',scope:{type:'provider',value:'vendor'}},
+  {...token,id:'token_limit:2',scope:{type:'model',value:'vendor/chat'}},
+  {...token,id:'token_limit:3',scope:{type:'model',value:'vendor/se\x00cret'}},
+ ],accountQuotas:[{...account,label:'private-label',shared:true}]};
+ const report=await usageReport(false,'secret',legacy,self);
+ assert.deepEqual(report.limits.map(l=>l.scope.modelId),[undefined,undefined,undefined,'vendor/chat','vendor/[redacted]']);
+ assert.equal(report.limits[1].amount.usedFraction,1);assert.ok(report.limits[1].scope.accountId);
+ const native=await usageReport(true,'secret',legacy,self);
+ assert.deepEqual(native.limits.map(l=>[l.id,l.status,l.amount.remaining]),[['personal:daily','ok',6]]);
+ const notes=native.notes!.join(' ');
+ assert.match(notes,/upstream session.*100%/);assert.match(notes,/provider.*vendor.*100.*tokens/i);assert.match(notes,/model.*vendor\/chat.*exhausted/i);
+ assert.match(notes,/vendor\/\[redacted\]/);assert.match(notes,/omniroute-usage/);
+ assert.doesNotMatch(JSON.stringify([native,report]),/private-|secret|\\u0000/);
+});
+test('equally spent accounts remain distinguishable when OMP deduplicates informational notes',async()=>{
+ const account=(connectionId:string)=>({provider:'vendor',connectionId,quotas:{weekly:{remainingPercentage:20}}});
+ const report=await usageReport(true,'secret',{allowed:true,providers:[account('private-a'),account('private-b')]});
+ const notes=report.notes!.filter(note=>note.includes('vendor weekly'));
+ assert.equal(new Set(notes).size,2);assert.match(notes[0],/20% remaining/);assert.doesNotMatch(JSON.stringify(report),/private-/);
+});
+test('self-service account snapshots alone are informational, not schedulable key windows',async()=>{
+ const account={provider:'vendor',connectionId:'private-id',label:'private-label',stale:true,shared:true,quotas:{weekly:{usedPercentage:75,remainingPercentage:25,resetAt:'2026-12-14T00:00:00Z'}}};
+ const self={accountQuotas:[account],accountQuota:account};
+ const detailed=await usageReport(false,'secret',{allowed:false},self);
+ assert.deepEqual(detailed.limits.map(l=>[l.label,l.amount.usedFraction]),[['vendor weekly (raw)',.75]]);
+ const native=await usageReport(true,'secret',{allowed:false},self);
+ assert.deepEqual(native.limits,[]);assert.match(native.notes!.join(' '),/vendor weekly.*75%/);assert.match(native.notes!.join(' '),/stale/i);
+ assert.doesNotMatch(JSON.stringify([native,detailed]),/private-|No usable usage/);
+});
 test('native provider uses credential and avoids stale last-good reports',async()=>{
  const provider=createUsageProvider(config,response({allowed:true})); assert.equal(provider.id,'omniroute');assert.equal(provider.retainLastGoodOnFailure,false);
  const result=await provider.fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetch as any});assert.deepEqual(result?.limits,[]);
@@ -102,6 +212,7 @@ for(const native of [false,true]){
     },
    },{provider:'x'.repeat(115)+controlEcho,connectionId:'x'.repeat(115)+controlEcho,quotas:{session:{usedPercentage:40}}}]});
    const text=JSON.stringify(report);assert.ok(!text.includes(marker));assert.ok(!text.includes('sk-pr'));assert.ok(!text.includes('\\u001b'));assert.match(text,/redacted/);
+   if(native){assert.deepEqual(report.limits,[]);assert.match(report.notes!.join(' '),/provider-\[redacted\] window-\[redacted\].*25%/);continue;}
    assert.equal(report.limits.length,4);assert.equal(report.limits[0].label,'provider-[redacted] window-[redacted] (raw)');assert.equal(report.limits[0].window?.label,'window-[redacted]');
    assert.equal(report.limits[2].window?.label,'x'.repeat(115)+'[reda');assert.equal(report.limits[3].label,'x'.repeat(115)+'[reda session (raw)');
    assert.equal(report.limits[0].amount.usedFraction,.25);assert.equal(report.limits[1].amount.usedFraction,1);assert.equal(report.limits[1].status,'exhausted');
@@ -121,6 +232,14 @@ for(const native of [false,true]){
    const a={...first,quotas:{session:{usedPercentage:25}}},b={...second,quotas:{session:{usedPercentage:100}}};
    const forward=await usageReport(native,key,{allowed:true,providers:[a,b,{...a}]});
    const reverse=await usageReport(native,key,{allowed:true,providers:[b,a,{...b}]});
+   if(native){
+    assert.deepEqual(forward.limits,[]);assert.deepEqual(reverse.limits,[]);
+    for(const report of [forward,reverse]){
+     assert.equal(report.notes!.filter(n=>n.includes('session (raw)')).length,2);
+     assert.match(report.notes!.join(' '),/25%/);assert.match(report.notes!.join(' '),/100%/);assert.ok(!JSON.stringify(report).includes(key));
+    }
+    continue;
+   }
    assert.equal(forward.limits.length,2);assert.notEqual(forward.limits[0].scope.accountId,forward.limits[1].scope.accountId);assert.notEqual(forward.limits[0].id,forward.limits[1].id);
    assert.deepEqual(forward.limits.map(limit=>[limit.amount.usedFraction,limit.status]),[[.25,'ok'],[1,'exhausted']]);assert.deepEqual(reverse.limits,[...forward.limits].reverse());
    assert.ok(!JSON.stringify(forward).includes(key));
@@ -133,6 +252,11 @@ for(const native of [false,true]){
   const entries=names.map((name,i)=>[name,{usedPercentage:(i+1)*10}] as const);
   const forward=await usageReport(native,key,{allowed:true,provider:{provider:'upstream',connectionId:'a',quotas:Object.fromEntries(entries)}});
   const reverse=await usageReport(native,key,{allowed:true,provider:{provider:'upstream',connectionId:'a',quotas:Object.fromEntries([...entries].reverse())}});
+  if(native){
+   assert.deepEqual(forward.limits,[]);assert.deepEqual(reverse.limits,[]);
+   assert.deepEqual(forward.notes!.filter(n=>n.includes('(raw)')).sort(),reverse.notes!.filter(n=>n.includes('(raw)')).sort());
+   assert.equal(forward.notes!.filter(n=>n.includes('(raw)')).length,names.length);assert.ok(!JSON.stringify(forward).includes(key));return;
+  }
   assert.equal(forward.limits.length,names.length);assert.deepEqual(reverse.limits,[...forward.limits].reverse());
   assert.equal(new Set(forward.limits.map(limit=>limit.id)).size,names.length);assert.equal(new Set(forward.limits.map(limit=>limit.scope.windowId)).size,names.length);assert.equal(new Set(forward.limits.map(limit=>limit.window?.id)).size,names.length);
   assert.equal(new Set(forward.limits.map(limit=>limit.scope.accountId)).size,1);
@@ -146,6 +270,10 @@ for(const native of [false,true]){
    {provider:'upstream',connectionId:'snapshot-1',quotas:{session:{usedPercentage:100}}},
    {provider:'upstream',quotas:{session:{usedPercentage:50}}},
   ]});
+  if(native){
+   assert.deepEqual(report.limits,[]);assert.equal(report.notes!.filter(n=>n.includes('session (raw)')).length,3);
+   assert.doesNotMatch(JSON.stringify(report),/snapshot-1/);return;
+  }
   assert.equal(report.limits.length,3);assert.equal(new Set(report.limits.map(limit=>limit.scope.accountId)).size,3);assert.equal(new Set(report.limits.map(limit=>limit.id)).size,3);
   assert.deepEqual(report.limits.map(limit=>limit.amount.usedFraction),[.25,1,.5]);
  });
@@ -175,10 +303,10 @@ test('self-status limits map the gateway entry shape: units, labels, exceeded fl
   ?Response.json({usage:{cost:{period:'weekly',usedUsd:2,limitUsd:8,listPriceUsd:5,resetAt:'2026-12-01T00:00:00Z'},tokens:{inputTokens:10,outputTokens:4}},limits:list})
   :Response.json({allowed:true,...(personal?{personal}:{})})) as typeof fetch);
  const a=await run(limits(1)),b=await run(limits(50).reverse());
- const cost=a.limits.find(l=>l.id==='status:monthly')!;
+ const cost=a.limits.find(l=>l.id==='status:weekly')!;
  assert.equal(cost.label,'Weekly spend');assert.deepEqual(cost.amount,{unit:'usd',used:2,limit:8,usedFraction:.25,remaining:6,remainingFraction:.75});
- assert.deepEqual(cost.window,{id:'status-monthly',label:'weekly',resetsAt:Date.parse('2026-12-01T00:00:00Z')});
- const rest=a.limits.filter(l=>l.id!=='status:monthly');
+ assert.deepEqual(cost.window,{id:'status-weekly',label:'weekly',resetsAt:Date.parse('2026-12-01T00:00:00Z')});
+ const rest=a.limits.filter(l=>l.id!=='status:weekly');
  assert.deepEqual(rest.map(l=>[l.label,l.amount.unit,l.status]),[
   ['Spend limit weekly (status)','usd','ok'],['Key quota minute tokens (status)','tokens','ok'],
   ['Key quota minute requests (status)','requests','exhausted'],['Token limit daily input tokens [vendor/chat] (status)','tokens','exhausted'],

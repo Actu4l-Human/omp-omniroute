@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readConfig } from '../src/catalog.ts';
-import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError } from '../src/gateway.ts';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { fetchCatalog, readConfig } from '../src/catalog.ts';
+import { getCatalogPages } from '../src/catalog-pages.ts';
+import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, requestGateway } from '../src/gateway.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
 test('derived endpoints preserve proxy prefix and refuse arbitrary destinations',()=>{
  assert.equal(gatewayUrl(config,'usage'),'https://example.test/prefix/api/usage/om-usage?format=json');
@@ -22,6 +24,240 @@ test('GET uses bearer, no redirects, bounds and sanitizes failures',async()=>{
 });
 test('deadline covers a stalled body even when mock fetch ignores signal',async()=>{
  await assert.rejects(getGatewayJson({...config,timeoutMs:20},'models','secret',(async()=>new Response(new ReadableStream({start(){}}))) as typeof fetch),/timeout/);
+});
+const local=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:8888/prefix/v1'});
+test('decision catalogs retain the prefix, encoded cursor and degraded markers from later pages',async()=>{
+ const urls:unknown[]=[];
+ const result=await getCatalogPages(local,'fixture-key',async url=>{
+  urls.push(url);
+  if(urls.length===1)return Response.json({data:[{id:'judge/a+b'}],has_more:true,last_id:'judge/a+b'},{headers:{'X-OmniRoute-Catalog-Status':'complete'}});
+  if(urls.length===2)return Response.json({data:[{id:'b'}],has_more:true,last_id:'b'},{headers:{'X-OmniRoute-Catalog-Status':'partial','X-OmniRoute-Catalog':'stale'}});
+  return Response.json({data:[{id:'c'}],has_more:false},{headers:{'X-OmniRoute-Catalog-Status':'complete'}});
+ },'judges');
+ assert.deepEqual(urls,[
+  'http://127.0.0.1:8888/prefix/v1/systemone/models?limit=500',
+  'http://127.0.0.1:8888/prefix/v1/systemone/models?limit=500&after=judge%2Fa%2Bb',
+  'http://127.0.0.1:8888/prefix/v1/systemone/models?limit=500&after=b',
+ ]);
+ assert.deepEqual(result.payload.data,[{id:'judge/a+b'},{id:'b'},{id:'c'}]);
+ assert.equal(result.headers.get('x-omniroute-catalog-status'),'partial');
+ assert.equal(result.headers.get('x-omniroute-catalog'),'stale');
+});
+test('an unavailable catalog page is not masked by a less severe warning',async()=>{
+ let page=0;
+ const result=await getCatalogPages(local,'fixture-key',async()=>{
+  page++;
+  return Response.json({data:[{id:String(page)}],has_more:page<3,last_id:String(page)},{
+   headers:{'x-omniroute-catalog-status':page===2?'unavailable':'partial'},
+  });
+ },'judges');
+ assert.equal(result.headers.get('x-omniroute-catalog-status'),'unavailable');
+});
+test('paid requests send JSON once to the configured gateway; fal polling only requests the result',async()=>{
+ const requests:Request[]=[];
+ const send:typeof fetch=async(url,init)=>{
+  requests.push(new Request(url,init));
+  return Response.json({id:'job-42'},{headers:{'X-Request-ID':'request-42'}});
+ };
+ for(const [endpoint,path,body] of [
+  ['search','search',{query:'test'}],
+  ['video','videos/generations',{model:'video/test',prompt:'fixture'}],
+  ['falSubmit','fal/run',{endpoint_id:'fal/test',input:{prompt:'fixture'},transport:'queue'}],
+ ] as const){
+  const result=await requestGateway(local,endpoint,'fixture-key',send,{body});
+  const request=requests.at(-1)!;
+  assert.equal(request.url,`http://127.0.0.1:8888/prefix/v1/${path}`);
+  assert.equal(request.method,'POST');
+  assert.equal(request.headers.get('content-type'),'application/json');
+  assert.deepEqual(await request.json(),body);
+  assert.deepEqual(result.payload,{id:'job-42'});
+  assert.equal(result.headers.get('x-request-id'),'request-42');
+ }
+ await requestGateway(local,'falStatus','fixture-key',send,{jobId:'job-42'});
+ assert.equal(requests.length,4);
+ assert.equal(requests[3].url,'http://127.0.0.1:8888/prefix/v1/fal/jobs/job-42?result=true');
+ assert.equal(requests[3].method,'GET');
+ assert.equal(requests[3].body,null);
+ for(const request of requests){
+  assert.equal(request.redirect,'error');
+  assert.equal(request.headers.get('authorization'),'Bearer fixture-key');
+ }
+});
+test('invalid job IDs, credentials, cancellation and unserializable bodies never dispatch a request',async()=>{
+ let sent=false;
+ const send:typeof fetch=async()=>{sent=true;return Response.json({});};
+ for(const jobId of [undefined,'','..','../../admin','%2e%2e','x/y','x\\y','x?artifact=other','x#private','x\n','x'.repeat(1024)]){
+  await assert.rejects(requestGateway(local,'falStatus','fixture-key',send,{jobId}),{code:'config'});
+ }
+ await assert.rejects(requestGateway(local,'video','bad\nkey',send,{body:{}}),{code:'config'});
+ await assert.rejects(requestGateway(local,'search','fixture-key',send,{body:{},signal:AbortSignal.abort()}),{code:'cancelled'});
+ await assert.rejects(requestGateway(local,'search','fixture-key',send,{body:{query:'x'.repeat(5*1024*1024)}}),{code:'too-large'});
+ await assert.rejects(requestGateway(local,'video','fixture-key',send,{body:{},timeoutMs:NaN}),{code:'config'});
+ const nested=JSON.parse('['.repeat(65)+']'.repeat(65));
+ await assert.rejects(requestGateway(local,'falSubmit','fixture-key',send,{body:{input:nested}}),{code:'too-deep'});
+ const controller=new AbortController();
+ const cancelling={toJSON(){controller.abort();return {prompt:'private'};}};
+ await assert.rejects(requestGateway(local,'video','fixture-key',send,{body:cancelling,signal:controller.signal}),{code:'cancelled'});
+ const body={toJSON(){throw new Error('private request');}};
+ await assert.rejects(requestGateway(local,'falSubmit','fixture-key',send,{body}),e=>e instanceof GatewayError && !e.message.includes('private'));
+ assert.equal(sent,false);
+});
+test('paid request failures never retry, reflect private data or follow redirects',async()=>{
+ for(const [response,code,status] of [
+  [new Response('private',{status:401}),'http',401],
+  [Response.redirect('http://127.0.0.1:8889/private',307),'http',307],
+  [new Response('private',{status:503}),'http',503],
+  [new Response('private'),'invalid-json',undefined],
+  [new Response('['.repeat(65)+']'.repeat(65)),'too-deep',undefined],
+  [new Error('private'),'network',undefined],
+ ] as const){
+  let calls=0;
+  await assert.rejects(requestGateway(local,'video','private-key',async()=>{
+   calls++;
+   if(response instanceof Error)throw response;
+   return response;
+  },{body:{prompt:'private'}}),e=>e instanceof GatewayError && e.code===code && e.status===status && !e.message.includes('private'));
+  assert.equal(calls,1);
+ }
+});
+test('streamed search results preserve split UTF-8 text and hide reader failures',async()=>{
+ const input=new TextEncoder().encode('{"answer":"café"}');
+ const result=await requestGateway(local,'search','fixture-key',async()=>new Response(new ReadableStream({
+  start(stream){
+   stream.enqueue(input.subarray(0,input.length-3));
+   stream.enqueue(input.subarray(input.length-3));
+   stream.close();
+  },
+ })),{body:{query:'fixture'}});
+ assert.deepEqual(result.payload,{answer:'café'});
+ await assert.rejects(requestGateway(local,'search','fixture-key',async()=>new Response(new ReadableStream({
+  start(stream){stream.error(new Error('private'));},
+ })),{body:{query:'fixture'}}),e=>e instanceof GatewayError && e.code==='network' && !e.message.includes('private'));
+});
+test('search keeps the small response limit while media results remain bounded',async()=>{
+ const body={prompt:'fixture'};
+ const send:typeof fetch=async()=>new Response(' '.repeat(5*1024*1024)+'{}');
+ await assert.rejects(requestGateway(local,'search','fixture-key',send,{body}),{code:'too-large'});
+ for(const endpoint of ['video','falSubmit','falStatus'] as const){
+  const options=endpoint==='falStatus'?{jobId:'job-42'}:{body};
+  const result=await requestGateway(local,endpoint,'fixture-key',send,options);
+  assert.deepEqual(result.payload,{});
+  await assert.rejects(requestGateway(local,endpoint,'fixture-key',async()=>new Response('{}',{
+   headers:{'content-length':String(64*1024*1024+1)},
+  }),options),{code:'too-large'});
+ }
+});
+test('a per-request deadline interrupts a stalled media stream and cancels the reader',{timeout:1000},async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ let cancelled=false;
+ const pending=requestGateway(local,'video','fixture-key',async()=>new Response(new ReadableStream({
+  cancel(){cancelled=true;},
+ })),{body:{prompt:'fixture'},timeoutMs:150});
+ const rejected=assert.rejects(pending,{code:'timeout'});
+ await nextTurn();
+ t.mock.timers.tick(150);
+ await rejected;
+ assert.equal(cancelled,true);
+});
+test('catalog follows encoded model IDs without losing the proxy path, credentials or first-page headers',async()=>{
+ const id='provider/name +?#&after=other';
+ const calls:unknown[]=[];
+ const result=await getCatalogPages(local,'fixture-key',async(url,init)=>{
+  calls.push([url,init?.method,init?.redirect,new Headers(init?.headers).get('authorization')]);
+  if(calls.length===1)return Response.json({data:[{id}],has_more:true,last_id:id},{headers:{'X-OmniRoute-Version':'3.8.56'}});
+  if(calls.length===2)return Response.json({data:[{id:'b'}],has_more:true,last_id:'b'},{headers:{'X-OmniRoute-Catalog':'last-good'}});
+  return Response.json({data:[{id:'c'}],has_more:false,last_id:'c'},{headers:{'X-OmniRoute-Version':'9.9.9','X-OmniRoute-Catalog':'fresh'}});
+ });
+ assert.deepEqual(calls,[
+  ['http://127.0.0.1:8888/prefix/v1/models?limit=500','GET','error','Bearer fixture-key'],
+  ['http://127.0.0.1:8888/prefix/v1/models?limit=500&after=provider%2Fname+%2B%3F%23%26after%3Dother','GET','error','Bearer fixture-key'],
+  ['http://127.0.0.1:8888/prefix/v1/models?limit=500&after=b','GET','error','Bearer fixture-key'],
+ ]);
+ assert.deepEqual(result.payload,{data:[{id},{id:'b'},{id:'c'}]});
+ assert.equal(result.headers.get('x-omniroute-version'),'3.8.56');
+ assert.equal(result.headers.get('x-omniroute-catalog'),'last-good');
+});
+test('legacy catalogs and their stale warning do not require a cursor',async()=>{
+ const result=await getCatalogPages(local,'fixture-key',async()=>Response.json({data:[{id:'old'}]},{headers:{'X-OmniRoute-Catalog':'stale'}}));
+ assert.deepEqual(result.payload,{data:[{id:'old'}]});
+ assert.equal(result.headers.get('x-omniroute-catalog'),'stale');
+});
+test('malformed continuation metadata cannot silently truncate a catalog or leak a cursor',async()=>{
+ for(const page of [
+  {data:{},has_more:false},{data:[],has_more:true,last_id:'x'},{data:[{id:'x'}],has_more:'true'},
+  {data:[{id:'x'}],has_more:true},{data:[{id:'x'}],has_more:true,last_id:42},
+  {data:[{id:' '}],has_more:true,last_id:' '},{data:[{id:'x'}],has_more:true,last_id:'private-cursor'},
+ ]){
+  let requests=0;
+  await assert.rejects(getCatalogPages(local,'fixture-key',async()=>{
+   requests++;return Response.json(page);
+  }),e=>e instanceof GatewayError && e.code==='invalid-shape' && !e.message.includes('private-cursor'));
+  assert.equal(requests,1);
+ }
+});
+test('cycles, repeated terminal pages and empty follow-ups never return a partial roster',async()=>{
+ const a={data:[{id:'a'}],has_more:true,last_id:'a'};
+ const b={data:[{id:'b'}],has_more:true,last_id:'b'};
+ for(const end of [a,{data:[{id:'a'}],has_more:false},{data:[],has_more:false},{data:[{id:'c'},{id:'a'}],has_more:true,last_id:'a'}]){
+  const pages=[a,b,end];
+  await assert.rejects(getCatalogPages(local,'fixture-key',async()=>Response.json(pages.shift())),{code:'invalid-shape'});
+  assert.equal(pages.length,0);
+ }
+});
+test('a later failed page keeps model-specific HTTP errors and rejects redirects and oversized responses',async()=>{
+ for(const [response,code,message] of [
+  [new Response('private',{status:403}),'http','OmniRoute models request failed (HTTP 403)'],
+  [Response.redirect('http://127.0.0.1:8889/redirect'),'http','OmniRoute models request failed (HTTP 302)'],
+  [new Response('private',{headers:{'content-length':String(5*1024*1024+1)}}),'too-large','OmniRoute models response is too large'],
+ ] as const){
+  let requests=0;
+  await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+   if(++requests===1)return Response.json({data:[{id:'a'}],has_more:true,last_id:'a'});
+   return response;
+  }),{name:'GatewayError',code,message});
+  assert.equal(requests,2);
+ }
+});
+test('catalog bounds total pages and rows independently of cursor progress',async()=>{
+ for(const [rowsPerPage,requestsAllowed] of [[1,50],[499,21]]){
+  let requests=0;
+  await assert.rejects(getCatalogPages(local,'fixture-key',async()=>{
+   const page=++requests;
+   const data=Array.from({length:rowsPerPage},(_,i)=>({id:`${page}/${i}`}));
+   return Response.json({data,has_more:page<=requestsAllowed,last_id:data.at(-1)!.id});
+  }),{code:'too-large'});
+  assert.equal(requests,requestsAllowed);
+ }
+});
+test('catalog counts actual streamed bytes, including whitespace, across pages',async()=>{
+ const padding=new Uint8Array(4*1024*1024).fill(32);
+ let requests=0;
+ await assert.rejects(getCatalogPages(local,'fixture-key',async()=>{
+  const id=String(++requests);
+  return new Response(new ReadableStream({start(stream){
+   stream.enqueue(padding);
+   stream.enqueue(new TextEncoder().encode(JSON.stringify({data:[{id}],has_more:requests<5,last_id:id})));
+   stream.close();
+  }}));
+ }),{code:'too-large'});
+ assert.equal(requests,5);
+});
+test('catalog timeout spans all pages and interrupts a stalled second body',{timeout:1000},async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ let requests=0,cancelled=false;
+ const pending=getCatalogPages({...local,timeoutMs:100},'fixture-key',async()=>{
+  if(++requests===1){
+   t.mock.timers.tick(60);
+   return Response.json({data:[{id:'a'}],has_more:true,last_id:'a'});
+  }
+  return new Response(new ReadableStream({cancel(){cancelled=true;return Promise.withResolvers<void>().promise;}}));
+ });
+ const rejected=assert.rejects(pending,{code:'timeout'});
+ await nextTurn();
+ assert.equal(requests,2);
+ t.mock.timers.tick(40);
+ await rejected;
+ assert.equal(cancelled,true);
 });
 test('already cancelled requests do not send credentials',async()=>{
  let sent=false;await assert.rejects(getGatewayJson(config,'models','secret',(async()=>{sent=true;return Response.json({data:[]});}) as typeof fetch,AbortSignal.abort()),/cancelled/);assert.equal(sent,false);

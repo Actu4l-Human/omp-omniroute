@@ -1,0 +1,254 @@
+import test,{type TestContext} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
+import {readConfig} from '../src/catalog.ts';
+import {registerVideo} from '../src/video.ts';
+
+const root='https://127.0.0.1:20128/proxy';
+const config=readConfig({OMNIROUTE_BASE_URL:root,OMNIROUTE_VIDEO:'true'});
+const key='fixture-effective-key';
+const job='5da65bda-d5a8-434a-a941-772c852c341d';
+const video=Buffer.from('000000186674797069736f6d0000020069736f6d6d703432','hex');
+const webm=Buffer.from('1a45dfa3874282847765626d','hex');
+const media=`${root}/api/v1/media/0123456789abcdef__5da65bdad5a8434aa941772c852c341d.mp4`;
+const item={b64_json:video.toString('base64'),format:'mp4'};
+const prompt='private-prompt  with spacing';
+const generate=`generate provider/family/model-v1.1 clip.mp4 ${prompt}`;
+const queue=`queue bytedance/seedance-2.5/text-to-video ${prompt}`;
+const poll=`poll ${job} clip.mp4`;
+
+function harness(t:TestContext,serve:()=>Response,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
+  provider==='omniroute' && id==='video-session'?key:undefined) {
+  const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  type Command=Parameters<ExtensionAPI['registerCommand']>[1];
+  const commands=new Map<string,Command>();
+  const pi={registerCommand:(name:string,command:Command)=>commands.set(name,command)} as unknown as ExtensionAPI;
+  const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
+  const notices:{message:string;type?:string}[]=[];
+  const ctx={cwd,sessionManager:{getSessionId:()=>'video-session'},modelRegistry:{getApiKeyForProvider:resolve},
+    ui:{notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
+  registerVideo(pi,config,async(input,init)=>{
+    requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
+      auth:new Headers(init?.headers).get('authorization')});
+    return serve();
+  });
+  const run=(args:string)=>commands.get('omniroute-video')!.handler(args,ctx);
+  return {run,requests,notices,cwd,files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
+}
+
+test('video generation preserves the gateway model and prompt and writes only the requested MP4 with the session credential',async t=>{
+  const h=harness(t,()=>Response.json({created:123,data:[{...item,file_name:'other.mp4'}]}));
+  await h.run(generate);
+  assert.deepEqual(h.requests,[{url:`${root}/v1/videos/generations`,method:'POST',auth:`Bearer ${key}`,
+    body:{model:'provider/family/model-v1.1',prompt,response_format:'b64_json'}}]);
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.deepEqual(h.clip(),video);
+  assert.match(h.notices[0].message,/clip\.mp4/);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private-prompt|fixture-effective|other\.mp4/);
+});
+
+test('a gateway media URL returned instead of requested base64 is downloaded without exposing the URL',async t=>{
+  const replies=[Response.json({created:123,data:[{url:media,format:'mp4',request_id:'already-complete'}]}),
+    new Response(video,{headers:{'Content-Type':'video/mp4'}})];
+  const h=harness(t,()=>replies.shift()!);
+  await h.run(generate);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`],['GET',media]]);
+  assert.deepEqual(h.clip(),video);
+  assert.doesNotMatch(JSON.stringify(h.notices),/https:|already-complete|private-prompt|fixture-effective/);
+});
+
+test('callback-only generation returns a request reference but never starts a made-up poll or claims a file',async t=>{
+  const h=harness(t,()=>Response.json({created:123,data:[{status:'pending',request_id:'callback-42',format:'mp4'}]}));
+  await h.run(generate);
+  assert.equal(h.requests.length,1);
+  assert.deepEqual(h.files(),[]);
+  assert.match(h.notices[0].message,/callback-42/);
+  assert.match(h.notices[0].message,/callback.only/i);
+  assert.doesNotMatch(h.notices[0].message,/omniroute-video poll|saved|private-prompt/i);
+});
+
+test('native Fal receipts give the local job ID to poll, not the upstream request ID or any remote URL',async t=>{
+  for(const receipt of [
+    {id:job,status:'IN_QUEUE',request_id:'upstream-id',kind:'video',status_url:`/v1/fal/jobs/${job}`,
+      response_url:`/v1/fal/jobs/${job}?result=true`,cancel_url:null},
+    {id:job,status:'SUBMITTED',request_id:'upstream-id'},
+  ]){
+    const h=harness(t,()=>Response.json(receipt,{status:202}));
+    await h.run(queue);
+    assert.deepEqual(h.requests,[{url:`${root}/v1/fal/run`,method:'POST',auth:`Bearer ${key}`,
+      body:{endpoint_id:'bytedance/seedance-2.5/text-to-video',transport:'queue',input:{prompt}}}]);
+    assert.ok(h.notices[0].message.includes(`/omniroute-video poll ${job} `));
+    assert.match(h.notices[0].message,/\.webm/i);
+    assert.doesNotMatch(h.notices[0].message,/upstream-id|private-prompt|\/v1\/fal/);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+test('one poll reports pending or terminal failure without retrying, downloading, or echoing provider details',async t=>{
+  for(const status of ['SUBMITTING','IN_QUEUE','IN_PROGRESS','FAILED','CANCELLED','SUBMISSION_UNKNOWN']){
+    const h=harness(t,()=>Response.json({id:job,status,request_id:'upstream-id',queue_position:2,metrics:null,
+      error:`${key} ${prompt} ${media}`,output:{video:item}}));
+    await h.run(poll);
+    assert.deepEqual(h.requests,[{url:`${root}/v1/fal/jobs/${job}?result=true`,method:'GET',auth:`Bearer ${key}`,body:undefined}]);
+    assert.deepEqual(h.files(),[]);
+    const notice=h.notices[0];
+    if(['SUBMITTING','IN_QUEUE','IN_PROGRESS'].includes(status))assert.match(notice.message,/pending|in progress|queued/i);
+    else assert.match(notice.message,/fail|cancel|unknown/i);
+    assert.doesNotMatch(notice.message,/saved|fixture-effective|private-prompt|https:|upstream-id/i);
+  }
+});
+
+test('completed Fal output selects the video artifact, not a thumbnail, and signed or untrusted names never become filenames',async t=>{
+  const thumbnail={url:`${root}/preview.png`,content_type:'image/png'};
+  const clip={url:media,content_type:'video/mp4',file_name:'untrusted.mp4'};
+  const replies=[Response.json({id:job,status:'COMPLETED',output:{thumbnail,render:clip},
+    artifacts:[{path:'$.thumbnail',...thumbnail},{path:'$.render',...clip}]}),
+    new Response(video,{headers:{'Content-Type':'video/mp4'}})];
+  const h=harness(t,()=>replies.shift()!);
+  await h.run(poll);
+  assert.deepEqual(h.requests.map(r=>r.url),[`${root}/v1/fal/jobs/${job}?result=true`,media]);
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.deepEqual(h.clip(),video);
+  assert.doesNotMatch(JSON.stringify(h.notices),/https:|untrusted|fixture-effective/);
+});
+
+test('completed native output also supports inline video bytes not indexed as Fal URL artifacts',async t=>{
+  const h=harness(t,()=>Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]}));
+  await h.run(poll);
+  assert.equal(h.requests.length,1);
+  assert.deepEqual(h.clip(),video);
+});
+
+test('generation and Fal data URLs decode locally without exposing or fetching the embedded video',async t=>{
+  const mp4Url=`data:video/mp4;base64,${item.b64_json}`;
+  const webmUrl=`data:video/webm;base64,${webm.toString('base64')}`;
+  for(const [args,result,filename,bytes] of [
+    [generate,{data:[{url:mp4Url,format:'mp4'}]},'clip.mp4',video],
+    [`poll ${job} clip.webm`,{id:job,status:'COMPLETED',output:{video_url:webmUrl}},'clip.webm',webm],
+    [`poll ${job} clip.webm`,{id:job,status:'COMPLETED',artifacts:[{path:'$.render',url:webmUrl}]},'clip.webm',webm],
+  ] as const){
+    const h=harness(t,()=>Response.json(result));
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.clip(filename),bytes);
+    assert.doesNotMatch(JSON.stringify(h.notices),/data:|base64|fixture-effective/);
+  }
+});
+
+test('Fal recognizes WebM by MIME, format or extension without selecting a preview',async t=>{
+  for(const artifact of [
+    {url:`${root}/v1/media/clip`,content_type:'video/webm'},
+    {url:`${root}/v1/media/clip`,format:'webm'},
+    {url:`${root}/v1/media/clip.webm`},
+  ]){
+    const replies=[Response.json({id:job,status:'COMPLETED',artifacts:[
+      {path:'$.thumbnail',url:`${root}/v1/media/preview`,content_type:'image/png'},{path:'$.render',...artifact},
+    ]}),new Response(webm,{headers:{'Content-Type':'video/webm'}})];
+    const h=harness(t,()=>replies.shift()!);
+    await h.run(`poll ${job} clip.webm`);
+    assert.deepEqual(h.requests.map(r=>r.url),[`${root}/v1/fal/jobs/${job}?result=true`,artifact.url]);
+    assert.deepEqual(h.clip('clip.webm'),webm);
+  }
+});
+
+test('ambiguous video sources and malformed or mismatched data URLs never fall back to another source',async t=>{
+  for(const result of [
+    {data:[{...item,url:media,request_id:'do-not-report'}]},
+    {data:[{...item,url:null}]},
+    {data:[{b64_json:'',url:media}]},
+    {data:[{url:`data:video/webm;base64,${item.b64_json}`}]},
+    {data:[{url:`data:video/mp4;base64,${item.b64_json}`,format:'webm'}]},
+    {data:[{url:`data:image/png;base64,${item.b64_json}`}]},
+    {data:[{url:`data:video/mp4;base64,${item.b64_json}!!!!`}]},
+    {data:[{url:`data:video/mp4;base64,${webm.toString('base64')}`}]},
+    {id:job,status:'COMPLETED',output:{video:{...item,url:media}},artifacts:[{path:'$.video',url:media}]},
+  ]){
+    const h=harness(t,()=>Response.json(result));
+    await h.run('id' in result?poll:generate);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.equal(h.notices[0].type,'error');
+    assert.doesNotMatch(JSON.stringify(h.notices),/do-not-report|https:|data:|base64|fixture-effective|private-prompt/i);
+  }
+});
+
+test('existing video outputs prevent a paid generation request',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  writeFileSync(join(h.cwd,'clip.mp4'),'keep');
+  await h.run(generate);
+  assert.deepEqual(h.requests,[]);
+  assert.equal(h.clip().toString(),'keep');
+  assert.match(h.notices[0].message,/exists|unused|new filename/i);
+});
+
+test('a dangling output symlink also prevents a paid request',{skip:process.platform==='win32'},async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  const path=join(h.cwd,'clip.mp4');
+  symlinkSync('missing',path);
+  await h.run(generate);
+  assert.deepEqual(h.requests,[]);
+  assert.equal(readlinkSync(path),'missing');
+  assert.deepEqual(h.files(),['clip.mp4']);
+});
+
+test('exclusive publication still protects an output created during generation',async t=>{
+  const h=harness(t,()=>{
+    writeFileSync(join(h.cwd,'clip.mp4'),'keep');
+    return Response.json({data:[item]});
+  });
+  await h.run(generate);
+  assert.equal(h.requests.length,1);
+  assert.equal(h.clip().toString(),'keep');
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.equal(h.notices[0].type,'error');
+});
+
+test('invalid model, endpoint, prompt, job and output paths fail before any paid request',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  for(const args of ['generate provider/model ../clip.mp4 private-prompt','generate provider/model clip.mp4',
+    'generate https://127.0.0.1/model clip.mp4 private-prompt','queue fal-ai/../bad private-prompt',
+    'queue fal-ai/clip','queue fal-ai/clip private-prompt\x00','poll ../bad clip.mp4',`poll ${job} /tmp/clip.mp4`,
+    `poll ${job} clip.mp4 private-prompt`]){
+    await h.run(args);
+    const notice=h.notices.pop()!;
+    assert.notEqual(notice.type,'info');
+    assert.doesNotMatch(notice.message,/private-prompt|https:|\/tmp\//);
+  }
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('missing or failing session credentials never fall back to an environment key or disclose the exception',async t=>{
+  for(const resolve of [async()=>undefined,async()=>'N/A',async()=>{throw new Error(`${key} ${prompt}`); }]){
+    const h=harness(t,()=>Response.json({}),resolve);
+    await h.run(queue);
+    assert.deepEqual(h.requests,[]);
+    assert.match(h.notices[0].message,/key|auth/i);
+    assert.doesNotMatch(h.notices[0].message,/fixture-effective|private-prompt/);
+  }
+});
+
+test('invalid receipts, mismatched jobs and upstream errors do not leak secrets or write bytes',async t=>{
+  const unsafe=`https://127.0.0.1:3840/private.mp4?token=${key}&input=${prompt}`;
+  for(const [args,serve] of [
+    [queue,()=>Response.json({status:'IN_QUEUE',request_id:'not-a-local-job'})],
+    [queue,()=>Response.json({status:'IN_QUEUE',id:key})],
+    ['queue fal-ai/clip private-prompt',()=>Response.json({status:'IN_QUEUE',id:'private-prompt'})],
+    [poll,()=>Response.json({id:'another-job',status:'COMPLETED',output:{video:item}})],
+    [generate,()=>Response.json({data:[{request_id:unsafe,status:'pending'}]})],
+    [generate,()=>Response.json({data:[{url:unsafe,format:'mp4'}]})],
+    [generate,()=>new Response(unsafe,{status:403})],
+    [queue,()=>{throw new Error(unsafe);}],
+  ] as const){
+    const h=harness(t,serve);
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.notEqual(h.notices[0].type,'info');
+    assert.doesNotMatch(JSON.stringify(h.notices),/not-a-local-job|private-prompt|fixture-effective|https:|another-job|saved/i);
+  }
+});

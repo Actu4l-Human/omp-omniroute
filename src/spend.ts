@@ -1,5 +1,7 @@
 import type {Config} from './catalog.ts';
-import {getGatewayJson,GatewayError,asRecord,safeLabel} from './gateway.ts';
+import {getGatewayJson,GatewayError,asRecord} from './gateway.ts';
+import {reportLabel as str} from './sessions.ts';
+import {nonnegative as num} from './cost.ts';
 
 /** OmniRoute release/v3.8.55-line GET /v1/me/usage (key-scoped, requires the self:usage scope and the QUOTA_SELF_PANEL flag). */
 export type SpendRange='1d'|'7d'|'30d'|'90d';
@@ -15,16 +17,23 @@ export interface SpendReport {
   notes:string[];
 }
 const MAX_PROVIDERS=20,MAX_MODELS=10;
-const num=(v:unknown):number|undefined=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:undefined;
-const str=(v:unknown,max=120):string|undefined=>typeof v==='string'&&v.trim()?safeLabel(v,'').slice(0,max)||undefined:undefined;
-const totals=(r:Record<string,unknown>):SpendTotals=>({
-  requests:num(r.requests),promptTokens:num(r.promptTokens),completionTokens:num(r.completionTokens),totalTokens:num(r.totalTokens),
-  costUsd:num(r.costUsd),listPriceUsd:num(r.listPriceUsd),
-});
+function totals(r:Record<string,unknown>):SpendTotals {
+  const result:SpendTotals={};
+  for(const field of ['requests','promptTokens','completionTokens','totalTokens','costUsd','listPriceUsd'] as const){
+    if(r[field]==null)continue;
+    const value=num(r[field]);
+    if(value===undefined||(!field.endsWith('Usd')&&!Number.isSafeInteger(value)))throw new Error('OmniRoute self-service usage response has an invalid shape');
+    result[field]=value;
+  }
+  return result;
+}
 
 export function mapSpend(payload:unknown,range:SpendRange):SpendReport {
   const root=asRecord(payload);const summary=asRecord(root?.summary);
-  if(!root || !summary) throw new Error('OmniRoute self-service usage response has an invalid shape');
+  const summaryTotals=summary&&totals(summary);
+  if(!root || !summary || !summaryTotals || !Object.keys(summaryTotals).length
+    || (root.coverage!==undefined&&!asRecord(root.coverage)) || (root.byProvider!==undefined&&!Array.isArray(root.byProvider))
+    || (root.byModel!==undefined&&!Array.isArray(root.byModel)))throw new Error('OmniRoute self-service usage response has an invalid shape');
   const coverage=asRecord(root.coverage);
   const byProvider:SpendReport['byProvider']=[];
   for(const candidate of Array.isArray(root.byProvider)?root.byProvider:[]) {
@@ -44,7 +53,7 @@ export function mapSpend(payload:unknown,range:SpendRange):SpendReport {
   return {
     range,generatedAt:str(root.generatedAt,40),
     ...(coverage?{coverage:{from:str(coverage.from,40),to:str(coverage.to,40),retentionDays:num(coverage.retentionDays),...(typeof coverage.truncatedByRetention==='boolean'?{truncatedByRetention:coverage.truncatedByRetention}:{})}}:{}),
-    summary:{...totals(summary),successRatePct:num(summary.successRatePct),uniqueModels:num(summary.uniqueModels),avgLatencyMs:num(summary.avgLatencyMs),firstRequest:str(summary.firstRequest,40),lastRequest:str(summary.lastRequest,40)},
+    summary:{...summaryTotals,successRatePct:num(summary.successRatePct),uniqueModels:num(summary.uniqueModels),avgLatencyMs:num(summary.avgLatencyMs),firstRequest:str(summary.firstRequest,40),lastRequest:str(summary.lastRequest,40)},
     byProvider,byModel:models,byModelTruncated:root.byModelTruncated===true || validModels>MAX_MODELS,notes,
   };
 }

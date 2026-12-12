@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildRequestHeaders, createRequestObserver, redactText} from '../src/telemetry.ts';
+import {buildRequestHeaders, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
 const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
 test('request controls preserve other headers and use stable opaque session attribution',()=>{
   const a=buildRequestHeaders({...off,stickySessions:true,bypassCache:true,bypassMemory:true},'private/path/session',{Authorization:'Bearer secret','X-Test':'ok'});
@@ -13,9 +13,28 @@ test('request controls preserve other headers and use stable opaque session attr
   // Attribution is sent even without sticky sessions; sticky routing only pins X-Session-Id.
   const plain=buildRequestHeaders(off,'private/path/session');
   assert.equal(plain['X-OmniRoute-Session-Id'],b['X-OmniRoute-Session-Id']);assert.equal(plain['X-Session-Id'],undefined);
-  assert.deepEqual(buildRequestHeaders(off,'session'),{'X-OmniRoute-Session-Id':buildRequestHeaders(off,'session')['X-OmniRoute-Session-Id']});
+  assert.deepEqual(buildRequestHeaders(off,'session'),{'X-OmniRoute-Session-Id':sessionTag('session')});
   assert.deepEqual(buildRequestHeaders(off),{});
   assert.equal(buildRequestHeaders({...off,noLog:true})['x-omniroute-no-log'],'true');assert.equal(a['x-omniroute-no-log'],undefined);
+});
+test('sticky attribution overrides every casing of caller session headers without mutating them',()=>{
+  const original={'x-session-id':'private/parent','X-SESSION-ID':'private/child','x-OMNIROUTE-session-id':'private/parent'};
+  const headers=buildRequestHeaders({...off,stickySessions:true},'private/child',original);
+  const tag=headers['X-OmniRoute-Session-Id'];
+  assert.match(tag,/^omp-[a-f0-9]{32}$/);
+  assert.deepEqual(headers,{'X-OmniRoute-Session-Id':tag,'X-Session-Id':tag});
+  assert.equal(original['x-session-id'],'private/parent');
+  assert.equal(original['X-SESSION-ID'],'private/child');
+});
+test('inspection excludes session identities echoed in gateway metadata',()=>{
+  const observer=createRequestObserver('model',undefined,0,['private/child','private/parent']);
+  observer.response({status:200,headers:{'x-omniroute-decision':'parent=private/parent','x-session-id':'private/child'}});
+  observer.sse('{"id":"request-private/child","model":"served"}');
+  const record=observer.finish({stopReason:'stop',sessionId:'private/child',parentSessionId:'private/parent'},10);
+  assert.equal(record.routingDecision,'parent=[redacted]');
+  assert.equal(record.requestId,'request-[redacted]');
+  assert.equal(record.responseModel,'served');
+  assert.ok(!JSON.stringify(record).includes('private/'));
 });
 test('observer records whitelisted metadata, separates reported from estimated and excludes prompts/headers',()=>{
   const o=createRequestObserver('auto/fast','variable',100);
@@ -46,11 +65,109 @@ test('new response resets retry metadata and unknown cost is not reported as fre
   assert.equal(r.cost.source,'unknown');assert.equal(r.cost.usd,undefined);assert.equal(r.requestId,'attempt2');
   assert.equal(r.gatewayCostHeaderUsd,0);assert.equal(r.observedResponses,2);
 });
+test('exact costs and provider credits survive lower-priority or malformed frames on every chat transport',()=>{
+  for(const [event,frame] of [
+    ['chat.completion.chunk',{usage:{cost_in_usd_ticks:1,cost:9,provider_credits:0.25}}],
+    ['response.completed',{response:{usage:{cost_in_usd_ticks:1,cost:9,provider_credits:0.25}}}],
+    ['message_start',{message:{usage:{cost_in_usd_ticks:1,cost:9,provider_credits:0.25}}}],
+    ['message_delta',{usage:{cost_in_usd_ticks:1,cost:9,provider_credits:0.25}}],
+  ] as const) {
+    const o=createRequestObserver('m','estimated',0);
+    o.response({status:200,headers:{}});
+    o.sse(JSON.stringify(frame),event);
+    for(const data of ['[DONE]','{','null','{"usage":{"cost":1}}','{"usage":{"cost_in_usd_ticks":1e999,"provider_credits":"PRIVATE"}}'])o.sse(data);
+    const record=o.finish({usage:{cost:{total:0.2}}},10);
+    assert.equal(o.reportedCost,1e-10,event);
+    assert.deepEqual(record.cost,{source:'reported',usd:1e-10});
+    assert.equal(record.reportedUsd,1e-10);
+    assert.equal(record.reportedCostSource,'usage.cost_in_usd_ticks');
+    assert.equal(record.providerCredits,0.25);
+    assert.equal(record.estimatedUsd,0.2);
+    assert.equal(record.ompTotalUsd,0.2);
+    assert.ok(!JSON.stringify(record).includes('PRIVATE'));
+    o.sse('{"usage":{"cost_in_usd_ticks":0,"provider_credits":0}}');
+    assert.equal(o.reportedCost,0);
+    assert.equal(o.finish({},10).providerCredits,0);
+  }
+});
+test('credits alone never become dollars; invalid or missing credits are not recorded as zero',()=>{
+  const o=createRequestObserver('m','variable',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"provider_credits":1.5}}');
+  const credits=o.finish({usage:{cost:{total:0}}},10);
+  assert.equal(credits.providerCredits,1.5);
+  assert.deepEqual(credits.cost,{source:'unknown'});
+  assert.equal(credits.estimatedUsd,undefined);
+  assert.equal(credits.reportedUsd,undefined);
+  assert.equal(credits.reportedCostSource,undefined);
+  o.response({status:200,headers:{}});
+  for(const value of [undefined,null,-1,'0',false,{},['PRIVATE']]) {
+    o.sse(JSON.stringify({usage:{provider_credits:value,cost_in_usd_ticks:'0',cost:0.125}}));
+    const r=o.finish({},10);
+    assert.equal(r.providerCredits,undefined);
+    assert.equal(r.reportedUsd,0.125);
+    assert.equal(r.reportedCostSource,'usage.cost');
+  }
+});
+test('an explicit cache hit with zero incremental cost overrides replayed usage without billing savings',()=>{
+  for(const hit of [{'X-OmniRoute-Cache-Hit':'true'},{'X-OmniRoute-Cache':'HIT'}]) {
+    const o=createRequestObserver('m','estimated',0);
+    o.response({status:200,headers:{...hit,'X-OmniRoute-Response-Cost':'0.0000000000','X-OmniRoute-Cost-Saved':'0.1234567890'}});
+    o.sse('{"usage":{"cost":0.4,"cost_in_usd_ticks":1234567890}}');
+    assert.equal(o.reportedCost,0);
+    const r=o.finish({usage:{totalTokens:125,cost:{total:0.8}}},10);
+    assert.equal(r.cacheHit,true);
+    assert.equal(r.gatewayCostHeaderUsd,0);
+    assert.equal(r.costSavedUsd,0.123456789);
+    assert.equal(r.tokens?.total,125);
+    assert.equal(r.estimatedUsd,0.8);
+    assert.equal(r.reportedUsd,0);
+    assert.equal(r.reportedCostSource,'cache-hit');
+    assert.deepEqual(r.cost,{source:'reported',usd:0});
+  }
+});
+test('neither a MISS nor an incomplete or invalid cache signal can zero a bill',()=>{
+  for(const headers of [
+    {'x-omniroute-cache':'MISS','x-omniroute-response-cost':'0'},
+    {'x-omniroute-cache-hit':'false','x-omniroute-response-cost':'0.0000000000'},
+    {'x-omniroute-cache':'HIT'},
+    {'x-omniroute-cache':'HIT','x-omniroute-response-cost':'0.4'},
+    {'x-omniroute-cache':'HIT','x-omniroute-response-cost':'0 USD'},
+    {'x-omniroute-cache':'HIT','x-omniroute-response-cost':`0.${'0'.repeat(325)}1`},
+  ]) {
+    const o=createRequestObserver('m','estimated',0);
+    o.response({status:200,headers:{...headers,'x-omniroute-cost-saved':'-1'}});
+    const r=o.finish({usage:{cost:{total:0.25}}},10);
+    assert.deepEqual(r.cost,{source:'estimated',usd:0.25});
+    assert.equal(r.costSavedUsd,undefined);
+    assert.equal(r.reportedUsd,undefined);
+    o.sse('{"usage":{"cost":0.125}}');
+    assert.equal(o.reportedCost,0.125);
+  }
+});
+test('discarded cache-hit billing and credits cannot leak into the delivered attempt',()=>{
+  const o=createRequestObserver('m','estimated',0);
+  o.response({status:200,headers:{'x-omniroute-cache-hit':'true','x-omniroute-response-cost':'0','x-omniroute-cost-saved':'0.75'}});
+  o.sse('{"usage":{"cost_in_usd_ticks":10,"provider_credits":4}}');
+  o.discarded({usage:{totalTokens:12}},'empty-completion');
+  assert.equal(o.reportedCost,undefined);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"cost":0.02}}');
+  const r=o.finish({usage:{cost:{total:0.02}}},10,0.4);
+  assert.equal(r.discardedAttempts?.reportedUsd,0);
+  assert.equal(r.providerCredits,undefined);
+  assert.equal(r.costSavedUsd,undefined);
+  assert.equal(r.estimatedUsd,0.4);
+  assert.equal(r.reportedUsd,0.02);
+  assert.equal(r.ompTotalUsd,0.02);
+  assert.equal(r.reportedCostSource,'usage.cost');
+});
 test('forwarded anthropic rate-limit headers are captured redacted and others ignored',()=>{
   const o=createRequestObserver('model','unknown',0,['sk-secretkey']);
-  o.response({status:200,headers:{'anthropic-ratelimit-requests-remaining':'9','anthropic-ratelimit-tokens-remaining':'5000, sk-secretkey','anthropic-organization-id':'org','x-ratelimit-other':'1'}});
+  o.response({status:200,headers:{'anthropic-ratelimit-requests-remaining':'9','anthropic-ratelimit-tokens-remaining':'5000, sk-secretkey',
+    'anthropic-ratelimit-unified-5h-utilization':'0.25','anthropic-ratelimit-sk-secretkey':'PRIVATE','anthropic-organization-id':'org','x-ratelimit-other':'1'}});
   const r=o.finish({},10);
-  assert.deepEqual(r.rateLimits,{'anthropic-ratelimit-requests-remaining':'9','anthropic-ratelimit-tokens-remaining':'5000, [redacted]'});
+  assert.deepEqual(r.rateLimits,{'anthropic-ratelimit-requests-remaining':'9','anthropic-ratelimit-tokens-remaining':'5000, [redacted]','anthropic-ratelimit-unified-5h-utilization':'0.25'});
   assert.ok(!('anthropic-organization-id' in (r.rateLimits??{})));
   const r2=createRequestObserver('model','unknown',0).finish({},10);
   assert.equal(r2.rateLimits,undefined);
@@ -89,6 +206,79 @@ test('the gateway keepalive chunk never names the response model or request',()=
   o.sse('{"id":"real-1","model":"served-model","choices":[]}');
   const r=o.finish({stopReason:'stop',usage:{}},1);
   assert.deepEqual([r.responseModel,r.requestId],['served-model','real-1']);
+});
+test('synthetic Responses progress cannot claim the answering model before real events',()=>{
+  for(const id of ['resp_keepalive_omniroute','resp_keepalive_omniroute_abcdef-123']) {
+    const o=createRequestObserver('requested',undefined,0);
+    const response={id,status:'in_progress',model:'keepalive',output:[]};
+    o.sse(JSON.stringify({type:'response.in_progress',response}));
+    o.sse(JSON.stringify({response}),'response.in_progress');
+    assert.equal(o.finish({},1).responseModel,undefined);
+    o.sse('{"type":"response.created","response":{"id":"resp_1","model":"actual"}}');
+    assert.equal(o.finish({},2).responseModel,'actual');
+  }
+  const real=createRequestObserver('requested',undefined,0);
+  real.sse('{"type":"response.in_progress","response":{"id":"resp_keepalive_omniroute2","model":"actual"}}');
+  assert.equal(real.finish({},1).responseModel,'actual');
+});
+test('TTFT starts at the first nonempty output delta, never at headers, empty deltas or SSE heartbeats',()=>{
+  const o=createRequestObserver('m',undefined,100);
+  o.response({status:200,headers:{}});
+  o.sse('{"id":"chatcmpl-keepalive","choices":[]}');
+  for(const value of ['',null,0,[],{text:'PRIVATE'}])o.delta(value,105);
+  assert.equal(o.finish({},110).ttftMs,undefined);
+  o.delta('PRIVATE REPLY',125);o.delta('later',150);
+  const record=o.finish({stopReason:'stop',ttft:2},170);
+  assert.equal(record.ttftMs,25);assert.equal(record.elapsedMs,70);
+  assert.ok(!JSON.stringify(record).includes('PRIVATE'));
+  const fallback=createRequestObserver('m',undefined,100);
+  for(const ttft of [0,12.5])assert.equal(fallback.finish({ttft},120).ttftMs,ttft);
+  for(const ttft of [-1,'12',NaN,Infinity,null,false,{}])assert.equal(fallback.finish({ttft},120).ttftMs,undefined);
+});
+test('a discarded 200 leaves no served metadata when the retry fails before its response hook',()=>{
+  const o=createRequestObserver('m','variable',0);
+  o.payload({service_tier:'priority'});
+  o.response({status:200,headers:{'x-omniroute-request-id':'old-id','x-omniroute-model':'old-model','x-omniroute-cache':'MISS'}});
+  o.sse('{"model":"old-model","service_tier":"flex","usage":{"cost":0.001}}');
+  o.delta('discarded',5);
+  // OMP announces the wait first and only then journals the billed discard.
+  o.retry({attempt:1,reason:'empty completion',delayMs:100});
+  o.discarded({usage:{totalTokens:5}},'empty-completion');
+  const record=o.finish({stopReason:'error',errorMessage:'PRIVATE'},120);
+  assert.deepEqual(record.retries,{count:1,reasons:{'empty-completion':1},delayMs:100});
+  assert.equal(record.discardedAttempts?.reportedUsd,0.001);
+  assert.equal(record.observedResponses,1);assert.equal(record.status,undefined);
+  assert.equal(record.requestedTier,'priority');assert.equal(record.servedTier,'unknown');
+  assert.equal(record.requestId,undefined);assert.equal(record.responseModel,undefined);assert.equal(record.servedModel,undefined);
+  assert.equal(record.cacheHit,undefined);assert.equal(record.reportedUsd,undefined);assert.equal(record.ttftMs,undefined);
+  assert.equal(o.finish({stopReason:'error',errorStatus:400},120).status,400);
+  assert.ok(!JSON.stringify(record).includes('PRIVATE'));
+});
+test('a replay without a billed discard retires the previous response as the next payload goes out',()=>{
+  const o=createRequestObserver('m',undefined,0);
+  o.response({status:200,headers:{'x-omniroute-request-id':'retired'}});
+  o.sse('{"service_tier":"flex","model":"retired"}');
+  o.retry({reason:'rate limited',delayMs:0});
+  o.payload({service_tier:'priority'});
+  const record=o.finish({stopReason:'error'},100);
+  assert.equal(record.status,undefined);assert.equal(record.requestId,undefined);assert.equal(record.responseModel,undefined);
+  assert.equal(record.requestedTier,'priority');assert.equal(record.servedTier,'unknown');
+  assert.deepEqual(record.retries,{count:1,delayMs:0,reasons:{'rate-limit':1}});
+  assert.equal(record.discardedAttempts,undefined);
+});
+test('retry metadata uses bounded reason buckets and ignores malformed status and delay values',()=>{
+  const o=createRequestObserver('m',undefined,0);
+  o.retry({status:429,reason:'PRIVATE upstream text',delayMs:5});
+  o.retry({status:503,delayMs:10});
+  o.retry({reason:'Network timeout for PRIVATE',delayMs:2.5});
+  o.retry({reason:'fetch failed: PRIVATE',delayMs:-1});
+  o.retry({status:'500',reason:'PRIVATE',delayMs:Infinity});
+  o.retry({status:999,reason:{text:'PRIVATE'},delayMs:'PRIVATE'});
+  o.retry({status:500.5,reason:'__proto__',delayMs:NaN});
+  o.discarded({usage:{totalTokens:1}},'provider-error');
+  const record=o.finish({stopReason:'error',errorStatus:'PRIVATE',providerRetries:[{reason:'PRIVATE'}]},100);
+  assert.deepEqual(record.retries,{count:7,delayMs:17.5,reasons:{'http-429':1,'http-503':1,timeout:1,network:1,other:3}});
+  assert.equal(record.status,undefined);assert.ok(!JSON.stringify(record).includes('PRIVATE'));
 });
 test('requested and served tiers are distinct observations from the sent payload and the stream',()=>{
   const o=createRequestObserver('cx/gpt','variable',0);

@@ -1,17 +1,18 @@
-import { mkdtemp, rm, mkdir, copyFile, cp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, copyFile, cp, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { RpcClient } from '@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client';
-import { testEnvironment } from './run-bun.ts';
-const externalCli=process.env.OMNIROUTE_SMOKE_CLI;
-const cliCommand=externalCli?[Bun.which(externalCli)??resolve(externalCli)]:[process.execPath,'--no-env-file',resolve('node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js')];
+import { smokeCliPath, testEnvironment } from './run-bun.ts';
+const externalCli=smokeCliPath();
+const cliCommand=externalCli===undefined?[process.execPath,'--no-env-file',resolve('node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js')]:[await realpath(externalCli)];
 const root=await mkdtemp(join(tmpdir(),'omp-omniroute-smoke-'));
 const calls:string[]=[];const requestHeaders:Headers[]=[];let failModels=false;
 const codexId='cx/gpt-6.1-sol';
 const codexRequests:{model:unknown;tier:unknown;tag:string|null}[]=[];
 const fixturePath=join(root,'tool-fixture.txt');const marker='OMNIROUTE_TOOL_FIXTURE_7b42';
-let toolScenario:{requests:number;followUp:boolean;failure?:unknown}|undefined;
+const searchQuery='loopback catalog fixture';const searchMarker='OMNIROUTE_SEARCH_FIXTURE_9a37';
+let toolScenario:{name:'read'|'web_search';requests:number;followUp:boolean;failure?:unknown}|undefined;
 // Native-protocol rows: Responses is selected by api_format:'responses' or supported_endpoints without 'chat';
 // Messages only for verified Claude ownership. IDs are preserved verbatim on the wire, prefix included.
 // codex/ and gh/ cover the canonical and alias Responses prefixes; cx/ stays the chat-completions tier row.
@@ -51,6 +52,17 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
     if(toolScenario)toolScenario.failure=new Error('Missing fixture bearer');
     return new Response('Unauthorized',{status:401});
   }
+  if(pathname==='/v1/systemone/models' && request.method==='GET' && !request.headers.has('x-api-key')){
+    return Response.json({object:'list',data:[
+      {id:'openai/gpt-6-luna',object:'model',owned_by:'openai',type:'decisions',api_format:'decisions',supported_endpoints:['decisions'],capabilities:{decision:true},pricing:null},
+      {id:'typesafe/jev-latest',object:'model',owned_by:'typesafe',type:'decisions',api_format:'systemone'},
+    ]},{headers:{'X-OmniRoute-Catalog-Status':'complete'}});
+  }
+  if(pathname==='/v1/search' && request.method==='POST' && toolScenario?.name==='web_search'){
+    const body=record(await request.json());
+    if(body.query!==searchQuery)return new Response('Unexpected search query',{status:400});
+    return Response.json({provider:'brave-search',results:[{title:searchMarker,url:'https://example.test/result',snippet:'Fixture snippet'}],usage:{queries_used:1}});
+  }
   if(path==='/models' && failModels)return new Response('Fixture outage',{status:503});
   if(path==='/models')return Response.json({data:[
     {id:'fixture-chat',type:'chat',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true},pricing:{input:1,output:2}},
@@ -73,27 +85,30 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
     try{
       assert.equal(request.method,'POST');
       const body=record(await request.json());assert.equal(body.model,'fixture-chat');
-      assert.deepEqual(records(body.tools).map(tool=>record(tool.function).name).filter(name=>name!=='report_issue'),['read']);
+      const {name}=toolScenario;const callId=`call_${name}_1`;
+      const input=name==='read'?{path:fixturePath}:{query:searchQuery};
+      assert.deepEqual(records(body.tools).map(tool=>record(tool.function).name).filter(tool=>tool!=='report_issue'),[name]);
       toolScenario.requests++;
       const messages=records(body.messages);const results=messages.filter(message=>message.role==='tool');
       if(toolScenario.requests===1){
         assert.equal(results.length,0);
-        const args=JSON.stringify({path:fixturePath});const split=Math.floor(args.length/2);
+        const args=JSON.stringify(input);const split=Math.floor(args.length/2);
         return new Response(
-          frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,id:'call_read_1',type:'function',function:{name:'read',arguments:args.slice(0,split)}}]},finish_reason:null}]})+
+          frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,id:callId,type:'function',function:{name,arguments:args.slice(0,split)}}]},finish_reason:null}]})+
           frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{tool_calls:[{index:0,function:{arguments:args.slice(split)}}]},finish_reason:null}]})+
           frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'tool_calls'}]})+'data: [DONE]\n\n',
           {headers:{'content-type':'text/event-stream'}});
       }
       assert.equal(toolScenario.requests,2,'Unexpected extra chat request');
-      assert.equal(results.length,1);assert.equal(results[0].tool_call_id,'call_read_1');
-      assert.ok(JSON.stringify(results[0].content).includes(marker),'Read tool did not return the file marker');
+      assert.equal(results.length,1);assert.equal(results[0].tool_call_id,callId);
+      assert.ok(JSON.stringify(results[0].content).includes(name==='read'?marker:searchMarker),`${name} did not return the fixture marker`);
       const toolCalls=messages.flatMap(message=>message.tool_calls===undefined?[]:records(message.tool_calls));
-      assert.equal(toolCalls.length,1);const call=record(toolCalls[0].function);assert.equal(call.name,'read');
-      assert.equal(typeof call.arguments,'string');assert.deepEqual(JSON.parse(String(call.arguments)),{path:fixturePath});
+      assert.equal(toolCalls.length,1);const call=record(toolCalls[0].function);assert.equal(call.name,name);
+      assert.equal(typeof call.arguments,'string');assert.deepEqual(JSON.parse(String(call.arguments)),input);
       toolScenario.followUp=true;
+      const content=name==='read'?'File contents verified.':'Search results verified.';
       return new Response(
-        frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:'File contents verified.'},finish_reason:null}]})+
+        frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content},finish_reason:null}]})+
         frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'stop'}]})+
         frame({id:'tool-final',object:'chat.completion.chunk',choices:[],usage:{prompt_tokens:100,completion_tokens:10,total_tokens:110,cost:0.0123}})+'data: [DONE]\n\n',
         {headers:{'content-type':'text/event-stream'}});
@@ -181,18 +196,31 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
     }catch(error){nativeFailure=error;return new Response('Invalid native scenario request',{status:400});}
   }
 }});
-const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`http://127.0.0.1:${server.port}/v1`)=>({...cliEnv,
+const cliEnvironment=(reported:boolean,extra:NodeJS.ProcessEnv={},baseUrl=`http://127.0.0.1:${server.port}/v1`)=>({...cliEnv,
   OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extra,
 });
-async function run(args:string[], reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string) {
-  const proc=Bun.spawn([...cliCommand,...args],{cwd:root,env:cliEnvironment(reported,extraEnv,baseUrl),stdout:'pipe',stderr:'pipe',timeout:45000});
+async function run(args:string[], reported:boolean,extraEnv:NodeJS.ProcessEnv={},baseUrl?:string) {
+  const env=cliEnvironment(reported,extraEnv,baseUrl);
+  const proc=Bun.spawn([...cliCommand,...args],{cwd:env.HOME,env,stdout:'pipe',stderr:'pipe',timeout:45000});
   const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);
   if(nativeFailure)throw nativeFailure;
+  // `omp models` can report loader errors on stderr and still exit 0 with an empty catalog.
+  if(args[0]==='models'&&stderr.includes('Failed to load extension:')){
+    if(/Failed to load extension:[^\r\n]*Cannot find package\b/i.test(stderr)){
+      assert.fail('OmniRoute model discovery: Failed to load extension: Cannot find package. Check runtime imports in the isolated OMP profile.');
+    }
+    assert.fail('OmniRoute model discovery: Failed to load extension. Check the extension entry point and its compatibility with the selected OMP CLI.');
+  }
   assert.equal(code,0,stderr+'\n'+stdout);return stdout;
 }
 let cliEnv:NodeJS.ProcessEnv;
 try {
   cliEnv=await testEnvironment(root);
+  if(externalCli!==undefined){
+    const version=(await run(['--version'],false)).trim();
+    assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+    console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version}));
+  }
   const extensionDir=join(root,'agent','extensions','omniroute');await mkdir(extensionDir,{recursive:true});
   if(process.argv[2]){
     const unpack=Bun.spawn(['tar','-xzf',resolve(process.argv[2]),'-C',extensionDir,'--strip-components=1'],{env:cliEnv,stdout:'pipe',stderr:'pipe',timeout:10000});
@@ -211,6 +239,8 @@ try {
     {id:responsesAliasId,kind:'chat'},
   ]);
   console.log('Automatic directory discovery in a fresh profile:',JSON.stringify(discovered));
+  const judgeArgs=['models','find','omniroute','--kind','judge','--json'];
+  assert.deepEqual(record(JSON.parse(await run(judgeArgs,false))).models,[],'Judgment providers must be opt-in');
   const usage=record(JSON.parse(await run(['usage','--provider','omniroute','--json'],false)));
   const reports=records(usage.reports);assert.equal(reports.length,1);
   const personal=records(reports[0].limits).find(limit=>limit.id==='personal:daily');
@@ -228,7 +258,7 @@ try {
     assert.ok(response.includes('OmniRoute smoke passed.'),response);
     if(reported)assert.ok(response.includes('0.0123'),response);
     console.log(`CLI chat mode reported-cost=${reported}: passed`);
-    toolScenario={requests:0,followUp:false};
+    toolScenario={name:'read',requests:0,followUp:false};
     const toolResponse=await run(['--no-extensions','-e',extension,'--tools','read','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Read the fixture file and confirm its contents.'],reported);
     assert.equal(toolScenario.failure,undefined);assert.equal(toolScenario.requests,2);assert.equal(toolScenario.followUp,true);
     assert.ok(toolResponse.includes('File contents verified.'),toolResponse);
@@ -268,10 +298,12 @@ try {
   const overridden=JSON.parse(await run(['models','omniroute','--kind','all','--json','--no-extensions','-e',extension],true));
   assert.equal(overridden.models.find((m:any)=>m.id==='fixture-chat').contextWindow,16384);
   console.log('Actual CLI request controls and persisted override mapping: passed');
-  const chatArgs=['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title'];
+  const headlessArgs=['--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title'];
+  const chatArgs=['--no-extensions','-e',extension,'--tools=',...headlessArgs];
   const rpc=new RpcClient({args:chatArgs,model:`omniroute/${codexId}`,command:cliCommand,cwd:root,env:cliEnvironment(true)});
   try {
     await rpc.start();
+    assert.ok(!(await rpc.getAvailableCommands()).some(command=>command.name==='omniroute-video'),'Video command must be opt-in');
     assert.deepEqual(await rpc.setFastMode(true),{enabled:true,active:true});
     const fast=await rpc.promptAndWait('Run on the fast tier.',undefined,5000);
     assert.ok(JSON.stringify(fast).includes('0.0123'),'Reported cost missing on Fast turn');
@@ -293,5 +325,32 @@ try {
   assert.ok(cached.includes('OmniRoute smoke passed.'));assert.ok(!cached.includes('0.0123'));
   console.log('Cached catalog fallback after disabling reported-cost mode: passed');
   assert.ok(calls.includes('/v1/models'));assert.ok(calls.includes('/v1/chat/completions'));assert.ok(calls.includes('/v1/responses'));assert.ok(calls.includes('/v1/messages'));
-  console.log('CLI smoke test passed: automatic/explicit loading, three model kinds, chat, native Responses/Messages read-tool round trips, controls, reported cost and cached fallback.');
+  assert.ok(!calls.includes('/v1/systemone/models') && !calls.includes('/v1/search'),'Disabled options must not contact specialty endpoints');
+
+  // A fresh profile keeps the default catalog and persisted overrides out of opt-in discovery.
+  failModels=false;
+  const optRoot=join(root,'opt-in');
+  const optEnv={...await testEnvironment(optRoot),OMNIROUTE_JUDGMENTS:'true',OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_VIDEO:'true'};
+  await cp(extensionDir,join(optRoot,'agent','extensions','omniroute'),{recursive:true});
+  const judges=records(record(JSON.parse(await run(judgeArgs,false,optEnv))).models);
+  assert.deepEqual(judges.map(({provider,id,kind,selector})=>({provider,id,kind,selector})),[
+    {provider:'omniroute-decisions',id:'openai/gpt-6-luna',kind:'judge',selector:'omniroute-decisions/openai/gpt-6-luna'},
+    {provider:'omniroute-systemone',id:'typesafe/jev-latest',kind:'judge',selector:'omniroute-systemone/typesafe/jev-latest'},
+  ]);
+  assert.ok(calls.includes('/v1/systemone/models'));
+  // Pin the web role to the loopback chat provider; never try a public fallback engine.
+  const searchConfig=join(optRoot,'search.yml');
+  await writeFile(searchConfig,JSON.stringify({modelRoles:{web:'omniroute/fixture-chat'},retry:{fallbackChains:{web:[]}}}));
+  const optRpc=new RpcClient({args:[...headlessArgs,'--offline','--config',searchConfig,'--tools','web_search'],
+    model:'omniroute/fixture-chat',command:cliCommand,cwd:optRoot,env:cliEnvironment(false,optEnv)});
+  try {
+    await optRpc.start();
+    assert.ok((await optRpc.getAvailableCommands()).some(command=>command.name==='omniroute-video' && command.source==='extension'));
+    toolScenario={name:'web_search',requests:0,followUp:false};
+    const search=await optRpc.promptAndWait('Search for the loopback fixture.',undefined,10000);
+    assert.equal(toolScenario.failure,undefined);assert.equal(toolScenario.requests,2);assert.equal(toolScenario.followUp,true);
+    assert.equal(calls.filter(path=>path==='/v1/search').length,1);
+    assert.ok(JSON.stringify(search).includes('Search results verified.'));
+  } finally {toolScenario=undefined;await optRpc.stop();}
+  console.log('CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search and video command.');
 } finally {server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}

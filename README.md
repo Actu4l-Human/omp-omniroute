@@ -1,8 +1,8 @@
 # OmniRoute for OMP
 
-Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies authenticated model discovery, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
+Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Exact development pins record the validated snapshot (currently 19.4.5), not a frozen compatibility baseline. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Both development SDKs are pinned to **19.5.1**; this is not a new minimum host version. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
 Package version: **1.8.1**. <!-- x-release-please-version -->
 
@@ -44,7 +44,7 @@ $env:OMNIROUTE_API_KEY = Read-Host 'OmniRoute API key' -MaskInput
 omp models omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/omp-omniroute/index.ts"
 ```
 
-These prompts keep the key out of shell history, but OMP still receives it in its process environment. Use your secret manager for persistence. The extension does not source dotenv files itself; OMP can load the active profile's `agent/.env`, but an existing nonempty process variable takes precedence. [.env.example](.env.example) is not loaded automatically. See [profile environment precedence](docs/configuration.md#environment). An absent or invalid key disables provider registration.
+These prompts keep the key out of shell history, but OMP still receives it in its process environment. Use your secret manager for persistence. The extension does not source dotenv files itself; OMP can load the active profile's `agent/.env`, but an existing nonempty process variable takes precedence. [.env.example](.env.example) is not loaded automatically. See [profile environment precedence](docs/configuration.md#environment). A missing or locally malformed key disables provider registration.
 
 ### Automatic loading
 
@@ -73,13 +73,40 @@ In the session:
 /omniroute-refresh
 ```
 
-Doctor validates local overrides and performs authenticated **GETs only**, reporting exact-ID health coverage, unmatched override keys, and agent-session attribution availability. Missing observations do not mean unhealthy models; a missing deployment-version header is informational. `/omniroute-status` separates catalog freshness from selected-model update failures and summarizes skipped models, fallback limits, and unmatched overrides. A model disappearing from the catalog warns without automatically switching your selection. Use `/omniroute-model` with a gateway ID or copied selector to inspect mapping; Tab completes IDs and request controls. `/omniroute-usage` requires the key's optional `allowUsageCommand` permission; `/omniroute-sessions` additionally requires the key's `self:usage` scope on OmniRoute 3.8.54+. None of these checks proves inference availability.
+**A public catalog can list models without verifying your key.** `/omniroute-doctor` validates overrides and uses **GETs only** to check the catalog, model health, sessions, spend, legacy usage and self-service status. It reports identity separately from catalog access. None of these checks tests inference.
+
+`/omniroute-status` distinguishes the last doctor permission checks from catalog freshness, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. A missing model warns without switching your selection. Use `/omniroute-model <ID or selector>` for mapping, retry timing and observations about whether the route honored thinking off. Missing observations are not failures. Tab completes model IDs and request controls.
+
+### Optional judgments, web search and video
+
+All three are **off by default**. Set only the environment variables you need before starting OMP. On OMP 19.5.1, use `/model` → **Roles** for the first two:
+
+| Enable | Use |
+| --- | --- |
+| `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to a model from `omniroute-systemone` or `omniroute-decisions`. These providers discover `GET /v1/systemone/models` separately from chat so the same gateway ID can serve both roles. |
+| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model. OMP's `web_search` tool can then use the provider's `webSearch` hook for `POST /v1/search`. The gateway chooses the search backend. |
+| `OMNIROUTE_VIDEO=true` | Run `/omniroute-video generate <model-id> <filename.mp4> <prompt>` or use the optional Fal `queue` and `poll` commands. Use a new `.mp4` or `.webm` filename in the working directory. |
+
+Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
+
+### Inspect requests and spending
+
+| Command | Scope |
+| --- | --- |
+| `/omniroute-last` | Latest inspected chat request in this OMP session, including available timing, retries and cost savings |
+| `/omniroute-requests [last N\|failed\|current]` | In-memory history shared by sessions using this registry; newest 10 by default, up to 50. Use `current` to restrict it to this conversation |
+| `/omniroute-usage` | Key usage and quotas from independently permitted legacy (`allowUsageCommand`) and self-service (`self:usage`) reports |
+| `/omniroute-sessions [id\|current]` | Gateway sessions for this key, or one session's details. See [filters and pagination](docs/configuration.md#gateway-sessions-and-scoped-spend) |
+| `/omniroute-spend [1d\|7d\|30d\|90d]` | Key-wide spend (default `30d`); requires `self:usage` and `QUOTA_SELF_PANEL` |
+| `/omniroute-spend session` or `/omniroute-spend project [name]` | Session-based reports (`self:usage`); no key-wide fallback when the exact scope cannot be established |
+
+Inspection is on by default. It records metadata, not prompts or replies. Request IDs, model names and opaque session tags can still link activity across requests. `/omniroute-controls inspect off` stops future inspection; `private on` alone does not. See [retention and privacy limits](docs/configuration.md#inspector-alerts-and-request-controls).
 
 ## Self-hosted gateway requirements
 
 - Expose the API to the OMP machine, not just a container-internal hostname. Forward Bearer `Authorization` and streaming SSE without redirecting to dashboard login.
 - Forward `/v1/*` for catalog, health, and supported inference routes. With a proxy prefix, preserve that prefix consistently.
-- Optional usage is a **sibling route**: `/api/usage/om-usage?format=json`. Forward it separately from `/v1/*`, under the same prefix if configured. The extension does not change proxy rules or server permissions.
+- Optional self-service reports use `/v1/me/*`. Legacy usage is a **sibling route**: `/api/usage/om-usage?format=json`. Forward it separately from `/v1/*`, under the same prefix if configured. The extension does not change proxy rules or server permissions.
 - Restart OMP after URL/key changes, then confirm a successful `/omniroute-refresh`. Cached catalogs can retain previous configuration during discovery outages.
 
 ## Reference
@@ -88,7 +115,7 @@ Doctor validates local overrides and performs authenticated **GETs only**, repor
 - [Compatibility findings, immutable sources, and observed verification](docs/compatibility.md)
 - [Development layout and test commands](docs/development.md)
 
-Real CLI tool execution and SDK embedding/image/speech/transcription/rerank transports pass against isolated fixtures. Live checks cover authentication, catalog, health, and usage normalization only; live inference, billing, and native usage UI rendering remain unverified.
+The CLI and SDK checks use isolated fixtures. A separate [OMP 19.4.4 live check](docs/compatibility.md#omp-1944-and-omniroute-3855-development-compatibility-2026-12-05) included chat and a `read` tool round trip. It does not verify a live gateway on **19.5.1**. Live specialty inference, settled billing, and native usage UI rendering remain unverified.
 
 ## License and contributions
 

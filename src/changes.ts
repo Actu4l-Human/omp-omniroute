@@ -9,9 +9,9 @@ export interface CatalogDiff {
 const sorted=(values:readonly string[]|undefined)=>[...(values??[])].sort();
 function signature(model:OmniRouteModel,meta:ModelMetadata|undefined):Record<ChangeCategory,unknown> {
   return {
-    rates:[model.cost?.input,model.cost?.output,model.cost?.cacheRead,model.cost?.cacheWrite,meta?.pricingStatus,sorted(meta?.missingPriceFields)],
-    capabilities:[model.reasoning,model.supportsTools,meta?.tools,sorted(model.input),model.thinking?.mode,sorted(model.thinking?.efforts),model.compat && 'supportsReasoningEffort' in model.compat ? model.compat.supportsReasoningEffort : undefined,model.compat && 'reasoningDisableMode' in model.compat ? model.compat.reasoningDisableMode : undefined],
-    limits:[model.contextWindow,model.maxTokens],
+    rates:[model.cost,meta?.pricingStatus,meta?.creditMetered,sorted(meta?.missingPriceFields)],
+    capabilities:[model.reasoning,model.supportsTools,meta?.tools,sorted(model.input),sorted(model.speechFormats),model.thinking?.mode,sorted(model.thinking?.efforts),model.compat && 'supportsReasoningEffort' in model.compat ? model.compat.supportsReasoningEffort : undefined,model.compat && 'reasoningDisableMode' in model.compat ? model.compat.reasoningDisableMode : undefined],
+    limits:[model.contextWindow,model.maxTokens,meta?.limits?.contextLength,meta?.limits?.maxInputTokens,meta?.limits?.maxOutputTokens],
     transport:[model.kind,model.api==='omniroute-chat'?'openai-completions':model.api],
   };
 }
