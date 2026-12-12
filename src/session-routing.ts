@@ -1,0 +1,128 @@
+import type {Model,StreamOptions} from '@oh-my-pi/pi-ai';
+import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {PROVIDER} from './catalog.ts';
+import type {RequestInspection} from './history.ts';
+
+export type NativeHook=NonNullable<ProviderConfig['stream']>;
+export type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
+export interface Session {
+  id:string;
+  wireId?:string;
+  synthetic:boolean;
+  agent:ExtensionContext['agent']['kind'];
+  selected?:()=>Model|undefined;
+  inspection:RequestInspection;
+  stream?:ChatStream;
+}
+
+type Registry=ExtensionContext['modelRegistry'];
+const active=new Set<WeakRef<SessionRoutes>>();
+const known=new WeakSet<object>();
+
+export function* activeRoutes() {
+  for(const ref of active) {
+    const routes=ref.deref();
+    if(routes)yield routes;
+    else active.delete(ref);
+  }
+}
+
+// OMP resolves authorization by shallow-copying the row before dispatch. Its
+// identity and cost objects still identify that registry's model snapshot.
+function sameRow(row:Model|undefined,model:Model):boolean {
+  return !!row && row.provider===PROVIDER && row.id===model.id &&
+    (row===model || !!row.identity && row.identity===model.identity || row.cost===model.cost);
+}
+function recognized(keys:WeakSet<object>,model:Model):boolean {
+  return keys.has(model) || keys.has(model.identity) || keys.has(model.cost);
+}
+
+export class SessionRoutes {
+  readonly sessions=new Set<Session>();
+  readonly #models=new WeakSet<object>();
+  readonly #ref=new WeakRef(this);
+  #registry?:Registry;
+
+  attach(registry:Registry,session:Session):void {
+    this.#registry=registry;
+    this.sessions.add(session);
+    if(session.stream)active.add(this.#ref);
+  }
+  detach(session:Session):void {
+    this.sessions.delete(session);
+    if(!this.sessions.size) {
+      active.delete(this.#ref);
+      this.#registry=undefined;
+    }
+  }
+  hasChat(predicate:(model:Model|undefined)=>boolean):boolean {
+    if(this.#registry?.getProviderModels(PROVIDER).some(predicate))return true;
+    for(const session of this.sessions)if(predicate(session.selected?.()))return true;
+    return false;
+  }
+  remember(model:Model):void {
+    this.#models.add(model).add(model.cost);
+    known.add(model).add(model.cost);
+    if(model.identity) {
+      this.#models.add(model.identity);
+      known.add(model.identity);
+    }
+  }
+  owns(model:Model):boolean {
+    if(recognized(this.#models,model))return true;
+    // Picker-only discovery need not pass through the extension's syncModels.
+    if(sameRow(this.#registry?.find(PROVIDER,model.id),model))return true;
+    for(const session of this.sessions)if(sameRow(session.selected?.(),model))return true;
+    return false;
+  }
+  wireId(session:Session):string|undefined {
+    const id=session.wireId;
+    if(!id || !this.sessions.has(session))return undefined;
+    for(const other of this.sessions)if(other!==session && matches(other,id))return undefined;
+    return id;
+  }
+}
+
+function matches(session:Session,id:string):boolean {
+  return session.wireId===id || session.id===id;
+}
+function refuse():never {
+  throw new Error('OmniRoute cannot safely identify the request session; refusing dispatch.');
+}
+
+export function routeSession(model:Model,options:Pick<StreamOptions,'sessionId'|'parentSessionId'>|undefined,cli?:Session):Session {
+  const id=options?.sessionId,parent=options?.parentSessionId;
+  const marker=id?.indexOf(':side:')??-1;
+  const primary=marker<0?id:id?.slice(0,marker);
+  const candidates:Session[]=[];
+  let owned=false,identified=false;
+  for(const routes of activeRoutes()) {
+    const owns=routes.owns(model);
+    if(owns && !owned){candidates.length=0;owned=true;}
+    for(const session of routes.sessions) {
+      if(primary && matches(session,primary))identified=true;
+      if(owns===owned)candidates.push(session);
+    }
+  }
+  if(!owned && recognized(known,model))return refuse(); // Retired registry.
+  if(!candidates.length)return cli??refuse();
+  const direct=primary?candidates.filter(session=>matches(session,primary)):[];
+  if(identified && !direct.length)return refuse(); // Registry and session disagree.
+  let targets=direct;
+  if(!targets.length && parent)targets=candidates.filter(session=>matches(session,parent));
+  if(!targets.length) {
+    if(marker>=0 || parent || !owned)return refuse();
+    targets=candidates;
+    // /fresh and /clear issue a new UUIDv7 without changing the transcript.
+    // An unparented foreground rotation must not land in a task child.
+    if(targets.length>1 && id && /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(id)) {
+      targets=targets.filter(session=>session.agent==='main');
+    }
+    if(targets.length>1)targets=targets.filter(session=>sameRow(session.selected?.(),model));
+  }
+  if(targets.length!==1)return refuse();
+  const target=targets[0];
+  // A title, handoff or other side request owns an observation, not a primary.
+  if(id && marker<0 && !parent)target.wireId=id;
+  return target;
+}

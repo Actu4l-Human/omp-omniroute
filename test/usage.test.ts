@@ -131,11 +131,46 @@ test('cancelling a probe never returns a partial report or discloses the abort r
  });
  await assert.rejects(fetchUsageSnapshot(config,'secret',fetchImpl,controller.signal),{code:'cancelled',message:/cancelled$/});
 });
-test('only the matching primary budget merges, keeping fail-closed flags and independent resets',async()=>{
+test('weekly spend, cap, block and reset come from the same enforcement window in both reports',async()=>{
+ const resetAt='2026-12-14T00:00:00Z';
+ const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},
+  periodStartAt:'2026-12-07T00:00:00Z',resetAt,limit:8};
+ for(const native of [false,true]){
+  for(const blocked of [false,true]){
+   const personal={weeklyWindowStartIso:'2026-12-04T12:00:00Z',weeklyResetAtIso:'2026-12-11T12:00:00Z',
+    weeklyLimitUsd:12,weeklySpentUsd:blocked?1:3,weeklyExceeded:!blocked,weeklyHasUnpricedUsage:!blocked};
+   const report=await usageReport(native,'secret',{allowed:true,personal},{limits:[{...weekly,used:blocked?5:2,exceeded:blocked}]});
+   assert.deepEqual(report.limits.map(l=>[l.id,l.window?.resetsAt,l.status]),[
+    ['personal:weekly',Date.parse(resetAt),blocked?'exhausted':'ok'],
+   ]);
+   const row=report.limits[0];
+   assert.deepEqual(row.amount,blocked
+    ?{unit:'usd',used:5,limit:8,usedFraction:1,remaining:0,remainingFraction:0}
+    :{unit:'usd',used:2,limit:8,usedFraction:.25,remaining:6,remainingFraction:.75});
+   assert.doesNotMatch(row.notes?.join(' ')??'',/unpriced/i);
+  }
+ }
+});
+test('uncapped accounting rollovers are visible but cannot supply a native reset',async()=>{
+ const resetAt='2027-01-01T00:00:00Z';
+ const self={usage:{cost:{period:'monthly',currency:'USD',usedUsd:3.25,limitUsd:null,remainingUsd:null,resetAt}},limits:[]};
+ const legacy={allowed:true,personal:{dailySpentUsd:1.5,dailyLimitUsd:null,dailyResetAtIso:'2026-12-10T00:00:00Z'}};
+ const full=await usageReport(false,'secret',legacy,self);
+ assert.deepEqual(full.limits.map(l=>[l.id,l.amount.used,l.amount.limit,l.window?.resetsAt]),[
+  ['personal:daily',1.5,undefined,Date.parse('2026-12-10T00:00:00Z')],['status:monthly',3.25,undefined,Date.parse(resetAt)],
+ ]);
+ const native=await usageReport(true,'secret',legacy,self);
+ assert.deepEqual(native.limits,[]);
+ const notes=native.notes!.join(' ');
+ assert.match(notes,/daily.*1\.5/i);assert.match(notes,/monthly.*3\.25/i);
+ assert.match(notes,/informational|uncapped|no (?:configured )?(?:limit|budget)/i);
+ assert.doesNotMatch(notes,/No usable usage/);
+});
+test('only the matching primary budget merges in the full report, keeping fail-closed flags and independent resets',async()=>{
  const budget=(id:string,window:string,used:number,limit:number,resetAt:string)=>({id,source:'budget',metric:'usd',window,scope:{type:'global',value:null},used,limit,exceeded:true,resetAt});
  const daily=budget('budget','daily',2,10,'2026-12-09T00:00:00Z');
  const monthly=budget('budget:monthly','monthly',7,80,'2027-01-01T00:00:00Z');
- const run=(limits:unknown[],period='daily')=>usageReport(true,'secret',{allowed:true},{usage:{cost:{period,currency:'USD',usedUsd:2,limitUsd:10,resetAt:daily.resetAt}},limits});
+ const run=(limits:unknown[],period='daily')=>usageReport(false,'secret',{allowed:true},{usage:{cost:{period,currency:'USD',usedUsd:2,limitUsd:10,resetAt:daily.resetAt}},limits});
  const first=await run([daily,monthly]);
  assert.deepEqual(first.limits.map(l=>[l.label,l.amount.used,l.amount.limit,l.window?.resetsAt]),[
   ['Daily spend',2,10,Date.parse(daily.resetAt)],['Budget monthly (status)',7,80,Date.parse(monthly.resetAt)],
@@ -150,8 +185,51 @@ test('only the matching primary budget merges, keeping fail-closed flags and ind
  const other=await run([daily,monthly],'weekly');
  assert.deepEqual(other.limits.map(l=>l.label),['Weekly spend','Budget daily (status)','Budget monthly (status)']);
  assert.notEqual(other.limits[0].id,first.limits[0].id);assert.equal(other.limits[2].id,first.limits[1].id);
- const partial=await usageReport(true,'secret',{allowed:true},{usage:{cost:{period:'daily',usedUsd:2,limitUsd:null}},limits:[daily]});
+ const partial=await usageReport(false,'secret',{allowed:true},{usage:{cost:{period:'daily',usedUsd:2,limitUsd:null}},limits:[daily]});
  assert.deepEqual(partial.limits.map(l=>[l.id,l.amount.limit,l.status,l.window?.resetsAt]),[['status:daily',10,'exhausted',Date.parse(daily.resetAt)]]);
+});
+test('exhausted metered budgets cannot block a subscription or replace the key-wide reset',async()=>{
+ const scope={type:'global',value:null};
+ const daily={id:'budget',source:'budget',scope,metric:'usd',window:'daily',used:10,limit:10,exceeded:true,resetAt:'2026-12-10T00:00:00Z'};
+ const monthly={...daily,id:'budget:monthly',window:'monthly',used:42,limit:40,resetAt:'2027-01-01T00:00:00Z'};
+ const weekly={id:'usage_limit:weekly',source:'usage_limit',scope,metric:'usd',window:'weekly',used:12,limit:100,exceeded:false,resetAt:'2026-12-14T00:00:00Z'};
+ const self={usage:{cost:{period:'daily',currency:'USD',usedUsd:10,limitUsd:10,resetAt:daily.resetAt}},limits:[daily,monthly,weekly]};
+ const subscription={provider:'claude',connectionId:'private-plan',plan:'Pro',shared:true,quotas:{session:{usedPercentage:20,remainingPercentage:80}}};
+ // No account scope is not evidence that every route is metered.
+ for(const accountQuotas of [[subscription],undefined]){
+  const native=await usageReport(true,'secret',{allowed:true},{...self,accountQuotas});
+  assert.deepEqual(native.limits.map(l=>[l.amount.used,l.amount.limit,l.status,l.window?.resetsAt]),[
+   [12,100,'ok',Date.parse(weekly.resetAt)],
+  ]);
+  assert.match(native.notes!.join(' '),/metered/i);
+  assert.ok(native.notes!.some(n=>/daily.*10.*exhausted/i.test(n)));
+  assert.ok(native.notes!.some(n=>/monthly.*42.*exhausted/i.test(n)));
+  if(accountQuotas)assert.ok(native.notes!.some(n=>/claude session.*20%/i.test(n)));
+ }
+});
+test('a metered budget with headroom is not a native reset candidate either',async()=>{
+ const resetAt='2026-12-10T00:00:00Z';
+ const cost={period:'daily',currency:'USD',usedUsd:2,limitUsd:10,resetAt};
+ const budget={id:'budget',source:'budget',scope:{type:'global',value:null},metric:'usd',window:'daily',used:2,limit:10,exceeded:false,resetAt};
+ for(const self of [{usage:{cost}},{limits:[budget]}]){
+  const native=await usageReport(true,'secret',{allowed:true},self);
+  assert.deepEqual(native.limits,[]);
+  assert.ok(native.notes!.some(n=>/daily.*\b2\b.*\b10\b/i.test(n)));
+ }
+});
+test('list-price totals disclose unpriced requests even when the known subtotal is zero',async()=>{
+ for(const native of [false,true]){
+  for(const listPriceUsd of [0,4.75]){
+   const report=await usageReport(native,'secret',{allowed:true},{usage:{cost:{listPriceUsd,unpricedRequests:7}}});
+   const notes=report.notes!.join(' ');
+   assert.match(notes,listPriceUsd===0?/list[- ]price[^0-9]*0\b/i:/list[- ]price[^0-9]*4\.75\b/i);
+   assert.match(notes,/partial/i);
+   assert.match(notes,/\b7 unpriced requests\b|unpriced requests\D*7\b/i);
+  }
+  const complete=await usageReport(native,'secret',{allowed:true},{usage:{cost:{listPriceUsd:0,unpricedRequests:0}}});
+  assert.match(complete.notes!.join(' '),/list[- ]price[^0-9]*0\b/i);
+  assert.doesNotMatch(complete.notes!.join(' '),/partial/i);
+ }
 });
 test('duplicate personal spend preserves a gateway pricing block without leaking unpriced model names',async()=>{
  const report=await usageReport(true,'secret',{allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false,weeklySpentUsd:0,weeklyLimitUsd:12,weeklyExceeded:true,weeklyHasUnpricedUsage:true,weeklyUnpricedModels:['private-name'],unpricedUsagePolicy:'fail_closed'}},
@@ -185,6 +263,37 @@ test('equally spent accounts remain distinguishable when OMP deduplicates inform
  const report=await usageReport(true,'secret',{allowed:true,providers:[account('private-a'),account('private-b')]});
  const notes=report.notes!.filter(note=>note.includes('vendor weekly'));
  assert.equal(new Set(notes).size,2);assert.match(notes[0],/20% remaining/);assert.doesNotMatch(JSON.stringify(report),/private-/);
+});
+test('a refreshed self-service reading replaces a conflicting cached account window without duplicating it',async()=>{
+ const account={provider:'claude',connectionId:'private-id'};
+ const legacy={allowed:true,providers:[{...account,quotas:{weekly:{usedPercentage:125,resetAt:'2026-12-07T00:00:00Z'}}}]};
+ const refreshed={...account,shared:true,fetchedAt:'2026-12-08T12:00:00Z',quotas:{
+  weekly:{usedPercentage:15,remainingPercentage:85,resetAt:'2026-12-14T00:00:00Z'},
+ }};
+ const self={accountQuotas:[refreshed],accountQuota:refreshed};
+ const full=await usageReport(false,'secret',legacy,self);
+ assert.deepEqual(full.limits.map(l=>[l.amount.used,l.amount.usedFraction,l.status,l.window?.resetsAt]),[
+  [15,.15,'ok',Date.parse('2026-12-14T00:00:00Z')],
+ ]);
+ const native=await usageReport(true,'secret',legacy,self);
+ assert.deepEqual(native.limits,[]);
+ const notes=native.notes!.filter(n=>n.includes('claude weekly'));
+ assert.equal(notes.length,1);assert.match(notes[0],/15%/);assert.doesNotMatch(notes[0],/125%|stale/i);
+});
+test('matching self-service copies preserve raw overages and carry the stale warning only when flagged',async()=>{
+ const account={provider:'claude',connectionId:'private-id'},resetAt='2026-12-14T00:00:00Z';
+ const legacy={allowed:true,provider:{...account,quotas:{weekly:{usedPercentage:125,resetAt}}}};
+ for(const stale of [true,undefined]){
+  const self={accountQuota:{...account,shared:true,stale,fetchedAt:'2026-12-08T09:00:00Z',
+   quotas:{weekly:{usedPercentage:100,remainingPercentage:0,resetAt}}}};
+  const full=await usageReport(false,'secret',legacy,self);
+  assert.deepEqual(full.limits.map(l=>[l.amount.used,l.amount.usedFraction,l.status]),[[125,1,'exhausted']]);
+  assert.equal(/stale/i.test(full.limits[0].notes?.join(' ')??''),stale===true);
+  const native=await usageReport(true,'secret',legacy,self);
+  assert.deepEqual(native.limits,[]);
+  const notes=native.notes!.filter(n=>n.includes('claude weekly'));
+  assert.equal(notes.length,1);assert.match(notes[0],/125%/);assert.equal(/stale/i.test(notes[0]),stale===true);
+ }
 });
 test('self-service account snapshots alone are informational, not schedulable key windows',async()=>{
  const account={provider:'vendor',connectionId:'private-id',label:'private-label',stale:true,shared:true,quotas:{weekly:{usedPercentage:75,remainingPercentage:25,resetAt:'2026-12-14T00:00:00Z'}}};

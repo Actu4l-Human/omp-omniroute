@@ -6,17 +6,10 @@ import type {DoctorCheck} from './doctor.ts';
 import {classifyGatewayError,type GatewayFailure} from './gateway.ts';
 import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
+import {activeRoutes,routeSession,SessionRoutes,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import {webSearchConfig} from './web-search.ts';
 
-type NativeHook=NonNullable<ProviderConfig['stream']>;
-type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
-interface Session {
-  id:string;
-  selected?:()=>Model|undefined;
-  inspection:RequestInspection;
-  stream?:ChatStream;
-}
 interface ProviderState {
   config:Config;
   controlRevision:number;
@@ -26,10 +19,8 @@ interface ProviderState {
   lastSuccess?:number;
   lastError?:string;
   lastFailure?:GatewayFailure;
-  sessions:Map<string,Session>;
+  routes:SessionRoutes;
   history:RequestHistory;
-  native?:NativeHook;
-  paused:boolean;
 }
 
 export interface Registration {
@@ -38,8 +29,10 @@ export interface Registration {
   doctorChecks?:DoctorCheck[];
   attach(ctx:ExtensionContext):void;
   detach():void;
+  wireSessionId(ctx:ExtensionContext):string|undefined;
+  resetWireSession():void;
   /** True when replacing the registration cleared OMP's in-memory roster. */
-  syncModels(ctx:ExtensionContext):boolean;
+  syncModels(ctx:ExtensionContext,beforeTurn?:boolean):boolean;
   readiness(ctx:ExtensionContext):boolean;
 }
 
@@ -47,50 +40,61 @@ export interface Registration {
 // callback and the wire hook. Their registry, not the most recent factory, owns
 // the live controls and catalog. The registry becomes available at session_start.
 const registries=new WeakMap<ExtensionContext['modelRegistry'],ProviderState>();
-// OMP's hook table is per provider, not per registry. A model from another
-// active registry must still dispatch through its own sessions.
-const modelOwners=new WeakMap<Model,ProviderState>();
-// A later factory takes over the provider-wide hook. Don't let a refresh or
-// shutdown in an older registry replace it, or keep that factory alive here.
-let latestNative:WeakRef<NativeHook>|undefined;
+// Every factory routes through the same active bindings. Distinct scoped and
+// paired adapters let the public custom API identify a drained registration.
+type Adapter=NonNullable<ProviderConfig['streamSimple']>;
+type Transport='native'|'scoped';
+const adapters=new WeakMap<Adapter,Transport>();
+const recheck=new WeakSet<SessionRoutes>();
 
 function legacy(model:Model|undefined):boolean {
   return model?.provider===PROVIDER && model.api==='omniroute-chat';
 }
 
+function nativeRow(model:Model|undefined):boolean {
+  return model?.provider===PROVIDER && (model.kind??'chat')==='chat' && !legacy(model);
+}
+function nativeRequired():boolean {
+  for(const routes of activeRoutes())if(routes.hasChat(nativeRow))return true;
+  return false;
+}
+
 export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
   env:Record<string,string|undefined>,adapter?:ProviderConfig['streamSimple']):Promise<Registration> {
+  let pair:ProviderConfig|undefined;
+  let transport:Transport='scoped';
+  let readAdapter:(()=>Adapter|undefined)|undefined;
+  let witnessed=false;
+  let lateRegistration=false;
   function initialState():ProviderState {
     return {config,controlRevision:0,catalog:mapCatalog({data:[]},config),discoveryAttempts:0,lastGood:false,
-      sessions:new Map(),history:new RequestHistory(),paused:false};
+      routes:new SessionRoutes(),history:new RequestHistory()};
   }
   let state=initialState();
   let registry:ExtensionContext['modelRegistry']|undefined;
   function newSession(ctx?:ExtensionContext):Session {
-    const id=ctx?.sessionManager?.getSessionId?.() || randomUUID();
-    return {id,selected:ctx?.models.current,inspection:state.history.bind(id,ctx?.agent?.kind??'main')};
+    const wireId=ctx?.sessionManager?.getSessionId?.() || undefined;
+    const id=wireId??randomUUID();
+    const agent=ctx?.agent?.kind??'main';
+    return {id,wireId,synthetic:!wireId,agent,selected:ctx?.models.current,inspection:state.history.bind(id,agent)};
   }
   let session=newSession();
-  let native:NativeHook|undefined;
-  let createStream:((target:Session)=>ChatStream)|undefined;
-  let lateStream:ChatStream|undefined;
-  let lateInstalled:(()=>boolean)|undefined;
+  let createStream:((target:Session,owner:ProviderState)=>Session['stream'])|undefined;
   const registration:ProviderConfig={
-    baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl),
+    baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY),
     api:'omniroute-chat',streamSimple:adapter,
-    ...(config.webSearch?webSearchConfig(config,fetchImpl):{}),
+    ...webSearchConfig(config,fetchImpl),
     async fetchDynamicModels(key) {
       const owner=state;
       owner.discoveryAttempts++;
       try {
         const overrides=await loadOverrides(owner.config.overridesFile);
-        const payload=await fetchCatalog(owner.config,key,fetchImpl);
-        // A live session can rebind its stale selection after the refresh.
-        // Without a runner, publish native rows only once the hook is installed.
-        if(owner===state && owner.paused)resumeNative();
-        const scopedOnly=owner.paused && !registry;
-        owner.catalog=mapCatalog(payload,owner.config,overrides,!!native && !scopedOnly);
-        if(scopedOnly && !usesChatAdapter(owner.config)) {
+        const payload=await fetchCatalog(owner.config,key,fetchImpl,env.OMNIROUTE_API_KEY);
+        // Never publish native rows before the hook is active. A one-shot
+        // CLI may queue a late registration without ever draining it.
+        const nativeChat=!!pair && (currentTransport()==='native' || owner===state && resumeNative());
+        owner.catalog=mapCatalog(payload,owner.config,overrides,nativeChat);
+        if(pair && !nativeChat && !usesChatAdapter(owner.config)) {
           // Even with observation and controls off, keep the redirect guard.
           for(const row of owner.catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
         }
@@ -107,13 +111,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     },
   };
 
-  function route(model:Model,options?:Pick<StreamOptions,'sessionId'|'parentSessionId'>):ChatStream {
-    const active=modelOwners.get(model)?.sessions??state.sessions;
-    const target=(options?.sessionId && active.get(options.sessionId)) ||
-      (options?.parentSessionId && active.get(options.parentSessionId)) || active.values().next().value || session;
-    return target.stream!;
+  function route(model:Model,options?:Pick<StreamOptions,'sessionId'|'parentSessionId'>) {
+    return routeSession(model,options,!registry && session.inspection.binding?session:undefined).stream!;
   }
-  function routedStream():ChatStream {
+  function routedStream():Adapter {
     return (model,context,options)=>route(model,options)(model,context,options);
   }
   if(!adapter) {
@@ -124,83 +125,99 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const nativeChat=major>19 || major===19 && (minor>4 || minor===4 && patch>=4);
     const builtins=nativeChat?await import('@oh-my-pi/pi-ai/providers/register-builtins'):undefined;
     // Bind at dispatch: a retired session ignores late stream completions.
-    createStream=target=>createOmniRouteStream({
-      getSettings:()=>state.config,getPricingStatus:id=>state.catalog.metadata.get(id)?.pricingStatus,
-      getSessionId:()=>target.id,getSecrets:()=>[target.id,env.OMNIROUTE_API_KEY??''],
+    createStream=(target,owner)=>createOmniRouteStream({
+      getSettings:()=>owner.config,
+      getSessionId:()=>target.wireId??(target.synthetic?target.id:undefined),
+      getSecrets:()=>[target.id,target.wireId??'',env.OMNIROUTE_API_KEY??''],
       onRequest:target.inspection.record,
     },builtins);
-    session.stream=createStream(session);
+    session.stream=createStream(session,state);
     registration.streamSimple=routedStream();
     if(nativeChat) {
-      native=(model,context,options)=>route(model,options).native!(model,context,options);
-      state.native=native;
+      const streamSimple=routedStream();
+      adapters.set(registration.streamSimple,'scoped').set(streamSimple,'native');
+      pair={api:'omniroute-chat',streamSimple,
+        stream:(model,context,options)=>route(model,options).native!(model,context,options)};
+      transport='native';
       // A hook makes OMP map simple options before dispatch, which fails for
       // a cached custom API. One-shot commands never emit session_start.
       if(major>19 || major===19 && (minor>5 || minor===5 && patch>=1)) {
+        const {getCustomApi}=await import('@oh-my-pi/pi-ai');
+        readAdapter=()=>getCustomApi('omniroute-chat')?.streamSimple;
         const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
-        state.paused=readModelCache(PROVIDER,0,Date.now)?.models.some(legacy)??false;
-        if(state.paused) {
-          const {getCustomApi}=await import('@oh-my-pi/pi-ai');
-          lateInstalled=()=>!!lateStream && getCustomApi('omniroute-chat')?.streamSimple===lateStream;
-        }
+        const cached=readModelCache(PROVIDER,0,Date.now)?.models;
+        if(cached?.some(legacy) && !cached.some(nativeRow) && !nativeRequired())transport='scoped';
       }
     }
   }
-  pi.registerProvider(PROVIDER,native && !state.paused?{...registration,stream:native}:registration);
-  if(native)latestNative=new WeakRef(native);
+  pi.registerProvider(PROVIDER,transport==='native'?{...registration,...pair}:registration);
 
-  function hasLegacySelection():boolean {
-    for(const active of state.sessions.values())if(legacy(active.selected?.()))return true;
-    return false;
+  function currentTransport():Transport|'lost' {
+    // Factory registrations drain before discovery. A separately loaded SDK
+    // may never see the host table, so absence alone isn't evidence of loss.
+    const adapter=readAdapter?.();
+    const observed=adapter && adapters.get(adapter);
+    if(observed) {
+      witnessed=true;
+      transport=observed;
+    } else if(witnessed)return 'lost';
+    return transport;
   }
-  function resumeNative():void {
-    if(!state.native || state.native!==latestNative?.deref() || hasLegacySelection())return;
-    if(!registry && lateInstalled) {
-      // SDK hosts can apply this immediately. One-shot runtimes may only
-      // queue it after their sole drain. A fresh adapter identifies this pair.
-      if(!lateStream) {
-        lateStream=routedStream();
-        pi.registerProvider(PROVIDER,{api:'omniroute-chat',streamSimple:lateStream,stream:state.native});
+  function resumeNative():boolean {
+    if(!pair)return false;
+    if(!registry) {
+      // A sessionless SDK can install this pair immediately; a one-shot CLI
+      // can leave it queued forever. Only the paired wrapper proves the drain.
+      if(!lateRegistration) {
+        pi.registerProvider(PROVIDER,pair);
+        lateRegistration=true;
       }
-      state.paused=!lateInstalled();
-    } else {
-      pi.registerProvider(PROVIDER,{stream:state.native});
-      state.paused=false;
+      return currentTransport()==='native';
     }
+    pi.registerProvider(PROVIDER,pair);
+    transport='native';
+    return currentTransport()==='native';
   }
-  function syncModels(ctx:ExtensionContext):boolean {
-    if(!native)return false;
-    const models=ctx.modelRegistry.getProviderModels(PROVIDER);
-    for(const model of models)modelOwners.set(model,state);
+  function syncModels(ctx:ExtensionContext,beforeTurn=false):boolean {
+    if(!pair)return false;
+    const installed=currentTransport();
     const selected=ctx.models.current();
-    if(selected?.provider===PROVIDER)modelOwners.set(selected,state);
-    if(!state.native || state.native!==latestNative?.deref())return false;
-    const legacyRows=models.some(legacy);
-    if(state.paused) {
-      if(!legacyRows)resumeNative();
+    const restore=recheck.delete(state.routes);
+    if(beforeTurn && !restore && installed==='native' && !legacy(selected))return false;
+    const models=ctx.modelRegistry.getProviderModels(PROVIDER);
+    for(const model of models)state.routes.remember(model);
+    if(selected?.provider===PROVIDER)state.routes.remember(selected);
+    // A stale custom selection cannot be mapped by OMP while the hook is
+    // installed. Fail that selection closed rather than unguard native chat.
+    if(!state.routes.hasChat(legacy) || nativeRequired()) {
+      if(restore || installed!=='native')resumeNative();
       return false;
     }
-    if(!legacyRows && !hasLegacySelection())return false;
-    // OMP maps options before entering a provider hook and cannot map
-    // omniroute-chat. Registrations are additive: only unregister removes the
-    // hook. Restore auth, usage, the scoped adapter and discovery synchronously.
+    if(installed!=='native') {
+      if(restore || installed==='lost')pi.registerProvider(PROVIDER,{api:'omniroute-chat',streamSimple:registration.streamSimple});
+      return false;
+    }
+    // Only a legacy-only roster can safely use the scoped adapter alone.
+    // Restore auth, usage and discovery synchronously after removing the hook.
     ctx.modelRegistry.unregisterProvider(PROVIDER);
     pi.registerProvider(PROVIDER,registration);
-    state.paused=true;
+    transport='scoped';
     return true;
   }
   function detach():void {
-    if(state.sessions.get(session.id)===session)state.sessions.delete(session.id);
+    state.routes.detach(session);
     session.inspection.detach();
     provider.doctorChecks=undefined;
     session.selected=undefined;
-    if(!registry)return;
-    if(!state.sessions.size)registries.delete(registry);
-    else if(state.paused && !registry.getProviderModels(PROVIDER).some(legacy))resumeNative();
+    session.wireId=undefined;
+    if(registry && !state.routes.sessions.size) {
+      registries.delete(registry);
+      // Another registry clearing its source can remove the provider-wide
+      // hook even if the surviving source still owns the custom API.
+      if(pair)for(const routes of activeRoutes())recheck.add(routes);
+    }
   }
   function attach(ctx:ExtensionContext):void {
-    if(!registry && lateInstalled?.())state.paused=false;
-    const paused=state.paused;
     const owner=registries.get(ctx.modelRegistry);
     if(owner)state=owner;
     else {
@@ -209,22 +226,23 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }
     registry=ctx.modelRegistry;
     session=newSession(ctx);
-    session.stream=createStream?.(session);
-    state.sessions.set(session.id,session);
-    // A newly drained child may have deferred its hook independently of
-    // the parent. A session switch does not drain registrations.
-    if(native && native===latestNative?.deref() && state.native!==native) {
-      state.native=native;
-      state.paused=paused;
-    }
+    session.stream=createStream?.(session,state);
+    state.routes.attach(registry,session);
   }
   function readiness(ctx:ExtensionContext):boolean {
-    const selected=ctx.models.current();
-    if(legacy(selected))return !state.native || state.paused;
-    if(state.native)return !state.paused && state.native===latestNative?.deref();
+    const selected=ctx.models?.current();
+    if(pair)return currentTransport()===(legacy(selected)?'scoped':'native');
+    if(legacy(selected))return true;
     if(selected?.provider===PROVIDER)return false;
     return state.catalog.models.some(model=>model.api==='omniroute-chat');
   }
-  const provider:Registration={get state(){return state;},get inspection(){return session.inspection;},attach,detach,syncModels,readiness};
+  const provider:Registration={
+    get state(){return state;},get inspection(){return session.inspection;},attach,detach,syncModels,readiness,
+    wireSessionId(ctx) {
+      if(!registry)return ctx.sessionManager?.getSessionId?.();
+      return registry===ctx.modelRegistry?state.routes.wireId(session):undefined;
+    },
+    resetWireSession(){session.wireId=undefined;},
+  };
   return provider;
 }

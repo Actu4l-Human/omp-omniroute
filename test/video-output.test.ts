@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -64,6 +64,54 @@ test('video output refuses both existing and dangling symlinks',{skip:process.pl
   assert.equal(await readFile(join(cwd,'target'),'utf8'),'keep');
   await assert.rejects(lstat(join(cwd,'missing')),{code:'ENOENT'});
 });
+
+for(const replacement of ['file','symlink']){
+  test(`streaming never publishes a substituted staging ${replacement}`,{skip:process.platform==='win32',timeout:3000},async t=>{
+    const root=await directory(t);
+    const cwd=join(root,'shared');
+    await mkdir(cwd);
+    await chmod(cwd,0o777); // The enclosing fixture directory remains private.
+    const output=join(cwd,'clip.mp4');
+    const target=join(root,'target');
+    const substitute=Buffer.from(mp4);
+    substitute.write('fake',8);
+    await writeFile(target,substitute);
+
+    // With no read-ahead, the next pull waits until the first chunk has been consumed.
+    const paused=Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+    const body=new ReadableStream<Uint8Array>({
+      start(stream){stream.enqueue(mp4.subarray(0,12));},
+      pull(stream){paused.resolve(stream);},
+    },{highWaterMark:0});
+    const saving=saveVideo({...config,timeoutMs:2000},key,async()=>new Response(body,{headers}),cwd,'clip.mp4',{url:media})
+      .catch(()=>null);
+    // A shared directory may be refused before the transport is opened.
+    const stream=await Promise.race([paused.promise,saving.then(()=>undefined)]);
+    if(stream){
+      try {
+        await assert.rejects(lstat(output),{code:'ENOENT'});
+        for(const entry of await readdir(cwd,{withFileTypes:true})){
+          if(!entry.isFile())continue;
+          const stage=join(cwd,entry.name);
+          await rm(stage);
+          if(replacement==='symlink')await symlink(target,stage);
+          else await writeFile(stage,substitute,{flag:'wx'});
+        }
+      } finally {
+        stream.enqueue(mp4.subarray(12));
+        stream.close();
+      }
+    }
+    const size=await saving;
+    if(size===null)await assert.rejects(lstat(output),{code:'ENOENT'});
+    else {
+      assert.equal(size,mp4.length);
+      assert.ok((await lstat(output)).isFile());
+      assert.deepEqual(await readFile(output),mp4);
+    }
+    assert.deepEqual(await readFile(target),substitute);
+  });
+}
 
 test('base64 requires one unambiguous, bounded, canonical video matching the requested format',async t=>{
   const cwd=await directory(t);

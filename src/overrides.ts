@@ -1,4 +1,4 @@
-import { open } from 'node:fs/promises';
+import { constants, open } from 'node:fs/promises';
 
 export const SPEECH_FORMATS = ['mp3','wav','pcm','opus','aac','flac'] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
@@ -97,7 +97,8 @@ function validate(value:unknown):ModelOverrides {
 export async function loadOverrides(path?:string):Promise<ModelOverrides> {
   if(path===undefined||path==='') return {};
   try {
-    const handle=await open(path,'r');
+    // A blocking POSIX open would wait for a FIFO writer before handle.stat() can reject it.
+    const handle=await open(path,process.platform==='win32'?'r':constants.O_RDONLY|constants.O_NONBLOCK);
     try {
       const stat=await handle.stat();
       if(!stat.isFile()||stat.size>MAX_BYTES) throw new OverrideError('Set OMNIROUTE_OVERRIDES_FILE to a regular model overrides file of at most 256 KiB.');

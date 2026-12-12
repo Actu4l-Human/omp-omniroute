@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +36,23 @@ test('accepts none effort tiers and a bounded image budget',async()=>{
   await withFile('{"x":{"capabilities":{"effort_tiers":["none","low"]},"image_count_budget":90}}',async path=>{
     assert.deepEqual(await loadOverrides(path),{x:{capabilities:{effort_tiers:['none','low']},image_count_budget:90}});
   });
+});
+test('rejects a FIFO without waiting for a writer or exposing its path',{skip:process.platform==='win32'},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'omp-overrides-'));
+  try {
+    const path=join(dir,'private-pipe.json');
+    const options={cwd:dir,env:{HOME:dir,PATH:'/usr/bin:/bin'},timeout:3000,killSignal:'SIGKILL',encoding:'utf8'} as const;
+    execFileSync('mkfifo',[path],options);
+    // A blocking open can strand a filesystem worker even after a promise timeout.
+    const loader=new URL('../src/overrides.ts',import.meta.url);
+    const message=execFileSync(process.execPath,['--input-type=module','-e',`
+      import { loadOverrides } from ${JSON.stringify(loader.href)};
+      await loadOverrides(process.argv[1]).catch(error=>process.stdout.write(error.message));
+    `,path],options);
+    assert.match(message,/OMNIROUTE_OVERRIDES_FILE/);
+    assert.match(message,/regular\b.*\bfile/i);
+    assert.ok(!message.includes(dir)&&!message.includes('private-pipe.json'));
+  } finally {await rm(dir,{recursive:true,force:true});}
 });
 test('rejects oversized files and malformed JSON',async()=>{
   for(const contents of ['{broken',' '.repeat(262145)]) await withFile(contents,async path=>{await assert.rejects(loadOverrides(path),/override/i);});

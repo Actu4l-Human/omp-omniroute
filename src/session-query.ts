@@ -21,12 +21,12 @@ function iso(value:string):string {
   return date.toISOString();
 }
 
-export async function querySessions(config:Config,key:string,args:string,sessionId:string|undefined,fetchImpl:typeof fetch=fetch) {
+export async function querySessions(config:Config,key:string,args:string,sessionId:string|undefined,fetchImpl:typeof fetch=fetch,envKey?:string) {
   if(args.length>2048||unsafe.test(args))throw new Error(SESSION_USAGE);
   const input=args.trim();
-  if(!input)return fetchSessions(config,key,fetchImpl);
+  if(!input)return fetchSessions(config,key,fetchImpl,undefined,undefined,undefined,envKey);
   const current=input==='current'||input.startsWith('current ');
-  if(!current&&!input.startsWith('-'))return fetchSessionDetail(config,key,input,fetchImpl);
+  if(!current&&!input.startsWith('-'))return fetchSessionDetail(config,key,input,fetchImpl,undefined,envKey);
   const query=new URLSearchParams();
   if(current)query.set('clientSessionId',currentTag(sessionId));
   const options=current?input.slice(7).trimStart():input;
@@ -50,14 +50,14 @@ export async function querySessions(config:Config,key:string,args:string,session
   }
   const from=query.get('from'),to=query.get('to');
   if(from&&to&&from>to)throw new Error(SESSION_USAGE);
-  return fetchSessions(config,key,fetchImpl,undefined,query.toString());
+  return fetchSessions(config,key,fetchImpl,undefined,query.toString(),undefined,envKey);
 }
 
 type SessionTotals=Omit<SpendTotals,'listPriceUsd'>&{
   errorCount?:number;unpricedCount?:number;cacheRead?:number;cacheCreation?:number;uncachedInput?:number;reasoning?:number;
 };
 
-export async function scopedSpend(config:Config,key:string,args:string,sessionId:string|undefined,fetchImpl:typeof fetch=fetch) {
+export async function scopedSpend(config:Config,key:string,args:string,sessionId:string|undefined,fetchImpl:typeof fetch=fetch,envKey?:string) {
   if(args.length>256||unsafe.test(args))throw new Error(SPEND_USAGE);
   const input=args.trim();
   if(input!=='session'&&input!=='project'&&!input.startsWith('project '))throw new Error(SPEND_USAGE);
@@ -76,7 +76,7 @@ export async function scopedSpend(config:Config,key:string,args:string,sessionId
   try {
     if(scope==='project'&&!projectName){
       const query=new URLSearchParams({clientSessionId:currentTag(sessionId),limit:'1'});
-      const current=await fetchSessions(config,key,fetchImpl,undefined,query.toString(),budget);
+      const current=await fetchSessions(config,key,fetchImpl,undefined,query.toString(),budget,envKey,'filter');
       projectName=current.sessions[0]?.projectName;
       if(!projectName||current.incomplete||current.sessions.length!==1||(current.total!==undefined&&current.total!==1))
         throw new Error('Cannot resolve a unique project for the current session. Use /omniroute-spend project <name>.');
@@ -95,7 +95,7 @@ export async function scopedSpend(config:Config,key:string,args:string,sessionId
     }
     for(let page=0;page<MAX_PAGES;page++){
       query.set('offset',String(offset));
-      const report=await fetchSessions(config,key,fetchImpl,undefined,query.toString(),budget);
+      const report=await fetchSessions(config,key,fetchImpl,undefined,query.toString(),budget,envKey);
       if(report.offset!==undefined&&report.offset!==offset){partial=true;break;}
       if(report.incomplete||report.total===undefined||(total!==undefined&&total!==report.total))partial=true;
       total=report.total;

@@ -195,6 +195,32 @@ test('malformed continuation metadata cannot silently truncate a catalog or leak
   assert.equal(requests,1);
  }
 });
+test('a matching last_id cannot put an echoed bearer in a second catalog GET',async()=>{
+ const key='fixture+private-key';
+ for(const endpoint of ['models','judges'] as const){
+  for(const id of [key,`vendor/${key}-model`]){
+   const requests:unknown[]=[];
+   await assert.rejects(getCatalogPages(local,key,async(url,init)=>{
+    requests.push([init?.method,url]);
+    return Response.json(requests.length===1?{data:[{id}],has_more:true,last_id:id}:{data:[{id:'b'}]});
+   },endpoint),e=>e instanceof GatewayError && e.code==='invalid-shape' && !e.message.includes(key));
+   const path=endpoint==='models'?'models':'systemone/models';
+   assert.deepEqual(requests,[['GET',`http://127.0.0.1:8888/prefix/v1/${path}?limit=500`]]);
+  }
+ }
+});
+test('a 200 error or refusal cannot publish an empty or partially successful catalog',async()=>{
+ for(const failure of [{error:{message:'private rejection'}},{allowed:false}]){
+  for(const [page,data] of [[1,[]],[1,[{id:'b'}]],[2,[{id:'b'}]]] as const){
+   let requests=0;
+   await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+    if(++requests<page)return Response.json({data:[{id:'a'}],has_more:true,last_id:'a'});
+    return Response.json({...failure,data,has_more:false});
+   }),e=>e instanceof GatewayError && !e.message.includes('private rejection'));
+   assert.equal(requests,page);
+  }
+ }
+});
 test('cycles, repeated terminal pages and empty follow-ups never return a partial roster',async()=>{
  const a={data:[{id:'a'}],has_more:true,last_id:'a'};
  const b={data:[{id:'b'}],has_more:true,last_id:'b'};

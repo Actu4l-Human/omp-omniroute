@@ -1,33 +1,51 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
+import {installOmniRoute} from '../src/extension.ts';
+import {registerOmniRouteProvider} from '../src/registration.ts';
 import {buildRequestHeaders} from '../src/telemetry.ts';
 
 const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-environment'};
 const config=readConfig(env);
+const effectiveKey='fixture-effective';
+const secrets=[effectiveKey,env.OMNIROUTE_API_KEY];
+const noInference=()=>{throw new Error('Unexpected inference in diagnostics');};
 const session='fixture-omp-session';
 const tag=buildRequestHeaders(config,session)['X-OmniRoute-Session-Id'];
 const row={id:'as_abc',clientSessionId:tag,projectName:'example',client:'omp',requestCount:3,errorCount:0,
   lastSeenAt:'2026-01-01T12:00:00.000Z',
   tokens:{input:10,output:2,cacheRead:0,cacheCreation:0,uncachedInput:10,total:12,reasoning:0},costUsd:0.25,unpricedCount:0};
 
-function harness(serve:(url:URL)=>Response,resolve:(provider:string,id?:string)=>Promise<string|undefined>=async()=>'fixture-effective') {
+function commandHost(serve:(url:URL)=>Response,resolve:(provider:string,id?:string)=>Promise<string|undefined>=async()=>effectiveKey) {
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
   const commands=new Map<string,Command>();
-  const pi={registerCommand:(name:string,command:Command)=>commands.set(name,command)} as unknown as ExtensionAPI;
+  let provider:ProviderConfig;
+  const pi={on:()=>{},registerCommand:(name:string,command:Command)=>commands.set(name,command),
+    registerProvider:(_name:string,value:ProviderConfig)=>{provider=value;}} as unknown as ExtensionAPI;
   const requests:{url:URL;authorization:string|null}[]=[];
-  const events:{data:unknown;type?:string}[]=[];
-  const ctx={sessionManager:{getSessionId:()=>session},modelRegistry:{getApiKeyForProvider:resolve}} as unknown as ExtensionCommandContext;
-  const owner={binding:Symbol()};
-  const health=registerDiagnosticCommands(pi,config,async(input,init)=>{
+  const notices:{message:string;type:string}[]=[];
+  const ctx={sessionManager:{getSessionId:()=>session},modelRegistry:{getApiKeyForProvider:resolve},
+    ui:{notify:(message:string,type:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
+  const fetchImpl:typeof fetch=async(input,init)=>{
     const url=new URL(String(input));
     requests.push({url,authorization:new Headers(init?.headers).get('authorization')});
     return serve(url);
-  },env,(_ctx,data,type)=>events.push({data,type}),report=>events.push({data:report,type:'recorded'}),()=>owner.binding);
+  };
   const command=(name:string)=>commands.get(`omniroute-${name}`)!;
   const run=(name:string,args='')=>command(name).handler(args,ctx);
+  const install=()=>installOmniRoute(pi,env,fetchImpl,noInference);
+  const discover=()=>provider.fetchDynamicModels!(effectiveKey);
+  return {pi,ctx,fetchImpl,command,run,requests,notices,install,discover};
+}
+
+function harness(...args:Parameters<typeof commandHost>) {
+  const {pi,ctx,fetchImpl,command,run,requests}=commandHost(...args);
+  const events:{data:unknown;type?:string}[]=[];
+  const owner={binding:Symbol()};
+  const health=registerDiagnosticCommands(pi,config,fetchImpl,env,(_ctx,data,type)=>events.push({data,type}),
+    report=>events.push({data:report,type:'recorded'}),()=>owner.binding);
   return {command,run,requests,events,owner,health:(id:string)=>health(ctx,id)};
 }
 
@@ -80,6 +98,95 @@ test('project spend without a name resolves the attributed project before reques
     [tag,null],[null,'example'],
   ]);
   assert.partialDeepStrictEqual(h.events[0].data,{summary:{costUsd:0.25}});
+});
+
+test('implicit project spend never copies either credential from the attributed row into another URL',async()=>{
+  for(const secret of secrets){
+    const h=commandHost(()=>Response.json({sessions:[{...row,projectName:`team-${secret}-demo`}],total:1,limit:1,offset:0}));
+    await h.install();
+    await h.run('spend','project');
+    assert.deepEqual(h.requests.map(({url,authorization})=>[url.pathname,url.searchParams.get('clientSessionId'),url.searchParams.get('project'),authorization]),
+      [['/v1/me/sessions',tag,null,`Bearer ${effectiveKey}`]]);
+    assert.deepEqual(h.notices.map(n=>n.type),['warning']);
+    assert.doesNotMatch(h.notices[0].message,/fixture-eff|fixture-env/);
+  }
+});
+
+test('session list, detail and key spend redact both credentials before clipping normalized labels',async()=>{
+  for(const secret of secrets){
+    // Leave only twelve characters of the credential inside the display limit.
+    const short='t'.repeat(28)+secret.replace('-','-\x1b');
+    const long='m'.repeat(108)+secret.replace('-','-\u009b');
+    const summary={...row,lastSeenAt:short,lastModel:long};
+    const h=commandHost(url=>{
+      switch(url.pathname){
+        case '/v1/me/sessions':return Response.json({sessions:[summary],total:1,limit:20,offset:0});
+        case '/v1/me/sessions/as_abc':return Response.json({session:summary,recentRequests:[{timestamp:short,model:long,status:200}]});
+        case '/v1/me/usage':return Response.json({generatedAt:short,summary:{requests:3,costUsd:0.25},
+          byProvider:[{provider:long,requests:3}],byModel:[{model:long,lastUsed:short,requests:3}]});
+        default:return new Response('',{status:404});
+      }
+    });
+    await h.install();
+    await h.run('sessions');
+    await h.run('sessions',row.id);
+    await h.run('spend','7d');
+    assert.deepEqual(h.notices.map(n=>n.type),['info','info','info']);
+    for(const {message} of h.notices)assert.doesNotMatch(message,/fixture-eff|fixture-env|\\u001b/i);
+    const [list,detail,spend]=h.notices.map(n=>JSON.parse(n.message));
+    assert.partialDeepStrictEqual(list,{sessions:[{id:row.id,requestCount:3}]});
+    assert.partialDeepStrictEqual(detail,{session:{id:row.id},recentRequests:[{status:200}]});
+    assert.partialDeepStrictEqual(spend,{range:'7d',summary:{costUsd:0.25},byProvider:[{requests:3}],byModel:[{requests:3}]});
+  }
+});
+
+test('credential-bearing catalog IDs never reach OMP cache rows or accepted and skipped model completions',async()=>{
+  const data=[{id:'safe'},...secrets.flatMap(key=>[{id:`route/${key}-chat`},{id:`route/${key}-skipped`,type:'unsupported'}])];
+  const h=commandHost(()=>Response.json({data}));
+  await h.install();
+  const models=await h.discover();
+  assert.deepEqual(models.map(model=>model.id),['safe']);
+  const choices=h.command('model').getArgumentCompletions!('');
+  assert.deepEqual(choices?.map(choice=>choice.value),['safe']);
+});
+
+function echoedCatalog(url:URL) {
+  if(url.pathname==='/v1/models/health')return Response.json({data:[{id:'safe',state:'ok'}]});
+  const name=`Example ${effectiveKey} ${env.OMNIROUTE_API_KEY}`;
+  return Response.json({data:[{id:'safe',name,capabilities:{tool_calling:true},
+    extra:[{note:`nested ${name}`,public:'retained',[`tag-${effectiveKey}`]:env.OMNIROUTE_API_KEY}]}]});
+}
+
+test('discovery sanitizes cacheable names and retained nested metadata, including object keys',async()=>{
+  const h=commandHost(echoedCatalog);
+  const registration=await registerOmniRouteProvider(h.pi,config,h.fetchImpl,env,noInference);
+  const models=await h.discover();
+  assert.equal(h.requests[0].authorization,`Bearer ${effectiveKey}`);
+  assert.deepEqual(models.map(model=>model.id),['safe']);
+  assert.doesNotMatch(JSON.stringify(models),/fixture-eff|fixture-env/);
+  const metadata=registration.state.catalog.metadata.get('safe');
+  assert.partialDeepStrictEqual(metadata,{tools:true,raw:{extra:[{public:'retained'}]}});
+  assert.doesNotMatch(JSON.stringify(metadata),/fixture-eff|fixture-env/);
+});
+
+test('model inspection cannot expose discovery credentials after OMP rotates its key',async()=>{
+  const h=commandHost(echoedCatalog,async()=>'new-inspection-key');
+  await h.install();
+  await h.discover();
+  await h.run('model','safe');
+  assert.deepEqual(h.requests.map(r=>r.authorization),[`Bearer ${effectiveKey}`,'Bearer new-inspection-key']);
+  assert.deepEqual(h.notices.map(n=>n.type),['info']);
+  assert.partialDeepStrictEqual(JSON.parse(h.notices[0].message),{id:'safe',accepted:true,raw:{extra:[{public:'retained'}]}});
+  assert.doesNotMatch(h.notices[0].message,/fixture-eff|fixture-env/);
+});
+
+test('discovery never copies an echoed environment key into a continuation URL under a distinct OMP key',async()=>{
+  const cursor=`route/${env.OMNIROUTE_API_KEY}-tail`;
+  const h=commandHost(url=>Response.json(url.searchParams.has('after')?{data:[{id:'next'}]}:{data:[{id:cursor}],has_more:true,last_id:cursor}));
+  await h.install();
+  await assert.rejects(h.discover(),error=>error instanceof Error&&!/fixture-eff|fixture-env/.test(error.message));
+  assert.deepEqual(h.requests.map(({url,authorization})=>[url.pathname,url.searchParams.get('after'),authorization]),
+    [['/v1/models',null,`Bearer ${effectiveKey}`]]);
 });
 
 test('invalid diagnostic arguments are refused locally without reflecting the input',async()=>{

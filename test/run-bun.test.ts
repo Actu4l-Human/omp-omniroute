@@ -1,17 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { testEnvironment } from './run-bun.ts';
 
 const launcher=fileURLToPath(new URL('./run-bun.ts',import.meta.url));
+const smoke=fileURLToPath(new URL('./cli-smoke.ts',import.meta.url));
 const blocked=['DOTENV_MARKER','INHERITED_MARKER','OMNIROUTE_API_KEY','OMNIROUTE_BASE_URL','OPENAI_API_KEY',
   'NODE_AUTH_TOKEN','GITHUB_TOKEN','HTTPS_PROXY','http_proxy','BUN_OPTIONS','NODE_OPTIONS'];
 
-test('CLI smoke rejects a bare executable even when npm shadows omp on PATH',async()=>{
+async function launch(cwd:string,env:NodeJS.ProcessEnv,args:string[]){
+  const {promise,resolve,reject}=Promise.withResolvers<{code:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string}>();
+  const child=spawn(process.execPath,[launcher,...args],{cwd,env,stdio:['ignore','pipe','pipe'],timeout:30000,killSignal:'SIGTERM'});
+  let stdout='',stderr='';
+  child.stdout.setEncoding('utf8');child.stdout.on('data',chunk=>{stdout+=chunk;});
+  child.stderr.setEncoding('utf8');child.stderr.on('data',chunk=>{stderr+=chunk;});
+  child.once('error',reject);child.once('close',(code,signal)=>resolve({code,signal,stdout,stderr}));
+  const result=await promise;
+  assert.equal(result.signal,null,result.stderr);
+  return result;
+}
+
+test('CLI smoke rejects a bare executable even when npm shadows omp on PATH',{timeout:40000},async()=>{
   const root=await mkdtemp(join(tmpdir(),'omp-bun-shadow-test-'));
   try{
     const env=await testEnvironment(root);
@@ -22,12 +35,73 @@ test('CLI smoke rejects a bare executable even when npm shadows omp on PATH',asy
     const pathKey=Object.keys(env).find(key=>key.toUpperCase()==='PATH')??'PATH';
     env[pathKey]=[bin,env[pathKey]].filter(Boolean).join(delimiter);
     env.OMNIROUTE_SMOKE_CLI='omp';
-    const smoke=fileURLToPath(new URL('./cli-smoke.ts',import.meta.url));
-    const result=spawnSync(process.execPath,[launcher,smoke],{env,encoding:'utf8',timeout:10000,killSignal:'SIGKILL'});
-    assert.ifError(result.error);
-    assert.equal(result.status,1,result.stderr);
+    const result=await launch(root,env,[smoke]);
+    assert.equal(result.code,1,result.stderr);
     assert.match(result.stderr,/OMNIROUTE_SMOKE_CLI.*absolute/i);
     await assert.rejects(access(shadow+'.ran'),{code:'ENOENT'});
+  }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+});
+
+for(const via of ['absolute path','symlink'] as const){
+  test(`CLI smoke rejects the SDK launcher by ${via} before executing it`,{timeout:40000},async()=>{
+    const root=await mkdtemp(join(tmpdir(),'omp-bun-sdk-launcher-'));
+    try{
+      const env=await testEnvironment(root);
+      const sdk=join(root,'node_modules','@oh-my-pi','pi-coding-agent');
+      const dist=join(sdk,'dist'),cli=join(dist,'cli.js'),marker=join(root,'sdk-cli.ran');
+      await mkdir(dist,{recursive:true});
+      await writeFile(join(sdk,'package.json'),JSON.stringify({name:'@oh-my-pi/pi-coding-agent',bin:{omp:'dist/cli.js'}}));
+      await writeFile(cli,`#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(marker)},'ran');
+process.exit(42);
+`,{mode:0o755});
+      env.OMNIROUTE_SMOKE_CLI=cli;
+      if(via==='symlink'){
+        const bin=join(root,'node_modules','.bin');
+        if(process.platform==='win32'){
+          // A directory junction does not require the Windows file symlink privilege.
+          await symlink(dist,bin,'junction');
+          env.OMNIROUTE_SMOKE_CLI=join(bin,'cli.js');
+        }else{
+          await mkdir(bin);
+          env.OMNIROUTE_SMOKE_CLI=join(bin,'omp');
+          await symlink(cli,env.OMNIROUTE_SMOKE_CLI);
+        }
+      }
+      const result=await launch(root,env,[smoke]);
+      await assert.rejects(access(marker),{code:'ENOENT'});
+      assert.equal(result.code,1,result.stderr);
+      assert.match(result.stderr,/standalone|native executable|SDK launcher/i);
+    }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+  });
+}
+
+test('Importing the OMP RPC client cannot restore launch-directory dotenv settings or select a CLI',{timeout:40000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-bun-sdk-dotenv-'));
+  try{
+    const env=await testEnvironment(root);
+    delete env.OMNIROUTE_SMOKE_CLI;
+    await writeFile(join(root,'.env'),[
+      'DOTENV_MARKER=synthetic-dotenv','OMNIROUTE_API_KEY=synthetic-dotenv-key',
+      `OMNIROUTE_SMOKE_CLI='${join(root,'dotenv-cli')}'`,
+    ].join('\n'));
+    const rpc=import.meta.resolve('@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client');
+    const probe=join(root,'sdk probe.ts');
+    await writeFile(probe,`
+      import assert from 'node:assert/strict';
+      import { RpcClient } from ${JSON.stringify(rpc)};
+      import { smokeCliPath } from ${JSON.stringify(new URL('./run-bun.ts',import.meta.url).href)};
+      assert.equal(typeof RpcClient,'function');
+      for(const key of ['DOTENV_MARKER','OMNIROUTE_API_KEY','OMNIROUTE_SMOKE_CLI']){
+        assert.equal(Bun.env[key],undefined,key);
+        assert.equal(process.env[key],undefined,key);
+      }
+      assert.equal(smokeCliPath(),undefined);
+      console.log('RPC import isolated');
+    `);
+    const result=await launch(root,env,['./sdk probe.ts']);
+    assert.equal(result.code,0,result.stderr);
+    assert.match(result.stdout,/RPC import isolated/);
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
 
@@ -72,15 +146,7 @@ for(const mode of ['script','failure','test'] as const){
       await writeFile(probe,checks+(mode==='test'
         ?"import { test } from 'bun:test';test('real startup isolation',check);"
         :`check();assert.deepEqual(process.argv.slice(2),${JSON.stringify(args)});process.exit(${mode==='failure'?23:0});`));
-      const {promise,resolve,reject}=Promise.withResolvers<{code:number|null;signal:NodeJS.Signals|null;stdout:string;stderr:string}>();
-      const child=spawn(process.execPath,[launcher,...(mode==='test'?['test',probe]:[probe,...args])],
-        {cwd:root,env,stdio:['ignore','pipe','pipe'],timeout:30000,killSignal:'SIGTERM'});
-      let stdout='',stderr='';
-      child.stdout.setEncoding('utf8');child.stdout.on('data',chunk=>{stdout+=chunk;});
-      child.stderr.setEncoding('utf8');child.stderr.on('data',chunk=>{stderr+=chunk;});
-      child.once('error',reject);child.once('close',(code,signal)=>resolve({code,signal,stdout,stderr}));
-      const result=await promise;
-      assert.equal(result.signal,null,result.stderr);
+      const result=await launch(root,env,mode==='test'?['test',probe]:[probe,...args]);
       assert.equal(result.code,mode==='failure'?23:0,result.stderr+'\n'+result.stdout);
       const match=/^ISOLATED_HOME=(.+)$/m.exec(result.stdout);assert.ok(match,result.stdout);
       const isolatedHome=JSON.parse(match[1]);

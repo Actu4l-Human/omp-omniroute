@@ -32,6 +32,17 @@ test('session detail maps the same row shape and bounds the id',async()=>{
   assert.equal(detail.session.tokens?.cacheCreation,5);assert.equal(detail.recentRequests.length,1);
   await assert.rejects(fetchSessionDetail(config,'secret','bad id'),/Invalid session id/);
 });
+test('session reports do not retain clipped bearer prefixes in timestamps or recent request labels',async()=>{
+  const key='session-bearer-fixture';
+  const stamped={...session,firstSeenAt:'x'.repeat(28)+key,lastModel:'y'.repeat(108)+key};
+  const list=await fetchSessions(config,key,response({sessions:[stamped],total:1,limit:20,offset:0}));
+  const detail=await fetchSessionDetail(config,key,session.id,response({session:stamped,recentRequests:[
+    {provider:'p'.repeat(108)+key,model:'safe-model',timestamp:'t'.repeat(28)+key,status:200},
+  ]}));
+  assert.equal(list.sessions[0].requestCount,4);
+  assert.equal(detail.recentRequests[0].model,'safe-model');
+  assert.doesNotMatch(JSON.stringify([list,detail]),/session-bear/);
+});
 test('dot-segment session ids are refused before any request is sent',async()=>{
   let calls=0;const counting=(async()=>{calls++;return Response.json({session});}) as unknown as typeof fetch;
   for(const id of ['..','.'])await assert.rejects(fetchSessionDetail(config,'secret',id,counting),/Invalid OmniRoute session id/);

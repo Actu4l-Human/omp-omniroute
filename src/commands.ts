@@ -1,6 +1,8 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Config} from './catalog.ts';
 import {fetchModelHealth,runDoctor,type DoctorReport} from './doctor.ts';
+import {redactCredentials} from './redaction.ts';
+import type {Registration} from './registration.ts';
 import {querySessions,scopedSpend} from './session-query.ts';
 import {fetchSpend,SPEND_RANGES} from './spend.ts';
 import {redactText} from './telemetry.ts';
@@ -30,40 +32,49 @@ function sessionCompletions(prefix:string) {
   return completions(partial,sessionFlags.filter(flag=>!args.includes(flag)),head);
 }
 
-// Resolve the credential and attribution for the same session, even if OMP switches during authentication.
-async function credentials(ctx:ExtensionContext) {
+async function credentials(ctx:ExtensionContext,sessionId:string|undefined) {
   try {
-    const sessionId=ctx.sessionManager?.getSessionId?.();
     const key=await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,sessionId);
     const value=key?.trim();
     if(!key || !value || value==='N/A' || value==='OMNIROUTE_API_KEY' || /[\r\n]/.test(key))return undefined;
-    return {key,sessionId};
+    return key;
   } catch {return undefined;}
 }
 
 export function registerDiagnosticCommands(
   pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,env:Record<string,string|undefined>,
   show:(ctx:ExtensionContext,data:unknown,type?:NoticeType,effectiveKey?:string)=>void,
-  onDoctor:(report:DoctorReport)=>void,binding?:()=>unknown,
-):(ctx:ExtensionContext,id:string)=>Promise<unknown> {
-  async function lookup<T>(ctx:ExtensionContext,request:(key:string,sessionId?:string)=>Promise<T>,onReport?:(report:T)=>NoticeType):Promise<void> {
+  onDoctor:(report:DoctorReport)=>void,binding?:()=>unknown,provider?:Registration,
+):(ctx:ExtensionContext,id:string,display?:(health:unknown,key?:string)=>void)=>Promise<unknown> {
+  const settings=()=>provider?.state.config??config;
+  // A branch replaces the binding; /fresh and /clear can change only the wire ID.
+  function session(ctx:ExtensionContext) {
     const owner=binding?.();
-    const auth=await credentials(ctx);
-    if(owner!==binding?.())return;
-    if(!auth){
+    const wireId=()=>provider?provider.wireSessionId(ctx):ctx.sessionManager?.getSessionId?.();
+    const sessionId=wireId();
+    return {sessionId,current:()=>owner===binding?.() && sessionId===wireId()};
+  }
+  async function lookup<T>(ctx:ExtensionContext,request:(key:string,sessionId?:string)=>Promise<T>,onReport?:(report:T)=>NoticeType,requiresSession=false):Promise<void> {
+    const {sessionId,current}=session(ctx);
+    if(requiresSession && !sessionId?.trim()){
+      show(ctx,'The current OMP session ID is unavailable.','warning');
+      return;
+    }
+    const key=await credentials(ctx,sessionId);
+    if(!current())return;
+    if(!key){
       show(ctx,'OMP could not resolve a valid OmniRoute API key for this session. Check provider authentication.','warning');
       return;
     }
-    const {key,sessionId}=auth;
     let report:T;
     try {report=await request(key,sessionId);}
     catch(error) {
-      if(owner!==binding?.())return;
-      const message=error instanceof Error?redactText(error.message,[key,env.OMNIROUTE_API_KEY??'']):'OmniRoute lookup failed';
+      if(!current())return;
+      const message=error instanceof Error?redactText(redactCredentials(error.message,[key,env.OMNIROUTE_API_KEY])):'OmniRoute lookup failed';
       show(ctx,message,'warning',key);
       return;
     }
-    if(owner!==binding?.())return;
+    if(!current())return;
     let type:NoticeType;
     try {type=onReport?.(report)??'info';}
     catch {show(ctx,'Unable to record the OmniRoute diagnostic report.','warning',key);return;}
@@ -73,36 +84,46 @@ export function registerDiagnosticCommands(
   pi.registerCommand('omniroute-usage',{description:'Read key-scoped gateway usage and quota data',
     handler:async(args,ctx)=>{
       if(args.trim()){show(ctx,'Usage: /omniroute-usage','warning');return;}
-      await lookup(ctx,key=>fetchUsageSnapshot(config,key,fetchImpl));
+      await lookup(ctx,key=>fetchUsageSnapshot(settings(),key,fetchImpl,undefined,env.OMNIROUTE_API_KEY));
     },
   });
   pi.registerCommand('omniroute-sessions',{description:`Inspect by id or list key-scoped sessions: /omniroute-sessions [id | [current] [--sort ${sessionSorts.join('|')}] [--limit 1-100] [--offset N] [--order asc|desc] [--from ISO] [--to ISO] [--project name] [--client name]]`,
     getArgumentCompletions:sessionCompletions,
-    handler:(args,ctx)=>lookup(ctx,(key,id)=>querySessions(config,key,args,id,fetchImpl)),
+    handler:(args,ctx)=>lookup(ctx,(key,id)=>querySessions(settings(),key,args,id,fetchImpl,env.OMNIROUTE_API_KEY),undefined,/^current(?:\s|$)/.test(args.trimStart())),
   });
   pi.registerCommand('omniroute-spend',{description:`Show key, session or project usage and cost: ${spendUsage}`,
     getArgumentCompletions:prefix=>completions(prefix.trimStart(),spendChoices),
     handler:async(args,ctx)=>{
       const input=args.trim()||'30d';
       const range=SPEND_RANGES.find(value=>value===input);
-      if(range)return lookup(ctx,key=>fetchSpend(config,key,range,fetchImpl));
+      if(range)return lookup(ctx,key=>fetchSpend(settings(),key,range,fetchImpl,undefined,env.OMNIROUTE_API_KEY));
       if(!/^(session|project)(?:\s|$)/.test(input)){show(ctx,`Usage: ${spendUsage}`,'warning');return;}
-      await lookup(ctx,(key,id)=>scopedSpend(config,key,args,id,fetchImpl));
+      await lookup(ctx,(key,id)=>scopedSpend(settings(),key,args,id,fetchImpl,env.OMNIROUTE_API_KEY),undefined,input==='session'||input==='project');
     },
   });
   pi.registerCommand('omniroute-doctor',{description:'Validate local overrides and read-only authenticated catalog, version and health checks',
     handler:async(args,ctx)=>{
       if(args.trim()){show(ctx,'Usage: /omniroute-doctor','warning');return;}
-      await lookup(ctx,key=>runDoctor(config,key,fetchImpl),report=>{
+      await lookup(ctx,key=>{
+        const ready=provider?!!ctx.models && provider.readiness(ctx):undefined;
+        return runDoctor(settings(),key,fetchImpl,ready,env.OMNIROUTE_API_KEY);
+      },report=>{
         onDoctor(report);
         return report.checks.some(c=>c.status==='error')?'error':report.checks.some(c=>c.status==='warning')?'warning':'info';
       });
     },
   });
-  return async(ctx,id)=>{
-    const auth=await credentials(ctx);
-    if(!auth)return undefined;
-    try {return await fetchModelHealth(config,auth.key,id,fetchImpl);}
-    catch {return undefined;}
+  return async(ctx,id,display)=>{
+    const {sessionId,current}=session(ctx);
+    const key=await credentials(ctx,sessionId);
+    if(!current())return;
+    let health;
+    if(key){
+      try {health=await fetchModelHealth(settings(),key,id,fetchImpl);}
+      catch { /* Health is optional; the local catalog is still useful. */ }
+      if(!current())return;
+    }
+    display?.(health,key);
+    return health;
   };
 }

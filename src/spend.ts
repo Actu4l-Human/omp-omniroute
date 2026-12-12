@@ -1,6 +1,6 @@
 import type {Config} from './catalog.ts';
 import {getGatewayJson,GatewayError,asRecord} from './gateway.ts';
-import {reportLabel as str} from './sessions.ts';
+import {reportLabel} from './sessions.ts';
 import {nonnegative as num} from './cost.ts';
 
 /** OmniRoute release/v3.8.55-line GET /v1/me/usage (key-scoped, requires the self:usage scope and the QUOTA_SELF_PANEL flag). */
@@ -28,7 +28,8 @@ function totals(r:Record<string,unknown>):SpendTotals {
   return result;
 }
 
-export function mapSpend(payload:unknown,range:SpendRange):SpendReport {
+export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (string|undefined)[]=[]):SpendReport {
+  const str=(value:unknown,max?:number)=>reportLabel(value,max,secrets);
   const root=asRecord(payload);const summary=asRecord(root?.summary);
   const summaryTotals=summary&&totals(summary);
   if(!root || !summary || !summaryTotals || !Object.keys(summaryTotals).length
@@ -57,9 +58,9 @@ export function mapSpend(payload:unknown,range:SpendRange):SpendReport {
     byProvider,byModel:models,byModelTruncated:root.byModelTruncated===true || validModels>MAX_MODELS,notes,
   };
 }
-export async function fetchSpend(config:Config,key:string|undefined,range:SpendRange='30d',fetchImpl:typeof fetch=fetch,signal?:AbortSignal):Promise<SpendReport> {
+export async function fetchSpend(config:Config,key:string|undefined,range:SpendRange='30d',fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string):Promise<SpendReport> {
   if(!SPEND_RANGES.includes(range))throw new Error('Invalid spend range');
-  try {return mapSpend((await getGatewayJson(config,'meUsage',key,fetchImpl,signal,'','?range='+range)).payload,range);}
+  try {return mapSpend((await getGatewayJson(config,'meUsage',key,fetchImpl,signal,'','?range='+range)).payload,range,[key,envKey]);}
   catch(error){
     if(error instanceof GatewayError && error.status===403)throw new Error('OmniRoute self-service usage requires the self:usage key scope (HTTP 403); ask your gateway administrator to enable it if desired');
     if(error instanceof GatewayError && error.status===401)throw new Error('OmniRoute self-service usage authentication failed (HTTP 401); check your API key');

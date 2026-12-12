@@ -145,10 +145,17 @@ function applyLongContext(cost: ModelCost, value: unknown): void {
   if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) return;
   cost.longContext = {inputThreshold:threshold, inputThresholdInclusive:inclusive, input, output, cacheRead, cacheWrite};
 }
+// Exact MP3-only routes from OmniRoute's audio registry, including the Qwen routing alias.
+const mp3OnlySpeech: Record<string,true> = {
+  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true,
+  'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus':true, 'qct/qwen-audio-3.0-tts-plus':true,
+  'deapi/Kokoro':true, 'deapi/Chatterbox':true,
+  'deapi/Qwen3_TTS_12Hz_1_7B_CustomVoice':true, 'deapi/Qwen3_TTS_12Hz_1_7B_VoiceDesign':true,
+};
 function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
   if(override?.speech_formats)return override.speech_formats;
   if(id==='ollama-local/phonon')return ['wav','pcm'];
-  if(id==='gtts/default')return ['mp3'];
+  if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
   const formats=row.speech_formats;
   if(!Array.isArray(formats))return undefined;
   const supported=SPEECH_FORMATS.filter(format=>formats.includes(format));
@@ -176,6 +183,8 @@ function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean 
   if((Object.hasOwn(antigravityProviders,owner)||Object.hasOwn(antigravityProviders,prefix))&&
     /^claude-(?:opus|sonnet|haiku)-(?:[5-9]|\d{2,})-\d+-(?:low|medium|high)$/i.test(bare))return false;
   const base=bare.slice(0,bare.lastIndexOf('-'));
+  // modelSpecs matches canonical IDs by prefix (e.g. opus-5-thinking), but not dotted or Bedrock aliases.
+  if(/^claude-(?:opus-4-[5-8]|opus-5|sonnet-4-[56]|sonnet-5|haiku-4-5-20251001|haiku-5-5|fable-5)/i.test(base))return true;
   const match=/^(?:(?:(?:eu|us|global)\.)?anthropic\.)?claude-(\w+-\d+(?:[.-]\d{1,2})?)(?:-\d{8}|-fast)?$/i.exec(base);
   return !!match && Object.hasOwn(claudeEffortBases,match[1].toLowerCase().replace('.','-'));
 }
@@ -329,9 +338,10 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   }
   return {models, metadata, skipped, rejections, diagnostics};
 }
-export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch): Promise<{data: unknown[];lastGood?:true}> {
+export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string): Promise<{data: unknown[];lastGood?:true}> {
   try {
-    const {payload,headers}=await getCatalogPages(config,key,fetchImpl);
+    const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey);
+    if(payload.data.length && !payload.data.some(row=>isModelId(record(row)?.id)))throw new GatewayError('OmniRoute models response has no usable model IDs','invalid-shape');
     const state=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
     return state==='last-good'||state==='stale'?{data:payload.data,lastGood:true}:{data:payload.data};
   } catch(error) {

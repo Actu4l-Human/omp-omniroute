@@ -73,9 +73,11 @@ In the session:
 /omniroute-refresh
 ```
 
-**A public catalog can list models without verifying your key.** `/omniroute-doctor` validates overrides and uses **GETs only** to check the catalog, model health, sessions, spend, legacy usage and self-service status. It reports identity separately from catalog access. None of these checks tests inference.
+**A public catalog can list models without verifying your key.** `/omniroute-doctor` validates overrides and uses **GETs only** to check the catalog, model health, sessions, spend, legacy usage and self-service status. It reports identity separately from catalog access. An unavailable range-spend endpoint does not rule out session or project reports. None of these checks tests inference.
 
 `/omniroute-status` distinguishes the last doctor permission checks from catalog freshness, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. A missing model warns without switching your selection. Use `/omniroute-model <ID or selector>` for mapping, retry timing and observations about whether the route honored thinking off. Missing observations are not failures. Tab completes model IDs and request controls.
+
+Upgrading from 1.8.1? OMP 19.5.1's standard profile cache can use legacy Chat Completions during a discovery outage. For [mixed selections or custom caches](docs/configuration.md#cache-limitations-and-troubleshooting), refresh online and reselect a current model before relying on native controls.
 
 ### Optional judgments, web search and video
 
@@ -83,9 +85,9 @@ All three are **off by default**. Set only the environment variables you need be
 
 | Enable | Use |
 | --- | --- |
-| `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to a model from `omniroute-systemone` or `omniroute-decisions`. These providers discover `GET /v1/systemone/models` separately from chat so the same gateway ID can serve both roles. |
-| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model. OMP's `web_search` tool can then use the provider's `webSearch` hook for `POST /v1/search`. The gateway chooses the search backend. |
-| `OMNIROUTE_VIDEO=true` | Run `/omniroute-video generate <model-id> <filename.mp4> <prompt>` or use the optional Fal `queue` and `poll` commands. Use a new `.mp4` or `.webm` filename in the working directory. |
+| `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays). Review fallback judges before sharing inputs. |
+| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. Even with `web: []` in the fallback chain, OMP can try xAI or Hacker News first for unpinned X/HN searches. |
+| `OMNIROUTE_VIDEO=true` | In the interactive UI, run `/omniroute-video` for limits **before paying** for `generate` or Fal `queue`. Keep any job receipt. A timeout or missing file does not mean there was no charge. |
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
@@ -100,7 +102,9 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 | `/omniroute-spend [1d\|7d\|30d\|90d]` | Key-wide spend (default `30d`); requires `self:usage` and `QUOTA_SELF_PANEL` |
 | `/omniroute-spend session` or `/omniroute-spend project [name]` | Session-based reports (`self:usage`); no key-wide fallback when the exact scope cannot be established |
 
-Inspection is on by default. It records metadata, not prompts or replies. Request IDs, model names and opaque session tags can still link activity across requests. `/omniroute-controls inspect off` stops future inspection; `private on` alone does not. See [retention and privacy limits](docs/configuration.md#inspector-alerts-and-request-controls).
+Inspection is on by default. It records metadata, not prompts or replies. `/omniroute-controls inspect off` stops future inspection; `private on` alone does not. [Sticky mode](docs/configuration.md#request-attribution-and-rate-limit-visibility-omniroute-3854) separately masks chat session headers and session-derived Responses cache keys, not all identifying data. See [retention and privacy limits](docs/configuration.md#inspector-alerts-and-request-controls).
+
+Current-session spend follows the primary provider session, which can change after `/fresh` or `/clear` even within one transcript. If attribution is ambiguous, the extension does not guess. [Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps; check `/omniroute-usage` for metered budgets, uncapped spend and scoped quotas.
 
 ## Self-hosted gateway requirements
 

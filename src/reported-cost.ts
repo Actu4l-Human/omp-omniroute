@@ -2,7 +2,7 @@ import {createAssistantMessageEventStream,streamSimple,type AssistantMessage,typ
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
-import {buildRequestHeaders,createRequestObserver,type RequestControls,type RequestRecord} from './telemetry.ts';
+import {buildRequestHeaders,createRequestObserver,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
 export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;}
 export interface AdapterDependencies {
@@ -28,6 +28,14 @@ export function rejectRedirects(base:FetchImpl):FetchImpl {
   if(base.preconnect)guarded.preconnect=base.preconnect;
   return guarded;
 }
+function snapshotPricing(model:Model<Api>):string {
+  const {input,output,cacheRead,cacheWrite}=model.cost;
+  if(input>0||output>0||cacheRead>0||cacheWrite>0)return 'estimated';
+  if(model.pricingStatus==='unknown'||model.pricingStatus==='variable')return model.pricingStatus;
+  // OMP drops custom pricingStatus. mapCatalog marks every placeholder on the
+  // dispatched name, leaving explicit zero-rate cards unmarked even offline.
+  return / \[price (unknown|variable)\](?: \[credit-metered\])?$/.exec(model.name)?.[1]??'estimated';
+}
 /** Provider-scoped wrapper. The native API is never replaced globally. */
 export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:NativeChatStreams) {
   // Both entry points share observation and headers; only the legacy adapter
@@ -39,17 +47,25 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const parentSessionId=options.parentSessionId;
     const headers=enabled?buildRequestHeaders(settings,sessionId,options.headers):options.headers;
     const nativeOptions={...options,headers,fetch:rejectRedirects(options.fetch??fetch)};
-    if(settings.stickySessions&&model.api==='anthropic-messages'){
-      // OMP sets X-Claude-Code-Session-Id after merging headers, even with app headers omitted.
+    if(settings.stickySessions){
+      // OMP builds native session headers and the implicit OpenAI prompt_cache_key
+      // from these options after merging headers. Keep independent cache keys intact.
       if(sessionId)nativeOptions.sessionId=headers?.['X-Session-Id'];
-      nativeOptions.parentSessionId=undefined;
+      if(parentSessionId)nativeOptions.parentSessionId=model.api==='anthropic-messages'?undefined:sessionTag(parentSessionId);
+      if(options.promptCacheKey&&options.promptCacheKey===sessionId)nativeOptions.promptCacheKey=nativeOptions.sessionId;
+      else if(options.promptCacheKey&&options.promptCacheKey===parentSessionId)nativeOptions.promptCacheKey=nativeOptions.parentSessionId;
     }
     if(!settings.reportedCost&&!settings.inspectRequests) return delegate(nativeOptions);
     const output=createAssistantMessageEventStream();
-    const secrets=[...(deps.getSecrets?.()??[]),...(typeof options?.apiKey==='string'?[options.apiKey]:[])];
-    if(sessionId)secrets.push(sessionId);
-    if(parentSessionId)secrets.push(parentSessionId);
-    const observer=createRequestObserver(model.id,deps.getPricingStatus?.(model.id),Date.now(),secrets);
+    const secrets:string[]=[];
+    if(settings.inspectRequests){
+      secrets.push(...(deps.getSecrets?.()??[]));
+      if(typeof options.apiKey==='string')secrets.push(options.apiKey);
+      if(sessionId)secrets.push(sessionId);
+      if(parentSessionId)secrets.push(parentSessionId);
+    }
+    const pricing=settings.inspectRequests?deps.getPricingStatus?.(model.id)??snapshotPricing(model):undefined;
+    const observer=createRequestObserver(model.id,pricing,Date.now(),secrets,settings.inspectRequests);
     const account=(message:AssistantMessage)=>{
       const cost=message.usage.cost;
       const originalTotal=cost.total;
@@ -68,17 +84,21 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       try {
         const inner=delegate({
           ...nativeOptions,
-          ...(settings.inspectRequests?{
-            onPayload:async(payload,wireModel,signal)=>{
+          onPayload:async(payload,wireModel,signal)=>{
+            let sent:unknown;
+            try{
               const replacement=await options.onPayload?.(payload,wireModel,signal);
-              try{observer.payload(replacement===undefined?payload:replacement);}catch{/* Inspection must not break inference. */}
+              if(settings.inspectRequests)sent=replacement===undefined?payload:replacement;
               return replacement;
-            },
-            onProviderRetry:(retry,wireModel)=>{
-              observer.retry(retry);
-              options.onProviderRetry?.(retry,wireModel);
-            },
-          }:{}),
+            }finally{
+              // Retire a tokenless attempt even if the new payload hook rejects before HTTP.
+              try{observer.payload(sent);}catch{/* Inspection must not break inference. */}
+            }
+          },
+          onProviderRetry:(retry,wireModel)=>{
+            observer.retry(retry);
+            options.onProviderRetry?.(retry,wireModel);
+          },
           onResponse:async(response,wireModel,signal)=>{observer.response(response);await options?.onResponse?.(response,wireModel,signal);},
           onDiscardedAttempt:(message,reason)=>{
             // OMP journals this attempt separately. Settle it before the observer resets.

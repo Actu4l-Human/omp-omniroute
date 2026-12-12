@@ -5,14 +5,35 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node
 const origin='https://127.0.0.1:20128';
 const config=readConfig({OMNIROUTE_BASE_URL:origin+'/v1'});
 const paths=['/v1/models?limit=500','/v1/models/health','/v1/me/sessions','/v1/me/usage?range=1d','/api/usage/om-usage?format=json','/v1/me/status'];
+const generatedAt='2026-12-01T12:00:00.000Z';
+const periodStartAt='2026-12-01T00:00:00.000Z';
+const emptyWindow={
+ costUsd:0,listPriceUsd:0,unpricedRequests:0,requests:0,
+ tokens:{input:0,output:0,cacheRead:0,cacheCreation:0,reasoning:0,total:0},
+};
+const selfStatus={
+ apiKey:{id:'key-id',name:'private detail'},generatedAt,limits:[],
+ usage:{
+  cost:{period:'monthly',currency:'USD',periodStartAt,resetAt:'2027-01-01T00:00:00.000Z',usedUsd:0,limitUsd:null,
+   remainingUsd:null,usedPercent:null,warningThreshold:null,listPriceUsd:0,unpricedRequests:0},
+  tokens:{periodStartAt,inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheCreationTokens:0,reasoningTokens:0,totalTokens:0},
+  daily:{...emptyWindow,periodStartAt,resetAt:'2026-12-02T00:00:00.000Z'},
+  weekly:{...emptyWindow,periodStartAt:'2026-11-30T00:00:00.000Z',resetAt:'2026-12-07T00:00:00.000Z'},
+ },
+};
 function fixture(path:string):Response {
  switch(path){
   case '/v1/models?limit=500':return Response.json({data:[{id:'a'}]});
   case '/v1/models/health':return Response.json({data:[{id:'a',state:'ok'}]});
   case '/v1/me/sessions':return Response.json({sessions:[],total:0,limit:20,offset:0});
-  case '/v1/me/usage?range=1d':return Response.json({summary:{requests:0},byProvider:[],byModel:[]});
-  case '/api/usage/om-usage?format=json':return Response.json({allowed:true,personal:{},providers:[]});
-  case '/v1/me/status':return Response.json({usage:{tokens:{inputTokens:0}},limits:[]});
+  case '/v1/me/usage?range=1d':return Response.json({
+   range:'1d',generatedAt,coverage:{from:'2026-11-30T12:00:00.000Z',to:generatedAt,retentionDays:30,truncatedByRetention:false},
+   summary:{requests:0,promptTokens:0,completionTokens:0,totalTokens:0,costUsd:0,listPriceUsd:0,successfulRequests:0,
+    successRatePct:0,uniqueModels:0,avgLatencyMs:0,firstRequest:null,lastRequest:null},
+   daily:[],dailyByModel:[],byProvider:[],byModel:[],byModelTruncated:false,
+  });
+  case '/api/usage/om-usage?format=json':return Response.json({allowed:true,personal:null,provider:null,providers:[]});
+  case '/v1/me/status':return Response.json(selfStatus);
   default:return new Response(null,{status:404});
  }
 }
@@ -51,6 +72,25 @@ test('stale catalog warns, but an invalid continuation stops all optional probes
  });
  assert.deepEqual(seen,[origin+'/v1/models?limit=500',origin+'/v1/models?limit=500&after=a']);
  assert.equal(failed.modelCount,undefined);assert.equal(failed.checks.find(c=>c.id==='models')?.status,'error');
+});
+test('doctor stops at a 200 catalog error or refusal even when the page carries data',async()=>{
+ for(const failure of [{error:{message:'private rejection'}},{allowed:false}]){
+  for(const page of [1,2]){
+   const seen:string[]=[];
+   const report=await runDoctor(config,'secret',async url=>{
+    const path=String(url).slice(origin.length);
+    seen.push(path);
+    if(seen.length<page)return Response.json({data:[{id:'a'}],has_more:true,last_id:'a'});
+    if(seen.length===page)return Response.json({...failure,data:page===1?[]:[{id:'b'}],has_more:false});
+    return fixture(path);
+   });
+   assert.deepEqual(seen,['/v1/models?limit=500','/v1/models?limit=500&after=a'].slice(0,page));
+   assert.equal(report.modelCount,undefined);
+   assert.equal(report.checks.find(c=>c.id==='models')?.status,'error');
+   assert.notEqual(report.checks.find(c=>c.id==='authentication')?.status,'ok');
+   assert.doesNotMatch(JSON.stringify(report),/private rejection|secret/);
+  }
+ }
 });
 test('catalog schema identity is not a deployment version or an unhealthy gateway',async()=>{
  const r=await runDoctor(config,'secret',async url=>String(url).endsWith('?limit=500')?Response.json({data:[{id:'a'}]},{headers:{'X-Model-Catalog-Version':'model-metadata-v1:static'}}):fixture(String(url).slice(origin.length)));
@@ -107,13 +147,52 @@ test('arbitrary JSON and malformed optional payloads cannot validate a bearer',a
   assert.equal(r.health,undefined);assert.doesNotMatch(JSON.stringify(r),/private detail|secret/);
  }
 });
+const protectedPaths={
+ sessions:'/v1/me/sessions','self-usage':'/v1/me/usage?range=1d',
+ usage:'/api/usage/om-usage?format=json','self-status':'/v1/me/status',
+};
+function doctorWithOnly(path:string,response:Response){
+ return runDoctor(config,'secret',async url=>{
+  const requested=String(url).slice(origin.length);
+  if(requested===path)return response;
+  if(requested.startsWith('/v1/models'))return fixture(requested);
+  return new Response(null,{status:403});
+ });
+}
+test('malformed recognized fields and a bare allow flag are not protected authentication evidence',async()=>{
+ for(const [id,payload] of [
+  ['self-status',{usage:{tokens:{inputTokens:'private detail'}}}],
+  ['self-status',{usage:{tokens:{totalTokens:1.5}}}],
+  ['self-status',{usage:{cost:{usedUsd:-1}}}],
+  ['self-status',{usage:{daily:{requests:'private detail'}}}],
+  ['self-status',{usage:{weekly:{tokens:{total:-1}}}}],
+  ['self-status',{limits:[{id:'daily',used:'private detail',limit:-1}]}],
+  ['usage',{allowed:true}],
+  ['usage',{allowed:true,personal:{dailySpentUsd:'private detail'}}],
+  ['usage',{allowed:true,personal:null,provider:null,providers:'private detail'}],
+  ['usage',{allowed:true,providers:[{provider:42,quotas:'private detail'}]}],
+  ['self-usage',{summary:{requests:-1}}],
+  ['sessions',{sessions:[],total:'private detail',limit:20,offset:0}],
+ ] as const){
+  const report=await doctorWithOnly(protectedPaths[id],Response.json(payload));
+  for(const check of [id,'authentication'])assert.equal(report.checks.find(c=>c.id===check)?.status,'warning',JSON.stringify(payload));
+  assert.doesNotMatch(JSON.stringify(report),/private detail|secret/);
+ }
+});
+test('each protected route can independently verify a bearer even with zero usage or no configured limits',async()=>{
+ for(const [id,path] of Object.entries(protectedPaths)){
+  const report=await doctorWithOnly(path,fixture(path));
+  assert.equal(report.checks.find(c=>c.id===id)?.status,'ok',id);
+  assert.equal(report.checks.find(c=>c.id==='authentication')?.status,'ok',id);
+  assert.doesNotMatch(JSON.stringify(report),/private detail|secret/);
+ }
+});
 test('mixed protected responses distinguish scope, invalid bearer, and access to a valid endpoint',async()=>{
  const r=await runDoctor(config,'secret',async url=>{
   const path=String(url).slice(origin.length);
   if(path==='/v1/me/sessions')return new Response('private detail',{status:403});
   if(path==='/v1/me/usage?range=1d')return new Response('private detail',{status:401});
   if(path==='/api/usage/om-usage?format=json')return Response.json({allowed:false,error:{message:'private detail'}});
-  if(path==='/v1/me/status')return Response.json({limits:[]});
   if(path==='/v1/models/health')throw new Error('private detail secret');
   return fixture(path);
  });
@@ -125,12 +204,7 @@ test('mixed protected responses distinguish scope, invalid bearer, and access to
  assert.doesNotMatch(JSON.stringify(r),/private detail|secret/);
 });
 test('an independently valid self-status can verify the bearer even without other permissions',async()=>{
- const r=await runDoctor(config,'secret',async url=>{
-  const path=String(url).slice(origin.length);
-  if(path==='/v1/me/status')return Response.json({usage:{cost:{usedUsd:0}}});
-  if(path.startsWith('/v1/models'))return fixture(path);
-  return new Response('private detail',{status:403});
- });
+ const r=await doctorWithOnly(protectedPaths['self-status'],Response.json({usage:{cost:{usedUsd:0}}}));
  for(const id of ['self-status','authentication'])assert.equal(r.checks.find(c=>c.id===id)?.status,'ok',id);
  for(const id of ['sessions','self-usage','usage'])assert.equal(r.checks.find(c=>c.id===id)?.status,'warning',id);
  assert.match(r.checks.find(c=>c.id==='usage')!.message,/allowUsageCommand/);
@@ -138,7 +212,7 @@ test('an independently valid self-status can verify the bearer even without othe
 test('a refusal or error envelope is not a successful self-status even with plausible data',async()=>{
  for(const denial of [{allowed:false},{error:'private detail'}]){
   const r=await runDoctor(config,'secret',async url=>String(url).endsWith('/me/status')
-   ?Response.json({...denial,usage:{tokens:{inputTokens:0}},limits:[]}):fixture(String(url).slice(origin.length)));
+   ?Response.json({...selfStatus,...denial}):fixture(String(url).slice(origin.length)));
   assert.equal(r.checks.find(c=>c.id==='self-status')?.status,'warning');
   assert.equal(r.checks.find(c=>c.id==='usage')?.status,'ok');
   assert.doesNotMatch(JSON.stringify(r),/private detail|secret/);
@@ -222,11 +296,24 @@ test('selected health omits invalid details and never substitutes a near match o
  }
 });
 test('self-usage check is informational when absent, warns on missing scope or failure',async()=>{
- for(const [status,expected] of [[404,'ok'],[403,'warning'],[500,'warning']] as const){
-  const r=await runDoctor(config,'secret',(async(url)=>String(url).includes('/me/usage')?new Response('never expose',{status}):Response.json({data:[{id:'a'}]})) as typeof fetch);
+ for(const [status,expected] of [[404,'unavailable'],[403,'warning'],[500,'warning']] as const){
+  const r=await runDoctor(config,'secret',async url=>{
+   const path=String(url).slice(origin.length);
+   return path===protectedPaths['self-usage']?new Response('never expose',{status}):fixture(path);
+  });
   const check=r.checks.find(c=>c.id==='self-usage')!;
-  assert.equal(check.status,expected);assert.ok(!check.message.includes('never expose'));
-  assert.equal(r.checks.find(c=>c.id==='models')?.status,'ok');
+  assert.equal(check.status,expected);assert.doesNotMatch(JSON.stringify(r),/never expose/);
+  for(const id of ['models','sessions','authentication'])assert.equal(r.checks.find(c=>c.id===id)?.status,'ok',id);
+  if(status===404){
+   assert.ok(!r.checks.some(c=>c.status==='warning'||c.status==='error'));
+   assert.match(check.message,/404/);
+   assert.match(check.message,/QUOTA_SELF_PANEL/);
+   assert.match(check.message,/range/i);
+   assert.match(check.message,/\bsession\b/i);
+   assert.match(check.message,/\bproject\b/i);
+   assert.match(check.message,/\/me\/sessions|separate|independent|unaffected|still available/i);
+   assert.doesNotMatch(check.message,/\/omniroute-spend is unavailable/i);
+  }
  }
  const ok=await runDoctor(config,'secret',async url=>fixture(String(url).slice(origin.length)));
  assert.equal(ok.checks.find(c=>c.id==='self-usage')?.status,'ok');assert.match(ok.checks.find(c=>c.id==='self-usage')!.message,/available/);

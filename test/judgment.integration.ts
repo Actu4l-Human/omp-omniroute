@@ -1,4 +1,4 @@
-import {afterAll,beforeAll,expect,test} from 'bun:test';
+import {afterAll,beforeAll,beforeEach,expect,test} from 'bun:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -50,7 +50,12 @@ beforeAll(async()=>{
         {headers:{'X-OmniRoute-Catalog-Status':status}});
     }
     if(request.method==='POST' && path===`${prefix}/systemone` && key==='Bearer fixture-systemone'){
-      posts.push({path,body:await request.json()});
+      const body=await request.json();
+      posts.push({path,body});
+      const state=body && typeof body==='object' && 'state' in body?body.state:undefined;
+      if(typeof state==='string'?!state.trim():!state || typeof state!=='object' || Array.isArray(state)){
+        return Response.json({error:{message:'Invalid request',type:'invalid_request_error',code:'bad_request'}},{status:400});
+      }
       return Response.json({model:jev,answers:{ready:{type:'noul',noul:0.875}},usage:{input_tokens:15,output_tokens:1,cost:0.003}});
     }
     if(request.method==='POST' && path===`${prefix}/decisions` && key==='Bearer fixture-decisions'){
@@ -79,6 +84,8 @@ beforeAll(async()=>{
   await registry.refreshRuntimeProviders('online');
 },10000);
 
+beforeEach(()=>{posts.length=0;});
+
 afterAll(async()=>{
   server?.stop(true);registry?.clearSourceRegistrations(root);auth?.close();
   if(root)await rm(root,{recursive:true,force:true});
@@ -99,23 +106,58 @@ test('the authorized decision catalog isolates wire formats, filters IDs and doe
   }
 });
 
+function nativeJudge(provider:string,id:string){
+  const target=registry.find(provider,id);
+  assert.ok(target);
+  return createNativeJudge(target,{apiKey:registry.resolver(target),fetch:loopbackFetch});
+}
+
 for(const [provider,id,api,route,probability] of [
   [systemone,jev,'typesafe','systemone',0.875],[decisions,luna,'openai-decisions','decisions',0.625],
 ] as const){
   test(`${provider} answers typed questions through its own prefixed native endpoint`,async()=>{
-    const target=registry.find(provider,id);
-    assert.ok(target);
-    const judge=createNativeJudge(target,{apiKey:registry.resolver(target),fetch:loopbackFetch});
+    const judge=nativeJudge(provider,id);
     const result=await judge.judge({state:{tests:'passing'},questions:{ready:{type:'noul',instructions:'Ready?'}}},
       {signal:AbortSignal.timeout(3000)});
     expect(result).toMatchObject({api,provider,model:id,answers:{ready:{type:'noul',noul:probability}}});
     expect(result.usage.cost.total).toBe(provider===systemone?0.003:0);
     const path=`${prefix}/${route}`;
-    expect(posts.filter(post=>post.path===path)).toEqual([{path,body:provider===systemone?
+    expect(posts).toEqual([{path,body:provider===systemone?
       {model:jev,state:{tests:'passing'},questions:{ready:{type:'noul',instructions:'Ready?'}}}:
       {model:luna,input:'{"tests":"passing"}',questions:[{name:'ready',type:'predicate',instructions:'Ready?'}]}}]);
   });
 }
+
+test('native System One preserves array items explicitly wrapped in a state record',async()=>{
+  const judge=nativeJudge(systemone,jev);
+  const items=[{suite:'unit',passed:true},{suite:'integration',passed:false}];
+  const result=await judge.judge({state:{items},questions:{ready:{type:'noul',instructions:'Ready?'}}},
+    {signal:AbortSignal.timeout(3000)});
+  expect(result.answers.ready).toEqual({type:'noul',noul:0.875});
+  expect(posts).toEqual([{path:`${prefix}/systemone`,body:{
+    model:jev,state:{items:[{suite:'unit',passed:true},{suite:'integration',passed:false}]},
+    questions:{ready:{type:'noul',instructions:'Ready?'}},
+  }}]);
+});
+
+test('native System One surfaces the gateway 400 for raw array state without resubmitting',async()=>{
+  const judge=nativeJudge(systemone,jev);
+  await assert.rejects(judge.judge({state:['unit','integration'],questions:{ready:{type:'noul',instructions:'Ready?'}}},
+    {signal:AbortSignal.timeout(3000)}),{status:400,code:'bad_request'});
+  expect(posts).toEqual([{path:`${prefix}/systemone`,body:{
+    model:jev,state:['unit','integration'],questions:{ready:{type:'noul',instructions:'Ready?'}},
+  }}]);
+});
+
+test('native Decisions encodes raw array state as JSON input',async()=>{
+  const judge=nativeJudge(decisions,luna);
+  const result=await judge.judge({state:['unit','integration'],questions:{ready:{type:'noul',instructions:'Ready?'}}},
+    {signal:AbortSignal.timeout(3000)});
+  expect(result.answers.ready).toEqual({type:'noul',noul:0.625});
+  expect(posts).toEqual([{path:`${prefix}/decisions`,body:{
+    model:luna,input:'["unit","integration"]',questions:[{name:'ready',type:'predicate',instructions:'Ready?'}],
+  }}]);
+});
 
 test('an unavailable or partially refreshed decision catalog leaves both last-good rosters in OMP',async()=>{
   try {

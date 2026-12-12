@@ -30,6 +30,19 @@ test('remote labels are sanitized and bounded; retention truncation adds a note'
   assert.ok(!r.byModel[0].model.includes('\u001b'));assert.ok(r.byModel[0].model.length<=120);
   assert.equal(r.notes.length,2);assert.match(r.notes[1],/retention/);
 });
+test('key spend reports do not retain bearer prefixes in coverage, summary or model breakdown labels',async()=>{
+  const key='billing-bearer-fixture';
+  const timestamp='t'.repeat(28)+key;
+  const label='p'.repeat(108)+key;
+  const data=payload({coverage:{from:timestamp,to:timestamp,retentionDays:30},
+    summary:{requests:3,firstRequest:timestamp,lastRequest:timestamp},
+    byModel:[{model:'safe-model',provider:label,lastUsed:timestamp,requests:3}]});
+  const report=await fetchSpend(config,key,'7d',async()=>Response.json(data));
+  assert.equal(report.coverage?.retentionDays,30);
+  assert.equal(report.summary.requests,3);
+  assert.equal(report.byModel[0].model,'safe-model');
+  assert.doesNotMatch(JSON.stringify(report),/billing-bear/);
+});
 test('status codes become actionable messages and invalid shapes are rejected',async()=>{
   for(const [status,expected] of [[403,/self:usage/],[401,/authentication failed/],[404,/release\/v3\.8\.55-line build/]] as const)
     await assert.rejects(fetchSpend(config,'secret','7d',(async()=>new Response('never expose',{status})) as typeof fetch),e=>expected.test(String(e))&&!String(e).includes('never expose'));

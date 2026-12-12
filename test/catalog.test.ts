@@ -127,6 +127,7 @@ test('fixed Claude aliases use gateway effort translation without a competing di
     chat({id:'anthropic/claude-sonnet-4.6-medium',owned_by:'anthropic'}),
     chat({id:'kr/claude-opus-5-max',owned_by:'kiro'}),
     chat({id:'openrouter/anthropic/claude-fable-5-xhigh',owned_by:'openrouter'}),
+    chat({id:'tabitoken/claude-opus-5-thinking-high',owned_by:'tabitoken'}),
   ]};
   for(const native of [true,false]) {
     const {models}=mapCatalog(rows,config(),{'cc/claude-opus-5-5-high':{api:'anthropic-messages'}},native);
@@ -143,6 +144,7 @@ test('fixed Claude aliases use gateway effort translation without a competing di
 test('literal upstream tier IDs and unrelated suffixes retain explicit capabilities',()=>{
   const rows={data:[
     chat({id:'cu/claude-opus-5-5-high',owned_by:'cursor'}),
+    chat({id:'cu/claude-opus-5-thinking-high',owned_by:'cursor'}),
     chat({id:'cursor-api/claude-opus-5-5-low'}),
     chat({id:'dva/claude-opus-5-low',owned_by:'devin-cli-agentic'}),
     chat({id:'agy/claude-sonnet-5-5-medium',owned_by:'antigravity'}),
@@ -196,11 +198,15 @@ test('speech formats are model-specific and reviewed overrides take precedence',
   const speech={type:'audio',subtype:'speech'} as const;
   const rows={data:[
     {id:'ollama-local/phonon',...speech},{id:'gtts/default',...speech},
+    {id:'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus',...speech},
+    {id:'other/qwen-audio-3.0-tts-plus',...speech,speech_formats:['wav']},
     {id:'other/phonon',...speech},{id:'custom',...speech,speech_formats:['wav','unsupported','pcm','wav']},
     {id:'stt',type:'audio',subtype:'transcription',speech_formats:['wav']},
   ]};
   assert.deepEqual(mapCatalog(rows,config()).models.map(m=>[m.id,m.speechFormats]),[
-    ['ollama-local/phonon',['wav','pcm']],['gtts/default',['mp3']],['other/phonon',undefined],
+    ['ollama-local/phonon',['wav','pcm']],['gtts/default',['mp3']],
+    ['qwen-cloud-token-plan/qwen-audio-3.0-tts-plus',['mp3']],['other/qwen-audio-3.0-tts-plus',['wav']],
+    ['other/phonon',undefined],
     ['custom',['wav','pcm']],['stt',undefined],
   ]);
   const {models}=mapCatalog(rows,config(),{'ollama-local/phonon':{...speech,speech_formats:['flac']}});
@@ -295,6 +301,19 @@ test('applies comma-separated glob include/exclude filters without changing IDs'
   const opts=readConfig({...env,OMNIROUTE_INCLUDE:'vendor/*,auto/*',OMNIROUTE_EXCLUDE:'*/blocked'});
   const {models}=mapCatalog({data:[chat(),chat({id:'vendor/blocked'}),chat({id:'other/x'})]},opts);
   assert.deepEqual(models.map(x=>x.id),['vendor/chat']);
+});
+test('discovery accepts a genuinely empty catalog and accounts for every locally filtered row',async()=>{
+  const opts=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128',OMNIROUTE_EXCLUDE:'vendor/hidden'});
+  const discover=async(data:unknown[])=>mapCatalog(await fetchCatalog(opts,'fixture-key',
+    async()=>Response.json({object:'list',data,has_more:false})),opts);
+  const empty=await discover([]);
+  assert.deepEqual(empty.models,[]);
+  assert.equal(empty.skipped,0);
+  assert.equal(empty.metadata.size,0);
+  const filtered=await discover([chat({id:'vendor/hidden'}),chat({id:'vendor/no-tools',capabilities:{tool_calling:false}})]);
+  assert.deepEqual(filtered.models,[]);
+  assert.equal(filtered.metadata.size,0);
+  assert.deepEqual([...filtered.rejections],[['vendor/hidden',['exclude']],['vendor/no-tools',['tools-required']]]);
 });
 test('rejects malformed catalog envelopes, skips malformed and duplicate rows', () => {
   assert.throws(()=>mapCatalog({items:[]},config()),/data array/);

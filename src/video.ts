@@ -2,11 +2,11 @@ import {lstat} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,isModelId,type Config} from './catalog.ts';
-import {asRecord,GatewayError,requestGateway} from './gateway.ts';
+import {asRecord,FalSubmissionError,GatewayError,requestGateway} from './gateway.ts';
 import {saveVideo,validateVideoFilename} from './video-output.ts';
 
 const filenameHint='<filename.mp4|filename.webm>';
-const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint}`;
+const generationMinutes=10;
 const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
@@ -69,8 +69,12 @@ function falVideo(result:Record<string,unknown>):VideoItem|undefined {
 }
 
 function safeReference(value:unknown,key:string,prompt:string):value is string {
-  return typeof value==='string' && jobId.test(value) && !value.includes(key) && !/^sk-/i.test(value) &&
-    value!==prompt && !(prompt.length>=8 && value.includes(prompt));
+  return typeof value==='string' && jobId.test(value) && !value.includes(key.trim()) && !key.includes(value) && !/^sk-/i.test(value) &&
+    !prompt.includes(value) && !(prompt.length>=8 && value.includes(prompt));
+}
+
+function uncertainSubmission(id?:string):string {
+  return `Fal submission outcome unknown${id?` (local job ID: ${id})`:''}. You may have been charged. Do not resubmit; check with the gateway operator.`;
 }
 
 function failure(error:unknown,saving:boolean,action:Command['action']):string {
@@ -88,10 +92,16 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
 }
 
 export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch):void {
-  pi.registerCommand('omniroute-video',{description:'Generate or queue a video (may incur charges), or poll a native Fal job. '+usage,
+  const limits=`64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
+  const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint}. Generate and queue require a UI and may incur charges. ${limits}`;
+  pi.registerCommand('omniroute-video',{description:usage,
     handler:async(args,ctx)=>{
       const command=parseCommand(args);
       if(!command)return ctx.ui.notify(usage,'warning');
+      if(command.action!=='poll'){
+        if(typeof ctx.ui?.notify!=='function')return;
+        if(ctx.hasUI!==true)return ctx.ui.notify('Video generation and queue submission require an interactive UI to show the receipt. No request sent.','warning');
+      }
       const cwd=ctx.cwd;
       const session=ctx.sessionManager.getSessionId();
       if(command.action!=='queue'){
@@ -113,11 +123,15 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
       catch {return ctx.ui.notify('Could not resolve the OmniRoute API key for this session.','error');}
       if(session!==ctx.sessionManager.getSessionId())return;
       if(!key?.trim() || ['N/A','OMNIROUTE_API_KEY'].includes(key.trim()) || /[\r\n]/.test(key))return ctx.ui.notify('Check the OmniRoute API key for this session.','error');
+      if(command.action!=='poll' && typeof ctx.ui.confirm==='function'){
+        if(!await ctx.ui.confirm('Submit a potentially billable video request?',limits))return;
+        if(session!==ctx.sessionManager.getSessionId())return;
+      }
       let saving=false;
       try {
         // Ordinary generation polls at the gateway; never treat its provider request_id as a native Fal job.
         const {payload}=command.action==='generate'?
-          await requestGateway(config,'video',key,fetchImpl,{body:{model:command.id,prompt:command.prompt,response_format:'b64_json'},timeoutMs:600_000}):
+          await requestGateway(config,'video',key,fetchImpl,{body:{model:command.id,prompt:command.prompt,response_format:'b64_json'},timeoutMs:generationMinutes*60_000}):
           command.action==='queue'?
             await requestGateway(config,'falSubmit',key,fetchImpl,{body:{endpoint_id:command.id,transport:'queue',input:{prompt:command.prompt}}}):
             await requestGateway(config,'falStatus',key,fetchImpl,{jobId:command.id});
@@ -135,12 +149,14 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
           }
         } else {
           const id=result?.id;
-          if(!result || typeof result.status!=='string' || (command.action==='queue'?!safeReference(id,key,command.prompt):id!==command.id)){
+          if(!result || typeof result.status!=='string' || !safeReference(id,key,command.action==='queue'?command.prompt:'') ||
+            (command.action==='poll' && id!==command.id)){
             return ctx.ui.notify('Invalid Fal job receipt. Check the gateway before submitting again.','error');
           }
           const status=result.status.toUpperCase();
           if(failed.includes(status))return ctx.ui.notify('Fal video job failed or was cancelled.','error');
-          if(status==='SUBMISSION_UNKNOWN')return ctx.ui.notify('Fal submission outcome unknown. Check the gateway before submitting again.','warning');
+          if(status==='SUBMISSION_UNKNOWN')return ctx.ui.notify(uncertainSubmission(id),'warning');
+          if(status==='SUBMITTED')return ctx.ui.notify(`Fal job ${id} was submitted, but tracking is incomplete. Do not resubmit; check with the gateway operator.`,'warning');
           if(!pending.includes(status) && status!=='COMPLETED')return ctx.ui.notify('Unrecognized Fal job status. Check the gateway.','error');
           if(command.action==='queue'){
             const state=status==='COMPLETED'?'completed':'pending';
@@ -154,7 +170,12 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
         const bytes=await saveVideo(config,key,fetchImpl,cwd,command.filename,item);
         if(session===ctx.sessionManager.getSessionId())ctx.ui.notify(`Saved ${command.filename.includes(key)?'video':command.filename} (${bytes} bytes).`,'info');
       } catch(error){
-        if(session===ctx.sessionManager.getSessionId())ctx.ui.notify(failure(error,saving,command.action),'error');
+        if(session!==ctx.sessionManager.getSessionId())return;
+        if(command.action==='queue' && error instanceof FalSubmissionError){
+          const id=error.jobId;
+          return ctx.ui.notify(uncertainSubmission(safeReference(id,key,command.prompt)?id:undefined),'warning');
+        }
+        ctx.ui.notify(failure(error,saving,command.action),'error');
       }
     },
   });

@@ -1,12 +1,14 @@
 import {isModelId,usesChatAdapter,type Config} from './catalog.ts';
 import {getCatalogPages} from './catalog-pages.ts';
+import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,gatewayUrl} from './gateway.ts';
 import {loadOverrides,auditOverrides,type ModelOverrides,type OverrideDiagnostics} from './overrides.ts';
+import {redactCredentials} from './redaction.ts';
 import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
 
-export interface DoctorCheck {id:string;status:'ok'|'warning'|'error';message?:string}
+export interface DoctorCheck {id:string;status:'ok'|'warning'|'error'|'unavailable';message?:string}
 type ReportCheck=DoctorCheck & {message:string};
 export interface DoctorReport {checks:ReportCheck[];version?:string;modelCount?:number;overrides?:OverrideDiagnostics;health?:{total:number;states:Record<string,number>;coverage:{catalog:number;matched:number;unobserved:number;healthOnly:number}}}
 
@@ -59,27 +61,75 @@ function summarizeHealth(rows:unknown,catalogIds:Set<string>,report:DoctorReport
  return {id:'health',status:healthIds.size===0 || Object.keys(states).some(s=>s!=='ok')?'warning':'ok',message:`${healthIds.size===0?'No health observations received.':'Read-only model health received.'} Coverage (unique exact IDs): ${matched}/${coverage.catalog} catalog IDs matched, ${coverage.unobserved} unobserved, ${coverage.healthOnly} health-only. Unobserved catalog IDs are not evidence of unhealthy models. "ok" means no pause observed by this instance, not guaranteed upstream availability; connection-level pauses may be absent.`};
 }
 
+// Accept partial gateway reports, but not an empty object or a malformed counter.
+function hasMeasurements(value:unknown,fields:readonly string[],found=false):boolean {
+ const row=asRecord(value);
+ if(!row)return false;
+ for(const field of fields){
+  const amount=row[field];
+  if(amount===undefined || (amount===null && (field==='limitUsd' || field.endsWith('LimitUsd'))))continue;
+  if(nonnegative(amount)===undefined || (!field.endsWith('Usd') && !Number.isSafeInteger(amount)))return false;
+  found=true;
+ }
+ return found;
+}
+
+function isLimit(entry:unknown):boolean {
+ const row=asRecord(entry);
+ if(typeof row?.id!=='string' || !row.id.trim() || nonnegative(row.used)===undefined || nonnegative(row.limit)===undefined)return false;
+ if(row.metric==='usd')return true;
+ return (row.metric==='tokens' || row.metric==='requests') && Number.isSafeInteger(row.used) && Number.isSafeInteger(row.limit);
+}
+
 function isSelfStatus(root:Record<string,unknown>):boolean {
+ if(root.limits!==undefined && (!Array.isArray(root.limits) || !root.limits.every(isLimit)))return false;
+ if(root.usage===undefined)return Array.isArray(root.limits);
  const usage=asRecord(root.usage);
- if(usage && ['cost','tokens','daily','weekly'].some(field=>asRecord(usage[field])))return true;
- return Array.isArray(root.limits) && (!root.limits.length || root.limits.some(entry=>{
-  const id=asRecord(entry)?.id;
-  return typeof id==='string' && id.trim()!=='';
- }));
+ if(!usage)return false;
+ if(usage.cost!==undefined && !hasMeasurements(usage.cost,['usedUsd','limitUsd','listPriceUsd','unpricedRequests']))return false;
+ if(usage.tokens!==undefined && !hasMeasurements(usage.tokens,['inputTokens','outputTokens','cacheReadTokens','cacheCreationTokens','reasoningTokens','totalTokens']))return false;
+ for(const window of [usage.daily,usage.weekly]){
+  if(window===undefined)continue;
+  const tokens=asRecord(window)?.tokens;
+  if(tokens!==undefined && !hasMeasurements(tokens,['input','output','cacheRead','cacheCreation','reasoning','total']))return false;
+  if(!hasMeasurements(window,['costUsd','listPriceUsd','requests','unpricedRequests'],tokens!==undefined))return false;
+ }
+ return usage.cost!==undefined || usage.tokens!==undefined || usage.daily!==undefined || usage.weekly!==undefined;
+}
+
+function isSnapshot(value:unknown):boolean {
+ const row=asRecord(value),quotas=asRecord(row?.quotas);
+ if(typeof row?.provider!=='string' || !row.provider.trim() || !quotas)return false;
+ for(const name in quotas){
+  const quota=asRecord(quotas[name]);
+  if(quota && ['used','total','remaining','usedPercentage','remainingPercentage'].some(field=>nonnegative(quota[field])!==undefined))return true;
+ }
+ return false;
+}
+
+function isLegacyUsage(root:Record<string,unknown>):boolean {
+ if(root.allowed!==true)return false;
+ if(root.personal!=null && !hasMeasurements(root.personal,['dailySpentUsd','dailyLimitUsd','weeklySpentUsd','weeklyLimitUsd','fiveHourSpentUsd','fiveHourLimitUsd']))return false;
+ if(root.provider!=null && !isSnapshot(root.provider))return false;
+ if(root.providers!==undefined && (!Array.isArray(root.providers) || !root.providers.every(isSnapshot)))return false;
+ // Keys without personal limits or shared-account access still get a complete empty envelope.
+ return root.personal!=null || root.provider!=null || (Array.isArray(root.providers) &&
+  (root.providers.length>0 || (root.personal===null && root.provider===null)));
 }
 
 const endpoints={health:'health',sessions:'sessions','self-usage':'meUsage',usage:'usage','self-status':'meStatus'} as const;
 type ProbeId=keyof typeof endpoints;
 
-export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch):Promise<DoctorReport>{
+export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string):Promise<DoctorReport>{
  const report:DoctorReport={checks:[]};
+ const secrets=[key,envKey];
  const catalogIds=new Set<string>();
  let endpointValid=true;
  try {
   const endpoint=new URL(gatewayUrl(config,'models'));endpoint.pathname=endpoint.pathname.slice(0,-7);
   const loopback=['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname);
   const transport=endpoint.protocol==='https:'?'HTTPS':loopback?'loopback HTTP':'trusted-network HTTP (unencrypted)';
-  const display=redactText(endpoint.toString(),[key??'']);
+  const display=redactText(redactCredentials(endpoint.toString(),secrets));
   report.checks.push({id:'endpoint',status:endpoint.protocol==='https:' || loopback?'ok':'warning',message:`Configured API endpoint: ${display} (${transport}).`});
  }catch{report.checks.push({id:'endpoint',status:'error',message:'Invalid configured API endpoint; use an HTTP(S) /v1 URL without credentials, query, or fragment. Inference was not tested.'});endpointValid=false;}
  let overrides:ModelOverrides|undefined;
@@ -91,7 +141,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  }
  if(!endpointValid)return report;
  try {
-  const {payload,headers}=await getCatalogPages(config,key,fetchImpl);
+  const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey);
   let malformed=0;
   for(const row of payload.data){const id=asRecord(row)?.id;if(isModelId(id))catalogIds.add(id);else malformed++;}
   if(payload.data.length && !catalogIds.size)throw new GatewayError('OmniRoute catalog has no usable model IDs','invalid-shape');
@@ -102,7 +152,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   const version=headers.get('x-omniroute-version');
   if(version===null)report.checks.push({id:'version',status:'ok',message:'Catalog does not advertise a deployment version; inference was not tested.'});
   else if(version && /^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) && version.length<80){
-   report.version=redactText(version,[key??'']);
+   report.version=redactText(redactCredentials(version,secrets));
    report.checks.push({id:'version',status:'ok',message:`Deployment reports version ${report.version}.`});
   }else report.checks.push({id:'version',status:'warning',message:'Deployment version header is unrecognized.'});
  }catch(error){
@@ -114,19 +164,21 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  }
  if(overrides){
   report.overrides=auditOverrides(overrides,catalogIds);
-  if(key)for(const item of report.overrides.unmatched){
-   item.id=item.id.replaceAll(key,'[redacted]');
-   if(item.suggestedId)item.suggestedId=item.suggestedId.replaceAll(key,'[redacted]');
+  for(const item of report.overrides.unmatched){
+   item.id=redactCredentials(item.id,secrets);
+   if(item.suggestedId)item.suggestedId=redactCredentials(item.suggestedId,secrets);
   }
   const unmatched=report.overrides.unmatched.length;
   report.checks.push({id:'overrides-match',status:unmatched?'warning':'ok',message:`${report.overrides.matched} override key(s) matched raw catalog IDs; ${unmatched} unmatched.${unmatched?' Correct OMNIROUTE_OVERRIDES_FILE using exact raw catalog IDs; see overrides.unmatched for IDs and suggestedId hints. Keys are not automatically rewritten.':''}`});
  }
- const attribution=usesChatAdapter(config)?'Chat requests carry X-OmniRoute-Session-Id':'Chat requests use the native transport because every wrapper feature is off, so they carry no X-OmniRoute-Session-Id';
+ const attribution=!usesChatAdapter(config)?'Chat requests use the native transport because every wrapper feature is off, so they carry no X-OmniRoute-Session-Id.'
+  :ready?'Chat requests carry X-OmniRoute-Session-Id when a session can be identified.'
+  :'Chat interception is not ready; session attribution cannot be confirmed.';
  // Models and health share the same potentially public authentication gate.
  let validated=false,rejected=false;
  async function probe(id:ProbeId):Promise<ReportCheck>{
   const permission=id==='usage'?'allowUsageCommand permission':id==='health'?'model access':'self:usage scope';
-  const warning=(message:string):ReportCheck=>({id,status:'warning',message});
+  const warning=(message:string):ReportCheck=>({id,status:'warning',message:id==='sessions'?`${message} ${attribution}`:message});
   try{
    const {payload}=await getGatewayJson(config,endpoints[id],key,fetchImpl,undefined,'',id==='self-usage'?'?range=1d':undefined);
    const root=asRecord(payload);
@@ -135,16 +187,19 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
    let message:string;
    switch(id){
     case 'health':return summarizeHealth(root.data,catalogIds,report);
-    case 'sessions':
-     mapSessions(root);
-     message=`Agent-session attribution endpoint available. ${attribution}; /omniroute-sessions lists attributed sessions.`;
+    case 'sessions':{
+     const page=mapSessions(root,undefined,secrets);
+     if(page.incomplete || (!page.sessions.length && (page.total!==0 || page.limit===undefined || page.offset!==0)))return warning('Invalid sessions response.');
+     message=`Agent-session endpoint available (self:usage). ${attribution} /omniroute-sessions lists attributed sessions.`;
      break;
+    }
     case 'self-usage':
-     mapSpend(root,'1d');
-     message='Self-service usage endpoint available. /omniroute-spend reports key-scoped usage and cost.';
+     if(root.range!==undefined && root.range!=='1d')return warning('Invalid self-usage range.');
+     mapSpend(root,'1d',secrets);
+     message='Self-service usage endpoint available (self:usage). /omniroute-spend reports key-scoped usage and cost by range.';
      break;
     case 'usage':
-     if(root.allowed!==true)return warning('Invalid usage response; expected explicit allowUsageCommand access.');
+     if(!isLegacyUsage(root))return warning('Invalid usage response; expected allowUsageCommand access and quota data.');
      message='Legacy usage endpoint available (allowUsageCommand).';
      break;
     case 'self-status':
@@ -160,9 +215,9 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
     rejected=true;
     return warning(`Optional ${id} request rejected (HTTP 401).`);
    }
-   if(status===403)return warning(`Optional ${id} access refused (HTTP 403); check the key's ${permission}.${id==='sessions'?` ${attribution}.`:''}`);
-   if(status===404 && id==='self-usage')return {id,status:'ok',message:'Self-service usage unavailable (HTTP 404); check gateway support and the QUOTA_SELF_PANEL feature flag. /omniroute-spend is unavailable.'};
-   if(status===404 && id==='sessions')return warning(`Agent-session endpoint not found (HTTP 404); check proxy routing and OmniRoute 3.8.54+ support. ${attribution}.`);
+   if(status===403)return warning(`Optional ${id} access refused (HTTP 403); check the key's ${permission}.`);
+   if(status===404 && id==='self-usage')return {id,status:'unavailable',message:'Range-based spend unavailable (HTTP 404); check gateway support and the QUOTA_SELF_PANEL feature flag. Session and project spend use /me/sessions independently.'};
+   if(status===404 && id==='sessions')return warning('Agent-session endpoint not found (HTTP 404); check proxy routing and OmniRoute 3.8.54+ support.');
    if(id==='health' && (status===404 || status===405 || status===501))return warning('Optional model health endpoint is unsupported; the basic catalog GET succeeded.');
    return warning(`Optional ${id} check failed${status?` (HTTP ${status})`:' or returned an invalid response'}.`);
   }

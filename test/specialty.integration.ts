@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthStorage,embed,generateImage,synthesizeSpeech,transcribeAudio,rerank,type Model,type Api,type FetchImpl} from '@oh-my-pi/pi-ai';
+import {AuthStorage,completeSimple,embed,generateImage,synthesizeSpeech,transcribeAudio,rerank,type Model,type Api,type Effort,type FetchImpl} from '@oh-my-pi/pi-ai';
 import {speechModelSupportsFormat} from '@oh-my-pi/pi-ai/speech';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
@@ -21,11 +21,18 @@ const forcedRoutes={
   'type-image':{type:'image'},'api-image':{api:'openai-images'},
   'type-embedding':{type:'embedding'},'api-embedding':{api:'openai-embeddings'},
 };
+const qwenSpeech='qwen-cloud-token-plan/qwen-audio-3.0-tts-plus';
+const fixedClaude='tabitoken/claude-opus-5-thinking-high';
+const literalClaude='cu/claude-opus-5-thinking-high';
 const data=[
   {id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
   {id:'fixture-tts',type:'audio',subtype:'speech'},{id:'fixture-stt',type:'audio',subtype:'transcription'},{id:'fixture-rerank',type:'rerank'},
   {id:'ollama-local/phonon',owned_by:'ollama-local',type:'audio',subtype:'speech'},
   {id:'gtts/default',owned_by:'gtts',type:'audio',subtype:'speech'},
+  {id:qwenSpeech,owned_by:'qwen-cloud-token-plan',type:'audio',subtype:'speech'},
+  ...[{id:fixedClaude,owned_by:'tabitoken'},{id:literalClaude,owned_by:'cursor'}].map(row=>({
+    ...row,type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','medium','high']},
+  })),
   {id:'topaz/topaz-enhance',owned_by:'topaz',type:'image',input_modalities:['image'],output_modalities:['image']},
   {id:'untyped-image',supported_endpoints:['images-generations']},
   {id:'restricted-tts',type:'audio',subtype:'speech'},
@@ -33,6 +40,7 @@ const data=[
 ];
 let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry;
 const requests:{path:string;model:unknown;format?:unknown}[]=[];
+const chatRequests:Record<string,unknown>[]=[];
 const failures:unknown[]=[];
 beforeAll(async()=>{
   root=await mkdtemp(join(tmpdir(),'omp-specialty-'));
@@ -54,10 +62,17 @@ beforeAll(async()=>{
       const body:unknown=await request.json();
       assert.ok(body!==null && typeof body==='object' && !Array.isArray(body));
       const payload=body as Record<string,unknown>;
+      if(path==='/v1/chat/completions'){
+        chatRequests.push(payload);
+        const chunk={id:'fixture-chat',object:'chat.completion.chunk',model:payload.model,
+          choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:'stop'}]};
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,{headers:{'content-type':'text/event-stream'}});
+      }
       if(path==='/v1/audio/speech'){
         assert.equal(payload.input,'hello');
         requests.push({path,model:payload.model,format:payload.response_format});
-        return new Response(new Uint8Array([1,2,3,4]),{headers:{'content-type':payload.response_format==='wav'?'audio/wav':'audio/mpeg'}});
+        const wav=payload.model!==qwenSpeech && payload.response_format==='wav';
+        return new Response(new Uint8Array([1,2,3,4]),{headers:{'content-type':wav?'audio/wav':'audio/mpeg'}});
       }
       requests.push({path,model:payload.model});
       if(path==='/v1/embeddings'){
@@ -109,6 +124,21 @@ function expectRequest(model:string,path:string,format?:string){
   expect(requests.filter(request=>request.model===model)).toEqual([{path,model,...(format?{format}:{})}]);
 }
 
+for(const id of [fixedClaude,literalClaude]){
+  test(`explicit low effort ${id===fixedClaude?'cannot override the gateway alias':'reaches the literal upstream ID'} ${id}`,async()=>{
+    const target=model(id);
+    const result=await completeSimple(target,{messages:[{role:'user',content:'hello',timestamp:1}]},{
+      ...options(target),reasoning:'low' as Effort,
+    });
+    expect(result.stopReason).toBe('stop');
+    const calls=chatRequests.filter(body=>body.model===id);
+    expect(calls).toHaveLength(1);
+    if(id===literalClaude)expect(calls[0].reasoning_effort).toBe('low');
+    else expect(calls[0]).not.toHaveProperty('reasoning_effort');
+    expect(calls[0]).not.toHaveProperty('reasoning.effort');
+    expect(calls[0]).not.toHaveProperty('output_config.effort');
+  },10000);
+}
 for(const id of ['fixture-embedding','type-embedding','api-embedding']){
   test(`${id} invokes the native embedding transport and returns indexed vectors and usage`,async()=>{
     const target=model(id);
@@ -141,13 +171,11 @@ for(const id of ['fixture-tts','type-tts','api-tts']){
 for(const [id,formats,requested,codec] of [
   ['ollama-local/phonon',['wav','pcm'],'mp3','wav'],
   ['gtts/default',['mp3'],'wav','mp3'],
+  [qwenSpeech,['mp3'],'wav','mp3'],
   ['restricted-tts',['wav'],'mp3','wav'],
 ] as const){
   test(`OMP rebuilds ${id} speech formats and writes ${codec} instead of unsupported ${requested}`,async()=>{
     const target=model(id);
-    expect(target.speechFormats).toEqual(formats);
-    expect(speechModelSupportsFormat(target,requested)).toBe(false);
-    expect(speechModelSupportsFormat(target,codec)).toBe(true);
     const settings=Settings.isolated({modelRoles:{speech:`omniroute/${id}`},'retry.fallbackChains':{speech:[]}});
     const stem=id.replaceAll('/','-');
     const result=await ttsTool.execute('tts',{text:'hello',output_path:`${stem}.${requested}`},undefined,{
@@ -155,6 +183,9 @@ for(const [id,formats,requested,codec] of [
       isIdle:()=>true,hasQueuedMessages:()=>false,abort(){throw new Error('Unexpected session abort');},fetch:loopbackFetch,
     },AbortSignal.timeout(5000));
     expectRequest(id,'/v1/audio/speech',codec);
+    expect(target.speechFormats).toEqual(formats);
+    expect(speechModelSupportsFormat(target,requested)).toBe(false);
+    expect(speechModelSupportsFormat(target,codec)).toBe(true);
     expect(result.details).toMatchObject({backend:'openai-speech',codec,bytes:4});
     expect([...await Bun.file(join(root,`${stem}.${codec}`)).bytes()]).toEqual([1,2,3,4]);
     expect(await Bun.file(join(root,`${stem}.${requested}`)).exists()).toBe(false);

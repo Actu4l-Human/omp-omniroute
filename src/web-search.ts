@@ -1,7 +1,10 @@
 import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import type {SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
+import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
+
+// OMP types only list built-in engines, but its presenter also displays extension provider IDs.
+const searchProvider=PROVIDER as SearchProviderId;
 
 function text(value:unknown,limit:number):string|undefined {
   if(typeof value!=='string')return undefined;
@@ -32,8 +35,7 @@ function searchResponse(payload:unknown,limit:number):SearchResponse {
     if(sources.length===limit)break;
   }
   if(!sources.length)throw new GatewayError('OmniRoute search returned no usable sources','invalid-shape');
-  // OMP types only list built-in engines, but its presenter also displays extension provider IDs.
-  const response:SearchResponse={provider:PROVIDER as SearchResponse['provider'],sources};
+  const response:SearchResponse={provider:searchProvider,sources};
   if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider))response.model=data.provider;
   const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens;
   if(count(queries))response.usage={searchRequests:queries};
@@ -47,10 +49,12 @@ function searchResponse(payload:unknown,limit:number):SearchResponse {
 export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<ProviderConfig,'rules'|'webSearch'> {
   return {
     // This selects OMP's API-key availability check, not its OpenAI search transport.
-    rules:{'web-search':'openai'},
+    ...(config.webSearch?{rules:{'web-search':'openai'}}:{}),
+    // Cached models retain their grounding flag. Without a hook OMP would send them to /responses.
     async webSearch(params){
       const {model,signal,timeoutMs,recency}=params;
       signal?.throwIfAborted();
+      if(!config.webSearch)throw new GatewayError('OmniRoute web search is disabled','config');
       if(model.provider!==PROVIDER || (model.kind && model.kind!=='chat'))throw new GatewayError('OmniRoute search requires an OmniRoute chat model','config');
       const query=params.query.trim();
       if(!query || query.length>500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(query)){
@@ -63,8 +67,18 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<Provi
       if(!key)throw new GatewayError('OmniRoute search credentials unavailable','config');
       // Gateway model names would select search combos, not the chat model that chose this hook.
       const body={query,max_results:limit,time_range:recency};
-      const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
-      return searchResponse(payload,limit);
+      try{
+        const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
+        signal?.throwIfAborted();
+        return searchResponse(payload,limit);
+      }catch(error){
+        signal?.throwIfAborted();
+        if(!(error instanceof GatewayError) || error.code!=='http')throw error;
+        // OMP checks class identity for cooldowns; its Bun module cannot load at Node adapter startup.
+        const {SearchProviderError}=await import('@oh-my-pi/pi-coding-agent/web/search/types');
+        signal?.throwIfAborted();
+        throw new SearchProviderError(searchProvider,error.message,error.status);
+      }
     },
   };
 }

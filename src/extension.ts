@@ -3,6 +3,7 @@ import {PROVIDER,readConfig,type CatalogSkipReason,type Config} from './catalog.
 import {registerDiagnosticCommands} from './commands.ts';
 import {registerJudgments} from './judgments.ts';
 import {registerLifecycle,type Show} from './lifecycle.ts';
+import {redactCredentials} from './redaction.ts';
 import {registerOmniRouteProvider} from './registration.ts';
 import {registerVideo} from './video.ts';
 
@@ -23,12 +24,10 @@ export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|
     // Match the exact display representation, including JSON escapes and
     // stripped DEL/C1 bytes. A resolved credential can differ from the env key.
     const text=typeof data==='string';
-    let message=(text?data:JSON.stringify(data,null,2)).replace(/[\x7f-\x9f]/g,'');
+    const message=text?data:JSON.stringify(data,null,2);
     const keys=[env.OMNIROUTE_API_KEY,effectiveKey].filter((key):key is string=>!!key && key!=='OMNIROUTE_API_KEY')
-      .map(key=>(text?key:JSON.stringify(key).slice(1,-1)).replace(/[\x7f-\x9f]/g,''))
-      .sort((a,b)=>b.length-a.length);
-    for(const key of keys)if(key)message=message.split(key).join('[redacted]');
-    ctx.ui.notify(message,type);
+      .map(key=>text?key:JSON.stringify(key).slice(1,-1));
+    ctx.ui.notify(redactCredentials(message,keys).replace(/[\x7f-\x9f]/g,''),type);
   };
   let config:Config;
   try {
@@ -41,12 +40,12 @@ export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|
     return;
   }
   const provider=await registerOmniRouteProvider(pi,config,fetchImpl,env,adapter);
-  if(config.judgments)await registerJudgments(pi,config,fetchImpl);
+  if(config.judgments)await registerJudgments(pi,config,fetchImpl,env.OMNIROUTE_API_KEY);
   if(config.video)await registerVideo(pi,config,fetchImpl);
   const refresh=registerLifecycle(pi,provider,show);
   const modelHealth=registerDiagnosticCommands(pi,config,fetchImpl,env,show,report=>{
     provider.doctorChecks=report.checks.map(({id,status})=>({id,status}));
-  },()=>provider.inspection.binding);
+  },()=>provider.inspection.binding,provider);
   pi.registerCommand('omniroute-last',{description:'Show the latest inspected chat request in this session, without prompts or secrets',handler:async(_args,ctx)=>{
     show(ctx,provider.inspection.lastRequest??'No inspected chat request in this session yet. Inspection is enabled by default; use /omniroute-controls inspect on if disabled.');
   }});
@@ -78,7 +77,10 @@ export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|
           owner.config=next;
           if(transport)owner.controlRevision++;
         }
-        if(transport && !await refresh(ctx))return;
+        if(transport){
+          const wireId=provider.wireSessionId(ctx);
+          if(!await refresh(ctx) || wireId!==provider.wireSessionId(ctx))return;
+        }
       }
       const {stickySessions,bypassCache,bypassMemory,noLog,inspectRequests,catalogAlerts}=owner.config;
       const interceptionReady=provider.readiness(ctx);
@@ -106,11 +108,10 @@ export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|
       const id=catalog.metadata.has(input) || catalog.rejections.has(input)?input:input.startsWith(`${PROVIDER}/`)?input.slice(PROVIDER.length+1):input;
       const details=catalog.metadata.get(id);const reasons=catalog.rejections.get(id);
       if(!details && !reasons){show(ctx,'No metadata for that ID in the last successful discovery. Use /omniroute-refresh, then pass the exact gateway model ID or omniroute/<gateway ID>.','warning');return;}
-      const {binding}=provider.inspection;
-      const health=await modelHealth(ctx,id);
-      if(binding!==provider.inspection.binding)return;
-      show(ctx,{id,accepted:!!details,...details,health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
-        ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute-refresh.'}:{})},details?'info':'warning');
+      await modelHealth(ctx,id,(health,key)=>{
+        show(ctx,{id,accepted:!!details,...details,health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
+          ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute-refresh.'}:{})},details?'info':'warning',key);
+      });
     }});
 }
 export default function omniroute(pi:ExtensionAPI):Promise<void> {return installOmniRoute(pi);}

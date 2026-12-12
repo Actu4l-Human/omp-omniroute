@@ -1,0 +1,24 @@
+type Secrets=readonly (string|undefined)[];
+const normalize=(value:string)=>value.replace(/[\x00-\x1f\x7f-\x9f]/g,'');
+
+/** Compare the same control-free representation used by gateway labels, without changing routing values. */
+export function containsCredential(value:string,secrets:Secrets):boolean {
+  const text=normalize(value);
+  for(const secret of secrets){
+    if(!secret)continue;
+    const token=normalize(secret);
+    if(token?text.includes(token):value.includes(secret))return true;
+  }
+  return false;
+}
+
+/** Redact before clipping. Preserve unrelated raw metadata, including its original whitespace. */
+export function redactCredentials(value:string,secrets:Secrets):string {
+  if(!containsCredential(value,secrets))return value;
+  const tokens=secrets.map(secret=>secret && normalize(secret)).filter((token):token is string=>!!token)
+    .sort((a,b)=>b.length-a.length);
+  const mask=tokens.some(token=>'[redacted]'.includes(token))?'*':'[redacted]';
+  let text=normalize(value);
+  for(const token of tokens)text=text.replaceAll(token,mask);
+  return tokens.some(token=>text.includes(token))?'':text;
+}

@@ -119,19 +119,23 @@ test('a stale snapshot cannot advance the fresh timestamp or establish that a se
   assert.doesNotMatch(h.statuses.at(-1)!,/missing/i);assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
+function doctorResponse(path:string):Response {
+  switch(path){
+    case '/v1/models':return Response.json({data:[{id:'m'}]},{headers:{'x-omniroute-version':'3.8.56-private-marker'}});
+    case '/v1/models/health':return Response.json({data:[{id:'m',state:'ok'}]});
+    case '/api/usage/om-usage':return Response.json({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5}});
+    case '/v1/me/status':return Response.json({limits:[]});
+    case '/v1/me/sessions':return Response.json({sessions:[],total:0,limit:20,offset:0});
+    case '/v1/me/usage':return Response.json({range:'1d',summary:{requests:1}});
+    default:return new Response('',{status:404});
+  }
+}
 test('status reports independent permission observations from the last doctor without probing or echoing its payload',async()=>{
   let calls=0;let refuseSessions=true;
   const h=harness(async url=>{
     calls++;
-    switch(new URL(String(url)).pathname){
-      case '/v1/models':return Response.json({data:[{id:'m'}]},{headers:{'x-omniroute-version':'3.8.56-private-marker'}});
-      case '/v1/models/health':return Response.json({data:[{id:'m',state:'ok'}]});
-      case '/api/usage/om-usage':return Response.json({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5}});
-      case '/v1/me/status':return Response.json({limits:[]});
-      case '/v1/me/sessions':return refuseSessions?new Response('private-marker',{status:403}):Response.json({sessions:[]});
-      case '/v1/me/usage':return Response.json({range:'1d',summary:{requests:1}});
-      default:return new Response('',{status:404});
-    }
+    const path=new URL(String(url)).pathname;
+    return refuseSessions && path==='/v1/me/sessions'?new Response('private-marker',{status:403}):doctorResponse(path);
   });
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
   for(const denied of [true,false]){
@@ -147,12 +151,116 @@ test('status reports independent permission observations from the last doctor wi
   }
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
+test('a branch clears doctor state and ignores late doctor and model inspection results from the prior binding',{timeout:5000},async(t)=>{
+  const entered=Promise.withResolvers<void>();const gate=Promise.withResolvers<void>();
+  let delayed=0;let phase='initial';
+  const h=harness(async url=>{
+    const path=new URL(String(url)).pathname;
+    if(phase==='branch' && path==='/v1/me/sessions')return new Response('',{status:403});
+    if(phase==='pending' && path==='/v1/models/health'){
+      if(++delayed===2)entered.resolve();
+      await gate.promise;
+    }
+    return doctorResponse(path);
+  });
+  const work:Promise<void>[]=[];
+  t.after(async()=>{gate.resolve();await Promise.allSettled(work);await h.handlers.get('session_shutdown')!({},h.ctx);});
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  const doctor=h.commands.get('omniroute-doctor'),status=h.commands.get('omniroute-status');
+  await doctor.handler('',h.ctx);await status.handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/sessions: ok/i);
+
+  phase='pending';
+  work.push(doctor.handler('',h.ctx),h.commands.get('omniroute-model').handler('m',h.ctx));
+  await entered.promise;
+  phase='branch';h.ctx.sessionManager.getSessionId=()=>'branch-session';
+  await h.handlers.get('session_branch')?.({type:'session_branch',reason:'fork',previousSessionFile:undefined},h.ctx);
+  await status.handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/permissions: unknown/i);
+  await doctor.handler('',h.ctx);await status.handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/sessions: warning/i);
+  const before=h.notices.length;
+  gate.resolve();await Promise.all(work);
+  assert.equal(h.notices.length,before);
+  await status.handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/sessions: warning/i);
+});
+test('doctor follows live inspection controls and does not promise attribution when the selected model failed to rebind',async()=>{
+  let accept=true;
+  const h=harness(async url=>doctorResponse(new URL(String(url)).pathname),async()=>accept,{OMNIROUTE_INSPECT_REQUESTS:'false'});
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  h.ctx.model=h.registry[0];
+  for(const [inspect,canRebind] of [['on',true],['off',true],['on',false]] as const){
+    accept=canRebind;
+    await h.commands.get('omniroute-controls').handler(`inspect ${inspect}`,h.ctx);
+    const controls=JSON.parse(h.notices.at(-1)!);
+    assert.equal(controls.inspectRequests,inspect==='on');
+    assert.equal(controls.interceptionReady,inspect==='on' && canRebind);
+    await h.commands.get('omniroute-doctor').handler('',h.ctx);
+    const sessions=JSON.parse(h.notices.at(-1)!).checks.find((check:any)=>check.id==='sessions');
+    if(inspect==='off')assert.match(sessions.message,/carry no X-OmniRoute-Session-Id/i);
+    else if(canRebind)assert.match(sessions.message,/chat requests carry X-OmniRoute-Session-Id/i);
+    else {
+      assert.doesNotMatch(sessions.message,/chat requests carry X-OmniRoute-Session-Id|every wrapper feature is off/i);
+      assert.match(sessions.message,/not ready|cannot confirm|not guaranteed|unconfirmed/i);
+    }
+  }
+  await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+test('a missing self-usage endpoint disables range spend in doctor and status, not session-backed project spend',async()=>{
+  const h=harness(async url=>{
+    const {pathname,searchParams}=new URL(String(url));
+    if(pathname==='/v1/me/usage')return new Response('',{status:404});
+    if(pathname==='/v1/me/sessions' && searchParams.get('project')==='fixture')
+      return Response.json({total:1,limit:100,offset:0,sessions:[{id:'key:abc',projectName:'fixture',requestCount:2,costUsd:1.25}]});
+    return doctorResponse(pathname);
+  });
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  await h.commands.get('omniroute-doctor').handler('',h.ctx);
+  const usage=JSON.parse(h.notices.at(-1)!).checks.find((check:any)=>check.id==='self-usage');
+  assert.match(usage.message,/404/);assert.match(usage.message,/range/i);
+  assert.doesNotMatch(usage.message,/(?:^|[.;]\s+)\/omniroute-spend is unavailable/i);
+  await h.commands.get('omniroute-status').handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/self-usage: unavailable/i);
+  assert.match(h.notices.at(-1)!,/sessions: ok/i);
+  await h.commands.get('omniroute-spend').handler('project fixture',h.ctx);
+  const spend=JSON.parse(h.notices.at(-1)!);
+  assert.equal(spend.scope,'project');assert.equal(spend.summary.costUsd,1.25);
+  await h.handlers.get('session_shutdown')!({},h.ctx);
+});
 test('failed refresh does not replace retained metadata or claim success',async()=>{
   let fail=false;
   const h=harness(async()=>fail?new Response('never expose body',{status:503}):new Response(JSON.stringify({data:[{id:'m',effort_tiers:['high']}]})));
   await h.install();await h.handlers.get('session_start')!({},h.ctx);fail=true;
   await h.commands.get('omniroute-refresh').handler('',h.ctx);assert.match(h.notices.at(-1)!,/HTTP 503/);
   await h.commands.get('omniroute-model').handler('m',h.ctx);assert.match(h.notices.at(-1)!,/effort_tiers/);
+});
+test('all-malformed discovery retains selected model metadata and freshness history without inventing removals',async(t)=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  let malformed=false;
+  const h=harness(async url=>{
+    const path=new URL(String(url)).pathname;
+    if(path!=='/v1/models')return doctorResponse(path);
+    return Response.json({data:malformed?[{id:''},{id:42},{noId:true}]:[{id:'m',context_length:16384,effort_tiers:['high']}]});
+  });
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  const selected=h.ctx.model=h.registry[0];
+  t.mock.timers.tick(60_000);malformed=true;
+  await h.commands.get('omniroute-refresh').handler('',h.ctx);
+  assert.equal(h.noticeTypes.at(-1),'warning');
+  const notice=h.notices.at(-1)!;
+  assert.match(notice,/refresh failed/i);assert.match(notice,/catalog freshness: stale/i);
+  assert.match(notice,/last fresh success: 2026-01-01T00:00:00\.000Z/i);
+  assert.doesNotMatch(h.notices.join('\n'),/catalog GET succeeded|catalog changed|\d+ removed|selected .*model.*(?:absent|missing)/i);
+  assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
+  assert.equal(h.registry[0].contextWindow,16384);
+  await h.commands.get('omniroute-model').handler('m',h.ctx);
+  const details=JSON.parse(h.notices.at(-1)!);
+  assert.equal(details.accepted,true);assert.deepEqual(details.raw.effort_tiers,['high']);
+  malformed=false;await h.timers[0]();
+  await h.commands.get('omniroute-changes').handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/no catalog changes/i);
+  await h.handlers.get('session_shutdown')!({},h.ctx);
 });
 test('coalesces simultaneous timer and manual refresh',async()=>{
   let resolve!:()=>void;let calls=0;
@@ -434,8 +542,8 @@ test('a busy refresh applies changed metadata on becoming idle without another d
   await h.timers[0]();assert.equal(h.selections.length,1);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
-test('deferred rebinds stop after selection changes, discovery failure, session switch or shutdown',async()=>{
-  for(const stop of ['selection','failure','switch','shutdown']) {
+test('deferred rebinds stop after selection changes, discovery failure, session switch, branch or shutdown',async()=>{
+  for(const stop of ['selection','failure','switch','branch','shutdown']) {
     let rate=1;let fail=false;let idle=true;
     const h=harness(async()=>fail?new Response('',{status:503}):Response.json({data:[{id:'m',pricing:{input:rate,output:2}}]}));
     h.ctx.isIdle=()=>idle;
@@ -449,6 +557,15 @@ test('deferred rebinds stop after selection changes, discovery failure, session 
       rate=1;
       await h.handlers.get('session_switch')!({type:'session_switch',reason:'resume',previousSessionFile:undefined},h.ctx);
       assert.equal(h.timeouts.size,0);
+    }
+    if(stop==='branch'){
+      h.ctx.sessionManager.getSessionId=()=>'branched-session';
+      await h.handlers.get('session_branch')?.({type:'session_branch',reason:'btw',previousSessionFile:undefined},h.ctx);
+      assert.equal(h.timeouts.size,0);
+      await h.timers[0]();
+      assert.equal(h.timeouts.size,0);
+      await h.commands.get('omniroute-status').handler('',h.ctx);
+      assert.doesNotMatch(h.notices.at(-1)!,/waiting for the session to become idle/i);
     }
     if(stop==='shutdown'){await h.handlers.get('session_shutdown')!({},h.ctx);assert.equal(h.timeouts.size,0);}
     const selected=h.ctx.model;idle=true;await queued();

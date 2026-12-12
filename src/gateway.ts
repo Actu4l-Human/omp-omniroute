@@ -7,6 +7,16 @@ export class GatewayError extends Error {
   readonly status?: number;
   constructor(message: string, code: GatewayErrorCode, status?: number) {super(message); this.name='GatewayError';this.code=code;this.status=status;}
 }
+/** Fal can charge a failed submission. Keep only its local randomUUID, out of serialized errors. */
+export class FalSubmissionError extends GatewayError {
+  readonly #jobId?:string;
+  constructor(id:string|null,key:string,body:string){
+    super('OmniRoute Fal submission outcome unknown (HTTP 502)','http',502);
+    if(id && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) &&
+      !id.includes(key.trim()) && !key.includes(id) && !body.includes(id))this.#jobId=id;
+  }
+  get jobId(){return this.#jobId;}
+}
 export type GatewayFailure = 'unauthorized' | 'unreachable' | 'invalid';
 /** Coarse, display-safe classification of a gateway failure. Cancellation and foreign errors are not gateway failures. */
 export function classifyGatewayError(error: unknown): GatewayFailure | undefined {
@@ -78,7 +88,7 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
     base.search='?result=true';
   }else throw new GatewayError('Unsupported OmniRoute endpoint','config');
   return sendGatewayJson(base.toString(),key,fetchImpl,{
-    method:endpoint==='falStatus'?'GET':'POST',body,signal,timeoutMs,
+    method:endpoint==='falStatus'?'GET':'POST',body,signal,timeoutMs,falSubmit:endpoint==='falSubmit',
     maxBytes:endpoint==='search'?MAX_JSON_BYTES:MAX_MEDIA_BYTES,
   });
 }
@@ -97,7 +107,7 @@ function encodeBody(value:unknown,maxBytes:number):string {
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'POST';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number}){
+  options:{method:'GET'|'POST';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   if(!key || key==='OMNIROUTE_API_KEY' || /[\r\n]/.test(key)) throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
   if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
@@ -125,7 +135,11 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     try {response=await fetchImpl(url,{method,redirect:'error',headers,body,signal:controller.signal});}
     catch{throw new GatewayError('OmniRoute request failed (network, redirect, or timeout)','network');}
     const cancel=()=>{void response.body?.cancel().catch(()=>{});};
-    if(!response.ok){cancel();throw new GatewayError(`OmniRoute request failed (HTTP ${response.status})`,'http',response.status);}
+    if(!response.ok){
+      cancel();
+      if(options.falSubmit && response.status===502 && body)throw new FalSubmissionError(response.headers.get('X-Request-ID'),key,body);
+      throw new GatewayError(`OmniRoute request failed (HTTP ${response.status})`,'http',response.status);
+    }
     if(controller.signal.aborted){cancel();throw new GatewayError('OmniRoute request failed (timeout or cancelled)','timeout');}
     const max=Math.min(maxBytes,budget?.remainingBytes??Infinity);
     if(Number(response.headers.get('content-length'))>max){cancel();throw new GatewayError('OmniRoute response is too large','too-large');}

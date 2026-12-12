@@ -36,9 +36,86 @@ function harness(t:TestContext,serve:()=>Response,resolve=async(provider:string,
       auth:new Headers(init?.headers).get('authorization')});
     return serve();
   });
-  const run=(args:string)=>commands.get('omniroute-video')!.handler(args,ctx);
-  return {run,requests,notices,cwd,files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
+  const run=(args:string,hasUI=true)=>commands.get('omniroute-video')!.handler(args,{...ctx,hasUI});
+  return {ctx,run,requests,notices,cwd,files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
+
+function paidCommand(t:TestContext,args:string) {
+  return harness(t,()=>args===queue?Response.json({id:job,status:'IN_QUEUE'},{status:202}):Response.json({data:[item]}));
+}
+
+test('headless commands never submit a paid queue or generation request without a visible receipt',async t=>{
+  for(const args of [queue,generate]){
+    const h=paidCommand(t,args);
+    await h.run(args,false);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+function assertDeliveryLimits(help:string) {
+  assert.match(help,/64\s*MiB/i);
+  assert.match(help,/JSON/i);
+  assert.match(help,/(?:<|under|less than|below)\s*48\s*MiB/i);
+  assert.match(help,/inline|base64/i);
+  assert.match(help,/download/i);
+  assert.match(help,/\b(?:10\s*(?:min|m\b)|600\s*s|600_?000\s*ms)/i);
+  assert.match(help,/OMNIROUTE_TIMEOUT_MS|\b12\s*s|\b12_?000\s*ms/i);
+}
+
+test('video usage discloses JSON, inline, download and timeout limits before any submission',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  await h.run('');
+  assert.deepEqual(h.requests,[]);
+  assertDeliveryLimits(h.notices.map(n=>n.message).join(' '));
+});
+
+test('declining generation or queue after seeing delivery limits sends no request and produces no video or receipt',async t=>{
+  for(const args of [generate,queue]){
+    const h=paidCommand(t,args);
+    let confirmations=0;
+    h.ctx.ui.confirm=async(title,message)=>{
+      assert.deepEqual(h.requests,[]);
+      assertDeliveryLimits(`${title} ${message}`);
+      confirmations++;
+      return false;
+    };
+    await h.run(args,true);
+    assert.equal(confirmations,1);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.notices,[]);
+  }
+});
+
+test('approving generation or queue after switching sessions cannot submit with the previous session key',async t=>{
+  for(const args of [generate,queue]){
+    const h=paidCommand(t,args);
+    let switched=false;
+    h.ctx.ui.confirm=async()=>{
+      h.ctx.sessionManager.getSessionId=()=>'other-session';
+      switched=true;
+      return true;
+    };
+    await h.run(args,true);
+    assert.ok(switched);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.notices,[]);
+  }
+});
+
+test('oversized inline JSON envelopes are refused before publishing generation or Fal output',async t=>{
+  for(const args of [generate,poll]){
+    const result=args===generate?{data:[item]}:{id:job,status:'COMPLETED',output:{video:item}};
+    const h=harness(t,()=>Response.json(result,{headers:{'Content-Length':String(64*1024*1024+1)}}));
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.equal(h.notices[0].type,'error');
+    assert.match(h.notices[0].message,/size|too large|limit/i);
+  }
+});
 
 test('video generation preserves the gateway model and prompt and writes only the requested MP4 with the session credential',async t=>{
   const h=harness(t,()=>Response.json({created:123,data:[{...item,file_name:'other.mp4'}]}));
@@ -75,7 +152,7 @@ test('native Fal receipts give the local job ID to poll, not the upstream reques
   for(const receipt of [
     {id:job,status:'IN_QUEUE',request_id:'upstream-id',kind:'video',status_url:`/v1/fal/jobs/${job}`,
       response_url:`/v1/fal/jobs/${job}?result=true`,cancel_url:null},
-    {id:job,status:'SUBMITTED',request_id:'upstream-id'},
+    {id:job,status:'QUEUED',request_id:'upstream-id'},
   ]){
     const h=harness(t,()=>Response.json(receipt,{status:202}));
     await h.run(queue);
@@ -88,15 +165,63 @@ test('native Fal receipts give the local job ID to poll, not the upstream reques
   }
 });
 
+test('SUBMITTED without tracking retains the local reference but does not recommend polling again',async t=>{
+  for(const args of [queue,poll]){
+    const h=harness(t,()=>Response.json({id:job,status:'SUBMITTED',request_id:'upstream-id'},{status:202}));
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    const notice=h.notices[0];
+    assert.notEqual(notice.type,'info');
+    assert.ok(notice.message.includes(job));
+    assert.match(notice.message,/tracking|not pollable|cannot (?:poll|track)/i);
+    assert.doesNotMatch(notice.message,/omniroute-video poll|poll.*again|upstream-id|private-prompt|saved/i);
+  }
+});
+
+test('an uncertain Fal submission preserves the local 502 receipt and warns against resubmission',async t=>{
+  const h=harness(t,()=>Response.json({error:{message:`upstream-id ${key} ${prompt} ${media}`}},
+    {status:502,headers:{'X-Request-ID':job}}));
+  await h.run(queue);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/fal/run`]]);
+  assert.deepEqual(h.files(),[]);
+  const notice=h.notices[0];
+  assert.notEqual(notice.type,'info');
+  assert.ok(notice.message.includes(job));
+  assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
+  assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/upstream-id|fixture-effective|private-prompt|https:|saved/i);
+});
+
+test('uncertain Fal errors never echo invalid, secret or prompt-matching request IDs',async t=>{
+  for(const [id,credential,input] of [
+    ['../invalid-job',key,prompt],
+    ['upstream-id',key,prompt],
+    ['sk-private-token',key,prompt],
+    [job,job,prompt],
+    [job,key,job],
+  ] as const){
+    const h=harness(t,()=>Response.json({error:{message:'private-error'}},
+      {status:502,headers:{'X-Request-ID':id}}),async()=>credential);
+    await h.run(`queue fal-ai/clip ${input}`);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.notEqual(h.notices[0].type,'info');
+    const output=JSON.stringify(h.notices);
+    assert.ok(!output.includes(id));
+    assert.doesNotMatch(output,/private-error|fixture-effective|private-prompt|omniroute-video poll/i);
+  }
+});
+
 test('one poll reports pending or terminal failure without retrying, downloading, or echoing provider details',async t=>{
-  for(const status of ['SUBMITTING','IN_QUEUE','IN_PROGRESS','FAILED','CANCELLED','SUBMISSION_UNKNOWN']){
+  for(const status of ['SUBMITTING','IN_QUEUE','QUEUED','IN_PROGRESS','FAILED','CANCELLED','SUBMISSION_UNKNOWN']){
     const h=harness(t,()=>Response.json({id:job,status,request_id:'upstream-id',queue_position:2,metrics:null,
       error:`${key} ${prompt} ${media}`,output:{video:item}}));
     await h.run(poll);
     assert.deepEqual(h.requests,[{url:`${root}/v1/fal/jobs/${job}?result=true`,method:'GET',auth:`Bearer ${key}`,body:undefined}]);
     assert.deepEqual(h.files(),[]);
     const notice=h.notices[0];
-    if(['SUBMITTING','IN_QUEUE','IN_PROGRESS'].includes(status))assert.match(notice.message,/pending|in progress|queued/i);
+    if(['SUBMITTING','IN_QUEUE','QUEUED','IN_PROGRESS'].includes(status))assert.match(notice.message,/pending|in progress|queued/i);
     else assert.match(notice.message,/fail|cancel|unknown/i);
     assert.doesNotMatch(notice.message,/saved|fixture-effective|private-prompt|https:|upstream-id/i);
   }

@@ -157,10 +157,12 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       // agent_end can precede the host becoming idle. A managed timer also covers
       // discovery completing during that unwind, without another catalog request.
       const idleTimer=ctx.setTimeout(()=>{
+        if(cancelIdleRebind!==cancel)return;
         cancelIdleRebind=undefined;
         return rebindSelected(ctx,id,generation);
       },100);
-      cancelIdleRebind=()=>ctx.clearTimer(idleTimer);
+      const cancel=()=>ctx.clearTimer(idleTimer);
+      cancelIdleRebind=cancel;
       return;
     }
     let state:'rejected'|'failed'|undefined;
@@ -243,15 +245,23 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     // Selection warnings are already emitted once by setModelUpdate.
     if(await refresh(ctx) && hasWarning())show(ctx,summary(ctx),'warning');
   });
-  pi.on('session_switch',async(_event,ctx)=>{
+  async function transition(_event:unknown,ctx:ExtensionContext):Promise<void> {
     if(start(ctx))await refresh(ctx);
     else updateStatus(ctx);
-  });
+  }
+  pi.on('session_switch',transition);
+  pi.on('session_branch',transition);
+  // /clear rotates the provider session without changing the transcript binding.
+  pi.on('session_clear',()=>provider.resetWireSession());
   pi.on('session_shutdown',stop);
   pi.on('before_agent_start',async(_event,ctx)=>{
-    // A picker can replace the last cached custom selection without a refresh command.
-    if(!provider.state.native || !provider.state.paused && ctx.models.current()?.api!=='omniroute-chat')return;
-    if(provider.syncModels(ctx))await rehydrate(ctx);
+    // A picker can replace a cached selection, or a different registry can
+    // clear the provider-wide hook without changing this session's roster.
+    if(provider.syncModels(ctx,true))await rehydrate(ctx);
+    const selected=ctx.models.current();
+    if(selected?.provider===PROVIDER && selected.api==='omniroute-chat' && !provider.readiness(ctx)) {
+      show(ctx,'This legacy OmniRoute selection cannot use the active native chat hook. Select a current chat model before retrying.','warning');
+    }
   });
   pi.registerCommand('omniroute-refresh',{description:'Refresh only the OmniRoute model catalog now',handler:async(_args,ctx)=>{
     if(await refresh(ctx))show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');

@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { link, open, unlink, type FileHandle } from 'node:fs/promises';
-import { join } from 'node:path';
+import { link, lstat, mkdtemp, open, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type { Config } from './catalog.ts';
 import { GatewayError } from './gateway.ts';
 
@@ -122,6 +122,29 @@ async function writeVideo(file:FileHandle,chunks:Iterable<Uint8Array>|AsyncItera
   } finally {await file.close();}
 }
 
+// Check canonical paths from the root down: even a private directory can be
+// renamed and replaced through a writable ancestor. Sticky parents protect owned entries.
+async function inspectDirectory(path:string,uid:number):Promise<{dev:number;protected:boolean}> {
+  const parent=dirname(path);
+  if(parent!==path&&!(await inspectDirectory(parent,uid)).protected)throw new Error('Unsafe video directory ancestor');
+  const info=await lstat(path);
+  if(!info.isDirectory()||(info.uid!==uid&&info.uid!==0))throw new Error('Untrusted video directory');
+  return {dev:info.dev,protected:!(info.mode&0o022)||!!(info.mode&0o1000)};
+}
+
+async function stagingParent(directory:string):Promise<string> {
+  // Windows mode bits do not describe ACLs. Inherit the user profile's ACL, not the workspace's.
+  if(process.platform==='win32')return homedir();
+  const uid=process.geteuid?.();
+  if(uid===undefined)throw new Error('Cannot establish video directory ownership');
+  const output=await inspectDirectory(directory,uid);
+  if(output.protected)return directory;
+  const temp=await realpath(tmpdir());
+  const staging=await inspectDirectory(temp,uid);
+  if(!staging.protected||staging.dev!==output.dev)throw new Error('No safe video staging directory');
+  return temp;
+}
+
 export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,cwd:string,filename:string,
   item:{url?:string;b64_json?:string;format?:string},signal?:AbortSignal):Promise<number> {
   validateVideoFilename(filename);
@@ -130,17 +153,21 @@ export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,
   if(signal?.aborted)throw cancelled();
   const expiresAt=performance.now()+config.timeoutMs;
   const chunks=item.url===undefined?decodeVideo(item.b64_json!):downloadVideo(videoUrl(config,item.url,format),format,key,fetchImpl,expiresAt,signal);
-  // Publish only complete files. A hard link, unlike rename, cannot overwrite an existing file or symlink.
-  const temp=join(cwd,`.omniroute-${randomUUID()}.tmp`);
   try {
-    const file=await open(temp,'wx',0o600);
+    const directory=await realpath(cwd);
+    const stage=await mkdtemp(join(await stagingParent(directory),'.omniroute-'));
     try {
-      const total=await writeVideo(file,chunks,format,expiresAt,signal);
-      if(signal?.aborted)throw cancelled();
-      if(performance.now()>=expiresAt)throw timeout();
-      await link(temp,join(cwd,filename));
-      return total;
-    } finally {await unlink(temp);}
+      const temp=join(stage,'video.tmp');
+      const file=await open(temp,'wx',0o600);
+      try {
+        const total=await writeVideo(file,chunks,format,expiresAt,signal);
+        if(signal?.aborted)throw cancelled();
+        if(performance.now()>=expiresAt)throw timeout();
+        // A hard link, unlike rename, cannot overwrite an existing file or symlink.
+        await link(temp,join(directory,filename));
+        return total;
+      } finally {await unlink(temp);}
+    } finally {await rmdir(stage);}
   } catch(error){
     if(error instanceof GatewayError)throw error;
     if(error instanceof Error&&'code' in error&&error.code==='EEXIST')throw new Error('Video output already exists; refusing to overwrite it');

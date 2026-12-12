@@ -79,12 +79,14 @@ export function buildRequestHeaders(controls:RequestControls,sessionId?:string,h
   if(controls.noLog)set('x-omniroute-no-log','true');
   return result;
 }
-export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[]) {
+export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[],inspect=true) {
   let info:Partial<RequestRecord>={};let attempts=0;
   const noteUsage=(usage:unknown)=>{
     if(!usage||typeof usage!=='object'||Array.isArray(usage))return;
-    const credits=nonnegative((usage as Record<string,unknown>).provider_credits);
-    if(credits!==undefined)info.providerCredits=credits;
+    if(inspect){
+      const credits=nonnegative((usage as Record<string,unknown>).provider_credits);
+      if(credits!==undefined)info.providerCredits=credits;
+    }
     // Replayed usage describes the original request. Never charge it on a zero-cost hit.
     if(info.reportedCostSource==='cache-hit')return;
     const amount=readUsageCost(usage);
@@ -106,14 +108,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     response(response:ProviderResponseMetadata) {
       resetAttempt();attempts++;
       const h=Object.fromEntries(Object.entries(obj(response.headers)).map(([k,v])=>[k.toLowerCase(),v]));
-      if(httpStatus(response.status))info.status=response.status;
-      info.requestId=text(h['x-omniroute-request-id'])??text(response.requestId);
-      info.upstreamProvider=text(h['x-omniroute-provider']);
-      info.servedModel=text(h['x-omniroute-model']);
-      info.routingDecision=text(h['x-omniroute-decision']);
-      info.gatewayVersion=text(h['x-omniroute-version']);
       info.gatewayCostHeaderUsd=headerUsd(h['x-omniroute-response-cost']);
-      info.costSavedUsd=headerUsd(h['x-omniroute-cost-saved']);
       const hit=h['x-omniroute-cache-hit'];if(hit==='true'||hit==='false')info.cacheHit=hit==='true';
       else if(h['x-omniroute-cache']==='HIT'||h['x-omniroute-cache']==='MISS')info.cacheHit=h['x-omniroute-cache']==='HIT';
       // An ordinary zero response-cost header can mean unpriced, not free.
@@ -121,6 +116,14 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         info.reportedUsd=0;
         info.reportedCostSource='cache-hit';
       }
+      if(!inspect)return;
+      if(httpStatus(response.status))info.status=response.status;
+      info.requestId=text(h['x-omniroute-request-id'])??text(response.requestId);
+      info.upstreamProvider=text(h['x-omniroute-provider']);
+      info.servedModel=text(h['x-omniroute-model']);
+      info.routingDecision=text(h['x-omniroute-decision']);
+      info.gatewayVersion=text(h['x-omniroute-version']);
+      info.costSavedUsd=headerUsd(h['x-omniroute-cost-saved']);
       // Per-key policy may forward upstream anthropic-ratelimit-* headers (OmniRoute 3.8.54).
       const rateLimits:Record<string,string>={};
       for(const [name,value] of Object.entries(h))if((RATE_LIMIT.test(name)||UNIFIED_LIMIT.test(name)) && typeof value==='string' && value.trim())rateLimits[name]=redactText(value,secrets);
@@ -155,6 +158,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         const envelope=terminal?response.usage:type==='message_start'?obj(frame.message).usage:frame.usage;
         if(envelope!==frame.usage)noteUsage(envelope);
         noteUsage(frame.usage);
+        if(!inspect)return;
         // Chat chunks name the model at the top level; Responses and Messages name it inside their envelope.
         const envelopeModel=type==='message_start'?obj(frame.message).model:response.model;
         info.responseModel??=text(frame.model)??text(envelopeModel);info.upstreamProvider??=text(frame.provider);info.requestId??=text(frame.id);
@@ -170,6 +174,9 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     retry(value:unknown):void {
       if(!value||typeof value!=='object'||Array.isArray(value))return;
+      // OMP reports the wait BEFORE the billing hook. Leave the old cost intact until discard or replay.
+      retryPending=true;
+      if(!inspect)return;
       const {status,reason,delayMs}=obj(value);
       const bucket=retryReason(status,reason);
       retries??={count:0,reasons:{},delayMs:0};
@@ -177,11 +184,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       retries.reasons[bucket]=(retries.reasons[bucket]??0)+1;
       const delay=nonnegative(delayMs);
       if(delay!==undefined&&delay<=Number.MAX_SAFE_INTEGER-retries.delayMs)retries.delayMs+=delay;
-      // OMP reports the wait BEFORE the billing hook. Leave the old cost intact until discard.
-      retryPending=true;
     },
     /** Host-discarded attempt (empty completion / provider error). Keeps only a count, a bounded reason, tokens and reported cost. */
     discarded(message:unknown,reason:unknown):void {
+      if(!inspect){resetAttempt();return;}
       discardedCount++;
       const bucket=reason==='empty-completion'||reason==='provider-error'?reason:'other';
       discardedReasons[bucket]=(discardedReasons[bucket]??0)+1;
