@@ -790,7 +790,9 @@ test('[PR19] same-device EXDEV from private staging to the working directory pre
 test('[PR19] Windows probes hard links on the verified profile volume without unlinking workspace entries',{skip:process.platform!=='win32'},async t=>{
   if(!inProbeSandbox(t))return;
   assert.equal(homedir(),process.env.USERPROFILE);
-  const profile=realpathSync(homedir()),directory=realpathSync(tmpdir());
+  // Match the command's native realpath; realpathSync can preserve Windows short names.
+  const cwd=tmpdir();
+  const profile=await fs.realpath(homedir()),directory=await fs.realpath(cwd);
   assert.notEqual(profile,directory);
   assert.equal(lstatSync(profile).dev,lstatSync(directory).dev);
   const links=t.mock.method(fs,'link'),removals=t.mock.method(fs,'unlink');
@@ -803,7 +805,7 @@ test('[PR19] Windows probes hard links on the verified profile volume without un
   });
   syncBuiltinESMExports();
   try {
-    await preflightVideoOutput(directory,directory);
+    await preflightVideoOutput(cwd,directory);
     assert.equal(links.mock.callCount(),1);
     const [source,target]=links.mock.calls[0].arguments.map(String);
     assert.ok(source.startsWith(profile+sep)&&target.startsWith(profile+sep));
@@ -814,11 +816,11 @@ test('[PR19] Windows probes hard links on the verified profile volume without un
 
     // A matching drive letter alone does not establish a common volume.
     otherVolume=true;
-    await assert.rejects(preflightVideoOutput(directory,directory));
+    await assert.rejects(preflightVideoOutput(cwd,directory));
     assert.equal(links.mock.callCount(),1);
     otherVolume=false;
     links.mock.mockImplementation(async()=>{throw Object.assign(new Error('unsupported'),{code:'EOPNOTSUPP'});});
-    await assert.rejects(preflightVideoOutput(directory,directory));
+    await assert.rejects(preflightVideoOutput(cwd,directory));
     assert.equal(links.mock.callCount(),2);
     // A workspace writer could substitute a different file after any identity check.
     assert.ok(removals.mock.callCount()>0);
