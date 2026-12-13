@@ -8,6 +8,7 @@ import {speechModelSupportsFormat} from '@oh-my-pi/pi-ai/speech';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {ttsTool} from '@oh-my-pi/pi-coding-agent/tools/tts';
@@ -91,11 +92,12 @@ const data=[
   {id:'restricted-tts',type:'audio',subtype:'speech'},
   ...Object.keys(forcedRoutes).map(id=>({id})),
 ];
-let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry;
+let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry,settings:Settings;
 const requests:{path:string;model:unknown;format?:unknown}[]=[];
 const chatRequests:Record<string,unknown>[]=[];
 const failures:unknown[]=[];
 const handlers=new Map<string,Function>();
+const commands=new Map<string,{handler:(args:string,ctx:unknown)=>Promise<void>}>();
 let catalogGets=0,includeTranscription=false;
 beforeAll(async()=>{
   root=await mkdtemp(join(tmpdir(),'omp-specialty-'));
@@ -159,11 +161,11 @@ beforeAll(async()=>{
     [customGoogle]:{speech_formats:['mp3','wav']},[customVertex]:{speech_formats:['mp3','wav','pcm']},
   }));
   auth=await AuthStorage.create(':memory:');
+  settings=Settings.isolated();
   registry=new ModelRegistry(auth,join(root,'models.yml'),{
-    ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
+    ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
-  const commands=new Map<string,unknown>();
   const pi={on:handlers.set.bind(handlers),registerCommand:commands.set.bind(commands),
     registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
       ...config,...(config.apiKey?{apiKey:'fixture-key'}:{}),
@@ -380,4 +382,77 @@ test('primary-only picker refresh moves speech into and out of the warm companio
     expect(catalogGets-before).toBe(1);
     expect(failures).toEqual([]);
   }
+},10000);
+
+test('[M2] companion failures preserve primary and cached twins, then clear on recovery or disable',async()=>{
+  const speech='omniroute-speech';
+  const notices:{message:string;type:string}[]=[],statuses:string[]=[];
+  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:true,
+    sessionManager:{getSessionId:()=>'speech-refresh'},setInterval,clearTimer:clearInterval,
+    ui:{notify:(message:string,type:string)=>notices.push({message,type}),setStatus:(_id:string,status:string)=>statuses.push(status)}};
+  const command=async(name:string)=>{
+    notices.length=0;
+    await commands.get(name)!.handler('',ctx);
+    return notices.at(-1)!;
+  };
+  const refresh=registry.refreshDiscoverableProviders,state=registry.getProviderDiscoveryState;
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let mode='ok',projections=0;
+  registry.refreshDiscoverableProviders=async function(ids,strategy){
+    if(ids.includes(speech)){
+      projections++;
+      if(mode==='late'){entered.resolve();await release.promise;throw new Error('late companion failure');}
+      if(mode==='thrown')throw new Error('private companion host detail');
+      if(mode==='stale')return;
+    }
+    return refresh.call(this,ids,strategy);
+  };
+  registry.getProviderDiscoveryState=function(id){
+    const found=state.call(this,id);
+    return id===speech && mode==='stale' && found?{...found,stale:true}:found;
+  };
+  try{
+    await handlers.get('session_start')!({type:'session_start'},ctx);
+    const cached=model(audioTwin,speech);
+    for(const failure of ['stale','thrown']){
+      mode=failure;
+      const before=catalogGets;
+      const notice=await command('omniroute-refresh');
+      expect(notice.type).toBe('warning');
+      expect(notice.message).toMatch(/omniroute-speech/);
+      expect(notice.message).toMatch(/Connectivity: reachable.*Catalog freshness: unconfirmed/s);
+      expect(notice.message).not.toMatch(/private companion|gateway unreachable|credentials rejected/);
+      expect(statuses.at(-1)).toMatch(/speech catalog unconfirmed/);
+      expect(model(audioTwin).kind).toBe('stt');
+      expect(model(audioTwin,speech).kind).toBe('tts');
+      expect((await synthesizeSpeech(cached,{text:'hello',format:'mp3'},options(cached))).audio).toEqual(mp3Audio);
+      expect((await command('omniroute-status')).message).toContain(speech);
+      expect(catalogGets-before).toBe(1);
+    }
+    mode='ok';
+    expect((await command('omniroute-refresh')).type).toBe('info');
+    expect(statuses.at(-1)).not.toMatch(/speech catalog unconfirmed/);
+
+    // A newer picker generation must not inherit a delayed failure.
+    mode='late';
+    const pending=command('omniroute-refresh');
+    await entered.promise;
+    mode='ok';
+    await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    release.resolve();await pending;
+    expect((await command('omniroute-status')).message).not.toContain(speech);
+
+    mode='stale';
+    expect((await command('omniroute-refresh')).type).toBe('warning');
+    const before=projections;
+    cfgDisabledProviders.set(settings,[speech]);
+    expect((await command('omniroute-refresh')).message).not.toContain(speech);
+    expect(projections).toBe(before);
+  }finally{
+    release.resolve();
+    registry.refreshDiscoverableProviders=refresh;registry.getProviderDiscoveryState=state;
+    cfgDisabledProviders.set(settings,[]);
+    await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
+  }
+  expect(failures).toEqual([]);
 },10000);

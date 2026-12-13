@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {execSync,spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {mkdir,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
@@ -27,11 +27,12 @@ const metadata=JSON.stringify({'@actu4l-human/omp-omniroute':{
   files:['package.json','index.ts','README.md','CHANGELOG.md','LICENSE','.env.example','overrides.example.json','src/extension.ts'].map(path=>({path})),
 }});
 
-async function run(body:string,env:Record<string,string>,files:Record<string,string|Buffer>,linked=false){
+async function run(body:string,env:Record<string,string>,files:Record<string,string|Buffer>,linked=false,manifest?:object){
   const root=await mkdtemp(join(tmpdir(),'omp-artifact-'));
   try{
     const dist=join(root,'dist'),output=join(root,'outputs');
     await mkdir(dist);
+    if(manifest)await writeFile(join(root,'package.json'),JSON.stringify(manifest));
     for(const [name,data] of Object.entries(files))await writeFile(join(dist,name),data);
     if(linked){
       await writeFile(join(root,'other.tgz'),bytes);
@@ -60,7 +61,7 @@ test('only the canonical pack emits the SHA-256 of the package before smoke',asy
   assert.deepEqual(missing.outputs,{});
 });
 
-for(const [workflow,job] of [['ci','host-binary'],['release','publish']]){
+for(const [workflow,job] of [['ci','host-binary'],['ci','minimum-host'],['release','publish']]){
   const check=program(workflow,job,'integrity');
   const expected={EXPECTED_FILENAME:filename,EXPECTED_SHA256:sha256};
   const valid={[filename]:bytes};
@@ -87,3 +88,30 @@ for(const [workflow,job] of [['ci','host-binary'],['release','publish']]){
     assert.deepEqual(result.outputs,{});
   });
 }
+
+test('minimum-host selects the declared tested floor, not the newest pin or a range',async()=>{
+  const resolve=program('ci','minimum-host','floor');
+  for(const [host,tested,expected] of [
+    ['>=19.5.1',['19.5.1','19.6.0'],'19.5.1'],
+    ['>=20.0.1',['20.0.1','20.1.0'],'20.0.1'],
+    ['>=19.5.1',['19.6.0'],undefined],
+    ['>=19.5.1 || >=20',['19.5.1'],undefined],
+    ['>=19.5.1-beta',['19.5.1-beta'],undefined],
+  ] as const){
+    const result=await run(resolve,{},{},false,{omp:{compatibility:{host,tested}}});
+    assert.equal(result.code===0,!!expected,host);
+    assert.deepEqual(result.outputs,expected?{version:expected}:{});
+  }
+});
+
+test('publication requires both versions from the successful dry run',async()=>{
+  const check=program('release','publish','npm-version');
+  const node=process.versions.node,npm=execSync('npm --version',{encoding:'utf8'}).trim();
+  const matched=await run(check,{EXPECTED_NODE:node,EXPECTED_NPM:npm},{});
+  assert.equal(matched.code,0,matched.stderr);
+  for(const env of [{EXPECTED_NODE:node},{EXPECTED_NPM:npm},{EXPECTED_NODE:node,EXPECTED_NPM:'0.0.0'},
+    {EXPECTED_NODE:'0.0.0',EXPECTED_NPM:npm}]){
+    const result=await run(check,env,{});
+    assert.notEqual(result.code,0);
+  }
+});

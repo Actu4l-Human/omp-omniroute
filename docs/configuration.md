@@ -97,9 +97,11 @@ Tab completion supplies control names with `on`/`off`, and known accepted or rej
 
 Switching or branching starts a new session binding: the previous session's last request, doctor results, pending model update and late responses do not carry over. [Registry history](#inspector-alerts-and-request-controls) remains shared.
 
-Startup, periodic and manual refreshes use OMP's provider-scoped discovery. The extension coalesces its own refreshes. A newer discovery in the same registry, such as picker **F5**, can supersede one already in progress. The older pass follows the newer result instead of restoring its earlier cache over the picker. OMP's 15-second discovery limit includes reading overrides, not just the gateway GET. A failed or timed-out refresh retains the last accepted catalog; a late result is not a fresh success. Shutdown stops refreshes.
+Startup, periodic and manual refreshes use OMP's provider-scoped discovery. The extension coalesces its own refreshes. When a newer discovery in the same registry, such as picker **F5**, supersedes an older one, the older pass follows the new result and stops fetching obsolete catalog pages. OMP's 15-second discovery limit includes reading overrides, not just the gateway GET. A failed or timed-out refresh retains the last accepted catalog; a late result is not a fresh success. Shutdown stops refreshes.
 
-**Disabled providers:** once the session attaches to a registry whose live `disabledProviders` settings OMP exposes, discovery skips `omniroute`, `omniroute-systemone` and `omniroute-decisions` independently, including on **F5**. A skipped provider is not a failed probe. Re-enable it and refresh to update its catalog. Before attachment (including sessionless CLI discovery), OMP can invoke a runtime provider with a key but no registry settings. An authenticated catalog GET is then possible even for a disabled provider. To prevent that traffic, don't load the extension, or leave `OMNIROUTE_JUDGMENTS=false` for the judge catalogs.
+**Disabled providers:** once the session attaches to a registry whose live `disabledProviders` settings OMP exposes, discovery skips disabled providers independently, including on **F5**. A deliberate skip is not a failed probe. If reading those settings fails, the extension warns and skips the affected authenticated discovery rather than assuming the provider is enabled. Fix the settings or re-enable the provider, then run `/omniroute-refresh`.
+
+Before attachment (including sessionless CLI discovery), OMP can invoke a runtime provider with a key but no registry settings. An authenticated catalog GET is then possible even for a disabled provider. To prevent that traffic, don't load the extension, or leave `OMNIROUTE_JUDGMENTS=false` for the judge catalogs.
 
 Catalog and diagnostic GETs contact the configured gateway, not an external metadata service. Native image downloads have a [separate trust boundary](#catalog-to-omp-mapping).
 
@@ -305,6 +307,8 @@ Image, embedding, speech, transcription and rerank models have their own roles o
 
 The `tts` tool reads `modelRoles.speech`; dictation reads `modelRoles.dictation`. Their defaults are provider-qualified local or xAI models. For a gateway ID listed in only one audio role, use `omniroute/<gateway-id>`, for example `speech: omniroute/gtts/default` if listed.
 
+**OpenAI-backed routes:** check both roles, their fallbacks and exact-ID overrides against the [OpenAI retirement schedule](https://developers.openai.com/api/docs/deprecations). The listed `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` models retire January 6, 2027; `gpt-4o-mini-transcribe-2025-03-20` retires January 20; `whisper-1` and the other listed `gpt-4o` transcription models retire February 26. These are model retirements, not removal of the gateway's audio endpoints. Confirm the underlying provider with the operator, refresh discovery and select a supported replacement by its exact gateway ID. A cached listing does not prove availability.
+
 **Transcription-only nodes:** a synced node can list a `speech` twin even when its `supported_endpoints` includes `audio-transcriptions` but neither `audio-speech` nor legacy `audio`. The extension skips that speech row and keeps the transcription selector. A `speech_formats` override alone does not change this. An explicit `{"api":"openai-speech"}` or `{"type":"audio","subtype":"speech"}` override selects speech **instead of** transcription for the entire ID. Use it only after verifying the route.
 
 If **both** `speech` and `transcription` rows for the same ID survive filtering, OMP needs different provider names to select them independently. Only the colliding speech row moves to `omniroute-speech`. For example, if both rows are named `vendor/duplex`, merge these selectors into the [role configuration](#role-configuration):
@@ -316,6 +320,8 @@ modelRoles:
 ```
 
 Both send `vendor/duplex` unchanged. The companion comes from the main catalog, not another gateway endpoint. After a refresh adds or removes a collision, check the available speech selector with `omp models find omniroute --kind all --json`; `omp models omniroute` hides the companion. `/omniroute-model vendor/duplex` shows the primary transcription mapping. Filters and overrides use the raw ID, not the provider prefix, so they cannot address the two rows independently.
+
+If `/omniroute-status` reports an `omniroute-speech` refresh failure, the primary catalog can still be current while the speech selector is missing or cached. Retry `/omniroute-refresh` and check the speech selector before using it. A successful primary refresh alone does not confirm that the companion updated.
 
 **Speech formats.** Fixed-codec routes constrain both the catalog and exact-ID overrides:
 
@@ -474,7 +480,9 @@ Usage labels strip terminal controls and redact credential echoes before truncat
 
 With no argument or a time range, `/omniroute-spend` reads `GET /v1/me/usage?range=…` under the configured API root. This is a separate endpoint from `/v1/me/status`: it needs the `self:usage` scope **and** the `QUOTA_SELF_PANEL` feature flag. A 404 can mean an unsupported build or disabled flag; it does not establish that status is unavailable.
 
-The report shows request and token counts, billed cost (`costUsd`, $0 for flat-rate subscriptions) and the same usage at list price (`listPriceUsd`). Totals can be partial for unpriced requests or when the range exceeds gateway retention. The report shows at most 20 providers and 10 models. `byModelTruncated` also covers omitted rows such as unsafe path-like labels; visible subtotals may not add up to the total. Daily series are not shown. The requested range is displayed, not the one the server echoes.
+The report shows request and token counts, billed cost (`costUsd`, $0 for flat-rate subscriptions) and the same usage at list price (`listPriceUsd`). Totals can be partial for unpriced requests or when the range exceeds gateway retention. The report shows at most 20 providers and 10 models. `byModelTruncated` also covers omitted rows such as unsafe path-like labels; visible subtotals may not add up to the total. Daily series are not shown.
+
+The label always shows the requested period. If the gateway returns a conflicting or invalid range, the report warns that the totals may cover another period without displaying the unexpected value. An omitted range does not trigger this warning.
 
 ### Gateway sessions and scoped spend
 

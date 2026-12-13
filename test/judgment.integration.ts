@@ -455,6 +455,33 @@ for(const [mode,refresh] of Object.entries(liveRefreshes)){
   },10000);
 }
 
+test('[S-12] unreadable attached settings prevent authenticated discovery without evicting cached models',async()=>{
+  await host.start();
+  const inputs=registry.mirrorInputs;
+  registry.mirrorInputs=()=>{throw new Error('private host settings detail');};
+  try {
+    for(const refresh of Object.values(liveRefreshes)){
+      const before=httpRequests;
+      await refresh();
+      await host.command('omniroute-status');
+      expect(httpRequests).toBe(before);
+      expect(registry.find('omniroute',luna)?.kind).toBe('chat');
+      expect(registry.find(systemone,jev)?.kind).toBe('judge');
+      expect(registry.find(decisions,luna)?.kind).toBe('judge');
+      const status=host.notices.at(-1)!;
+      expect(status.type).toBe('warning');
+      expect(status.message).toMatch(/settings could not be read.*discovery was skipped/i);
+      expect(status.message).not.toMatch(/private host|gateway unreachable|credentials rejected|shadow/i);
+    }
+  } finally {registry.mirrorInputs=inputs;}
+  discoveryKeys.clear();chatDiscoveryKeys.clear();
+  await host.command('omniroute-refresh');
+  expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
+  expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
+  expect(host.notices.at(-1)?.type).toBe('info');
+  expect(host.notices.at(-1)?.message).not.toMatch(/settings could not be read|refresh failed/i);
+},10000);
+
 test('[PR19] disabling the live runtime chat provider stops primary catalog GETs until re-enabled',async()=>{
   await host.start();
   for(const disabled of [true,false]){

@@ -390,6 +390,57 @@ test('all-malformed discovery retains selected model metadata and freshness hist
   assert.match(h.notices.at(-1)!,/no catalog changes/i);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
+for(const order of ['before','after']){
+  test(`[M3] a stalled continuation arriving ${order} F5 is cancelled and its manager adopts the winner`,{timeout:5000},async t=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const cursors:(string|null)[]=[];
+    let cancelled=false;
+    const h=harness(async url=>{
+      const after=new URL(String(url)).searchParams.get('after');
+      cursors.push(after);
+      if(cursors.length===1)return Response.json({data:[{id:'initial'}]});
+      if(cursors.length===2)return Response.json({data:[{id:'old'}],has_more:true,last_id:'old'});
+      if(after==='old'){
+        entered.resolve();
+        if(order==='after')await release.promise; // A transport ignoring abort may deliver headers late.
+        return new Response(new ReadableStream({
+          start(controller){controller.enqueue(new TextEncoder().encode('{"data":[{"id":"page2"}],"has_more":true,'));},
+          cancel(){cancelled=true;},
+        }));
+      }
+      return Response.json({data:[{id:'winner'}]});
+    });
+    t.after(async()=>{release.resolve();await h.handlers.get('session_shutdown')!({},h.ctx);});
+    await h.install();await h.handlers.get('session_start')!({},h.ctx);
+    const periodic=h.timers[0]();await entered.promise;await setImmediate();
+    const winner=await h.provider.fetchDynamicModels(env.OMNIROUTE_API_KEY);
+    release.resolve();await periodic;await setImmediate();
+    assert.equal(cancelled,true);
+    assert.deepEqual(cursors,[null,null,'old',null]);
+    assert.equal(winner[0].id,'winner');
+    assert.deepEqual(h.registry.map(row=>row.id),['winner']);
+    await h.commands.get('omniroute-status').handler('',h.ctx);
+    assert.equal(h.noticeTypes.at(-1),'info');
+    assert.doesNotMatch(h.notices.at(-1)!,/refresh failed|no longer active|did not accept/i);
+  });
+}
+test('[M3] shutdown cancels a stalled continuation without publishing an error or a status',{timeout:5000},async()=>{
+ const stalled=Promise.withResolvers<void>();let cancelled=0,gets=0;
+ const h=harness(async()=>{
+  if(++gets===1)return Response.json({data:[{id:'m'}],has_more:true,last_id:'m'});
+  stalled.resolve();
+  return new Response(new ReadableStream({cancel(){cancelled++;}}));
+ });
+ await h.install();
+ const start=h.handlers.get('session_start')!({},h.ctx);
+ // Startup itself stalls on page 2; a stalled pass must not block teardown.
+ await Promise.race([stalled.promise,start.then(()=>{throw new Error('Expected a stalled continuation');})]);
+ const statuses=h.statuses.length,notices=h.notices.length;
+ await h.handlers.get('session_shutdown')!({},h.ctx);
+ assert.equal(cancelled,1);assert.equal(gets,2);
+ await start;
+ assert.equal(h.statuses.length,statuses);assert.equal(h.notices.length,notices);assert.equal(gets,2);
+});
 test('coalesces simultaneous timer and manual refresh',async()=>{
   let resolve!:()=>void;let calls=0;
   const h=harness(async()=>{calls++;await new Promise<void>(r=>resolve=r);return new Response('{"data":[]}');});

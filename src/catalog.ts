@@ -411,9 +411,9 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   }
   return {models, metadata, ...(speechTwins ? {speechTwins} : {}), skipped, rejections, diagnostics};
 }
-export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string): Promise<{data: unknown[];lastGood?:true}> {
+export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string, signal?:AbortSignal): Promise<{data: unknown[];lastGood?:true}> {
   try {
-    const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey);
+    const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey,undefined,signal);
     if(payload.data.length && !payload.data.some(row=>isModelId(record(row)?.id)))throw new GatewayError('OmniRoute models response has no usable model IDs','invalid-shape');
     const state=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
     return state==='last-good'||state==='stale'?{data:payload.data,lastGood:true}:{data:payload.data};

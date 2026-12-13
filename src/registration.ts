@@ -12,7 +12,7 @@ import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.t
 import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
 import {clearCliConflicts,CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
-import {providerDisabled,refreshProvider,rememberDiscovery} from './registry-guard.ts';
+import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
 import {activeRoutes,nativeRow,resetWireSession,routeSession,SessionRoutes,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import {webSearchConfig} from './web-search.ts';
@@ -24,10 +24,13 @@ interface ProviderState {
   discoveryAttempts:number;
   discoveryGeneration:number;
   discoveryFloor:number;
+  settingsUnreadable?:boolean;
+  speechRefreshFailed?:boolean;
   discoveryPending?:{
     rows:Promise<Catalog['models']>;
     supersede?:()=>void;
     handoff(winner:Promise<Catalog['models']>):void;
+    controller:AbortController;
   };
   speech?:Catalog['models'];
   lastGood:boolean;
@@ -94,7 +97,9 @@ const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('regist
 
 function invalidate(owner:ProviderState):void {
   owner.discoveryFloor=++owner.discoveryGeneration;
+  const pending=owner.discoveryPending;
   owner.discoveryPending=undefined;
+  pending?.controller.abort();
 }
 
 function nativeSurvivor(retiring?:SessionRoutes,table=retiring?.guard.witnessedHook):Session|undefined {
@@ -278,6 +283,13 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function liveDiscovery(owner:ProviderState):boolean {
     return owner===state && (registry?owner.routes.guard.owns(registration.fetchDynamicModels!):!!session.inspection.binding && liveSource());
   }
+  function discoveryRefusal(owner:ProviderState):GatewayError|undefined {
+    if(!registry)return;
+    const disabled=readDisabledProviders(registry);
+    owner.settingsUnreadable=disabled===undefined;
+    if(!disabled)return new GatewayError(settingsWarning,'cancelled');
+    if(disabled.includes(PROVIDER))return retired();
+  }
   const registration:ProviderConfig={
     baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY),
     api:'omniroute-chat',streamSimple:adapter,
@@ -285,10 +297,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     fetchDynamicModels(key) {
       const owner=discoveryOwner();
       const pass=discoveryScope.getStore();
-      if(!liveDiscovery(owner) || registry && providerDisabled(registry,PROVIDER) ||
-        pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.projectSpeech)) {
+      if(!liveDiscovery(owner) || pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.projectSpeech)) {
         return Promise.reject(retired());
       }
+      const refusal=discoveryRefusal(owner);
+      if(refusal)return Promise.reject(refusal);
       // The picker can also win while the lifecycle manager is resolving auth.
       if(pass && pass.generation!==owner.discoveryGeneration) {
         pass.supersede?.();
@@ -312,13 +325,15 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         return ms;
       };
       owner.discoveryAttempts++;
+      const controller=new AbortController();
       const {promise,resolve,reject}=Promise.withResolvers<Catalog['models']>();
       const work=(async()=>{
         const overrides=await loadOverrides(owner.config.overridesFile);
         const budget=remaining();
-        if(registry && providerDisabled(registry,PROVIDER))throw retired();
+        const blocked=discoveryRefusal(owner);
+        if(blocked)throw blocked;
         const settings=owner.config;
-        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,env.OMNIROUTE_API_KEY);
+        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,env.OMNIROUTE_API_KEY,controller.signal);
         remaining();
         // Never publish native rows before the hook is active. A one-shot
         // CLI may queue a late registration without ever draining it.
@@ -336,7 +351,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         // changed projection before that restore, without another catalog GET.
         // Lifecycle refreshes instead project after OMP accepts the primary.
         if(!pass && !payload.lastGood && speechProvider && (speechTwins || owner.speech?.length!==0) &&
-          registry?.hasProvider?.(speechProvider)) {
+          registry?.hasProvider?.(speechProvider) && !providerDisabled(registry,speechProvider)) {
           const next=speechRows(catalog);
           if(!isDeepStrictEqual(next,owner.speech)) {
             let projected=false;
@@ -347,6 +362,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
               throw new GatewayError('OmniRoute speech projection was not accepted','cancelled');
             }
             owner.speech=next;
+            owner.speechRefreshFailed=false;
           }
         }
         cli?.remember(primary);
@@ -356,7 +372,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         owner.lastError=undefined;owner.lastFailure=undefined;
         return primary;
       })().catch((error:unknown)=>{
-        if(current()) {
+        if(current() && !owner.settingsUnreadable) {
           owner.lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
           owner.lastFailure=classifyGatewayError(error);
         }
@@ -367,7 +383,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       });
       // Adopt the next manager's exact result as soon as it takes ownership,
       // even if this GET hangs, rejects, or completes before the winner.
-      owner.discoveryPending={rows:promise,supersede:pass?.supersede,handoff(winner){resolve(winner);pass?.supersede?.();}};
+      owner.discoveryPending={rows:promise,controller,supersede:pass?.supersede,handoff(winner){
+        resolve(winner);
+        pass?.supersede?.();
+        controller.abort();
+      }};
       work.then(resolve,reject);
       pending?.handoff(promise);
       return promise;

@@ -35,7 +35,7 @@ function audioSubtype(row:Record<string,unknown>):string|undefined {
 
 /** Read one complete snapshot or throw, so a failed continuation never replaces the cached roster. */
 export async function getCatalogPages(config:Config,key?:string,fetchImpl:typeof fetch=fetch,endpoint:'models'|'judges'='models',
-  envKey?:string,usableRow?:(row:Record<string,unknown>)=>boolean):Promise<{payload:{data:unknown[]};headers:Headers}> {
+  envKey?:string,usableRow?:(row:Record<string,unknown>)=>boolean,signal?:AbortSignal):Promise<{payload:{data:unknown[]};headers:Headers}> {
   const secrets=[key,envKey];
   const query=new URLSearchParams({limit:'500'});
   const seenIds=new Map<string,{page:number;index:number;audio:string|undefined}>();
@@ -46,8 +46,10 @@ export async function getCatalogPages(config:Config,key?:string,fetchImpl:typeof
   const budget={deadline:deadline.signal,expiresAt:performance.now()+config.timeoutMs,remainingBytes:MAX_BYTES};
   const timer=setTimeout(()=>deadline.abort(),config.timeoutMs);
   try {
+    // The per-pass signal stops the continuation and cancels the in-flight reader;
+    // the shared deadline and byte budget still bound this whole paged read.
     for(let page=1;page<=MAX_PAGES;page++){
-      const response=await getGatewayJson(config,endpoint,key,fetchImpl,undefined,'',query.toString(),budget);
+      const response=await getGatewayJson(config,endpoint,key,fetchImpl,signal,'',query.toString(),budget);
       const root=asRecord(response.payload);
       if(root?.error || root?.allowed===false)throw new GatewayError('OmniRoute catalog request was refused or failed','invalid-shape');
       if(!root || !Array.isArray(root.data))throw new GatewayError('OmniRoute response must contain a data array','invalid-shape');

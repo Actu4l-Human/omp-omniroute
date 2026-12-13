@@ -57,8 +57,7 @@ jobs:
           digest-mismatch: error
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: '26'
-          check-latest: true
+          node-version: ${{ needs.verify.outputs.node }}
           registry-url: https://npm.pkg.github.com
           scope: '@actu4l-human'
           package-manager-cache: false
@@ -82,6 +81,19 @@ jobs:
           for await (const chunk of createReadStream(path)) digest.update(chunk);
           assert.equal(digest.digest('hex'), EXPECTED_SHA256, 'Package SHA-256 mismatch');
           appendFileSync(process.env.GITHUB_OUTPUT, `tarball=${path}\n`);
+          NODE
+      - name: Require the toolchain used for the offline dry run
+        id: npm-version
+        env:
+          EXPECTED_NODE: ${{ needs.verify.outputs.node }}
+          EXPECTED_NPM: ${{ needs.verify.outputs.npm }}
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execSync } from 'node:child_process';
+          assert.equal(process.versions.node, process.env.EXPECTED_NODE, 'Unexpected publisher Node version');
+          assert.match(process.env.EXPECTED_NPM ?? '', /^\d+\.\d+\.\d+$/);
+          assert.equal(execSync('npm --version', { encoding: 'utf8' }).trim(), process.env.EXPECTED_NPM, 'Unexpected publisher npm version');
           NODE
       - name: Publish the verified tarball to GitHub Packages
         env:

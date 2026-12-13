@@ -1,5 +1,6 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
+import {GatewayError} from './gateway.ts';
 import {sharedOwners,type CliHook} from './registration-owners.ts';
 
 type Registry=ExtensionContext['modelRegistry'];
@@ -17,11 +18,22 @@ const settingsSdk=process.versions.bun?await Promise.all([
   if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
 }):undefined;
 
+const none:readonly string[]=[];
+export const settingsWarning='OMP provider settings could not be read. Authenticated discovery was skipped. Check settings and run /omniroute-refresh.';
+
+/** An unavailable SDK has no list; a throwing read must not authorize discovery. */
+export function readDisabledProviders(registry:Registry):readonly string[]|undefined {
+  if(!settingsSdk)return none;
+  const [{cfgDisabledProviders},{settings,isSettingsInitialized}]=settingsSdk;
+  try {
+    if(typeof registry.mirrorInputs!=='function')return none;
+    const scope=registry.mirrorInputs().settings??(isSettingsInitialized()?settings:undefined);
+    return scope?cfgDisabledProviders.get(scope):none;
+  }catch {return undefined;}
+}
+
 export function providerDisabled(registry:Registry,id:string):boolean {
-  if(!settingsSdk)return false;
-  const [{cfgDisabledProviders},{settings}]=settingsSdk;
-  try {return cfgDisabledProviders.get(registry.mirrorInputs().settings??settings).includes(id);}
-  catch {return false;}
+  return readDisabledProviders(registry)?.includes(id)??true;
 }
 
 export const DECISIONS=`${PROVIDER}-decisions`;
@@ -53,7 +65,11 @@ export function rememberJudgment(pi:ExtensionAPI,id:string,fetcher:object,restor
   if(decision)decisions.add(decision.ref);
   return ()=>{
     const registry=binding.registry?.deref();
-    if(registry)return providerDisabled(registry,id);
+    if(registry) {
+      const disabled=readDisabledProviders(registry);
+      if(!disabled)throw new GatewayError(settingsWarning,'cancelled');
+      return disabled.includes(id);
+    }
     if(binding.registered?.())binding.witnessed=true;
     return false;
   };

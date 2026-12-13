@@ -413,6 +413,23 @@ test('already cancelled requests do not send credentials',async()=>{
 test('streamed oversized bodies are bounded without content-length',async()=>{
  await assert.rejects(getGatewayJson(config,'models','secret',(async()=>new Response(new Uint8Array(5*1024*1024+1))) as typeof fetch),/too large/);
 });
+test('[M3] an already cancelled catalog pass never sends credentials',async()=>{
+ let sent=false;
+ await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{sent=true;return Response.json({data:[]});},
+  undefined,AbortSignal.abort()),{code:'cancelled'});
+ assert.equal(sent,false);
+});
+test('[M3] cancellation during page two prevents the next cursor request',async()=>{
+ const superseded=new AbortController();
+ const served:string[]=[];
+ await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+  const id=`provider/chat-${served.length}`;
+  served.push(id);
+  if(served.length===2)superseded.abort();
+  return Response.json({data:[{id}],has_more:true,last_id:id});
+ },undefined,superseded.signal),{code:'cancelled'});
+ assert.deepEqual(served,['provider/chat-0','provider/chat-1']);
+});
 test('external cancellation rejects promptly even if fetch ignores its signal',async()=>{
  const controller=new AbortController();
  const pending=getGatewayJson({...config,timeoutMs:150},'models','secret',(()=>new Promise<Response>(()=>{})) as typeof fetch,controller.signal);

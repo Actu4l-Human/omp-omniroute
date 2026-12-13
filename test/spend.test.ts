@@ -25,6 +25,17 @@ test('the requested range wins over the echoed one and model rows are bounded',(
   assert.equal(r.range,'90d');assert.equal(r.byModel.length,10);assert.equal(r.byModelTruncated,true);assert.equal(r.byModel[0].model,'m0');
   assert.equal(mapSpend(payload({byModelTruncated:true}),'7d').byModelTruncated,true);
 });
+test('spend warns on contradictory ranges without reflecting the gateway value or changing totals',()=>{
+  const {notes,...expected}=mapSpend(payload(),'7d');
+  assert.deepEqual(mapSpend(payload({range:undefined}),'7d').notes,notes);
+  const warning=mapSpend(payload({range:'1d'}),'7d').notes;
+  assert.match(warning.at(-1)!,/range.*different period/i);
+  for(const range of ['1d',null,{range:'private'},'private\u001b[31m']){
+    const report=mapSpend(payload({range}),'7d');
+    assert.deepEqual(report,{...expected,notes:warning});
+    assert.doesNotMatch(JSON.stringify(report),/private|1d|\\u001b/);
+  }
+});
 test('hiding a path-like model marks the breakdown incomplete without changing billed totals',()=>{
   for(const count of [1,10]){
     const visible=Array.from({length:count},(_,i)=>({model:`m${i}`,requests:1,costUsd:1}));
@@ -38,7 +49,7 @@ test('hiding a path-like model marks the breakdown incomplete without changing b
   }
 });
 test('remote labels are sanitized and bounded; retention truncation adds a note',()=>{
-  const r=mapSpend(payload({byModel:[{model:'bad\u001b[31m'+'x'.repeat(500)}],coverage:{truncatedByRetention:true}}),'30d');
+  const r=mapSpend(payload({range:'30d',byModel:[{model:'bad\u001b[31m'+'x'.repeat(500)}],coverage:{truncatedByRetention:true}}),'30d');
   assert.ok(!r.byModel[0].model.includes('\u001b'));assert.ok(r.byModel[0].model.length<=120);
   assert.equal(r.notes.length,2);assert.match(r.notes[1],/retention/);
 });
