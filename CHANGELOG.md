@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.8.1...v2.0.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* the minimum supported OMP host is 19.5.1 for verified dotenv provenance and sessionless cache ownership.
+
+### Features
+
+* integrate OmniRoute with OMP 19.5.1 and harden provider lifecycles ([#19](https://github.com/Actu4l-Human/omp-omniroute/issues/19)) ([bb1446c](https://github.com/Actu4l-Human/omp-omniroute/commit/bb1446cc496f8f2161b0f956b6db6d42c5b69bdb))
+
 ## [1.8.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.8.0...v1.8.1) (2026-12-06)
 
 
