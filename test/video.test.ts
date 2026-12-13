@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
 import {homedir,tmpdir} from 'node:os';
 import {dirname,join,sep} from 'node:path';
+import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerVideo} from '../src/video.ts';
@@ -67,7 +68,16 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.doesNotMatch(JSON.stringify(notices),/upstream-id|private-error|fixture-effective|private-prompt|https:|saved|omniroute-video poll/i);
     return notice.message;
   }
-  return {ctx,run,requests,notices,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,
+  function assertIndeterminateGeneration(){
+    assert.deepEqual(requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`]]);
+    assert.deepEqual(readdirSync(cwd),[]);
+    const notice=notices.at(-1)!;
+    assert.equal(notice.type,'error');
+    assert.match(notice.message,/may have been charged.*do not resubmit.*operator/i);
+    assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute-video poll|new filename|before resubmit/i);
+    assert.ok(!notice.message.includes(job));
+  }
+  return {ctx,run,requests,notices,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
 
@@ -401,6 +411,57 @@ test('SUBMITTED without tracking retains the local reference but does not recomm
 
 const privateDetail=`private-error upstream-id ${key} ${prompt} ${media}`;
 const accepted={status:202,headers:{'X-Request-ID':job}};
+
+for(const [reason,serve] of [
+  ['proxy failure',()=>new Response(privateDetail,{status:502,headers:{'X-Request-ID':job}})],
+  ['request timeout',()=>new Response(privateDetail,{status:408})],
+  ['ambiguous bad request',()=>new Response(privateDetail,{status:400})],
+  ['network loss',()=>{throw new Error(privateDetail);}],
+  ['unreadable body',()=>new Response(new ReadableStream({start(controller){controller.error(new Error(privateDetail));}}))],
+  ['truncated JSON',()=>new Response(JSON.stringify({data:[{request_id:key}]}).slice(0,-1))],
+  ['malformed JSON',()=>new Response(privateDetail)],
+  ['invalid envelope',()=>Response.json({})],
+  ['too deeply nested',()=>new Response('['.repeat(65)+']'.repeat(65))],
+  ['oversized body',()=>Response.json({data:[item]},{headers:{'Content-Length':String(64*1024*1024+1)}})],
+] as const){
+  test(`[S-7] ${reason} after generate warns of a possible charge without retrying`,async t=>{
+    const h=harness(t,serve);
+    await h.run(generate);
+    h.assertIndeterminateGeneration();
+  });
+}
+
+test('[S-7] a stalled generation body is cancelled at the deadline without suggesting resubmission',{timeout:3000},async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const dispatched=Promise.withResolvers<void>();
+  let cancelled=false;
+  const h=harness(t,()=>{
+    dispatched.resolve();
+    return new Response(new ReadableStream({cancel(){cancelled=true;}}));
+  });
+  const running=h.run(generate);
+  await dispatched.promise;
+  await nextTurn();
+  t.mock.timers.tick(10*60_000);
+  await running;
+  h.assertIndeterminateGeneration();
+  assert.match(h.notices.at(-1)!.message,/timed out/i);
+  assert.ok(cancelled);
+});
+
+test('[S-7] a preflight collision and a denied generation are not indeterminate charges',async t=>{
+  const h=harness(t,()=>new Response(privateDetail,{status:403}));
+  writeFileSync(join(h.cwd,'clip.mp4'),'keep');
+  await h.run(generate);
+  assert.deepEqual(h.requests,[]);
+  assert.match(h.notices.at(-1)!.message,/already exists/i);
+  await h.run(generate.replace('clip.mp4','other.mp4'));
+  assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+  assert.match(h.notices.at(-1)!.message,/denied/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/charged|resubmit|private-error|fixture-effective/i);
+  assert.deepEqual(h.files(),['clip.mp4']);
+});
+
 for(const [failure,serve] of [
   ['malformed JSON',()=>new Response(privateDetail,accepted)],
   ['truncated JSON',()=>new Response(JSON.stringify({request_id:privateDetail,status:'IN_QUEUE'}).slice(0,-1),accepted)],

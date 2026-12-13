@@ -3,43 +3,59 @@ import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
+import {containsCredential,redactCredentials} from './redaction.ts';
 
 // OMP types only list built-in engines, but its presenter also displays extension provider IDs.
 const searchProvider=PROVIDER as SearchProviderId;
 const cooldownMs=5*60_000;
 const maxCooldowns=256;
 
-function text(value:unknown,limit:number):string|undefined {
+type Secrets=readonly (string|undefined)[];
+// Removing display controls can reassemble a reflected credential.
+const displayControls=/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+function text(value:unknown,limit:number,secrets:Secrets):string|undefined {
   if(typeof value!=='string')return undefined;
-  return value.slice(0,limit).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,'').trim() || undefined;
+  return redactCredentials(value.replace(displayControls,''),secrets).slice(0,limit).trim() || undefined;
 }
 
-function source(value:unknown):SearchSource|undefined {
+// Drop unsafe links rather than changing their destination. Check escapes
+// without decoding the URL returned to the caller.
+function unsafeUrl(url:string,secrets:Secrets):boolean {
+  if(containsCredential(url.replace(displayControls,''),secrets))return true;
+  if(!url.includes('%'))return false;
+  try{return containsCredential(decodeURIComponent(url).replace(displayControls,''),secrets);}
+  catch{return true;}
+}
+
+function source(value:unknown,secrets:Secrets):SearchSource|undefined {
   const row=asRecord(value);
   if(!row || typeof row.url!=='string' || row.url.length>4096 || !/^https?:\/\//i.test(row.url) || /[\s\\\x00-\x1f\x7f-\x9f]/.test(row.url))return;
+  // As sent, then as normalized: either can carry a key the other does not.
+  if(unsafeUrl(row.url,secrets))return;
   let url:URL;
   try{url=new URL(row.url);}catch{return;}
-  if(url.username || url.password)return;
-  const snippet=text(row.snippet,1024),publishedDate=text(row.published_at,64);
-  return {url:url.href,title:text(row.title,256)??url.hostname,...(snippet?{snippet}:{}),...(publishedDate?{publishedDate}:{})};
+  if(url.username || url.password || (url.href!==row.url && unsafeUrl(url.href,secrets)))return;
+  const snippet=text(row.snippet,1024,secrets),publishedDate=text(row.published_at,64,secrets);
+  return {url:url.href,title:text(row.title,256,secrets)??url.hostname,...(snippet?{snippet}:{}),...(publishedDate?{publishedDate}:{})};
 }
 
 function count(value:unknown):value is number {
   return typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 }
 
-function searchResponse(payload:unknown,limit:number):SearchResponse {
+function searchResponse(payload:unknown,limit:number,secrets:Secrets):SearchResponse {
   const data=asRecord(payload);
   if(!data || data.error || !Array.isArray(data.results))throw new GatewayError('Invalid OmniRoute search response','invalid-shape');
   const sources:SearchSource[]=[];
   for(const item of data.results){
-    const result=source(item);
+    const result=source(item,secrets);
     if(result)sources.push(result);
     if(sources.length===limit)break;
   }
   if(!sources.length)throw new GatewayError('OmniRoute search returned no usable sources','invalid-shape');
   const response:SearchResponse={provider:searchProvider,sources};
-  if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider))response.model=data.provider;
+  if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider) && !containsCredential(data.provider,secrets))response.model=data.provider;
   const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens;
   if(count(queries))response.usage={searchRequests:queries};
   if(count(tokens)){
@@ -97,7 +113,8 @@ function hostedRetryGuard(){
   };
 }
 
-export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<ProviderConfig,'rules'|'webSearch'> {
+/** `envKey` is the validated launch key: the registry can resolve a different key for a session. */
+export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:string):Pick<ProviderConfig,'rules'|'webSearch'> {
   // Mirrored calls run here, but RPC loses SearchProviderError identity in the worker.
   // Mirror OMP's five-minute window within this registration, never across gateways.
   const rateLimitedUntil=new Map<string,number>();
@@ -137,7 +154,7 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<Provi
       try{
         const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
         signal?.throwIfAborted();
-        const response=searchResponse(payload,limit);
+        const response=searchResponse(payload,limit,[key,envKey]);
         // The host retries a valid response if its scope filter removes every source.
         if(remember && params.parsedQuery?.hasConstraints){
           // Load OMP's Bun-only SDK inside the hook, not at Node adapter startup.

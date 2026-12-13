@@ -281,7 +281,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   const registration:ProviderConfig={
     baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY),
     api:'omniroute-chat',streamSimple:adapter,
-    ...webSearchConfig(config,fetchImpl),
+    ...webSearchConfig(config,fetchImpl,env.OMNIROUTE_API_KEY),
     fetchDynamicModels(key) {
       const owner=discoveryOwner();
       const pass=discoveryScope.getStore();

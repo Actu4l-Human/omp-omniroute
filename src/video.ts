@@ -94,8 +94,7 @@ function failedDelivery(reason:string,reference?:string):string {
 function failure(error:unknown,saving:boolean,action:Command['action']):string {
   if(error instanceof UnsupportedVideoUrl)return 'Unsupported video URL. External results cannot be downloaded.';
   if(error instanceof GatewayError){
-    if(error.code==='timeout')return saving?'OmniRoute video download or save timed out.':
-      'OmniRoute video request timed out. Check gateway status before resubmitting a paid request.';
+    if(error.code==='timeout')return saving?'OmniRoute video download or save timed out.':'OmniRoute video request timed out.';
     if(error.code==='too-large')return 'The OmniRoute video response exceeded the size limit.';
     if(error.code==='http'){
       if(error.status===401 || error.status===403)return 'OmniRoute denied the video request. Check the session API key and permissions.';
@@ -103,7 +102,7 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
       return `OmniRoute video request failed (HTTP ${error.status}).`;
     }
   }
-  if(!saving)return 'OmniRoute video request failed. Check the gateway before resubmitting a paid request.';
+  if(!saving)return 'OmniRoute video request failed.';
   return action==='poll'?'Could not save the video. Repeat the poll with a new filename matching the MP4 or WebM result.':
     'Could not save the generated video.';
 }
@@ -130,12 +129,16 @@ async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{acti
 }
 
 async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,directory:string,current:()=>boolean):Promise<Notice|undefined> {
-  let saving=false,cleanupWarning=false;
+  let saving=false,cleanupWarning=false,dispatched=false;
   let reference:string|undefined;
   try {
     // Ordinary generation polls at the gateway; its provider request_id is not a native Fal job.
     const {payload,falRequestId}=command.action==='generate'?
-      await requestGateway(config,'video',key,fetchImpl,{body:{model:command.id,prompt:command.prompt,response_format:'b64_json'},timeoutMs:generationMinutes*60_000}):
+      await requestGateway(config,'video',key,(input,init)=>{
+        // Only the transport boundary is past all local preflight checks.
+        dispatched=true;
+        return fetchImpl(input,init);
+      },{body:{model:command.id,prompt:command.prompt,response_format:'b64_json'},timeoutMs:generationMinutes*60_000}):
       command.action==='queue'?
         await requestGateway(config,'falSubmit',key,fetchImpl,{body:{endpoint_id:command.id,transport:'queue',input:{prompt:command.prompt}}}):
         await requestGateway(config,'falStatus',key,fetchImpl,{jobId:command.id});
@@ -193,7 +196,11 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       return [uncertainSubmission({requestId:localFalId(error.requestId,key,command.prompt),status:error.status}),'warning'];
     }
     let message=failure(error,saving,command.action);
-    if((saving && command.action==='generate') || error instanceof UnsupportedVideoUrl)message=failedDelivery(message,reference);
+    // A download refusal is not a generation refusal. A proxy error or a
+    // malformed success can also follow a charge, even without a receipt.
+    const refused=!saving && error instanceof GatewayError && error.code==='http' &&
+      error.status!==undefined && [401,403,404,422,429].includes(error.status);
+    if((dispatched && !refused) || error instanceof UnsupportedVideoUrl)message=failedDelivery(message,reference);
     return [cleanupWarning?`${message} Temporary file cleanup was incomplete.`:message,'error'];
   }
 }
