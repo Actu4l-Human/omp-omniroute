@@ -4,11 +4,13 @@ import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {PROVIDER} from './catalog.ts';
 import {MAX_MEDIA_BYTES} from './gateway.ts';
 import {validCredential} from './redaction.ts';
+import type {ImageGateway} from './session-routing.ts';
 
 class ImagePolicyError extends Error {}
 
 /** The native decoder uses the same fetch for authenticated POSTs and response-selected GETs. */
-export async function generateOmniRouteImage(baseUrl:string,model:Model,request:ImageGenerationRequest,options:ImageGenerationOptions){
+export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,request:ImageGenerationRequest,options:ImageGenerationOptions){
+  const {baseUrl}=gateway;
   if(model.provider!==PROVIDER || model.kind!=='image' || model.api!=='openai-images' || model.baseUrl!==baseUrl){
     throw new ImagePolicyError('OmniRoute image model does not match the configured gateway.');
   }
@@ -25,6 +27,8 @@ export async function generateOmniRouteImage(baseUrl:string,model:Model,request:
     if(!auth?.startsWith('Bearer ') || !validCredential(auth.slice(7)) || auth.includes(',')){
       throw new ImagePolicyError('OmniRoute image credentials unavailable.');
     }
+    // Auth can outlive the source, including during a refresh or edit fallback.
+    if(!gateway.live())throw new ImagePolicyError('OmniRoute image source is no longer active.');
     const response=await send(url,{...init,redirect:'error',credentials:'omit'});
     const cancel=()=>{void response.body?.cancel().catch(()=>{});};
     if(signal?.aborted){cancel();signal.throwIfAborted();}

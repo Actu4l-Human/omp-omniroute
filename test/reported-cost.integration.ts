@@ -780,18 +780,25 @@ test('image hooks bind each registry to its own gateway and survive removal of t
       const send=(model:Model)=>generateImage(model,imageRequest,{apiKey:()=>{resolved++;return 'fixture-key';},
         fetch:async()=>Response.json({data:[{b64_json:imageResult}]})});
       await expect(send({...retained,baseUrl:b})).rejects.toThrow();
-      second.clearSourceRegistrations(other.sourceId);
+      // Removing the registry that installed the shared hook must not retire the selected owner.
+      const targets:string[]=[];
+      await generateImage(retained,imageRequest,{
+        apiKey:async()=>{second.clearSourceRegistrations(other.sourceId);return 'fixture-key';},
+        fetch:async input=>{targets.push(String(input));return Response.json({data:[{b64_json:imageResult}]});},
+      });
+      expect(targets).toEqual([`${a}/images/generations`]);
       await checkImageDispatch(retained,a);
       await expect(send(neighbor)).rejects.toThrow();
       expect(resolved).toBe(0);
     },undefined,'live',separateExtension);
     const captured=getProviderHooks('omniroute')!.generateImage!;
-    first.clearSourceRegistrations(original.sourceId);
-    expect(getProviderHooks('omniroute')).toBeUndefined();
     let posts=0;
-    await expect(captured(retained,imageRequest,{apiKey:'fixture-key',fetch:async()=>{
-      posts++;return Response.json({data:[]});
-    }})).rejects.toThrow();
+    const send=async()=>{posts++;return Response.json({data:[]});};
+    await expect(generateImage({...retained,resolveHeaders:undefined},imageRequest,{
+      apiKey:async()=>{first.clearSourceRegistrations(original.sourceId);return 'fixture-key';},fetch:send,
+    })).rejects.toThrow();
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+    await expect(captured(retained,imageRequest,{apiKey:'fixture-key',fetch:send})).rejects.toThrow();
     expect(posts).toBe(0);
   });
 },15000);
@@ -818,6 +825,53 @@ test('an ambiguous same-source CLI removal cannot expose the native URL download
   },undefined,'once');
 },10000);
 
+async function seedImageCache(previous:ModelRegistry,sourceId:string,scoped=false){
+  const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+  previous.registerProvider('omniroute',{baseUrl:config.baseUrl,apiKey:'fixture-key',authHeader:true,
+    api:'omniroute-chat',streamSimple:streamOmniRoute,fetchDynamicModels:async()=>
+      mapCatalog({data:scoped?[chatRow,imageRow]:[imageRow]},config).models},sourceId);
+  await previous.refreshRuntimeProviders('online');
+}
+
+for(const [stage,status] of [['initial lookup',0],['credential refresh',401],['edit fallback',404]] as const){
+  test(`removing a cached CLI image source during ${stage} blocks the pending POST`,async()=>{
+    await withNativeRegistry(async(registry,bind)=>{
+      let discoveries=0;
+      const offline=async()=>{discoveries++;return new Response(null,{status:503});};
+      const owner=await bind(undefined,{},offline);
+      await registry.refreshRuntimeProviders('offline');
+      const cached=registry.find('omniroute',imageRow.id)!;
+      const request=status===404?{...imageRequest,inputImages:[{data:imageResult,mimeType:'image/png'}]}:imageRequest;
+      const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+      const posts:string[]=[];
+      const result=generateImage(cached,request,{
+        signal:AbortSignal.timeout(3000),
+        apiKey:async()=>{
+          if(status && !posts.length)return 'initial-key';
+          entered.resolve();
+          await release.promise;
+          return 'late-key';
+        },
+        fetch:async input=>{
+          posts.push(new URL(String(input)).pathname);
+          if(status && posts.length===1)return new Response(null,{status});
+          return Response.json({data:[{b64_json:imageResult}]});
+        },
+      }).then(()=>undefined,error=>error);
+      try{
+        await Promise.race([entered.promise,result.then(()=>{throw new Error('Expected pending image credentials');})]);
+        registry.clearSourceRegistrations(owner.sourceId);
+        // An identical replacement registration cannot authorize the old request.
+        if(status)await bind(undefined,{},offline);
+      }finally{release.resolve();}
+      const error=await result;
+      expect(posts).toEqual(status?[status===404?'/v1/images/edits':'/v1/images/generations']:[]);
+      expect(String(error)).toMatch(/image source.*no longer active/i);
+      expect(discoveries).toBe(0);
+    },seedImageCache,'once');
+  },10000);
+}
+
 for(const scoped of [false,true]){
   test(`a warm image stays guarded without rediscovery after another CLI clears its hooks (legacy chat=${scoped})`,async()=>{
     const baseUrl='http://127.0.0.1:20128/v1';
@@ -838,13 +892,7 @@ for(const scoped of [false,true]){
       expect(discoveries).toBe(0);
       first.clearSourceRegistrations(owner.sourceId);
       expect(getProviderHooks('omniroute')).toBeUndefined();
-    },async(previous,sourceId)=>{
-      const config=readConfig({OMNIROUTE_BASE_URL:baseUrl});
-      previous.registerProvider('omniroute',{baseUrl,apiKey:'fixture-key',authHeader:true,
-        api:'omniroute-chat',streamSimple:streamOmniRoute,fetchDynamicModels:async()=>
-          mapCatalog({data:scoped?[chatRow,imageRow]:[imageRow]},config).models},sourceId);
-      await previous.refreshRuntimeProviders('online');
-    },'once');
+    },(previous,sourceId)=>seedImageCache(previous,sourceId,scoped),'once');
   },15000);
 }
 

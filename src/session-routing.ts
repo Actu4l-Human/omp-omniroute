@@ -171,17 +171,30 @@ export class SessionRoutes {
   }
 }
 
-// Hooks are process-wide. Use the snapshot's configured root, never the most
-// recently installed hook's credential or a response-selected destination.
-export function imageGateway(model:Model,owner:SessionRoutes,source?:CliOwner):string {
-  for(const routes of activeRoutes())if(routes.owns(model))return routes.baseUrl;
+export interface ImageGateway {
+  readonly baseUrl:string;
+  live():boolean;
+}
+
+function attachedImageGateway(routes:SessionRoutes):ImageGateway {
+  // The registry's own callback changes synchronously on removal or replacement,
+  // even if another registration immediately restores the same endpoint.
+  const registry=routes.registry;
+  const source=registry?.getProviderWebSearch?.(PROVIDER);
+  return {baseUrl:routes.baseUrl,live:()=>routes.registry===registry && routes.guard.registered &&
+    registry?.getProviderWebSearch?.(PROVIDER)===source};
+}
+
+// Pin the selected owner, not the latest process-wide hook or just a matching URL.
+export function imageGateway(model:Model,owner:SessionRoutes,source?:CliOwner):ImageGateway {
+  for(const routes of activeRoutes())if(routes.owns(model))return attachedImageGateway(routes);
   if(!recognized(known,model)) {
     const mirror=owner.guard.registered && owner.mirrors(model,'image');
     const cli=cliOwner(model,mirror);
-    if(cli)return cli.baseUrl;
-    if(cli===undefined && mirror)return owner.baseUrl;
+    if(cli===undefined && mirror)return attachedImageGateway(owner);
     // A standalone CLI can expose a different cache view from the extension SDK.
-    if(cli===undefined && source?.live())return source.baseUrl;
+    const selected=cli===undefined && source?.live()?source:cli;
+    if(selected)return {baseUrl:selected.baseUrl,live:()=>selected.active && selected.live()};
   }
   throw new Error('OmniRoute cannot verify the image source; refusing dispatch.');
 }
