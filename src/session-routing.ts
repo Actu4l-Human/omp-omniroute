@@ -2,7 +2,7 @@ import type {Model,StreamOptions} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import type {RequestInspection} from './history.ts';
-import {cliSession} from './registration-owners.ts';
+import {cliSession,sharedOwners} from './registration-owners.ts';
 import {RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
@@ -25,12 +25,17 @@ export interface Session {
 }
 
 type Registry=ExtensionContext['modelRegistry'];
-const active=new Set<WeakRef<SessionRoutes>>();
-const known=new WeakSet<object>();
-// OMP clears the same map on /fresh and /clear. Its owner survives the
-// wire reset, but a retained map must not keep a retired session alive.
-const mapOwners=new WeakMap<StateMap,WeakRef<Session>>();
-let wireBinding=0;
+type Resolver=NonNullable<Model['resolveHeaders']>;
+const routing=sharedOwners('sessions',()=>({
+  active:new Set<WeakRef<SessionRoutes>>(),
+  known:new WeakSet<object>(),
+  // OMP clears the same map on /fresh and /clear. Its owner survives the
+  // wire reset, but a retained map must not keep a retired session alive.
+  mapOwners:new WeakMap<StateMap,WeakRef<Session>>(),
+  guards:new WeakMap<Resolver,{owner:WeakRef<SessionRoutes>;resolve:Resolver}>(),
+  wireBinding:0,
+}));
+const {active,known,mapOwners,guards}=routing;
 const uuidV7=/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 
 export function resetWireSession(session:Session):void {
@@ -44,7 +49,7 @@ export function resetWireSession(session:Session):void {
 // /fresh closes the provider state in place, without switching transcripts.
 // A delayed close of an old binding must not invalidate its replacement.
 function trackPrimary(session:Session,id:string,map:StateMap):void {
-  const binding={map,key:`omniroute:wire:${++wireBinding}`,close(){
+  const binding={map,key:`omniroute:wire:${++routing.wireBinding}`,close(){
     if(session.wireState===binding)resetWireSession(session);
   }};
   map.set(binding.key,binding);
@@ -63,8 +68,6 @@ export function nativeRow(model:Model|undefined):boolean {
 
 // OMP resolves the snapshot's headers before both simple option mapping and
 // raw dispatch. Check after the async resolver, including for retained rows.
-type Resolver=NonNullable<Model['resolveHeaders']>;
-const guards=new WeakMap<Resolver,{owner:WeakRef<SessionRoutes>;resolve:Resolver}>();
 function guardHeaders(resolve:Resolver,owner:WeakRef<SessionRoutes>):Resolver {
   const previous=guards.get(resolve);
   if(previous?.owner===owner)return resolve;
@@ -184,10 +187,15 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   if(!candidates.length) {
     if(recognized(known,model))return refuse(); // Retired registry.
     if(identified || mapped)return refuse();
-    // OMP's worker mirror invokes the captured registration with cloned rows
-    // and no worker-local state map. Never infer its registry from a wire ID.
-    if(id && !map && owner.guard.registered && owner.mirrors(model))return id;
-    return cliSession(model)??refuse();
+    // A direct CLI call also arrives without a map and OMP supplies a random
+    // inference UUID. Its discovery provenance takes precedence over a clone.
+    const mayMirror=owner.guard.registered && owner.mirrors(model);
+    const cli=cliSession(model,mayMirror);
+    if(cli!==undefined)return cli??refuse();
+    // Worker mirrors invoke the captured registration with a cloned row and
+    // an OMP-minted session ID, not streamSimple's anonymous inference UUID.
+    if(mayMirror && !map && id && primary && uuidV7.test(primary))return id;
+    return refuse();
   }
   const direct=primary?candidates.filter(session=>matches(session,primary)):[];
   if(identified && !direct.length)return refuse(); // Registry and session disagree.

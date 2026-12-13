@@ -309,7 +309,9 @@ try {
   console.log('Automatic directory discovery in a fresh profile:',JSON.stringify(discovered));
   const judgeArgs=['models','find','omniroute','--kind','judge','--json'];
   assert.deepEqual(record(JSON.parse(await run(judgeArgs,false))).models,[],'Judgment providers must be opt-in');
+  const beforeUsage=calls.length;
   const usage=record(JSON.parse(await run(['usage','--provider','omniroute','--json'],false)));
+  assert.ok(!calls.includes('/v1/me/status',beforeUsage),'Default CLI usage must not request live quota refresh');
   const reports=records(usage.reports);assert.equal(reports.length,1);
   const personal=records(reports[0].limits).find(limit=>limit.id==='personal:daily');
   assert.ok(personal);

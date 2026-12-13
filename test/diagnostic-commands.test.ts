@@ -56,6 +56,42 @@ function harness(...args:Parameters<typeof commandHost>) {
   return {command,run,requests,events,owner,health:(id:string)=>health(ctx,id)};
 }
 
+test('[H7] manual usage and doctor keep stored data and report unknown self-status by default',async()=>{
+  const h=commandHost(url=>{
+    if(url.pathname==='/v1/models')return Response.json({data:[{id:'m'}]});
+    if(url.pathname==='/api/usage/om-usage')return Response.json({allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8}});
+    if(url.pathname==='/v1/me/status')return Response.json({usage:{tokens:{inputTokens:77}}});
+    return new Response(null,{status:404});
+  });
+  await h.install();
+  await h.run('usage');
+  assert.deepEqual(h.requests.map(({url})=>url.pathname+url.search),['/api/usage/om-usage?format=json']);
+  assert.partialDeepStrictEqual(JSON.parse(h.notices[0].message),{limits:[{amount:{used:2,remaining:6}}]});
+  await h.run('doctor');
+  await h.run('status');
+  assert.ok(!h.requests.some(({url})=>url.pathname==='/v1/me/status'));
+  const summary=h.notices.at(-1)!.message;
+  assert.match(summary,/authentication: ok/);
+  assert.match(summary,/self-status: (?:unavailable|unknown)/);
+});
+
+for(const live of [false,true]){
+  test(`[H7] manual usage ${live?'accepts opted-in self-only data':'does not request self-status after legacy denial'}`,async()=>{
+    const h=commandHost(url=>{
+      if(url.pathname==='/v1/me/status')return Response.json({usage:{tokens:{inputTokens:77}}});
+      return new Response(null,{status:403});
+    });
+    await h.install(live?{...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'}:env);
+    await h.run('usage');
+    const expected=['/api/usage/om-usage?format=json'];
+    if(live)expected.push('/v1/me/status');
+    assert.deepEqual(h.requests.map(({url})=>url.pathname+url.search).sort(),expected);
+    assert.ok(h.requests.every(request=>request.authorization===`Bearer ${effectiveKey}`));
+    assert.equal(h.notices[0].type,live?'info':'warning');
+    assert.match(h.notices[0].message,live?/input: 77/:/allowUsageCommand/);
+  });
+}
+
 test('session filters preserve the selected page and sort; completions replace the whole OMP argument prefix',async()=>{
   const h=harness(()=>Response.json({sessions:[row],limit:4,offset:2,total:3}));
   await h.run('sessions','--sort cost --order asc --limit 4 --offset 2 --client omp --project example --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z');
@@ -259,7 +295,7 @@ test('doctor without a session key rechecks local overrides and replaces success
       default:return new Response(null,{status:404});
     }
   },async()=>key);
-  await h.install({...env,OMNIROUTE_OVERRIDES_FILE:file});
+  await h.install({...env,OMNIROUTE_OVERRIDES_FILE:file,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   for(const missing of [undefined,'N/A']){
     key=effectiveKey;
     await writeFile(file,'{"m":{}}');

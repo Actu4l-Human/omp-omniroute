@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,readConfig,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
 import {registerDiagnosticCommands} from './commands.ts';
@@ -30,26 +31,48 @@ function launchConfig() {
 }
 
 async function readLaunchConfig():Promise<ConfigReader> {
+  // /restart copies the merged environment into a fresh runtime. Carry only
+  // a refusal across that handoff: no marker value can authorize a launch.
+  const refused='OMP_OMNIROUTE_LAUNCH_REFUSED';
+  const recovery='Remove project overrides, quit OMP and relaunch from a clean trusted shell, not /restart.';
+  if(process.env[refused]!==undefined)throw new Error(`OmniRoute launch settings were refused. ${recovery}`);
   const {OMNIROUTE_BASE_URL:url,OMNIROUTE_API_KEY:key}=process.env;
-  // OMP and Bun merge dotenv per name. Use the host's launch-directory pin
-  // and the real env object so OMP can distinguish exports from Bun autoload.
-  let filtered:Record<string,string>;
+  const launchControls=[
+    'OMNIROUTE_NO_LOG','OMNIROUTE_INSPECT_REQUESTS','OMNIROUTE_STICKY_SESSIONS',
+    'OMNIROUTE_BYPASS_CACHE','OMNIROUTE_BYPASS_MEMORY','OMNIROUTE_LIVE_QUOTA_REFRESH',
+  ];
+  let filtered:Record<string,string>,projectLoaded:boolean;
   try {
     const [{filterChildShellEnv},{getDotenvProjectDir}]=await Promise.all([
       import('@oh-my-pi/pi-utils/env'),import('@oh-my-pi/pi-utils/dotenv-pin'),
     ]);
-    filtered=filterChildShellEnv(process.env,getDotenvProjectDir());
+    const dir=getDotenvProjectDir();
+    // Only the real environment lets OMP distinguish exports from Bun autoload.
+    filtered=filterChildShellEnv(process.env,dir);
+    // OMP can fill an empty export from .env but compare it with .env.local.
+    // A separate object bypasses the launcher-value branch so OMP also checks
+    // which names it injected. Never probe with real values: a trusted export
+    // can equal the overlay and would be removed by the fallback value match.
+    const probe:Record<string,string>={OMNIROUTE_BASE_URL:randomUUID(),OMNIROUTE_API_KEY:randomUUID()};
+    for(const name of launchControls)probe[name]=randomUUID();
+    const checked=filterChildShellEnv(probe,dir);
+    projectLoaded=Object.keys(probe).some(name=>checked[name]!==probe[name]);
   } catch {
     throw new Error('Cannot verify the source of OmniRoute settings. Use an OMP host with project dotenv filtering (19.5.1 or later).');
   }
-  if(filtered.OMNIROUTE_BASE_URL!==url || filtered.OMNIROUTE_API_KEY!==key)
-    throw new Error('Project dotenv cannot supply OmniRoute credentials or the gateway URL. Set OMNIROUTE_BASE_URL and OMNIROUTE_API_KEY together in the launch environment or profile, remove project overrides, and restart OMP.');
+  // Filtering a project name cannot recover the profile value it shadowed.
+  // Defaulting a missing control could enable inspection or drop no-log.
+  if(projectLoaded || filtered.OMNIROUTE_BASE_URL!==url || filtered.OMNIROUTE_API_KEY!==key ||
+    launchControls.some(name=>filtered[name]!==process.env[name])) {
+    process.env[refused]='1';
+    throw new Error(`Project dotenv cannot supply or shadow the OmniRoute gateway URL, key, chat privacy controls or live quota setting. ${recovery}`);
+  }
   const config=readConfig(filtered);
   // Keep only parsed settings and the original pair. The registry resolves
   // live auth, and each binding needs its own mutable request controls.
   return env=>{
     if(env!==process.env || env.OMNIROUTE_BASE_URL!==url || env.OMNIROUTE_API_KEY!==key)
-      throw new Error('OmniRoute credentials or gateway URL changed after launch. Restart OMP with both settings in the trusted environment or profile.');
+      throw new Error(`OmniRoute credentials or gateway URL changed after launch. ${recovery}`);
     return {...config};
   };
 }

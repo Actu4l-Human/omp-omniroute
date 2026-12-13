@@ -77,7 +77,8 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<Provi
       }
       const requested=params.numSearchResults??params.limit??5;
       const limit=Number.isFinite(requested)?Math.min(100,Math.max(1,Math.trunc(requested))):5;
-      const key=await params.authStorage.keys.get(PROVIDER,params.sessionId,{signal}).catch(()=>undefined);
+      // A retained hosted model can outlive provider enablement, including on a worker.
+      const key=await params.modelRegistry.getApiKey(model,params.sessionId,{signal}).catch(()=>undefined);
       signal?.throwIfAborted();
       if(!key)throw new GatewayError('OmniRoute search credentials unavailable','config');
       // Gateway model names would select search combos, not the chat model that chose this hook.

@@ -1,14 +1,16 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
-import type {Model} from '@oh-my-pi/pi-ai';
+import type {getCustomApi as readCustomApi,Model} from '@oh-my-pi/pi-ai';
+import type * as hookSdk from '@oh-my-pi/pi-ai/provider-hooks';
+import type * as cascadeSdk from '@oh-my-pi/pi-catalog/compat/cascade';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,fetchCatalog,mapCatalog,usesChatAdapter,type Catalog,type Config} from './catalog.ts';
 import type {DoctorCheck} from './doctor.ts';
 import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.ts';
 import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
-import {CliOwner} from './registration-owners.ts';
+import {CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
 import {refreshProvider,rememberDiscovery} from './registry-guard.ts';
 import {activeRoutes,nativeRow,resetWireSession,routeSession,SessionRoutes,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
@@ -32,11 +34,11 @@ interface ProviderState {
 
 // Registry refreshes can overlap, including during async key resolution. Only
 // the callback in this refresh's async chain can claim its generation.
-export const discoveryScope=new AsyncLocalStorage<{
+export const discoveryScope=sharedOwners('discovery',()=>new AsyncLocalStorage<{
   owner:ProviderState;
   generation:number;
   projectSpeech?:()=>Catalog['models'];
-}>();
+}>());
 
 function speechRows({models,speechTwins}:Catalog):Catalog['models'] {
   return speechTwins?models.filter(row=>row.kind==='tts' && speechTwins.has(row.id)):[];
@@ -61,22 +63,25 @@ export interface Registration {
 // Task children bind fresh extension instances, replacing both the discovery
 // callback and the wire hook. Their registry, not the most recent factory, owns
 // the live controls and catalog. The registry becomes available at session_start.
-const registries=new WeakMap<ExtensionContext['modelRegistry'],ProviderState>();
-// Every factory routes through the same active bindings. Distinct scoped and
-// paired adapters let the public custom API identify a drained registration.
 type Adapter=NonNullable<ProviderConfig['streamSimple']>;
 type Transport='native'|'scoped';
-const adapters=new WeakMap<Adapter,Transport>();
-const hooks=new WeakSet<NativeHook>();
+const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('registries',()=>({
+  registries:new WeakMap<ExtensionContext['modelRegistry'],ProviderState>(),
+  // Distinct scoped and paired adapters identify a drained registration.
+  adapters:new WeakMap<Adapter,Transport>(),
+  hooks:new WeakSet<NativeHook>(),
+  installedHooks:new WeakMap<NativeHook,object>(),
+  subscribed:new WeakSet<object>(),
+}));
 
 function invalidate(owner:ProviderState):void {
   owner.discoveryGeneration++;
   owner.discoveryPending=undefined;
 }
 
-function nativeSurvivor(retiring?:SessionRoutes):Session|undefined {
+function nativeSurvivor(retiring?:SessionRoutes,table=retiring?.guard.witnessedHook):Session|undefined {
   for(const routes of activeRoutes()) {
-    if(!retiring && (!routes.guard.witnessedHook || !routes.guard.ownsWebSearch))continue;
+    if(routes.guard.witnessedHook!==table || !retiring && !routes.guard.ownsWebSearch)continue;
     if(routes===retiring || !routes.guard.canRestore())continue;
     // Even an empty runtime roster can have a retained native row in flight.
     if(!routes.hasChat(nativeRow) && routes.hasChat(legacy))continue;
@@ -84,20 +89,91 @@ function nativeSurvivor(retiring?:SessionRoutes):Session|undefined {
   }
 }
 
+function refuseUnownedChat():never {
+  throw new Error('OmniRoute cannot verify native chat ownership; refusing dispatch.');
+}
+
 // OMP clears the shared hook and the retiring registry's web callback before
 // notifying rule listeners. Mirror batches arrive too late for a request that
 // has already acquired its provider slot. This listener outlives all sessions.
-let subscribed=false;
-function watchNativeClear(getHooks:(provider:string)=>unknown,subscribe:(listener:()=>void)=>void):void {
-  if(subscribed)return;
-  subscribed=true;
+function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCustomApi:typeof readCustomApi):void {
+  const read=table.getProviderHooks;
+  if(subscribed.has(read))return;
+  subscribed.add(read);
+  // A fresh registry drains by source *path*, deleting another registry's
+  // alias without retiring its provider. Witness that transition only between
+  // our own native installs in this hook table, never on a normal source clear.
+  const sources=new Map<string,{alias:string;owner:WeakRef<CliOwner>}>();
+  let installs=0,overlapping=false;
+  function installed(stream:NativeHook):void {
+    if(!hooks.has(stream) || installedHooks.get(stream)===read)return;
+    installedHooks.set(stream,read);
+    for(const owner of cliOwners()) {
+      const hook=owner.hook;
+      if(hook?.table!==read || hook.stream!==stream || !hook.registered())continue;
+      const source=getCustomApi(hook.alias)?.sourceId;
+      if(!source)return;
+      // Even an idle installation can clear another's hook. Count distinct
+      // drains, not paths or restorations of a previously witnessed stream.
+      installs++;
+      if(overlapping)return;
+      const previous=sources.get(source);
+      if(previous && !getCustomApi(previous.alias) && previous.owner.deref()?.hasNative) {
+        // After the collision, a clear cannot tell us *which* registry left.
+        overlapping=true;
+        sources.clear();
+      } else sources.set(source,{alias:hook.alias,owner:new WeakRef(owner)});
+      return;
+    }
+  }
   let restoring=false;
-  subscribe(()=>{
-    if(restoring || getHooks(PROVIDER))return;
-    const survivor=nativeSurvivor();
-    if(!survivor)return;
+  cascade.onCascadeRulesChange(()=>{
+    if(restoring)return;
+    const current=read(PROVIDER);
+    if(current) {
+      if(current.stream)installed(current.stream);
+      return;
+    }
+    if(installs) {
+      installs--;
+      const before=sources.size;
+      for(const [source,{alias}] of sources)if(!getCustomApi(alias))sources.delete(source);
+      // unregisterProvider leaves aliases behind. Without a disappearing
+      // source we cannot tell which CLI retired, even on the next drain.
+      if(!installs || sources.size===before) {
+        for(const owner of cliOwners()) {
+          const hook=owner.hook;
+          if(hook?.table===read && installedHooks.get(hook.stream)===read)owner.detach();
+        }
+        sources.clear();
+        overlapping=installs>0;
+      }
+    }
     restoring=true;
-    try {survivor.ensureNative!(true);} finally {restoring=false;}
+    try {
+      const survivor=nativeSurvivor(undefined,read);
+      if(survivor?.ensureNative?.(true) || read(PROVIDER) || !installs)return;
+      // A one-shot CLI never drains pi.registerProvider again. Its unique
+      // custom API disappears *before* this notification on source clear.
+      // Restore only a witnessed native hook with that alias still installed.
+      for(const owner of cliOwners()) {
+        const hook=owner.hook;
+        if(!owner.hasNative || hook?.table!==read || installedHooks.get(hook.stream)!==read || !hook.registered())continue;
+        table.setProviderHooks(PROVIDER,{stream:hook.stream});
+        // Re-arm synchronous notification for further overlapping removals.
+        cascade.setRuntimeProviderRule(PROVIDER,hook.rules);
+        return;
+      }
+      if(overlapping) {
+        // Never dispatch through a displaced owner. An empty rule observes
+        // the next removal without restoring any source or web capability.
+        table.setProviderHooks(PROVIDER,{stream:refuseUnownedChat});
+        cascade.setRuntimeProviderRule(PROVIDER,{});
+      } else {
+        installs=0;
+        sources.clear();
+      }
+    } finally {restoring=false;}
   });
 }
 
@@ -109,8 +185,9 @@ function legacy(model:Model|undefined):boolean {
   return model?.provider===PROVIDER && model.api==='omniroute-chat';
 }
 
-function nativeRequired():boolean {
-  for(const routes of activeRoutes())if(routes.hasChat(nativeRow))return true;
+function nativeRequired(table?:object):boolean {
+  for(const routes of activeRoutes())if(routes.guard.witnessedHook===table && routes.hasChat(nativeRow))return true;
+  for(const owner of cliOwners())if(owner.hasNative && owner.hook?.table===table && owner.hook?.registered())return true;
   return false;
 }
 
@@ -121,6 +198,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   let readAdapter:(()=>Adapter|undefined)|undefined;
   let witnessed=false;
   let readHook:(()=>NativeHook|undefined)|undefined;
+  let hookTable:typeof hookSdk|undefined;
+  let cliHook:CliHook|undefined;
   let witnessedHook=false;
   let lateRegistration=false;
   let cli:CliOwner|undefined;
@@ -277,37 +356,40 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         // expose a separate, unrelated SDK hook table.
         const table=await import('@oh-my-pi/pi-ai/provider-hooks').catch(optionalSdkModule);
         if(table) {
+          hookTable=table;
           readHook=()=>table.getProviderHooks(PROVIDER)?.stream;
           const cascade=await import('@oh-my-pi/pi-catalog/compat/cascade').catch(optionalSdkModule);
           if(typeof cascade?.onCascadeRulesChange==='function') {
-            watchNativeClear(table.getProviderHooks,cascade.onCascadeRulesChange);
-            // Clearing even a web-disabled overlapping source must emit the
-            // synchronous rule notification. Do not enable a search backend.
-            const existing=readHook();
-            if(existing && hooks.has(existing))registration.rules??={};
+            watchNativeClear(table,cascade,getCustomApi);
+            // Both factories may finish before either drains. Witness even an
+            // offline native install without enabling a search backend.
+            registration.rules??={};
           }
         }
         const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
         cached=readModelCache(PROVIDER,0,Date.now)?.models;
         if(speechProvider)cachedSpeech=()=>readModelCache(speechProvider,0,Date.now)?.models;
-        if(cached?.some(legacy) && !cached.some(nativeRow) && !nativeRequired())transport='scoped';
+        if(cached?.some(legacy) && !cached.some(nativeRow) && !nativeRequired(table?.getProviderHooks))transport='scoped';
         // session_start never runs for the model CLI. A source-scoped API
         // survives another factory replacing the common hook, but OMP removes
         // it on source clear. It uses the real adapter and never touches rows
         // or headers, including rows serialized in the shared model cache.
         const alias=`omniroute-chat-${randomUUID()}`;
         pi.registerProvider(PROVIDER,{api:alias,streamSimple:registration.streamSimple});
+        const registered=()=>getCustomApi(alias)?.streamSimple===registration.streamSimple;
+        if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,registered,rules:registration.rules};
         let observed=false;
         liveSource=()=>{
-          if(getCustomApi(alias)?.streamSimple===registration.streamSimple)observed=true;
-          else if(observed || readAdapter?.())return false;
+          if(cli && !cli.active)return false;
+          if(registered())observed=true;
+          else if(observed || readAdapter?.() || cliHook && installedHooks.has(cliHook.stream))return false;
           return true;
         };
       }
     }
   }
   rememberDiscovery(registration.fetchDynamicModels!,registration.webSearch!);
-  if(session.stream)cli=new CliOwner(session,config.baseUrl,liveSource,cached);
+  if(session.stream)cli=new CliOwner(session,config.baseUrl,liveSource,cached,cliHook);
   // The models CLI drains factory registrations just once. Give the projection
   // its own OMP cache, but never start discovery from it: the primary manager
   // may have a cache hit or be shadowed by models.yml.
@@ -349,16 +431,23 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     if(observed) {
       witnessed=true;
       transport=observed;
-    } else if(witnessed)return 'lost';
+    }
     const hook=readHook?.();
-    if(hook && hooks.has(hook)) {
+    if(hook && hookTable && hooks.has(hook)) {
+      installedHooks.set(hook,hookTable.getProviderHooks);
       witnessedHook=true;
-      if(registry)state.routes.guard.witnessedHook=true;
+      if(registry)state.routes.guard.witnessedHook=hookTable.getProviderHooks;
+      // Clearing another source can remove the shared custom API even
+      // though the native dispatcher has already been restored.
+      if(!adapter && transport==='native')return 'native';
     } else if(witnessedHook && transport==='native')return 'lost';
+    if(!observed && witnessed)return 'lost';
     return transport;
   }
   function resumeNative():boolean {
     if(!pair || registry && !state.routes.guard.canRestore())return false;
+    const current=readHook?.();
+    if(current && !hooks.has(current))return false;
     if(!registry) {
       // A sessionless SDK can install this pair immediately; a one-shot CLI
       // can leave it queued forever. Only the paired wrapper proves the drain.
@@ -386,7 +475,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     for(const model of models)state.routes.remember(model);
     // A stale custom selection cannot be mapped by OMP while the hook is
     // installed. Fail that selection closed rather than unguard native chat.
-    if(!state.routes.hasChat(legacy) || nativeRequired()) {
+    if(!state.routes.hasChat(legacy) || nativeRequired(hookTable?.getProviderHooks)) {
       if(installed!=='native')resumeNative();
       return false;
     }
@@ -449,12 +538,6 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     session.stream=createStream?.(session,state);
     if(pair)session.ensureNative=ensureNative;
     state.routes.attach(registry,session);
-    // Two factories can both finish before either registration drains.
-    // In that case the overlap first becomes visible at session_start.
-    if(subscribed && !registration.rules && readHook && state.routes.guard.ownsWebSearch && state.routes.guard.canRestore()) {
-      const hook=readHook();
-      if(hook && hooks.has(hook) && nativeSurvivor(state.routes))pi.registerProvider(PROVIDER,{rules:{}});
-    }
   }
   function readiness(ctx:ExtensionContext):boolean {
     const selected=ctx.models?.current();

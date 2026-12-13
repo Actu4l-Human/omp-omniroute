@@ -27,7 +27,9 @@ Place this source folder at a permanent location, such as `$HOME/omp-extensions/
 
 **Set `OMNIROUTE_BASE_URL` and `OMNIROUTE_API_KEY` together in a trusted launcher** on the machine running OMP. Use the reachable HTTPS API root, optionally ending in `/v1`, and an inference API key rather than a dashboard password. Discovery can send the bearer before you run any command.
 
-OMP and Bun load dotenv values **per variable**. A project's `.env` can otherwise pair its own URL with your profile key, even over HTTPS. Do not start OMP in an untrusted project with secrets available. The extension filters project dotenv settings and refuses registration if that changes the effective URL or key. A launcher that exports project values can make them look trusted. **Restart OMP after correcting the settings.** Reloading the extension or switching branches does not reset the initial trust decision.
+OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes the URL, key, chat privacy controls or live quota setting. A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
+
+**After a project conflict, remove project overrides, quit OMP and relaunch from a clean trusted shell. Do not use `/restart`.** It inherits the merged environment and the refusal, even after the project file disappears. Reloading the extension or switching branches does not reset the decision.
 
 ### Bash
 
@@ -46,13 +48,13 @@ $env:OMNIROUTE_API_KEY = Read-Host 'OmniRoute API key' -MaskInput
 omp models omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/omp-omniroute/index.ts"
 ```
 
-These prompts keep the key out of shell history, not the process environment. For persistence, use a secret manager or put **both** settings in the trusted active profile's `agent/.env`. Remove conflicting shell exports and project dotenv entries, then restart OMP. Existing nonempty process variables take precedence. Set unwanted optional features explicitly to `false` in the trusted configuration. [.env.example](.env.example) is a reference, not a project `.env` to copy. See [environment precedence](docs/configuration.md#environment).
+These prompts keep the key out of shell history, not the process environment. For persistence, use a secret manager or put **both** settings in the trusted active profile's `agent/.env`. Remove conflicting shell exports and project dotenv entries before launching. Existing nonempty process variables take precedence. Set unwanted optional features explicitly to `false` in the trusted configuration. [.env.example](.env.example) is a reference, not a project `.env` to copy. See [environment precedence](docs/configuration.md#environment).
 
 A missing or blank key, `N/A`, the literal `OMNIROUTE_API_KEY` or a key containing ASCII control characters disables registration. `/omniroute-doctor` explains local configuration failures. Passing these checks does not prove that the gateway accepts the key.
 
 ### Automatic loading
 
-Alternatively, copy the complete extension folder to `~/.omp/agent/extensions/omniroute/`, or the active profile's `agent/extensions/omniroute/` directory, and restart OMP. For a named profile, the default location is `~/.omp/profiles/<name>/agent/extensions/omniroute/`.
+Alternatively, copy the complete extension folder to `~/.omp/agent/extensions/omniroute/`, or the active profile's `agent/extensions/omniroute/` directory, and launch OMP from a clean trusted shell. For a named profile, the default location is `~/.omp/profiles/<name>/agent/extensions/omniroute/`.
 
 The manifest declares `omp.extensions: ["./index.ts"]`, and the root loader imports `src/extension.ts`. This exact directory layout was exercised in a fresh isolated profile without local dependencies. Do not install multiple copies or also load a different copy with `-e`.
 
@@ -77,9 +79,11 @@ In the session:
 /omniroute-refresh
 ```
 
-**A public catalog can list models without verifying your key.** `/omniroute-doctor` validates overrides and uses **GETs only** to check the catalog, model health, sessions, spend, legacy usage and self-service status. It reports identity separately from catalog access. An unavailable range-spend endpoint does not rule out session or project reports. None of these checks tests inference.
+**A public catalog can list models without verifying your key.** `/omniroute-doctor` validates overrides and checks the catalog, model health, sessions, spend and legacy usage. It reports identity separately from catalog access. An unavailable range-spend endpoint does not rule out session or project reports. These checks do not establish that your selected model works.
 
-`/omniroute-status` distinguishes the last doctor checks from catalog freshness, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. Refresh updates a selection only for the **same provider and exact ID**. If a model disappears or OMP resolves a variant to a different ID, review the warning and reselect explicitly. Enabled judge providers refresh separately; a judge failure does not mean chat discovery failed. Cached rows can survive discovery errors, so filters are not access controls.
+**Live quota refresh can cost money.** By default, doctor, `/omniroute-usage` and automatic OMP usage polling use stored quota snapshots only. Doctor reports `self-status` as unavailable, not denied. Setting `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in trusted launch settings enables `GET /v1/me/status` for **all three**. On the [reviewed gateway](docs/configuration.md#usage-permission-and-reverse-proxies), refreshing stale or missing shared quotas can trigger upstream inference even without a chat turn.
+
+`/omniroute-status` distinguishes the last doctor checks from catalog freshness, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. Refresh updates a selection only for the **same provider and exact ID**. It defers metadata changes for non-default roles and active fallbacks to preserve retry routing. If a model disappears or OMP resolves a variant to a different ID, review the warning and reselect explicitly. Enabled judge providers refresh separately; a judge failure does not mean chat discovery failed. Cached rows can survive discovery errors, so filters are not access controls.
 
 Use `/omniroute-model <gateway-id>` for mapping, retry timing and observations about whether the route honored thinking off. For audio twins this shows the primary transcription row. Large raw metadata may be omitted; missing observations are not failures. Tab completes model IDs and request controls.
 
@@ -105,12 +109,12 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 | --- | --- |
 | `/omniroute-last` | Latest inspected chat request in this OMP session, including available timing, retries and cost savings |
 | `/omniroute-requests [last N\|failed\|current]` | In-memory history shared by sessions using this registry; newest 10 by default, up to 50. Use `current` to restrict it to this conversation |
-| `/omniroute-usage` | Key usage and quotas from independently permitted legacy (`allowUsageCommand`) and self-service (`self:usage`) reports |
+| `/omniroute-usage` | Legacy usage and cached quotas (`allowUsageCommand`); adds independently permitted self-service status (`self:usage`) only with live quota refresh enabled |
 | `/omniroute-sessions [id\|current]` | Gateway sessions for this key, or one session's details. See [filters and pagination](docs/configuration.md#gateway-sessions-and-scoped-spend) |
 | `/omniroute-spend [1d\|7d\|30d\|90d]` | Key-wide spend (default `30d`); requires `self:usage` and `QUOTA_SELF_PANEL` |
 | `/omniroute-spend session` or `/omniroute-spend project [name]` | Session-based reports (`self:usage`); no key-wide fallback when the exact scope cannot be established |
 
-Run `/omniroute-controls` while idle to check settings and interception readiness. Changes affect subsequent chat requests across conversations sharing the **same registry**. Reloading restores the launch defaults. Even with all controls off, chat sent through the extension rejects redirects. [Sessionless CLI requests](docs/configuration.md#cache-limitations-and-troubleshooting) can be refused if registries in one process share the same extension path and cached models and ownership is unclear.
+Run `/omniroute-controls` while idle to check settings and interception readiness. Changes affect subsequent chat requests across conversations sharing the **same registry**. Reloading restores the launch defaults. Even with all controls off, chat sent through the extension rejects redirects. [Sessionless CLI and worker requests](docs/configuration.md#cache-limitations-and-troubleshooting) can be refused if the extension cannot establish which live registry owns the request.
 
 - `/omniroute-controls private on` requests `no-log`, `memory-bypass` and `cache-bypass` together. The gateway may ignore these headers. This does **not** enable sticky mode or turn off local inspection.
 - `/omniroute-controls inspect off` stops future inspection. Inspection is on by default and records metadata, not prompts or replies. It does not erase existing history. Use `/omniroute-controls alerts off` to silence catalog alerts.
@@ -127,7 +131,7 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 - Optional self-service reports use `/v1/me/*`. Legacy usage is a **sibling route**: `/api/usage/om-usage?format=json`. Forward it separately from `/v1/*`, under the same prefix if configured. The extension does not change proxy rules or server permissions.
 - For video downloads, also forward authenticated **`GET /api/v1/media/<id>`** and, when the gateway supplies a Fal artifact, **`GET /api/v1/fal/jobs/<job-id>?artifact=<artifact-id>`**. Preserve the query string. The corresponding `/v1/media/…` and `/v1/fal/jobs/…` forms are also supported. Fal polling uses `?result=true`, not `?artifact=…`.
 - Keep the proxy prefix **once** on result routes: for `https://gateway.example/proxy/v1`, forward `/proxy/api/v1/media/…` and `/proxy/api/v1/fal/jobs/…` as well as `/proxy/v1/*`. Serve video directly with HTTP 200 and the matching `video/mp4` or `video/webm` content type. The command does not follow redirects or signed third-party URLs. A Fal job can succeed upstream yet return only an external URL and no downloadable local file.
-- Restart OMP after URL/key changes, then confirm a successful `/omniroute-refresh`. Cached catalogs can retain previous configuration during discovery outages.
+- After URL/key changes, quit OMP and relaunch from a clean trusted shell, then confirm a successful `/omniroute-refresh`. Cached catalogs can retain previous configuration during discovery outages.
 
 ## Reference
 

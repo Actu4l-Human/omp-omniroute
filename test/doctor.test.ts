@@ -4,6 +4,7 @@ import {readConfig} from '../src/catalog.ts';import {fetchModelHealth,runDoctor}
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 const origin='https://127.0.0.1:20128';
 const config=readConfig({OMNIROUTE_BASE_URL:origin+'/v1'});
+const liveConfig=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
 const paths=['/v1/models?limit=500','/v1/models/health','/v1/me/sessions','/v1/me/usage?range=1d','/api/usage/om-usage?format=json','/v1/me/status'];
 const generatedAt='2026-12-01T12:00:00.000Z';
 const periodStartAt='2026-12-01T00:00:00.000Z';
@@ -37,10 +38,32 @@ function fixture(path:string):Response {
   default:return new Response(null,{status:404});
  }
 }
-test('doctor completes the paged catalog before starting five independent parallel read-only probes',async()=>{
+for(const live of [false,true]){
+ test(`[H7] doctor ${live?'can verify the bearer through opted-in self-status alone':'leaves skipped self-status unavailable and the bearer unverified'}`,async()=>{
+  const settings=readConfig({OMNIROUTE_BASE_URL:origin+'/v1',...(live?{OMNIROUTE_LIVE_QUOTA_REFRESH:'true'}:{})});
+  const requested:string[]=[];
+  const report=await runDoctor(settings,'fixture-key',async url=>{
+   const path=String(url).slice(origin.length);
+   requested.push(path);
+   if(path.startsWith('/v1/models') || path==='/v1/me/status')return fixture(path);
+   return new Response(null,{status:403});
+  });
+  assert.deepEqual(requested.sort(),paths.filter(path=>live || path!=='/v1/me/status').sort());
+  const status=report.checks.find(c=>c.id==='self-status')!;
+  const auth=report.checks.find(c=>c.id==='authentication')!;
+  assert.equal(status.status,live?'ok':'unavailable');
+  assert.equal(auth.status,live?'ok':'warning');
+  if(!live){
+   assert.match(status.message,/skipp|not (?:checked|queried|requested)|disabled/i);
+   assert.match(auth.message,/no protected endpoint|unverified|not (?:verified|confirmed|validated)/i);
+   assert.doesNotMatch(auth.message,/rejected|401/i);
+  }
+ });
+}
+test('doctor completes the paged catalog before starting five independent parallel GETs with live quota refresh enabled',async()=>{
  const requests:unknown[]=[];
  let concurrent=0;
- const r=await runDoctor(config,'secret',async(url,init)=>{
+ const r=await runDoctor(liveConfig,'secret',async(url,init)=>{
   const path=String(url).slice(origin.length);
   requests.push([url,init?.method,new Headers(init?.headers).get('authorization'),init?.redirect]);
   if(path==='/v1/models?limit=500')return Response.json({data:[{id:'vendor/a'}],has_more:true,last_id:'vendor/a'},{headers:{'x-omniroute-version':'3.8.56'}});
@@ -93,7 +116,7 @@ test('doctor stops at a 200 catalog error or refusal even when the page carries 
  }
 });
 test('catalog schema identity is not a deployment version or an unhealthy gateway',async()=>{
- const r=await runDoctor(config,'secret',async url=>String(url).endsWith('?limit=500')?Response.json({data:[{id:'a'}]},{headers:{'X-Model-Catalog-Version':'model-metadata-v1:static'}}):fixture(String(url).slice(origin.length)));
+ const r=await runDoctor(liveConfig,'secret',async url=>String(url).endsWith('?limit=500')?Response.json({data:[{id:'a'}]},{headers:{'X-Model-Catalog-Version':'model-metadata-v1:static'}}):fixture(String(url).slice(origin.length)));
  assert.ok(r.checks.every(c=>c.status==='ok'));assert.equal(r.version,undefined);assert.equal(r.modelCount,1);assert.deepEqual(r.health,{total:1,states:{ok:1},coverage:{catalog:1,matched:1,unobserved:0,healthOnly:0}});
  assert.match(r.checks.find(c=>c.id==='version')!.message,/inference was not tested/i);
 });
@@ -105,7 +128,7 @@ test('present malformed and empty deployment versions warn without leaking the v
  }
 });
 test('a public catalog and health cannot validate a bearer rejected by protected routes',async()=>{
- const report=await runDoctor(config,'secret',async url=>{
+ const report=await runDoctor(liveConfig,'secret',async url=>{
   const path=String(url).slice(origin.length);
   if(path==='/v1/models?limit=500')return Response.json({data:[{id:'a'}]},{headers:{'X-OmniRoute-Version':'3.8.56-secret'}});
   if(path==='/v1/models/health')return fixture(path);
@@ -131,7 +154,7 @@ test('catalog denial is a hard failure without any optional requests or raw erro
 });
 test('arbitrary JSON and malformed optional payloads cannot validate a bearer',async()=>{
  for(const invalid of [false,true]){
-  const r=await runDoctor(config,'secret',async url=>{
+  const r=await runDoctor(liveConfig,'secret',async url=>{
    const path=String(url).slice(origin.length);
    if(path==='/v1/models?limit=500')return fixture(path);
    if(!invalid)return Response.json({anything:'private detail'});
@@ -152,7 +175,7 @@ const protectedPaths={
  usage:'/api/usage/om-usage?format=json','self-status':'/v1/me/status',
 };
 function doctorWithOnly(path:string,response:Response){
- return runDoctor(config,'secret',async url=>{
+ return runDoctor(path===protectedPaths['self-status']?liveConfig:config,'secret',async url=>{
   const requested=String(url).slice(origin.length);
   if(requested===path)return response;
   if(requested.startsWith('/v1/models'))return fixture(requested);
@@ -230,7 +253,7 @@ test('each protected route can independently verify a bearer even with zero usag
  }
 });
 test('mixed protected responses distinguish scope, invalid bearer, and access to a valid endpoint',async()=>{
- const r=await runDoctor(config,'secret',async url=>{
+ const r=await runDoctor(liveConfig,'secret',async url=>{
   const path=String(url).slice(origin.length);
   if(path==='/v1/me/sessions')return new Response('private detail',{status:403});
   if(path==='/v1/me/usage?range=1d')return new Response('private detail',{status:401});
@@ -259,7 +282,7 @@ test('an independently valid self-status can verify the bearer even without othe
 });
 test('a refusal or error envelope is not a successful self-status even with plausible data',async()=>{
  for(const denial of [{allowed:false},{error:'private detail'}]){
-  const r=await runDoctor(config,'secret',async url=>String(url).endsWith('/me/status')
+  const r=await runDoctor(liveConfig,'secret',async url=>String(url).endsWith('/me/status')
    ?Response.json({...selfStatus,...denial}):fixture(String(url).slice(origin.length)));
   assert.equal(r.checks.find(c=>c.id==='self-status')?.status,'warning');
   assert.equal(r.checks.find(c=>c.id==='usage')?.status,'ok');
@@ -377,7 +400,7 @@ test('doctor validates overrides independently and continues network checks afte
   for(const [contents,expected] of [[undefined,/not found/i],['{"private-model":',/valid JSON/i],['{"private-model":{"private-field":"private-value"}}',/unsupported field or value/i],[' '.repeat(262145),/256 KiB/]] as const){
    if(contents!==undefined)await writeFile(path,contents);
    const urls:string[]=[];
-   const r=await runDoctor({...config,overridesFile:path},'private-key',(async(url)=>{urls.push(String(url));return Response.json({data:[{id:'a',state:'ok'}]});}) as typeof fetch);
+   const r=await runDoctor({...liveConfig,overridesFile:path},'private-key',(async(url)=>{urls.push(String(url));return Response.json({data:[{id:'a',state:'ok'}]});}) as typeof fetch);
    const check=r.checks.find(c=>c.id==='overrides-file')!;
    assert.equal(check.status,'error');assert.match(check.message,/OMNIROUTE_OVERRIDES_FILE/);assert.match(check.message,expected);
    assert.deepEqual(urls,paths.map(path=>origin+path));

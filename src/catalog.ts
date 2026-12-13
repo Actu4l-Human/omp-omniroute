@@ -14,6 +14,7 @@ export interface Config {
   variablePrice: string[];
   requireTools: boolean;
   reportedCost: boolean;
+  liveQuotaRefresh: boolean;
   judgments: boolean;
   webSearch: boolean;
   video: boolean;
@@ -97,6 +98,7 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     variablePrice: ['auto/*', 'combo/*', ...list(env.OMNIROUTE_VARIABLE_PRICE)],
     requireTools: booleanSetting('OMNIROUTE_REQUIRE_TOOLS', env.OMNIROUTE_REQUIRE_TOOLS, true),
     reportedCost: booleanSetting('OMNIROUTE_REPORTED_COST', env.OMNIROUTE_REPORTED_COST, false),
+    liveQuotaRefresh: booleanSetting('OMNIROUTE_LIVE_QUOTA_REFRESH', env.OMNIROUTE_LIVE_QUOTA_REFRESH, false),
     judgments: booleanSetting('OMNIROUTE_JUDGMENTS', env.OMNIROUTE_JUDGMENTS, false),
     webSearch: booleanSetting('OMNIROUTE_WEB_SEARCH', env.OMNIROUTE_WEB_SEARCH, false),
     video: booleanSetting('OMNIROUTE_VIDEO', env.OMNIROUTE_VIDEO, false),

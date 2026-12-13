@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import type {Model,streamSimple} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {testEnvironment} from './run-bun.ts';
 
@@ -16,18 +17,96 @@ const scenarios={
 };
 type Scenario=keyof typeof scenarios;
 
-async function probe(name:Scenario,projectEnv:string){
+const privateFlags={OMNIROUTE_NO_LOG:'true',OMNIROUTE_INSPECT_REQUESTS:'false'};
+const inspectFlags={OMNIROUTE_NO_LOG:'false',OMNIROUTE_INSPECT_REQUESTS:'true'};
+type PrivacyCase={profile:typeof privateFlags;project?:Partial<typeof privateFlags>;launcher?:typeof privateFlags};
+const privacyCases:Record<string,PrivacyCase>={
+  'identical optional project values':{profile:privateFlags,project:privateFlags},
+  'opposite optional project values':{profile:privateFlags,project:inspectFlags},
+  'project no-log alone':{profile:privateFlags,project:{OMNIROUTE_NO_LOG:'false'}},
+  'project inspection alone':{profile:privateFlags,project:{OMNIROUTE_INSPECT_REQUESTS:'true'}},
+  'trusted profile privacy flags':{profile:privateFlags},
+  'trusted privacy exports override project and profile':{profile:inspectFlags,project:inspectFlags,launcher:privateFlags},
+  'trusted inspection exports override project and profile':{profile:privateFlags,project:privateFlags,launcher:inspectFlags},
+};
+
+type LayeredCase={
+  launcher:Record<string,string>;project:Record<string,string>;local:Record<string,string>;
+  profile?:typeof privateFlags;trusted?:boolean;
+};
+const layeredCases:Record<string,LayeredCase>={
+  'restart-layered-quota':{
+    launcher:{OMNIROUTE_LIVE_QUOTA_REFRESH:''},project:{OMNIROUTE_LIVE_QUOTA_REFRESH:'true'},local:{OMNIROUTE_LIVE_QUOTA_REFRESH:'false'},
+  },
+  'layered-no-log':{
+    profile:privateFlags,launcher:{OMNIROUTE_NO_LOG:''},project:{OMNIROUTE_NO_LOG:'false'},local:{OMNIROUTE_NO_LOG:'true'},
+  },
+  'layered-inspection':{
+    profile:privateFlags,launcher:{OMNIROUTE_INSPECT_REQUESTS:''},project:{OMNIROUTE_INSPECT_REQUESTS:'true'},local:{OMNIROUTE_INSPECT_REQUESTS:'false'},
+  },
+  'layered-url':{
+    launcher:{OMNIROUTE_BASE_URL:''},project:{OMNIROUTE_BASE_URL:projectUrl},local:{OMNIROUTE_BASE_URL:profileUrl},
+  },
+  'layered-trusted-exports':{
+    trusted:true,profile:inspectFlags,
+    launcher:{...privateFlags,OMNIROUTE_BASE_URL:launcherUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'},
+    project:{...inspectFlags,OMNIROUTE_BASE_URL:projectUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'false'},
+    local:{...privateFlags,OMNIROUTE_BASE_URL:profileUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'},
+  },
+};
+
+async function checkChat(send:typeof streamSimple,model:Model,key:string,sessionId:string,controls:typeof privateFlags,history:()=>Promise<string>,url:string){
+  const sent:{url:string;method:string;noLog:string|null}[]=[];
+  const events=send(model,{messages:[{role:'user',content:'fixture',timestamp:Date.now()}]},{
+    apiKey:key,sessionId,signal:AbortSignal.timeout(2500),
+    fetch:async(input,init)=>{
+      const request=new Request(input,init);
+      sent.push({url:request.url,method:request.method,noLog:request.headers.get('x-omniroute-no-log')});
+      const chunk={id:'fixture',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],
+        usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}};
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,{
+        headers:{'content-type':'text/event-stream','x-omniroute-request-id':'fixture-privacy-chat'},
+      });
+    },
+  });
+  for await(const _ of events){}
+  assert.equal((await events.result()).stopReason,'stop');
+  const records=JSON.parse(await history()).requests;
+  assert.deepEqual({sent,history:records.map((row:{requestId:string})=>row.requestId)},{
+    sent:[{url:`${url}/chat/completions`,method:'POST',noLog:controls.OMNIROUTE_NO_LOG==='true'?'true':null}],
+    history:controls.OMNIROUTE_INSPECT_REQUESTS==='true'?['fixture-privacy-chat']:[],
+  });
+}
+
+async function probe(name:Scenario,projectEnv:string,phase:string){
   // Static imports would also load OMP in the parent. In the child, load OMP's
   // env module before the extension and verify the actual per-name dotenv merge.
+  const layered=layeredCases[phase];
+  if(layered)for(const [key,value] of Object.entries(layered.launcher))assert.equal(process.env[key],value,`Launcher ${key}`);
   await import('@oh-my-pi/pi-utils/env');
+  // --no-env-file: OMP fills empty exports from .env, not the .env.local overlay.
+  if(layered)for(const [key,value] of Object.entries(layered.trusted?layered.launcher:layered.project)){
+    assert.equal(process.env[key],value,`Merged ${key}`);
+  }
   const scenario=scenarios[name];
-  const url=scenario.launcher?launcherUrl:scenario.project?projectUrl:profileUrl;
+  const url=layered?.launcher.OMNIROUTE_BASE_URL || layered?.project.OMNIROUTE_BASE_URL ||
+    (scenario.launcher?launcherUrl:scenario.project?projectUrl:profileUrl);
   const key=scenario.launcher?'fixture-launcher-key':'fixture-profile-key';
-  assert.equal(process.env.OMNIROUTE_BASE_URL,url);
-  assert.equal(process.env.OMNIROUTE_API_KEY,key);
+  const privacy=privacyCases[phase];
+  const projectQuota=phase==='restart-quota'||phase==='replacement-quota';
+  if(phase!=='replacement'){
+    assert.equal(process.env.OMNIROUTE_BASE_URL,url);
+    assert.equal(process.env.OMNIROUTE_API_KEY,key);
+    if(projectQuota)assert.equal(process.env.OMNIROUTE_LIVE_QUOTA_REFRESH,'true');
+    if(privacy){
+      const merged={...privacy.profile,...privacy.project,...privacy.launcher};
+      assert.equal(process.env.OMNIROUTE_NO_LOG,merged.OMNIROUTE_NO_LOG);
+      assert.equal(process.env.OMNIROUTE_INSPECT_REQUESTS,merged.OMNIROUTE_INSPECT_REQUESTS);
+    }
+  }
 
   const {installOmniRoute}=await import('../src/extension.ts');
-  const {AuthStorage}=await import('@oh-my-pi/pi-ai');
+  const {AuthStorage,streamSimple}=await import('@oh-my-pi/pi-ai');
   const {ModelRegistry}=await import('@oh-my-pi/pi-coding-agent/config/model-registry');
   const {closeModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
   const auth=await AuthStorage.create(':memory:');
@@ -51,15 +130,26 @@ async function probe(name:Scenario,projectEnv:string){
       return Response.json({data:[{id:'fixture-chat'}]});
     });
     const handlers=new Map<string,Function>();
+    let notice='';
     const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
       agent:{kind:'main',id:'Main',name:'main',depth:0},sessionManager:{getSessionId:()=>'fixture-profile-session'},
-      ui:{notify:()=>{}},setInterval:()=>1,clearTimer:()=>{}};
+      ui:{notify:(message:string)=>{notice=message;}},setInterval:()=>1,clearTimer:()=>{}};
     registry.syncExtensionSources([sourceId]);
     try {
       await bind(handlers);
       await registry.refreshRuntimeProviders('offline');
       await handlers.get('session_start')?.({},ctx);
       const model=registry.find('omniroute','fixture-chat');
+      if(projectQuota || (layered && !layered.trusted) || phase==='replacement-layered-quota'){
+        const startupNotice=notice;
+        await handlers.get('omniroute-doctor')!('',ctx);
+        await handlers.get('omniroute-usage')?.('',ctx);
+        assert.deepEqual(requests.map(request=>request.url),[],'Project settings must be refused before discovery or diagnostics');
+        assert.deepEqual(registrations,[]);
+        assert.equal(model,undefined);
+        assert.match(startupNotice,/OmniRoute disabled/i);
+        return;
+      }
       if(url===projectUrl){
         // Disabling the provider and falling back to a trusted profile are both safe.
         const trusted=scenario.profileUrl?profileUrl:undefined;
@@ -70,6 +160,11 @@ async function probe(name:Scenario,projectEnv:string){
           if(current)assert.equal(current.baseUrl,trusted);
         };
         assertTrusted();
+        if(phase!=='bind'){
+          for(const current of registry.getProviderModels('omniroute'))assert.equal(current.baseUrl,trusted);
+          if(!model)assert.match(notice,/OmniRoute disabled/i);
+          return;
+        }
         // A branch switch can remove the file without undoing the launch-time merge.
         // /tan then rebinds the same factory and starts discovery before session_start.
         assert.equal(projectEnv,join(process.env.HOME!,'project','.env'));
@@ -88,8 +183,24 @@ async function probe(name:Scenario,projectEnv:string){
           assertTrusted();
         }finally{await childHandlers.get('session_shutdown')?.({},child);}
       }else{
+        if(!model && privacy?.project && !privacy.launcher){
+          assert.deepEqual(requests,[],'Ambiguous privacy settings must be refused before discovery');
+          assert.deepEqual(registrations,[]);
+          assert.match(notice,/OmniRoute disabled/i);
+          return;
+        }
         assert.deepEqual(requests,[{url:`${url}/models`,authorization:`Bearer ${key}`}]);
         assert.equal(model?.baseUrl,url);
+        if(layered?.trusted){
+          await handlers.get('omniroute-usage')!('',ctx);
+          assert.ok(requests.some(request=>request.url===`${launcherUrl}/me/status`),'Explicit launcher quota opt-in must remain effective');
+        }
+        const controls=layered?.trusted?privateFlags:privacy?.launcher??privacy?.profile;
+        if(controls)await checkChat(streamSimple,model!,key,ctx.sessionManager.getSessionId(),controls,async()=>{
+          notice='';
+          await handlers.get('omniroute-requests')!('last 10',ctx);
+          return notice;
+        },url);
       }
     }finally{
       try {await handlers.get('session_shutdown')?.({},ctx);}
@@ -100,39 +211,85 @@ async function probe(name:Scenario,projectEnv:string){
   }
 }
 
+async function launch(project:string,env:NodeJS.ProcessEnv,name:Scenario,phase:string){
+  // Keep the original Bun autoload case. Otherwise exercise OMP's own merge.
+  const flags=phase==='bind' && !scenarios[name].profileUrl?[]:['--no-env-file'];
+  const child=Bun.spawn([process.execPath,...flags,import.meta.filename,'--profile-probe',name,join(project,'.env'),phase],
+    {cwd:project,env,stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:phase.startsWith('restart-')?35000:15000});
+  const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+  assert.equal(code,0,`${phase}: ${stderr}\n${stdout}`);
+}
+
+const cleanProfile='profile pair without a project override';
+async function exercise(name:Scenario,phase='bind'){
+  const root=await mkdtemp(join(tmpdir(),'omp-profile-trust-'));
+  try {
+    const env=await testEnvironment(root);
+    delete env.PI_CODING_AGENT_DIR;
+    env.OMP_PROFILE='fixture';
+    const agent=join(root,'.omp','profiles','fixture','agent'),project=join(root,'project');
+    await mkdir(agent,{recursive:true});await mkdir(project);
+    const scenario=scenarios[name],privacy=privacyCases[phase],layered=layeredCases[phase];
+    const dotenv=(settings:Record<string,string>)=>Object.entries(settings).map(([k,v])=>`${k}=${v}\n`).join('');
+    const profileKey='OMNIROUTE_API_KEY=fixture-profile-key\n';
+    const pair=profileKey+`OMNIROUTE_BASE_URL=${profileUrl}\n`;
+    const profile=privacy?.profile??layered?.profile;
+    await writeFile(join(agent,'.env'),(scenario.profileUrl?pair:profileKey)+(profile?dotenv(profile):''));
+    const projectEnv=join(project,'.env');
+    if(layered){
+      Object.assign(env,layered.launcher);
+      await writeFile(projectEnv,dotenv(layered.project));
+      await writeFile(join(project,'.env.local'),dotenv(layered.local));
+    }
+    if(scenario.project)await writeFile(projectEnv,`OMNIROUTE_BASE_URL=${projectUrl}\n`);
+    if(privacy?.project)await writeFile(projectEnv,dotenv(privacy.project));
+    if(phase==='restart-quota')await writeFile(projectEnv,'OMNIROUTE_LIVE_QUOTA_REFRESH=true\n');
+    if(scenario.launcher){env.OMNIROUTE_BASE_URL=launcherUrl;env.OMNIROUTE_API_KEY='fixture-launcher-key';}
+    if(privacy?.launcher)Object.assign(env,privacy.launcher);
+    await launch(project,env,name,phase);
+    if(phase==='restart-removed'){
+      // A fresh external launch does not inherit the rejected process's merge.
+      if(!scenario.profileUrl)await writeFile(join(agent,'.env'),pair);
+      await launch(project,env,cleanProfile,'clean');
+    }
+  }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+}
+
 if(process.argv[2]==='--profile-probe'){
   const originalFetch=globalThis.fetch;
   let unexpectedFetch=false;
   globalThis.fetch=async()=>{unexpectedFetch=true;throw new Error('Unexpected network request');};
   try {
-    await probe(process.argv[3] as Scenario,process.argv[4]!);
+    const name=process.argv[3] as Scenario,projectEnv=process.argv[4]!,phase=process.argv[5]!;
+    await probe(name,projectEnv,phase);
     assert.equal(unexpectedFetch,false,'A request bypassed the injected transport');
+    if(phase.startsWith('restart-')){
+      assert.equal(projectEnv,join(process.env.HOME!,'project','.env'));
+      if(phase==='restart-removed'||phase==='restart-quota'||phase==='restart-layered-quota')await rm(projectEnv);
+      if(phase==='restart-layered-quota')await rm(`${projectEnv}.local`);
+      // Only the isolated probe copies its merged environment, just like OMP's
+      // exec/supervisor handoff. The replacement has no process-local trust cache.
+      const replacement=phase.endsWith('-quota')?phase.replace('restart-','replacement-'):'replacement';
+      await launch(process.cwd(),{...process.env},name,replacement);
+    }
   }finally{globalThis.fetch=originalFetch;}
 }else{
   // The probe runs as a plain Bun script, where bun:test is unavailable.
   const {test}=await import('bun:test');
   for(const name of Object.keys(scenarios) as Scenario[]){
-    test(`OmniRoute gateway trust: ${name}`,async()=>{
-      const root=await mkdtemp(join(tmpdir(),'omp-profile-trust-'));
-      try {
-        const env=await testEnvironment(root);
-        delete env.PI_CODING_AGENT_DIR;
-        env.OMP_PROFILE='fixture';
-        const agent=join(root,'.omp','profiles','fixture','agent'),project=join(root,'project');
-        await mkdir(agent,{recursive:true});await mkdir(project);
-        const scenario=scenarios[name];
-        await writeFile(join(agent,'.env'),'OMNIROUTE_API_KEY=fixture-profile-key\n'+
-          (scenario.profileUrl?`OMNIROUTE_BASE_URL=${profileUrl}\n`:''));
-        const projectEnv=join(project,'.env');
-        if(scenario.project)await writeFile(projectEnv,`OMNIROUTE_BASE_URL=${projectUrl}\n`);
-        if(scenario.launcher){env.OMNIROUTE_BASE_URL=launcherUrl;env.OMNIROUTE_API_KEY='fixture-launcher-key';}
-        // Exercise Bun's own project autoload as well as OMP's independent dotenv loader.
-        const flags=scenario.profileUrl?['--no-env-file']:[];
-        const child=Bun.spawn([process.execPath,...flags,import.meta.filename,'--profile-probe',name,projectEnv],
-          {cwd:project,env,stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:15000});
-        const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
-        assert.equal(code,0,stderr+'\n'+stdout);
-      }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
-    },20000);
+    test(`OmniRoute gateway trust: ${name}`,()=>exercise(name),20000);
+    if(scenarios[name].project && !scenarios[name].launcher){
+      for(const state of ['removed','present']){
+        test(`[H1] /restart with project dotenv ${state}: ${name}`,()=>exercise(name,`restart-${state}`),55000);
+      }
+    }
+  }
+  test('[H2] Project live quota opt-in is refused before discovery and after /restart without the file',
+    ()=>exercise(cleanProfile,'restart-quota'),55000);
+  for(const phase of Object.keys(layeredCases)){
+    test(`[H2] Layered project dotenv: ${phase}`,()=>exercise(cleanProfile,phase),phase.startsWith('restart-')?55000:20000);
+  }
+  for(const phase of Object.keys(privacyCases)){
+    test(`[H2] OmniRoute chat privacy: ${phase}`,()=>exercise(cleanProfile,phase),20000);
   }
 }

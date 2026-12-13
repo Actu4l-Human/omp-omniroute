@@ -7,6 +7,7 @@ import {redactCredentials,validCredential} from './redaction.ts';
 import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
+import {SELF_STATUS_SKIPPED} from './usage.ts';
 
 export interface DoctorCheck {id:string;status:'ok'|'warning'|'error'|'unavailable';message?:string}
 type ReportCheck=DoctorCheck & {message:string};
@@ -186,6 +187,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  // Models and health share the same potentially public authentication gate.
  let validated=false,rejected=false;
  async function probe(id:ProbeId):Promise<ReportCheck>{
+  if(id==='self-status' && config.liveQuotaRefresh!==true)return {id,status:'unavailable',message:SELF_STATUS_SKIPPED};
   const permission=id==='usage'?'allowUsageCommand permission':id==='health'?'model access':'self:usage scope';
   const warning=(message:string):ReportCheck=>({id,status:'warning',message:id==='sessions'?`${message} ${attribution}`:message});
   try{

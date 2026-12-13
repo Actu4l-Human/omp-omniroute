@@ -137,7 +137,7 @@ test('status reports independent permission observations from the last doctor wi
     calls++;
     const path=new URL(String(url)).pathname;
     return refuseSessions && path==='/v1/me/sessions'?new Response('private-marker',{status:403}):doctorResponse(path);
-  });
+  },undefined,{OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
   for(const denied of [true,false]){
     refuseSessions=denied;
@@ -508,7 +508,7 @@ test('diagnostics use the current OMP session credential for every GET and redac
       case '/v1/models/health':return Response.json({data:[{id:'m',state:'ok'}]});
       default:return new Response('',{status:404});
     }
-  });
+  },undefined,{OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   h.ctx.sessionManager.getSessionId=()=>sessionId;
   h.ctx.modelRegistry.getApiKeyForProvider=async(provider:string,id:string)=>{resolutions.push([provider,id]);return key;};
   await h.install();

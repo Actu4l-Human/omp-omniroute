@@ -13,6 +13,7 @@ const sessionFlags=['--sort','--limit','--offset','--order','--from','--to','--p
 const sessionSorts=['lastSeen','firstSeen','requests','tokens','cost'];
 const spendChoices=[...SPEND_RANGES,'session','project'];
 const spendUsage=`/omniroute-spend [${SPEND_RANGES.join('|')}|session|project [name]]`;
+const quotaWarning='With OMNIROUTE_LIVE_QUOTA_REFRESH=true, the gateway may run billable inference.';
 
 function completions(prefix:string,choices:readonly string[],head='') {
   const matches=choices.filter(choice=>choice.startsWith(prefix)).map(choice=>({value:head+choice,label:choice}));
@@ -74,7 +75,7 @@ export function registerDiagnosticCommands(
     if(current())show(ctx,report,'info',key);
   }
 
-  pi.registerCommand('omniroute-usage',{description:'Read key-scoped gateway usage and quota data',
+  pi.registerCommand('omniroute-usage',{description:`Show key-scoped usage and quotas. ${quotaWarning}`,
     handler:async(args,ctx)=>{
       if(args.trim()){show(ctx,'Usage: /omniroute-usage','warning');return;}
       await lookup(ctx,key=>fetchUsageSnapshot(settings(),key,fetchImpl,undefined,env.OMNIROUTE_API_KEY));
@@ -95,7 +96,7 @@ export function registerDiagnosticCommands(
     },
   });
   let doctorGeneration=0;
-  pi.registerCommand('omniroute-doctor',{description:'Validate local overrides and read-only authenticated catalog, version and health checks',
+  pi.registerCommand('omniroute-doctor',{description:`Check local overrides, catalog, version, health and permissions. ${quotaWarning}`,
     handler:async(args,ctx)=>{
       if(args.trim()){show(ctx,'Usage: /omniroute-doctor','warning');return;}
       // A newer local credential failure must supersede even an in-flight successful probe.

@@ -210,13 +210,13 @@ Use the filename printed by `npm pack` after a version bump. On PowerShell, crea
 
 ## Authorized read-only deployment check
 
-Only run this against a deployment you are authorized to inspect. Use a trusted file containing **both** the intended gateway URL and its key. Replace `.env` below with that file's path, for example the active profile's `agent/.env`. This standalone script parses the file without shell evaluation and bypasses OMP's dotenv precedence and project filter. It sends the [doctor's read-only GETs](configuration.md#doctor-and-health), including key-scoped session, spend and usage checks, and prints statuses/counts, not the URL, credential, raw payload, or account details:
+Only run this against a deployment you are authorized to inspect. Use a trusted file containing **both** the intended gateway URL and its key. Replace `.env` below with that file's path, for example the active profile's `agent/.env`. This standalone script parses the file without shell evaluation and bypasses OMP's dotenv precedence and project filter. It forces live quota refresh off even if the file enables it. The [doctor's checks](configuration.md#doctor-and-health) include key-scoped sessions, spend and legacy usage, but skip `/v1/me/status`. The script prints statuses/counts, not the URL, credential, raw payload, or account details:
 
 ```bash
-node --input-type=module -e "import {readFileSync} from 'node:fs'; import {parseEnv} from 'node:util'; import {readConfig} from './src/catalog.ts'; import {runDoctor} from './src/doctor.ts'; const env=parseEnv(readFileSync('.env','utf8')); const report=await runDoctor(readConfig(env),env.OMNIROUTE_API_KEY); console.log(JSON.stringify({checks:report.checks.map(({id,status})=>({id,status})),modelCount:report.modelCount,health:report.health}));"
+node --input-type=module -e "import {readFileSync} from 'node:fs'; import {parseEnv} from 'node:util'; import {readConfig} from './src/catalog.ts'; import {runDoctor} from './src/doctor.ts'; const env=parseEnv(readFileSync('.env','utf8')); env.OMNIROUTE_LIVE_QUOTA_REFRESH='false'; const report=await runDoctor(readConfig(env),env.OMNIROUTE_API_KEY); console.log(JSON.stringify({checks:report.checks.map(({id,status})=>({id,status})),modelCount:report.modelCount,health:report.health}));"
 ```
 
-A live inference run needs separate authorization for the model and scope. Never copy `.env`, private URLs, API keys, or account/spend data into fixtures or documentation. Do not change server permissions automatically to make a check pass.
+`self-status: unavailable` means the check was skipped, not that permission was denied. A [live status check](configuration.md#usage-permission-and-reverse-proxies) needs separate authorization: even a GET can trigger billable inference to refresh a shared quota. A live inference run also needs authorization for the model and scope. Never copy `.env`, private URLs, API keys, or account/spend data into fixtures or documentation. Do not change server permissions automatically to make a check pass.
 
 ## Refreshing the upstream contract review
 

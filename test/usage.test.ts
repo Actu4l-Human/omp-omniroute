@@ -1,15 +1,71 @@
 import {test} from 'node:test'; import assert from 'node:assert/strict';
 import {readConfig} from '../src/catalog.ts'; import {fetchUsageSnapshot,createUsageProvider} from '../src/usage.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+const liveConfig=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
 const response=(data:unknown)=> (async()=>Response.json(data)) as typeof fetch;
 function endpoints(legacy:()=>Response,self:()=>Response):typeof fetch{
  return (async(url:unknown)=>String(url).endsWith('/v1/me/status')?self():legacy()) as typeof fetch;
 }
-async function usageReport(native:boolean,key:string,payload:unknown,self:unknown={},envKey?:string){
+async function usageReport(native:boolean,key:string,payload:unknown,self?:unknown,envKey?:string){
+ const settings=self===undefined?config:liveConfig;
  const fetchImpl=endpoints(()=>Response.json(payload),()=>self instanceof Response?self:Response.json(self));
- const report=native?await createUsageProvider(config,fetchImpl,envKey).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(config,key,fetchImpl,undefined,envKey);
+ const report=native?await createUsageProvider(settings,fetchImpl,envKey).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(settings,key,fetchImpl,undefined,envKey);
  assert.ok(report);return report;
 }
+function coldQuotaGateway(legacyAllowed:boolean){
+ const requests:string[]=[],inference:string[]=[];
+ // A cold shared Anthropic account learns its quota from a downstream messages response.
+ function postMessages(){
+  inference.push('POST /v1/messages');
+  return {requests:{usedPercentage:25,remainingPercentage:75}};
+ }
+ let cached:unknown;
+ const fetchImpl:typeof fetch=async input=>{
+  const {pathname,search}=new URL(String(input));
+  requests.push(pathname+search);
+  if(pathname==='/api/usage/om-usage')return legacyAllowed
+   ?Response.json({allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8},provider:null,providers:[]})
+   :Response.json({allowed:false},{status:403});
+  if(pathname!=='/v1/me/status')return new Response(null,{status:404});
+  cached??=postMessages();
+  return Response.json({
+   accountQuotas:[{provider:'anthropic',connectionId:'fixture-account',shared:true,quotas:cached}],
+   limits:[{id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},used:3,limit:10}],
+  });
+ };
+ const poll=(live?:string)=>createUsageProvider(readConfig({
+  OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_LIVE_QUOTA_REFRESH:live,
+ })).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'fixture-key'}},{fetch:fetchImpl});
+ return {poll,requests,inference};
+}
+for(const live of [undefined,'false','']){
+ test(`[H7] native polling reads stored usage without cold-account inference (${live===undefined?'unset':live||'empty'})`,async()=>{
+  const gateway=coldQuotaGateway(true);
+  const report=await gateway.poll(live);
+  assert.deepEqual(gateway.inference,[]);
+  assert.deepEqual(gateway.requests,['/api/usage/om-usage?format=json']);
+  assert.deepEqual(report?.limits.map(row=>[row.amount.unit,row.amount.used,row.amount.remaining]),[['usd',2,6]]);
+ });
+}
+test('[H7] native polling cannot fall back to live quota refresh after legacy denial',async()=>{
+ const gateway=coldQuotaGateway(false);
+ await assert.rejects(gateway.poll(),/allowUsageCommand/);
+ assert.deepEqual(gateway.inference,[]);
+ assert.deepEqual(gateway.requests,['/api/usage/om-usage?format=json']);
+});
+test('[H7] explicit live polling can refresh a cold account and return self-only limits',async()=>{
+ const gateway=coldQuotaGateway(false);
+ const report=await gateway.poll('true');
+ assert.deepEqual(gateway.inference,['POST /v1/messages']);
+ assert.deepEqual(gateway.requests.sort(),['/api/usage/om-usage?format=json','/v1/me/status']);
+ assert.deepEqual(report?.limits.map(row=>[row.amount.unit,row.amount.used,row.amount.remaining]),[['requests',3,7]]);
+ assert.match(report?.notes?.join(' ')??'',/anthropic requests.*25%/);
+});
+test('[H7] non-boolean live quota settings cannot authorize a refresh',()=>{
+ for(const value of ['1','yes','TRUE',' true ']){
+  assert.throws(()=>readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:value}),/OMNIROUTE_LIVE_QUOTA_REFRESH/);
+ }
+});
 test('personal daily and weekly USD usage maps without fabricating absent fields',async()=>{
  const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,personal:{dailySpentUsd:1.25,dailyLimitUsd:5,dailyResetAtIso:'2026-11-09T00:00:00Z',weeklyLimitUsd:20}}));
  assert.equal(r.provider,'omniroute'); assert.equal(r.limits.length,2); assert.equal(r.limits[0].amount.used,1.25);assert.equal(r.limits[0].amount.limit,5);assert.equal(r.limits[0].window?.resetsAt,Date.parse('2026-11-09T00:00:00Z')); assert.equal(r.limits[1].amount.used,undefined);assert.equal(r.limits[1].status,'unknown');assert.equal(r.raw,undefined);
@@ -102,7 +158,7 @@ test('self:usage alone exposes key limits with the effective credential despite 
    {id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},limit:8,used:2,exceeded:false,resetAt:'2026-12-08T00:01:00Z'},
   ]});
  }) as typeof fetch;
- const report=await createUsageProvider(config).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
+ const report=await createUsageProvider(liveConfig).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
  assert.ok(report);assert.deepEqual(requests.sort(),[`/api/usage/om-usage?format=json Bearer ${key}`,`/v1/me/status Bearer ${key}`]);
  assert.deepEqual(report.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.remaining,l.scope.shared]),[['requests',2,6,true]]);
  assert.match(report.notes!.join(' '),/allowUsageCommand/);assert.match(report.notes!.join(' '),/input: 77/);
@@ -110,26 +166,26 @@ test('self:usage alone exposes key limits with the effective credential despite 
 });
 test('usable data survives a failed sibling; no denied payload or missing amount is treated as zero',async()=>{
  const denied=()=>Response.json({error:'private',allowed:false,usage:{cost:{usedUsd:0,limitUsd:1}}});
- const statusOnly=await fetchUsageSnapshot(config,'secret',endpoints(denied,()=>Response.json({usage:{tokens:{outputTokens:3}}})));
+ const statusOnly=await fetchUsageSnapshot(liveConfig,'secret',endpoints(denied,()=>Response.json({usage:{tokens:{outputTokens:3}}})));
  assert.deepEqual(statusOnly.limits,[]);assert.match(statusOnly.notes!.join(' '),/output: 3/);
  assert.doesNotMatch(statusOnly.notes!.join(' '),/No usable usage|private/);
- const legacyOnly=await fetchUsageSnapshot(config,'secret',endpoints(()=>Response.json({allowed:true,personal:{weeklyLimitUsd:9}}),()=>new Response('private',{status:403})));
+ const legacyOnly=await fetchUsageSnapshot(liveConfig,'secret',endpoints(()=>Response.json({allowed:true,personal:{weeklyLimitUsd:9}}),()=>new Response('private',{status:403})));
  assert.deepEqual(legacyOnly.limits.map(l=>l.amount),[{unit:'usd',limit:9}]);
  assert.match(legacyOnly.notes!.join(' '),/self:usage/);
- await assert.rejects(fetchUsageSnapshot(config,'secret',endpoints(denied,denied)),/refused/);
+ await assert.rejects(fetchUsageSnapshot(liveConfig,'secret',endpoints(denied,denied)),/refused/);
  for(const [legacy,self,reason] of [[403,403,/allowUsageCommand.*self:usage/],[401,401,/authentication failed.*401/],[404,403,/self:usage/]] as const){
-  await assert.rejects(fetchUsageSnapshot(config,'secret',endpoints(()=>new Response('private secret',{status:legacy}),()=>new Response('private secret',{status:self}))),error=>{
+  await assert.rejects(fetchUsageSnapshot(liveConfig,'secret',endpoints(()=>new Response('private secret',{status:legacy}),()=>new Response('private secret',{status:self}))),error=>{
    assert.ok(error instanceof Error);assert.match(error.message,reason);assert.doesNotMatch(error.message,/private|secret/);return true;
   });
  }
- await assert.rejects(fetchUsageSnapshot(config,'secret',endpoints(()=>new Response('private',{status:403}),()=>Response.json({limits:[],usage:{cost:{usedUsd:null}}}))),/allowUsageCommand/);
+ await assert.rejects(fetchUsageSnapshot(liveConfig,'secret',endpoints(()=>new Response('private',{status:403}),()=>Response.json({limits:[],usage:{cost:{usedUsd:null}}}))),/allowUsageCommand/);
 });
 test('cancelling a probe never returns a partial report or discloses the abort reason',async()=>{
  const controller=new AbortController();
  const fetchImpl=endpoints(()=>Response.json({allowed:true,personal:{dailySpentUsd:3}}),()=>{
   controller.abort('private secret');return Response.json({usage:{cost:{usedUsd:2}}});
  });
- await assert.rejects(fetchUsageSnapshot(config,'secret',fetchImpl,controller.signal),{code:'cancelled',message:/cancelled$/});
+ await assert.rejects(fetchUsageSnapshot(liveConfig,'secret',fetchImpl,controller.signal),{code:'cancelled',message:/cancelled$/});
 });
 for(const newer of ['legacy','self']){
  test(`daily rollover keeps the entire later ${newer} window in both reports`,async()=>{
@@ -194,8 +250,8 @@ for(const native of [false,true]){
     weeklyWindowStartIso:resetAt,weeklyResetAtIso:'2026-12-21T00:00:00Z',weeklySpentUsd:0,weeklyLimitUsd:5,weeklyExceeded:false,
    }});
   };
-  const report=native?await createUsageProvider(config,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
-   :await fetchUsageSnapshot(config,'secret',fetchImpl);
+  const report=native?await createUsageProvider(liveConfig,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
+   :await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
   assert.ok(report);
   if(native){
    // OMP counts even expired limits, and the new legacy week alone cannot establish key-wide headroom.
@@ -577,7 +633,7 @@ test('self-status limits map the gateway entry shape: units, labels, exceeded fl
   {id:'no-amount',exceeded:true},
   {source:'key_quota',metric:'usd',window:'monthly',used:1,limit:2},
  ];
- const run=async(list:unknown[],personal?:object)=>fetchUsageSnapshot(config,'secret',(async(url:unknown)=>String(url).endsWith('/me/status')
+ const run=async(list:unknown[],personal?:object)=>fetchUsageSnapshot(liveConfig,'secret',(async(url:unknown)=>String(url).endsWith('/me/status')
   ?Response.json({usage:{cost:{period:'weekly',usedUsd:2,limitUsd:8,listPriceUsd:5,resetAt:'2026-12-01T00:00:00Z'},tokens:{inputTokens:10,outputTokens:4}},limits:list})
   :Response.json({allowed:true,...(personal?{personal}:{})})) as typeof fetch);
  const a=await run(limits(1)),b=await run(limits(50).reverse());

@@ -9,6 +9,7 @@ import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {roleCandidatePool} from '@oh-my-pi/pi-coding-agent/config/model-roles';
+import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import type {MainThreadLink} from '@oh-my-pi/pi-coding-agent/thread/protocol';
 import {type RpcFrame,RpcLink} from '@oh-my-pi/pi-coding-agent/thread/rpc';
@@ -21,7 +22,7 @@ import {readConfig} from '../src/catalog.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
 
 const webRole={modelRoles:{web:'omniroute/fixture-chat'},'retry.fallbackChains':{web:[]}};
-const settings=Settings.isolated({...webRole,'models.offline':true});
+let settings:Settings;
 let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry,chat:Model;
 let restoreDirs:()=>void,discoveryRequests=0,cooldownId:string;
 const requests:{path:string;method:string;authorization:string|null;body:unknown;override:string|null}[]=[];
@@ -78,6 +79,7 @@ beforeEach(async()=>{
   restoreDirs=__saveDirsForTests();
   setAgentDir(root);
   requests.length=0;discoveryRequests=0;
+  settings=Settings.isolated({...webRole,'models.offline':true});
   await openRegistry(settings,true);
 },10000);
 afterEach(async()=>{
@@ -168,7 +170,31 @@ test('an HTTP 429 cools down the automatic hosted search candidate without sendi
   expect(JSON.stringify([first,second])).not.toMatch(/private-|fixture-session/);
 });
 
-async function mirroredSearch(configured:boolean){
+async function disableProvider(enabled:SearchResultDetails){
+  expect(enabled.error).toBeUndefined();
+  expect(enabled.response).toMatchObject({provider:'omniroute',model:'brave-search'});
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({path:'/proxy/v1/search',method:'POST',body:{query:'enabled control'}});
+  cfgDisabledProviders.set(settings,['omniroute']);
+  expect(await auth.keys.get('omniroute','search-session')).toBe('fixture-session');
+  expect(await registry.getApiKey(chat,'search-session')).toBeUndefined();
+}
+
+function expectDisabledSearch(disabled:SearchResultDetails){
+  expect(requests).toHaveLength(1);
+  expect(disabled.error).toBeTruthy();
+  expect(disabled.response.sources).toEqual([]);
+}
+
+test('[H5] a retained hosted search cannot POST after disabledProviders changes on the live registry',async()=>{
+  // Leave automatic web/hosted selection intact; only the registry's provider toggle changes.
+  const retained={...context(),settings:Settings.isolated({'models.offline':true})};
+  const search=async(query:string)=>(await runSearchQuery({query},{...retained,signal:AbortSignal.timeout(3000)})).details;
+  await disableProvider(await search('enabled control'));
+  expectDisabledSearch(await search('must stay local'));
+});
+
+async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
   // Use OMP's real service codecs in a separate realm: an error factory installed only on main
   // cannot restore SearchProviderError identity in the worker running the automatic chain.
   const workerPath=join(root,'search-mirror.ts');
@@ -192,7 +218,16 @@ async function mirroredSearch(configured:boolean){
       },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
       settingsThreadService.installWorker(link);
       authService.installWorker(link);
-      link.handle('boot',async({registry,settings,otherSettings,cooldownId,report})=>{
+      link.handle('boot',async({registry,settings,otherSettings,cooldownId,report,disableProvider})=>{
+        if(disableProvider){
+          const sessionModel=registry.find('omniroute','fixture-chat');
+          if(!sessionModel)throw new Error('Missing mirrored session model');
+          const search=async query=>(await runSearchQuery({query},{sessionModel,settings,modelRegistry:registry,
+            authStorage:registry.authStorage,sessionId:'search-session',signal:AbortSignal.timeout(3000)})).details;
+          await disableProvider(await search('enabled control'));
+          await report(await search('must stay local'));
+          return;
+        }
         if(otherSettings){
           // Keep the session model fixed: only the configured web role switches candidates.
           const sessionModel=registry.find('omniroute','fixture-chat');
@@ -239,6 +274,26 @@ async function mirroredSearch(configured:boolean){
     for(const service of services)service.installMain?.(peer);
     worker.postMessage({root,port:port2,counter},[port2]);
     await ready.promise;
+    await run(link);
+  }finally{
+    clearTimeout(timer);
+    link.close();
+    for(const service of services)service.onWorkerExit?.(peer,'test done');
+    port1.close();
+    await worker.terminate();
+  }
+}
+
+test('[H5] a worker retaining a mirrored hosted model cannot POST after main disables its provider',()=>
+  withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,settings:Settings.isolated({'models.offline':true}),disableProvider,
+      report:(details:SearchResultDetails)=>{results.push(details);}});
+    expectDisabledSearch(results[0]);
+  }),15000);
+
+async function mirroredSearch(configured:boolean){
+  await withSearchWorker(async link=>{
     const results:SearchResultDetails[]=[];
     const roleSettings=(id:string)=>Settings.isolated({'models.offline':true,
       modelRoles:{web:`omniroute/${id}`},'retry.fallbackChains':{web:[]}});
@@ -255,13 +310,7 @@ async function mirroredSearch(configured:boolean){
     expect(other.error).toBeUndefined();
     expect(other.response).toMatchObject({provider:'omniroute',model:'brave-search'});
     expect(JSON.stringify(results)).not.toMatch(/private-|fixture-session/);
-  }finally{
-    clearTimeout(timer);
-    link.close();
-    for(const service of services)service.onWorkerExit?.(peer,'test done');
-    port1.close();
-    await worker.terminate();
-  }
+  });
 }
 
 test('a mirrored automatic search respects a 429 across worker RPC without blocking another model',

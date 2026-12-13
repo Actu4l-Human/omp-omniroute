@@ -8,9 +8,11 @@
 
 OMP resolves variables **one name at a time**, not as a URL/key pair. Nonempty process values win; OMP then checks project, active agent/profile, configuration-root and home `.env` files. Bun can load project dotenv values even earlier. A project URL could therefore be paired with a profile key, or a stale exported key with a profile URL. HTTPS would protect the connection to the wrong server.
 
-The extension uses OMP's launch-directory dotenv filter. If filtering changes either the URL or the key, or the host cannot provide the filter, registration stops rather than silently falling back to another pair. The filter cannot tell that a launcher exported untrusted values or bind a key to an approved origin. Check the effective OMP provider credential too.
+The extension stops registration if OMP's launch-directory dotenv filter is unavailable, changes a protected setting or identifies it as project-supplied. Protected settings are the URL, key, `OMNIROUTE_NO_LOG`, `OMNIROUTE_INSPECT_REQUESTS`, `OMNIROUTE_STICKY_SESSIONS`, `OMNIROUTE_BYPASS_CACHE`, `OMNIROUTE_BYPASS_MEMORY` and `OMNIROUTE_LIVE_QUOTA_REFRESH`. Filtering can remove a project value without restoring the profile value it hid, even if the two files agree.
 
-**Restart OMP to change the launch settings.** The first load's source decision, including a refusal, survives extension reloads and child sessions such as `/tan`. Removing a project `.env` or switching branches does not undo OMP's earlier environment merge. A changed URL or key in the running process is not accepted on reload. Remove project overrides, check both exported names without printing the key, clear unintended overrides and restart.
+**An empty export does not block project settings.** OMP can fill it from the project's `.env` even with Bun's `--no-env-file` and a conflicting `.env.local`. The extension refuses that launch. A trusted nonempty export can match `.env.local` without being project-supplied. The filter cannot authenticate what a launcher exports or bind a key to an approved origin. Check the effective OMP provider credential too.
+
+**Quit OMP and relaunch from a clean trusted shell to change launch settings. Do not use `/restart`.** Remove project overrides and check for unintended exports without printing the key. The first source decision survives reloads and child sessions such as `/tan`; a changed URL or key is not accepted on reload. `/restart` inherits the merged environment, even after a branch switch or file removal. On a detected conflict the extension sets a non-secret refusal flag in that environment. It can only disable registration, never authorize it.
 
 The extension does not edit dotenv files or load [.env.example](../.env.example). `/omniroute-controls` changes only in-memory settings shared by sessions using the same model registry; an override file is reread on discovery attempts.
 
@@ -25,6 +27,7 @@ The extension does not edit dotenv files or load [.env.example](../.env.example)
 | `OMNIROUTE_TIMEOUT_MS` | `12000` | Discovery/diagnostic deadline, integer 100–14000 ms; below OMP's 15-second discovery limit |
 | `OMNIROUTE_VARIABLE_PRICE` | none | Additional variable-price ID globs for routing aliases |
 | `OMNIROUTE_REPORTED_COST` | `false` | Apply [reported USD costs](#pricing-and-reported-costs) to each chat attempt, including retries OMP discards |
+| `OMNIROUTE_LIVE_QUOTA_REFRESH` | `false` | Allow [self-service status](#usage-permission-and-reverse-proxies) in doctor, manual usage and automatic polling. Can trigger upstream inference and charges. |
 | `OMNIROUTE_JUDGMENTS` | `false` | Register [native judge providers](#judgments) alongside `omniroute` |
 | `OMNIROUTE_WEB_SEARCH` | `false` | Enable the [provider web search hook](#web-search) on eligible `omniroute` chat models |
 | `OMNIROUTE_VIDEO` | `false` | Register [`/omniroute-video`](#video) for gateway generation and optional Fal jobs |
@@ -40,7 +43,7 @@ The extension does not edit dotenv files or load [.env.example](../.env.example)
 
 Booleans accept literal `true` or `false`; an empty value uses the default. Globs support `*` only. For example, `OMNIROUTE_INCLUDE='openai/*,anthropic/*,auto/*'` filters by full gateway ID, not display name. Filters are not an access-control boundary.
 
-HTTPS is recommended. URLs with embedded credentials, query parameters, or fragments are rejected. The API root gains `/v1` if absent. Discovery and read-only diagnostic GETs reject redirects and bound response bodies to 5 MiB.
+HTTPS is recommended. URLs with embedded credentials, query parameters, or fragments are rejected. The API root gains `/v1` if absent. Discovery and diagnostic GETs reject redirects and bound response bodies to 5 MiB.
 
 Discovery and doctor request `GET /v1/models?limit=500`. When `has_more` is `true`, the next request sends the page's `last_id` as the URL-encoded `after` cursor. A legacy response with `data` and no `has_more` is a complete list. All pages share one `OMNIROUTE_TIMEOUT_MS` deadline, with limits of 5 MiB per page, 20 MiB decoded in total, 50 pages and 10,000 rows.
 
@@ -60,7 +63,7 @@ The extension rejects catalog IDs and cursors that echo the effective key or `OM
 | `/omniroute-spend [1d\|7d\|30d\|90d]` | Show [key-wide spend](#key-scoped-spend-omniroute-spend) by provider and top model (default `30d`) |
 | `/omniroute-spend session` | Show spend for the exact current session |
 | `/omniroute-spend project [name]` | Show spend for the named project or the current session's attributed project |
-| `/omniroute-doctor` | Validate overrides and use [read-only GETs](#doctor-and-health) to distinguish catalog access, identity and optional report permissions |
+| `/omniroute-doctor` | Validate overrides and use [gateway GETs](#doctor-and-health) to distinguish catalog access, identity and optional report permissions |
 | `/omniroute-last` | Show the most recent inspected chat request for this OMP session |
 | `/omniroute-requests [last N\|failed\|current]` | Show [recent chat metadata](#inspector-alerts-and-request-controls) from the shared registry, newest first (default 10, maximum 50) |
 | `/omniroute-changes` | Show the latest meaningful catalog change |
@@ -90,7 +93,9 @@ Catalog and diagnostic GETs contact the configured gateway, not an external meta
 
 After successful discovery, an idle session updates its selected OmniRoute **chat** model only when the configuration differs, including transport, capabilities or prices. The selected model, discovered row and registry entry must agree on the exact provider and ID. If OMP resolves a variant to a different ID (for example, a `-thinking` variant to its base), status shows `alias`. A change to a specialty kind shows `incompatible`. Neither changes your selection. Choose an exact chat model or correct the mapping and refresh.
 
-Refresh reads the live selection after discovery, so it respects changes made during discovery. Structurally unchanged refreshes do not trigger model selection. If the session is busy, a managed idle check applies the pending metadata without another catalog request; it never rebinds during a stream. A changed selection, session switch, failed refresh, or shutdown cancels that pending rebind.
+**Non-default roles and retry fallbacks:** a catalog update does not require reselecting the model. OMP 19.5.1's selection operation records the `default` role and clears the active fallback sequence, even for the same ID. The extension defers selected-model metadata changes for non-default roles and active fallbacks so a price or limit change does not alter retries. A task can keep its previous metadata while the registry shows newer values.
+
+Refresh reads the live selection after discovery, so it respects changes made during discovery. Structurally unchanged refreshes do not trigger model selection. If the session is busy, a managed idle check revisits the pending metadata without another catalog request; it never rebinds during a stream. A changed selection, session switch, failed refresh, or shutdown cancels that pending rebind.
 
 OMP recreates request-time header resolver functions during discovery. Their object identity alone does not constitute a metadata change; resolver presence and all other exposed model fields, including static headers, still participate in comparison. Refresh does not execute resolvers merely to compare credentials.
 
@@ -132,7 +137,7 @@ Other chat rows keep `/v1/chat/completions`. Use an exact-ID `api` override to o
 
 ## Optional judgments, web search and video
 
-These switches are independent and default to `false`. Restart OMP after setting them. They do not assign roles, grant permissions or change gateway settings. The examples below target OMP 19.5.1 and the [reviewed OmniRoute revision](compatibility.md#optional-capability-contracts). Preserve any reverse-proxy prefix on all routes.
+These switches are independent and default to `false`. Quit OMP and relaunch from a clean trusted shell after setting them. They do not assign roles, grant permissions or change gateway settings. The examples below target OMP 19.5.1 and the [reviewed OmniRoute revision](compatibility.md#optional-capability-contracts). Preserve any reverse-proxy prefix on all routes.
 
 **Before sending inputs:** discovery uses GETs, not inference. A listing or successful doctor check does not prove that a key can use a model, a connection or a search backend. Actual judgments, searches and video submissions can cost money. The gateway and its upstreams may receive or retain the submitted data. Don't send secrets. Chat inspection, `private` controls and reported chat costs do not cover these operations; check gateway and upstream accounting separately.
 
@@ -170,7 +175,7 @@ When OMP selects that model for `web_search`, the native provider `webSearch` ho
 
 After HTTP 429, the extension skips that model for five minutes within the same provider registration. This includes worker searches with a session ID, even when `modelRoles.web` or `retry.fallbackChains.web` names the model. OMP marks configured entries as well as one-shot selectors `explicit`. Only an **explicit call without a session ID** bypasses the extension's cooldown; the hook cannot tell those two kinds of selection apart. Other models can still run. This is a bounded local cooldown, not a gateway-wide limit. No usable sources means a failed search, not evidence that nothing matches.
 
-To opt out, set `OMNIROUTE_WEB_SEARCH=false` and restart OMP with the extension loaded. Even if an old cached model still advertises search, the extension refuses the query rather than letting OMP send it through Responses. This does **not** disable other OMP search providers.
+To opt out, set `OMNIROUTE_WEB_SEARCH=false`, quit OMP and relaunch from a clean trusted shell with the extension loaded. Even if an old cached model still advertises search, the extension refuses the query rather than letting OMP send it through Responses. A retained or worker-mirrored model also needs a credential from the live registry at dispatch; disabling `omniroute` there blocks its search request. This does **not** disable other OMP search providers.
 
 ### Role configuration
 
@@ -384,12 +389,16 @@ Overrides apply before capability filtering. Explicit reasoning/vision overrides
 
 ## Usage permission and reverse proxies
 
-`/omniroute-usage` and OMP's native usage adapter consult two independent sources with the same effective key. Neither permission is required for inference. The OmniRoute `release/v3.8.56` source defines these access rules:
+By default, `/omniroute-usage` and OMP's native usage polling query only legacy usage. It reads stored provider quota snapshots. A refusal or missing legacy route does **not** trigger a self-service status request. Doctor also skips `/v1/me/status`; `self-status: unavailable` means its permission is unknown, not denied. Sessions and range-based spend use separate routes and are unaffected.
+
+**Opt in only if you accept possible inference charges.** Set `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in trusted launch settings to allow `/v1/me/status` for doctor, manual usage **and automatic OMP polling**. This GET has no cache-only mode on the reviewed gateway. With shared-account access, a missing or stale snapshot can trigger an upstream quota check, including live inference. For example, the Anthropic API-key check sends a fixed `hi`, not your chat prompt. Polling can incur costs even when you do not run a command.
+
+With that opt-in, the usage reports consult two independent sources with the same effective key. Neither permission is required for inference. The OmniRoute `release/v3.8.56` source defines these access rules:
 
 | GET | Key permission | What it can report |
 | --- | --- | --- |
 | `/api/usage/om-usage?format=json` (legacy) | `allowUsageCommand` | Personal spend windows. Shared provider snapshots additionally require `self:account-quota` or a management scope. |
-| `/v1/me/status` (self-service) | `self:usage` | Budget-period spend, token totals, list price and key limits. Shared `accountQuotas` additionally require `self:account-quota` and are subject to provider sharing settings. |
+| `/v1/me/status` (opt-in self-service) | `self:usage` | Budget-period spend, token totals, list price and key limits. Shared `accountQuotas` additionally require `self:account-quota` and are subject to provider sharing settings. |
 
 A key with `self:usage` can get status even when legacy usage returns 403, and a legacy-only key can still get its snapshot. If one source fails, the report keeps the other source's usable data and notes the gap. If neither yields a usable report, check authentication (401), the relevant permission (403), endpoint availability or forwarding (404), and gateway errors. A valid empty snapshot means no usable data, **not zero usage**. Missing account snapshots can mean no permission or nothing to report. The extension never retries with a different key, grants access or requests management credentials.
 
@@ -398,7 +407,7 @@ For an API root ending in `/prefix/v1`, forward both `/prefix/v1/me/status` and 
 ### Reading limits and resets
 
 - **Personal spend** uses daily, weekly and rolling five-hour USD windows. If daily readings straddle a rollover, the later reset determines which whole window to use; yesterday's block does not carry into today's counters. Without a configured five-hour limit, OmniRoute skips that spend scan. A zero for this disabled window is unmeasured. An active rolling reset can mean only the oldest spend ages out.
-- **Weekly enforcement** can differ from a connection-specific legacy measurement. When windows disagree, self-service supplies the spend, cap, block and reset together. A legacy cap that rounds to the same self-service value at six decimal places retains its extra precision. If self-service is denied or omits the weekly limit, the legacy weekly reading is informational only, not a native block or reset candidate. If the self-service week expires between probes, neither the expired reading nor a newer legacy reading establishes the current week's enforcement. Refresh usage after the reset.
+- **Weekly enforcement** can differ from a connection-specific legacy measurement. When windows disagree, self-service supplies the spend, cap, block and reset together. A legacy cap that rounds to the same self-service value at six decimal places retains its extra precision. If self-service is skipped, denied or omits the weekly limit, the legacy weekly reading is informational only, not a native block or reset candidate. If the self-service week expires between probes, neither the expired reading nor a newer legacy reading establishes the current week's enforcement. Refresh usage after the reset.
 - **Self-service budgets** can enforce daily, weekly and monthly caps at the same time. Read each against its own spend and reset, not the spend of the summary period. The `usage.cost` summary describes one period; a matching budget should not be counted twice, and the summary does not replace other windows. With no active budget, monthly spend is not itself a cap. Token totals can include input, output, cache reads/writes and reasoning; list price is not an additional charge.
 - **Blocked allowance** takes precedence over arithmetic. If the gateway flags a window as exceeded, it has no usable headroom even if measured spend is below the limit, for example when pricing fails or unpriced usage blocks the key. Conversely, a rounded USD or request counter can equal its cap while `exceeded: false`. The measured values remain visible, but remaining allowance is unknown rather than an inferred block. Fractions are bounded to 0–1; missing values remain unknown and zero limits are never divisors.
 
@@ -454,7 +463,7 @@ Scoped spend uses gateway session counters and request-time costs, not a `30d` r
 
 ## Doctor and health
 
-`/omniroute-doctor` validates the configured endpoint and any local override file. Override-file errors do not suppress the network checks. It uses **GET only** and performs no inference or management operations.
+`/omniroute-doctor` validates the configured endpoint and any local override file. Override-file errors do not suppress the network checks. Doctor sends GETs to the gateway, not a test prompt or management request. With [live quota refresh](#usage-permission-and-reverse-proxies) enabled, the gateway can nevertheless run billable upstream inference.
 
 | GET | What it checks |
 | --- | --- |
@@ -463,7 +472,7 @@ Scoped spend uses gateway session counters and request-time costs, not a `30d` r
 | `/v1/me/sessions` | Key-scoped session reporting, not whether this conversation was attributed |
 | `/v1/me/usage?range=1d` | Key-wide spend; requires `self:usage` and `QUOTA_SELF_PANEL` |
 | `/api/usage/om-usage?format=json` | Legacy usage (`allowUsageCommand`) |
-| `/v1/me/status` | Self-service status (`self:usage`) |
+| `/v1/me/status` | Self-service status (`self:usage`); skipped as unavailable unless `OMNIROUTE_LIVE_QUOTA_REFRESH=true` |
 
 **Catalog access does not verify identity.** Models and health can be public. Doctor looks for recognizable key-scoped data, not merely HTTP 200, `allowed: true` or malformed usage fields. A session ID alone is not proof: the returned rows must agree with the page's `limit`, `offset` and `total`. An unverified identity does not establish that the key works or that it is invalid. The sessions check describes attribution based on current controls and interception readiness; it cannot prove the gateway recorded a turn.
 
@@ -542,7 +551,7 @@ OMP caches extension catalogs by provider name without an extension configuratio
 
 A one-shot host that cannot register hooks after startup can stay on the scoped adapter after online discovery. An SDK registry's custom cache path is not visible to the extension at startup; sessionless `streamSimple` on its legacy rows may require an online refresh first. See [SDK cache and selection limits](compatibility.md#sessionless-upgrades-on-omp-1951).
 
-**Concurrent SDK registries:** a sessionless CLI request can be refused when two live registries in one process load the same extension path and use identical cached models. A shared path, gateway URL and model ID do not prove which controls, credentials or history belong to the request. Refresh online and use a newly discovered row, or run independent registries in separate processes.
+**Concurrent SDK registries:** the extension can refuse chat when it cannot establish a live owner. A shared path, gateway URL, model ID or OMP-generated session ID does not prove that a CLI request belongs to another registry's worker. Matching cached rows can be ambiguous. Refresh online and use a newly discovered row, or run independent registries in separate processes.
 
 Let queued and running requests finish before clearing or reloading provider registrations. OMP can look up a native hook only after a concurrency slot opens. A readiness check cannot guarantee later dispatch or inspect a [separate SDK hook table](compatibility.md#session-identity-and-sticky-routing). Use separate processes for strict isolation.
 
@@ -553,12 +562,12 @@ Let queued and running requests finish before clearing or reloading provider reg
 | No provider/models | Run `/omniroute-doctor`; check the trusted URL/key pair, conflicting project dotenv values and root entry point, then `/omniroute-status` if registered |
 | Authentication failure or redirect | OMP's effective `omniroute` credential, unintended inherited environment overriding profile dotenv, proxy `Authorization` forwarding, non-dashboard API URL |
 | Old filters/prices/transports | Successful online refresh; cached listing alone is insufficient |
-| Catalog current but selected metadata unchanged | Selected-model status in `/omniroute-status`; resolve authentication or retry refresh while idle |
+| Catalog current but selected metadata unchanged | Check `/omniroute-status`; non-default roles and active fallbacks defer updates. Otherwise resolve authentication or retry refresh while idle |
 | Selected model missing | Choose an available model or check filters and gateway catalog; the extension never switches automatically |
 | Overrides have no effect | Doctor's `overrides-file` and `overrides-match` checks; use exact raw IDs and inspect `overrides.unmatched` suggestions |
 | Models skipped | `/omniroute-status` reason counts, then `/omniroute-model <ID>` for the retained rejection reason |
 | Incorrect limits/capabilities | `/omniroute-model` fallback metadata, gateway metadata, then exact-ID overrides |
-| Usage 403 or partial report | Check `allowUsageCommand` for legacy usage, `self:usage` for status and `self:account-quota` for shared snapshots |
+| Usage 403 or partial report | Check `allowUsageCommand` for legacy usage, `self:usage` for opted-in status and `self:account-quota` for shared snapshots. Skipped status is not a 403. |
 | Usage 404 behind a prefix | Forward both `/v1/me/status` and the sibling `/api/usage/om-usage` under the prefix; `/v1/me/usage` also needs `QUOTA_SELF_PANEL` |
 | Version unavailable | Informational when absent; schema headers cannot identify a deployment release |
 | Health warns | Inspect actual state or optional-endpoint support; a catalog success is not inference proof |

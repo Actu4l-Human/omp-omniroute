@@ -23,12 +23,27 @@ function sameModelMetadata(current:Model,selected:Model):boolean {
 
 const modelUpdateMessages={
   pending:'Selected-model metadata is waiting for the session to become idle.',
+  deferred:'Selected-model metadata was deferred to preserve the current role and retry chain. Use the refreshed catalog on the next task or reselect the model when you intend to reset retry routing.',
   missing:'The selected OmniRoute model is absent from the latest discovered catalog. It remains selected; choose an available model or check filters and refresh.',
   incompatible:'The selected OmniRoute model has an incompatible kind for chat. The selection was not changed; choose a chat model or check the catalog and refresh.',
   alias:'OMP resolved the selected OmniRoute ID to a different model. The selection was not changed; choose an exact match or check the catalog and refresh.',
   rejected:'Selected-model metadata was not applied because OMP could not resolve model authentication. Check authentication and run /omniroute-refresh while idle.',
   failed:'Selected-model metadata could not be applied. The catalog was refreshed; retry /omniroute-refresh while idle and check OMP diagnostics if this persists.',
 } as const;
+// Extension setModel is an explicit default-role selection, even for the same
+// ID. It also clears an active retry walk. Inspect the live branch, including
+// temporary fallback entries that the host skips when resolving a role hint.
+function preserveSelection(ctx:ExtensionContext):boolean {
+  if(ctx.agent?.kind==='sub')return true;
+  const branch=ctx.sessionManager?.getBranch?.();
+  if(!branch)return false;
+  for(let i=branch.length-1;i>=0;i--) {
+    const entry=branch[i];
+    if(entry.type==='model_change')return (entry.role??'default')!=='default' || !!entry.resolvedModelIsFallback || !!entry.fallback;
+  }
+  return false;
+}
+
 type ModelUpdateState=keyof typeof modelUpdateMessages;
 export type Show=(ctx:ExtensionContext,data:unknown,type?:'info'|'warning'|'error',effectiveKey?:string)=>void;
 
@@ -174,6 +189,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       cancelIdleRebind=cancel;
       return;
     }
+    if(preserveSelection(ctx)){setModelUpdate(ctx,id,'deferred');return;}
     let state:'rejected'|'failed'|undefined;
     try {if(!await pi.setModel(current))state='rejected';}
     catch {state='failed';}

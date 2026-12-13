@@ -3,6 +3,7 @@ import type {UsageProvider,UsageReport,UsageLimit,UsageAmount} from '@oh-my-pi/p
 import {PROVIDER,type Config} from './catalog.ts';
 import {getGatewayJson,GatewayError,asRecord,safeLabel} from './gateway.ts';
 import {redactCredentials} from './redaction.ts';
+export const SELF_STATUS_SKIPPED='Self-status not checked: OMNIROUTE_LIVE_QUOTA_REFRESH is disabled. A live quota refresh can trigger billable inference.';
 const numeric=(v:unknown):number|undefined=>typeof v==='number' && Number.isFinite(v) && v>=0?v:typeof v==='string' && /^\d+(\.\d+)?$/.test(v) && Number.isFinite(Number(v))?Number(v):undefined;
 const reset=(v:unknown):number|undefined=>typeof v==='string' && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v))?Date.parse(v):undefined;
 // Fractions describe consumed allowance (0..1); raw amounts retain any overage.
@@ -184,7 +185,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  // These permissions are independent. Neither a refusal nor a missing proxy
  // route on one endpoint should hide measurements from the other.
  const startedAt=Date.now();
- const [legacy,self]=await Promise.all([probe('usage'),probe('meStatus')]);
+ const [legacy,self]=await Promise.all([probe('usage'),config.liveQuotaRefresh===true?probe('meStatus'):undefined]);
  if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
  const report:Report={provider:PROVIDER,fetchedAt:Date.now(),limits:[],notes:[]};
  const secrets=[key,envKey],readings:AccountReadings=new Map();
@@ -193,9 +194,11 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  if(personal)mapPersonal(report,personal);
  const weekly=report.limits.find(row=>row.id==='personal:weekly');
  const providers=legacy.data?.providers,provider=legacy.data?.provider;
- const accounts=self.data?.accountQuotas,account=self.data?.accountQuota;
  mapAccounts(readings,Array.isArray(providers)&&providers.length?providers:provider?[provider]:[],labelText,'usage');
- mapAccounts(readings,Array.isArray(accounts)&&accounts.length?accounts:account?[account]:[],labelText,'meStatus');
+ if(self?.data){
+  const accounts=self.data.accountQuotas,account=self.data.accountQuota;
+  mapAccounts(readings,Array.isArray(accounts)&&accounts.length?accounts:account?[account]:[],labelText,'meStatus');
+ }
  const personalCount=report.limits.length;
  for(const {latest,windows} of readings.values()){
   for(const {row,snapshot} of windows.values()){
@@ -205,12 +208,13 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
   }
  }
  const hasReadings=report.limits.length>personalCount;
- if(self.data)mergeSelfStatus(report,self.data,labelText,startedAt);
+ if(self?.data)mergeSelfStatus(report,self.data,labelText,startedAt);
  if(weekly && !weekly.scope.shared)(weekly.notes??=[]).push('Weekly reset not confirmed by self-service; this provider-specific window may differ from key enforcement.');
  const usable=report.limits.length>0 || report.notes.length>0;
- if(legacy.error && !usable)throw new Error(self.error && self.error!==legacy.error?`${legacy.error}; ${self.error}`:legacy.error);
+ const statusNote=self?self.error:SELF_STATUS_SKIPPED;
+ if(legacy.error && !usable)throw new Error(statusNote && statusNote!==legacy.error?`${legacy.error}; ${statusNote}`:legacy.error);
  if(legacy.error)report.notes.push(legacy.error);
- if(self.error)report.notes.push(self.error);
+ if(statusNote)report.notes.push(statusNote);
  if(hasReadings)report.notes.push('Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance.');
  else if(legacy.data)report.notes.push('No provider quota snapshots were returned. OmniRoute returns them only to keys holding the self:account-quota scope or a management scope.');
  if(!usable)report.notes.push('No usable usage data is available; this does not mean zero usage.');
@@ -244,7 +248,8 @@ function nativeReport(report:UsageReport):UsageReport{
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- return {id:PROVIDER,cacheVersion:12,retainLastGoodOnFailure:false,validatesCredentials:false,
+ // Keep both modes separate from each other and from pre-consent reports (v12).
+ return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?14:13,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

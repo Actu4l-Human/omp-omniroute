@@ -1,10 +1,12 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
+import {sharedOwners} from './registration-owners.ts';
 
 type Registry=ExtensionContext['modelRegistry'];
 type Batch=Parameters<Parameters<Registry['subscribeMirror']>[0]>[0];
-const discoveries=new WeakSet<object>();
-const searches=new WeakSet<object>();
+const {discoveries,searches}=sharedOwners('callbacks',()=>({
+  discoveries:new WeakSet<object>(),searches:new WeakSet<object>(),
+}));
 
 export function rememberDiscovery(fetcher:object,search:object):void {
   discoveries.add(fetcher);
@@ -33,7 +35,7 @@ export class RegistryGuard {
   #source?:string;
   #fetcher?:object;
   #registry?:Registry;
-  witnessedHook=false;
+  witnessedHook?:object;
 
   // Unlike the process-wide hook, the web callback belongs to this registry.
   // OMP deletes it synchronously on source clear, before the mirror can run.
@@ -83,7 +85,7 @@ export class RegistryGuard {
     apply(snapshot,true);
   }
   stop():void {
-    this.witnessedHook=false;
+    this.witnessedHook=undefined;
     this.#unsubscribe?.();
     this.#unsubscribe=undefined;
     this.#registry=undefined;
