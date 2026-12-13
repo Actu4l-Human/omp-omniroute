@@ -1,17 +1,60 @@
-import { mkdtemp, rm, mkdir, copyFile, cp, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, mkdir, copyFile, cp, open, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, parse } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readModelCache } from '@oh-my-pi/pi-catalog/model-cache';
+import { DEFAULT_CACHE_TTL_MS } from '@oh-my-pi/pi-catalog/model-manager';
 import { RpcClient } from '@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client';
-import { testEnvironment } from './run-bun.ts';
-const externalCli=process.env.OMNIROUTE_SMOKE_CLI;
-const cliCommand=externalCli?[Bun.which(externalCli)??resolve(externalCli)]:[process.execPath,'--no-env-file',resolve('node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js')];
+import { VERSION as sdkVersion } from '@oh-my-pi/pi-utils';
+import { smokeCliPath, testEnvironment } from './run-bun.ts';
+
+// The SDK launcher also prints omp/<version>. Check the resolved file before even running --version.
+async function standaloneCli(path:string){
+  const target=await realpath(path);
+  const message='OMNIROUTE_SMOKE_CLI must point to a standalone OMP native executable, not an SDK launcher or script';
+  assert.ok((await stat(target)).isFile(),message);
+  const file=await open(target,'r');
+  try{
+    const header=Buffer.alloc(64);
+    const read=async(offset:number)=>assert.equal((await file.read(header,0,header.length,offset)).bytesRead,header.length,message);
+    await read(0);
+    const magic=header.readUInt32BE(0);
+    if(process.platform==='linux'){
+      // ELF64, little endian, executable or position-independent executable.
+      assert.ok(magic===0x7f454c46&&header[4]===2&&header[5]===1&&[2,3].includes(header.readUInt16LE(16))&&header.readBigUInt64LE(24)!==0n,message);
+    }else if(process.platform==='win32'){
+      // Bun's global package launcher is itself a PE executable.
+      const {dir,name}=parse(target);
+      assert.ok(!existsSync(join(dir,`${name}.bunx`)),message);
+      assert.equal(header.readUInt16BE(0),0x4d5a,message);
+      await read(header.readUInt32LE(60));
+      // PE signature and IMAGE_FILE_EXECUTABLE_IMAGE, excluding DLLs.
+      assert.ok(header.readUInt32BE(0)===0x50450000&&(header.readUInt16LE(22)&0x2002)===2,message);
+    }else{
+      assert.equal(process.platform,'darwin',message);
+      // Universal Mach-O files point to their first architecture's Mach header.
+      if(magic===0xcafebabe)await read(header.readUInt32BE(16));
+      if(magic===0xcafebabf)await read(Number(header.readBigUInt64BE(16)));
+      assert.ok(header.readUInt32LE(0)===0xfeedfacf&&header.readUInt32LE(12)===2,message);
+    }
+  }finally{await file.close();}
+  return target;
+}
+
+const repo=fileURLToPath(new URL('../',import.meta.url));
+const externalCli=smokeCliPath();
+const cliCommand=externalCli===undefined?[process.execPath,'--no-env-file',join(repo,'node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js')]:[await standaloneCli(externalCli)];
 const root=await mkdtemp(join(tmpdir(),'omp-omniroute-smoke-'));
-const calls:string[]=[];const requestHeaders:Headers[]=[];let failModels=false;
+const calls:string[]=[];const chatRequests:{headers:Headers;model:unknown}[]=[];
+let failModels=false;let failedDiscoveries=0;
 const codexId='cx/gpt-6.1-sol';
 const codexRequests:{model:unknown;tier:unknown;tag:string|null}[]=[];
 const fixturePath=join(root,'tool-fixture.txt');const marker='OMNIROUTE_TOOL_FIXTURE_7b42';
-let toolScenario:{requests:number;followUp:boolean;failure?:unknown}|undefined;
+const searchQuery='loopback catalog fixture';const searchMarker='OMNIROUTE_SEARCH_FIXTURE_9a37';
+let toolScenario:{name:'read'|'web_search';requests:number;followUp:boolean;failure?:unknown}|undefined;
 // Native-protocol rows: Responses is selected by api_format:'responses' or supported_endpoints without 'chat';
 // Messages only for verified Claude ownership. IDs are preserved verbatim on the wire, prefix included.
 // codex/ and gh/ cover the canonical and alias Responses prefixes; cx/ stays the chat-completions tier row.
@@ -42,8 +85,14 @@ function record(value:unknown):Record<string,unknown>{
 function records(value:unknown):Record<string,unknown>[]{
   assert.ok(Array.isArray(value),'Expected a JSON array');return value.map(record);
 }
+function satisfiesHost(version:string,host:string){
+  const runtime=record(globalThis).Bun;
+  const semver=record(record(runtime).semver);
+  assert.ok(typeof semver.satisfies==='function','CLI smoke requires Bun.semver.satisfies');
+  return semver.satisfies(version,host)===true;
+}
 let gatewayPrefix='/v1';let nativeFailure:unknown;let fastRequested=false;
-const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
+const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)=>{
   // A configured gateway prefix precedes /v1 on the wire; strip it so each route asserts the full path once.
   const pathname=new URL(request.url).pathname;calls.push(pathname);
   const path=pathname.slice(gatewayPrefix.length);
@@ -51,7 +100,27 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
     if(toolScenario)toolScenario.failure=new Error('Missing fixture bearer');
     return new Response('Unauthorized',{status:401});
   }
-  if(path==='/models' && failModels)return new Response('Fixture outage',{status:503});
+  if(pathname==='/audio/v1/models' && request.method==='GET' && !request.headers.has('x-api-key')){
+    return Response.json({object:'list',data:[
+      {id:'duplex',type:'audio',subtype:'speech'},
+      {id:'duplex',type:'audio',subtype:'transcription'},
+    ]});
+  }
+  if(pathname==='/v1/systemone/models' && request.method==='GET' && !request.headers.has('x-api-key')){
+    return Response.json({object:'list',data:[
+      {id:'openai/gpt-6-luna',object:'model',owned_by:'openai',type:'decisions',api_format:'decisions',supported_endpoints:['decisions'],capabilities:{decision:true},pricing:null},
+      {id:'typesafe/jev-latest',object:'model',owned_by:'typesafe',type:'decisions',api_format:'systemone'},
+    ]},{headers:{'X-OmniRoute-Catalog-Status':'complete'}});
+  }
+  if(pathname==='/v1/search' && request.method==='POST' && toolScenario?.name==='web_search'){
+    const body=record(await request.json());
+    if(body.query!==searchQuery)return new Response('Unexpected search query',{status:400});
+    return Response.json({provider:'brave-search',results:[{title:searchMarker,url:'https://example.test/result',snippet:'Fixture snippet'}],usage:{queries_used:1}});
+  }
+  if(path==='/models' && failModels){
+    failedDiscoveries++;
+    return new Response('Fixture outage',{status:503});
+  }
   if(path==='/models')return Response.json({data:[
     {id:'fixture-chat',type:'chat',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true},pricing:{input:1,output:2}},
     {id:'fixture-embedding',type:'embedding',context_length:8192},
@@ -64,36 +133,39 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
   ]});
   if(path==='/models/health')return Response.json({data:[{id:'fixture-chat',state:'ok'}]});
   if(pathname===gatewayPrefix.slice(0,-3)+'/api/usage/om-usage')return Response.json({allowed:true,personal:{dailySpentUsd:1.25,dailyLimitUsd:5}});
-  if(path==='/chat/completions')requestHeaders.push(request.headers);
   if(path==='/chat/completions'){
     const body=record(await request.clone().json());
+    chatRequests.push({headers:request.headers,model:body.model});
     if(body.model===codexId)codexRequests.push({model:body.model,tier:body.service_tier,tag:request.headers.get('x-omniroute-session-id')});
   }
   if(path==='/chat/completions' && toolScenario){
     try{
       assert.equal(request.method,'POST');
       const body=record(await request.json());assert.equal(body.model,'fixture-chat');
-      assert.deepEqual(records(body.tools).map(tool=>record(tool.function).name).filter(name=>name!=='report_issue'),['read']);
+      const {name}=toolScenario;const callId=`call_${name}_1`;
+      const input=name==='read'?{path:fixturePath}:{query:searchQuery};
+      assert.deepEqual(records(body.tools).map(tool=>record(tool.function).name).filter(tool=>tool!=='report_issue'),[name]);
       toolScenario.requests++;
       const messages=records(body.messages);const results=messages.filter(message=>message.role==='tool');
       if(toolScenario.requests===1){
         assert.equal(results.length,0);
-        const args=JSON.stringify({path:fixturePath});const split=Math.floor(args.length/2);
+        const args=JSON.stringify(input);const split=Math.floor(args.length/2);
         return new Response(
-          frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,id:'call_read_1',type:'function',function:{name:'read',arguments:args.slice(0,split)}}]},finish_reason:null}]})+
+          frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,id:callId,type:'function',function:{name,arguments:args.slice(0,split)}}]},finish_reason:null}]})+
           frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{tool_calls:[{index:0,function:{arguments:args.slice(split)}}]},finish_reason:null}]})+
           frame({id:'tool-r',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'tool_calls'}]})+'data: [DONE]\n\n',
           {headers:{'content-type':'text/event-stream'}});
       }
       assert.equal(toolScenario.requests,2,'Unexpected extra chat request');
-      assert.equal(results.length,1);assert.equal(results[0].tool_call_id,'call_read_1');
-      assert.ok(JSON.stringify(results[0].content).includes(marker),'Read tool did not return the file marker');
+      assert.equal(results.length,1);assert.equal(results[0].tool_call_id,callId);
+      assert.ok(JSON.stringify(results[0].content).includes(name==='read'?marker:searchMarker),`${name} did not return the fixture marker`);
       const toolCalls=messages.flatMap(message=>message.tool_calls===undefined?[]:records(message.tool_calls));
-      assert.equal(toolCalls.length,1);const call=record(toolCalls[0].function);assert.equal(call.name,'read');
-      assert.equal(typeof call.arguments,'string');assert.deepEqual(JSON.parse(String(call.arguments)),{path:fixturePath});
+      assert.equal(toolCalls.length,1);const call=record(toolCalls[0].function);assert.equal(call.name,name);
+      assert.equal(typeof call.arguments,'string');assert.deepEqual(JSON.parse(String(call.arguments)),input);
       toolScenario.followUp=true;
+      const content=name==='read'?'File contents verified.':'Search results verified.';
       return new Response(
-        frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:'File contents verified.'},finish_reason:null}]})+
+        frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content},finish_reason:null}]})+
         frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'stop'}]})+
         frame({id:'tool-final',object:'chat.completion.chunk',choices:[],usage:{prompt_tokens:100,completion_tokens:10,total_tokens:110,cost:0.0123}})+'data: [DONE]\n\n',
         {headers:{'content-type':'text/event-stream'}});
@@ -181,29 +253,118 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
     }catch(error){nativeFailure=error;return new Response('Invalid native scenario request',{status:400});}
   }
 }});
-const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`http://127.0.0.1:${server.port}/v1`)=>({...cliEnv,
+// Observe HTTP and HTTPS CONNECT attempts even if discovery swallows the error.
+let blockedConnections=0;
+const blockedHosts=new Set<string>();
+const denyProxy=Bun.listen({hostname:'127.0.0.1',port:0,socket:{
+  open(){blockedConnections++;},
+  data(socket:{end(response:string):void},data:Uint8Array){
+    // Keep only an unambiguous proxy target host, never userinfo, paths, queries or headers.
+    const prefix=new TextDecoder().decode(data.subarray(0,512));
+    const host=/^(?:CONNECT |[A-Z]+ https?:\/\/)([a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?[ /?#]/i.exec(prefix)?.[1];
+    if(host)blockedHosts.add(host);
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  },
+}});
+const proxy=`http://127.0.0.1:${denyProxy.port}`;
+const assertIsolated=()=>assert.equal(blockedConnections,0,'Unexpected HTTP(S) egress from the OMP smoke child'+
+  (blockedHosts.size?`: ${[...blockedHosts].join(', ')}`:''));
+const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`http://127.0.0.1:${server.port}/v1`):Record<string,string>=>({...cliEnv,
   OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extra,
+  HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,NO_PROXY:`127.0.0.1:${server.port}`,
 });
-async function run(args:string[], reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string) {
-  const proc=Bun.spawn([...cliCommand,...args],{cwd:root,env:cliEnvironment(reported,extraEnv,baseUrl),stdout:'pipe',stderr:'pipe',timeout:45000});
+async function run(args:string[], reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string,input?:Record<string,unknown>):Promise<string> {
+  const env=cliEnvironment(reported,extraEnv,baseUrl);
+  const stdin=input===undefined?'ignore':Buffer.from(JSON.stringify(input)+'\n');
+  const proc=Bun.spawn([...cliCommand,...args],{cwd:env.HOME,env,stdin,stdout:'pipe',stderr:'pipe',timeout:45000});
   const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);
+  assertIsolated();
   if(nativeFailure)throw nativeFailure;
+  // `omp models` can report loader errors on stderr and still exit 0 with an empty catalog.
+  if(args[0]==='models'&&stderr.includes('Failed to load extension:')){
+    if(/Failed to load extension:[^\r\n]*Cannot find package\b/i.test(stderr)){
+      assert.fail('OmniRoute model discovery: Failed to load extension: Cannot find package. Check runtime imports in the isolated OMP profile.');
+    }
+    assert.fail('OmniRoute model discovery: Failed to load extension. Check the extension entry point and its compatibility with the selected OMP CLI.');
+  }
   assert.equal(code,0,stderr+'\n'+stdout);return stdout;
 }
-let cliEnv:NodeJS.ProcessEnv;
+const privateControls={OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'};
+function readWarmCache(path:string,version:string){
+  if(version===`omp/${sdkVersion}`){
+    const entry=readModelCache('omniroute',DEFAULT_CACHE_TTL_MS,Date.now,path);
+    if(entry||externalCli===undefined)return entry;
+  }
+  // [PR19] A standalone build's app version or rules hash can differ from the SDK's.
+  // Each fresh profile has one writer. Keep its exact payload and matching side row for comparison.
+  const db=new DatabaseSync(path,{readOnly:true});
+  try{
+    const rows=records(db.prepare(`
+      SELECT m.*, f.updated_at AS refreshed_at, f.authoritative AS refresh_authoritative
+      FROM model_cache m LEFT JOIN model_cache_freshness f
+        ON f.provider_id=m.provider_id AND f.materialization_policy=m.materialization_policy
+        AND f.payload_updated_at=m.updated_at
+      WHERE m.provider_id='omniroute' AND m.materialization_policy GLOB ?
+    `).all(`app-${version.slice(4)}:*`));
+    assert.equal(rows.length,1,`Expected one OmniRoute cache payload written by ${version}`);
+    const [row]=rows;
+    // In schema 15 only compat can be a compact reference; id and api are literal JSON fields.
+    assert.ok(row.version===15&&typeof row.models==='string',`Unsupported ${version} model cache; install the matching OMP SDK`);
+    const age=Date.now()-Number(row.refreshed_at??row.updated_at);
+    return {row:{...row},models:records(JSON.parse(row.models)),payloadIdentity:row.models_hash,
+      fresh:age>=0&&age<=DEFAULT_CACHE_TTL_MS,authoritative:(row.refresh_authoritative??row.authoritative)===1,
+      payloadAuthoritative:row.authoritative===1};
+  }finally{db.close();}
+}
+async function checkWarmChat(env:Record<string,string>,version:string,api:'openai-completions'|'omniroute-chat'){
+  const path=join(env.PI_CODING_AGENT_DIR,'models.db');
+  // The SDK can reuse parsed model objects across reads; snapshot the complete entry, including side-row freshness.
+  const snapshot=structuredClone(readWarmCache(path,version));
+  assert.ok(snapshot?.payloadIdentity,'Expected a materialized host cache payload');
+  assert.ok(snapshot.fresh && snapshot.authoritative && snapshot.payloadAuthoritative,'Expected a fresh authoritative discovery');
+  assert.equal(snapshot.models.find(row=>row.id==='fixture-chat')?.api,api);
+  if(api==='omniroute-chat')assert.equal(snapshot.models.length,1,'Only the legacy chat row should be seeded');
+  const before=calls.length;
+  failModels=true;
+  const request={id:'warm',path:'/v1/chat/completions',body:{model:'omniroute/fixture-chat',messages:[{role:'user',content:'Say hello.'}]}};
+  const output=await run(['auth-gateway','stdio'],true,{...env,...privateControls},undefined,request);
+  failModels=false;
+  const replies=output.trim().split(/\r?\n/).map(line=>record(JSON.parse(line)));
+  const reply=replies.find(line=>line.id===request.id);
+  assert.ok(reply,output);
+  assert.equal(reply.status,200,output);
+  const choices=records(record(reply.body).choices);
+  assert.equal(record(choices[0].message).content,'OmniRoute smoke passed.');
+  assert.deepEqual(calls.slice(before),['/v1/chat/completions'],`${api} cache must serve one chat without rediscovery`);
+  const sent=chatRequests.at(-1)!;
+  assert.equal(sent.model,'fixture-chat');
+  assert.match(sent.headers.get('x-omniroute-session-id')??'',/^omp-[a-f0-9]{32}$/);
+  for(const name of ['x-omniroute-no-cache','x-omniroute-no-memory','x-omniroute-no-log'])assert.equal(sent.headers.get(name),'true',name);
+  assert.deepEqual(readWarmCache(path,version),snapshot,`Sessionless dispatch must not rewrite the ${api} cache or refresh its timestamp`);
+}
+let cliEnv:Record<string,string>;
 try {
   cliEnv=await testEnvironment(root);
+  const version=(await run(['--version'],false)).trim();
+  assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+  if(externalCli!==undefined)console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version,sdkVersion}));
   const extensionDir=join(root,'agent','extensions','omniroute');await mkdir(extensionDir,{recursive:true});
   if(process.argv[2]){
-    const unpack=Bun.spawn(['tar','-xzf',resolve(process.argv[2]),'-C',extensionDir,'--strip-components=1'],{env:cliEnv,stdout:'pipe',stderr:'pipe',timeout:10000});
+    const unpack=Bun.spawn(['tar','-xzf',process.argv[2],'-C',extensionDir,'--strip-components=1'],{env:cliEnv,stdout:'pipe',stderr:'pipe',timeout:10000});
     const [stderr,code]=await Promise.all([new Response(unpack.stderr).text(),unpack.exited]);
     assert.equal(code,0,stderr);
   }else{
-    for(const file of ['index.ts','package.json'])await copyFile(resolve(file),join(extensionDir,file));
-    await cp(resolve('src'),join(extensionDir,'src'),{recursive:true});
+    for(const file of ['index.ts','package.json'])await copyFile(join(repo,file),join(extensionDir,file));
+    await cp(join(repo,'src'),join(extensionDir,'src'),{recursive:true});
   }
   const extension=join(extensionDir,'index.ts');
+  // OMP reads omp.extensions, not omp.compatibility. Check the actual staged manifest against the selected CLI.
+  const manifest=JSON.parse(await readFile(join(extensionDir,'package.json'),'utf8'));
+  const host:unknown=manifest.omp.compatibility.host;
+  assert.ok(typeof host==='string');
+  assert.ok(satisfiesHost(version.slice(4),host),`[R33] ${version} is outside the advertised host range ${host}`);
   const discovered=JSON.parse(await run(['models','omniroute','--kind','all','--json'],false));
+  assert.ok(calls.includes('/v1/models'),'Fresh profile must discover models through the authenticated loopback fixture');
   assert.deepEqual(records(record(discovered).models).map(m=>({id:m.id,kind:m.kind})).sort((a,b)=>String(a.id).localeCompare(String(b.id))),[
     {id:anthropicId,kind:'chat'},
     {id:claudeId,kind:'chat'},{id:responsesId,kind:'chat'},{id:codexId,kind:'chat'},
@@ -211,7 +372,13 @@ try {
     {id:responsesAliasId,kind:'chat'},
   ]);
   console.log('Automatic directory discovery in a fresh profile:',JSON.stringify(discovered));
+  await checkWarmChat(cliEnv,version,'openai-completions');
+  console.log('[R34] CLI sessionless native cache hit: one private chat, no rediscovery or cache changes');
+  const judgeArgs=['models','find','omniroute','--kind','judge','--json'];
+  assert.deepEqual(record(JSON.parse(await run(judgeArgs,false))).models,[],'Judgment providers must be opt-in');
+  const beforeUsage=calls.length;
   const usage=record(JSON.parse(await run(['usage','--provider','omniroute','--json'],false)));
+  assert.ok(!calls.includes('/v1/me/status',beforeUsage),'Default CLI usage must not request live quota refresh');
   const reports=records(usage.reports);assert.equal(reports.length,1);
   const personal=records(reports[0].limits).find(limit=>limit.id==='personal:daily');
   assert.ok(personal);
@@ -228,7 +395,7 @@ try {
     assert.ok(response.includes('OmniRoute smoke passed.'),response);
     if(reported)assert.ok(response.includes('0.0123'),response);
     console.log(`CLI chat mode reported-cost=${reported}: passed`);
-    toolScenario={requests:0,followUp:false};
+    toolScenario={name:'read',requests:0,followUp:false};
     const toolResponse=await run(['--no-extensions','-e',extension,'--tools','read','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Read the fixture file and confirm its contents.'],reported);
     assert.equal(toolScenario.failure,undefined);assert.equal(toolScenario.requests,2);assert.equal(toolScenario.followUp,true);
     assert.ok(toolResponse.includes('File contents verified.'),toolResponse);
@@ -264,14 +431,17 @@ try {
   const overridesPath=join(root,'overrides.json');await writeFile(overridesPath,JSON.stringify({'fixture-chat':{context_length:16384,capabilities:{vision:true},pricing:{input:3,output:4}}}));
   const controlled=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],true,{OMNIROUTE_OVERRIDES_FILE:overridesPath,OMNIROUTE_STICKY_SESSIONS:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'});
   assert.ok(controlled.includes('OmniRoute smoke passed.'));
-  assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-cache'),'true');assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-memory'),'true');assert.equal(requestHeaders.at(-1)?.get('x-omniroute-no-log'),'true');assert.match(requestHeaders.at(-1)?.get('x-session-id')??'',/^omp-[a-f0-9]{32}$/);
+  const controlledHeaders=chatRequests.at(-1)!.headers;
+  assert.equal(controlledHeaders.get('x-omniroute-no-cache'),'true');assert.equal(controlledHeaders.get('x-omniroute-no-memory'),'true');assert.equal(controlledHeaders.get('x-omniroute-no-log'),'true');assert.match(controlledHeaders.get('x-session-id')??'',/^omp-[a-f0-9]{32}$/);
   const overridden=JSON.parse(await run(['models','omniroute','--kind','all','--json','--no-extensions','-e',extension],true));
   assert.equal(overridden.models.find((m:any)=>m.id==='fixture-chat').contextWindow,16384);
   console.log('Actual CLI request controls and persisted override mapping: passed');
-  const chatArgs=['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title'];
+  const headlessArgs=['--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title'];
+  const chatArgs=['--no-extensions','-e',extension,'--tools=',...headlessArgs];
   const rpc=new RpcClient({args:chatArgs,model:`omniroute/${codexId}`,command:cliCommand,cwd:root,env:cliEnvironment(true)});
   try {
     await rpc.start();
+    assert.ok(!(await rpc.getAvailableCommands()).some(command=>command.name==='omniroute-video'),'Video command must be opt-in');
     assert.deepEqual(await rpc.setFastMode(true),{enabled:true,active:true});
     const fast=await rpc.promptAndWait('Run on the fast tier.',undefined,5000);
     assert.ok(JSON.stringify(fast).includes('0.0123'),'Reported cost missing on Fast turn');
@@ -282,16 +452,93 @@ try {
     await rpc.setModel('omniroute','fixture-chat');
     await assert.rejects(rpc.setFastMode(true),/Fast mode is unavailable/);
   } finally {await rpc.stop();}
+  assertIsolated();
   const fastSelector=await run([...chatArgs,'--model',`omniroute/${codexId}:fast`,'--mode','json','-p','Run with the fast selector.'],true);
   assert.ok(fastSelector.includes('0.0123'));
   assert.deepEqual(codexRequests.map(r=>[r.model,r.tier]),[[codexId,'priority'],[codexId,undefined],[codexId,'flex'],[codexId,'priority']]);
   for(const request of codexRequests)assert.match(request.tag??'',/^omp-[a-f0-9]{32}$/);
   console.log('Native OMP Fast/Flex controls and :fast selector: passed');
   // Reuse the persisted catalog with cost mode now disabled and discovery down.
+  const beforeOutage=failedDiscoveries;
   failModels=true;
   const cached=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],false);
+  assert.ok(failedDiscoveries>beforeOutage,'Cached fallback must survive a failed discovery in this invocation');
   assert.ok(cached.includes('OmniRoute smoke passed.'));assert.ok(!cached.includes('0.0123'));
   console.log('Cached catalog fallback after disabling reported-cost mode: passed');
   assert.ok(calls.includes('/v1/models'));assert.ok(calls.includes('/v1/chat/completions'));assert.ok(calls.includes('/v1/responses'));assert.ok(calls.includes('/v1/messages'));
-  console.log('CLI smoke test passed: automatic/explicit loading, three model kinds, chat, native Responses/Messages read-tool round trips, controls, reported cost and cached fallback.');
-} finally {server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+  assert.ok(!calls.includes('/v1/systemone/models') && !calls.includes('/v1/search'),'Disabled options must not contact specialty endpoints');
+
+  // Seed the host's own cache via a scoped-only 1.8.1-style provider. No session_start
+  // runs in auth-gateway stdio, so the upgraded factory must protect the first dispatch.
+  failModels=false;
+  const upgradeRoot=join(root,'upgrade');
+  const upgradeEnv={...await testEnvironment(upgradeRoot),...privateControls};
+  const upgradeDir=join(upgradeRoot,'agent','extensions','omniroute');
+  const upgradeIndex=join(upgradeDir,'index.ts');
+  await cp(extensionDir,upgradeDir,{recursive:true});
+  await writeFile(upgradeIndex,`
+    import {fetchCatalog,mapCatalog,readConfig} from './src/catalog.ts';
+    import {createOmniRouteStream} from './src/reported-cost.ts';
+    export default function seed(pi) {
+      const config=readConfig(process.env);
+      pi.registerProvider('omniroute',{
+        baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,api:'omniroute-chat',
+        streamSimple:createOmniRouteStream({getSettings:()=>config}),
+        async fetchDynamicModels(key) {
+          const catalog=mapCatalog(await fetchCatalog(config,key),config);
+          return catalog.models.filter(row=>row.id==='fixture-chat').map(row=>({...row,api:'omniroute-chat'}));
+        },
+      });
+    }
+  `);
+  await run(['models','omniroute','--kind','all','--json'],true,upgradeEnv);
+  await copyFile(extension,upgradeIndex);
+  await checkWarmChat(upgradeEnv,version,'omniroute-chat');
+  console.log('[R35] CLI sessionless upgrade from cached omniroute-chat: one private chat, no rediscovery or cache changes');
+
+  // One-shot listings must expose both audio routes without a session_start or a second discovery.
+  const audioRoot=join(root,'audio');
+  const audioEnv=await testEnvironment(audioRoot);
+  await cp(extensionDir,join(audioRoot,'agent','extensions','omniroute'),{recursive:true});
+  const audioBase=`http://127.0.0.1:${server.port}/audio/v1`;
+  for(const phase of ['first','cached']){
+    const before=calls.length;
+    // `models omniroute` prefers an exact provider match and would hide the speech companion.
+    const listing=await run(['models','find','omniroute','--kind','all','--json'],false,audioEnv,audioBase);
+    const rows=records(record(JSON.parse(listing)).models);
+    assert.deepEqual(rows.map(({provider,id,kind,selector})=>({provider,id,kind,selector})),[
+      {provider:'omniroute',id:'duplex',kind:'stt',selector:'omniroute/duplex'},
+      {provider:'omniroute-speech',id:'duplex',kind:'tts',selector:'omniroute-speech/duplex'},
+    ],`${phase} CLI listing must retain both same-ID audio routes`);
+    assert.deepEqual(calls.slice(before),phase==='first'?['/audio/v1/models']:[],
+      `[R35] ${phase} audio listing: expected one authenticated cold GET and no warm requests`);
+  }
+  console.log('[R35] CLI first and cached listings: both audio selectors preserved, one cold GET and no warm requests');
+
+  // A fresh profile keeps the default catalog and persisted overrides out of opt-in discovery.
+  const optRoot=join(root,'opt-in');
+  const optEnv={...await testEnvironment(optRoot),OMNIROUTE_JUDGMENTS:'true',OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_VIDEO:'true'};
+  await cp(extensionDir,join(optRoot,'agent','extensions','omniroute'),{recursive:true});
+  const judges=records(record(JSON.parse(await run(judgeArgs,false,optEnv))).models);
+  assert.deepEqual(judges.map(({provider,id,kind,selector})=>({provider,id,kind,selector})),[
+    {provider:'omniroute-decisions',id:'openai/gpt-6-luna',kind:'judge',selector:'omniroute-decisions/openai/gpt-6-luna'},
+    {provider:'omniroute-systemone',id:'typesafe/jev-latest',kind:'judge',selector:'omniroute-systemone/typesafe/jev-latest'},
+  ]);
+  assert.ok(calls.includes('/v1/systemone/models'));
+  // Pin the web role to the loopback chat provider; never try a public fallback engine.
+  const searchConfig=join(optRoot,'search.yml');
+  await writeFile(searchConfig,JSON.stringify({modelRoles:{web:'omniroute/fixture-chat'},retry:{fallbackChains:{web:[]}}}));
+  const optRpc=new RpcClient({args:[...headlessArgs,'--offline','--config',searchConfig,'--tools','web_search'],
+    model:'omniroute/fixture-chat',command:cliCommand,cwd:optRoot,env:cliEnvironment(false,optEnv)});
+  try {
+    await optRpc.start();
+    assert.ok((await optRpc.getAvailableCommands()).some(command=>command.name==='omniroute-video' && command.source==='extension'));
+    toolScenario={name:'web_search',requests:0,followUp:false};
+    const search=await optRpc.promptAndWait('Search for the loopback fixture.',undefined,10000);
+    assert.equal(toolScenario.failure,undefined);assert.equal(toolScenario.requests,2);assert.equal(toolScenario.followUp,true);
+    assert.equal(calls.filter(path=>path==='/v1/search').length,1);
+    assert.ok(JSON.stringify(search).includes('Search results verified.'));
+  } finally {toolScenario=undefined;await optRpc.stop();}
+  assertIsolated();
+  console.log('CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search and video command.');
+} finally {denyProxy.stop(true);server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}

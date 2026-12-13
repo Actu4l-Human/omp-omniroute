@@ -3,6 +3,7 @@
     "name": "My locally corrected model",
     "api": "openai-completions",
     "context_length": 32768,
+    "max_input_tokens": 28672,
     "max_output_tokens": 4096,
     "capabilities": {
       "reasoning": true,
@@ -12,5 +13,16 @@
     },
     "input_modalities": ["text"],
     "pricingStatus": "unknown"
+  },
+  "replace-with-exact-speech-id": {
+    "api": "openai-speech",
+    "speech_formats": ["wav", "pcm"]
+  },
+  "replace-with-exact-transcription-id": {
+    "type": "audio",
+    "subtype": "transcription"
+  },
+  "replace-with-exact-rerank-id": {
+    "api": "openrouter-rerank"
   }
 }

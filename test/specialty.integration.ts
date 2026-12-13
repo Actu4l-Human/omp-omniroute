@@ -1,81 +1,383 @@
 import {beforeAll,afterAll,test,expect} from 'bun:test';
 import assert from 'node:assert/strict';
-import {embed,generateImage,synthesizeSpeech,transcribeAudio,rerank,type Model,type Api} from '@oh-my-pi/pi-ai';
-import {readConfig,mapCatalog} from '../src/catalog.ts';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {AuthStorage,completeSimple,embed,generateImage,synthesizeSpeech,transcribeAudio,rerank,type Model,type Api,type Effort,type FetchImpl} from '@oh-my-pi/pi-ai';
+import {speechModelSupportsFormat} from '@oh-my-pi/pi-ai/speech';
+import {calculateCost} from '@oh-my-pi/pi-catalog/models';
+import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import {ttsTool} from '@oh-my-pi/pi-coding-agent/tools/tts';
+import {installOmniRoute} from '../src/extension.ts';
 
 const pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-let server:Bun.Server<undefined>;
-let embeddingModel:Model<Api>,imageModel:Model<Api>,speechModel:Model<Api>,transcriptionModel:Model<Api>,rerankModel:Model<Api>;
-const requests:string[]=[];
+const forcedRoutes={
+  'type-tts':{type:'audio',subtype:'speech'},'api-tts':{api:'openai-speech'},
+  'type-stt':{type:'audio',subtype:'transcription'},'api-stt':{api:'openai-transcriptions'},
+  'type-rerank':{type:'rerank'},'api-rerank':{api:'openrouter-rerank'},
+  'type-image':{type:'image'},'api-image':{api:'openai-images'},
+  'type-embedding':{type:'embedding'},'api-embedding':{api:'openai-embeddings'},
+};
+const qwenSpeech='qwen-cloud-token-plan/qwen-audio-3.0-tts-plus';
+const geminiSpeech='google/gemini-2.5-flash-preview-tts';
+const vertexSpeech='vertex/gemini-2.5-pro-preview-tts';
+const pollySpeech='aws-polly/neural';
+const jadeSpeech='uc/jade';
+const customGoogle='google/gemini-3.1-flash-tts';
+const customVertex='vertex/gemini-2.5-pro-tts';
+const minimaxSpeech='minimax/speech-2.8-hd';
+const customMiniMax='minimax/speech-studio';
+const hyperbolicSpeech='hyperbolic/melo-tts';
+const audioTwin='fixture/duplex';
+const transcriptionOnly='asr-node/whisper';
+const changingAudio='fixture/rolling';
+// One silent PCM16 sample in a mono 24 kHz RIFF/WAVE container.
+const wavAudio=new Uint8Array([
+  0x52,0x49,0x46,0x46,38,0,0,0,0x57,0x41,0x56,0x45,0x66,0x6d,0x74,0x20,
+  16,0,0,0,1,0,1,0,0xc0,0x5d,0,0,0x80,0xbb,0,0,2,0,16,0,
+  0x64,0x61,0x74,0x61,2,0,0,0,0,0,
+]);
+// One MPEG-1 Layer III frame, 128 kbps, 44.1 kHz mono.
+const mp3Audio=new Uint8Array(417);
+mp3Audio.set([0xff,0xfb,0x90,0xc0]);
+const deepseek='ds/deepseek-v4-flash';
+const deepseek41='ds/deepseek-flash';
+const goFlash='opencode-go/deepseek-flash';
+const goFlash41='opencode-go/deepseek-v4.1-flash';
+const fixedClaude='tabitoken/claude-opus-5-thinking-high';
+const literalClaude='cu/claude-opus-5-thinking-high';
+const data=[
+  {id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
+  {id:'fixture-tts',type:'audio',subtype:'speech'},{id:'fixture-stt',type:'audio',subtype:'transcription'},{id:'fixture-rerank',type:'rerank'},
+  {id:'ollama-local/phonon',owned_by:'ollama-local',type:'audio',subtype:'speech'},
+  {id:'gtts/default',owned_by:'gtts',type:'audio',subtype:'speech'},
+  {id:qwenSpeech,owned_by:'qwen-cloud-token-plan',type:'audio',subtype:'speech'},
+  {id:geminiSpeech,owned_by:'google',type:'audio',subtype:'speech'},
+  {id:vertexSpeech,owned_by:'vertex',type:'audio',subtype:'speech'},
+  {id:pollySpeech,owned_by:'aws-polly',type:'audio',subtype:'speech'},
+  {id:jadeSpeech,owned_by:'uc',type:'audio',subtype:'speech'},
+  ...[customGoogle,customVertex].map(id=>{
+    const [owner,name]=id.split('/');
+    return {id,owned_by:owner,type:'audio',subtype:'speech',custom:true,
+      root:name,name,api_format:'audio-speech',supported_endpoints:['audio-speech']};
+  }),
+  {id:minimaxSpeech,owned_by:'minimax',type:'audio',subtype:'speech'},
+  {id:customMiniMax,owned_by:'minimax',type:'audio',subtype:'speech',custom:true,
+    root:'speech-studio',api_format:'audio-speech',supported_endpoints:['audio-speech']},
+  {id:hyperbolicSpeech,owned_by:'hyperbolic',type:'audio',subtype:'speech'},
+  {id:audioTwin,type:'audio',subtype:'transcription'},{id:audioTwin,type:'audio',subtype:'speech'},
+  ...['transcription','speech'].map(subtype=>({
+    id:transcriptionOnly,object:'model',created:1,owned_by:'asr-node',permission:[],root:'whisper',parent:null,
+    type:'audio',subtype,supported_endpoints:['audio-transcriptions'],
+  })),
+  {id:changingAudio,type:'audio',subtype:'speech'},
+  ...[deepseek,`${deepseek}-none`,`${deepseek}-max`,deepseek41,`${deepseek41}-none`].map(id=>({
+    id,owned_by:'deepseek',type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']},
+  })),
+  ...[goFlash,`${goFlash}-high`,goFlash41,`${goFlash41}-max`].map(id=>({
+    id,owned_by:'opencode-go',type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','high','max']},
+  })),
+  ...[{id:'cache-absent',rates:{}},{id:'cache-zero',rates:{cached:0}}].map(({id,rates})=>({
+    id,type:'chat',context_length:400_000,pricing:{input:2,output:8,...rates,long_context:{threshold:200_000,input:4}},
+  })),
+  ...[{id:fixedClaude,owned_by:'tabitoken'},{id:literalClaude,owned_by:'cursor'}].map(row=>({
+    ...row,type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','medium','high']},
+  })),
+  {id:'topaz/topaz-enhance',owned_by:'topaz',type:'image',input_modalities:['image'],output_modalities:['image']},
+  {id:'untyped-image',supported_endpoints:['images-generations']},
+  {id:'restricted-tts',type:'audio',subtype:'speech'},
+  ...Object.keys(forcedRoutes).map(id=>({id})),
+];
+let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry;
+const requests:{path:string;model:unknown;format?:unknown}[]=[];
+const chatRequests:Record<string,unknown>[]=[];
 const failures:unknown[]=[];
-beforeAll(()=>{
+const handlers=new Map<string,Function>();
+let catalogGets=0,includeTranscription=false;
+beforeAll(async()=>{
+  root=await mkdtemp(join(tmpdir(),'omp-specialty-'));
   server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async request=>{
     if(request.headers.get('authorization')!=='Bearer fixture-key')return new Response('Unauthorized',{status:401});
     const path=new URL(request.url).pathname;
-    if(!['/v1/embeddings','/v1/images/generations','/v1/audio/speech','/v1/audio/transcriptions','/v1/rerank'].includes(path))return new Response('Not found',{status:404});
     try{
+      if(path==='/v1/models'){
+        assert.equal(request.method,'GET');
+        catalogGets++;
+        return Response.json({object:'list',data:includeTranscription?
+          [...data,{id:changingAudio,type:'audio',subtype:'transcription'}]:data});
+      }
       assert.equal(request.method,'POST');
       if(path==='/v1/audio/transcriptions'){
         const form=await request.formData();
-        assert.equal(form.get('model'),'fixture-stt');assert.equal(form.get('response_format'),'json');assert.ok(form.get('file') instanceof Blob);
-        requests.push(path);
+        assert.equal(form.get('response_format'),'json');assert.ok(form.get('file') instanceof Blob);
+        requests.push({path,model:form.get('model')});
         return Response.json({text:'hello',noSpeechDetected:false});
       }
       const body:unknown=await request.json();
       assert.ok(body!==null && typeof body==='object' && !Array.isArray(body));
       const payload=body as Record<string,unknown>;
-      requests.push(path);
-      if(path==='/v1/embeddings'){
-        assert.equal(payload.model,'fixture-embedding');assert.equal(payload.input,'test text');assert.equal(payload.encoding_format,'float');
-        return Response.json({object:'list',model:'fixture-embedding',data:[{object:'embedding',index:0,embedding:[0.0123,-0.0456,0.0789]}],usage:{prompt_tokens:4,total_tokens:4}});
+      if(path==='/v1/chat/completions'){
+        chatRequests.push(payload);
+        const chunk={id:'fixture-chat',object:'chat.completion.chunk',model:payload.model,
+          choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:'stop'}]};
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,{headers:{'content-type':'text/event-stream'}});
       }
       if(path==='/v1/audio/speech'){
-        assert.equal(payload.model,'fixture-tts');assert.equal(payload.input,'hello');assert.equal(payload.response_format,'mp3');
-        return new Response(new Uint8Array([1,2,3,4]),{headers:{'content-type':'audio/mpeg'}});
+        assert.equal(payload.input,'hello');
+        requests.push({path,model:payload.model,format:payload.response_format});
+        // Polly maps WAV to headerless PCM; Jade always returns MPEG. Gemini wraps all non-PCM output as WAV.
+        const gemini=payload.model===geminiSpeech || payload.model===vertexSpeech || payload.model===customGoogle || payload.model===customVertex;
+        if((payload.model===pollySpeech && (payload.response_format==='wav' || payload.response_format==='pcm')) ||
+          (gemini && payload.response_format==='pcm')){
+          return new Response(wavAudio.subarray(44),{headers:{'content-type':'audio/pcm'}});
+        }
+        const wav=gemini || payload.model==='ollama-local/phonon' || payload.model==='restricted-tts';
+        return new Response(wav?wavAudio:mp3Audio,{headers:{'content-type':wav?'audio/wav':'audio/mpeg'}});
+      }
+      requests.push({path,model:payload.model});
+      if(path==='/v1/embeddings'){
+        assert.equal(payload.input,'test text');assert.equal(payload.encoding_format,'float');
+        return Response.json({object:'list',model:payload.model,data:[{object:'embedding',index:0,embedding:[0.0123,-0.0456,0.0789]}],usage:{prompt_tokens:4,total_tokens:4}});
       }
       if(path==='/v1/rerank'){
-        assert.equal(payload.model,'fixture-rerank');assert.equal(payload.query,'q');assert.deepEqual(payload.documents,['a','b']);assert.equal(payload.top_n,1);
+        assert.equal(payload.query,'q');assert.deepEqual(payload.documents,['a','b']);assert.equal(payload.top_n,1);
         return Response.json({results:[{index:1,relevance_score:0.9,document:{text:'b'}}]});
       }
-      assert.equal(payload.model,'fixture-image');assert.equal(payload.prompt,'a red cube');assert.equal(payload.n,1);assert.equal(payload.size,'1024x1024');
+      assert.equal(path,'/v1/images/generations');
+      assert.equal(payload.prompt,'a red cube');assert.equal(payload.n,1);assert.equal(payload.size,'1024x1024');
       return Response.json({created:1731000000,data:[{b64_json:pngBase64}]});
     }catch(error){failures.push(error);return new Response('Malformed specialty request',{status:400});}
   }});
-  const config=readConfig({OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/v1`});
-  const catalog=mapCatalog({data:[{id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
-    {id:'fixture-tts',type:'audio',subtype:'speech'},{id:'fixture-stt',type:'audio',subtype:'transcription'},{id:'fixture-rerank',type:'rerank'}]},config);
-  const materialize=(id:string):Model<Api>=>{
-    const mapped=catalog.models.find(model=>model.id===id);assert.ok(mapped);
-    return {...mapped,provider:'omniroute',baseUrl:config.baseUrl};
-  };
-  embeddingModel=materialize('fixture-embedding');imageModel=materialize('fixture-image');
-  speechModel=materialize('fixture-tts');transcriptionModel=materialize('fixture-stt');rerankModel=materialize('fixture-rerank');
+  const env={OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/v1`,OMNIROUTE_API_KEY:'fixture-key',
+    OMNIROUTE_TIMEOUT_MS:'2000',OMNIROUTE_OVERRIDES_FILE:join(root,'overrides.json')};
+  await Bun.write(env.OMNIROUTE_OVERRIDES_FILE,JSON.stringify({
+    ...forcedRoutes,'restricted-tts':{speech_formats:['wav']},
+    [pollySpeech]:{speech_formats:['wav','mp3']},[jadeSpeech]:{speech_formats:['wav']},
+    [customGoogle]:{speech_formats:['mp3','wav']},[customVertex]:{speech_formats:['mp3','wav','pcm']},
+  }));
+  auth=await AuthStorage.create(':memory:');
+  registry=new ModelRegistry(auth,join(root,'models.yml'),{
+    ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
+    fetch:async()=>{throw new Error('Unexpected registry network request');},
+  });
+  const commands=new Map<string,unknown>();
+  const pi={on:handlers.set.bind(handlers),registerCommand:commands.set.bind(commands),
+    registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
+      ...config,...(config.apiKey?{apiKey:'fixture-key'}:{}),
+    },root)};
+  await installOmniRoute(pi as unknown as ExtensionAPI,env,fetch);
+  await registry.refreshRuntimeProviders('online');
+},10000);
+afterAll(async()=>{
+  await handlers.get('session_shutdown')?.({type:'session_shutdown'});
+  server?.stop(true);registry?.clearSourceRegistrations(root);auth?.close();
+  if(root)await rm(root,{recursive:true,force:true});
 });
-afterAll(()=>{server?.stop(true);});
 
-test('mapped embedding model invokes the native HTTP transport and returns indexed vectors and usage',async()=>{
-  const result=await embed(embeddingModel,{input:'test text',encodingFormat:'float'},{apiKey:'fixture-key',signal:AbortSignal.timeout(5000)});
-  expect(failures).toEqual([]);expect(requests.filter(path=>path==='/v1/embeddings')).toEqual(['/v1/embeddings']);
-  expect(result.embeddings).toEqual([{index:0,embedding:[0.0123,-0.0456,0.0789]}]);
-  expect(result.usage.input).toBe(4);expect(result.usage.totalTokens).toBe(4);
+function model(id:string,provider='omniroute'):Model<Api>{
+  const found=registry.find(provider,id);
+  assert.ok(found,`Missing registry model: ${id}`);
+  assert.equal(found.baseUrl,`http://127.0.0.1:${server.port}/v1`);
+  return found;
+}
+const loopbackFetch:FetchImpl=async(input,init)=>{
+  const url=new URL(input instanceof Request?input.url:String(input));
+  assert.equal(url.origin,`http://127.0.0.1:${server.port}`);
+  return fetch(input,{...init,redirect:'error'});
+};
+function options(target:Model<Api>){
+  return {apiKey:registry.resolver(target),signal:AbortSignal.timeout(5000),fetch:loopbackFetch};
+}
+function expectRequest(model:string,path:string,format?:string){
+  expect(failures).toEqual([]);
+  expect(requests.filter(request=>request.model===model)).toEqual([{path,model,...(format?{format}:{})}]);
+}
+
+for(const [id,requested,wireEffort,wireThinking] of [
+  [fixedClaude,'low',undefined],[literalClaude,'low','low'],
+  [`${deepseek}-none`,'high',undefined],[`${deepseek}-max`,'off',undefined],
+  [deepseek,'high','high'],[deepseek,'off','none'],
+  [deepseek41,'high','high',{type:'enabled'}],[`${deepseek41}-none`,'high',undefined],
+  [`${goFlash}-high`,'low',undefined],[`${goFlash41}-max`,'low',undefined],
+] as const){
+  test(`${id} with thinking ${requested} ${wireEffort?`sends effort ${wireEffort}`:'leaves effort to the gateway alias'}`,async()=>{
+    const target=model(id);
+    const start=chatRequests.length;
+    const result=await completeSimple(target,{messages:[{role:'user',content:'hello',timestamp:1}]},{
+      ...options(target),...(requested==='off'?{disableReasoning:true}:{reasoning:requested as Effort}),
+    });
+    expect(result.stopReason).toBe('stop');
+    const calls=chatRequests.filter((body,index)=>index>=start && body.model===id);
+    expect(calls).toHaveLength(1);
+    if(wireEffort)expect(calls[0].reasoning_effort).toBe(wireEffort);
+    else expect(calls[0]).not.toHaveProperty('reasoning_effort');
+    expect(calls[0]).not.toHaveProperty('reasoning');
+    if(wireThinking)expect(calls[0].thinking).toEqual(wireThinking);
+    else expect(calls[0]).not.toHaveProperty('thinking');
+    expect(calls[0]).not.toHaveProperty('output_config.effort');
+  },10000);
+}
+for(const [id,prompt,expected] of [
+  ['cache-absent',200_000,0.40],['cache-zero',200_000,0.20],
+  ['cache-absent',300_000,1.20],['cache-zero',300_000,0.80],
+] as const){
+  test(`OMP prices ${prompt} prompt tokens including 100k cached for ${id}`,()=>{
+    const cost=calculateCost(model(id),{
+      input:prompt-100_000,cacheRead:100_000,cacheWrite:0,output:0,totalTokens:prompt,
+      cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0},
+    });
+    expect(cost.total).toBeCloseTo(expected,10);
+  });
+}
+for(const id of ['fixture-embedding','type-embedding','api-embedding']){
+  test(`${id} invokes the native embedding transport and returns indexed vectors and usage`,async()=>{
+    const target=model(id);
+    const result=await embed(target,{input:'test text',encodingFormat:'float'},options(target));
+    expectRequest(id,'/v1/embeddings');
+    expect(result.embeddings).toEqual([{index:0,embedding:[0.0123,-0.0456,0.0789]}]);
+    expect(result.usage.input).toBe(4);expect(result.usage.totalTokens).toBe(4);
+  });
+}
+test('the text-to-image registry excludes image-only Topaz enhancement',()=>{
+  expect(registry.find('omniroute','topaz/topaz-enhance')).toBeUndefined();
+  expect(model('untyped-image').kind).toBe('image');
 });
-test('mapped image model invokes text-to-image HTTP transport and returns PNG data',async()=>{
-  const result=await generateImage(imageModel,{prompt:'a red cube',count:1,imageSize:'1024x1024'},{apiKey:'fixture-key',signal:AbortSignal.timeout(5000)});
-  expect(failures).toEqual([]);expect(requests.filter(path=>path==='/v1/images/generations')).toEqual(['/v1/images/generations']);
-  expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
-});
-test('mapped speech model posts JSON to /audio/speech and returns the audio bytes',async()=>{
-  const result=await synthesizeSpeech(speechModel,{text:'hello',format:'mp3'},{apiKey:'fixture-key',signal:AbortSignal.timeout(5000)});
-  expect(failures).toEqual([]);expect(requests).toContain('/v1/audio/speech');
-  expect([...result.audio]).toEqual([1,2,3,4]);expect(result.mimeType).toBe('audio/mpeg');
-});
-test('mapped transcription model posts multipart to /audio/transcriptions and returns text',async()=>{
-  const result=await transcribeAudio(transcriptionModel,{audio:new Uint8Array([1,2,3]),mimeType:'audio/wav',fileName:'a.wav',responseFormat:'json'},{apiKey:'fixture-key',signal:AbortSignal.timeout(5000)});
-  expect(failures).toEqual([]);expect(requests).toContain('/v1/audio/transcriptions');
-  expect(result.text).toBe('hello');
-});
-test('mapped rerank model posts Cohere-shaped JSON to /rerank and normalizes results',async()=>{
-  const result=await rerank(rerankModel,{query:'q',documents:['a','b'],topN:1},{apiKey:'fixture-key',signal:AbortSignal.timeout(5000)});
-  expect(failures).toEqual([]);expect(requests).toContain('/v1/rerank');
-  expect(result.results).toEqual([{index:1,relevanceScore:0.9,document:'b'}]);expect(result.model).toBe('fixture-rerank');
-});
+for(const id of ['fixture-image','untyped-image','type-image','api-image']){
+  test(`${id} invokes text-to-image HTTP transport and returns PNG data`,async()=>{
+    const target=model(id);
+    const result=await generateImage(target,{prompt:'a red cube',count:1,imageSize:'1024x1024'},options(target));
+    expectRequest(id,'/v1/images/generations');
+    expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
+  });
+}
+for(const id of ['fixture-tts','type-tts','api-tts']){
+  test(`${id} posts JSON to /audio/speech and returns the audio bytes`,async()=>{
+    const target=model(id);
+    const result=await synthesizeSpeech(target,{text:'hello',format:'mp3'},options(target));
+    expectRequest(id,'/v1/audio/speech','mp3');
+    expect(result.audio).toEqual(mp3Audio);expect(result.mimeType).toBe('audio/mpeg');
+  });
+}
+for(const [id,formats,requested,codec,prefix=''] of [
+  [pollySpeech,['mp3'],'wav','mp3','[R22] '],
+  [jadeSpeech,['mp3'],'wav','mp3','[R22] '],
+  [customGoogle,['wav'],'mp3','wav','[R22] '],
+  [customVertex,['wav','pcm'],'mp3','wav','[R22] '],
+  ['ollama-local/phonon',['wav','pcm'],'mp3','wav'],
+  ['gtts/default',['mp3'],'wav','mp3'],
+  [qwenSpeech,['mp3'],'wav','mp3'],
+  [geminiSpeech,['wav','pcm'],'mp3','wav'],
+  [vertexSpeech,['wav','pcm'],'mp3','wav'],
+  [minimaxSpeech,['mp3'],'wav','mp3'],
+  [customMiniMax,['mp3'],'wav','mp3'],
+  [hyperbolicSpeech,['mp3'],'wav','mp3'],
+  ['restricted-tts',['wav'],'mp3','wav'],
+] as const){
+  test(`${prefix}OMP rebuilds ${id} speech formats and writes ${codec} instead of unsupported ${requested}`,async()=>{
+    const target=model(id);
+    const settings=Settings.isolated({modelRoles:{speech:`omniroute/${id}`},'retry.fallbackChains':{speech:[]}});
+    const stem=id.replaceAll('/','-');
+    const result=await ttsTool.execute('tts',{text:'hello',output_path:`${stem}.${requested}`},undefined,{
+      sessionManager:SessionManager.inMemory(root),modelRegistry:registry,model:target,settings,
+      isIdle:()=>true,hasQueuedMessages:()=>false,abort(){throw new Error('Unexpected session abort');},fetch:loopbackFetch,
+    },AbortSignal.timeout(5000));
+    expectRequest(id,'/v1/audio/speech',codec);
+    expect(target.speechFormats).toEqual(formats);
+    expect(speechModelSupportsFormat(target,requested)).toBe(false);
+    expect(speechModelSupportsFormat(target,codec)).toBe(true);
+    const expected=codec==='wav'?wavAudio:mp3Audio;
+    expect(result.details).toMatchObject({backend:'openai-speech',codec,bytes:expected.length});
+    expect(await Bun.file(join(root,`${stem}.${codec}`)).bytes()).toEqual(expected);
+    expect(await Bun.file(join(root,`${stem}.${requested}`)).exists()).toBe(false);
+  },10000);
+}
+test('[PR19] a synced transcription-only node transcribes without registering a speech companion',async()=>{
+  const target=model(transcriptionOnly);
+  expect(target.kind).toBe('stt');
+  const transcript=await transcribeAudio(target,{
+    audio:wavAudio,mimeType:'audio/wav',fileName:'sample.wav',responseFormat:'json',
+  },options(target));
+  expect(transcript.text).toBe('hello');
+  expectRequest(transcriptionOnly,'/v1/audio/transcriptions');
+  expect(registry.getAll('tts').filter(row=>row.id===transcriptionOnly)).toEqual([]);
+  expect(registry.find('omniroute-speech',transcriptionOnly)).toBeUndefined();
+},10000);
+test('same-ID speech and transcription twins are individually selectable and keep their gateway ID on both wires',async()=>{
+  function twin(kind:'tts'|'stt'){
+    const rows=registry.getAll(kind).filter(row=>row.id===audioTwin);
+    expect(rows).toHaveLength(1);
+    const target=model(audioTwin,rows[0].provider);
+    expect(target.kind).toBe(kind);
+    return target;
+  }
+  const speech=twin('tts'),transcription=twin('stt');
+  const result=await synthesizeSpeech(speech,{text:'hello',format:'mp3'},options(speech));
+  expect(result.audio).toEqual(mp3Audio);
+  const transcript=await transcribeAudio(transcription,{
+    audio:result.audio,mimeType:result.mimeType,fileName:'twin.mp3',responseFormat:'json',
+  },options(transcription));
+  expect(transcript.text).toBe('hello');
+  expect(requests.filter(request=>request.model===audioTwin)).toEqual([
+    {path:'/v1/audio/speech',model:audioTwin,format:'mp3'},
+    {path:'/v1/audio/transcriptions',model:audioTwin},
+  ]);
+},10000);
+for(const id of ['fixture-stt','type-stt','api-stt']){
+  test(`${id} posts multipart to /audio/transcriptions and returns text`,async()=>{
+    const target=model(id);
+    const result=await transcribeAudio(target,{audio:new Uint8Array([1,2,3]),mimeType:'audio/wav',fileName:'a.wav',responseFormat:'json'},options(target));
+    expectRequest(id,'/v1/audio/transcriptions');
+    expect(result.text).toBe('hello');
+  });
+}
+for(const id of ['fixture-rerank','type-rerank','api-rerank']){
+  test(`${id} posts Cohere-shaped JSON to /rerank and normalizes results`,async()=>{
+    const target=model(id);
+    const result=await rerank(target,{query:'q',documents:['a','b'],topN:1},options(target));
+    expectRequest(id,'/v1/rerank');
+    expect(result.results).toEqual([{index:1,relevanceScore:0.9,document:'b'}]);expect(result.model).toBe(id);
+  });
+}
+test('primary-only picker refresh moves speech into and out of the warm companion without losing either twin',async()=>{
+  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+    sessionManager:SessionManager.inMemory(root),setInterval,clearTimer:clearInterval,
+    ui:{notify:(message:string)=>failures.push(message)}};
+  await handlers.get('session_start')!({type:'session_start'},ctx);
+  const providers=new Set(['omniroute','omniroute-speech']);
+  function checkPicker(twins:boolean){
+    const available=registry.getAvailableForProviders(providers,'all');
+    const routes=(id:string)=>available.filter(row=>row.id===id).map(row=>`${row.provider}:${row.kind}`).sort();
+    const pair=['omniroute-speech:tts','omniroute:stt'];
+    expect(routes(audioTwin)).toEqual(pair);
+    expect(routes(changingAudio)).toEqual(twins?pair:['omniroute:tts']);
+    expect(model(audioTwin,'omniroute-speech').kind).toBe('tts');
+    expect(model(changingAudio).kind).toBe(twins?'stt':'tts');
+    if(!twins)expect(registry.find('omniroute-speech',changingAudio)).toBeUndefined();
+  }
+  checkPicker(false);
+  for(const twins of [true,false]){
+    includeTranscription=twins;
+    const before=catalogGets,start=requests.length;
+    await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    checkPicker(twins);
+    const speech=model(changingAudio,twins?'omniroute-speech':'omniroute');
+    const result=await synthesizeSpeech(speech,{text:'hello',format:'mp3'},options(speech));
+    expect(result.audio).toEqual(mp3Audio);
+    if(twins){
+      const transcription=model(changingAudio);
+      const transcript=await transcribeAudio(transcription,{
+        audio:result.audio,mimeType:result.mimeType,fileName:'rolling.mp3',responseFormat:'json',
+      },options(transcription));
+      expect(transcript.text).toBe('hello');
+    }
+    expect(requests.slice(start)).toEqual([
+      {path:'/v1/audio/speech',model:changingAudio,format:'mp3'},
+      ...(twins?[{path:'/v1/audio/transcriptions',model:changingAudio}]:[]),
+    ]);
+    expect(catalogGets-before).toBe(1);
+    expect(failures).toEqual([]);
+  }
+},10000);

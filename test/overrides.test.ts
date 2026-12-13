@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,6 +37,23 @@ test('accepts none effort tiers and a bounded image budget',async()=>{
     assert.deepEqual(await loadOverrides(path),{x:{capabilities:{effort_tiers:['none','low']},image_count_budget:90}});
   });
 });
+test('rejects a FIFO without waiting for a writer or exposing its path',{skip:process.platform==='win32'},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'omp-overrides-'));
+  try {
+    const path=join(dir,'private-pipe.json');
+    const options={cwd:dir,env:{HOME:dir,PATH:'/usr/bin:/bin'},timeout:3000,killSignal:'SIGKILL',encoding:'utf8'} as const;
+    execFileSync('mkfifo',[path],options);
+    // A blocking open can strand a filesystem worker even after a promise timeout.
+    const loader=new URL('../src/overrides.ts',import.meta.url);
+    const message=execFileSync(process.execPath,['--input-type=module','-e',`
+      import { loadOverrides } from ${JSON.stringify(loader.href)};
+      await loadOverrides(process.argv[1]).catch(error=>process.stdout.write(error.message));
+    `,path],options);
+    assert.match(message,/OMNIROUTE_OVERRIDES_FILE/);
+    assert.match(message,/regular\b.*\bfile/i);
+    assert.ok(!message.includes(dir)&&!message.includes('private-pipe.json'));
+  } finally {await rm(dir,{recursive:true,force:true});}
+});
 test('rejects oversized files and malformed JSON',async()=>{
   for(const contents of ['{broken',' '.repeat(262145)]) await withFile(contents,async path=>{await assert.rejects(loadOverrides(path),/override/i);});
 });
@@ -45,6 +63,94 @@ test('a UTF-8 byte order mark does not make overrides invalid JSON',async()=>{
 test('supported native API override sets matching type and rejects contradictions',async()=>{
   await withFile('{"x":{"api":"openai-images"}}',async path=>{const result=applyOverridesToRow({id:'x'},await loadOverrides(path)); assert.equal(result.effective.type,'image');});
   await withFile('{"x":{"api":"openai-images","type":"embedding"}}',async path=>{await assert.rejects(loadOverrides(path),/override/i);});
+});
+test('specialty APIs classify untyped combos and replace contradictory gateway subtypes',async()=>{
+  await withFile(JSON.stringify({
+    read:{api:'openai-speech',speech_formats:['wav','pcm']},
+    listen:{api:'openai-transcriptions'},
+    sort:{api:'openrouter-rerank'},
+  }),async path=>{
+    const overrides=await loadOverrides(path);
+    const combo={id:'read',owned_by:'combo'};
+    assert.deepEqual(applyOverridesToRow(combo,overrides).effective,{
+      ...combo,api:'openai-speech',type:'audio',subtype:'speech',speech_formats:['wav','pcm'],
+    });
+    assert.deepEqual(applyOverridesToRow({id:'listen'},overrides).effective,{
+      id:'listen',api:'openai-transcriptions',type:'audio',subtype:'transcription',
+    });
+    assert.deepEqual(applyOverridesToRow({id:'sort'},overrides).effective,{
+      id:'sort',api:'openrouter-rerank',type:'rerank',
+    });
+    const original={id:'read',type:'audio',subtype:'transcription'};
+    assert.equal(applyOverridesToRow(original,overrides).effective.subtype,'speech');
+    assert.equal(original.subtype,'transcription');
+    assert.deepEqual(applyOverridesToRow({...original,id:'sort'},overrides).effective,{
+      id:'sort',api:'openrouter-rerank',type:'rerank',
+    });
+  });
+});
+test('explicit audio subtypes, compatible API pairs and legacy chat aliases are accepted',async()=>{
+  await withFile(JSON.stringify({
+    read:{type:'audio',subtype:'speech'},
+    listen:{type:'audio',subtype:'transcription'},
+    sort:{type:'rerank'},
+    paired:{type:'audio',api:'openai-speech'},
+    matched:{subtype:'transcription',api:'openai-transcriptions'},
+    text:{type:'text',api:'openai-responses'},
+    complete:{type:'completion',api:'openai-completions'},
+  }),async path=>{
+    const overrides=await loadOverrides(path);
+    const classify=(id:string)=>{
+      const {type,subtype}=applyOverridesToRow({id},overrides).effective;
+      return [type,subtype];
+    };
+    assert.deepEqual(classify('read'),['audio','speech']);
+    assert.deepEqual(classify('listen'),['audio','transcription']);
+    assert.deepEqual(classify('sort'),['rerank',undefined]);
+    assert.deepEqual(classify('paired'),['audio','speech']);
+    assert.deepEqual(classify('matched'),['audio','transcription']);
+    assert.deepEqual(classify('text'),['chat',undefined]);
+    assert.deepEqual(classify('complete'),['chat',undefined]);
+  });
+});
+test('input ceilings and speech formats replace only the exact row metadata',async()=>{
+  await withFile(JSON.stringify({
+    chat:{max_input_tokens:1},large:{max_input_tokens:Number.MAX_SAFE_INTEGER},
+    voice:{speech_formats:['flac','mp3','opus','wav','aac','pcm']},
+  }),async path=>{
+    const overrides=await loadOverrides(path);
+    assert.deepEqual(applyOverridesToRow({id:'chat',context_length:512,max_input_tokens:400},overrides).effective,
+      {id:'chat',context_length:512,max_input_tokens:1});
+    assert.equal(applyOverridesToRow({id:'large'},overrides).effective.max_input_tokens,Number.MAX_SAFE_INTEGER);
+    const voice={id:'voice',type:'audio',subtype:'speech',speech_formats:['wav']};
+    assert.deepEqual(applyOverridesToRow(voice,overrides).effective.speech_formats,['flac','mp3','opus','wav','aac','pcm']);
+    assert.deepEqual(voice.speech_formats,['wav']);
+    assert.deepEqual(applyOverridesToRow({id:'Voice'},overrides).effective,{id:'Voice'});
+  });
+});
+test('rejects invalid input ceilings, codec lists and incompatible specialty declarations',async()=>{
+  const invalid=[
+    ...[0,-1,1.5,Number.MAX_SAFE_INTEGER+1,'100',null].map(max_input_tokens=>({max_input_tokens})),
+    ...[[],['wav','wav'],['mp3','ogg'],['MP3'],['mp3',1],'wav',null].map(speech_formats=>({speech_formats})),
+    {subtype:'speech'},{type:'audio',subtype:'music'},{type:'audio',speech_formats:['wav']},
+    {type:'chat',subtype:'transcription'},{api:'openrouter-rerank',subtype:'speech'},
+    {api:'openai-speech',subtype:'transcription'},{api:'openai-transcriptions',type:'audio',subtype:'speech'},
+    {api:'openai-speech',type:'rerank'},{api:'openrouter-rerank',type:'audio',subtype:'speech'},
+    {api:'openai-completions',type:'audio'},{api:'openai-transcriptions',speech_formats:['mp3']},
+    {type:'audio',subtype:'transcription',speech_formats:['pcm']},{type:'rerank',speech_formats:['mp3']},
+  ];
+  for(const value of invalid) await withFile(JSON.stringify({x:value}),async path=>{
+    await assert.rejects(loadOverrides(path),/unsupported field or value/i);
+  });
+});
+test('specialty overrides cannot smuggle destinations or credentials through either loader path',async()=>{
+  for(const field of ['apiKey','api_key','authorization','headers','baseUrl','endpoint','supported_endpoints','unknown']){
+    const override={api:'openai-speech' as const,[field]:'private-value'};
+    await withFile(JSON.stringify({x:override}),async path=>{
+      await assert.rejects(loadOverrides(path),/unsupported field or value/i);
+    });
+    assert.throws(()=>applyOverridesToRow({id:'x'},{x:override}),/unsupported field or value/i);
+  }
 });
 test('audits exact unique override keys and only suggests existing stripped provider IDs',()=>{
   const overrides={'vendor/a':{},'omniroute/vendor/a':{},'omniroute/vendor/b':{},'omniroute/missing':{},'Vendor/a':{}};

@@ -1,0 +1,997 @@
+import test,{type TestContext} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {chmodSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,readlinkSync,realpathSync,rmdirSync,rmSync,symlinkSync,writeFileSync,type PathLike,type StatOptions} from 'node:fs';
+import fs from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
+import {homedir,tmpdir} from 'node:os';
+import {dirname,join,sep} from 'node:path';
+import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {readConfig} from '../src/catalog.ts';
+import {registerVideo} from '../src/video.ts';
+import {preflightVideoOutput} from '../src/video-output.ts';
+import {mp4 as video,webm} from './video-fixtures.ts';
+
+const root='https://127.0.0.1:20128/proxy';
+const config=readConfig({OMNIROUTE_BASE_URL:root,OMNIROUTE_VIDEO:'true'});
+const key='fixture-effective-key';
+const job='5da65bda-d5a8-434a-a941-772c852c341d';
+const media=`${root}/api/v1/media/0123456789abcdef__5da65bdad5a8434aa941772c852c341d.mp4`;
+const item={b64_json:video.toString('base64'),format:'mp4'};
+const prompt='private-prompt  with spacing';
+const generate=`generate provider/family/model-v1.1 clip.mp4 ${prompt}`;
+const queue=`queue bytedance/seedance-2.5/text-to-video ${prompt}`;
+const poll=`poll ${job} clip.mp4`;
+
+const transitions=[
+  {type:'session_before_switch',reason:'new'},
+  {type:'session_before_branch',reason:'branch',entryId:'fixture-entry'},
+] as const;
+
+function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
+  provider==='omniroute' && id==='video-session'?key:undefined,
+  options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number}={}) {
+  const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  type Command=Parameters<ExtensionAPI['registerCommand']>[1];
+  const commands=new Map<string,Command>();
+  const handlers=new Map<string,Function>();
+  const pi={registerCommand:(name:string,command:Command)=>commands.set(name,command),
+    on:(name:string,handler:Function)=>handlers.set(name,handler)} as unknown as ExtensionAPI;
+  const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
+  const notices:{message:string;type?:string}[]=[];
+  const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
+    modelRegistry:{getApiKeyForProvider:resolve},
+    ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
+  registerVideo(pi,{...config,timeoutMs:options.timeoutMs??config.timeoutMs},async(input,init)=>{
+    requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
+      auth:new Headers(init?.headers).get('authorization')});
+    return serve();
+  },options.wireSessionId);
+  const run=(args:string,hasUI=true)=>commands.get('omniroute-video')!.handler(args,{...ctx,hasUI});
+  async function transitionBlocked(event:typeof transitions[number]){
+    const result=await handlers.get(event.type)?.(event,ctx);
+    return result?.cancel===true;
+  }
+  async function assertTransitionsBlocked(blocked:boolean){
+    for(const event of transitions)assert.equal(await transitionBlocked(event),blocked,event.type);
+  }
+  function assertUncertainSubmission(){
+    assert.deepEqual(requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/fal/run`]]);
+    assert.deepEqual(readdirSync(cwd),[]);
+    const notice=notices.at(-1)!;
+    assert.equal(notice.type,'warning');
+    assert.ok(notice.message.includes(job));
+    assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
+    assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
+    assert.doesNotMatch(JSON.stringify(notices),/upstream-id|private-error|fixture-effective|private-prompt|https:|saved|omniroute-video poll/i);
+    return notice.message;
+  }
+  return {ctx,run,requests,notices,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,
+    files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
+}
+
+function paidCommand(t:TestContext,args:string) {
+  return harness(t,()=>args===queue?Response.json({id:job,status:'IN_QUEUE'},{status:202}):Response.json({data:[item]}));
+}
+
+test('headless commands never submit a paid queue or generation request without a visible receipt',async t=>{
+  for(const args of [queue,generate]){
+    const h=paidCommand(t,args);
+    await h.run(args,false);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+for(const mode of ['rpc','json','print'] as const){
+  test(`UI approval in ${mode} mode cannot authorize paid requests without a visible receipt`,async t=>{
+    for(const args of [queue,generate]){
+      const h=paidCommand(t,args);
+      // ACP can expose confirmation over RPC while routing notifications only to debug logs.
+      h.ctx.mode=mode;
+      h.ctx.ui.confirm=async()=>true;
+      await h.run(args,true);
+      assert.deepEqual(h.requests,[]);
+      assert.deepEqual(h.files(),[]);
+    }
+  });
+}
+
+function assertDeliveryLimits(help:string) {
+  assert.match(help,/64\s*MiB/i);
+  assert.match(help,/JSON/i);
+  assert.match(help,/(?:<|under|less than|below)\s*48\s*MiB/i);
+  assert.match(help,/inline|base64/i);
+  assert.match(help,/download/i);
+  assert.match(help,/\b(?:10\s*(?:min|m\b)|600\s*s|600_?000\s*ms)/i);
+  assert.match(help,/OMNIROUTE_TIMEOUT_MS|\b12\s*s|\b12_?000\s*ms/i);
+}
+
+test('video usage discloses JSON, inline, download and timeout limits before any submission',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  await h.run('');
+  assert.deepEqual(h.requests,[]);
+  assertDeliveryLimits(h.notices.map(n=>n.message).join(' '));
+});
+
+test('declining generation or queue after seeing delivery limits sends no request and produces no video or receipt',async t=>{
+  for(const args of [generate,queue]){
+    const h=paidCommand(t,args);
+    let confirmations=0;
+    h.ctx.ui.confirm=async(title,message)=>{
+      assert.deepEqual(h.requests,[]);
+      assertDeliveryLimits(`${title} ${message}`);
+      await h.assertTransitionsBlocked(false);
+      confirmations++;
+      return false;
+    };
+    await h.run(args,true);
+    assert.equal(confirmations,1);
+    await h.assertTransitionsBlocked(false);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.notices,[]);
+  }
+});
+
+test('approving generation or queue after switching sessions cannot submit with the previous session key',async t=>{
+  for(const args of [generate,queue]){
+    const h=paidCommand(t,args);
+    let switched=false;
+    h.ctx.ui.confirm=async()=>{
+      h.ctx.sessionManager.getSessionId=()=>'other-session';
+      switched=true;
+      return true;
+    };
+    await h.run(args,true);
+    assert.ok(switched);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.notices,[]);
+  }
+});
+
+async function approvedGeneration(t:TestContext){
+  const h=paidCommand(t,generate);
+  const confirming=Promise.withResolvers<boolean>();
+  const approval=Promise.withResolvers<boolean>();
+  h.ctx.ui.confirm=()=>{
+    confirming.resolve(true);
+    return approval.promise;
+  };
+  const running=h.run(generate);
+  assert.equal(await Promise.race([confirming.promise,running]),true);
+  approval.resolve(true);
+  // The handler awaits this promise first. Resume after it starts the final
+  // preflight, before the filesystem can complete its asynchronous checks.
+  await approval.promise;
+  assert.deepEqual(h.requests,[]);
+  return {h,running};
+}
+
+for(const event of transitions){
+  for(const phase of ['initial key lookup','confirmation']){
+    test(`[R30] ${event.type} admitted during ${phase} invalidates consent before the session ID changes`,async t=>{
+      for(const args of [generate,queue]){
+        const entered=Promise.withResolvers<boolean>();
+        const resume=Promise.withResolvers<void>();
+        const pause=async()=>{entered.resolve(true);await resume.promise;};
+        const h=harness(t,()=>args===queue?Response.json({id:job,status:'IN_QUEUE'},{status:202}):Response.json({data:[item]}),
+          async()=>{if(phase==='initial key lookup')await pause();return key;});
+        h.ctx.ui.confirm=async()=>{if(phase==='confirmation')await pause();return true;};
+        const running=h.run(args);
+        try {
+          assert.equal(await Promise.race([entered.promise,running]),true);
+          assert.equal(await h.transitionBlocked(event),false);
+        } finally {
+          // OMP is still flushing the old session. Neither transcript nor wire ID has changed.
+          resume.resolve();
+          await running;
+        }
+        assert.deepEqual(h.requests,[]);
+        assert.deepEqual(h.files(),[]);
+        assert.doesNotMatch(JSON.stringify(h.notices),/fixture-effective|private-prompt|omniroute-video poll|saved/i);
+      }
+    });
+  }
+
+  test(`${event.type} during approved generation preflight cannot leave a stale paid request`,async t=>{
+    const {h,running}=await approvedGeneration(t);
+    // OMP checks cancellation once, then awaits abort/flush with the old ID still visible.
+    const blocked=await h.transitionBlocked(event);
+    await running;
+    if(blocked){
+      assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+      assert.deepEqual(h.clip(),video);
+    } else {
+      assert.deepEqual(h.requests,[]);
+      assert.deepEqual(h.files(),[]);
+    }
+    await h.assertTransitionsBlocked(false);
+  });
+}
+
+test('/move during approved generation preflight invalidates consent despite an unchanged command cwd and session ID',async t=>{
+  const {h,running}=await approvedGeneration(t);
+  const moved=join(h.cwd,'moved');
+  mkdirSync(moved,{mode:0o700});
+  h.ctx.sessionManager.getCwd=()=>moved;
+  await running;
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),['moved']);
+  assert.deepEqual(readdirSync(moved),[]);
+  await h.assertTransitionsBlocked(false);
+});
+
+for(const outcome of ['generation','queued','uncertain'] as const){
+  test(`paid ${outcome} POST blocks session switches and branches until delivery`,async t=>{
+    const dispatched=Promise.withResolvers<void>();
+    const response=Promise.withResolvers<Response>();
+    const h=harness(t,()=>{
+      dispatched.resolve();
+      return response.promise;
+    });
+    // Probing the guard emits real transition events; do so before starting this consent.
+    await h.assertTransitionsBlocked(false);
+    const running=h.run(outcome==='generation'?generate:queue);
+    try {
+      await Promise.race([dispatched.promise,running]);
+      assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+      await h.assertTransitionsBlocked(true);
+    } finally {
+      response.resolve(outcome==='generation'?Response.json({data:[item]}):
+        outcome==='queued'?Response.json({id:job,status:'IN_QUEUE'},{status:202}):
+          Response.json({error:{message:`upstream-id ${key} ${prompt}`}},{status:502,headers:{'X-Request-ID':job}}));
+      await running;
+    }
+    const notice=h.notices.at(-1)!;
+    if(outcome==='generation'){
+      assert.deepEqual(h.clip(),video);
+      assert.match(notice.message,/clip\.mp4/);
+    } else if(outcome==='queued')assert.ok(notice.message.includes(`/omniroute-video poll ${job} `));
+    else h.assertUncertainSubmission();
+    await h.assertTransitionsBlocked(false);
+    assert.equal(h.requests.length,1);
+    assert.doesNotMatch(JSON.stringify(h.notices),/upstream-id|fixture-effective|private-prompt/);
+  });
+}
+
+test('video commands use the credential pinned to the resolved wire session, not the transcript',async t=>{
+  for(const args of [generate,queue,poll]){
+    const h=harness(t,()=>args===generate?Response.json({data:[item]}):Response.json({id:job,status:'IN_QUEUE'}),
+      async(provider,id)=>provider==='omniroute' && id==='wire-session'?'wire-key':'transcript-key',
+      {wireSessionId:ctx=>ctx.sessionManager.getSessionId()==='video-session'?'wire-session':undefined});
+    await h.run(args);
+    assert.deepEqual(h.requests.map(r=>r.auth),['Bearer wire-key']);
+    assert.doesNotMatch(JSON.stringify(h.notices),/wire-key|transcript-key/);
+  }
+});
+
+test('approval cannot charge a stale wire identity after a reset in the same transcript',async t=>{
+  for(const args of [generate,queue]){
+    let wireId='initial-wire';
+    const h=harness(t,()=>Response.json({}),async()=>key,{wireSessionId:()=>wireId});
+    h.ctx.ui.confirm=async()=>{
+      wireId='replacement-wire';
+      return true;
+    };
+    await h.run(args);
+    assert.equal(wireId,'replacement-wire');
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+test('oversized inline JSON envelopes are refused before publishing generation or Fal output',async t=>{
+  for(const args of [generate,poll]){
+    const result=args===generate?{data:[item]}:{id:job,status:'COMPLETED',output:{video:item}};
+    const h=harness(t,()=>Response.json(result,{headers:{'Content-Length':String(64*1024*1024+1)}}));
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.equal(h.notices[0].type,'error');
+    assert.match(h.notices[0].message,/size|too large|limit/i);
+  }
+});
+
+test('video generation preserves the gateway model and prompt and writes only the requested MP4 with the session credential',async t=>{
+  const h=harness(t,()=>Response.json({created:123,data:[{...item,file_name:'other.mp4'}]}));
+  await h.run(generate);
+  assert.deepEqual(h.requests,[{url:`${root}/v1/videos/generations`,method:'POST',auth:`Bearer ${key}`,
+    body:{model:'provider/family/model-v1.1',prompt,response_format:'b64_json'}}]);
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.deepEqual(h.clip(),video);
+  assert.match(h.notices[0].message,/clip\.mp4/);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private-prompt|fixture-effective|other\.mp4/);
+});
+
+test('a gateway media URL returned instead of requested base64 is downloaded without exposing the URL',async t=>{
+  const replies=[Response.json({created:123,data:[{url:media,format:'mp4',request_id:'already-complete'}]}),
+    new Response(video,{headers:{'Content-Type':'video/mp4'}})];
+  const h=harness(t,()=>replies.shift()!);
+  await h.run(generate);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`],['GET',media]]);
+  assert.deepEqual(h.clip(),video);
+  assert.doesNotMatch(JSON.stringify(h.notices),/https:|already-complete|private-prompt|fixture-effective/);
+});
+
+test('[R31] generation warns before approval that external URLs may leave a paid job undeliverable',async t=>{
+  const h=paidCommand(t,generate);
+  let disclosure='';
+  h.ctx.ui.confirm=async(title,message)=>{
+    disclosure=`${title} ${message}`;
+    return false;
+  };
+  await h.run(generate);
+  assert.match(disclosure,/external|third.party|provider.url|off.gateway/i);
+  assert.match(disclosure,/cannot|can't|won't|will not|unsupported|refus|no (?:file|download)|not (?:saved|downloaded|fetched)/i);
+  assert.deepEqual(h.requests,[]);
+});
+
+for(const [provider,requestId] of [['xai',undefined],['uc','render_42-A']] as const){
+  test(`[R31] ${provider} external URL success gives recovery advice without a download, poll or second charge`,async t=>{
+    const url=`https://127.0.0.1:3840/private-result.mp4?signature=signed-secret&token=${key}`;
+    const result=requestId?{url,format:'mp4',request_id:requestId}:{url,format:'mp4'};
+    const h=harness(t,()=>Response.json({created:123,data:[result]}));
+    await h.run(`generate ${provider}/video-model clip.mp4 ${prompt}`);
+    assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`]]);
+    assert.deepEqual(h.files(),[]);
+    const message=h.notices.map(n=>n.message).join(' ');
+    assert.notEqual(h.notices.at(-1)?.type,'info');
+    assert.match(message,/external|provider.url|unsupported.*url|off.gateway/i);
+    assert.match(message,/(?:do not|don't|avoid|never).*(?:resubmit|retry|generate again|repeat)/i);
+    assert.match(message,/provider|operator|gateway/i);
+    if(requestId)assert.ok(message.includes(requestId));
+    assert.doesNotMatch(message,/new filename|different filename|omniroute-video poll|https:|private-result|signed-secret|fixture-effective|private-prompt/i);
+  });
+}
+
+test('[R31] external video recovery suppresses secret, prompt-derived and malformed references',async t=>{
+  for(const request_id of [key,'private-prompt','sk-secret-id','../unsafe-id']){
+    const h=harness(t,()=>Response.json({created:123,data:[{url:'https://127.0.0.1:3840/private-result.mp4',format:'mp4',request_id}]}));
+    await h.run(generate);
+    assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+    const output=JSON.stringify(h.notices);
+    assert.match(output,/(?:do not|don't|avoid|never).*(?:resubmit|retry|generate again|repeat)/i);
+    assert.doesNotMatch(output,/fixture-effective|private-prompt|sk-secret|unsafe-id|https:|private-result|omniroute-video poll/i);
+  }
+});
+
+test('callback-only generation returns a request reference but never starts a made-up poll or claims a file',async t=>{
+  const h=harness(t,()=>Response.json({created:123,data:[{status:'pending',request_id:'callback-42',format:'mp4'}]}));
+  await h.run(generate);
+  assert.equal(h.requests.length,1);
+  assert.deepEqual(h.files(),[]);
+  assert.match(h.notices[0].message,/callback-42/);
+  assert.match(h.notices[0].message,/callback.only/i);
+  assert.doesNotMatch(h.notices[0].message,/omniroute-video poll|saved|private-prompt/i);
+});
+
+test('native Fal receipts give the local job ID to poll, not the upstream request ID or any remote URL',async t=>{
+  for(const receipt of [
+    {id:job,status:'IN_QUEUE',request_id:'upstream-id',kind:'video',status_url:`/v1/fal/jobs/${job}`,
+      response_url:`/v1/fal/jobs/${job}?result=true`,cancel_url:null},
+    {id:job,status:'QUEUED',request_id:'upstream-id'},
+  ]){
+    const h=harness(t,()=>Response.json(receipt,{status:202}));
+    await h.run(queue);
+    assert.deepEqual(h.requests,[{url:`${root}/v1/fal/run`,method:'POST',auth:`Bearer ${key}`,
+      body:{endpoint_id:'bytedance/seedance-2.5/text-to-video',transport:'queue',input:{prompt}}}]);
+    assert.ok(h.notices[0].message.includes(`/omniroute-video poll ${job} `));
+    assert.match(h.notices[0].message,/\.webm/i);
+    assert.doesNotMatch(h.notices[0].message,/upstream-id|private-prompt|\/v1\/fal/);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+test('SUBMITTED without tracking retains the local reference but does not recommend polling again',async t=>{
+  for(const args of [queue,poll]){
+    const h=harness(t,()=>Response.json({id:job,status:'SUBMITTED',request_id:'upstream-id'},{status:202}));
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    const notice=h.notices[0];
+    assert.notEqual(notice.type,'info');
+    assert.ok(notice.message.includes(job));
+    assert.match(notice.message,/tracking|not pollable|cannot (?:poll|track)/i);
+    assert.doesNotMatch(notice.message,/omniroute-video poll|poll.*again|upstream-id|private-prompt|saved/i);
+  }
+});
+
+const privateDetail=`private-error upstream-id ${key} ${prompt} ${media}`;
+const accepted={status:202,headers:{'X-Request-ID':job}};
+for(const [failure,serve] of [
+  ['malformed JSON',()=>new Response(privateDetail,accepted)],
+  ['truncated JSON',()=>new Response(JSON.stringify({request_id:privateDetail,status:'IN_QUEUE'}).slice(0,-1),accepted)],
+  ['unreadable body',()=>new Response(new ReadableStream({start(controller){controller.error(new Error(privateDetail));}}),accepted)],
+  ['missing job ID',()=>Response.json({status:'IN_QUEUE',request_id:'upstream-id',error:privateDetail},accepted)],
+  ['invalid receipt',()=>Response.json({id:key,status:'IN_QUEUE',request_id:'upstream-id',error:privateDetail},accepted)],
+  ['invalid job status',()=>Response.json({id:job,status:privateDetail},accepted)],
+] as const){
+  test(`Fal 202 with ${failure} retains the safe header and warns against resubmission`,async t=>{
+    const h=harness(t,serve);
+    await h.run(queue);
+    h.assertUncertainSubmission();
+  });
+}
+
+test('Fal 202 with a stalled body retains the safe header across the request deadline',{timeout:1000},async t=>{
+  let cancelled=false;
+  const h=harness(t,()=>new Response(new ReadableStream({
+    start(controller){controller.enqueue(Buffer.from(`{"request_id":"${privateDetail}`));},
+    cancel(){cancelled=true;},
+  }),accepted),undefined,{timeoutMs:30});
+  await h.run(queue);
+  h.assertUncertainSubmission();
+  assert.ok(cancelled);
+});
+
+function assertRequestReference(message:string,id:string){
+  assert.match(message,new RegExp(String.raw`(?:request|correlation|recovery|header)\b[^;(),\n]{0,32}${id}`,'i'));
+  assert.doesNotMatch(message,new RegExp(String.raw`\bjob(?:\s+id)?\s*[:#=]?\s*${id}`,'i'));
+}
+
+test('a bodyless Fal 400 can have a correlation UUID even when no job was reserved',async t=>{
+  const h=harness(t,()=>new Response(null,{status:400,headers:{'X-Request-ID':job}}));
+  await h.run(queue);
+  assertRequestReference(h.assertUncertainSubmission(),job);
+});
+
+test('conflicting Fal 202 IDs retain distinct body and header references without recommending a poll',async t=>{
+  const request='c3c801b2-948f-4528-9a61-7d93c7b45231';
+  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE',request_id:'upstream-id',status_url:media},
+    {status:202,headers:{'X-Request-ID':request}}));
+  await h.run(queue);
+  const message=h.assertUncertainSubmission();
+  assert.match(message,new RegExp(String.raw`\b(?:job|body|receipt)\b[^;(),\n]{0,32}${job}`,'i'));
+  assertRequestReference(message,request);
+});
+
+const uncertainStatuses=[400,500,501,502,503,504,599];
+for(const status of uncertainStatuses){
+  test(`an uncertain Fal ${status} submission preserves the request reference and warns against resubmission`,async t=>{
+    const h=harness(t,()=>Response.json({error:{message:privateDetail}},{status,headers:{'X-Request-ID':job}}));
+    await h.run(queue);
+    assertRequestReference(h.assertUncertainSubmission(),job);
+  });
+}
+
+for(const status of [202,...uncertainStatuses]){
+  test(`uncertain Fal ${status} errors never echo invalid, secret or prompt-matching request IDs`,async t=>{
+    for(const [id,credential,input] of [
+      ['../invalid-job',key,prompt],
+      ['upstream-id',key,prompt],
+      ['sk-private-token',key,prompt],
+      [job,job,prompt],
+      [job,key,job],
+    ] as const){
+      const h=harness(t,()=>Response.json({error:{message:'private-error'}},
+        {status,headers:{'X-Request-ID':id}}),async()=>credential);
+      await h.run(`queue fal-ai/clip ${input}`);
+      assert.equal(h.requests.length,1);
+      assert.deepEqual(h.files(),[]);
+      assert.notEqual(h.notices[0].type,'info');
+      const output=JSON.stringify(h.notices);
+      assert.ok(!output.includes(id));
+      assert.doesNotMatch(output,/private-error|fixture-effective|private-prompt|omniroute-video poll/i);
+    }
+  });
+}
+
+test('one poll reports pending or terminal failure without retrying, downloading, or echoing provider details',async t=>{
+  for(const status of ['SUBMITTING','IN_QUEUE','QUEUED','IN_PROGRESS','FAILED','CANCELLED','SUBMISSION_UNKNOWN']){
+    const h=harness(t,()=>Response.json({id:job,status,request_id:'upstream-id',queue_position:2,metrics:null,
+      error:`${key} ${prompt} ${media}`,output:{video:item}}));
+    await h.run(poll);
+    assert.deepEqual(h.requests,[{url:`${root}/v1/fal/jobs/${job}?result=true`,method:'GET',auth:`Bearer ${key}`,body:undefined}]);
+    assert.deepEqual(h.files(),[]);
+    const notice=h.notices[0];
+    if(['SUBMITTING','IN_QUEUE','QUEUED','IN_PROGRESS'].includes(status))assert.match(notice.message,/pending|in progress|queued/i);
+    else assert.match(notice.message,/fail|cancel|unknown/i);
+    assert.doesNotMatch(notice.message,/saved|fixture-effective|private-prompt|https:|upstream-id/i);
+  }
+});
+
+test('completed Fal output selects the video artifact, not a thumbnail, and signed or untrusted names never become filenames',async t=>{
+  const thumbnail={url:`${root}/preview.png`,content_type:'image/png'};
+  const clip={url:media,content_type:'video/mp4',file_name:'untrusted.mp4'};
+  const replies=[Response.json({id:job,status:'COMPLETED',output:{thumbnail,render:clip},
+    artifacts:[{path:'$.thumbnail',...thumbnail},{path:'$.render',...clip}]}),
+    new Response(video,{headers:{'Content-Type':'video/mp4'}})];
+  const h=harness(t,()=>replies.shift()!);
+  await h.run(poll);
+  assert.deepEqual(h.requests.map(r=>r.url),[`${root}/v1/fal/jobs/${job}?result=true`,media]);
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.deepEqual(h.clip(),video);
+  assert.doesNotMatch(JSON.stringify(h.notices),/https:|untrusted|fixture-effective/);
+});
+
+test('completed native output also supports inline video bytes not indexed as Fal URL artifacts',async t=>{
+  const h=harness(t,()=>Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]}));
+  await h.run(poll);
+  assert.equal(h.requests.length,1);
+  assert.deepEqual(h.clip(),video);
+});
+
+test('generation and Fal data URLs decode locally without exposing or fetching the embedded video',async t=>{
+  const mp4Url=`data:video/mp4;base64,${item.b64_json}`;
+  const webmUrl=`data:video/webm;base64,${webm.toString('base64')}`;
+  for(const [args,result,filename,bytes] of [
+    [generate,{data:[{url:mp4Url,format:'mp4'}]},'clip.mp4',video],
+    [`poll ${job} clip.webm`,{id:job,status:'COMPLETED',output:{video_url:webmUrl}},'clip.webm',webm],
+    [`poll ${job} clip.webm`,{id:job,status:'COMPLETED',artifacts:[{path:'$.render',url:webmUrl}]},'clip.webm',webm],
+  ] as const){
+    const h=harness(t,()=>Response.json(result));
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.clip(filename),bytes);
+    assert.doesNotMatch(JSON.stringify(h.notices),/data:|base64|fixture-effective/);
+  }
+});
+
+test('Fal recognizes WebM by MIME, format or extension without selecting a preview',async t=>{
+  for(const artifact of [
+    {url:`${root}/v1/media/clip`,content_type:'video/webm'},
+    {url:`${root}/v1/media/clip`,format:'webm'},
+    {url:`${root}/v1/media/clip.webm`},
+  ]){
+    const replies=[Response.json({id:job,status:'COMPLETED',artifacts:[
+      {path:'$.thumbnail',url:`${root}/v1/media/preview`,content_type:'image/png'},{path:'$.render',...artifact},
+    ]}),new Response(webm,{headers:{'Content-Type':'video/webm'}})];
+    const h=harness(t,()=>replies.shift()!);
+    await h.run(`poll ${job} clip.webm`);
+    assert.deepEqual(h.requests.map(r=>r.url),[`${root}/v1/fal/jobs/${job}?result=true`,artifact.url]);
+    assert.deepEqual(h.clip('clip.webm'),webm);
+  }
+});
+
+test('ambiguous video sources and malformed or mismatched data URLs never fall back to another source',async t=>{
+  for(const result of [
+    {data:[{...item,url:media,request_id:'do-not-report'}]},
+    {data:[{...item,url:null}]},
+    {data:[{b64_json:'',url:media}]},
+    {data:[{url:`data:video/webm;base64,${item.b64_json}`}]},
+    {data:[{url:`data:video/mp4;base64,${item.b64_json}`,format:'webm'}]},
+    {data:[{url:`data:image/png;base64,${item.b64_json}`}]},
+    {data:[{url:`data:video/mp4;base64,${item.b64_json}!!!!`}]},
+    {data:[{url:`data:video/mp4;base64,${webm.toString('base64')}`}]},
+    {id:job,status:'COMPLETED',output:{video:{...item,url:media}},artifacts:[{path:'$.video',url:media}]},
+  ]){
+    const h=harness(t,()=>Response.json(result));
+    await h.run('id' in result?poll:generate);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.equal(h.notices[0].type,'error');
+    assert.doesNotMatch(JSON.stringify(h.notices),/do-not-report|https:|data:|base64|fixture-effective|private-prompt/i);
+  }
+});
+
+for(const [action,args] of [['generation',generate],['poll',poll]] as const){
+  for(const alias of [false,true]){
+    test(`[R29] pending generation excludes a competing ${action} for the ${alias?'aliased':'same'} destination`,
+      {skip:alias && process.platform==='win32'},async t=>{
+        const dispatched=Promise.withResolvers<boolean>();
+        const response=Promise.withResolvers<Response>();
+        let first=true;
+        const h=harness(t,()=>{
+          if(first){
+            first=false;
+            dispatched.resolve(true);
+            return response.promise;
+          }
+          return args===poll?Response.json({id:job,status:'COMPLETED',output:{video:item}}):Response.json({data:[item]});
+        });
+        const directory=join(h.cwd,'output');
+        mkdirSync(directory,{mode:0o700});
+        const alternate=join(h.cwd,'alias');
+        if(alias)symlinkSync(directory,alternate,'dir');
+        h.ctx.cwd=directory;
+        const running=h.run(generate);
+        try {
+          assert.equal(await Promise.race([dispatched.promise,running]),true);
+          if(alias)h.ctx.cwd=alternate;
+          await h.run(args);
+          assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`]]);
+          assert.match(h.notices.at(-1)?.message??'',/in use|pending|reserved|busy|already|progress/i);
+          assert.deepEqual(readdirSync(directory),[]);
+          // Reservations are per destination, not a global ban on parallel delivery.
+          await h.run(args.replace('clip.mp4','other.mp4'));
+          assert.deepEqual(readFileSync(join(directory,'other.mp4')),video);
+        } finally {
+          h.ctx.cwd=directory;
+          response.resolve(Response.json({data:[item]}));
+          await running;
+        }
+        assert.deepEqual(readFileSync(join(directory,'clip.mp4')),video);
+        assert.deepEqual(readdirSync(directory).sort(),['clip.mp4','other.mp4']);
+      });
+  }
+}
+
+test('[R29] a pending confirmation reserves the output across registrations until declined',async t=>{
+  const first=paidCommand(t,generate);
+  const other=paidCommand(t,generate);
+  other.ctx.cwd=first.cwd;
+  const confirming=Promise.withResolvers<boolean>();
+  const approval=Promise.withResolvers<boolean>();
+  first.ctx.ui.confirm=()=>{confirming.resolve(true);return approval.promise;};
+  const running=first.run(generate);
+  try {
+    assert.equal(await Promise.race([confirming.promise,running]),true);
+    await other.run(generate);
+    assert.equal(other.requests.length,0);
+    assert.deepEqual(first.files(),[]);
+  } finally {
+    approval.resolve(false);
+    await running;
+  }
+  assert.deepEqual(first.requests,[]);
+  await other.run(generate);
+  assert.deepEqual(other.requests.map(r=>r.method),['POST']);
+  assert.deepEqual(first.clip(),video);
+});
+
+test('[R29] replacing the reserved directory with a symlink cannot redirect publication',{skip:process.platform==='win32'},async t=>{
+  const h=harness(t,()=>{
+    rmdirSync(h.ctx.cwd);
+    symlinkSync(h.cwd,h.ctx.cwd,'dir');
+    return Response.json({data:[item]});
+  });
+  h.ctx.cwd=join(h.cwd,'output');
+  mkdirSync(h.ctx.cwd,{mode:0o700});
+  await h.run(generate);
+  assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+  assert.deepEqual(h.files(),['output']);
+  assert.ok(lstatSync(h.ctx.cwd).isSymbolicLink());
+  assert.equal(h.notices.at(-1)?.type,'error');
+});
+
+test('[R29] a poll holds its destination through download and releases it on failure',async t=>{
+  const downloading=Promise.withResolvers<boolean>();
+  const response=Promise.withResolvers<Response>();
+  let calls=0;
+  const h=harness(t,()=>{
+    if(++calls===1)return Response.json({id:job,status:'COMPLETED',output:{video:{url:media}}});
+    if(calls===2){downloading.resolve(true);return response.promise;}
+    return Response.json({data:[item]});
+  });
+  const running=h.run(poll);
+  try {
+    assert.equal(await Promise.race([downloading.promise,running]),true);
+    await h.run(generate);
+    assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['GET',`${root}/v1/fal/jobs/${job}?result=true`],['GET',media]]);
+  } finally {
+    response.resolve(new Response(null,{status:503}));
+    await running;
+  }
+  assert.deepEqual(h.files(),[]);
+  await h.run(generate);
+  assert.deepEqual(h.requests.map(r=>r.method),['GET','GET','POST']);
+  assert.deepEqual(h.clip(),video);
+});
+
+for(const phase of ['initial','post-approval']){
+  test(`[R32] ${phase} preflight refuses a writable volume without hard links before dispatch`,{skip:process.platform==='win32'},async t=>{
+    const h=paidCommand(t,generate);
+    const directory=realpathSync(h.cwd);
+    let approved=false;
+    h.ctx.ui.confirm=async()=>{approved=true;return true;};
+    const link=fs.link;
+    const probes:{source:string;destination:string;file:boolean;mode:number;parentMode:number}[]=[];
+    const mock=t.mock.method(fs,'link',async(source:PathLike,destination:PathLike)=>{
+      if(phase==='post-approval' && !approved)return link(source,destination);
+      const info=lstatSync(source);
+      probes.push({source:String(source),destination:String(destination),file:info.isFile(),mode:info.mode,
+        parentMode:lstatSync(dirname(String(source))).mode});
+      throw Object.assign(new Error(`private-volume ${directory} ${key}`),{code:'EOPNOTSUPP'});
+    });
+    syncBuiltinESMExports();
+    try {await h.run(generate);}
+    finally {mock.mock.restore();syncBuiltinESMExports();}
+    assert.deepEqual(h.requests,[]);
+    assert.equal(approved,phase==='post-approval');
+    assert.ok(probes.length>0);
+    for(const probe of probes){
+      assert.ok(probe.source.startsWith(directory+sep) && probe.destination.startsWith(directory+sep));
+      assert.equal(dirname(probe.destination),directory);
+      assert.notEqual(probe.destination,join(directory,'clip.mp4'));
+      assert.ok(probe.file);
+      assert.equal(probe.mode&0o077,0);
+      assert.equal(probe.parentMode&0o077,0);
+    }
+    assert.deepEqual(h.files(),[]);
+    assert.match(h.notices.at(-1)?.message??'',/link|save|directory|output/i);
+    assert.ok(!JSON.stringify(h.notices).includes(directory));
+    assert.doesNotMatch(JSON.stringify(h.notices),/private-volume|fixture-effective|private-prompt|\.omniroute-/);
+  });
+}
+
+// Keep built-in ESM spies, cwd changes and both filesystem roots in a dedicated process.
+function inProbeSandbox(t:TestContext):boolean {
+  if(process.env.OMP_VIDEO_LINK_CASE===t.name)return true;
+  const sandbox=mkdtempSync(join(tmpdir(),'omp-video-volume-'));
+  t.after(()=>rmSync(sandbox,{recursive:true,force:true}));
+  const profile=join(sandbox,'profile'),temp=join(sandbox,'temp');
+  mkdirSync(profile,{mode:0o700});
+  mkdirSync(temp,{mode:0o700});
+  const env={HOME:profile,USERPROFILE:profile,TMPDIR:temp,TMP:temp,TEMP:temp,OMP_VIDEO_LINK_CASE:t.name};
+  const pattern=t.name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const result=spawnSync(process.execPath,['--test','--test-reporter=tap',`--test-name-pattern=^${pattern}$`,import.meta.filename],
+    {cwd:sandbox,env,encoding:'utf8',timeout:10000});
+  if(result.error)throw result.error;
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/^# pass 1$/m,result.stdout);
+  return false;
+}
+
+test('[PR19] a nonsticky writable workspace refuses generation before probing or approval',{skip:process.platform==='win32'},async t=>{
+  if(!inProbeSandbox(t))return;
+  const h=paidCommand(t,generate);
+  chmodSync(h.cwd,0o770);
+  let approved=false;
+  h.ctx.ui.confirm=async()=>{approved=true;return true;};
+  const links=t.mock.method(fs,'link');
+  syncBuiltinESMExports();
+  try {await h.run(generate);}
+  finally {links.mock.restore();syncBuiltinESMExports();}
+  assert.equal(links.mock.callCount(),0);
+  assert.equal(approved,false);
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),[]);
+  assert.deepEqual(readdirSync(tmpdir()).map(name=>join(tmpdir(),name)),[h.cwd]);
+  assert.equal(h.notices.at(-1)?.type,'error');
+  assert.match(h.notices.at(-1)?.message??'',/link|save|directory|output/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private-volume|fixture-effective|private-prompt|\.omniroute-/);
+});
+
+test('[PR19] same-device EXDEV from private staging to the working directory prevents paid dispatch',{skip:process.platform==='win32'},async t=>{
+  if(!inProbeSandbox(t))return;
+  const h=paidCommand(t,generate);
+  const directory=realpathSync(h.cwd),staging=realpathSync(tmpdir());
+  chmodSync(directory,0o700);
+  assert.notEqual(directory,staging);
+  assert.equal(lstatSync(directory).dev,lstatSync(staging).dev);
+  const original=process.cwd();
+  const link=fs.link;
+  const collisions:string[]=[];
+  const mock=t.mock.method(fs,'link',async(source:PathLike,destination:PathLike)=>{
+    const from=String(source),to=String(destination);
+    // Links within the stage still work. Only crossing into the output directory fails.
+    if(dirname(dirname(from))!==directory||dirname(to)!==directory)return link(source,destination);
+    assert.equal(lstatSync(dirname(from)).mode&0o077,0);
+    assert.equal(lstatSync(from).dev,lstatSync(directory).dev);
+    // A failed link never owned the target. A racing writer's file must survive cleanup.
+    writeFileSync(to,'keep',{flag:'wx'});
+    collisions.push(to);
+    throw Object.assign(new Error(`private-volume ${directory} ${key}`),{code:'EXDEV'});
+  });
+  try {
+    process.chdir(directory);
+    h.ctx.cwd=process.cwd();
+    syncBuiltinESMExports();
+    await h.run(generate);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    process.chdir(original);
+  }
+  assert.deepEqual(h.requests,[]);
+  assert.equal(h.notices.at(-1)?.type,'error');
+  assert.match(h.notices.at(-1)?.message??'',/link|save|directory|output/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private-volume|fixture-effective|private-prompt|\.omniroute-/);
+  assert.equal(collisions.length,1);
+  assert.notEqual(collisions[0],join(directory,'clip.mp4'));
+  assert.equal(readFileSync(collisions[0],'utf8'),'keep');
+  assert.deepEqual(h.files().map(name=>join(directory,name)),collisions);
+  assert.deepEqual(readdirSync(staging).map(name=>join(staging,name)),[directory]);
+});
+
+test('[PR19] Windows probes hard links on the verified profile volume without unlinking workspace entries',{skip:process.platform!=='win32'},async t=>{
+  if(!inProbeSandbox(t))return;
+  assert.equal(homedir(),process.env.USERPROFILE);
+  // Match the command's native realpath; realpathSync can preserve Windows short names.
+  const cwd=tmpdir();
+  const profile=await fs.realpath(homedir()),directory=await fs.realpath(cwd);
+  assert.notEqual(profile,directory);
+  assert.equal(lstatSync(profile).dev,lstatSync(directory).dev);
+  const links=t.mock.method(fs,'link'),removals=t.mock.method(fs,'unlink');
+  const lstat=fs.lstat;
+  let otherVolume=false;
+  const volumes=t.mock.method(fs,'lstat',async(path:PathLike,options?:StatOptions)=>{
+    const info=await lstat(path,options);
+    if(otherVolume&&String(path)===directory)info.dev=typeof info.dev==='bigint'?info.dev+1n:info.dev+1;
+    return info;
+  });
+  syncBuiltinESMExports();
+  try {
+    await preflightVideoOutput(cwd,directory);
+    assert.equal(links.mock.callCount(),1);
+    const [source,target]=links.mock.calls[0].arguments.map(String);
+    assert.ok(source.startsWith(profile+sep)&&target.startsWith(profile+sep));
+    assert.notEqual(dirname(source),profile);
+    assert.equal(dirname(target),dirname(source));
+    assert.deepEqual(readdirSync(profile),[]);
+    assert.deepEqual(readdirSync(directory),[]);
+
+    // A matching drive letter alone does not establish a common volume.
+    otherVolume=true;
+    await assert.rejects(preflightVideoOutput(cwd,directory));
+    assert.equal(links.mock.callCount(),1);
+    otherVolume=false;
+    links.mock.mockImplementation(async()=>{throw Object.assign(new Error('unsupported'),{code:'EOPNOTSUPP'});});
+    await assert.rejects(preflightVideoOutput(cwd,directory));
+    assert.equal(links.mock.callCount(),2);
+    // A workspace writer could substitute a different file after any identity check.
+    assert.ok(removals.mock.callCount()>0);
+    for(const call of removals.mock.calls)assert.ok(String(call.arguments[0]).startsWith(profile+sep));
+    assert.deepEqual(readdirSync(profile),[]);
+    assert.deepEqual(readdirSync(directory),[]);
+  } finally {
+    volumes.mock.restore();
+    removals.mock.restore();
+    links.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('[R32] failed video delivery reports both HTTP failure and incomplete cleanup without leaking paths',{skip:process.platform==='win32'},async t=>{
+  let submitted=false;
+  const h=harness(t,()=>{
+    if(!submitted){submitted=true;return Response.json({data:[{url:media,format:'mp4',request_id:'render-503'}]});}
+    const [stage]=h.files();
+    writeFileSync(join(h.cwd,stage,'private-marker'),'keep');
+    return new Response(`private-error ${key}`,{status:503});
+  });
+  await h.run(generate);
+  assert.deepEqual(h.requests.map(r=>r.method),['POST','GET']);
+  const message=h.notices.map(n=>n.message).join(' ');
+  assert.match(message,/HTTP 503/);
+  assert.match(message,/render-503/);
+  assert.match(message,/charg|bill/i);
+  assert.match(message,/do not resubmit/i);
+  assert.match(message,/operator|provider/i);
+  assert.doesNotMatch(message,/new filename|omniroute-video poll/i);
+  assert.match(message,/cleanup|temporary|staging/i);
+  assert.ok(!message.includes(h.cwd));
+  assert.doesNotMatch(message,/\.omniroute-|private-marker|private-error|fixture-effective|private-prompt|https:|saved/i);
+  assert.ok(!h.files().includes('clip.mp4'));
+});
+
+test('existing video outputs prevent a paid generation request',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  writeFileSync(join(h.cwd,'clip.mp4'),'keep');
+  await h.run(generate);
+  assert.deepEqual(h.requests,[]);
+  assert.equal(h.clip().toString(),'keep');
+  assert.match(h.notices[0].message,/exists|unused|new filename/i);
+});
+
+test('a destination created during confirmation prevents a paid generation request',async t=>{
+  const h=paidCommand(t,generate);
+  h.ctx.ui.confirm=async()=>{
+    writeFileSync(join(h.cwd,'clip.mp4'),'keep');
+    return true;
+  };
+  await h.run(generate);
+  assert.deepEqual(h.requests,[]);
+  assert.equal(h.clip().toString(),'keep');
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.match(h.notices[0].message,/exists|unused|new filename/i);
+  await h.assertTransitionsBlocked(false);
+});
+
+test('a writable nonsticky ancestor of a private output directory prevents paid generation',{skip:process.platform==='win32'},async t=>{
+  for(const mode of [0o770,0o707]){
+    const h=paidCommand(t,generate);
+    const shared=join(h.cwd,'shared');
+    mkdirSync(shared);
+    chmodSync(shared,mode);
+    h.ctx.cwd=join(shared,'private');
+    mkdirSync(h.ctx.cwd,{mode:0o700});
+    h.ctx.ui.confirm=async()=>true;
+    await h.run(generate);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),['shared']);
+    assert.deepEqual(readdirSync(shared),['private']);
+    assert.deepEqual(readdirSync(h.ctx.cwd),[]);
+    assert.notEqual(h.notices[0].type,'info');
+  }
+});
+
+test('a dangling output symlink also prevents a paid request',{skip:process.platform==='win32'},async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  const path=join(h.cwd,'clip.mp4');
+  symlinkSync('missing',path);
+  await h.run(generate);
+  assert.deepEqual(h.requests,[]);
+  assert.equal(readlinkSync(path),'missing');
+  assert.deepEqual(h.files(),['clip.mp4']);
+});
+
+test('[PR19] exclusive publication protects a racing output and warns against resubmitting successful generation',async t=>{
+  for(const request_id of [undefined,'render_42-A',key,'private-prompt','sk-secret-id','../unsafe-id']){
+    const h=harness(t,()=>{
+      writeFileSync(join(h.cwd,'clip.mp4'),'keep',{flag:'wx'});
+      return Response.json({created:123,data:[{...item,request_id}]});
+    });
+    await h.run(generate);
+    assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`]]);
+    assert.equal(h.clip().toString(),'keep');
+    assert.deepEqual(h.files(),['clip.mp4']);
+    assert.equal(h.notices[0].type,'error');
+    const message=h.notices.map(n=>n.message).join(' ');
+    assert.match(message,/save|deliver|publish|writ/i);
+    assert.match(message,/charg|bill/i);
+    assert.match(message,/(?:do not|don't|avoid|never).*(?:resubmit|retry|generate again|repeat)/i);
+    assert.match(message,/operator|provider/i);
+    if(request_id==='render_42-A')assert.ok(message.includes(request_id));
+    assert.doesNotMatch(message,/(?:new|different|another|unused) file\s*name|omniroute-video poll|fixture-effective|private-prompt|sk-secret|unsafe-id|https:|base64/i);
+  }
+});
+
+test('[PR19] a completed Fal poll can recover a save collision with a new filename and no paid submission',async t=>{
+  const h=harness(t,()=>{
+    if(h.requests.length===1)writeFileSync(join(h.cwd,'clip.mp4'),'keep',{flag:'wx'});
+    return Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]});
+  });
+  const lookup=['GET',`${root}/v1/fal/jobs/${job}?result=true`];
+  await h.run(poll);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[lookup]);
+  assert.equal(h.notices[0].type,'error');
+  assert.match(h.notices[0].message,/(?:new|different|another|unused) file\s*name/i);
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.equal(h.clip().toString(),'keep');
+  await h.run(`poll ${job} recovered.mp4`);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[lookup,lookup]);
+  assert.equal(h.clip().toString(),'keep');
+  assert.deepEqual(h.clip('recovered.mp4'),video);
+  assert.deepEqual(h.files().sort(),['clip.mp4','recovered.mp4']);
+  assert.match(h.notices.at(-1)?.message??'',/recovered\.mp4/);
+});
+
+test('invalid model, endpoint, prompt, job and output paths fail before any paid request',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}));
+  for(const args of ['generate provider/model ../clip.mp4 private-prompt','generate provider/model clip.mp4',
+    'generate https://127.0.0.1/model clip.mp4 private-prompt','queue fal-ai/../bad private-prompt',
+    'queue fal-ai/clip','queue fal-ai/clip private-prompt\x00','poll ../bad clip.mp4',`poll ${job} /tmp/clip.mp4`,
+    `poll ${job} clip.mp4 private-prompt`]){
+    await h.run(args);
+    const notice=h.notices.pop()!;
+    assert.notEqual(notice.type,'info');
+    assert.doesNotMatch(notice.message,/private-prompt|https:|\/tmp\//);
+  }
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('missing or failing session credentials never fall back to an environment key or disclose the exception',async t=>{
+  for(const resolve of [async()=>undefined,async()=>'N/A',async()=>{throw new Error(`${key} ${prompt}`); }]){
+    const h=harness(t,()=>Response.json({}),resolve);
+    await h.run(queue);
+    assert.deepEqual(h.requests,[]);
+    assert.match(h.notices[0].message,/key|auth/i);
+    assert.doesNotMatch(h.notices[0].message,/fixture-effective|private-prompt/);
+  }
+});
+
+test('invalid receipts, mismatched jobs and upstream errors do not leak secrets or write bytes',async t=>{
+  const unsafe=`https://127.0.0.1:3840/private.mp4?token=${key}&input=${prompt}`;
+  for(const [args,serve] of [
+    [queue,()=>Response.json({status:'IN_QUEUE',request_id:'not-a-local-job'})],
+    [queue,()=>Response.json({status:'IN_QUEUE',id:key})],
+    ['queue fal-ai/clip private-prompt',()=>Response.json({status:'IN_QUEUE',id:'private-prompt'})],
+    [poll,()=>Response.json({id:'another-job',status:'COMPLETED',output:{video:item}})],
+    [generate,()=>Response.json({data:[{request_id:unsafe,status:'pending'}]})],
+    [generate,()=>Response.json({data:[{url:unsafe,format:'mp4'}]})],
+    [generate,()=>new Response(unsafe,{status:403})],
+    [queue,()=>{throw new Error(unsafe);}],
+  ] as const){
+    const h=harness(t,serve);
+    await h.run(args);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.notEqual(h.notices[0].type,'info');
+    assert.doesNotMatch(JSON.stringify(h.notices),/not-a-local-job|private-prompt|fixture-effective|https:|another-job|saved/i);
+  }
+});

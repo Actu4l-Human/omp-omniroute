@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readConfig, mapCatalog, fetchCatalog } from '../src/catalog.ts';
+import { readConfig, mapCatalog, fetchCatalog, isModelId, type OmniRouteModel } from '../src/catalog.ts';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const env = { OMNIROUTE_BASE_URL: 'https://router.example.com/v1/', OMNIROUTE_API_KEY: 'test-key' };
 const config = () => readConfig(env);
+function openAICompat({compat,id}:OmniRouteModel) {
+  assert.ok(compat && 'supportsReasoningEffort' in compat,id);
+  return compat;
+}
 const chat = (extra = {}) => ({ id: 'vendor/chat', context_length: 32000, max_output_tokens: 4096,
   capabilities: { reasoning: true, tool_calling: true, vision: true, effort_tiers: ['low', 'medium', 'high'] },
   input_modalities: ['text', 'image'], pricing: { input: 2, output: 8, cached: 0.5, cache_creation: 2.5 }, ...extra });
@@ -18,6 +22,23 @@ test('configuration normalizes the API root and keeps keys out of returned setti
   assert.throws(() => readConfig({...env, OMNIROUTE_REFRESH_MS: 'NaN'}), /REFRESH/);
   assert.equal(readConfig({...env, OMNIROUTE_BASE_URL: 'http://localhost:20128'}).baseUrl, 'http://localhost:20128/v1');
 });
+test('judgments, web search and video require independent opt-ins', () => {
+  const settings = (flags: Record<string, string>) => {
+    const { judgments, webSearch, video } = readConfig({ OMNIROUTE_BASE_URL: 'http://localhost:20128', ...flags });
+    return { judgments, webSearch, video };
+  };
+  assert.deepEqual(settings({}), { judgments: false, webSearch: false, video: false });
+  assert.deepEqual(settings({ OMNIROUTE_JUDGMENTS: 'true' }), { judgments: true, webSearch: false, video: false });
+  assert.deepEqual(settings({ OMNIROUTE_WEB_SEARCH: 'true' }), { judgments: false, webSearch: true, video: false });
+  assert.deepEqual(settings({ OMNIROUTE_VIDEO: 'true' }), { judgments: false, webSearch: false, video: true });
+});
+
+test('configuration rejects invalid tool opt-ins before activation', () => {
+  for (const name of ['OMNIROUTE_JUDGMENTS', 'OMNIROUTE_WEB_SEARCH', 'OMNIROUTE_VIDEO']) {
+    assert.throws(() => readConfig({ OMNIROUTE_BASE_URL: 'http://localhost:20128', [name]: 'yes' }), new RegExp(name));
+  }
+});
+
 test('maps gateway metadata to OMP, retaining original metadata separately', () => {
   const row = chat(); const {models, metadata} = mapCatalog({ data: [row] }, config());
   assert.deepEqual(models[0], { id: 'vendor/chat', name: 'vendor/chat', api: 'omniroute-chat', kind: 'chat',
@@ -46,6 +67,28 @@ test('C1 control characters are removed from names and reject IDs',()=>{
   const result=mapCatalog({data:[chat({id:'c1',name:'Read\u009bable'}),chat({id:'bad\u009bid'})]},config());
   assert.deepEqual(result.models.map(({id,name})=>[id,name]),[['c1','Readable']]);
   assert.equal(result.diagnostics.skippedByReason.invalid,1);
+});
+test('only nonblank bounded control-free IDs can identify models, without rewriting them',()=>{
+  const ids=[' ', '\u00a0', 'x\u007f', 'x\u009f', 'x\n', 'x'.repeat(513), 42, null, 'x'.repeat(512), 'a/b c'];
+  assert.deepEqual(ids.filter(isModelId),['x'.repeat(512),'a/b c']);
+  const {models}=mapCatalog({data:ids.map(id=>({id}))},config());
+  assert.deepEqual(models.map(m=>m.id),['x'.repeat(512),'a/b c']);
+});
+test('only unambiguous image-generation endpoints imply images; prompt-based edits remain usable',()=>{
+  const result=mapCatalog({data:[
+    {id:'generate',supported_endpoints:['images-generations'],capabilities:{tool_calling:false}},
+    {id:'mixed',supported_endpoints:['images-generations','chat']},
+    {id:'dual',supported_endpoints:['responses','images-generations']},
+    {id:'explicit',type:'chat',supported_endpoints:['images-generations']},
+    {id:'topaz/topaz-enhance',type:'image',input_modalities:['image']},
+    {id:'openrouter/krea/k3-edit',type:'image',input_modalities:['image','text']},
+  ]},config(),{},true);
+  assert.deepEqual(result.models.map(m=>[m.id,m.api,m.input]),[
+    ['generate','openai-images',['text']],['mixed','openai-completions',['text']],
+    ['dual','openai-responses',['text']],['explicit','openai-completions',['text']],
+    ['openrouter/krea/k3-edit','openai-images',['text','image']],
+  ]);
+  assert.deepEqual([...result.rejections],[['topaz/topaz-enhance',['unsupported-input']]]);
 });
 test('selects embedding and image transports and excludes unsupported types', () => {
   const {models} = mapCatalog({data:[chat({id:'embed',type:'embedding'}),chat({id:'image',type:'image'}),chat({id:'audio',type:'audio'})]},config());
@@ -79,17 +122,136 @@ test('uses native Messages for verified Claude routes without converting lookali
     ['anthropic/claude-opus-4.5','anthropic-messages','anthropic-budget-effort'],
     ['claude/claude-opus-5-5','openai-completions','effort'],['cc/claude-sonnet-5-5','openai-completions','effort'],
     ['claude/combo/work','openai-completions','effort'],
-    ['cc/claude-opus-5-5-high','openai-completions','effort'],
+    ['cc/claude-opus-5-5-high','openai-completions',undefined],
   ]);
+});
+test('fixed Claude aliases use gateway effort translation without a competing dial',()=>{
+  const rows={data:[
+    chat({id:'cc/claude-opus-5-5-high',owned_by:'claude',api_format:'responses'}),
+    chat({id:'anthropic/claude-sonnet-4.6-medium',owned_by:'anthropic'}),
+    chat({id:'kr/claude-opus-5-max',owned_by:'kiro'}),
+    chat({id:'openrouter/anthropic/claude-fable-5-xhigh',owned_by:'openrouter'}),
+    chat({id:'tabitoken/claude-opus-5-thinking-high',owned_by:'tabitoken'}),
+  ]};
+  for(const native of [true,false]) {
+    const {models}=mapCatalog(rows,config(),{'cc/claude-opus-5-5-high':{api:'anthropic-messages'}},native);
+    assert.deepEqual(models.map(m=>m.id),rows.data.map(r=>r.id));
+    for(const model of models) {
+      assert.equal(model.api,native?'openai-completions':'omniroute-chat');
+      assert.equal(model.thinking,undefined);
+      const compat=openAICompat(model);
+      assert.equal(compat.supportsReasoningEffort,false);
+      assert.equal(compat.reasoningDisableMode,'omit');
+      assert.equal(compat.omitReasoningEffort,true);
+    }
+  }
+});
+test('generated DeepSeek V4 selectors keep their fixed effort even with the base tiers advertised',()=>{
+  const capabilities={reasoning:true,effort_tiers:['none','low','high','max']};
+  for(const [prefix,owned_by] of [['ds','deepseek'],['deepseek','deepseek'],['opencode-go','opencode-go']]){
+    const base=`${prefix}/deepseek-v4-flash`;
+    const ids=[base,`${base}-none`,`${prefix}/deepseek-v4-pro-max`];
+    const data=ids.map(id=>chat({id,owned_by,capabilities}));
+    for(const native of [true,false]){
+      const {models}=mapCatalog({data},config(),{},native);
+      assert.deepEqual(models.map(m=>m.id),ids);
+      assert.deepEqual(models[0].thinking?.efforts,['low','high','max']);
+      assert.equal(openAICompat(models[0]).reasoningDisableMode,'none-effort');
+      for(const model of models.slice(1)){
+        assert.equal(model.thinking,undefined,model.id);
+        const compat=openAICompat(model);
+        assert.equal(compat.supportsReasoningEffort,false,model.id);
+        assert.equal(compat.supportsReasoningParams,false,model.id);
+        assert.equal(compat.omitReasoningEffort,true,model.id);
+        assert.equal(compat.reasoningDisableMode,'omit',model.id);
+      }
+    }
+  }
+});
+test('DeepSeek 4.1 generated selectors suppress competing effort only on verified native and Go routes',()=>{
+  for(const [base,owned_by] of [
+    ['ds/deepseek-flash','deepseek'],['deepseek/deepseek-flash','deepseek'],
+    ['opencode-go/deepseek-flash','opencode-go'],['opencode-go/deepseek-v4.1-flash','opencode-go'],
+  ]){
+    const efforts=['low','high','max'];
+    const tiers=owned_by==='deepseek'?['none',...efforts]:efforts;
+    const ids=[base,...tiers.map(tier=>`${base}-${tier}`)];
+    const data=ids.map(id=>chat({id,owned_by,capabilities:{reasoning:true,effort_tiers:tiers}}));
+    for(const native of [true,false]){
+      const {models}=mapCatalog({data},config(),{},native);
+      assert.deepEqual(models.map(m=>m.id),ids);
+      assert.deepEqual(models[0].thinking?.efforts,efforts,base);
+      for(const model of models.slice(1)){
+        assert.equal(model.thinking,undefined,model.id);
+        const compat=openAICompat(model);
+        assert.equal(compat.supportsReasoningEffort,false,model.id);
+        assert.equal(compat.supportsReasoningParams,false,model.id);
+        assert.equal(compat.omitReasoningEffort,true,model.id);
+        assert.equal(compat.reasoningDisableMode,'omit',model.id);
+      }
+    }
+  }
+});
+test('DeepSeek 4.1 literal, custom, foreign and unadvertised tier IDs keep their effort controls',()=>{
+  const capabilities={reasoning:true,effort_tiers:['low','high','max']};
+  const data=[
+    {id:'ds/deepseek-flash-high',owned_by:'deepseek',custom:true},
+    {id:'ds/deepseek-flash-low',owned_by:'combo'},
+    {id:'ds/deepseek-v4.1-flash-high',owned_by:'deepseek'},
+    {id:'opencode-go/deepseek-v4.1-flash-none',owned_by:'opencode-go'},
+    {id:'opencode-go/deepseek-flash-max',owned_by:'deepseek'},
+    {id:'opencode-zen/deepseek-flash-high',owned_by:'opencode-zen'},
+    {id:'cu/deepseek-v4.1-flash-high',owned_by:'cursor'},
+  ].map(row=>chat({...row,capabilities}));
+  const {models}=mapCatalog({data},config(),{},true);
+  assert.deepEqual(models.map(m=>m.id),data.map(row=>row.id));
+  for(const model of models)assert.deepEqual(model.thinking?.efforts,['low','high','max'],model.id);
+});
+test('literal and unrelated DeepSeek-like suffixes retain the advertised reasoning dial',()=>{
+  const capabilities={reasoning:true,effort_tiers:['none','low','high','max']};
+  const data=[
+    ['dva/deepseek-v4-flash-none','devin-cli-agentic'],['cu/deepseek-v4-pro-max','cursor'],
+    ['vendor/deepseek-v4-flash-none','vendor'],['ds/deepseek-v4-pro-max','combo'],
+    ['ds/not-deepseek-v4-pro-max','deepseek'],
+  ].map(([id,owned_by])=>chat({id,owned_by,capabilities}));
+  const {models}=mapCatalog({data},config(),{},true);
+  assert.deepEqual(models.map(m=>m.id),data.map(row=>row.id));
+  for(const model of models)assert.deepEqual(model.thinking?.efforts,['low','high','max'],model.id);
+});
+test('literal upstream tier IDs and unrelated suffixes retain explicit capabilities',()=>{
+  const rows={data:[
+    chat({id:'cu/claude-opus-5-5-high',owned_by:'cursor'}),
+    chat({id:'cu/claude-opus-5-thinking-high',owned_by:'cursor'}),
+    chat({id:'cursor-api/claude-opus-5-5-low'}),
+    chat({id:'dva/claude-opus-5-low',owned_by:'devin-cli-agentic'}),
+    chat({id:'agy/claude-sonnet-5-5-medium',owned_by:'antigravity'}),
+    chat({id:'other/claude-opus-5-5-high',owned_by:'devin-desktop'}),
+    chat({id:'vendor/chat-high'}),chat({id:'vendor/claude-lookalike-high'}),
+  ]};
+  const {models}=mapCatalog(rows,config(),{},true);
+  assert.deepEqual(models.map(m=>m.id),rows.data.map(r=>r.id));
+  for(const model of models)assert.deepEqual(model.thinking?.efforts,['low','medium','high']);
+});
+test('no-think aliases and native Claude rows without selectable tiers cannot trigger OMP inference',()=>{
+  const {models}=mapCatalog({data:[
+    chat({id:'no-think/cc/claude-opus-5-5',owned_by:'claude'}),
+    chat({id:'cc/claude-opus-5-5',owned_by:'claude',effort_tiers:['high'],capabilities:{reasoning:true,effort_tiers:[]}}),
+    chat({id:'anthropic/claude-sonnet-4.6',owned_by:'anthropic',capabilities:{reasoning:true}}),
+  ]},config(),{},true);
+  assert.deepEqual(models.map(m=>[m.api,m.reasoning,m.thinking]),[
+    ['openai-completions',false,undefined],['anthropic-messages',false,undefined],['anthropic-messages',false,undefined],
+  ]);
+  assert.equal(openAICompat(models[0]).supportsReasoningEffort,false);
 });
 test('none effort tier enables real thinking-off without becoming a selectable effort', () => {
   const caps=(effort_tiers:string[])=>({reasoning:true,tool_calling:true,effort_tiers});
   const {models}=mapCatalog({data:[chat({id:'a',capabilities:caps(['none','low','high'])}),chat({id:'b',capabilities:caps(['none'])})]},config());
   assert.deepEqual(models[0].thinking?.efforts,['low','high']);
-  assert.equal(models[0].compat?.reasoningDisableMode,'none-effort');
+  assert.equal(openAICompat(models[0]).reasoningDisableMode,'none-effort');
   assert.equal(models[1].thinking,undefined);
-  assert.equal(models[1].compat?.supportsReasoningEffort,false);
-  assert.equal('reasoningDisableMode' in models[1].compat!,false);
+  const compat=openAICompat(models[1]);
+  assert.equal(compat.supportsReasoningEffort,false);
+  assert.equal('reasoningDisableMode' in compat,false);
 });
 test('image count budget applies only to vision chat rows, override before environment', () => {
   const rows={data:[chat({id:'vision'}),chat({id:'text',input_modalities:['text'],capabilities:{reasoning:true,tool_calling:true,vision:false}}),chat({id:'img',type:'image'})]};
@@ -110,13 +272,195 @@ test('registers speech, transcription and rerank rows; ambiguous audio stays rej
   assert.deepEqual(result.diagnostics.fallbacks,{chat:{contextWindow:0,maxTokens:0},embedding:{contextWindow:0,maxTokens:0},image:{contextWindow:0,maxTokens:0}});
   for(const model of result.models){assert.deepEqual(model.input,['text']);assert.deepEqual(result.metadata.get(model.id)?.defaultsUsed,[]);}
 });
+const syncedAudio={id:'asr-node/whisper',object:'model',created:1,owned_by:'asr-node',permission:[],
+  root:'whisper',parent:null,type:'audio',supported_endpoints:['audio-transcriptions']};
+const syncedTranscript={...syncedAudio,subtype:'transcription'};
+const syncedSpeech={...syncedAudio,subtype:'speech'};
+test('[PR19] synced transcription-only nodes keep both raw cursor rows but publish only STT in either order',async()=>{
+  const {id}=syncedAudio;
+  const next={id:'vendor/next',type:'embedding'};
+  const local=readConfig({...env,OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+  for(const pair of [[syncedTranscript,syncedSpeech],[syncedSpeech,syncedTranscript]]){
+    // The gateway resumes after the first matching ID, replaying the second subtype.
+    const payload=await fetchCatalog(local,env.OMNIROUTE_API_KEY,async url=>Response.json(
+      new URL(String(url)).searchParams.get('after')===id
+        ?{data:[pair[1],next],has_more:false,last_id:next.id}
+        :{data:pair,has_more:true,last_id:id}));
+    assert.deepEqual(payload.data,[...pair,next]);
+    const result=mapCatalog(payload,local);
+    assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api]),[
+      [id,'stt','openai-transcriptions'],[next.id,'embedding','openai-embeddings'],
+    ]);
+    assert.deepEqual(result.metadata.get(id)?.raw,syncedTranscript);
+    assert.ok(!result.speechTwins?.has(id));
+    assert.equal(result.skipped,1);
+  }
+});
+test('[PR19] only explicit speech route overrides can bypass a transcription-only endpoint',()=>{
+  const {id}=syncedAudio;
+  const data=[syncedTranscript,syncedSpeech];
+  const narrowed=mapCatalog({data},config(),{[id]:{speech_formats:['wav']}});
+  assert.deepEqual(narrowed.models.map(m=>[m.kind,m.api]),[['stt','openai-transcriptions']]);
+  for(const route of [{api:'openai-speech'},{type:'audio',subtype:'speech'}] as const){
+    const result=mapCatalog({data},config(),{[id]:route});
+    assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api]),[[id,'tts','openai-speech']]);
+  }
+});
+test('[PR19] explicit speech, duplex and legacy audio endpoints retain genuine speech twins',()=>{
+  for(const supported_endpoints of [['audio-speech'],['audio-transcriptions','audio-speech'],['audio']]){
+    const speech={...syncedSpeech,supported_endpoints};
+    for(const data of [[syncedTranscript,speech],[speech,syncedTranscript]]){
+      const result=mapCatalog({data},config());
+      assert.deepEqual(result.models.map(m=>m.kind).sort(),['stt','tts']);
+      assert.deepEqual(result.speechTwins?.get(speech.id)?.raw,speech);
+      assert.deepEqual(result.metadata.get(speech.id)?.raw,syncedTranscript);
+    }
+  }
+});
+test('only complementary audio listings may share a gateway ID, without changing provider or wire ID',()=>{
+  const id='vendor/duplex';
+  const speech={id,type:'audio',subtype:'speech',provider:'openai',speech_formats:['wav'],pricing:{input:2,output:3}};
+  const transcription={id,type:'audio',subtype:'transcription',provider:'google',pricing:{input:4,output:5}};
+  for(const pair of [[speech,transcription],[transcription,speech]]){
+    const result=mapCatalog({data:[...pair,...pair,chat({id}),{id,type:'image'}]},config());
+    assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api,m.cost.input,m.speechFormats]).sort(),[
+      [id,'stt','openai-transcriptions',4,undefined],[id,'tts','openai-speech',2,['wav']],
+    ]);
+    for(const model of result.models)assert.ok(!('provider' in model)||model.provider==='omniroute');
+    assert.equal(result.skipped,4);
+    assert.equal(result.diagnostics.skippedByReason.duplicate,4);
+    assert.deepEqual(result.rejections.get(id),['duplicate']);
+  }
+  const chatFirst=mapCatalog({data:[chat({id}),speech,transcription]},config());
+  assert.deepEqual(chatFirst.models.map(m=>[m.id,m.kind]),[[id,'chat']]);
+  assert.equal(chatFirst.diagnostics.skippedByReason.duplicate,2);
+});
+test('[R22] Polly engines expose MP3, PCM and Opus, never a WAV container; only uc/jade is fixed to MP3',()=>{
+  const speech={type:'audio',subtype:'speech',speech_formats:['wav','aac','flac']};
+  const polly=['standard','neural','long-form','generative'].map(engine=>`aws-polly/${engine}`);
+  const data=[
+    ...polly.map(id=>({...speech,id,owned_by:'aws-polly'})),
+    {...speech,id:'uc/jade',owned_by:'uc'},
+    {...speech,id:'uc/jade-preview',owned_by:'uc'},
+    {...speech,id:'aws-polly/neural-preview',owned_by:'aws-polly'},
+    {...speech,id:'other/jade',owned_by:'other'},
+    {...speech,id:'other/neural',owned_by:'other'},
+  ];
+  const formats=new Map(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]));
+  for(const id of polly)assert.deepEqual(formats.get(id)?.toSorted(),['mp3','opus','pcm'],id);
+  assert.deepEqual(formats.get('uc/jade'),['mp3']);
+  for(const id of ['uc/jade-preview','aws-polly/neural-preview','other/jade','other/neural']){
+    assert.deepEqual(formats.get(id),speech.speech_formats,id);
+  }
+});
+test('[R22] registered Google and Vertex speech use WAV or PCM even outside the built-in Gemini list',()=>{
+  const custom={type:'audio',subtype:'speech',custom:true,root:'studio-voice',api_format:'audio-speech',
+    supported_endpoints:['audio-speech'],speech_formats:['mp3']};
+  const data=[
+    {...custom,id:'google/studio-voice',owned_by:'google'},
+    {...custom,id:'vertex/studio-voice',owned_by:'vertex'},
+    {...custom,id:'google/foreign',owned_by:'other',root:'foreign'},
+    {...custom,id:'other/studio-voice',owned_by:'vertex'},
+    {...custom,id:'vertex/unregistered',owned_by:'vertex',root:'unregistered',custom:false},
+  ];
+  assert.deepEqual(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]),[
+    ['google/studio-voice',['wav','pcm']],['vertex/studio-voice',['wav','pcm']],
+    ['google/foreign',['mp3']],['other/studio-voice',['mp3']],['vertex/unregistered',['mp3']],
+  ]);
+});
+test('[R22] reviewed overrides can narrow speech codecs but cannot enable a mislabeled container',()=>{
+  const speech={type:'audio',subtype:'speech'};
+  const custom={...speech,custom:true,root:'studio',api_format:'audio-speech',supported_endpoints:['audio-speech']};
+  const data=[
+    {...speech,id:'aws-polly/neural',owned_by:'aws-polly'},
+    {...speech,id:'uc/jade',owned_by:'uc'},
+    {...custom,id:'google/studio',owned_by:'google'},
+    {...custom,id:'vertex/studio',owned_by:'vertex'},
+    {...speech,id:'google/gemini-2.5-flash-preview-tts',owned_by:'google'},
+  ];
+  const {models}=mapCatalog({data},config(),{
+    'aws-polly/neural':{speech_formats:['wav','pcm','flac']},
+    'uc/jade':{speech_formats:['wav']},
+    'google/studio':{speech_formats:['mp3','wav']},
+    'vertex/studio':{speech_formats:['mp3','pcm']},
+    'google/gemini-2.5-flash-preview-tts':{speech_formats:['mp3','wav']},
+  });
+  assert.deepEqual(models.map(m=>[m.id,m.speechFormats]),[
+    ['aws-polly/neural',['pcm']],['uc/jade',['mp3']],['google/studio',['wav']],['vertex/studio',['pcm']],
+    ['google/gemini-2.5-flash-preview-tts',['wav']],
+  ]);
+});
+test('Gemini and Vertex speech allow narrowing to WAV or PCM while MiniMax stays MP3-only',()=>{
+  const speech={type:'audio',subtype:'speech'} as const;
+  const gemini=['gemini-2.5-flash-preview-tts','gemini-2.5-pro-preview-tts','gemini-3.1-flash-tts-preview',
+    'gemini-3.8-flash-tts','gemini-3.8-flash-lite-tts'];
+  const ids=['google','vertex'].flatMap(provider=>gemini.map(model=>`${provider}/${model}`));
+  const minimax='minimax/speech-2.8-hd';
+  const data=[...ids,minimax,'other/gemini-2.5-flash-preview-tts','other/speech-2.8-hd','google/custom','minimax/custom']
+    .map(id=>({id,...speech}));
+  assert.deepEqual(mapCatalog({data},config()).models.map(m=>m.speechFormats),[
+    ...ids.map(()=>['wav','pcm']),['mp3'],undefined,undefined,undefined,undefined,
+  ]);
+  const overrides={
+    'google/gemini-2.5-flash-preview-tts':{...speech,speech_formats:['pcm']},
+    'vertex/gemini-3.8-flash-tts':{...speech,speech_formats:['wav']},
+    [minimax]:{...speech,speech_formats:['flac']},
+  } satisfies Parameters<typeof mapCatalog>[2];
+  const reviewed=mapCatalog({data},config(),overrides);
+  for(const [id,override] of Object.entries(overrides)){
+    assert.deepEqual(reviewed.models.find(m=>m.id===id)?.speechFormats,id===minimax?['mp3']:override.speech_formats,id);
+  }
+});
+test('Hyperbolic Melo and registered MiniMax speech stay MP3-only despite incompatible overrides',()=>{
+  const speech={type:'audio',subtype:'speech',speech_formats:['wav','mp3']};
+  const custom={...speech,custom:true,api_format:'audio-speech',supported_endpoints:['audio-speech']};
+  const hyperbolic='hyperbolic/melo-tts',minimax='minimax/speech-studio';
+  const data=[
+    {...speech,id:hyperbolic,owned_by:'hyperbolic'},
+    {...custom,id:'hyperbolic/studio',owned_by:'hyperbolic'},
+    {...custom,id:minimax,owned_by:'minimax'},
+    {...speech,id:'minimax/unregistered',owned_by:'minimax',speech_formats:['wav']},
+    {...speech,id:'other/melo-tts',owned_by:'other',speech_formats:['wav']},
+    {...custom,id:'minimax/foreign',owned_by:'other',speech_formats:['wav']},
+    {...custom,id:'other/speech-studio',owned_by:'minimax',speech_formats:['pcm']},
+    {...custom,id:'minimax/asr',owned_by:'minimax',subtype:'transcription'},
+  ];
+  assert.deepEqual(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]),[
+    [hyperbolic,['mp3']],['hyperbolic/studio',['mp3']],[minimax,['mp3']],
+    ['minimax/unregistered',['wav']],['other/melo-tts',['wav']],
+    ['minimax/foreign',['wav']],['other/speech-studio',['pcm']],['minimax/asr',undefined],
+  ]);
+  const reviewed=mapCatalog({data},config(),{
+    [hyperbolic]:{speech_formats:['flac']},[minimax]:{speech_formats:['pcm','wav']},
+  });
+  assert.deepEqual(reviewed.models.find(m=>m.id===hyperbolic)?.speechFormats,['mp3']);
+  assert.deepEqual(reviewed.models.find(m=>m.id===minimax)?.speechFormats,['mp3']);
+});
+test('speech formats are model-specific and Phonon cannot return FLAC',()=>{
+  const speech={type:'audio',subtype:'speech'} as const;
+  const rows={data:[
+    {id:'ollama-local/phonon',...speech},{id:'gtts/default',...speech},
+    {id:'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus',...speech},
+    {id:'other/qwen-audio-3.0-tts-plus',...speech,speech_formats:['wav']},
+    {id:'other/phonon',...speech},{id:'custom',...speech,speech_formats:['wav','unsupported','pcm','wav']},
+    {id:'stt',type:'audio',subtype:'transcription',speech_formats:['wav']},
+  ]};
+  assert.deepEqual(mapCatalog(rows,config()).models.map(m=>[m.id,m.speechFormats]),[
+    ['ollama-local/phonon',['wav','pcm']],['gtts/default',['mp3']],
+    ['qwen-cloud-token-plan/qwen-audio-3.0-tts-plus',['mp3']],['other/qwen-audio-3.0-tts-plus',['wav']],
+    ['other/phonon',undefined],
+    ['custom',['wav','pcm']],['stt',undefined],
+  ]);
+  const {models}=mapCatalog(rows,config(),{'ollama-local/phonon':{...speech,speech_formats:['flac']}});
+  assert.deepEqual(models[0].speechFormats,['wav','pcm']);
+});
 test('preserves explicit empty effort tiers and false capabilities', () => {
   const {models,metadata} = mapCatalog({data:[chat({capabilities:{reasoning:true,tool_calling:false,vision:false,effort_tiers:[]}, input_modalities:['text']})]},config());
   assert.equal(models.length,0);
   const opts = readConfig({...env,OMNIROUTE_REQUIRE_TOOLS:'false'});
   const result = mapCatalog({data:[chat({capabilities:{reasoning:true,tool_calling:false,vision:false,effort_tiers:[]},input_modalities:['text']})]},opts);
   assert.equal(result.models[0].thinking,undefined);
-  assert.equal(result.models[0].compat?.supportsReasoningEffort,false);
+  assert.equal(openAICompat(result.models[0]).supportsReasoningEffort,false);
   assert.equal(result.metadata.get('vendor/chat')?.tools,false);
   assert.equal(result.models[0].supportsTools,false);
   assert.deepEqual(result.models[0].input,['text']);
@@ -124,6 +468,98 @@ test('preserves explicit empty effort tiers and false capabilities', () => {
 test('converts per-token strings only when numeric per-million fields are absent', () => {
   const {models} = mapCatalog({data:[chat({pricing:{input:0,output:4,prompt:'0.000002',completion:'0.000099',input_cache_read:'0.0000005',input_cache_write:'0.000003'}})]},config());
   assert.deepEqual(models[0].cost,{input:0,output:4,cacheRead:0.5,cacheWrite:3});
+});
+test('missing cache prices follow the effective input rate on each side of the long-context threshold',()=>{
+  const row=chat({pricing:{input:2,output:8,long_context:{threshold:200000,input:4}}});
+  for(const input of [2,3]){
+    const overrides=input===2?undefined:{'vendor/chat':{pricing:{input:3}}};
+    const {models,metadata}=mapCatalog({data:[row]},config(),overrides);
+    const expected={input,output:8,cacheRead:input,cacheWrite:input,longContext:{
+      inputThreshold:200000,inputThresholdInclusive:false,input:4,output:8,cacheRead:4,cacheWrite:4,
+    }};
+    assert.deepEqual(models[0].cost,expected);
+    const details=metadata.get(row.id)!;
+    assert.deepEqual(details.cost,expected);
+    assert.deepEqual(details.missingPriceFields,['cacheRead','cacheWrite']);
+    assert.deepEqual(details.raw,row);
+  }
+});
+test('explicit tier cache rates beat flat rates and explicit zero is never a missing price',()=>{
+  const pricing={input:2,output:8,long_context:{threshold:200000,input:4}};
+  const data=[
+    chat({id:'read',pricing:{...pricing,cached:0}}),
+    chat({id:'write',pricing:{...pricing,cache_creation:0}}),
+    chat({id:'tier',pricing:{...pricing,cached:1,cache_creation:3,long_context:{...pricing.long_context,cached:0,cache_creation:0}}}),
+    chat({id:'override',pricing:{...pricing,long_context:{...pricing.long_context,cache_creation:5}}}),
+  ];
+  const {models,metadata}=mapCatalog({data},config(),{override:{pricing:{cached:0,cache_creation:0}}});
+  assert.deepEqual(models.map(({id,cost})=>[id,cost.cacheRead,cost.cacheWrite,cost.longContext?.cacheRead,
+    cost.longContext?.cacheWrite,metadata.get(id)?.missingPriceFields]),[
+    ['read',0,2,0,4,['cacheWrite']],['write',2,0,4,0,['cacheRead']],
+    ['tier',1,3,0,0,[]],['override',0,0,0,5,[]],
+  ]);
+});
+test('maps an inclusive long-context tier and inherits omitted rates after flat overrides',()=>{
+  const row=chat({pricing:{...chat().pricing,long_context:{threshold:20000,inclusive:true,input:4,cached:0}}});
+  const {models,metadata}=mapCatalog({data:[row]},config(),{'vendor/chat':{pricing:{output:7}}});
+  const expected={input:2,output:7,cacheRead:0.5,cacheWrite:2.5,longContext:{
+    inputThreshold:20000,inputThresholdInclusive:true,input:4,output:7,cacheRead:0,cacheWrite:2.5,
+  }};
+  assert.deepEqual(models[0].cost,expected);
+  assert.deepEqual(metadata.get(row.id)?.cost,expected);
+  assert.deepEqual(metadata.get(row.id)?.raw,row);
+});
+test('exclusive long-context pricing keeps the exact threshold and inherits converted per-token rates',()=>{
+  for(const inclusive of [undefined,false]){
+    const pricing={prompt:'0.000002',completion:'0.000008',input_cache_read:'0.0000005',
+      long_context:{threshold:10000,inclusive,output:12,cache_creation:3}};
+    const {models,metadata}=mapCatalog({data:[chat({pricing})]},config());
+    assert.deepEqual(models[0].cost.longContext,{
+      inputThreshold:10000,inputThresholdInclusive:false,input:2,output:12,cacheRead:0.5,cacheWrite:3,
+    });
+    assert.deepEqual(metadata.get('vendor/chat')?.missingPriceFields,['cacheWrite']);
+  }
+});
+test('malformed long-context tiers leave the valid flat price intact',()=>{
+  const badThresholds=[undefined,null,'10000',true,0,-1,NaN,Infinity];
+  const tiers=[...badThresholds.map(threshold=>({threshold,input:4})),{threshold:1,inclusive:'true',input:4},
+    {threshold:1,input:4,cached:-1},{threshold:1,input:Infinity},null,[]];
+  for(const long_context of tiers){
+    const {models}=mapCatalog({data:[chat({pricing:{...chat().pricing,long_context}})]},config());
+    assert.deepEqual(models[0].cost,{input:2,output:8,cacheRead:0.5,cacheWrite:2.5});
+  }
+});
+test('a tier cannot turn unknown or variable pricing into an estimate',()=>{
+  const pricing={...chat().pricing,long_context:{threshold:10000,input:4,output:12}};
+  const {models,metadata}=mapCatalog({data:[
+    chat({id:'unknown',pricing:{long_context:pricing.long_context}}),chat({id:'auto/route',pricing}),
+    chat({id:'local',pricing}),
+  ]},config(),{local:{pricingStatus:'unknown'}});
+  assert.deepEqual(models.map(m=>metadata.get(m.id)?.pricingStatus),['unknown','variable','unknown']);
+  for(const model of models)assert.deepEqual(model.cost,{input:0,output:0,cacheRead:0,cacheWrite:0});
+});
+test('credit-metered owners never acquire token estimates, even from overrides or long-context rates',()=>{
+  const pricing={...chat().pricing,long_context:{threshold:10000,input:4,output:12}};
+  const rows=[chat({id:'primary',owned_by:'kiro',pricing}),chat({id:'alias',owned_by:'kr',pricing}),
+    chat({id:'normalized',owned_by:' KiRo ',pricing:undefined})];
+  const {models,metadata}=mapCatalog({data:rows},config(),{alias:{pricingStatus:'estimated',pricing:{input:5,output:10}}});
+  for(const row of rows){
+    const model=models.find(m=>m.id===row.id)!;
+    assert.match(model.name,/price unknown.*credit-metered/);
+    assert.deepEqual(model.cost,{input:0,output:0,cacheRead:0,cacheWrite:0});
+    const details=metadata.get(row.id)!;
+    assert.equal(details.pricingStatus,'unknown');
+    assert.equal(details.creditMetered,true);
+    assert.deepEqual(details.cost,model.cost);
+    assert.deepEqual(details.raw,row);
+  }
+});
+test('a kiro-like ID alone does not relabel an explicitly free token-priced row',()=>{
+  const row=chat({id:'kiro/free',owned_by:'other',pricing:{input:0,output:0,cached:0,cache_creation:0}});
+  const {models,metadata}=mapCatalog({data:[row]},config());
+  assert.equal(models[0].name,'kiro/free');
+  assert.equal(metadata.get(row.id)?.pricingStatus,'estimated');
+  assert.ok(!metadata.get(row.id)?.creditMetered);
 });
 test('labels unknown and variable prices without claiming zero is free', () => {
   const result = mapCatalog({data:[chat({id:'unknown',pricing:undefined}),chat({id:'auto/fast',owned_by:'combo'}),chat({id:'free',pricing:{input:0,output:0,cached:0,cache_creation:0}})]},config());
@@ -137,6 +573,19 @@ test('applies comma-separated glob include/exclude filters without changing IDs'
   const opts=readConfig({...env,OMNIROUTE_INCLUDE:'vendor/*,auto/*',OMNIROUTE_EXCLUDE:'*/blocked'});
   const {models}=mapCatalog({data:[chat(),chat({id:'vendor/blocked'}),chat({id:'other/x'})]},opts);
   assert.deepEqual(models.map(x=>x.id),['vendor/chat']);
+});
+test('discovery accepts a genuinely empty catalog and accounts for every locally filtered row',async()=>{
+  const opts=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128',OMNIROUTE_EXCLUDE:'vendor/hidden'});
+  const discover=async(data:unknown[])=>mapCatalog(await fetchCatalog(opts,'fixture-key',
+    async()=>Response.json({object:'list',data,has_more:false})),opts);
+  const empty=await discover([]);
+  assert.deepEqual(empty.models,[]);
+  assert.equal(empty.skipped,0);
+  assert.equal(empty.metadata.size,0);
+  const filtered=await discover([chat({id:'vendor/hidden'}),chat({id:'vendor/no-tools',capabilities:{tool_calling:false}})]);
+  assert.deepEqual(filtered.models,[]);
+  assert.equal(filtered.metadata.size,0);
+  assert.deepEqual([...filtered.rejections],[['vendor/hidden',['exclude']],['vendor/no-tools',['tools-required']]]);
 });
 test('rejects malformed catalog envelopes, skips malformed and duplicate rows', () => {
   assert.throws(()=>mapCatalog({items:[]},config()),/data array/);
@@ -198,6 +647,27 @@ test('keeps unique reasons per ID without treating previously rejected rows as a
     invalid:0,duplicate:1,include:0,exclude:0,'unsupported-type':1,'tools-required':2,'unsupported-input':0,
   });
 });
+test('input and total ceilings bound context, preserving independent limits for inspection',()=>{
+  const result=mapCatalog({data:[
+    chat({id:'bounded',context_length:32000,max_input_tokens:10000,max_output_tokens:16000}),
+    chat({id:'shorter-total',context_length:8000,max_input_tokens:12000}),
+    {id:'input-only',type:'embedding',max_input_tokens:24000,max_output_tokens:1},
+    chat({id:'override',max_input_tokens:9000}),
+    chat({id:'malformed',max_input_tokens:1.5}),
+  ]},config(),{override:{max_input_tokens:12000}});
+  assert.deepEqual(result.models.map(m=>[m.id,m.contextWindow,m.maxTokens]),[
+    ['bounded',10000,10000],['shorter-total',8000,4096],['input-only',24000,1],
+    ['override',12000,4096],['malformed',32000,4096],
+  ]);
+  assert.deepEqual(result.metadata.get('bounded')?.limits,{
+    contextLength:32000,maxInputTokens:10000,maxOutputTokens:16000,contextWindow:10000,maxTokens:10000,
+  });
+  assert.equal(result.metadata.get('override')?.limits?.maxInputTokens,12000);
+  assert.equal(result.metadata.get('override')?.raw.max_input_tokens,9000);
+  assert.equal(result.metadata.get('malformed')?.limits?.maxInputTokens,undefined);
+  assert.deepEqual(result.metadata.get('input-only')?.defaultsUsed,[]);
+  assert.equal(result.diagnostics.fallbacks.embedding.contextWindow,0);
+});
 test('counts actual default limits by mapped kind, not explicit values or clamping',()=>{
   const result=mapCatalog({data:[
     {id:'chat-default'},
@@ -229,12 +699,22 @@ test('counts actual default limits by mapped kind, not explicit values or clampi
 test('authenticated discovery forbids redirects and bounds request time',async()=>{
   let called=false;
   const payload=await fetchCatalog(config(),'safe-key',async(url,init)=>{
-    called=true;assert.equal(url,'https://router.example.com/v1/models');
+    called=true;assert.equal(url,'https://router.example.com/v1/models?limit=500');
     assert.equal(new Headers(init?.headers).get('authorization'),'Bearer safe-key');
     assert.equal(init?.redirect,'error');assert.ok(init?.signal);
     return new Response(JSON.stringify({data:[chat()]}));
   });
   assert.ok(called);assert.equal(payload.data.length,1);
+});
+test('only a last-good or stale catalog response header signals cached discovery',async()=>{
+  const local=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128'});
+  for(const state of ['last-good','stale','fresh']) {
+    const data=[{id:'m'}];
+    const result=await fetchCatalog(local,'fixture',async()=>Response.json({data,lastGood:true},{
+      headers:{'X-OmniRoute-Catalog':state},
+    }));
+    assert.deepEqual(result,state==='fresh'?{data}:{data,lastGood:true});
+  }
 });
 test('missing key, HTTP errors, malformed JSON and oversized data fail without credential leakage',async()=>{
   await assert.rejects(()=>fetchCatalog(config(),undefined),/API_KEY/);

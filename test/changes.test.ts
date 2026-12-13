@@ -20,9 +20,39 @@ test('distinguishes unknown zero placeholders from explicitly zero prices',()=>{
   const b=catalog([row('a',{pricing:{input:0,output:0,cached:0,cache_creation:0}})]);
   assert.deepEqual(diffCatalog(a,b)?.changed[0]?.categories,['rates']);
 });
+test('tier rates, threshold, boundary and tier removal are rate changes',()=>{
+  const priced=(long_context?:object)=>catalog([row('a',{pricing:{input:1,output:2,long_context}})]);
+  const tier={threshold:1000,input:3};
+  const before=priced(tier);
+  for(const change of [{input:4},{output:5},{cached:1},{cache_creation:6},{threshold:999},{inclusive:true}]){
+    assert.deepEqual(diffCatalog(before,priced({...tier,...change}))?.changed[0]?.categories,['rates']);
+  }
+  assert.deepEqual(diffCatalog(before,priced())?.changed[0]?.categories,['rates']);
+  assert.equal(diffCatalog(before,priced({...tier,inclusive:false,output:2})),undefined);
+});
+test('cache price changes distinguish identical effective rates from newly confirmed flat prices',()=>{
+  const priced=(flat:object,tier:object)=>catalog([row('a',{pricing:{
+    input:2,output:8,...flat,long_context:{threshold:200000,input:4,...tier},
+  }})]);
+  const inferred=priced({},{});
+  assert.equal(diffCatalog(inferred,priced({},{cached:4,cache_creation:4})),undefined);
+  assert.deepEqual(diffCatalog(inferred,priced({},{cached:0}))?.changed[0]?.categories,['rates']);
+  assert.deepEqual(diffCatalog(inferred,priced({cached:2,cache_creation:2},{cached:4,cache_creation:4}))?.changed[0]?.categories,['rates']);
+});
+test('credit metering is distinct from unknown pricing but ignores changes to unusable token rates',()=>{
+  const unknown=catalog([row('a',{pricing:{}})]);
+  const credit=catalog([row('a',{owned_by:'kr',pricing:{}})]);
+  assert.deepEqual(diffCatalog(unknown,credit)?.changed[0]?.categories,['rates']);
+  const before=catalog([row('a',{owned_by:'kiro'})]);
+  const after=catalog([row('a',{owned_by:'kiro',pricing:{input:4,output:8,long_context:{threshold:10,input:6}}})]);
+  assert.equal(diffCatalog(before,after),undefined);
+});
 test('ignores ordering of semantic sets and reports meaningful capability changes',()=>{
   const a=catalog([row('a',{capabilities:{reasoning:true,effort_tiers:['low','high']}})]);
-  const b=structuredClone(a); b.models[0].thinking!.efforts!.reverse();
+  const b=structuredClone(a);
+  const {thinking}=b.models[0];
+  assert.ok(thinking);
+  thinking.efforts=[...thinking.efforts].reverse();
   assert.equal(diffCatalog(a,b),undefined);
   b.metadata.get('a')!.tools=false;
   assert.deepEqual(diffCatalog(a,b)?.changed[0]?.categories,['capabilities']);
@@ -31,6 +61,51 @@ test('a none effort tier appearing or disappearing is a capability change',()=>{
   const caps=(tiers:string[])=>({capabilities:{reasoning:true,effort_tiers:tiers}});
   const diff=diffCatalog(catalog([row('a',caps(['low','high']))]),catalog([row('a',caps(['none','low','high']))]));
   assert.deepEqual(diff?.changed[0]?.categories,['capabilities']);
+});
+test('changes to independent token ceilings are visible even when OMP limits stay clamped',()=>{
+  const limits={context_length:64000,max_input_tokens:8000,max_output_tokens:16000};
+  const before=catalog([row('a',limits)]);
+  for(const change of [{context_length:128000},{max_output_tokens:32000},{max_input_tokens:6000}]) {
+    const after=catalog([row('a',{...limits,...change})]);
+    assert.deepEqual(diffCatalog(before,after)?.changed[0]?.categories,['limits']);
+  }
+  const totalBound=(max_input_tokens:number)=>catalog([row('a',{context_length:4096,max_input_tokens})]);
+  assert.deepEqual(diffCatalog(totalBound(8192),totalBound(16384))?.changed[0]?.categories,['limits']);
+});
+test('[R28] only effective image-count budget changes appear as limits',()=>{
+  const data=[row('vision',{capabilities:{vision:true}}),row('text')];
+  const before=mapCatalog({data},{...config,imageCountBudget:20});
+  const overridden=mapCatalog({data},{...config,imageCountBudget:20},{vision:{image_count_budget:8}});
+  assert.deepEqual(diffCatalog(before,overridden)?.changed.map(({id,categories})=>[id,categories]),[['vision',['limits']]]);
+  assert.deepEqual(diffCatalog(before,catalog(data))?.changed.map(({id,categories})=>[id,categories]),[['vision',['limits']]]);
+  assert.equal(diffCatalog(overridden,mapCatalog({data},{...config,imageCountBudget:8})),undefined);
+});
+test('a speech-format restriction is a capability change independent of order',()=>{
+  const speech=(speech_formats:string[])=>catalog([row('a',{type:'audio',subtype:'speech',speech_formats})]);
+  const before=speech(['pcm','wav']);
+  assert.equal(diffCatalog(before,speech(['wav','pcm'])),undefined);
+  assert.deepEqual(diffCatalog(before,speech(['wav']))?.changed[0]?.categories,['capabilities']);
+});
+test('[R28] audio twin additions, removals and changes identify the kind and selector even with identical names',()=>{
+  const id='vendor/duplex';
+  for(const [voice,transcript] of [['Duplex','Duplex'],['Voice','Transcript']]){
+    const speech=row(id,{name:voice,type:'audio',subtype:'speech',speech_formats:['wav']});
+    const transcription=row(id,{name:transcript,type:'audio',subtype:'transcription',pricing:{input:3,output:4,cached:0}});
+    const tts={id,name:voice,kind:'tts',selector:'omniroute-speech/vendor/duplex'};
+    const stt={id,name:transcript,kind:'stt',selector:'omniroute/vendor/duplex'};
+    const both=catalog([speech,transcription]);
+    assert.equal(diffCatalog(both,catalog([transcription,speech])),undefined);
+    assert.deepEqual(diffCatalog(catalog([transcription]),both),{added:[tts],removed:[],changed:[]});
+    assert.deepEqual(diffCatalog(both,catalog([speech])),{added:[],removed:[stt],changed:[]});
+    assert.deepEqual(diffCatalog(both,catalog([transcription])),{added:[],removed:[tts],changed:[]});
+    const next=catalog([transcription,{...speech,speech_formats:['pcm']}]);
+    assert.deepEqual(diffCatalog(both,next),{added:[],removed:[],changed:[{...tts,categories:['capabilities']}]});
+    const solo=catalog([{...speech,speech_formats:['pcm']}]);
+    assert.deepEqual(diffCatalog(both,solo),{added:[],removed:[stt],changed:[{...tts,selector:'omniroute/vendor/duplex',categories:['capabilities']}]});
+    assert.deepEqual(diffCatalog(solo,both),{added:[stt],removed:[],changed:[{...tts,categories:['capabilities']}]});
+    const repriced=catalog([speech,{...transcription,pricing:{input:5,output:4,cached:0}}]);
+    assert.deepEqual(diffCatalog(both,repriced),{added:[],removed:[],changed:[{...stt,categories:['rates']}]});
+  }
 });
 test('local transport controls do not read as catalog changes',()=>{
   const rows=[row('a')];

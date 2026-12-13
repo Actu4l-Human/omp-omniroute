@@ -1,7 +1,8 @@
 import type { ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
-import type { Effort } from '@oh-my-pi/pi-ai';
-import {applyOverridesToRow,auditOverrides,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
-import {getGatewayJson,GatewayError} from './gateway.ts';
+import type { Effort, ModelCost } from '@oh-my-pi/pi-ai';
+import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
+import {GatewayError} from './gateway.ts';
+import {getCatalogPages} from './catalog-pages.ts';
 
 export const PROVIDER = 'omniroute';
 export interface Config {
@@ -13,6 +14,10 @@ export interface Config {
   variablePrice: string[];
   requireTools: boolean;
   reportedCost: boolean;
+  liveQuotaRefresh: boolean;
+  judgments: boolean;
+  webSearch: boolean;
+  video: boolean;
   inspectRequests: boolean;
   catalogAlerts: boolean;
   stickySessions: boolean;
@@ -23,21 +28,33 @@ export interface Config {
   imageCountBudget?: number;
 }
 export interface ModelMetadata {
+  kind: ModelKind;
   raw: Record<string, unknown>;
   appliedOverrides?: ModelOverride;
   tools: boolean | null;
   pricingStatus: 'estimated' | 'unknown' | 'variable';
+  creditMetered?: true;
+  cost: ModelCost;
   missingPriceFields: string[];
   defaultsUsed: string[];
+  limits?: {
+    contextLength?: number;
+    maxInputTokens?: number;
+    maxOutputTokens?: number;
+    contextWindow: number;
+    maxTokens: number;
+  };
 }
-// The current OMP runtime accepts supportsTools and imageCountBudget; its public extension type omits them.
-export type OmniRouteModel = ProviderModelConfig & {supportsTools?: boolean; imageCountBudget?: number};
+// The runtime accepts the full cost card and these capabilities beyond the public extension type.
+export type OmniRouteModel = ProviderModelConfig & {cost: ModelCost; supportsTools?: boolean; imageCountBudget?: number; speechFormats?: SpeechFormat[]};
 type ModelKind = 'chat' | 'embedding' | 'image' | 'tts' | 'stt' | 'rerank';
 const API_BY_KIND = {embedding: 'openai-embeddings', image: 'openai-images', tts: 'openai-speech', stt: 'openai-transcriptions', rerank: 'openrouter-rerank'} as const;
 export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' | 'unsupported-type' | 'tools-required' | 'unsupported-input';
 export interface Catalog {
   models: OmniRouteModel[];
   metadata: Map<string, ModelMetadata>;
+  /** For shared audio IDs, metadata holds transcription and this map holds speech. */
+  speechTwins?: Map<string, ModelMetadata>;
   skipped: number;
   rejections: Map<string, CatalogSkipReason[]>;
   diagnostics: {
@@ -81,6 +98,10 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     variablePrice: ['auto/*', 'combo/*', ...list(env.OMNIROUTE_VARIABLE_PRICE)],
     requireTools: booleanSetting('OMNIROUTE_REQUIRE_TOOLS', env.OMNIROUTE_REQUIRE_TOOLS, true),
     reportedCost: booleanSetting('OMNIROUTE_REPORTED_COST', env.OMNIROUTE_REPORTED_COST, false),
+    liveQuotaRefresh: booleanSetting('OMNIROUTE_LIVE_QUOTA_REFRESH', env.OMNIROUTE_LIVE_QUOTA_REFRESH, false),
+    judgments: booleanSetting('OMNIROUTE_JUDGMENTS', env.OMNIROUTE_JUDGMENTS, false),
+    webSearch: booleanSetting('OMNIROUTE_WEB_SEARCH', env.OMNIROUTE_WEB_SEARCH, false),
+    video: booleanSetting('OMNIROUTE_VIDEO', env.OMNIROUTE_VIDEO, false),
     inspectRequests: booleanSetting('OMNIROUTE_INSPECT_REQUESTS', env.OMNIROUTE_INSPECT_REQUESTS, true),
     catalogAlerts: booleanSetting('OMNIROUTE_CATALOG_ALERTS', env.OMNIROUTE_CATALOG_ALERTS, true),
     stickySessions: booleanSetting('OMNIROUTE_STICKY_SESSIONS', env.OMNIROUTE_STICKY_SESSIONS, false),
@@ -94,11 +115,14 @@ export function readConfig(env: Record<string, string | undefined>): Config {
 export function usesChatAdapter(config:Pick<Config,'reportedCost'|'inspectRequests'|'stickySessions'|'bypassCache'|'bypassMemory'|'noLog'>):boolean {
   return config.reportedCost || config.inspectRequests || config.stickySessions || config.bypassCache || config.bypassMemory || config.noLog;
 }
-function compileGlob(glob: string): RegExp {
+export function compileGlob(glob: string): RegExp {
   const pattern = glob.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
   return new RegExp(`^${pattern}$`);
 }
-function positiveInt(value: unknown): number | undefined {
+export function isModelId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 512 && value.trim() !== '' && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+}
+export function positiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 function nonnegative(value: unknown): number | undefined {
@@ -113,12 +137,116 @@ function price(pricing: Record<string, unknown>, perMillion: string, perToken: s
   const converted = fallback === undefined ? undefined : fallback * 1e6;
   return converted !== undefined && Number.isFinite(converted) ? converted : undefined;
 }
-function chatApi(id:string,row:Record<string,unknown>,override:ModelOverride|undefined,config:Config,nativeChat:boolean) {
+function applyLongContext(cost: ModelCost, value: unknown, flatRead: number | undefined, flatWrite: number | undefined): void {
+  const tier = record(value);
+  if (!tier) return;
+  const {threshold, inclusive = false} = tier;
+  if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold <= 0 || typeof inclusive !== 'boolean') return;
+  // OMP replaces the full rate card at the boundary; OmniRoute only replaces specified legs.
+  const input = tier.input === undefined ? cost.input : nonnegative(tier.input);
+  const output = tier.output === undefined ? cost.output : nonnegative(tier.output);
+  // Only an explicit flat cache rate carries over; otherwise use the tier's input price.
+  const cacheRead = tier.cached === undefined ? flatRead ?? input : nonnegative(tier.cached);
+  const cacheWrite = tier.cache_creation === undefined ? flatWrite ?? input : nonnegative(tier.cache_creation);
+  if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) return;
+  cost.longContext = {inputThreshold:threshold, inputThresholdInclusive:inclusive, input, output, cacheRead, cacheWrite};
+}
+// Exact MP3-only routes from OmniRoute's audio registry, including the Qwen routing alias.
+const mp3OnlySpeech: Record<string,true> = {
+  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true, 'hyperbolic/melo-tts':true, 'minimax/speech-2.8-hd':true,
+  'uc/jade':true,
+  'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus':true, 'qct/qwen-audio-3.0-tts-plus':true,
+  'deapi/Kokoro':true, 'deapi/Chatterbox':true,
+  'deapi/Qwen3_TTS_12Hz_1_7B_CustomVoice':true, 'deapi/Qwen3_TTS_12Hz_1_7B_VoiceDesign':true,
+};
+function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]|undefined {
+  // Polly accepts WAV but responds with headerless PCM.
+  if(/^aws-polly\/(?:standard|neural|long-form|generative)$/.test(id))return ['mp3','pcm','opus'];
+  if(id==='ollama-local/phonon'||/^(?:google|vertex)\/gemini-(?:2\.5-(?:flash|pro)-preview-tts|3\.1-flash-tts-preview|3\.8-flash(?:-lite)?-tts)$/.test(id))return ['wav','pcm'];
+  if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
+  // Registered models use the same fixed-codec handlers as the built-in speech routes.
+  const owner=row.owned_by;
+  if(row.custom!==true || typeof owner!=='string' || !id.startsWith(`${owner}/`) || id.length<=owner.length+1)return;
+  if(owner==='minimax'||owner==='hyperbolic')return ['mp3'];
+  if(owner==='google'||owner==='vertex')return ['wav','pcm'];
+}
+function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
+  const fixed=fixedSpeechFormats(id,row);
+  if(override?.speech_formats){
+    if(!fixed)return override.speech_formats;
+    const narrowed=override.speech_formats.filter(format=>fixed.includes(format));
+    return narrowed.length?narrowed:fixed;
+  }
+  const formats=row.speech_formats;
+  if(!Array.isArray(formats))return fixed;
+  const supported=(fixed??SPEECH_FORMATS).filter(format=>formats.includes(format));
+  return supported.length?supported:fixed;
+}
+const literalTierProviders: Record<string,true> = {
+  cursor:true, cu:true, 'cursor-api':true, cua:true,
+  'devin-cli':true, 'devin-cli-agentic':true, 'devin-desktop':true, dv:true, dva:true,
+};
+const antigravityProviders: Record<string,true> = {antigravity:true, ag:true, agy:true};
+// Outside direct Claude lanes the gateway only translates known Claude effort bases.
+const claudeEffortBases: Record<string,true> = {
+  'opus-4-5':true, 'opus-4-6':true, 'opus-4-7':true, 'opus-4-8':true, 'opus-5':true, 'opus-5-5':true,
+  'sonnet-4-5':true, 'sonnet-4-6':true, 'sonnet-5':true, 'sonnet-5-5':true,
+  'haiku-4-5':true, 'haiku-5-5':true, 'fable-5':true, 'fable-5-1':true, 'fable-5-2':true,
+};
+function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean {
+  if(owner==='combo'||id.startsWith('no-think/')||!/-(?:low|medium|high|xhigh|max)$/i.test(id))return false;
+  const slash=id.indexOf('/');
+  const prefix=slash<0?'':id.slice(0,slash).toLowerCase();
+  if(Object.hasOwn(literalTierProviders,owner)||Object.hasOwn(literalTierProviders,prefix))return false;
+  if(directClaude)return true;
+  const bare=id.slice(id.lastIndexOf('/')+1);
+  // Antigravity's Claude 5.x low/medium/high tiers are literal upstream IDs, not aliases.
+  if((Object.hasOwn(antigravityProviders,owner)||Object.hasOwn(antigravityProviders,prefix))&&
+    /^claude-(?:opus|sonnet|haiku)-(?:[5-9]|\d{2,})-\d+-(?:low|medium|high)$/i.test(bare))return false;
+  const base=bare.slice(0,bare.lastIndexOf('-'));
+  // modelSpecs matches canonical IDs by prefix (e.g. opus-5-thinking), but not dotted or Bedrock aliases.
+  if(/^claude-(?:opus-4-[5-8]|opus-5|sonnet-4-[56]|sonnet-5|haiku-4-5-20251001|haiku-5-5|fable-5)/i.test(base))return true;
+  const match=/^(?:(?:(?:eu|us|global)\.)?anthropic\.)?claude-(\w+-\d+(?:[.-]\d{1,2})?)(?:-\d{8}|-fast)?$/i.exec(base);
+  return !!match && Object.hasOwn(claudeEffortBases,match[1].toLowerCase().replace('.','-'));
+}
+// These lanes fold the suffix before the Chat-to-Claude translator sees it.
+function pinnedClaudeEffort(id:string,original:Record<string,unknown>,directClaude:boolean):string|undefined {
+  if(directClaude)return id.slice(id.lastIndexOf('-')+1).toLowerCase();
+  if(original.owned_by!=='tabitoken'||original.custom===true)return;
+  const match=/^tabitoken\/claude-opus-5-(low|medium|high|xhigh|max)$/.exec(id);
+  if(!match)return;
+  const tiers=record(original.capabilities)?.effort_tiers;
+  if(Array.isArray(tiers)&&tiers.includes(match[1]))return match[1];
+}
+// Generated aliases inherit the base's tiers. Only Go lists both spellings of V4.1 Flash.
+function fixedDeepSeekEffort(id:string,owner:string,original:Record<string,unknown>):boolean {
+  if(original.custom===true)return false;
+  const match=/^(ds|deepseek|opencode-go|opencode-zen)\/deepseek-(v4-pro|v4-flash|v4-flash-vision-exp|flash|v4\.1-flash)-(none|low|high|max)$/.exec(id);
+  if(!match)return false;
+  const [,prefix,base,effort]=match;
+  if((base==='v4-flash-vision-exp'||base==='v4.1-flash') && prefix!=='opencode-go')return false;
+  if(base==='flash' && prefix==='opencode-zen')return false;
+  if(prefix==='ds'||prefix==='deepseek'){
+    if(owner!=='deepseek' && owner!=='ds')return false;
+  }else if(owner!==prefix)return false;
+  const tiers=record(original.capabilities)?.effort_tiers;
+  return Array.isArray(tiers) && tiers.includes(effort);
+}
+// OMP's V4.0 vision exemption is scoped to its own DeepSeek provider. Only
+// lift the strip on a gateway-confirmed official Flash row or generated tier.
+function officialFlashVision(id:string,owner:string,original:Record<string,unknown>,fixedEffort:boolean):boolean {
+  if((owner!=='deepseek' && owner!=='ds') || original.custom===true)return false;
+  const base=fixedEffort?id.slice(0,id.lastIndexOf('-')):id;
+  if(base!=='ds/deepseek-v4-flash' && base!=='deepseek/deepseek-v4-flash')return false;
+  const vision=record(original.capabilities)?.vision;
+  return Array.isArray(original.input_modalities)?vision!==false && original.input_modalities.includes('image'):vision===true;
+}
+function chatApi(row:Record<string,unknown>,override:ModelOverride|undefined,config:Config,nativeChat:boolean,directClaude:boolean,fixedEffort:boolean) {
   if(!nativeChat)return usesChatAdapter(config)?'omniroute-chat':'openai-completions';
+  // Native Messages bypasses the translation that turns a fixed suffix into reasoning_effort.
+  if(fixedEffort)return 'openai-completions';
   if(override?.api==='openai-completions'||override?.api==='openai-responses'||override?.api==='anthropic-messages')return override.api;
-  // The gateway applies a Claude effort suffix only when translating from another protocol.
-  if(!/-(?:low|medium|high|xhigh|max)$/.test(id)&&((row.owned_by==='claude'&&/^(?:cc|claude)\/claude-[^/]+$/.test(id))||
-    (row.owned_by==='anthropic'&&/^anthropic\/claude-[^/]+$/.test(id))))return 'anthropic-messages';
+  if(directClaude)return 'anthropic-messages';
   const endpoints=row.supported_endpoints;
   if(row.api_format==='responses'||Array.isArray(endpoints)&&endpoints.includes('responses')&&!endpoints.includes('chat'))return 'openai-responses';
   return 'openai-completions';
@@ -137,9 +265,10 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   const include=config.include.map(compileGlob), exclude=config.exclude.map(compileGlob), variablePrice=config.variablePrice.map(compileGlob);
   const models: OmniRouteModel[] = [];
   const metadata = new Map<string, ModelMetadata>();
+  let speechTwins: Map<string, ModelMetadata> | undefined;
   const rejections = new Map<string, CatalogSkipReason[]>();
   const rawIds=new Set<string>();
-  for(const candidate of envelope.data){const id=record(candidate)?.id;if(typeof id==='string')rawIds.add(id);}
+  if(Object.keys(overrides).length)for(const candidate of envelope.data){const id=record(candidate)?.id;if(isModelId(id))rawIds.add(id);}
   const diagnostics: Catalog['diagnostics'] = {
     skippedByReason: {invalid:0,duplicate:0,include:0,exclude:0,'unsupported-type':0,'tools-required':0,'unsupported-input':0},
     overrides: auditOverrides(overrides,rawIds),
@@ -162,28 +291,50 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   for (const candidate of envelope.data) {
     const original = record(candidate);
     const id = original?.id;
-    const {effective:row,applied}=original?applyOverridesToRow(original,overrides):{effective:undefined,applied:undefined};
-    if (!row || typeof id !== 'string' || !id || id.length > 512 || /[\x00-\x1f\x7f-\x9f]/.test(id)) { reject('invalid'); continue; }
-    if (metadata.has(id)) { reject('duplicate', id); continue; }
+    if (!original || !isModelId(id)) { reject('invalid'); continue; }
     if (include.length > 0 && !include.some(pattern => pattern.test(id))) { reject('include', id); continue; }
     if (exclude.some(pattern => pattern.test(id))) { reject('exclude', id); continue; }
-    const type = typeof row.type === 'string' ? row.type.toLowerCase() : 'chat';
+    const {effective:row,applied}=applyOverridesToRow(original,overrides);
+    const endpoints=row.supported_endpoints;
+    const imageOnly=row.type==null && Array.isArray(endpoints) && endpoints.length>0 &&
+      endpoints.every(endpoint=>endpoint==='images-generations'||endpoint==='images');
+    const type = typeof row.type === 'string' ? row.type.toLowerCase() : imageOnly ? 'image' : 'chat';
     const subtype = typeof row.subtype === 'string' ? row.subtype.toLowerCase() : undefined;
     const kind: ModelKind | undefined = type === 'embedding' ? 'embedding' : type === 'image' ? 'image' : type === 'rerank' ? 'rerank'
       : type === 'audio' ? (subtype === 'speech' ? 'tts' : subtype === 'transcription' ? 'stt' : undefined)
       : type === 'chat' || type === 'text' || type === 'completion' ? 'chat' : undefined;
+    // Synced audio nodes also emit a speech row when only transcription is routable.
+    if (kind==='tts' && Array.isArray(endpoints) && endpoints.includes('audio-transcriptions') &&
+      !endpoints.includes('audio-speech') && !endpoints.includes('audio') &&
+      applied?.api!=='openai-speech' && applied?.subtype!=='speech') {
+      reject('unsupported-type',id); continue;
+    }
+    const existing = metadata.get(id);
+    if (existing && (speechTwins?.has(id) ||
+      !(existing.kind === 'tts' && kind === 'stt' || existing.kind === 'stt' && kind === 'tts'))) {
+      reject('duplicate', id); continue;
+    }
     if (!kind) { reject('unsupported-type', id); continue; }
     const specialty = kind === 'tts' || kind === 'stt' || kind === 'rerank';
     const caps = record(row.capabilities) ?? {};
     const tools = typeof caps.tool_calling === 'boolean' ? caps.tool_calling : null;
     if (kind === 'chat' && config.requireTools && tools === false) { reject('tools-required', id); continue; }
+    const owner = typeof row.owned_by === 'string' ? row.owned_by.trim().toLowerCase() : '';
+    const directClaude=kind==='chat' && ((row.owned_by==='claude' && /^(?:cc|claude)\/claude-[^/]+$/.test(id)) ||
+      (row.owned_by==='anthropic' && /^anthropic\/claude-[^/]+$/.test(id)));
+    const fixedEffort=kind==='chat' && ((!directClaude || original.custom!==true) && fixedClaudeEffort(id,owner,directClaude) ||
+      fixedDeepSeekEffort(id,owner,original));
+    const pinnedEffort=fixedEffort?pinnedClaudeEffort(id,original,directClaude):undefined;
+    const api=kind==='chat'?chatApi(row,applied,config,nativeChat,directClaude,fixedEffort):API_BY_KIND[kind];
     const tiers = Array.isArray(caps.effort_tiers) ? caps.effort_tiers : Array.isArray(row.effort_tiers) ? row.effort_tiers : [];
     const efforts = EFFORTS.filter(e => tiers.includes(e)) as Effort[];
     const acceptsNone = tiers.includes('none');
     const overrideCaps=applied?.capabilities;
     const explicitReasoning = [overrideCaps?.reasoning,overrideCaps?.thinking,overrideCaps?.supportsThinking,caps.reasoning, caps.thinking, caps.supportsThinking].find(x => typeof x === 'boolean');
-    const reasoning = kind === 'chat' && (explicitReasoning === true || (explicitReasoning === undefined && efforts.length > 0));
-    const dialsEffort = reasoning && efforts.length > 0;
+    // Unlike OpenAI compat, native Messages infers efforts from reasoning:true alone.
+    const reasoning = kind === 'chat' && !id.startsWith('no-think/') && (api!=='anthropic-messages'||efforts.length>0) &&
+      (explicitReasoning === true || (explicitReasoning === undefined && efforts.length > 0));
+    const dialsEffort = reasoning && !fixedEffort && efforts.length > 0;
     const effortMap: Partial<Record<Effort, string>> = {};
     if (dialsEffort) for (const effort of efforts) effortMap[effort] = effort;
     const modalities = Array.isArray(row.input_modalities) ? row.input_modalities : undefined;
@@ -192,38 +343,45 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       if (overrideCaps.vision && !input.includes('image'))input.push('image');
       if (!overrideCaps.vision && input.includes('image'))input.splice(input.indexOf('image'),1);
     }
-    // An audio-only input model cannot be driven by these OMP runners.
-    if (input.length === 0) { reject('unsupported-input', id); continue; }
-    const pricing = record(row.pricing) ?? {};
+    // OMP sends a text prompt even for edits. Image-only enhancement is a different operation.
+    if (input.length === 0 || (kind==='image' && !input.includes('text'))) { reject('unsupported-input', id); continue; }
+    const creditMetered = owner === 'kiro' || owner === 'kr';
+    // Credit charges are reported per request. Even a populated token card is not a tariff.
+    const pricing: Record<string, unknown> = creditMetered ? {} : record(row.pricing) ?? {};
     const rates = {
       input: price(pricing, 'input', 'prompt'), output: price(pricing, 'output', 'completion'),
       cacheRead: price(pricing, 'cached', 'input_cache_read'), cacheWrite: price(pricing, 'cache_creation', 'input_cache_write'),
     };
     const missingPriceFields = Object.entries(rates).filter(([,value]) => value === undefined).map(([key]) => key);
     const variable = row.owned_by === 'combo' || pricing.variable === true || pricing.type === 'variable' || variablePrice.some(pattern => pattern.test(id));
-    const pricingStatus = applied?.pricingStatus==='unknown' ? 'unknown' : applied?.pricingStatus==='variable' ? 'variable' :
+    const pricingStatus = creditMetered || applied?.pricingStatus==='unknown' ? 'unknown' : applied?.pricingStatus==='variable' ? 'variable' :
       variable && applied?.pricingStatus!=='estimated' ? 'variable' : rates.input===undefined || rates.output===undefined ? 'unknown' : 'estimated';
-    const unpriced=pricingStatus!=='estimated';
+    // Unknown and variable prices use numeric placeholders, not a claim that the route is free.
+    const cost: ModelCost = pricingStatus === 'estimated'
+      ? {input:rates.input ?? 0, output:rates.output ?? 0, cacheRead:rates.cacheRead ?? rates.input ?? 0, cacheWrite:rates.cacheWrite ?? rates.input ?? 0}
+      : {input:0, output:0, cacheRead:0, cacheWrite:0};
+    if (pricingStatus === 'estimated') applyLongContext(cost, pricing.long_context, rates.cacheRead, rates.cacheWrite);
     const defaultsUsed: string[] = [];
     // Token limits do not apply to speech, transcription or rerank rows: use placeholders without reporting fallbacks.
     const tracked = kind === 'chat' || kind === 'embedding' || kind === 'image' ? kind : undefined;
-    let contextWindow = positiveInt(row.context_length);
-    if (contextWindow === undefined) {
-      contextWindow = 8192;
-      if (tracked) { defaultsUsed.push('context_length=8192'); diagnostics.fallbacks[tracked].contextWindow++; }
+    const contextLength = positiveInt(row.context_length);
+    const maxInputTokens = positiveInt(row.max_input_tokens);
+    const maxOutputTokens = positiveInt(row.max_output_tokens);
+    // OMP has one window for compaction. Neither a larger total nor an output allowance raises the input ceiling.
+    const contextWindow = contextLength && maxInputTokens ? Math.min(contextLength,maxInputTokens) : contextLength ?? maxInputTokens ?? 8192;
+    const maxTokens = Math.min(maxOutputTokens ?? 2048, contextWindow);
+    if (tracked && !contextLength && !maxInputTokens) {
+      defaultsUsed.push('context_length=8192'); diagnostics.fallbacks[tracked].contextWindow++;
     }
-    let outputLimit = positiveInt(row.max_output_tokens);
-    if (outputLimit === undefined) {
-      outputLimit = 2048;
-      if (tracked) { defaultsUsed.push('max_output_tokens=2048'); diagnostics.fallbacks[tracked].maxTokens++; }
+    if (tracked && !maxOutputTokens) {
+      defaultsUsed.push('max_output_tokens=2048'); diagnostics.fallbacks[tracked].maxTokens++;
     }
-    const maxTokens = Math.min(outputLimit, contextWindow);
     // Read the budget from the reviewed override, never from an unreviewed gateway field of the same name.
     const imageCountBudget = kind === 'chat' && input.includes('image') ? applied?.image_count_budget ?? config.imageCountBudget : undefined;
     const cleanedName = typeof row.name === 'string' ? row.name.replace(/[\x00-\x1f\x7f-\x9f]/g,'').slice(0,240) : '';
     const rawName = cleanedName.trim() ? cleanedName : id;
-    const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]`;
-    const api=kind==='chat'?chatApi(id,row,applied,config,nativeChat):API_BY_KIND[kind];
+    const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]${creditMetered ? ' [credit-metered]' : ''}`;
+    const formats=kind==='tts'?speechFormats(id,row,applied):undefined;
     models.push({
       id, name, api, kind,
       reasoning,
@@ -231,29 +389,36 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       ...(dialsEffort ? {thinking: {mode:api==='anthropic-messages'?claudeThinkingMode(id):'effort' as const, efforts}} : {}),
       input, contextWindow, maxTokens,
       ...(imageCountBudget !== undefined ? {imageCountBudget} : {}),
-      // OMP requires numeric costs. Zero for unknown fields is a schema placeholder,
-      // NEVER an assertion that the route is free. Variable routes are all placeholders.
-      cost: { input: unpriced ? 0 : rates.input ?? 0, output: unpriced ? 0 : rates.output ?? 0,
-        cacheRead: unpriced ? 0 : rates.cacheRead ?? 0, cacheWrite: unpriced ? 0 : rates.cacheWrite ?? 0 },
+      ...(formats ? {speechFormats:formats} : {}),
+      cost,
       ...(kind === 'chat' && api!=='anthropic-messages' ? {compat: {supportsReasoningEffort: dialsEffort,
+        ...(fixedEffort ? {supportsReasoningParams:false,omitReasoningEffort:true,reasoningDisableMode:'omit' as const} : {}),
+        ...(pinnedEffort ? {extraBody:{reasoning_effort:pinnedEffort}} : {}),
+        ...(input.includes('image') && officialFlashVision(id,owner,original,fixedEffort) ? {stripImageInput:false} : {}),
         ...(dialsEffort ? {omitReasoningEffort: false, reasoningEffortMap: effortMap,
           ...(acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {})} : {}),
         trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),
       ...(api==='openai-responses'?{preferWebsockets:false}:{}),
     });
-    metadata.set(id, {raw:structuredClone(original!),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,missingPriceFields,defaultsUsed});
+    const details: ModelMetadata = {kind,raw:structuredClone(original),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,
+      ...(tracked?{limits:{contextLength,maxInputTokens,maxOutputTokens,contextWindow,maxTokens}}:{}),
+      ...(creditMetered?{creditMetered:true}:{}),cost,missingPriceFields,defaultsUsed};
+    if (existing) {
+      speechTwins ??= new Map();
+      speechTwins.set(id, kind === 'tts' ? details : existing);
+    }
+    if (!existing || kind === 'stt') metadata.set(id, details);
   }
-  return {models, metadata, skipped, rejections, diagnostics};
+  return {models, metadata, ...(speechTwins ? {speechTwins} : {}), skipped, rejections, diagnostics};
 }
-export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch): Promise<{data: unknown[]}> {
-  let payload:unknown;
+export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string): Promise<{data: unknown[];lastGood?:true}> {
   try {
-    ({payload}=await getGatewayJson(config,'models',key,fetchImpl));
+    const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey);
+    if(payload.data.length && !payload.data.some(row=>isModelId(record(row)?.id)))throw new GatewayError('OmniRoute models response has no usable model IDs','invalid-shape');
+    const state=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
+    return state==='last-good'||state==='stale'?{data:payload.data,lastGood:true}:{data:payload.data};
   } catch(error) {
-    if(error instanceof GatewayError)throw new GatewayError(error.message.replace(/^OmniRoute /,'OmniRoute models '),error.code,error.status);
+    if(error instanceof GatewayError)throw new GatewayError(error.message.replace(/^OmniRoute (?!models )/,'OmniRoute models '),error.code,error.status);
     throw error;
   }
-  const envelope=record(payload);
-  if (!envelope || !Array.isArray(envelope.data)) throw new GatewayError('OmniRoute models response must contain a data array','invalid-shape');
-  return envelope as {data:unknown[]};
 }

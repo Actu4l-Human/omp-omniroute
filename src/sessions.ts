@@ -1,71 +1,126 @@
 import type {Config} from './catalog.ts';
+import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,safeLabel} from './gateway.ts';
+import {containsCredential,redactCredentials} from './redaction.ts';
 
-/** OmniRoute 3.8.54 GET /v1/me/sessions (key-scoped, requires the self:usage scope). */
+/** OmniRoute GET /v1/me/sessions (key-scoped, requires the self:usage scope). */
+interface SessionTokens {input?:number;output?:number;cacheRead?:number;cacheCreation?:number;uncachedInput?:number;reasoning?:number;}
 export interface AgentSessionSummary {
   id:string; client?:string; projectName?:string; lastModel?:string;
   firstSeenAt?:string; lastSeenAt?:string; requestCount?:number; errorCount?:number;
-  tokens?:{input?:number;output?:number;cacheRead?:number;cacheCreation?:number;uncachedInput?:number;total?:number};
-  costUsd?:number; unpricedCount?:number;
+  tokens?:SessionTokens&{total?:number}; costUsd?:number; unpricedCount?:number;
 }
-export interface AgentSessionsReport {total:number; limit:number; offset:number; sessions:AgentSessionSummary[]; }
+export interface AgentSessionsReport {total?:number;limit?:number;offset?:number;sessions:AgentSessionSummary[];incomplete?:boolean;}
+export interface AgentSessionRequest {
+  timestamp?:string; provider?:string; model?:string; status?:number|string; success?:boolean;
+  tokens?:SessionTokens; latencyMs?:number; ttftMs?:number;
+}
 export interface AgentSessionDetail {session:AgentSessionSummary; recentRequests:AgentSessionRequest[];}
-const num=(v:unknown):number|undefined=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:undefined;
-const str=(v:unknown,max=120):string|undefined=>typeof v==='string'&&v.trim()?safeLabel(v,'').slice(0,max)||undefined:undefined;
+const count=(v:unknown)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0?v:undefined;
+const sessionIdPattern=/^[\w.:-]{1,256}$/;
+const invalidShape=()=>new Error('OmniRoute sessions response has an invalid shape');
+type Secrets=readonly (string|undefined)[];
+type ProjectUse='display'|'filter';
 
-export function mapSessions(payload:unknown):AgentSessionsReport {
+/** Never truncate or normalize a name that may later be used as an exact-match filter. */
+export function sessionName(value:unknown,max=120):string|undefined {
+  if(typeof value!=='string'||!value||value.length>max||value!==value.trim()||value==='.'||value==='..'
+    || /[\/\\\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]|(?:^|\s)--/u.test(value))return undefined;
+  return value;
+}
+function reportName(value:unknown,max:number,secrets:Secrets,use:ProjectUse='display'):string|undefined {
+  const name=sessionName(value,max);
+  if(!name)return undefined;
+  // A display replacement is never a valid substitute for an exact project filter.
+  if(use==='filter')return containsCredential(name,secrets)?undefined:name;
+  return redactCredentials(name,secrets);
+}
+export function reportLabel(value:unknown,max=120,secrets:Secrets=[]):string|undefined {
+  if(typeof value!=='string')return undefined;
+  const name=safeLabel(redactCredentials(value,secrets),'').slice(0,max);
+  return name&&!/(?:^|\s)(?:\/|[A-Za-z]:\/|~\/|\.\.?\/)|\\/.test(name)?name:undefined;
+}
+function counter(value:unknown):number|undefined {
+  if(value===null||value===undefined)return undefined;
+  const result=count(value);
+  if(result===undefined)throw invalidShape();
+  return result;
+}
+function tokenCounts(t:Record<string,unknown>):SessionTokens {
+  return {input:counter(t.input),output:counter(t.output),cacheRead:counter(t.cacheRead),cacheCreation:counter(t.cacheCreation),
+    uncachedInput:counter(t.uncachedInput),reasoning:counter(t.reasoning)};
+}
+
+export function mapSessions(payload:unknown,filters?:URLSearchParams,secrets:Secrets=[],projectUse:ProjectUse='display'):AgentSessionsReport {
   const root=asRecord(payload);
-  if(!root || !Array.isArray(root.sessions)) throw new Error('OmniRoute sessions response has an invalid shape');
+  if(!root || !Array.isArray(root.sessions) || root.sessions.length>100)throw invalidShape();
+  const total=count(root.total),limit=count(root.limit),offset=count(root.offset);
+  if(total!==root.total || limit!==root.limit || offset!==root.offset || (limit!==undefined&&(limit<1||limit>100)))throw invalidShape();
+  const tag=filters?.get('clientSessionId'),project=filters?.get('project'),client=filters?.get('client');
+  const from=filters?.get('from'),to=filters?.get('to');
+  const start=from?Date.parse(from):-Infinity,end=to?Date.parse(to):Infinity;
   const sessions:AgentSessionSummary[]=[];
   for(const candidate of root.sessions) {
-    const s=asRecord(candidate);if(!s || typeof s.id!=='string' || !s.id || s.id.length>256 || /[\x00-\x1f\x7f-\x9f]/.test(s.id))continue;
-    const t=asRecord(s.tokens);
+    const s=asRecord(candidate);
+    if(!s || typeof s.id!=='string' || !sessionIdPattern.test(s.id) || s.id==='.' || s.id==='..' || containsCredential(s.id,secrets))continue;
+    // Older servers silently ignore unknown parameters. Check raw values before the display projection.
+    const seen=from||to?Date.parse(typeof s.lastSeenAt==='string'?s.lastSeenAt:''):undefined;
+    if((tag&&s.clientSessionId!==tag)||(project&&s.projectName!==project)||(client&&s.client!==client)
+      || (seen!==undefined&&!(seen>=start&&seen<=end)))
+      throw new Error('OmniRoute session results do not match the requested filters. Check gateway support for session filters.');
+    const t=asRecord(s.tokens),costUsd=nonnegative(s.costUsd);
+    if((s.tokens!=null&&!t)||(s.costUsd!=null&&costUsd===undefined))throw invalidShape();
     sessions.push({
-      id:s.id,
-      client:str(s.client), projectName:str(s.projectName), lastModel:str(s.lastModel),
-      firstSeenAt:str(s.firstSeenAt,40), lastSeenAt:str(s.lastSeenAt,40),
-      requestCount:num(s.requestCount), errorCount:num(s.errorCount),
-      ...(t?{tokens:{input:num(t.input),output:num(t.output),cacheRead:num(t.cacheRead),cacheCreation:num(t.cacheCreation),uncachedInput:num(t.uncachedInput),total:num(t.total)}}:{}),
-      costUsd:num(s.costUsd), unpricedCount:num(s.unpricedCount),
+      id:s.id,client:reportName(s.client,40,secrets),projectName:reportName(s.projectName,120,secrets,projectUse),lastModel:reportLabel(s.lastModel,120,secrets),
+      firstSeenAt:reportLabel(s.firstSeenAt,40,secrets),lastSeenAt:reportLabel(s.lastSeenAt,40,secrets),
+      requestCount:counter(s.requestCount),errorCount:counter(s.errorCount),
+      ...(t?{tokens:{...tokenCounts(t),total:counter(t.total)}}:{}),
+      costUsd,unpricedCount:counter(s.unpricedCount),
     });
   }
-  return {total:num(root.total)??sessions.length, limit:num(root.limit)??20, offset:num(root.offset)??0, sessions};
+  if(root.sessions.length&&!sessions.length)throw invalidShape();
+  return {total,limit,offset,sessions,...(sessions.length!==root.sessions.length?{incomplete:true}:{})};
 }
-export interface AgentSessionRequest {
-  timestamp?:string; provider?:string; model?:string; status?:number; success?:boolean;
-  tokens?:{input?:number;output?:number;cacheRead?:number;cacheCreation?:number;reasoning?:number};
-  latencyMs?:number; ttftMs?:number;
-}
-export async function fetchSessions(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,query='?limit=20&sort=lastSeen&order=desc'):Promise<AgentSessionsReport> {
-  try {return mapSessions((await getGatewayJson(config,'sessions',key,fetchImpl,signal,'',query)).payload);}
+
+type SessionBudget=Parameters<typeof getGatewayJson>[7];
+async function sessionPayload(config:Config,key:string|undefined,fetchImpl:typeof fetch,signal:AbortSignal|undefined,suffix:string,query?:string,budget?:SessionBudget):Promise<unknown> {
+  try {return (await getGatewayJson(config,'sessions',key,fetchImpl,signal,suffix,query,budget)).payload;}
   catch(error){
     if(error instanceof GatewayError && error.status===403)throw new Error('OmniRoute sessions require the self:usage key scope (HTTP 403); ask your gateway administrator to enable it if desired');
     if(error instanceof GatewayError && error.status===401)throw new Error('OmniRoute sessions authentication failed (HTTP 401); check your API key');
-    if(error instanceof GatewayError && error.status===404)throw new Error('OmniRoute sessions endpoint not found; it requires OmniRoute 3.8.54 or later');
+    if(error instanceof GatewayError && error.status===404)throw new Error(suffix?'OmniRoute session not found for this API key (HTTP 404)':'OmniRoute sessions endpoint not found (HTTP 404); it requires OmniRoute 3.8.54 or later');
     throw error;
   }
 }
-export async function fetchSessionDetail(config:Config,key:string|undefined,id:string,fetchImpl:typeof fetch=fetch,signal?:AbortSignal):Promise<AgentSessionDetail> {
-  if(!/^[\w.:-]{1,256}$/.test(id))throw new Error('Invalid session id');
-  const {payload}=await getGatewayJson(config,'sessions',key,fetchImpl,signal,'/'+encodeURIComponent(id));
-  const root=asRecord(payload);
-  if(!root)throw new Error('OmniRoute session detail response has an invalid shape');
-  const mapped=mapSessions({sessions:[root.session],total:1,limit:1,offset:0});
-  if(!mapped.sessions.length)throw new Error('OmniRoute session detail response has an invalid shape');
-  return {session:mapped.sessions[0], recentRequests:mapRecentRequests(root.recentRequests)};
+export async function fetchSessions(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,query='?limit=20&sort=lastSeen&order=desc',budget?:SessionBudget,envKey?:string,projectUse:ProjectUse='display'):Promise<AgentSessionsReport> {
+  const filters=new URLSearchParams(query),secrets=[key,envKey];
+  for(const [name,value] of filters){
+    if((name==='project'||name==='client')&&containsCredential(value,secrets))throw new Error('Invalid OmniRoute session filter');
+  }
+  return mapSessions(await sessionPayload(config,key,fetchImpl,signal,'',query,budget),filters,secrets,projectUse);
 }
-/** Bounded, redacted projection of the gateway's recent-request rows; connection ids stay behind the account-quota scope. */
-function mapRecentRequests(rows:unknown):AgentSessionRequest[] {
+export async function fetchSessionDetail(config:Config,key:string|undefined,id:string,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string):Promise<AgentSessionDetail> {
+  const secrets=[key,envKey];
+  if(!sessionIdPattern.test(id)||containsCredential(id,secrets))throw new Error('Invalid session id');
+  const root=asRecord(await sessionPayload(config,key,fetchImpl,signal,'/'+encodeURIComponent(id)));
+  if(!root || asRecord(root.session)?.id!==id || (root.recentRequests!==undefined&&!Array.isArray(root.recentRequests)))
+    throw new Error('OmniRoute session detail response has an invalid shape');
+  const mapped=mapSessions({sessions:[root.session]},undefined,secrets);
+  return {session:mapped.sessions[0],recentRequests:mapRecentRequests(root.recentRequests,secrets)};
+}
+/** Bounded projection of the gateway's recent-request rows; connection IDs and request bodies stay private. */
+function mapRecentRequests(rows:unknown,secrets:Secrets):AgentSessionRequest[] {
   if(!Array.isArray(rows))return [];
   const out:AgentSessionRequest[]=[];
   for(const candidate of rows){
+    if(out.length===50)break;
     const r=asRecord(candidate);if(!r)continue;
     const t=asRecord(r.tokens);
     out.push({
-      timestamp:str(r.timestamp,40), provider:str(r.provider), model:str(r.model),
-      status:num(r.status), success:r.success===true||r.success===false?r.success:undefined,
-      ...(t?{tokens:{input:num(t.input),output:num(t.output),cacheRead:num(t.cacheRead),cacheCreation:num(t.cacheCreation),reasoning:num(t.reasoning)}}:{}),
-      latencyMs:num(r.latencyMs), ttftMs:num(r.ttftMs),
+      timestamp:reportLabel(r.timestamp,40,secrets),provider:reportLabel(r.provider,120,secrets),model:reportLabel(r.model,120,secrets),
+      status:typeof r.status==='string'&&/^[\w.-]{1,32}$/.test(r.status)&&!containsCredential(r.status,secrets)?r.status:count(r.status),
+      success:typeof r.success==='boolean'?r.success:undefined,
+      ...(t?{tokens:tokenCounts(t)}:{}),latencyMs:nonnegative(r.latencyMs),ttftMs:nonnegative(r.ttftMs),
     });
   }
   return out;

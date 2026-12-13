@@ -1,11 +1,27 @@
-import { open } from 'node:fs/promises';
+import { constants, open } from 'node:fs/promises';
+
+export const SPEECH_FORMATS = ['mp3','wav','pcm','opus','aac','flac'] as const;
+export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
+const apis = {
+  'openai-completions': {type:'chat'},
+  'openai-responses': {type:'chat'},
+  'anthropic-messages': {type:'chat'},
+  'openai-embeddings': {type:'embedding'},
+  'openai-images': {type:'image'},
+  'openai-speech': {type:'audio',subtype:'speech'},
+  'openai-transcriptions': {type:'audio',subtype:'transcription'},
+  'openrouter-rerank': {type:'rerank'},
+} as const;
 
 export interface ModelOverride {
   name?: string;
-  type?: 'chat' | 'text' | 'completion' | 'embedding' | 'image';
-  api?: 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'openai-embeddings' | 'openai-images';
+  type?: 'chat' | 'text' | 'completion' | 'embedding' | 'image' | 'audio' | 'rerank';
+  subtype?: 'speech' | 'transcription';
+  api?: keyof typeof apis;
   context_length?: number;
+  max_input_tokens?: number;
   max_output_tokens?: number;
+  speech_formats?: SpeechFormat[];
   image_count_budget?: number;
   capabilities?: { reasoning?: boolean; thinking?: boolean; supportsThinking?: boolean; vision?: boolean; tool_calling?: boolean; effort_tiers?: string[] };
   input_modalities?: string[];
@@ -26,8 +42,10 @@ export function auditOverrides(overrides:ModelOverrides,ids:Iterable<string>):Ov
 }
 const MAX_BYTES=256*1024;
 const forbidden=new Set(['__proto__','prototype','constructor']);
-const fields=new Set(['name','type','api','context_length','max_output_tokens','image_count_budget','capabilities','input_modalities','pricing','pricingStatus']);
-const apis={'openai-completions':'chat','openai-responses':'chat','anthropic-messages':'chat','openai-embeddings':'embedding','openai-images':'image'} as const;
+const fields:Record<keyof ModelOverride,true>={
+  name:true,type:true,subtype:true,api:true,context_length:true,max_input_tokens:true,max_output_tokens:true,
+  speech_formats:true,image_count_budget:true,capabilities:true,input_modalities:true,pricing:true,pricingStatus:true,
+};
 class OverrideError extends Error {}
 function fail():never {throw new OverrideError('Invalid model overrides in OMNIROUTE_OVERRIDES_FILE: unsupported field or value; use only supported override fields and values.');}
 function record(value:unknown): Record<string,unknown> {
@@ -35,9 +53,9 @@ function record(value:unknown): Record<string,unknown> {
   for(const key of Object.keys(value)) if(forbidden.has(key)) fail();
   return value as Record<string,unknown>;
 }
-function choices(value:unknown,allowed:string[]):void {if(typeof value!=='string'||!allowed.includes(value)) fail();}
-function strings(value:unknown,allowed:string[]):void {
-  if(!Array.isArray(value)||value.length>allowed.length||new Set(value).size!==value.length) fail();
+function choices(value:unknown,allowed:readonly string[]):void {if(typeof value!=='string'||!allowed.includes(value)) fail();}
+function strings(value:unknown,allowed:readonly string[],minimum=0):void {
+  if(!Array.isArray(value)||value.length<minimum||value.length>allowed.length||new Set(value).size!==value.length) fail();
   for(const item of value) choices(item,allowed);
 }
 function validate(value:unknown):ModelOverrides {
@@ -46,12 +64,14 @@ function validate(value:unknown):ModelOverrides {
     if(!id||id.length>512||/[\x00-\x1f\x7f-\x9f]/.test(id)) fail();
     const row=record(candidate);
     for(const [key,v] of Object.entries(row)) {
-      if(!fields.has(key)) fail();
+      if(!Object.hasOwn(fields,key)) fail();
       if(key==='name'&&(typeof v!=='string'||!v.trim()||v.length>240||/[\x00-\x1f\x7f-\x9f]/.test(v))) fail();
-      if(key==='type') choices(v,['chat','text','completion','embedding','image']);
-      if(key==='api') choices(v,Object.keys(apis));
+      if(key==='type') choices(v,['chat','text','completion','embedding','image','audio','rerank']);
+      if(key==='subtype') choices(v,['speech','transcription']);
+      if(key==='api'&&(typeof v!=='string'||!Object.hasOwn(apis,v))) fail();
+      if(key==='speech_formats') strings(v,SPEECH_FORMATS,1);
       if(key==='pricingStatus') choices(v,['estimated','unknown','variable']);
-      if(['context_length','max_output_tokens'].includes(key)&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<=0)) fail();
+      if(['context_length','max_input_tokens','max_output_tokens'].includes(key)&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<=0)) fail();
       if(key==='image_count_budget'&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<1||v>2000)) fail();
       if(key==='input_modalities') strings(v,['text','image']);
       if(key==='capabilities') for(const [cap,c] of Object.entries(record(v))) {
@@ -62,10 +82,14 @@ function validate(value:unknown):ModelOverrides {
         if(!['input','output','cached','cache_creation'].includes(rate)||typeof n!=='number'||!Number.isFinite(n)||n<0) fail();
       }
     }
-    if(row.api && row.type) {
-      const kind=['text','completion'].includes(row.type as string)?'chat':row.type;
-      if(apis[row.api as keyof typeof apis]!==kind) fail();
-    }
+    const api=row.api===undefined?undefined:apis[row.api as keyof typeof apis];
+    const type=row.type==='text'||row.type==='completion'?'chat':row.type??api?.type;
+    if(api && api.type!==type) fail();
+    const subtype=api?.type==='audio'?api.subtype:row.subtype;
+    if(row.subtype && row.subtype!==subtype) fail();
+    if(type==='audio' ? !subtype : subtype!==undefined) fail();
+    // A formats-only override can restrict an existing speech row without reclassifying it.
+    if(row.speech_formats && type && subtype!=='speech') fail();
   }
   return structuredClone(all) as ModelOverrides;
 }
@@ -73,7 +97,8 @@ function validate(value:unknown):ModelOverrides {
 export async function loadOverrides(path?:string):Promise<ModelOverrides> {
   if(path===undefined||path==='') return {};
   try {
-    const handle=await open(path,'r');
+    // A blocking POSIX open would wait for a FIFO writer before handle.stat() can reject it.
+    const handle=await open(path,process.platform==='win32'?'r':constants.O_RDONLY|constants.O_NONBLOCK);
     try {
       const stat=await handle.stat();
       if(!stat.isFile()||stat.size>MAX_BYTES) throw new OverrideError('Set OMNIROUTE_OVERRIDES_FILE to a regular model overrides file of at most 256 KiB.');
@@ -103,6 +128,7 @@ export function applyOverridesToRow(row:Record<string,unknown>,overrides:ModelOv
     const original=row[field];
     effective[field]={...(original&&typeof original==='object'&&!Array.isArray(original)?original:{}),...applied[field]};
   }
-  if(applied.api) effective.type=apis[applied.api];
+  if(applied.api) Object.assign(effective,apis[applied.api]);
+  if((applied.api||applied.type)&&effective.type!=='audio') delete effective.subtype;
   return {effective,applied};
 }

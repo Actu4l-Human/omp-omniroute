@@ -1,0 +1,460 @@
+import {afterAll,afterEach,beforeAll,beforeEach,expect,test} from 'bun:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {basename,join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {AuthStorage,type FetchImpl,type Model} from '@oh-my-pi/pi-ai';
+import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
+import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {roleCandidatePool} from '@oh-my-pi/pi-coding-agent/config/model-roles';
+import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import type {MainThreadLink} from '@oh-my-pi/pi-coding-agent/thread/protocol';
+import {type RpcFrame,RpcLink} from '@oh-my-pi/pi-coding-agent/thread/rpc';
+import {authService} from '@oh-my-pi/pi-coding-agent/thread/services/auth';
+import {settingsThreadService} from '@oh-my-pi/pi-coding-agent/thread/services/settings';
+import {runSearchQuery} from '@oh-my-pi/pi-coding-agent/web/search';
+import type {SearchResultDetails} from '@oh-my-pi/pi-coding-agent/web/search/types';
+import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {readConfig} from '../src/catalog.ts';
+import {registerOmniRouteProvider} from '../src/registration.ts';
+
+const webRole={modelRoles:{web:'omniroute/fixture-chat'},'retry.fallbackChains':{web:[]}};
+let settings:Settings;
+let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry,chat:Model;
+let restoreDirs:()=>void,discoveryRequests=0,cooldownId:string;
+const requests:{path:string;method:string;authorization:string|null;body:unknown;override:string|null}[]=[];
+const invalidSources=[null,{url:'javascript:alert(1)'},{url:'file:///tmp/data'},{url:'https://user:password@example.test/'},{url:'not a URL'}];
+beforeAll(()=>{
+  server=Bun.serve({port:0,hostname:'127.0.0.1',async fetch(request){
+    const path=new URL(request.url).pathname,authorization=request.headers.get('authorization');
+    if(path==='/proxy/v1/models' && request.method==='GET'){
+      discoveryRequests++;
+      if(authorization!=='Bearer fixture-discovery')return new Response('wrong key',{status:401});
+      return Response.json({data:[{id:'fixture-chat',type:'chat'},{id:cooldownId,type:'chat'},{id:'fixture-embedding',type:'embedding'}]});
+    }
+    const body=await request.json() as {query:string};
+    requests.push({path,method:request.method,authorization,body,override:request.headers.get('x-fixture')});
+    if(path!=='/proxy/v1/search' || authorization!=='Bearer fixture-session')return new Response('wrong route',{status:401});
+    if(body.query==='unavailable')return Response.json({error:{message:'private-upstream-error'}},{status:503});
+    if(body.query==='rate limited')return Response.json({error:{message:'private-upstream-error'}},{status:429});
+    if(body.query==='keyless backend')return Response.json({provider:'duckduckgo-free',query:body.query,
+      results:[{url:'https://example.test/keyless',title:'Gateway fallback'}],usage:{queries_used:1}});
+    if(body.query==='no sources')return Response.json({results:invalidSources,errors:[{message:'private-upstream-error'}],answer:{text:'private-answer'}});
+    return Response.json({id:'search-fixture',provider:'brave-search',query:body.query,results:[
+      ...invalidSources,
+      {url:'https://docs.example.test/news',title:'Release\u001b',snippet:'First release',published_at:'2026-01-05T10:00:00Z',provider_raw:{debug:'private-upstream-error'}},
+      {url:'http://example.test/more',title:'More'},
+      {url:'https://example.test/extra',title:'Extra'},
+    ],usage:{queries_used:2,llm_tokens:17,search_cost_usd:0.005},errors:[]});
+  }});
+});
+afterAll(()=>{server?.stop(true);});
+
+async function openRegistry(activeSettings:Settings,enabled:boolean){
+  const env={OMNIROUTE_WEB_SEARCH:String(enabled),OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/proxy/v1`,
+    OMNIROUTE_API_KEY:'fixture-discovery',OMNIROUTE_TIMEOUT_MS:'2000'};
+  auth=await AuthStorage.create(':memory:');
+  registry=new ModelRegistry(auth,undefined,{
+    settings:activeSettings,ignoreLocalModelConfig:true,
+    fetch:async()=>{throw new Error('Unexpected registry network request');},
+  });
+  const pi={registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{...config,apiKey:env.OMNIROUTE_API_KEY},root)};
+  await registerOmniRouteProvider(pi as unknown as ExtensionAPI,readConfig(env),fetch,env);
+  await registry.refreshRuntimeProviders(enabled?'online':'offline');
+  const selected=registry.find('omniroute','fixture-chat');
+  assert.ok(selected);chat=selected;
+  assert.equal(chat.baseUrl,env.OMNIROUTE_BASE_URL);
+  auth.keys.setRuntime('omniroute','fixture-session');
+}
+
+function closeRegistry(){
+  registry?.clearSourceRegistrations(root);
+  auth?.close();
+}
+
+beforeEach(async()=>{
+  root=await mkdtemp(join(tmpdir(),'omp-search-'));
+  cooldownId=`fixture-cooldown-${basename(root)}`;
+  restoreDirs=__saveDirsForTests();
+  setAgentDir(root);
+  requests.length=0;discoveryRequests=0;
+  settings=Settings.isolated({...webRole,'models.offline':true});
+  await openRegistry(settings,true);
+},10000);
+afterEach(async()=>{
+  try {closeRegistry();}
+  finally {
+    try {closeModelCache();}
+    finally {restoreDirs();await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+  }
+});
+
+function context(){
+  return {authStorage:auth,modelRegistry:registry,settings,sessionId:'search-session',sessionModel:chat};
+}
+
+test('the native web role admits only OmniRoute chat rows and searches through the selected gateway credential',async()=>{
+  const eligible=roleCandidatePool('web',settings,registry).filter(model=>model.provider==='omniroute');
+  expect(eligible.map(model=>model.id).sort()).toEqual(['fixture-chat',cooldownId]);
+  const query='"first release" site:example.test';
+  const {details,content}=await runSearchQuery({query,limit:2,recency:'week'},context());
+  expect(details.error).toBeUndefined();
+  expect(requests.at(-1)).toEqual({path:'/proxy/v1/search',method:'POST',authorization:'Bearer fixture-session',override:null,
+    body:{query,max_results:2,time_range:'week'}});
+  expect(details.response).toMatchObject({provider:'omniroute',model:'brave-search',usage:{searchRequests:2,totalTokens:17}});
+  expect(details.response.sources).toEqual([
+    {url:'https://docs.example.test/news',title:'Release',snippet:'First release',publishedDate:'2026-01-05T10:00:00Z'},
+    {url:'http://example.test/more',title:'More'},
+  ]);
+  expect(content[0].text).toContain('First release');
+  expect(JSON.stringify(details)).not.toContain('private-upstream-error');
+});
+
+test('[PR19] a credentialed web role can return a gateway-selected keyless backend with OMP keyless services off',async()=>{
+  const options={...context(),settings:Settings.isolated({...webRole,'models.offline':true,'providers.webKeyless':false})};
+  const {details}=await runSearchQuery({query:'keyless backend'},options);
+  expect(requests).toEqual([{path:'/proxy/v1/search',method:'POST',authorization:'Bearer fixture-session',override:null,
+    body:{query:'keyless backend',max_results:5}}]);
+  expect(details.error).toBeUndefined();
+  expect(details.response).toMatchObject({provider:'omniroute',model:'duckduckgo-free',
+    sources:[{url:'https://example.test/keyless',title:'Gateway fallback'}]});
+});
+
+test('a per-call fetch and num_search_results override the defaults without selecting a chat backend',async()=>{
+  const search=registry.getProviderWebSearch('omniroute');assert.ok(search);
+  const fetchOverride:FetchImpl=async(input,init)=>{
+    assert.equal(new URL(input instanceof Request?input.url:String(input)).origin,`http://127.0.0.1:${server.port}`);
+    const headers=new Headers(init?.headers);headers.set('x-fixture','override');
+    return fetch(input,{...init,headers});
+  };
+  const result=await search({...context(),model:chat,systemPrompt:'not sent',query:'overrides',limit:9,numSearchResults:1,fetch:fetchOverride});
+  expect(requests.at(-1)).toMatchObject({override:'override',body:{query:'overrides',max_results:1}});
+  expect(result.sources.map(source=>source.title)).toEqual(['Release']);
+  await runSearchQuery({query:'upper bound',num_search_results:999,recency:'year'},context());
+  expect(requests.at(-1)?.body).toEqual({query:'upper bound',max_results:100,time_range:'year'});
+});
+
+for(const [query,reason] of [['unavailable',/503/],['no sources',/no .*sources/i]] as const){
+  test(`native search reports ${query} without leaking upstream text or retrying`,async()=>{
+    const before=requests.length;
+    const result=await runSearchQuery({query},context());
+    expect(requests.length-before).toBe(1);
+    expect(result.details.error).toMatch(reason);
+    expect(JSON.stringify(result)).not.toMatch(/private-|fixture-session/);
+  });
+}
+
+function expandedWebSettings(){
+  // Leave retry.fallbackChains unset: web/hosted expands to the same model as the explicit role.
+  return Settings.isolated({modelRoles:webRole.modelRoles,'models.offline':true});
+}
+
+const expandedCases=[
+  ['unavailable',/503/],
+  ['no sources',/no .*sources/i],
+  // Valid gateway results which OMP itself discards after applying site constraints.
+  ['release site:elsewhere.test',undefined],
+] as const;
+
+function expectExpandedSearch(details:SearchResultDetails,query:string,reason:RegExp|undefined,attempt:number){
+  expect(requests).toHaveLength(attempt);
+  expect(requests[attempt-1]).toMatchObject({path:'/proxy/v1/search',method:'POST',authorization:'Bearer fixture-session',
+    body:{query,max_results:5}});
+  if(reason)expect(details.error).toMatch(reason);
+  else expect(details.error).toBeUndefined();
+  expect(details.response.sources).toEqual([]);
+  expect(JSON.stringify(details)).not.toMatch(/private-|fixture-session/);
+}
+
+for(const [query,reason] of expandedCases){
+  test(`[R25] explicit web and default hosted send one POST per independent search: ${query}`,async()=>{
+    const options={...context(),settings:expandedWebSettings()};
+    for(const attempt of [1,2]){
+      const {details}=await runSearchQuery({query},options);
+      expectExpandedSearch(details,query,reason,attempt);
+    }
+  });
+}
+
+for(const configured of [true,false]){
+  const chain=configured?'explicit web with configured web/hosted':'thinking-qualified web with default hosted';
+  test(`[R25] ${chain} sends one POST per direct search on a shared signal`,async()=>{
+    const roles=configured?{modelRoles:webRole.modelRoles,'retry.fallbackChains':{web:['web/hosted']}}:
+      {modelRoles:{web:'omniroute/fixture-chat:high'}};
+    const options={...context(),settings:Settings.isolated({...roles,'models.offline':true}),signal:AbortSignal.timeout(3000)};
+    for(const attempt of [1,2]){
+      const {details}=await runSearchQuery({query:'unavailable'},options);
+      expectExpandedSearch(details,'unavailable',/503/,attempt);
+      expect(requests[attempt-1].body).toEqual({query:'unavailable',max_results:5});
+    }
+  });
+}
+
+test('[R25] a direct automatic search is independent of a failed explicit-only call on the same signal',async()=>{
+  const options={...context(),signal:AbortSignal.timeout(3000)};
+  const explicit=await runSearchQuery({query:'unavailable'},options);
+  const automatic=await runSearchQuery({query:'unavailable'},{...options,settings:Settings.isolated({'models.offline':true})});
+  expect(requests).toHaveLength(2);
+  expect(explicit.details.error).toMatch(/503/);
+  expect(automatic.details.error).toMatch(/503/);
+});
+
+test('disabling search on a fresh offline registry prevents sessionless web-role requests through either transport',async()=>{
+  // Only discovery is offline: a sessionless query with models.offline would skip every provider.
+  const oneShot=Settings.isolated({...webRole,'models.offline':false,'providers.webKeyless':false});
+  const search=(query:string)=>runSearchQuery({query},{authStorage:auth,modelRegistry:registry,settings:oneShot,signal:AbortSignal.timeout(3000)});
+  const enabled=await search('enabled control');
+  expect(enabled.details.response).toMatchObject({provider:'omniroute'});
+  expect(requests.map(request=>request.path)).toEqual(['/proxy/v1/search']);
+  expect(discoveryRequests).toBe(1);
+
+  // Unload the enabled provider's process-wide rules before hydrating its cached chat.
+  closeRegistry();
+  closeModelCache();
+  await openRegistry(oneShot,false);
+  const disabled=await search('must stay local');
+  expect(discoveryRequests).toBe(1);
+  expect(requests.map(request=>request.path)).toEqual(['/proxy/v1/search']);
+  expect(disabled.details.error).toBeTruthy();
+  expect(disabled.details.response.sources).toEqual([]);
+},10000);
+
+test('an HTTP 429 cools down the automatic hosted search candidate without sending a second query',async()=>{
+  // No configured role, fallback or CLI selector: the default web/hosted entry expands to this model.
+  // OMP keys its process-wide cooldown by provider/model, so isolate it from fixture-chat.
+  const sessionModel=registry.find('omniroute',cooldownId);assert.ok(sessionModel);
+  const automatic={authStorage:auth,modelRegistry:registry,sessionModel,settings:Settings.isolated({'models.offline':true}),
+    signal:AbortSignal.timeout(3000)};
+  const first=await runSearchQuery({query:'rate limited'},automatic);
+  const second=await runSearchQuery({query:'must skip'},automatic);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({path:'/proxy/v1/search',method:'POST',body:{query:'rate limited'}});
+  expect(first.details.failures).toMatchObject([{status:429}]);
+  expect(second.details.error).toMatch(/skipped.*rate-limited.*429/i);
+  expect(JSON.stringify([first,second])).not.toMatch(/private-|fixture-session/);
+});
+
+async function disableProvider(enabled:SearchResultDetails){
+  expect(enabled.error).toBeUndefined();
+  expect(enabled.response).toMatchObject({provider:'omniroute',model:'brave-search'});
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({path:'/proxy/v1/search',method:'POST',body:{query:'enabled control'}});
+  cfgDisabledProviders.set(settings,['omniroute']);
+  expect(await auth.keys.get('omniroute','search-session')).toBe('fixture-session');
+  expect(await registry.getApiKey(chat,'search-session')).toBeUndefined();
+}
+
+function expectDisabledSearch(disabled:SearchResultDetails){
+  expect(requests).toHaveLength(1);
+  expect(disabled.error).toBeTruthy();
+  expect(disabled.response.sources).toEqual([]);
+}
+
+test('[H5] a retained hosted search cannot POST after disabledProviders changes on the live registry',async()=>{
+  // Leave automatic web/hosted selection intact; only the registry's provider toggle changes.
+  const retained={...context(),settings:Settings.isolated({'models.offline':true})};
+  const search=async(query:string)=>(await runSearchQuery({query},{...retained,signal:AbortSignal.timeout(3000)})).details;
+  await disableProvider(await search('enabled control'));
+  expectDisabledSearch(await search('must stay local'));
+});
+
+async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
+  // Use OMP's real service codecs in a separate realm: an error factory installed only on main
+  // cannot restore SearchProviderError identity in the worker running the automatic chain.
+  const workerPath=join(root,'search-mirror.ts');
+  const moduleUrl=(name:string)=>JSON.stringify(import.meta.resolve(name));
+  await writeFile(workerPath,`
+    import {parentPort} from 'node:worker_threads';
+    import {setAgentDir} from ${moduleUrl('@oh-my-pi/pi-utils')};
+    import {closeModelCache} from ${moduleUrl('@oh-my-pi/pi-catalog/model-cache')};
+    import {RpcLink} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/rpc')};
+    import {authService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/auth')};
+    import {settingsThreadService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/settings')};
+    import {runSearchQuery,WebSearchTool} from ${moduleUrl('@oh-my-pi/pi-coding-agent/web/search')};
+
+    parentPort.once('message',({root,port,counter})=>{
+      setAgentDir(root);
+      const link=new RpcLink({
+        send:frame=>parentPort.postMessage(frame),
+        listen(handler){
+          parentPort.on('message',handler);
+          return ()=>parentPort.off('message',handler);
+        },
+      },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
+      settingsThreadService.installWorker(link);
+      authService.installWorker(link);
+      const run=async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch})=>{
+        if(disableProvider){
+          const sessionModel=registry.find('omniroute','fixture-chat');
+          if(!sessionModel)throw new Error('Missing mirrored session model');
+          const search=async query=>(await runSearchQuery({query},{sessionModel,settings,modelRegistry:registry,
+            authStorage:registry.authStorage,sessionId:'search-session',signal:AbortSignal.timeout(3000)})).details;
+          await disableProvider(await search('enabled control'));
+          await report(await search('must stay local'));
+          return;
+        }
+        if(otherSettings || repeatQuery || batch){
+          // Keep the session model fixed: only the configured web role switches candidates.
+          const sessionModel=registry.find('omniroute','fixture-chat');
+          if(!sessionModel)throw new Error('Missing mirrored session model');
+          const tool=activeSettings=>new WebSearchTool({
+            authStorage:registry.authStorage,modelRegistry:registry,settings:activeSettings,
+            getActiveModel:()=>sessionModel,getSessionId:()=>'search-session',
+          });
+          const primary=tool(settings);
+          if(batch){
+            const signal=AbortSignal.timeout(3000);
+            for(const group of batch){
+              const results=await Promise.all(group.map(({other,id,...params})=>
+                (other?tool(otherSettings):primary).execute(id,params,signal)));
+              await report(...results.map(result=>result.details));
+            }
+            return;
+          }
+          if(repeatQuery){
+            // OMP can share a signal between independent tool calls in the same batch.
+            const signal=AbortSignal.timeout(3000);
+            for(const id of ['first','second']){
+              await report((await primary.execute(id,{query:repeatQuery},signal)).details);
+            }
+            return;
+          }
+          const search=async(target,query)=>(await target.execute(query,{query},AbortSignal.timeout(3000))).details;
+          await report(await search(primary,'rate limited'),await search(primary,'must skip'),
+            await search(tool(otherSettings),'other model'));
+          return;
+        }
+        const search=async(id,query)=>{
+          const sessionModel=registry.find('omniroute',id);
+          if(!sessionModel)throw new Error('Missing mirrored model: '+id);
+          const {details}=await runSearchQuery({query},{sessionModel,settings,modelRegistry:registry,
+            authStorage:registry.authStorage,signal:AbortSignal.timeout(3000)});
+          return details;
+        };
+        await report(await search(cooldownId,'rate limited'),await search(cooldownId,'must skip'),
+          await search('fixture-chat','other model'));
+      };
+      // The mirror opens its own models.db. Release it before the single boot RPC settles.
+      link.handle('boot',args=>run(args).finally(()=>{closeModelCache();port.close();}));
+      parentPort.postMessage('ready');
+    });
+  `);
+  const worker=new Worker(pathToFileURL(workerPath).href,{type:'module'});
+  const {port1,port2}=new MessageChannel(),counter=new SharedArrayBuffer(4);
+  const ready=Promise.withResolvers<void>();
+  const link:MainThreadLink=new RpcLink({
+    send:frame=>worker.postMessage(frame),
+    listen(handler){
+      const receive=({data}:MessageEvent<RpcFrame|'ready'>)=>data==='ready'?ready.resolve():handler(data);
+      worker.addEventListener('message',receive);
+      return ()=>worker.removeEventListener('message',receive);
+    },
+  },{name:'search-main',syncReplies:{port:port1,counter:new Int32Array(counter)}});
+  const peer={threadId:'w1' as const,link},services=[settingsThreadService,authService];
+  const fail=(message:string)=>{ready.reject(new Error(message));link.close(message);};
+  worker.onerror=event=>fail(event.message);
+  const timer=setTimeout(()=>fail('Search worker timed out'),10000);
+  try{
+    for(const service of services)service.installMain?.(peer);
+    worker.postMessage({root,port:port2,counter},[port2]);
+    await ready.promise;
+    await run(link);
+  }finally{
+    clearTimeout(timer);
+    link.close();
+    for(const service of services)service.onWorkerExit?.(peer,'test done');
+    port1.close();
+    await worker.terminate();
+  }
+}
+
+test('[H5] a worker retaining a mirrored hosted model cannot POST after main disables its provider',()=>
+  withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,settings:Settings.isolated({'models.offline':true}),disableProvider,
+      report:(details:SearchResultDetails)=>{results.push(details);}});
+    expectDisabledSearch(results[0]);
+  }),15000);
+
+for(const [query,reason] of expandedCases){
+  test(`[R25] mirrored web tool sends one POST per independent call with default hosted: ${query}`,()=>
+    withSearchWorker(async link=>{
+      let calls=0;
+      await link.call('boot',{registry,settings:expandedWebSettings(),repeatQuery:query,
+        report:(details:SearchResultDetails)=>expectExpandedSearch(details,query,reason,++calls)});
+      expect(calls).toBe(2);
+    }),15000);
+}
+
+test('[R25] mirrored concurrent searches consume only their own hosted retries, once',()=>
+  withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,settings:expandedWebSettings(),otherSettings:Settings.isolated({'models.offline':true}),
+      batch:[
+        [{id:'a',query:'unavailable'},{id:'b',query:'unavailable'},{id:'c',query:'no sources'}],
+        [{id:'d',query:'unavailable',other:true}],
+      ],report:(...details:SearchResultDetails[])=>{results.push(...details);}});
+    expect(requests.map(({body})=>body && typeof body==='object' && 'query' in body && body.query).sort()).toEqual([
+      'no sources','unavailable','unavailable','unavailable',
+    ]);
+    expect(results[0].error).toMatch(/503/);
+    expect(results[1].error).toMatch(/503/);
+    expect(results[2].error).toMatch(/no .*sources/i);
+    expect(results[3].error).toMatch(/503/);
+  }),15000);
+
+test('[R25] mirrored success and changed search parameters never block independent automatic calls',()=>
+  withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,settings,otherSettings:Settings.isolated({'models.offline':true}),
+      batch:[
+        [{id:'a',query:'release'}],[{id:'b',query:'release',other:true}],
+        [{id:'c',query:'no sources',limit:1}],[{id:'d',query:'no sources',limit:2,other:true}],
+      ],report:(...details:SearchResultDetails[])=>{results.push(...details);}});
+    expect(requests.map(request=>request.body)).toEqual([
+      {query:'release',max_results:5},{query:'release',max_results:5},
+      {query:'no sources',max_results:1},{query:'no sources',max_results:2},
+    ]);
+    expect(results[0].response.sources[0].title).toBe('Release');
+    expect(results[1].response.sources[0].title).toBe('Release');
+    expect(results[2].error).toMatch(/no .*sources/i);
+    expect(results[3].error).toMatch(/no .*sources/i);
+  }),15000);
+
+async function mirroredSearch(configured:boolean){
+  await withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    const roleSettings=(id:string)=>Settings.isolated({'models.offline':true,
+      modelRoles:{web:`omniroute/${id}`},'retry.fallbackChains':{web:[]}});
+    await link.call('boot',{registry,cooldownId,
+      settings:configured?roleSettings(cooldownId):Settings.isolated({'models.offline':true}),
+      otherSettings:configured?roleSettings('fixture-chat'):undefined,
+      report:(...details:SearchResultDetails[])=>{results.push(...details);}});
+    const [first,second,other]=results;
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({path:'/proxy/v1/search',method:'POST',body:{query:'rate limited'}});
+    expect(requests[1]).toMatchObject({path:'/proxy/v1/search',method:'POST',body:{query:'other model'}});
+    expect(first.error).toMatch(/429/);
+    expect(second.error).toMatch(/429|rate[- ]limit/i);
+    expect(other.error).toBeUndefined();
+    expect(other.response).toMatchObject({provider:'omniroute',model:'brave-search'});
+    expect(JSON.stringify(results)).not.toMatch(/private-|fixture-session/);
+  });
+}
+
+test('a mirrored automatic search respects a 429 across worker RPC without blocking another model',
+  ()=>mirroredSearch(false),15000);
+
+test('a session-bound worker tool respects a configured web role’s 429 without blocking another model',
+  ()=>mirroredSearch(true),15000);
+
+test('a cancelled search or invalid query never submits a gateway request',async()=>{
+  const before=requests.length;
+  await assert.rejects(runSearchQuery({query:'cancelled'},{...context(),signal:AbortSignal.abort()}),{name:'ToolAbortError'});
+  const {details}=await runSearchQuery({query:'a'.repeat(501)},context());
+  expect(details.error).toContain('500');
+  expect(requests.length).toBe(before);
+});
