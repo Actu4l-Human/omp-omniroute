@@ -27,6 +27,9 @@ export interface Session {
 type Registry=ExtensionContext['modelRegistry'];
 const active=new Set<WeakRef<SessionRoutes>>();
 const known=new WeakSet<object>();
+// OMP clears the same map on /fresh and /clear. Its owner survives the
+// wire reset, but a retained map must not keep a retired session alive.
+const mapOwners=new WeakMap<StateMap,WeakRef<Session>>();
 let wireBinding=0;
 const uuidV7=/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 
@@ -40,13 +43,14 @@ export function resetWireSession(session:Session):void {
 
 // /fresh closes the provider state in place, without switching transcripts.
 // A delayed close of an old binding must not invalidate its replacement.
-function trackPrimary(session:Session,id:string,map?:StateMap):void {
-  if(map && !session.wireState) {
-    const binding={map,key:`omniroute:wire:${++wireBinding}`,close(){
-      if(session.wireState===binding)resetWireSession(session);
-    }};
-    map.set(binding.key,binding);
-    session.wireState=binding;
+function trackPrimary(session:Session,id:string,map:StateMap):void {
+  const binding={map,key:`omniroute:wire:${++wireBinding}`,close(){
+    if(session.wireState===binding)resetWireSession(session);
+  }};
+  map.set(binding.key,binding);
+  session.wireState=binding;
+  if(!session.stateful) {
+    mapOwners.set(map,new WeakRef(session));
     session.stateful=true;
   }
   session.wireId=id;
@@ -110,6 +114,7 @@ export class SessionRoutes {
   }
   detach(session:Session):void {
     this.sessions.delete(session);
+    session.stateful=false;
     if(!this.sessions.size) {
       active.delete(this.#ref);
       this.guard.stop();
@@ -163,35 +168,36 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   const id=options?.sessionId,parent=options?.parentSessionId;
   const marker=id?.indexOf(':side:')??-1;
   const primary=marker<0?id:id?.slice(0,marker);
+  if(marker>=0 && (!primary || parent && parent!==primary))return refuse();
+  const map=options?.providerSessionState;
+  const previous=map && mapOwners.get(map)?.deref();
+  const mapped=previous?.stateful?previous:undefined;
   const candidates:Session[]=[];
   let identified=false;
   for(const routes of activeRoutes()) {
     const owns=routes.owns(model);
     for(const session of routes.sessions) {
       if(primary && matches(session,primary))identified=true;
-      if(owns)candidates.push(session);
+      if(owns && (!mapped || mapped===session))candidates.push(session);
     }
   }
   if(!candidates.length) {
     if(recognized(known,model))return refuse(); // Retired registry.
-    if(identified)return refuse();
+    if(identified || mapped)return refuse();
     // OMP's worker mirror invokes the captured registration with cloned rows
     // and no worker-local state map. Never infer its registry from a wire ID.
-    if(id && !options?.providerSessionState && owner.guard.registered && owner.mirrors(model))return id;
+    if(id && !map && owner.guard.registered && owner.mirrors(model))return id;
     return cliSession(model)??refuse();
   }
   const direct=primary?candidates.filter(session=>matches(session,primary)):[];
   if(identified && !direct.length)return refuse(); // Registry and session disagree.
   let targets=direct;
   if(!targets.length && parent)targets=candidates.filter(session=>matches(session,parent));
+  // Before the first dispatch after rotation, a side call needs a unique
+  // map or registry owner. Don't guess from the agent or selected model.
+  if(!targets.length && marker>=0)targets=candidates;
   if(!targets.length) {
-    // /fresh can rotate the owner before /btw or /handoff is dispatched.
-    // A single known registry binding can serve the side call, but it is
-    // not evidence of a primary ID for diagnostics or credential lookup.
-    if(marker>=0 || parent) {
-      if(!primary || marker<0 || parent && parent!==primary || candidates.length!==1 || candidates[0].wireId)return refuse();
-      return candidates[0];
-    }
+    if(parent)return refuse();
     targets=candidates;
     if(targets.length>1 && id && uuidV7.test(id)) {
       targets=targets.filter(session=>session.agent==='main');
@@ -200,15 +206,14 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   }
   if(targets.length!==1)return refuse();
   const target=targets[0];
-  // Titles and advisors have independent UUIDs; advisors even share the
-  // primary's map. Only a foreground dispatch can establish a new wire ID.
-  if(id && marker<0 && !parent) {
-    const map=options?.providerSessionState;
-    if(id===target.wireId || !target.wireId && id===target.id && !target.synthetic)trackPrimary(target,id,map);
-    else if(target.foreground && target.agent==='main' && uuidV7.test(id) && !target.wireState && (!target.stateful || map)) {
-      const selected=target.selected?.();
-      if(!selected || selected.provider===PROVIDER && selected.id===model.id)trackPrimary(target,id,map);
-    }
+  if(map && target.stateful && !mapped)return refuse();
+  if(marker>=0 && target.wireId && target.wireId!==primary)return refuse();
+  // Judges can reuse the transcript ID without a map; advisors can share
+  // the map. Neither alone proves a foreground dispatch.
+  if(id && marker<0 && !parent && map && target.foreground && !target.wireId &&
+    (id===target.id && !target.synthetic || target.agent==='main' && uuidV7.test(id))) {
+    const selected=target.selected?.();
+    if(!selected || selected.provider===PROVIDER && selected.id===model.id)trackPrimary(target,id,map);
   }
   return target;
 }

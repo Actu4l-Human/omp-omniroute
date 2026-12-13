@@ -151,7 +151,7 @@ function applyLongContext(cost: ModelCost, value: unknown, flatRead: number | un
 }
 // Exact MP3-only routes from OmniRoute's audio registry, including the Qwen routing alias.
 const mp3OnlySpeech: Record<string,true> = {
-  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true, 'minimax/speech-2.8-hd':true,
+  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true, 'hyperbolic/melo-tts':true, 'minimax/speech-2.8-hd':true,
   'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus':true, 'qct/qwen-audio-3.0-tts-plus':true,
   'deapi/Kokoro':true, 'deapi/Chatterbox':true,
   'deapi/Qwen3_TTS_12Hz_1_7B_CustomVoice':true, 'deapi/Qwen3_TTS_12Hz_1_7B_VoiceDesign':true,
@@ -160,6 +160,9 @@ function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverri
   if(override?.speech_formats)return override.speech_formats;
   if(id==='ollama-local/phonon'||/^(?:google|vertex)\/gemini-(?:2\.5-(?:flash|pro)-preview-tts|3\.1-flash-tts-preview|3\.8-flash(?:-lite)?-tts)$/.test(id))return ['wav','pcm'];
   if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
+  // Registered models use the same fixed-codec handlers as the built-in speech routes.
+  const owner=row.owned_by;
+  if(row.custom===true && (owner==='minimax'||owner==='hyperbolic') && id.startsWith(`${owner}/`) && id.length>owner.length+1)return ['mp3'];
   const formats=row.speech_formats;
   if(!Array.isArray(formats))return undefined;
   const supported=SPEECH_FORMATS.filter(format=>formats.includes(format));
@@ -192,13 +195,14 @@ function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean 
   const match=/^(?:(?:(?:eu|us|global)\.)?anthropic\.)?claude-(\w+-\d+(?:[.-]\d{1,2})?)(?:-\d{8}|-fast)?$/i.exec(base);
   return !!match && Object.hasOwn(claudeEffortBases,match[1].toLowerCase().replace('.','-'));
 }
-// Generated V4 aliases inherit the base's tiers. Do not infer aliases from arbitrary suffixes.
+// Generated aliases inherit the base's tiers. Only Go lists both spellings of V4.1 Flash.
 function fixedDeepSeekEffort(id:string,owner:string,original:Record<string,unknown>):boolean {
   if(original.custom===true)return false;
-  const match=/^(ds|deepseek|opencode-go|opencode-zen)\/deepseek-v4-(pro|flash|flash-vision-exp)-(none|low|high|max)$/.exec(id);
+  const match=/^(ds|deepseek|opencode-go|opencode-zen)\/deepseek-(v4-pro|v4-flash|v4-flash-vision-exp|flash|v4\.1-flash)-(none|low|high|max)$/.exec(id);
   if(!match)return false;
   const [,prefix,base,effort]=match;
-  if(base==='flash-vision-exp' && prefix!=='opencode-go')return false;
+  if((base==='v4-flash-vision-exp'||base==='v4.1-flash') && prefix!=='opencode-go')return false;
+  if(base==='flash' && prefix==='opencode-zen')return false;
   if(prefix==='ds'||prefix==='deepseek'){
     if(owner!=='deepseek' && owner!=='ds')return false;
   }else if(owner!==prefix)return false;

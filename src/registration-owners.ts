@@ -11,6 +11,7 @@ export class CliOwner {
   readonly #ref=new WeakRef(this);
   readonly #cached=new Map<string,string>();
   readonly #current=new Map<string,string>();
+  #sharedCache?:Map<string,string>;
   readonly session:Session;
   readonly baseUrl:string;
   readonly live:()=>boolean;
@@ -18,10 +19,21 @@ export class CliOwner {
     this.session=session;
     this.baseUrl=baseUrl;
     this.live=live;
-    owners.add(this.#ref);
     if(cached)for(const model of cached) {
       if(model.provider===PROVIDER && (model.kind??'chat')==='chat')this.#cached.set(model.id,model.api);
     }
+    // Draining this factory can clear a live registry's alias for the same
+    // source path. Remember overlapping cache hits before that evidence is lost.
+    // Freshly discovered rows already have input-array provenance.
+    if(this.#cached.size)for(const ref of owners) {
+      const owner=ref.deref();
+      if(!owner){owners.delete(ref);continue;}
+      if(owner.baseUrl!==baseUrl || !owner.#cached.size || !owner.live())continue;
+      for(const [id,api] of this.#cached)if(owner.#cached.get(id)===api) {
+        (this.#sharedCache??=new Map()).set(id,api);
+      }
+    }
+    owners.add(this.#ref);
   }
   detach():void {owners.delete(this.#ref);}
   remember(models:readonly OmniRouteModel[]):void {
@@ -34,6 +46,9 @@ export class CliOwner {
   matches(model:Model):boolean {
     return model.baseUrl===this.baseUrl && (this.#current.get(model.id)===model.api || this.#cached.get(model.id)===model.api);
   }
+  ambiguous(model:Model):boolean {
+    return this.#sharedCache?.get(model.id)===model.api;
+  }
 }
 
 export function cliSession(model:Model):Session|undefined {
@@ -44,7 +59,7 @@ export function cliSession(model:Model):Session|undefined {
     const owner=ref.deref();
     if(!owner){owners.delete(ref);continue;}
     if(key && key!==ref || !owner.matches(model) || !owner.live())continue;
-    if(match)return; // No row identity and more than one exact live roster.
+    if(match || !key && owner.ambiguous(model))return;
     match=owner.session;
   }
   return match;

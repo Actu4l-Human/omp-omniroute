@@ -168,7 +168,7 @@ test('an HTTP 429 cools down the automatic hosted search candidate without sendi
   expect(JSON.stringify([first,second])).not.toMatch(/private-|fixture-session/);
 });
 
-test('a mirrored automatic search respects a 429 across worker RPC without blocking another model',async()=>{
+async function mirroredSearch(configured:boolean){
   // Use OMP's real service codecs in a separate realm: an error factory installed only on main
   // cannot restore SearchProviderError identity in the worker running the automatic chain.
   const workerPath=join(root,'search-mirror.ts');
@@ -179,7 +179,7 @@ test('a mirrored automatic search respects a 429 across worker RPC without block
     import {RpcLink} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/rpc')};
     import {authService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/auth')};
     import {settingsThreadService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/settings')};
-    import {runSearchQuery} from ${moduleUrl('@oh-my-pi/pi-coding-agent/web/search')};
+    import {runSearchQuery,WebSearchTool} from ${moduleUrl('@oh-my-pi/pi-coding-agent/web/search')};
 
     parentPort.once('message',({root,port,counter})=>{
       setAgentDir(root);
@@ -192,7 +192,21 @@ test('a mirrored automatic search respects a 429 across worker RPC without block
       },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
       settingsThreadService.installWorker(link);
       authService.installWorker(link);
-      link.handle('boot',async({registry,settings,cooldownId,report})=>{
+      link.handle('boot',async({registry,settings,otherSettings,cooldownId,report})=>{
+        if(otherSettings){
+          // Keep the session model fixed: only the configured web role switches candidates.
+          const sessionModel=registry.find('omniroute','fixture-chat');
+          if(!sessionModel)throw new Error('Missing mirrored session model');
+          const tool=activeSettings=>new WebSearchTool({
+            authStorage:registry.authStorage,modelRegistry:registry,settings:activeSettings,
+            getActiveModel:()=>sessionModel,getSessionId:()=>'search-session',
+          });
+          const primary=tool(settings);
+          const search=async(target,query)=>(await target.execute(query,{query},AbortSignal.timeout(3000))).details;
+          await report(await search(primary,'rate limited'),await search(primary,'must skip'),
+            await search(tool(otherSettings),'other model'));
+          return;
+        }
         const search=async(id,query)=>{
           const sessionModel=registry.find('omniroute',id);
           if(!sessionModel)throw new Error('Missing mirrored model: '+id);
@@ -226,7 +240,11 @@ test('a mirrored automatic search respects a 429 across worker RPC without block
     worker.postMessage({root,port:port2,counter},[port2]);
     await ready.promise;
     const results:SearchResultDetails[]=[];
-    await link.call('boot',{registry,cooldownId,settings:Settings.isolated({'models.offline':true}),
+    const roleSettings=(id:string)=>Settings.isolated({'models.offline':true,
+      modelRoles:{web:`omniroute/${id}`},'retry.fallbackChains':{web:[]}});
+    await link.call('boot',{registry,cooldownId,
+      settings:configured?roleSettings(cooldownId):Settings.isolated({'models.offline':true}),
+      otherSettings:configured?roleSettings('fixture-chat'):undefined,
       report:(...details:SearchResultDetails[])=>{results.push(...details);}});
     const [first,second,other]=results;
     expect(requests).toHaveLength(2);
@@ -244,7 +262,13 @@ test('a mirrored automatic search respects a 429 across worker RPC without block
     port1.close();
     await worker.terminate();
   }
-},15000);
+}
+
+test('a mirrored automatic search respects a 429 across worker RPC without blocking another model',
+  ()=>mirroredSearch(false),15000);
+
+test('a session-bound worker tool respects a configured web role’s 429 without blocking another model',
+  ()=>mirroredSearch(true),15000);
 
 test('a cancelled search or invalid query never submits a gateway request',async()=>{
   const before=requests.length;

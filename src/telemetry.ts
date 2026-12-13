@@ -211,8 +211,9 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     get reportedCost(){return info.reportedUsd;},
     get discardReason():DiscardedAttemptReason{return emptyRetry?'empty-completion':'provider-error';},
-    finish(message:unknown,ended=Date.now(),originalTotal?:number):RequestRecord {
-      const m=obj(message);const usage=obj(m.usage);const ompTotalUsd=nonnegative(obj(usage.cost).total);
+    finish(message:unknown,ended=Date.now(),originalTotal?:number,observedUsage?:unknown):RequestRecord {
+      const m=obj(message);const usage=obj(observedUsage??m.usage);
+      const ompTotalUsd=nonnegative(obj(obj(m.usage).cost).total);
       const estimatedUsd=pricingStatus==='estimated'?nonnegative(originalTotal??ompTotalUsd):undefined;
       const source=info.reportedUsd!==undefined?'reported':estimatedUsd!==undefined?'estimated':'unknown';
       const ttftMs=info.ttftMs??nonnegative(m.ttft);

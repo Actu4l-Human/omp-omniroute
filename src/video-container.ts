@@ -259,12 +259,15 @@ async function text(read:Read,field:Span):Promise<string> {
   return (await read(field.start,field.end-field.start,field.end)).toString('latin1').replace(/\0+$/,'');
 }
 
-async function unsigned(read:Read,field:Span):Promise<number> {
+async function unsigned(read:Read,field:Span,minimum=1):Promise<number> {
   const length=field.end-field.start;
-  valid(length>=1&&length<=8);
+  valid(length<=8);
+  // An empty EBML unsigned integer encodes zero.
   let value=0;
-  for(const byte of await read(field.start,length,field.end))value=value*256+byte;
-  valid(Number.isSafeInteger(value));
+  if(length){
+    for(const byte of await read(field.start,length,field.end))value=value*256+byte;
+  }
+  valid(value>=minimum&&Number.isSafeInteger(value));
   return value;
 }
 
@@ -354,7 +357,7 @@ async function webm(read:Read,file:Span):Promise<void> {
       valid(!info&&item.end>item.start);
       info=true;
       for await(const field of children(read,item)){
-        if(field.id===0x2ad7b1)valid(await unsigned(read,field)>0);
+        if(field.id===0x2ad7b1)await unsigned(read,field);
       }
     }
     if(item.id===0x1654ae6b){
@@ -369,7 +372,7 @@ async function webm(read:Read,file:Span):Promise<void> {
       // A live, unknown-length cluster ends at the next Segment child.
       if(item.unknown&&levelOne.has(child.id)){at=pos;break;}
       valid(!child.unknown&&!levelOne.has(child.id));
-      if(child.id===0xe7){await unsigned(read,child);timestamp=true;}
+      if(child.id===0xe7){await unsigned(read,child,0);timestamp=true;}
       if(child.id===0xa3&&video.has(await blockTrack(read,child)))found=true;
       if(child.id===0xa0){
         for await(const block of children(read,child)){

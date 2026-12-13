@@ -265,6 +265,55 @@ test('a discovery finishing after the host timed out cannot replace retained met
   assert.match(h.notices.at(-1)!,/catalog freshness: (?:stale|unknown)/i);
   assert.equal(h.ctx.model.contextWindow,8192);
 });
+for(const order of ['before','after']) {
+  test(`a stale periodic pass finishing ${order} the competing picker cannot retire or roll back its discovery`,{timeout:5000},async(t)=>{
+    t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+    const periodicStarted=Promise.withResolvers<void>(),pickerStarted=Promise.withResolvers<void>();
+    const periodicGate=Promise.withResolvers<void>(),pickerGate=Promise.withResolvers<void>();
+    let requests=0;
+    const h=harness(async url=>{
+      const path=new URL(String(url)).pathname;
+      if(path!=='/v1/models')return doctorResponse(path);
+      if(++requests===1)return Response.json({data:[{id:'m',context_length:8192}]});
+      if(requests===2){
+        periodicStarted.resolve();await periodicGate.promise;
+        return Response.json({data:[{id:'m',context_length:16384,effort_tiers:['low']}]});
+      }
+      pickerStarted.resolve();await pickerGate.promise;
+      return Response.json({data:[{id:'m',context_length:32768,effort_tiers:['high']},{id:'no-tools',capabilities:{tool_calling:false}}]});
+    });
+    const work:Promise<unknown>[]=[];
+    t.after(async()=>{periodicGate.resolve();pickerGate.resolve();await Promise.allSettled(work);await h.handlers.get('session_shutdown')!({},h.ctx);});
+    await h.install();await h.handlers.get('session_start')!({},h.ctx);
+    const registry=h.ctx.modelRegistry,refresh=registry.refreshDiscoverableProviders;
+    let discovery={status:'ok',stale:false};
+    registry.getProviderDiscoveryState=()=>discovery;
+    registry.refreshDiscoverableProviders=async(ids:string[],strategy:string)=>{
+      await refresh(ids,strategy);
+      // OMP retains the previous rows but replaces the discovery state on rejection.
+      discovery={status:'unavailable',stale:true};
+    };
+    t.mock.timers.tick(60_000);
+    const periodic=h.timers[0]();work.push(periodic);await periodicStarted.promise;
+    const picker=h.provider.fetchDynamicModels(env.OMNIROUTE_API_KEY);work.push(picker);await pickerStarted.promise;
+    if(order==='before'){periodicGate.resolve();await periodic;}
+    t.mock.timers.tick(60_000);
+    pickerGate.resolve();const rows=await picker;
+    assert.equal(rows[0].contextWindow,32768);
+    if(order==='after'){t.mock.timers.tick(60_000);periodicGate.resolve();await periodic;}
+    await h.commands.get('omniroute-status').handler('',h.ctx);
+    const status=h.notices.at(-1)!;
+    assert.equal(h.noticeTypes.at(-1),'info');
+    assert.match(status,/catalog freshness: fresh/i);
+    assert.match(status,/last fresh success: 2026-01-01T00:02:00\.000Z/i);
+    assert.match(status,/tools-required: 1/);
+    assert.doesNotMatch(status,/refresh failed|stale|shadow/i);
+    await h.commands.get('omniroute-model').handler('m',h.ctx);
+    const details=JSON.parse(h.notices.at(-1)!);
+    assert.equal(details.accepted,true);assert.equal(details.raw.context_length,32768);
+    assert.deepEqual(details.raw.effort_tiers,['high']);
+  });
+}
 test('all-malformed discovery retains selected model metadata and freshness history without inventing removals',async(t)=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
   let malformed=false;

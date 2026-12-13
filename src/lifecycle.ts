@@ -5,7 +5,8 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError} from './gateway.ts';
 import {judgmentProviders} from './judgments.ts';
-import type {Registration} from './registration.ts';
+import {discoveryScope,type Registration} from './registration.ts';
+import {refreshProvider} from './registry-guard.ts';
 
 function isChat(model:{kind?:Model['kind']}):boolean {
   return (model.kind??'chat')==='chat';
@@ -58,28 +59,12 @@ function discoverySummary(state:Registration['state'],skipped:boolean):string {
   return `Connectivity: ${connectivity}. Credentials: ${credentials}.\nCatalog freshness: ${freshness}.${retained}${warning}`;
 }
 
-// OMP can resolve a failed online pass with cached rows and an error in the
-// discovery state. A successful empty result, however, is authoritative.
-async function refreshProvider(ctx:ExtensionContext,id:string):Promise<boolean> {
-  const registry=ctx.modelRegistry;
-  try {
-    await registry.refreshDiscoverableProviders([id],'online');
-    if(typeof registry.getProviderDiscoveryState!=='function')return true;
-    const state=registry.getProviderDiscoveryState(id);
-    return !!state && state.error===undefined && !state.stale && (state.status==='ok' || state.status==='empty');
-  } catch {
-    // Never expose host errors, which may include credential resolver details.
-    return false;
-  }
-}
-
 export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Show) {
   let alertBaseline:Catalog|undefined;
   let lastChanges:{at:string;changes:CatalogDiff}|undefined;
   let pending:Promise<void>|undefined;
   let pendingGeneration=0;let sessionGeneration=0;
   let pendingControlRevision=0;
-  let discovering=false;
   let failedJudgments:readonly string[]=[];
   let idleRebind:Promise<void>|undefined;
   let cancelIdleRebind:(()=>void)|undefined;
@@ -202,13 +187,14 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       if(generation===sessionGeneration)updateStatus(ctx);
     }
   }
-  async function discoverCatalog(ctx:ExtensionContext,generation:number):Promise<void> {
+  async function discoverCatalog(ctx:ExtensionContext,generation:number):Promise<number|undefined> {
     const owner=provider.state;
     const {discoveryAttempts,catalog,lastGood,lastSuccess}=owner;
-    discovering=true;
-    const accepted=await refreshProvider(ctx,PROVIDER);
-    discovering=false;
-    if(generation!==sessionGeneration)return;
+    const pass={owner,generation:owner.discoveryGeneration};
+    const accepted=await discoveryScope.run(pass,refreshProvider,ctx.modelRegistry,PROVIDER);
+    // A newer picker pass owns both the pending request and the snapshot,
+    // even if the older manager has just reported a stale cache fallback.
+    if(generation!==sessionGeneration || pass.generation!==owner.discoveryGeneration)return;
     // A configured manager can shadow the extension. An advanced attempt
     // counter alone is not success: OMP's timeout doesn't cancel the callback.
     const invoked=owner.discoveryAttempts!==discoveryAttempts;
@@ -217,17 +203,18 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       // Only project an accepted pass. A configured manager can shadow the
       // primary, and a failed refresh must not clear the cached speech roster.
       const speech=provider.speechProvider;
-      if(speech && ctx.modelRegistry.hasProvider?.(speech))await refreshProvider(ctx,speech);
-      return;
+      if(speech && ctx.modelRegistry.hasProvider?.(speech))await refreshProvider(ctx.modelRegistry,speech);
+      return pass.generation;
     }
     provider.invalidateDiscovery();
-    if(discoverySkipped())return;
+    if(discoverySkipped())return owner.discoveryGeneration;
     // The callback may have published just before the host rejected its result.
     owner.catalog=catalog;owner.lastGood=lastGood;owner.lastSuccess=lastSuccess;
     if(!invoked || !owner.lastError) {
       owner.lastError='OMP did not accept the OmniRoute discovery result';
       owner.lastFailure=undefined;
     }
+    return owner.discoveryGeneration;
   }
   // A stale caller must neither schedule a trailing pass nor notify the new session.
   async function refresh(ctx:ExtensionContext):Promise<boolean> {
@@ -251,11 +238,10 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
         if(generation!==sessionGeneration)return;
         const discovery=discoverCatalog(ctx,generation);
         if(owner.config.judgments) {
-          const [,results]=await Promise.all([discovery,Promise.all(judgmentProviders.map(id=>refreshProvider(ctx,id)))]);
-          if(generation!==sessionGeneration)return;
+          const [attempt,results]=await Promise.all([discovery,Promise.all(judgmentProviders.map(id=>refreshProvider(ctx.modelRegistry,id)))]);
+          if(generation!==sessionGeneration || attempt!==owner.discoveryGeneration)return;
           failedJudgments=judgmentProviders.filter((_,index)=>!results[index]);
-        } else await discovery;
-        if(generation!==sessionGeneration)return;
+        } else if(await discovery!==owner.discoveryGeneration || generation!==sessionGeneration)return;
         if(provider.syncModels(ctx))await rehydrate(ctx);
         if(generation!==sessionGeneration)return;
         const selected=ctx.models.current();
@@ -283,7 +269,6 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   function stop(shutdown=false):void {
     sessionGeneration++;clearIdleRebind();modelUpdate=undefined;
     cancelInterval?.();cancelInterval=undefined;
-    if(discovering)provider.invalidateDiscovery();
     provider.detach(shutdown);
   }
   function start(ctx:ExtensionContext):boolean {

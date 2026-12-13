@@ -4,9 +4,25 @@ import {PROVIDER} from './catalog.ts';
 type Registry=ExtensionContext['modelRegistry'];
 type Batch=Parameters<Parameters<Registry['subscribeMirror']>[0]>[0];
 const discoveries=new WeakSet<object>();
+const searches=new WeakSet<object>();
 
-export function rememberDiscovery(fetcher:object):void {
+export function rememberDiscovery(fetcher:object,search:object):void {
   discoveries.add(fetcher);
+  searches.add(search);
+}
+
+// An online pass can resolve with cached rows and a discovery error. A
+// successful empty result, however, is authoritative.
+export async function refreshProvider(registry:Registry,id:string):Promise<boolean> {
+  try {
+    await registry.refreshDiscoverableProviders([id],'online');
+    if(typeof registry.getProviderDiscoveryState!=='function')return true;
+    const state=registry.getProviderDiscoveryState(id);
+    return !!state && state.error===undefined && !state.stale && (state.status==='ok' || state.status==='empty');
+  } catch {
+    // Never expose host errors, which may include credential resolver details.
+    return false;
+  }
 }
 
 // The native hook is process-wide, but ModelRegistry clears it even when an
@@ -17,9 +33,17 @@ export class RegistryGuard {
   #source?:string;
   #fetcher?:object;
   #registry?:Registry;
+  witnessedHook=false;
 
+  // Unlike the process-wide hook, the web callback belongs to this registry.
+  // OMP deletes it synchronously on source clear, before the mirror can run.
+  get ownsWebSearch():boolean {
+    const search=this.#registry?.getProviderWebSearch?.(PROVIDER);
+    return !!search && searches.has(search);
+  }
   get registered():boolean {
-    return !!this.#registry && (!this.#unsubscribe || !!this.#fetcher);
+    return !!this.#registry && (!this.#unsubscribe || !!this.#fetcher &&
+      (typeof this.#registry.getProviderWebSearch!=='function' || this.ownsWebSearch));
   }
   owns(fetcher:object):boolean {
     return this.registered && (!this.#unsubscribe || this.#fetcher===fetcher);
@@ -59,6 +83,7 @@ export class RegistryGuard {
     apply(snapshot,true);
   }
   stop():void {
+    this.witnessedHook=false;
     this.#unsubscribe?.();
     this.#unsubscribe=undefined;
     this.#registry=undefined;

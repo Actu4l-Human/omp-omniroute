@@ -179,6 +179,37 @@ for(const access of ['denied','omitted']){
   assert.doesNotMatch(notes,/No usable usage/);
  });
 }
+for(const native of [false,true]){
+ test(`a week expiring between probes stays informational in the ${native?'native':'full'} report`,async t=>{
+  const resetAt='2026-12-14T00:00:00Z';
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(resetAt)-1_000});
+  const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},
+   periodStartAt:'2026-12-07T00:00:00Z',resetAt,used:5,limit:5,remaining:0,utilization:1,exceeded:true};
+  const fetchImpl:typeof fetch=async url=>{
+   if(String(url).endsWith('/v1/me/status'))return Response.json({generatedAt:new Date().toISOString(),limits:[weekly]});
+   // Let self-service sample the exhausted week before the legacy request crosses Monday midnight.
+   await Promise.resolve();
+   t.mock.timers.tick(2_000);
+   return Response.json({allowed:true,personal:{
+    weeklyWindowStartIso:resetAt,weeklyResetAtIso:'2026-12-21T00:00:00Z',weeklySpentUsd:0,weeklyLimitUsd:5,weeklyExceeded:false,
+   }});
+  };
+  const report=native?await createUsageProvider(config,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
+   :await fetchUsageSnapshot(config,'secret',fetchImpl);
+  assert.ok(report);
+  if(native){
+   // OMP counts even expired limits, and the new legacy week alone cannot establish key-wide headroom.
+   assert.deepEqual(report.limits,[]);
+   const notes=report.notes!.join(' ');
+   assert.match(notes,/weekly.*\b5\b/i);
+   assert.match(notes,/expired|stale|rollover|unconfirmed|not confirmed|unverified|not verified/i);
+   assert.doesNotMatch(notes,/No usable usage/);
+  }else{
+   assert.ok(report.limits.some(l=>l.amount.limit===5 && l.amount.unit==='usd'));
+   assert.ok(report.limits.every(l=>!l.scope.shared));
+  }
+ });
+}
 test('weekly spend, cap, block and reset come from the same enforcement window in both reports',async()=>{
  const resetAt='2026-12-14T00:00:00Z';
  const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},

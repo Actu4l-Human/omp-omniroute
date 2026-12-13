@@ -159,6 +159,26 @@ function doctorWithOnly(path:string,response:Response){
   return new Response(null,{status:403});
  });
 }
+const minuteQuota={id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},
+ periodStartAt:generatedAt,resetAt:'2026-12-01T12:01:00.000Z',used:.5,limit:10,remaining:9.5,utilization:.05,exceeded:false};
+test('fractional sliding-minute RPM and TPM independently verify the bearer through self-status',async()=>{
+ for(const quota of [minuteQuota,{...minuteQuota,id:'key_quota:tpm',metric:'tokens'}]){
+  const payload={...selfStatus,generatedAt:'2026-12-01T12:00:30.000Z',limits:[quota]};
+  const report=await doctorWithOnly(protectedPaths['self-status'],Response.json(payload));
+  for(const id of ['self-status','authentication'])assert.equal(report.checks.find(c=>c.id===id)?.status,'ok',quota.id);
+  assert.doesNotMatch(JSON.stringify(report),/private detail|secret/);
+ }
+});
+test('malformed quota counters and fractional non-sliding counts cannot verify the bearer',async()=>{
+ for(const quota of [
+  {...minuteQuota,used:-.5},{...minuteQuota,used:'0.5'},{...minuteQuota,used:null},{...minuteQuota,limit:10.5},
+  {...minuteQuota,window:'daily'},{...minuteQuota,source:'token_limit',metric:'tokens',id:'token_limit:input'},
+  {...minuteQuota,source:'token_limit',metric:'tokens',id:'token_limit:input',window:'daily'},
+ ]){
+  const report=await doctorWithOnly(protectedPaths['self-status'],Response.json({...selfStatus,limits:[quota]}));
+  for(const id of ['self-status','authentication'])assert.equal(report.checks.find(c=>c.id===id)?.status,'warning',JSON.stringify(quota));
+ }
+});
 test('malformed recognized fields and a bare allow flag are not protected authentication evidence',async()=>{
  for(const [id,payload] of [
   ['self-status',{usage:{tokens:{inputTokens:'private detail'}}}],

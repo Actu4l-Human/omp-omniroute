@@ -78,7 +78,10 @@ function isLimit(entry:unknown):boolean {
  const row=asRecord(entry);
  if(typeof row?.id!=='string' || !row.id.trim() || nonnegative(row.used)===undefined || nonnegative(row.limit)===undefined)return false;
  if(row.metric==='usd')return true;
- return (row.metric==='tokens' || row.metric==='requests') && Number.isSafeInteger(row.used) && Number.isSafeInteger(row.limit);
+ if((row.metric!=='tokens' && row.metric!=='requests') || !Number.isSafeInteger(row.limit))return false;
+ if(Number.isInteger(row.used))return Number.isSafeInteger(row.used);
+ // Sliding RPM and TPM include a weighted share of the previous minute.
+ return row.source==='key_quota' && row.window==='minute' && row.id===(row.metric==='tokens'?'key_quota:tpm':'key_quota:rpm');
 }
 
 function isSelfStatus(root:Record<string,unknown>):boolean {

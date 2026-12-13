@@ -36,7 +36,8 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     on:(name:string,handler:Function)=>handlers.set(name,handler)} as unknown as ExtensionAPI;
   const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
   const notices:{message:string;type?:string}[]=[];
-  const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session'},modelRegistry:{getApiKeyForProvider:resolve},
+  const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
+    modelRegistry:{getApiKeyForProvider:resolve},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   registerVideo(pi,{...config,timeoutMs:options.timeoutMs??config.timeoutMs},async(input,init)=>{
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
@@ -44,11 +45,12 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     return serve();
   },options.wireSessionId);
   const run=(args:string,hasUI=true)=>commands.get('omniroute-video')!.handler(args,{...ctx,hasUI});
+  async function transitionBlocked(event:typeof transitions[number]){
+    const result=await handlers.get(event.type)?.(event,ctx);
+    return result?.cancel===true;
+  }
   async function assertTransitionsBlocked(blocked:boolean){
-    for(const event of transitions){
-      const result=await handlers.get(event.type)?.(event,ctx);
-      assert.equal(result?.cancel===true,blocked,event.type);
-    }
+    for(const event of transitions)assert.equal(await transitionBlocked(event),blocked,event.type);
   }
   function assertUncertainSubmission(){
     assert.deepEqual(requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/fal/run`]]);
@@ -58,9 +60,10 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.ok(notice.message.includes(job));
     assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
     assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
-    assert.doesNotMatch(JSON.stringify(notices),/upstream-id|private-error|fixture-effective|private-prompt|https:|saved/i);
+    assert.doesNotMatch(JSON.stringify(notices),/upstream-id|private-error|fixture-effective|private-prompt|https:|saved|omniroute-video poll/i);
+    return notice.message;
   }
-  return {ctx,run,requests,notices,cwd,assertTransitionsBlocked,assertUncertainSubmission,
+  return {ctx,run,requests,notices,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,
     files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
 
@@ -143,6 +146,53 @@ test('approving generation or queue after switching sessions cannot submit with 
     assert.deepEqual(h.files(),[]);
     assert.deepEqual(h.notices,[]);
   }
+});
+
+async function approvedGeneration(t:TestContext){
+  const h=paidCommand(t,generate);
+  const confirming=Promise.withResolvers<boolean>();
+  const approval=Promise.withResolvers<boolean>();
+  h.ctx.ui.confirm=()=>{
+    confirming.resolve(true);
+    return approval.promise;
+  };
+  const running=h.run(generate);
+  assert.equal(await Promise.race([confirming.promise,running]),true);
+  approval.resolve(true);
+  // The handler awaits this promise first. Resume after it starts the final
+  // preflight, before the filesystem can complete its asynchronous checks.
+  await approval.promise;
+  assert.deepEqual(h.requests,[]);
+  return {h,running};
+}
+
+for(const event of transitions){
+  test(`${event.type} during approved generation preflight cannot leave a stale paid request`,async t=>{
+    const {h,running}=await approvedGeneration(t);
+    // OMP checks cancellation once, then awaits abort/flush with the old ID still visible.
+    const blocked=await h.transitionBlocked(event);
+    await running;
+    if(blocked){
+      assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+      assert.deepEqual(h.clip(),video);
+    } else {
+      assert.deepEqual(h.requests,[]);
+      assert.deepEqual(h.files(),[]);
+    }
+    await h.assertTransitionsBlocked(false);
+  });
+}
+
+test('/move during approved generation preflight invalidates consent despite an unchanged command cwd and session ID',async t=>{
+  const {h,running}=await approvedGeneration(t);
+  const moved=join(h.cwd,'moved');
+  mkdirSync(moved,{mode:0o700});
+  h.ctx.sessionManager.getCwd=()=>moved;
+  await running;
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),['moved']);
+  assert.deepEqual(readdirSync(moved),[]);
+  await h.assertTransitionsBlocked(false);
 });
 
 for(const outcome of ['generation','queued','uncertain'] as const){
@@ -308,12 +358,33 @@ test('Fal 202 with a stalled body retains the safe header across the request dea
   assert.ok(cancelled);
 });
 
+function assertRequestReference(message:string,id:string){
+  assert.match(message,new RegExp(String.raw`(?:request|correlation|recovery|header)\b[^;(),\n]{0,32}${id}`,'i'));
+  assert.doesNotMatch(message,new RegExp(String.raw`\bjob(?:\s+id)?\s*[:#=]?\s*${id}`,'i'));
+}
+
+test('a bodyless Fal 400 can have a correlation UUID even when no job was reserved',async t=>{
+  const h=harness(t,()=>new Response(null,{status:400,headers:{'X-Request-ID':job}}));
+  await h.run(queue);
+  assertRequestReference(h.assertUncertainSubmission(),job);
+});
+
+test('conflicting Fal 202 IDs retain distinct body and header references without recommending a poll',async t=>{
+  const request='c3c801b2-948f-4528-9a61-7d93c7b45231';
+  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE',request_id:'upstream-id',status_url:media},
+    {status:202,headers:{'X-Request-ID':request}}));
+  await h.run(queue);
+  const message=h.assertUncertainSubmission();
+  assert.match(message,new RegExp(String.raw`\b(?:job|body|receipt)\b[^;(),\n]{0,32}${job}`,'i'));
+  assertRequestReference(message,request);
+});
+
 const uncertainStatuses=[400,500,501,502,503,504,599];
 for(const status of uncertainStatuses){
-  test(`an uncertain Fal submission preserves the local ${status} receipt and warns against resubmission`,async t=>{
+  test(`an uncertain Fal ${status} submission preserves the request reference and warns against resubmission`,async t=>{
     const h=harness(t,()=>Response.json({error:{message:privateDetail}},{status,headers:{'X-Request-ID':job}}));
     await h.run(queue);
-    h.assertUncertainSubmission();
+    assertRequestReference(h.assertUncertainSubmission(),job);
   });
 }
 
@@ -447,6 +518,7 @@ test('a destination created during confirmation prevents a paid generation reque
   assert.equal(h.clip().toString(),'keep');
   assert.deepEqual(h.files(),['clip.mp4']);
   assert.match(h.notices[0].message,/exists|unused|new filename/i);
+  await h.assertTransitionsBlocked(false);
 });
 
 test('a writable nonsticky ancestor of a private output directory prevents paid generation',{skip:process.platform==='win32'},async t=>{

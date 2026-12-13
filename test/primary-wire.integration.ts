@@ -12,7 +12,8 @@ import {installOmniRoute} from '../src/extension.ts';
 
 const primary='01965a7d-0800-7000-8000-000000000001';
 const fresh='01965a7d-0800-7000-8000-000000000002';
-const keyFor=(id?:string)=>id===primary?'fixture-primary':id===fresh?'fixture-fresh':'fixture-auxiliary';
+const child='01965a7d-0800-7000-8000-000000000005';
+const keyFor=(id?:string)=>id===primary?'fixture-primary':id===fresh?'fixture-fresh':id===child?'fixture-child':'fixture-auxiliary';
 const tagFor=(id:string)=>'omp-'+createHash('sha256').update('omp-omniroute/session/'+id).digest('hex').slice(0,32);
 type ProviderState=NonNullable<SimpleStreamOptions['providerSessionState']>;
 type DispatchOptions=Pick<SimpleStreamOptions,'providerSessionState'|'parentSessionId'|'promptCacheKey'>;
@@ -21,14 +22,17 @@ type PrimarySession={
   freshSession:()=>void;
   reload:()=>Promise<void>;
   compacting:(id:string)=>Promise<void>;
+  beforeTurn:()=>Promise<void>;
   beginTurn:()=>Promise<void>;
   startAgent:()=>Promise<void>;
   dispatch:(id:string,options?:DispatchOptions,credentialId?:string)=>Promise<void>;
   dispatchPrimary:(id:string)=>Promise<void>;
   checkCurrent:(id?:string)=>Promise<void>;
+  history:()=>Promise<{agent:string;sessionTag:string}[]>;
 };
+type Scenario=(session:PrimarySession,retainChild:()=>Promise<PrimarySession>)=>Promise<void>;
 
-async function withTranscript(run:(session:PrimarySession)=>Promise<void>){
+async function withTranscript(run:Scenario){
   const root=await mkdtemp(join(tmpdir(),'omp-primary-wire-'));
   const restoreDirs=__saveDirsForTests();
   const sourceId=join(root,'index.ts');
@@ -40,22 +44,27 @@ async function withTranscript(run:(session:PrimarySession)=>Promise<void>){
     const registry=new ModelRegistry(auth,undefined,{
       ignoreLocalModelConfig:true,fetch:async()=>{throw new Error('Unexpected registry network request');},
     });
-    const handlers=new Map<string,Function>(),commands=new Map<string,Function>();
-    const sessionFile=join(root,'transcript.jsonl');
-    let selected:Model|undefined,notice='';
-    const ctx={modelRegistry:registry,models:{current:()=>selected},isIdle:()=>true,hasUI:false,
-      agent:{kind:'main',id:'Main',name:'main',depth:0},sessionManager:{getSessionId:()=>primary,getSessionFile:()=>sessionFile},
-      ui:{notify:(message:string)=>{notice=message;}},setInterval:()=>1,clearTimer:()=>{}};
-    const pi={
-      on:(name:string,handler:Function)=>handlers.set(name,handler),
-      registerCommand:(name:string,command:{handler:Function})=>commands.set(name,command.handler),
-      registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
-        ...config,...(config.apiKey?{apiKey:'fixture-catalog'}:{}),
-      },sourceId),
-    };
     const lookups:{path:string;tag:string|null;authorization:string|null}[]=[];
+    const credentialIds:(string|undefined)[]=[];
+    const shutdown:(()=>Promise<void>)[]=[];
     registry.syncExtensionSources([sourceId]);
-    try {
+    const bind=async(transcript:string,kind:'main'|'sub'):Promise<PrimarySession>=>{
+      const handlers=new Map<string,Function>(),commands=new Map<string,Function>();
+      const sessionFile=join(root,`${transcript}.jsonl`);
+      let selected:Model|undefined,notice='';
+      const agent=kind==='main'?{kind,id:'Main',name:'main',depth:0}:{kind,id:'0-Explore',name:'explore',parentId:'Main',depth:1};
+      const ctx={modelRegistry:registry,models:{current:()=>selected},isIdle:()=>true,hasUI:false,
+        agent,sessionManager:{getSessionId:()=>transcript,getSessionFile:()=>sessionFile},
+        ui:{notify:(message:string)=>{notice=message;}},setInterval:()=>1,clearTimer:()=>{}};
+      shutdown.push(async()=>{await handlers.get('session_shutdown')?.({},ctx);});
+      const pi={
+        on:(name:string,handler:Function)=>handlers.set(name,handler),
+        registerCommand:(name:string,command:{handler:Function})=>commands.set(name,command.handler),
+        registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
+          ...config,...(config.apiKey?{apiKey:'fixture-catalog'}:{}),
+        },sourceId),
+      };
+      if(kind==='sub')registry.clearSourceRegistrations(sourceId);
       await installOmniRoute(pi as unknown as ExtensionAPI,{
         OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-catalog',
         OMNIROUTE_INSPECT_REQUESTS:'true',OMNIROUTE_TIMEOUT_MS:'1000',
@@ -70,13 +79,6 @@ async function withTranscript(run:(session:PrimarySession)=>Promise<void>){
       await handlers.get('session_start')!({},ctx);
       selected=registry.find('omniroute','fixture-native');
       expect(selected?.api).toBe('openai-completions');
-      // Give both the SDK's request resolver and the diagnostic command session-pinned keys.
-      const credentialIds:(string|undefined)[]=[];
-      registry.getApiKeyWithCredentialForProvider=async(provider,id)=>{
-        if(provider!=='omniroute')return undefined;
-        credentialIds.push(id);
-        return {apiKey:keyFor(id)};
-      };
       const state:ProviderState=new Map();
       const freshSession=()=>{
         // AgentSession.freshSession closes provider state in place without emitting session_clear.
@@ -92,8 +94,11 @@ async function withTranscript(run:(session:PrimarySession)=>Promise<void>){
       const startAgent=async()=>{
         await handlers.get('agent_start')?.({type:'agent_start'},ctx);
       };
-      const beginTurn=async()=>{
+      const beforeTurn=async()=>{
         await handlers.get('before_agent_start')!({type:'before_agent_start',reason:'prompt',prompt:'Hello',systemPrompt:[]},ctx);
+      };
+      const beginTurn=async()=>{
+        await beforeTurn();
         await startAgent();
       };
       const dispatch=async(sessionId:string,options:DispatchOptions={},credentialId=sessionId)=>{
@@ -135,9 +140,24 @@ async function withTranscript(run:(session:PrimarySession)=>Promise<void>){
         await handlers.get('agent_end')?.({type:'agent_end',messages:[]},ctx);
         await checkCurrent(id);
       };
-      await run({state,freshSession,reload,compacting,beginTurn,startAgent,dispatch,dispatchPrimary,checkCurrent});
+      const history=async()=>{
+        notice='';
+        await commands.get('omniroute-requests')!('current',ctx);
+        return JSON.parse(notice).requests;
+      };
+      return {state,freshSession,reload,compacting,beforeTurn,beginTurn,startAgent,dispatch,dispatchPrimary,checkCurrent,history};
+    };
+    try {
+      const parent=await bind(primary,'main');
+      // Give both the SDK's request resolver and the diagnostic command session-pinned keys.
+      registry.getApiKeyWithCredentialForProvider=async(provider,id)=>{
+        if(provider!=='omniroute')return undefined;
+        credentialIds.push(id);
+        return {apiKey:keyFor(id)};
+      };
+      await run(parent,()=>bind(child,'sub'));
     } finally {
-      try {await handlers.get('session_shutdown')?.({},ctx);}
+      try {await Promise.all(shutdown.map(stop=>stop()));}
       finally {registry.clearSourceRegistrations(sourceId);}
     }
   } finally {
@@ -149,11 +169,11 @@ async function withTranscript(run:(session:PrimarySession)=>Promise<void>){
   }
 }
 
-async function withPrimary(run:(session:PrimarySession)=>Promise<void>){
-  await withTranscript(async session=>{
+async function withPrimary(run:Scenario){
+  await withTranscript(async(session,retainChild)=>{
     await session.beginTurn();
     await session.dispatchPrimary(primary);
-    await run(session);
+    await run(session,retainChild);
   });
 }
 
@@ -163,6 +183,19 @@ test('a resumed transcript alone cannot authorize current diagnostics before pri
     await beginTurn();
     await checkCurrent();
     await dispatchPrimary(primary);
+  });
+},10000);
+
+test('a mapless auto-thinking judge using the transcript ID cannot authorize current diagnostics, even across /fresh',async()=>{
+  await withTranscript(async({beforeTurn,dispatch,checkCurrent,freshSession,beginTurn,dispatchPrimary})=>{
+    await beforeTurn();
+    // OMP classifies before agent_start, with the session ID but no parent or provider state.
+    await dispatch(primary);
+    await checkCurrent();
+    freshSession();
+    await checkCurrent();
+    await beginTurn();
+    await dispatchPrimary(fresh);
   });
 },10000);
 
@@ -226,6 +259,29 @@ for(const side of ['handoff','btw'] as const){
     });
   },10000);
 }
+
+test('/btw after /fresh belongs to the parent state map even with a retained task child in the registry',async()=>{
+  await withPrimary(async(parent,retainChild)=>{
+    const task=await retainChild();
+    await task.beginTurn();
+    await task.dispatchPrimary(child);
+    await parent.checkCurrent(primary);
+    parent.freshSession();
+    await parent.checkCurrent();
+    const side=`${fresh}:side:conversation:topic`;
+    await parent.dispatch(side,{promptCacheKey:fresh,parentSessionId:fresh,providerSessionState:parent.state},fresh);
+    await parent.checkCurrent();
+    await task.checkCurrent(child);
+    expect(await parent.history()).toMatchObject([
+      {agent:'main',sessionTag:tagFor(side)},
+      {agent:'main',sessionTag:tagFor(primary)},
+    ]);
+    expect(await task.history()).toMatchObject([{agent:'sub',sessionTag:tagFor(child)}]);
+    await parent.beginTurn();
+    await parent.dispatchPrimary(fresh);
+    await task.checkCurrent(child);
+  });
+},10000);
 
 test('resume or manual retry after /fresh rebinds current on agent_start without before_agent_start',async()=>{
   await withPrimary(async({freshSession,startAgent,dispatchPrimary,checkCurrent})=>{

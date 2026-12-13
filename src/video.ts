@@ -75,9 +75,11 @@ function safeReference(value:unknown,key:string,prompt:string):value is string {
     !prompt.includes(value) && !(prompt.length>=8 && value.includes(prompt));
 }
 
-function uncertainSubmission(id?:string,status?:number):string {
+function uncertainSubmission({receipt,requestId,status}:{receipt?:string;requestId?:string;status?:number}):string {
   const http=status?` (HTTP ${status})`:'';
-  return `Fal submission outcome unknown${http}${id?` (local job ID: ${id})`:''}. You may have been charged. Do not resubmit; check with the gateway operator.`;
+  const body=receipt?` (receipt ID: ${receipt})`:'';
+  const header=requestId && requestId!==receipt?` (request reference: ${requestId})`:'';
+  return `Fal submission outcome unknown${http}${body}${header}. You may have been charged. Do not resubmit; check with the gateway operator.`;
 }
 
 function failure(error:unknown,saving:boolean,action:Command['action']):string {
@@ -119,7 +121,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
   let saving=false;
   try {
     // Ordinary generation polls at the gateway; its provider request_id is not a native Fal job.
-    const {payload,falJobId}=command.action==='generate'?
+    const {payload,falRequestId}=command.action==='generate'?
       await requestGateway(config,'video',key,fetchImpl,{body:{model:command.id,prompt:command.prompt,response_format:'b64_json'},timeoutMs:generationMinutes*60_000}):
       command.action==='queue'?
         await requestGateway(config,'falSubmit',key,fetchImpl,{body:{endpoint_id:command.id,transport:'queue',input:{prompt:command.prompt}}}):
@@ -139,10 +141,11 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       const status=typeof result?.status==='string'?result.status.toUpperCase():'';
       let id:string;
       if(command.action==='queue'){
-        const header=localFalId(falJobId,key,command.prompt);
+        const requestId=localFalId(falRequestId,key,command.prompt);
         const receipt=localFalId(result?.id,key,command.prompt);
-        if(!receipt || (header && header!==receipt))return [uncertainSubmission(header),'warning'];
-        if(result?.error || result?.allowed===false)return [uncertainSubmission(receipt),'warning'];
+        if(!receipt || (requestId && requestId!==receipt) || result?.error || result?.allowed===false){
+          return [uncertainSubmission({receipt,requestId}),'warning'];
+        }
         id=receipt;
       } else {
         if(!current())return;
@@ -150,10 +153,10 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         id=command.id;
       }
       if(failed.includes(status))return ['Fal video job failed or was cancelled.','error'];
-      if(status==='SUBMISSION_UNKNOWN')return [uncertainSubmission(id),'warning'];
+      if(status==='SUBMISSION_UNKNOWN')return [uncertainSubmission({receipt:id}),'warning'];
       if(status==='SUBMITTED')return [`Fal job ${id} was submitted, but tracking is incomplete. Do not resubmit; check with the gateway operator.`,'warning'];
       if(!pending.includes(status) && status!=='COMPLETED'){
-        return command.action==='queue'?[uncertainSubmission(id),'warning']:['Unrecognized Fal job status. Check the gateway.','error'];
+        return command.action==='queue'?[uncertainSubmission({receipt:id}),'warning']:['Unrecognized Fal job status. Check the gateway.','error'];
       }
       if(command.action==='queue'){
         const state=status==='COMPLETED'?'completed':'pending';
@@ -170,7 +173,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
     return cleanupWarning?[`${saved} Temporary file cleanup was incomplete. Do not resubmit.`,'warning']:[saved,'info'];
   } catch(error){
     if(command.action==='queue' && error instanceof FalSubmissionError){
-      return [uncertainSubmission(localFalId(error.jobId,key,command.prompt),error.status),'warning'];
+      return [uncertainSubmission({requestId:localFalId(error.requestId,key,command.prompt),status:error.status}),'warning'];
     }
     return [failure(error,saving,command.action),'error'];
   }
@@ -202,7 +205,9 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
       const session=ctx.sessionManager.getSessionId();
       // A resolver returning undefined means provider-wide auth, never a transcript pin.
       const wireId=wireSessionId(ctx);
-      const current=()=>session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd;
+      // OMP snapshots ctx.cwd when creating the command context; /move updates the session manager.
+      const current=()=>session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
+        (typeof ctx.sessionManager.getCwd!=='function' || cwd===ctx.sessionManager.getCwd());
       if(command.action!=='queue'){
         try {validateVideoFilename(command.filename);}
         catch {return ctx.ui.notify('Choose a plain .mp4 or .webm filename in the current directory, not a path.','warning');}
@@ -219,10 +224,11 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
       if(command.action==='poll' && !safeReference(command.id,key,''))return ctx.ui.notify('Invalid Fal job ID.','error');
       if(paid){
         if(await ctx.ui.confirm('Submit a potentially billable video request?',limits)!==true || !current())return;
-        if(command.action==='generate' && (!await readyForOutput(ctx,command,current) || !current()))return;
+        // OMP checks the transition guard only once, before asynchronously switching sessions.
         outstanding++;
       }
       try {
+        if(command.action==='generate' && (!await readyForOutput(ctx,command,current) || !current()))return;
         const notice=await runVideo(command,config,key,fetchImpl,cwd,current);
         if(notice && (paid || current())){
           // If the TUI cannot display the receipt, let OMP report the same

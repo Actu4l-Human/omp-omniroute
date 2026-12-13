@@ -10,10 +10,11 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
   reportedCost:boolean,onDiscardedAttempt:StreamOptions['onDiscardedAttempt']) {
   let timestamp=0;
   let input=0,output=0,cacheRead=0,cacheWrite=0;
+  let cttl:AssistantMessage['usage']['cttl'];
   let failure:AssistantMessage|undefined;
   const message=():AssistantMessage=>({
     role:'assistant',api:model.api,provider:model.provider,model:model.id,content:[],timestamp,stopReason:'error',
-    usage:{input,output,cacheRead,cacheWrite,totalTokens:input+output+cacheRead+cacheWrite,
+    usage:{input,output,cacheRead,cacheWrite,...(cttl?{cttl}:{}),totalTokens:input+output+cacheRead+cacheWrite,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
   });
   // Messages updates are cumulative snapshots with optional fields. Responses
@@ -24,6 +25,14 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
       output=nonnegative(frame.output_tokens)??output;
       cacheRead=nonnegative(frame.cache_read_input_tokens)??cacheRead;
       cacheWrite=nonnegative(frame.cache_creation_input_tokens)??cacheWrite;
+      // As in OMP's applyAnthropicUsageExtras, an omitted breakdown carries
+      // forward; a supplied breakdown replaces both buckets, even at zero.
+      const creation=frame.cache_creation as Record<string,unknown>|undefined;
+      if(creation!=null){
+        const ephemeral5m=nonnegative(creation.ephemeral_5m_input_tokens);
+        const ephemeral1h=nonnegative(creation.ephemeral_1h_input_tokens);
+        cttl=ephemeral5m||ephemeral1h?{...(ephemeral5m?{ephemeral5m}:{}),...(ephemeral1h?{ephemeral1h}:{})}:undefined;
+      }
     }else if(model.api==='openai-responses'&&event==='response.failed'&&
       (frame.input_tokens!==undefined||frame.output_tokens!==undefined)){
       const failed=message();
@@ -38,22 +47,28 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
       output=nonnegative(frame.completion_tokens)??0;
     }
   }
-  function account(result:AssistantMessage,estimateFailure=false) {
-    const {usage}=result;
-    // response.failed bypasses native pricing. Estimate on a separate accumulator:
-    // inspection alone must never change what OMP bills for the delivered error.
-    const estimate=estimateFailure&&model.api==='openai-responses'&&result.stopReason==='error'&&usage.totalTokens>0&&usage.cost.total===0
-      ?calculateCost(model,{...usage,cost:{...usage.cost}},result.timestamp).total:usage.cost.total;
+  function charge(result:AssistantMessage) {
     const reported=observer.reportedCost;
-    if(reportedCost&&reported!==undefined)applyReportedCost(usage.cost,reported);
-    return estimate;
+    if(reportedCost&&reported!==undefined)applyReportedCost(result.usage.cost,reported);
+  }
+  function account(result:AssistantMessage,estimateFailure=false) {
+    // Cancellation during a Responses retry wait delivers an empty native
+    // result. Inspect the retained failure, but only bill the delivered result.
+    const inspected=result.stopReason==='aborted'&&result.usage.totalTokens===0&&failure?failure:result;
+    const {usage}=inspected;
+    // response.failed bypasses native pricing. Never change OMP's totals just to estimate it.
+    const estimate=estimateFailure&&model.api==='openai-responses'&&inspected.stopReason==='error'&&usage.totalTokens>0&&usage.cost.total===0
+      ?calculateCost(model,{...usage,cost:{...usage.cost}},inspected.timestamp).total:usage.cost.total;
+    charge(result);
+    return {estimate,usage};
   }
   function reset() {
     input=output=cacheRead=cacheWrite=0;
+    cttl=undefined;
     failure=undefined;
   }
   function discarded(result:AssistantMessage,reason:DiscardedAttemptReason) {
-    account(result);
+    charge(result);
     reset();
     observer.discarded(result,reason);
     try{onDiscardedAttempt?.(result,reason);}catch{/* Like OMP, don't fail inference on journal errors. */}

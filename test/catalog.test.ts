@@ -168,6 +168,45 @@ test('generated DeepSeek V4 selectors keep their fixed effort even with the base
     }
   }
 });
+test('DeepSeek 4.1 generated selectors suppress competing effort only on verified native and Go routes',()=>{
+  for(const [base,owned_by] of [
+    ['ds/deepseek-flash','deepseek'],['deepseek/deepseek-flash','deepseek'],
+    ['opencode-go/deepseek-flash','opencode-go'],['opencode-go/deepseek-v4.1-flash','opencode-go'],
+  ]){
+    const efforts=['low','high','max'];
+    const tiers=owned_by==='deepseek'?['none',...efforts]:efforts;
+    const ids=[base,...tiers.map(tier=>`${base}-${tier}`)];
+    const data=ids.map(id=>chat({id,owned_by,capabilities:{reasoning:true,effort_tiers:tiers}}));
+    for(const native of [true,false]){
+      const {models}=mapCatalog({data},config(),{},native);
+      assert.deepEqual(models.map(m=>m.id),ids);
+      assert.deepEqual(models[0].thinking?.efforts,efforts,base);
+      for(const model of models.slice(1)){
+        assert.equal(model.thinking,undefined,model.id);
+        const compat=openAICompat(model);
+        assert.equal(compat.supportsReasoningEffort,false,model.id);
+        assert.equal(compat.supportsReasoningParams,false,model.id);
+        assert.equal(compat.omitReasoningEffort,true,model.id);
+        assert.equal(compat.reasoningDisableMode,'omit',model.id);
+      }
+    }
+  }
+});
+test('DeepSeek 4.1 literal, custom, foreign and unadvertised tier IDs keep their effort controls',()=>{
+  const capabilities={reasoning:true,effort_tiers:['low','high','max']};
+  const data=[
+    {id:'ds/deepseek-flash-high',owned_by:'deepseek',custom:true},
+    {id:'ds/deepseek-flash-low',owned_by:'combo'},
+    {id:'ds/deepseek-v4.1-flash-high',owned_by:'deepseek'},
+    {id:'opencode-go/deepseek-v4.1-flash-none',owned_by:'opencode-go'},
+    {id:'opencode-go/deepseek-flash-max',owned_by:'deepseek'},
+    {id:'opencode-zen/deepseek-flash-high',owned_by:'opencode-zen'},
+    {id:'cu/deepseek-v4.1-flash-high',owned_by:'cursor'},
+  ].map(row=>chat({...row,capabilities}));
+  const {models}=mapCatalog({data},config(),{},true);
+  assert.deepEqual(models.map(m=>m.id),data.map(row=>row.id));
+  for(const model of models)assert.deepEqual(model.thinking?.efforts,['low','high','max'],model.id);
+});
 test('literal and unrelated DeepSeek-like suffixes retain the advertised reasoning dial',()=>{
   const capabilities={reasoning:true,effort_tiers:['none','low','high','max']};
   const data=[
@@ -271,6 +310,31 @@ test('Gemini and Vertex speech serve WAV or PCM and MiniMax serves MP3 unless ex
   for(const [id,override] of Object.entries(overrides)){
     assert.deepEqual(reviewed.models.find(m=>m.id===id)?.speechFormats,override.speech_formats,id);
   }
+});
+test('Hyperbolic Melo and registered MiniMax speech are MP3-only unless explicitly overridden',()=>{
+  const speech={type:'audio',subtype:'speech',speech_formats:['wav','mp3']};
+  const custom={...speech,custom:true,api_format:'audio-speech',supported_endpoints:['audio-speech']};
+  const hyperbolic='hyperbolic/melo-tts',minimax='minimax/speech-studio';
+  const data=[
+    {...speech,id:hyperbolic,owned_by:'hyperbolic'},
+    {...custom,id:'hyperbolic/studio',owned_by:'hyperbolic'},
+    {...custom,id:minimax,owned_by:'minimax'},
+    {...speech,id:'minimax/unregistered',owned_by:'minimax',speech_formats:['wav']},
+    {...speech,id:'other/melo-tts',owned_by:'other',speech_formats:['wav']},
+    {...custom,id:'minimax/foreign',owned_by:'other',speech_formats:['wav']},
+    {...custom,id:'other/speech-studio',owned_by:'minimax',speech_formats:['pcm']},
+    {...custom,id:'minimax/asr',owned_by:'minimax',subtype:'transcription'},
+  ];
+  assert.deepEqual(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]),[
+    [hyperbolic,['mp3']],['hyperbolic/studio',['mp3']],[minimax,['mp3']],
+    ['minimax/unregistered',['wav']],['other/melo-tts',['wav']],
+    ['minimax/foreign',['wav']],['other/speech-studio',['pcm']],['minimax/asr',undefined],
+  ]);
+  const reviewed=mapCatalog({data},config(),{
+    [hyperbolic]:{speech_formats:['flac']},[minimax]:{speech_formats:['pcm','wav']},
+  });
+  assert.deepEqual(reviewed.models.find(m=>m.id===hyperbolic)?.speechFormats,['flac']);
+  assert.deepEqual(reviewed.models.find(m=>m.id===minimax)?.speechFormats,['pcm','wav']);
 });
 test('speech formats are model-specific and reviewed overrides take precedence',()=>{
   const speech={type:'audio',subtype:'speech'} as const;

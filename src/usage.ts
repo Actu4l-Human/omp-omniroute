@@ -91,7 +91,7 @@ function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:Usag
 }
 const limitSourceLabels:Readonly<Record<string,string>>={usage_limit:'Spend limit',budget:'Budget',token_limit:'Token limit',key_quota:'Key quota'};
 // OmniRoute 3.8.54+ key-scoped spend, token totals and limit entries.
-function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:UsageLabeler):void{
+function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:UsageLabeler,startedAt:number):void{
  const usage=asRecord(root.usage);const cost=asRecord(usage?.cost);const tokens=asRecord(usage?.tokens);
  const usedUsd=numeric(cost?.usedUsd),limitUsd=numeric(cost?.limitUsd);
  const period=cost?.period==='daily'||cost?.period==='weekly'||cost?.period==='monthly'?cost.period:undefined;
@@ -112,12 +112,15 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   if(used===undefined && limit===undefined && !(l.exceeded===true && window && unit!=='unknown'))continue;
   seen.add(l.id);
   const scope=asRecord(l.scope),global=l.scope===undefined || scope?.type==='global';
+  // A week that ended during the probes cannot confirm the legacy window.
+  // Keep both readings separate rather than assigning either one to the new week.
+  const expired=window==='weekly' && resetsAt!==undefined && startedAt<resetsAt && resetsAt<=report.fetchedAt;
   // Only the primary "budget" aliases usage.cost. "budget:monthly" etc.
   // enforce separate periods and must keep their own counters and reset times.
   let duplicate:UsageLimit|undefined;
   if(global && unit==='usd' && window){
    if(l.source==='budget' && l.id==='budget' && window===period)duplicate=spend;
-   if(l.source==='usage_limit' && l.id===`usage_limit:${window}`)duplicate=report.limits.find(row=>row.id===`personal:${window}`);
+   if(!expired && l.source==='usage_limit' && l.id===`usage_limit:${window}`)duplicate=report.limits.find(row=>row.id===`personal:${window}`);
   }
   if(duplicate){
    const amount=duplicate.amount,priorReset=duplicate.window?.resetsAt;
@@ -150,8 +153,10 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   const value=scope?.type==='provider'||scope?.type==='model'?labelText(scope.value,''):'';
   if(value)parts.push(`[${value}]`);
   const id='status:'+opaqueId('quota','status',l.id),label=parts.join(' ');
-  report.limits.push({id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id,shared:global,...(l.source==='budget'?{tier:'metered'}:{}),...(scope?.type==='model' && value?{modelId:value}:{})},
-   window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},...allowance(unit,used,limit,l.exceeded)});
+  const row:UsageLimit={id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id,shared:global && !expired,...(l.source==='budget'?{tier:'metered'}:{}),...(scope?.type==='model' && value?{modelId:value}:{})},
+   window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},...allowance(unit,used,limit,l.exceeded)};
+  if(expired)(row.notes??=[]).push('This weekly window expired during the usage checks; current allowance is unknown.');
+  report.limits.push(row);
  }
  const parts:string[]=[];
  if(tokens)for(const [key,label] of [['inputTokens','input'],['outputTokens','output'],['cacheReadTokens','cache read'],['cacheCreationTokens','cache write'],['reasoningTokens','reasoning']] as const){const v=numeric(tokens[key]);if(v!==undefined)parts.push(`${label}: ${v}`);}
@@ -178,6 +183,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  }
  // These permissions are independent. Neither a refusal nor a missing proxy
  // route on one endpoint should hide measurements from the other.
+ const startedAt=Date.now();
  const [legacy,self]=await Promise.all([probe('usage'),probe('meStatus')]);
  if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
  const report:Report={provider:PROVIDER,fetchedAt:Date.now(),limits:[],notes:[]};
@@ -199,7 +205,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
   }
  }
  const hasReadings=report.limits.length>personalCount;
- if(self.data)mergeSelfStatus(report,self.data,labelText);
+ if(self.data)mergeSelfStatus(report,self.data,labelText,startedAt);
  if(weekly && !weekly.scope.shared)(weekly.notes??=[]).push('Weekly reset not confirmed by self-service; this provider-specific window may differ from key enforcement.');
  const usable=report.limits.length>0 || report.notes.length>0;
  if(legacy.error && !usable)throw new Error(self.error && self.error!==legacy.error?`${legacy.error}; ${self.error}`:legacy.error);
@@ -238,7 +244,7 @@ function nativeReport(report:UsageReport):UsageReport{
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- return {id:PROVIDER,cacheVersion:11,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:12,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthStorage,streamSimple,type Context,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
+import {AuthStorage,streamSimple,type Context,type Effort,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
@@ -35,6 +35,49 @@ function chatReply(id:string,content:string,usage:Record<string,number>,model=pr
   return new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-request-id':id}});
 }
 
+for(const native of [false,true]){
+  for(const [id,owned_by,fixed] of [
+    ['ds/deepseek-flash-none','deepseek',true],
+    ['opencode-go/deepseek-flash-high','opencode-go',true],
+    ['opencode-zen/deepseek-flash-high','opencode-zen',false],
+  ] as const){
+    test(`${native?'native':'scoped legacy'} chat without controls ${fixed?'omits':'retains'} projected thinking for ${id}`,async()=>{
+      const settings={reportedCost:false,inspectRequests:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
+      const adapter=createOmniRouteStream({getSettings:()=>settings},builtins);
+      const capabilities={reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']};
+      const row=mapCatalog({data:[{id,owned_by,capabilities}]},config,{},native).models[0]!;
+      // Both dispatch paths ultimately use the host's projected Chat Completions policy.
+      const projected=buildModel({...row,api:'openai-completions',provider:'omniroute',baseUrl:config.baseUrl}) as Model<'openai-completions'>;
+      const extraBody={...projected.compat.extraBody,thinking:{type:'enabled'},fixture_tag:'keep'};
+      const target={...projected,api:row.api!,compat:{...projected.compat,extraBody}};
+      const original=structuredClone(target);
+      const calls:Request[]=[];
+      const options={
+        apiKey:'fixture-key',reasoning:'low' as Effort,signal:AbortSignal.timeout(2500),
+        fetch:async(input,init)=>{
+          calls.push(new Request(input,init));
+          return chatReply('alias','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10},id);
+        },
+      } satisfies SimpleStreamOptions;
+      const events=(native?adapter.native!:adapter)(target,context,options);
+      for await(const _ of events){}
+      expect((await events.result()).stopReason).toBe('stop');
+      expect(target).toEqual(original);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe(`${config.baseUrl}/chat/completions`);
+      const body=await calls[0]!.json();
+      expect(body).toMatchObject({model:id,fixture_tag:'keep'});
+      if(fixed){
+        expect(body).not.toHaveProperty('thinking');
+        expect(body).not.toHaveProperty('reasoning_effort');
+        expect(body).not.toHaveProperty('reasoning');
+      }else{
+        expect(body).toMatchObject({thinking:{type:'enabled'},reasoning_effort:'low'});
+      }
+    },5000);
+  }
+}
+
 for(const [field,amount] of [['cost',0.0123],['cost_in_usd_ticks',37_756_000]] as const){
   test(`accounting without inspection never charges an HTTP 400 retry for tokenless ${field}`,async()=>{
     const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:false})},builtins);
@@ -57,13 +100,13 @@ for(const [field,amount] of [['cost',0.0123],['cost_in_usd_ticks',37_756_000]] a
   },5000);
 }
 
-function responsesReply(){
+function responsesReply(model=responses!.id){
   const message={type:'message',id:'msg_fixture',role:'assistant',status:'completed',content:[{type:'output_text',text:'ok'}]};
   const body=frame({type:'response.created',response:{id:'resp_fixture',status:'in_progress'}})+
     frame({type:'response.output_item.added',output_index:0,item:{...message,content:[]}})+
     frame({type:'response.output_text.delta',item_id:message.id,output_index:0,content_index:0,delta:'ok'})+
     frame({type:'response.output_item.done',output_index:0,item:message})+
-    frame({type:'response.completed',response:{id:'resp_fixture',status:'completed',model:responses!.id,
+    frame({type:'response.completed',response:{id:'resp_fixture',status:'completed',model,
       output:[message],usage:{input_tokens:8,output_tokens:2,total_tokens:10}}});
   return new Response(body,{headers:{'content-type':'text/event-stream'}});
 }
@@ -286,6 +329,36 @@ for(const [name,active] of [['branch',branchHeader],['reopened nested fork',nest
         expect(body.prompt_cache_key).toBe(expected);
         for(const raw of [source.id,branchHeader.id,active.id])expect(wire).not.toContain(raw);
       }
+    });
+  },10000);
+}
+
+const rotatedOwner='01965a7d-0800-7000-8000-000000000015';
+const customKey='01965a7d-0800-7000-8000-000000000016';
+for(const [name,promptCacheKey,expected] of [
+  ['rotated owner',rotatedOwner,expectedTag(rotatedOwner)],['independent UUID',customKey,customKey],
+] as const){
+  test(`sticky Responses /tan after /fresh protects the owner on the wire and in history (${name})`,async()=>{
+    // The fork header inherits the old transcript's affinity, not the rotated wire UUID.
+    const tanId=`${rotatedOwner}:tan:731842596014382080`;
+    await withSession(branchHeader,async({registry,command})=>{
+      const target=registry.find('omniroute',responses!.id);
+      expect(target?.api).toBe('openai-responses');
+      const {body,headers,wire}=await exchange(target!,{sessionId:tanId,promptCacheKey,cacheRetention:'short'},()=>{
+        const response=responsesReply(`served_${rotatedOwner}`);
+        response.headers.set('x-omniroute-request-id',`req_${rotatedOwner}`);
+        return response;
+      });
+      expect(headers.get('x-omniroute-session-id')).toBe(expectedTag(tanId));
+      expect(headers.get('x-session-id')).toBe(expectedTag(tanId));
+      expect(body.prompt_cache_key).toBe(expected);
+      expect(wire).not.toContain(rotatedOwner);
+      const last=await command('omniroute-last'),history=await command('omniroute-requests');
+      for(const output of [last,history])expect(output).not.toContain(rotatedOwner);
+      const record=JSON.parse(last);
+      expect(record).toMatchObject({outcome:'stop',sessionTag:expectedTag(tanId),
+        requestId:expect.stringContaining('req_'),responseModel:expect.stringContaining('served_')});
+      expect(JSON.parse(history).requests).toEqual([record]);
     });
   },10000);
 }

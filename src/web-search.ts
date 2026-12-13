@@ -65,7 +65,9 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<Provi
       if(!query || query.length>500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(query)){
         throw new GatewayError('OmniRoute search requires a query of 1 to 500 characters without control codes','config');
       }
-      if(!params.explicit){
+      // OMP also marks configured roles and fallbacks explicit. Only sessionless
+      // explicit calls can be one-shot CLI selectors that bypass the cooldown.
+      if(!params.explicit || params.sessionId!==undefined){
         const until=rateLimitedUntil.get(model.id);
         if(until!==undefined){
           // A local skip is not another HTTP 429: don't restart OMP's cooldown.

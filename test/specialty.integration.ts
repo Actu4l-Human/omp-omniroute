@@ -11,8 +11,7 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {ttsTool} from '@oh-my-pi/pi-coding-agent/tools/tts';
-import {readConfig} from '../src/catalog.ts';
-import {registerOmniRouteProvider} from '../src/registration.ts';
+import {installOmniRoute} from '../src/extension.ts';
 
 const pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const forcedRoutes={
@@ -26,7 +25,10 @@ const qwenSpeech='qwen-cloud-token-plan/qwen-audio-3.0-tts-plus';
 const geminiSpeech='google/gemini-2.5-flash-preview-tts';
 const vertexSpeech='vertex/gemini-2.5-pro-preview-tts';
 const minimaxSpeech='minimax/speech-2.8-hd';
+const customMiniMax='minimax/speech-studio';
+const hyperbolicSpeech='hyperbolic/melo-tts';
 const audioTwin='fixture/duplex';
+const changingAudio='fixture/rolling';
 // One silent PCM16 sample in a mono 24 kHz RIFF/WAVE container.
 const wavAudio=new Uint8Array([
   0x52,0x49,0x46,0x46,38,0,0,0,0x57,0x41,0x56,0x45,0x66,0x6d,0x74,0x20,
@@ -37,6 +39,9 @@ const wavAudio=new Uint8Array([
 const mp3Audio=new Uint8Array(417);
 mp3Audio.set([0xff,0xfb,0x90,0xc0]);
 const deepseek='ds/deepseek-v4-flash';
+const deepseek41='ds/deepseek-flash';
+const goFlash='opencode-go/deepseek-flash';
+const goFlash41='opencode-go/deepseek-v4.1-flash';
 const fixedClaude='tabitoken/claude-opus-5-thinking-high';
 const literalClaude='cu/claude-opus-5-thinking-high';
 const data=[
@@ -48,9 +53,16 @@ const data=[
   {id:geminiSpeech,owned_by:'google',type:'audio',subtype:'speech'},
   {id:vertexSpeech,owned_by:'vertex',type:'audio',subtype:'speech'},
   {id:minimaxSpeech,owned_by:'minimax',type:'audio',subtype:'speech'},
+  {id:customMiniMax,owned_by:'minimax',type:'audio',subtype:'speech',custom:true,
+    root:'speech-studio',api_format:'audio-speech',supported_endpoints:['audio-speech']},
+  {id:hyperbolicSpeech,owned_by:'hyperbolic',type:'audio',subtype:'speech'},
   {id:audioTwin,type:'audio',subtype:'transcription'},{id:audioTwin,type:'audio',subtype:'speech'},
-  ...[deepseek,`${deepseek}-none`,`${deepseek}-max`].map(id=>({
+  {id:changingAudio,type:'audio',subtype:'speech'},
+  ...[deepseek,`${deepseek}-none`,`${deepseek}-max`,deepseek41,`${deepseek41}-none`].map(id=>({
     id,owned_by:'deepseek',type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']},
+  })),
+  ...[goFlash,`${goFlash}-high`,goFlash41,`${goFlash41}-max`].map(id=>({
+    id,owned_by:'opencode-go',type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','high','max']},
   })),
   ...[{id:'cache-absent',rates:{}},{id:'cache-zero',rates:{cached:0}}].map(({id,rates})=>({
     id,type:'chat',context_length:400_000,pricing:{input:2,output:8,...rates,long_context:{threshold:200_000,input:4}},
@@ -67,6 +79,8 @@ let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegi
 const requests:{path:string;model:unknown;format?:unknown}[]=[];
 const chatRequests:Record<string,unknown>[]=[];
 const failures:unknown[]=[];
+const handlers=new Map<string,Function>();
+let catalogGets=0,includeTranscription=false;
 beforeAll(async()=>{
   root=await mkdtemp(join(tmpdir(),'omp-specialty-'));
   server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async request=>{
@@ -75,7 +89,9 @@ beforeAll(async()=>{
     try{
       if(path==='/v1/models'){
         assert.equal(request.method,'GET');
-        return Response.json({object:'list',data});
+        catalogGets++;
+        return Response.json({object:'list',data:includeTranscription?
+          [...data,{id:changingAudio,type:'audio',subtype:'transcription'}]:data});
       }
       assert.equal(request.method,'POST');
       if(path==='/v1/audio/transcriptions'){
@@ -121,11 +137,16 @@ beforeAll(async()=>{
     ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
-  const pi={registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{...config,apiKey:'fixture-key'},root)};
-  await registerOmniRouteProvider(pi as unknown as ExtensionAPI,readConfig(env),fetch,env);
+  const commands=new Map<string,unknown>();
+  const pi={on:handlers.set.bind(handlers),registerCommand:commands.set.bind(commands),
+    registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
+      ...config,...(config.apiKey?{apiKey:'fixture-key'}:{}),
+    },root)};
+  await installOmniRoute(pi as unknown as ExtensionAPI,env,fetch);
   await registry.refreshRuntimeProviders('online');
 },10000);
 afterAll(async()=>{
+  await handlers.get('session_shutdown')?.({type:'session_shutdown'});
   server?.stop(true);registry?.clearSourceRegistrations(root);auth?.close();
   if(root)await rm(root,{recursive:true,force:true});
 });
@@ -149,10 +170,12 @@ function expectRequest(model:string,path:string,format?:string){
   expect(requests.filter(request=>request.model===model)).toEqual([{path,model,...(format?{format}:{})}]);
 }
 
-for(const [id,requested,wireEffort] of [
+for(const [id,requested,wireEffort,wireThinking] of [
   [fixedClaude,'low',undefined],[literalClaude,'low','low'],
   [`${deepseek}-none`,'high',undefined],[`${deepseek}-max`,'off',undefined],
   [deepseek,'high','high'],[deepseek,'off','none'],
+  [deepseek41,'high','high',{type:'enabled'}],[`${deepseek41}-none`,'high',undefined],
+  [`${goFlash}-high`,'low',undefined],[`${goFlash41}-max`,'low',undefined],
 ] as const){
   test(`${id} with thinking ${requested} ${wireEffort?`sends effort ${wireEffort}`:'leaves effort to the gateway alias'}`,async()=>{
     const target=model(id);
@@ -166,7 +189,8 @@ for(const [id,requested,wireEffort] of [
     if(wireEffort)expect(calls[0].reasoning_effort).toBe(wireEffort);
     else expect(calls[0]).not.toHaveProperty('reasoning_effort');
     expect(calls[0]).not.toHaveProperty('reasoning');
-    expect(calls[0]).not.toHaveProperty('thinking');
+    if(wireThinking)expect(calls[0].thinking).toEqual(wireThinking);
+    else expect(calls[0]).not.toHaveProperty('thinking');
     expect(calls[0]).not.toHaveProperty('output_config.effort');
   },10000);
 }
@@ -218,6 +242,8 @@ for(const [id,formats,requested,codec] of [
   [geminiSpeech,['wav','pcm'],'mp3','wav'],
   [vertexSpeech,['wav','pcm'],'mp3','wav'],
   [minimaxSpeech,['mp3'],'wav','mp3'],
+  [customMiniMax,['mp3'],'wav','mp3'],
+  [hyperbolicSpeech,['mp3'],'wav','mp3'],
   ['restricted-tts',['wav'],'mp3','wav'],
 ] as const){
   test(`OMP rebuilds ${id} speech formats and writes ${codec} instead of unsupported ${requested}`,async()=>{
@@ -274,3 +300,43 @@ for(const id of ['fixture-rerank','type-rerank','api-rerank']){
     expect(result.results).toEqual([{index:1,relevanceScore:0.9,document:'b'}]);expect(result.model).toBe(id);
   });
 }
+test('primary-only picker refresh moves speech into and out of the warm companion without losing either twin',async()=>{
+  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+    sessionManager:SessionManager.inMemory(root),setInterval,clearTimer:clearInterval,
+    ui:{notify:(message:string)=>failures.push(message)}};
+  await handlers.get('session_start')!({type:'session_start'},ctx);
+  const providers=new Set(['omniroute','omniroute-speech']);
+  function checkPicker(twins:boolean){
+    const available=registry.getAvailableForProviders(providers,'all');
+    const routes=(id:string)=>available.filter(row=>row.id===id).map(row=>`${row.provider}:${row.kind}`).sort();
+    const pair=['omniroute-speech:tts','omniroute:stt'];
+    expect(routes(audioTwin)).toEqual(pair);
+    expect(routes(changingAudio)).toEqual(twins?pair:['omniroute:tts']);
+    expect(model(audioTwin,'omniroute-speech').kind).toBe('tts');
+    expect(model(changingAudio).kind).toBe(twins?'stt':'tts');
+    if(!twins)expect(registry.find('omniroute-speech',changingAudio)).toBeUndefined();
+  }
+  checkPicker(false);
+  for(const twins of [true,false]){
+    includeTranscription=twins;
+    const before=catalogGets,start=requests.length;
+    await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    checkPicker(twins);
+    const speech=model(changingAudio,twins?'omniroute-speech':'omniroute');
+    const result=await synthesizeSpeech(speech,{text:'hello',format:'mp3'},options(speech));
+    expect(result.audio).toEqual(mp3Audio);
+    if(twins){
+      const transcription=model(changingAudio);
+      const transcript=await transcribeAudio(transcription,{
+        audio:result.audio,mimeType:result.mimeType,fileName:'rolling.mp3',responseFormat:'json',
+      },options(transcription));
+      expect(transcript.text).toBe('hello');
+    }
+    expect(requests.slice(start)).toEqual([
+      {path:'/v1/audio/speech',model:changingAudio,format:'mp3'},
+      ...(twins?[{path:'/v1/audio/transcriptions',model:changingAudio}]:[]),
+    ]);
+    expect(catalogGets-before).toBe(1);
+    expect(failures).toEqual([]);
+  }
+},10000);

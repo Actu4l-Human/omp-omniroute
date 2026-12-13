@@ -16,7 +16,7 @@ const scenarios={
 };
 type Scenario=keyof typeof scenarios;
 
-async function probe(name:Scenario){
+async function probe(name:Scenario,projectEnv:string){
   // Static imports would also load OMP in the parent. In the child, load OMP's
   // env module before the extension and verify the actual per-name dotenv merge.
   await import('@oh-my-pi/pi-utils/env');
@@ -37,35 +37,56 @@ async function probe(name:Scenario){
     });
     const sourceId=import.meta.filename;
     const registrations:string[]=[];
-    const handlers=new Map<string,Function>();
-    const pi={
+    const requests:{url:string;authorization:string|null}[]=[];
+    const bind=(handlers:Map<string,Function>)=>installOmniRoute({
       on:(event:string,handler:Function)=>handlers.set(event,handler),
       registerCommand:(name:string,command:{handler:Function})=>handlers.set(name,command.handler),
       registerProvider:(name:string,config:ProviderConfig)=>{
         if(config.baseUrl)registrations.push(new URL(config.baseUrl).origin);
         registry.registerProvider(name,config,sourceId);
       },
-    };
+    } as unknown as ExtensionAPI,undefined,async(input,init)=>{
+      const request=new Request(input,init),target=new URL(request.url);
+      requests.push({url:target.origin+target.pathname,authorization:request.headers.get('authorization')});
+      return Response.json({data:[{id:'fixture-chat'}]});
+    });
+    const handlers=new Map<string,Function>();
     const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
       agent:{kind:'main',id:'Main',name:'main',depth:0},sessionManager:{getSessionId:()=>'fixture-profile-session'},
       ui:{notify:()=>{}},setInterval:()=>1,clearTimer:()=>{}};
-    const requests:{url:string;authorization:string|null}[]=[];
     registry.syncExtensionSources([sourceId]);
     try {
-      await installOmniRoute(pi as unknown as ExtensionAPI,undefined,async(input,init)=>{
-        const request=new Request(input,init),target=new URL(request.url);
-        requests.push({url:target.origin+target.pathname,authorization:request.headers.get('authorization')});
-        return Response.json({data:[{id:'fixture-chat'}]});
-      });
+      await bind(handlers);
       await registry.refreshRuntimeProviders('offline');
       await handlers.get('session_start')?.({},ctx);
       const model=registry.find('omniroute','fixture-chat');
       if(url===projectUrl){
         // Disabling the provider and falling back to a trusted profile are both safe.
         const trusted=scenario.profileUrl?profileUrl:undefined;
-        for(const request of requests)assert.equal(request.url,trusted && `${trusted}/models`);
-        for(const origin of registrations)assert.equal(origin,trusted && new URL(trusted).origin);
-        if(model)assert.equal(model.baseUrl,trusted);
+        const assertTrusted=()=>{
+          for(const request of requests)assert.equal(request.url,trusted && `${trusted}/models`);
+          for(const origin of registrations)assert.equal(origin,trusted && new URL(trusted).origin);
+          const current=registry.find('omniroute','fixture-chat');
+          if(current)assert.equal(current.baseUrl,trusted);
+        };
+        assertTrusted();
+        // A branch switch can remove the file without undoing the launch-time merge.
+        // /tan then rebinds the same factory and starts discovery before session_start.
+        assert.equal(projectEnv,join(process.env.HOME!,'project','.env'));
+        await rm(projectEnv);
+        assert.equal(process.env.OMNIROUTE_BASE_URL,projectUrl);
+        assert.equal(process.env.OMNIROUTE_API_KEY,key);
+        registry.clearSourceRegistrations(sourceId);
+        const childHandlers=new Map<string,Function>();
+        const child={...ctx,agent:{kind:'sub',id:'Tan',name:'tan',depth:1},
+          sessionManager:{getSessionId:()=>'fixture-tan-session'}};
+        try {
+          await bind(childHandlers);
+          await registry.refreshRuntimeProviders('offline');
+          await registry.refreshRuntimeProviders('online');
+          await childHandlers.get('session_start')?.({},child);
+          assertTrusted();
+        }finally{await childHandlers.get('session_shutdown')?.({},child);}
       }else{
         assert.deepEqual(requests,[{url:`${url}/models`,authorization:`Bearer ${key}`}]);
         assert.equal(model?.baseUrl,url);
@@ -84,7 +105,7 @@ if(process.argv[2]==='--profile-probe'){
   let unexpectedFetch=false;
   globalThis.fetch=async()=>{unexpectedFetch=true;throw new Error('Unexpected network request');};
   try {
-    await probe(process.argv[3] as Scenario);
+    await probe(process.argv[3] as Scenario,process.argv[4]!);
     assert.equal(unexpectedFetch,false,'A request bypassed the injected transport');
   }finally{globalThis.fetch=originalFetch;}
 }else{
@@ -102,11 +123,12 @@ if(process.argv[2]==='--profile-probe'){
         const scenario=scenarios[name];
         await writeFile(join(agent,'.env'),'OMNIROUTE_API_KEY=fixture-profile-key\n'+
           (scenario.profileUrl?`OMNIROUTE_BASE_URL=${profileUrl}\n`:''));
-        if(scenario.project)await writeFile(join(project,'.env'),`OMNIROUTE_BASE_URL=${projectUrl}\n`);
+        const projectEnv=join(project,'.env');
+        if(scenario.project)await writeFile(projectEnv,`OMNIROUTE_BASE_URL=${projectUrl}\n`);
         if(scenario.launcher){env.OMNIROUTE_BASE_URL=launcherUrl;env.OMNIROUTE_API_KEY='fixture-launcher-key';}
         // Exercise Bun's own project autoload as well as OMP's independent dotenv loader.
         const flags=scenario.profileUrl?['--no-env-file']:[];
-        const child=Bun.spawn([process.execPath,...flags,import.meta.filename,'--profile-probe',name],
+        const child=Bun.spawn([process.execPath,...flags,import.meta.filename,'--profile-probe',name,projectEnv],
           {cwd:project,env,stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:15000});
         const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
         assert.equal(code,0,stderr+'\n'+stdout);

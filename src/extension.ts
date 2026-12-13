@@ -18,7 +18,19 @@ const skipDescriptions:Record<CatalogSkipReason,string>={
   'unsupported-input':'Text input is required for this route; image input alone is not enough',
 };
 
-async function trustedProcessEnv() {
+type ConfigReader=(env:Record<string,string|undefined>)=>Config;
+
+function launchConfig() {
+  // OMP can reload the module as well as rebind its factory. Share the first
+  // decision, including rejection: a checkout can remove .env without undoing
+  // its launch-time merge into process.env.
+  const slot=Symbol.for('omp-omniroute.launchConfig');
+  const host=globalThis as typeof globalThis & {[slot]?:Promise<ConfigReader>};
+  return host[slot]??=readLaunchConfig();
+}
+
+async function readLaunchConfig():Promise<ConfigReader> {
+  const {OMNIROUTE_BASE_URL:url,OMNIROUTE_API_KEY:key}=process.env;
   // OMP and Bun merge dotenv per name. Use the host's launch-directory pin
   // and the real env object so OMP can distinguish exports from Bun autoload.
   let filtered:Record<string,string>;
@@ -30,11 +42,16 @@ async function trustedProcessEnv() {
   } catch {
     throw new Error('Cannot verify the source of OmniRoute settings. Use an OMP host with project dotenv filtering (19.5.1 or later).');
   }
-  // The registry resolves auth from the live environment, not our snapshot.
-  // Do not restore one half of a conflicting pair or register with the other.
-  if(filtered.OMNIROUTE_BASE_URL!==process.env.OMNIROUTE_BASE_URL || filtered.OMNIROUTE_API_KEY!==process.env.OMNIROUTE_API_KEY)
+  if(filtered.OMNIROUTE_BASE_URL!==url || filtered.OMNIROUTE_API_KEY!==key)
     throw new Error('Project dotenv cannot supply OmniRoute credentials or the gateway URL. Set OMNIROUTE_BASE_URL and OMNIROUTE_API_KEY together in the launch environment or profile, remove project overrides, and restart OMP.');
-  return filtered;
+  const config=readConfig(filtered);
+  // Keep only parsed settings and the original pair. The registry resolves
+  // live auth, and each binding needs its own mutable request controls.
+  return env=>{
+    if(env!==process.env || env.OMNIROUTE_BASE_URL!==url || env.OMNIROUTE_API_KEY!==key)
+      throw new Error('OmniRoute credentials or gateway URL changed after launch. Restart OMP with both settings in the trusted environment or profile.');
+    return {...config};
+  };
 }
 
 // Bound both indentation and escaped text before pretty-printing. The raw
@@ -88,9 +105,9 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
   };
   let config:Config;
   try {
-    const trusted=settings===process.env?await trustedProcessEnv():settings;
-    config=readConfig(trusted);
-    env.OMNIROUTE_API_KEY=validCredential(trusted.OMNIROUTE_API_KEY);
+    const load=settings===process.env?await launchConfig():readConfig;
+    config=load(settings);
+    env.OMNIROUTE_API_KEY=validCredential(settings.OMNIROUTE_API_KEY);
     if(!env.OMNIROUTE_API_KEY)throw new Error('Set a valid OMNIROUTE_API_KEY before starting OMP');
   } catch(error) {
     const message=error instanceof Error?error.message:'Invalid OmniRoute configuration';

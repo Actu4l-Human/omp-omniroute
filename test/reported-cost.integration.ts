@@ -365,6 +365,8 @@ type BoundSession={
   readonly nativeHook:ProviderConfig['stream'];
   command:(name:string,args?:string)=>Promise<string>;
   beginTurn:()=>Promise<void>;
+  completeTurn:(requestId:string,wireId:string)=>Promise<Headers>;
+  fresh:()=>void;
   clear:()=>Promise<void>;
   branch:(nextId:string)=>Promise<void>;
   shutdown:()=>Promise<void>;
@@ -372,7 +374,8 @@ type BoundSession={
 type BindFactory=(sessionId?:string,settings?:Record<string,string>,discover?:typeof fetch,
   kind?:ExtensionContext['agent']['kind'],restoreModelId?:string)=>Promise<BoundSession>;
 
-async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,root:string)=>Promise<void>,
+type OpenRegistry=()=>{registry:ModelRegistry;bind:BindFactory};
+async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,root:string,openRegistry:OpenRegistry)=>Promise<void>,
   seed?:(previous:ModelRegistry,sourceId:string)=>Promise<void>,registrations:'live'|'once'='live'){
   const root=await mkdtemp(join(tmpdir(),'omp-native-lifecycle-'));
   const restoreDirs=__saveDirsForTests();
@@ -393,8 +396,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       try {await seed(previous,sourceId);}
       finally {previous.clearSourceRegistrations(sourceId);}
     }
-    const registry=createRegistry();
-    const bind:BindFactory=async(sessionId,settings={},discover=nativeCatalog,kind='main',restoreModelId)=>{
+    const bindRegistry=(registry:ModelRegistry):BindFactory=>async(sessionId,settings={},discover=nativeCatalog,kind='main',restoreModelId)=>{
       const handlers=new Map<string,Function>();const commands=new Map<string,any>();
       const pending:{name:string;config:ProviderConfig}[]=[];
       let notice='';let selected:Model|undefined;
@@ -425,13 +427,30 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       pending.length=0;
       // The SDK binds subsequent calls to the registry; the models CLI never drains again.
       if(registrations==='live')pi.registerProvider=register;
+      const providerSessionState:NonNullable<SimpleStreamOptions['providerSessionState']>=new Map();
+      const closeProviderSessions=()=>{
+        for(const state of providerSessionState.values())state.close();
+        providerSessionState.clear();
+      };
       const binding:BoundSession={
         sourceId,get nativeHook(){return nativeHook;},get selected(){return selected;},
         command:async(name,args='')=>{notice='';await commands.get(name).handler(args,ctx);return notice;},
         beginTurn:async()=>{
           await handlers.get('before_agent_start')?.({type:'before_agent_start',reason:'prompt',prompt:'Hello',systemPrompt:[]},ctx);
+          await handlers.get('agent_start')?.({type:'agent_start'},ctx);
         },
-        clear:async()=>{await handlers.get('session_clear')!({type:'session_clear'},ctx);},
+        completeTurn:async(requestId,wireId)=>{
+          const target=registry.find('omniroute',chatRow.id);
+          expect(target?.api).toBe('openai-completions');
+          const {headers}=await nativeExchange(target!,requestId,{sessionId:wireId,providerSessionState});
+          await handlers.get('agent_end')?.({type:'agent_end',messages:[]},ctx);
+          return headers;
+        },
+        fresh:closeProviderSessions,
+        clear:async()=>{
+          closeProviderSessions();
+          await handlers.get('session_clear')!({type:'session_clear'},ctx);
+        },
         branch:async(nextId)=>{
           sessionId=nextId;
           await handlers.get('session_branch')?.({type:'session_branch',reason:'branch',previousSessionFile:undefined},ctx);
@@ -449,10 +468,17 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       }
       return binding;
     };
-    try {await run(registry,bind,root);}
+    const registries:ModelRegistry[]=[];
+    const openRegistry:OpenRegistry=()=>{
+      const registry=createRegistry();
+      registries.push(registry);
+      return {registry,bind:bindRegistry(registry)};
+    };
+    const {registry,bind}=openRegistry();
+    try {await run(registry,bind,root,openRegistry);}
     finally {
       try {await Promise.all(Array.from(active,binding=>binding.shutdown()));}
-      finally {registry.clearSourceRegistrations(sourceId);}
+      finally {for(const host of registries)host.clearSourceRegistrations(sourceId);}
     }
   } finally {
     try {auth?.close();}
@@ -928,9 +954,10 @@ async function privateChatOrRefusal(owner:BoundSession,target:Model,requestId:st
   return request;
 }
 
-for(const [name,shutdown] of [
-  ['a private request waiting for a provider slot stays guarded when another source is cleared',true],
-  ['a queued private request stays guarded when another source is cleared directly before slot release',false],
+for(const [name,removal] of [
+  ['a private request waiting for a provider slot stays guarded when another source is cleared','shutdown'],
+  ['a queued private request stays guarded when another source is cleared directly before slot release','waiting'],
+  ['a queued private request stays guarded when another source is cleared after the permit resolves','dispatch'],
 ] as const){
 test(name,async()=>{
   await withNativeRegistry(async(registry,bind)=>{
@@ -945,20 +972,32 @@ test(name,async()=>{
         sessionId,onResponse:async()=>{entered.resolve();await release.promise;},
       });
       let queued:Promise<Request|undefined>|undefined;
+      let clearedAtDispatch=false;
       try {
         await Promise.race([entered.promise,holding.then(()=>{throw new Error('Expected a held provider slot');})]);
         // OMP only queues for a slot after it has resolved the model's auth headers.
         __providerInFlightForTesting.setWaitObserver(provider=>{if(provider==='omniroute')waiting.resolve();});
-        queued=privateChatOrRefusal(owner,target,'queued-answer',{sessionId,maxInFlightRequests:{omniroute:1}});
+        queued=privateChatOrRefusal(owner,target,'queued-answer',{
+          sessionId,maxInFlightRequests:{omniroute:1},
+          // OMP invokes this synchronously after acquisition, before looking up the provider hook.
+          beforeDispatch:removal==='dispatch'?()=>{
+            other.clearSourceRegistrations(nested.sourceId);
+            clearedAtDispatch=true;
+          }:undefined,
+        });
         await Promise.race([waiting.promise,queued.then(()=>{throw new Error('Expected a queued request');})]);
-        if(shutdown)await nested.shutdown();
-        other.clearSourceRegistrations(nested.sourceId);
+        if(removal==='dispatch')expect(clearedAtDispatch).toBe(false);
+        else {
+          if(removal==='shutdown')await nested.shutdown();
+          other.clearSourceRegistrations(nested.sourceId);
+        }
       } finally {
         __providerInFlightForTesting.setWaitObserver(undefined);
         release.resolve();
         const [held,answer]=await Promise.all([holding,queued]);
         expectProtected(held.headers,sessionId);
         if(answer)expectProtected(answer.headers,sessionId);
+        if(removal==='dispatch')expect(clearedAtDispatch).toBe(true);
       }
     });
   });
@@ -1030,6 +1069,46 @@ test('same-origin sessionless registries cannot borrow the latest binding for an
   },undefined,'once');
 },15000);
 
+test('two live sessionless registries sharing an extension path cannot trade controls through a warm catalog',async()=>{
+  const row={...chatRow,id:'fixture-shared-cache'};
+  await withNativeRegistry(async(first,bindFirst,_root,openRegistry)=>{
+    let discoveries=0;
+    const offline=async()=>{discoveries++;throw new Error('Expected a warm catalog');};
+    const privateCli=await bindFirst(undefined,protectedEnv,offline);
+    await first.refreshRuntimeProviders();
+    const privateModel=first.find('omniroute',row.id);
+    expect(privateModel?.api).toBe('openai-completions');
+
+    // The SDK clears the same source path while draining B's factory. A is still live,
+    // but neither registry has run discovery to associate its cached row with an owner.
+    const {registry:second,bind:bindSecond}=openRegistry();
+    const ordinaryCli=await bindSecond(undefined,{},offline);
+    await second.refreshRuntimeProviders('offline');
+    expect(ordinaryCli.sourceId).toBe(privateCli.sourceId);
+    const ordinaryModel=second.find('omniroute',row.id);
+    expect(ordinaryModel).toMatchObject({id:row.id,api:'openai-completions',baseUrl:privateModel!.baseUrl});
+    expect(ordinaryModel).not.toBe(privateModel);
+    expect(discoveries).toBe(0);
+
+    const answer=await privateChatOrRefusal(privateCli,privateModel!,'shared-cache-private',{});
+    if(answer){
+      expect(answer.url).toBe('http://127.0.0.1:20128/v1/chat/completions');
+      const tag=answer.headers.get('x-omniroute-session-id');
+      expect(tag).toMatch(/^omp-[a-f0-9]{32}$/);
+      expect(answer.headers.get('x-session-id')).toBe(tag);
+    }
+    expect(await inspected(ordinaryCli,'last 10')).toEqual([]);
+  },async(previous,sourceId)=>{
+    const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+    previous.registerProvider('omniroute',{
+      baseUrl:config.baseUrl,apiKey:'fixture-key',authHeader:true,api:'openai-completions',
+      fetchDynamicModels:async()=>mapCatalog({data:[row]},config,{},true).models,
+    },sourceId);
+    await previous.refreshRuntimeProviders('online');
+    expect(previous.find('omniroute',row.id)?.api).toBe('openai-completions');
+  },'once');
+},15000);
+
 async function checkSurvivingSource(registry:ModelRegistry,bind:BindFactory,removeOtherSource:(survivor:BoundSession)=>Promise<void>){
   const id='surviving-transcript',sideId=`${id}:side:731842596014382080`;
   const survivor=await bind(id,protectedEnv);
@@ -1087,7 +1166,8 @@ test('a mirrored worker hook protects a cloned unparented request and isolates i
       sessionQueries.push(clientSessionId);
       return Response.json({sessions:[{id:'as_parent',clientSessionId}],total:1,limit:20,offset:0});
     });
-    await nativeRequest(registry,'parent-answer',parentId);
+    await parent.beginTurn();
+    expectProtected(await parent.completeTurn('parent-answer',parentId),parentId);
     const nativeHook=parent.nativeHook;
     expect(nativeHook).toBeDefined();
     const target=registry.find('omniroute',chatRow.id);
@@ -1183,11 +1263,15 @@ test('/fresh and /clear rotate current diagnostics and session credentials witho
         expect(JSON.parse(output)).toMatchObject(args==='current'?{sessions:[{id:'as_current'}]}:{summary:{costUsd:0.25}});
       }
     };
-    await nativeRequest(registry,'original-answer',transcript);
+    await primary.beginTurn();
+    await primary.completeTurn('original-answer',transcript);
     await checkCurrent(transcript,'fixture-transcript');
     // Neither in-place reset emits a session switch or changes getSessionId().
+    primary.fresh();
+    await checkUnavailable();
     await primary.beginTurn();
-    const afterFresh=await nativeRequest(registry,'fresh-answer',fresh);
+    await checkUnavailable();
+    const afterFresh=await primary.completeTurn('fresh-answer',fresh);
     expect(afterFresh.get('x-omniroute-session-id')).toBe(expectedTag(fresh));
     await nativeRequest(registry,'handoff-after-fresh',`${fresh}:side:12345`);
     await checkCurrent(fresh,'fixture-fresh');
@@ -1198,7 +1282,7 @@ test('/fresh and /clear rotate current diagnostics and session credentials witho
     await checkUnavailable();
     await primary.beginTurn();
     await checkUnavailable();
-    const afterClear=await nativeRequest(registry,'clear-answer',cleared);
+    const afterClear=await primary.completeTurn('clear-answer',cleared);
     expect(afterClear.get('x-omniroute-session-id')).toBe(expectedTag(cleared));
     await nativeRequest(registry,'title-after-clear','title-after-reset',cleared);
     await checkCurrent(cleared,'fixture-cleared');

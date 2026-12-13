@@ -8,19 +8,19 @@ export class GatewayError extends Error {
   readonly status?: number;
   constructor(message: string, code: GatewayErrorCode, status?: number) {super(message); this.name='GatewayError';this.code=code;this.status=status;}
 }
-/** The native Fal gateway assigns local randomUUIDs, not upstream request IDs. */
+/** Fal job receipts and gateway request references use local randomUUIDs, not upstream IDs. */
 export function localFalId(value:unknown,key:string,input:string):string|undefined {
   if(typeof value==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value) &&
     !value.includes(key) && !key.includes(value) && !input.includes(value) && !(input.length>=8 && value.includes(input)))return value;
 }
 /** A failed submission may be billable. Keep the recovery ID out of serialized errors. */
 export class FalSubmissionError extends GatewayError {
-  readonly #jobId?:string;
-  constructor(code:GatewayErrorCode,status?:number,id?:string){
+  readonly #requestId?:string;
+  constructor(code:GatewayErrorCode,status?:number,requestId?:string){
     super(`OmniRoute Fal submission outcome unknown${status?` (HTTP ${status})`:''}`,code,status);
-    this.#jobId=id;
+    this.#requestId=requestId;
   }
-  get jobId(){return this.#jobId;}
+  get requestId(){return this.#requestId;}
 }
 export type GatewayFailure = 'unauthorized' | 'unreachable' | 'invalid';
 /** Coarse, display-safe classification of a gateway failure. Cancellation and foreign errors are not gateway failures. */
@@ -81,7 +81,7 @@ export async function getGatewayJson(config:Config, endpoint:GatewayEndpoint, ke
 
 /** Dispatch one request. Never retry a submission that may already have incurred a charge. */
 export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:string,fetchImpl:typeof fetch,
-  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string}):Promise<{payload:unknown;headers:Headers;falJobId?:string}> {
+  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string}):Promise<{payload:unknown;headers:Headers;falRequestId?:string}> {
   const {base,path}=gatewayBase(config);
   const {jobId,signal,timeoutMs=config.timeoutMs,body}=options;
   if(endpoint==='search')base.pathname=path+'/search';
@@ -136,15 +136,15 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   signal?.addEventListener('abort',abort,{once:true});
   budget?.deadline.addEventListener('abort',expire,{once:true});
   const timer=budget?undefined:setTimeout(expire,Math.ceil(remaining));
-  // The deadline can win the race while reading an accepted submission's body.
-  let falStatus:number|undefined,falJobId:string|undefined;
+  // Preserve the header across body timeouts. Middleware can set it even before a job is reserved.
+  let falStatus:number|undefined,falRequestId:string|undefined;
   const work=async()=>{
     let response:Response;
     try {response=await fetchImpl(url,{method,redirect:'error',headers,body,signal:controller.signal});}
     catch{throw new GatewayError('OmniRoute request failed (network, redirect, or timeout)','network');}
     if(options.falSubmit && body){
       falStatus=response.status;
-      falJobId=localFalId(response.headers.get('X-Request-ID'),credential,body);
+      falRequestId=localFalId(response.headers.get('X-Request-ID'),credential,body);
     }
     const cancel=()=>{void response.body?.cancel().catch(()=>{});};
     if(!response.ok){
@@ -177,14 +177,14 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     // Parsing and immediately settled reads can delay the deadline callback.
     if(performance.now()>=expiresAt)throw timeoutError();
     if(budget)budget.remainingBytes-=total;
-    return {payload,headers:response.headers,...(falJobId?{falJobId}:{})};
+    return {payload,headers:response.headers,...(falRequestId?{falRequestId}:{})};
   };
   try{return await Promise.race([work(),interrupted]);}
   catch(error){
     // HTTP 400 can result from malformed upstream JSON after dispatch. A
     // missing response or an unreadable success body is also inconclusive.
     if(options.falSubmit && (falStatus===undefined || (falStatus>=200 && falStatus<300) || falStatus===400 || falStatus>=500)){
-      throw new FalSubmissionError(error instanceof GatewayError?error.code:'network',falStatus,falJobId);
+      throw new FalSubmissionError(error instanceof GatewayError?error.code:'network',falStatus,falRequestId);
     }
     throw error;
   } finally{

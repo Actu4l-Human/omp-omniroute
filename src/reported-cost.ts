@@ -46,6 +46,18 @@ function withoutAuthorization<T extends {headers?:Record<string,string>}>(source
 function withoutCopilotTier<T extends SimpleStreamOptions|StreamOptions>(model:Model<Api>,options:T):T {
   return 'serviceTier' in options&&options.serviceTier&&/^(?:gh|github|ghe-copilot)\//.test(model.id)?{...options,serviceTier:undefined}:options;
 }
+function chatDispatchModel(model:Model<Api>):Model<'openai-completions'> {
+  const chat=model as Model<'openai-completions'>;
+  const {compat}=chat;
+  // OMP applies registry-inferred extraBody after suppressing reasoning params.
+  // Fixed gateway aliases must own thinking even on the unobserved Chat path.
+  if(compat?.supportsReasoningParams===false&&compat.omitReasoningEffort===true&&
+    compat.reasoningDisableMode==='omit'&&compat.extraBody?.thinking!==undefined){
+    const {thinking:_thinking,...extraBody}=compat.extraBody;
+    return {...chat,api:'openai-completions',compat:{...compat,extraBody}};
+  }
+  return model.api==='openai-completions'?chat:{...chat,api:'openai-completions'};
+}
 function snapshotPricing(model:Model<Api>):string {
   const {input,output,cacheRead,cacheWrite}=model.cost;
   if(input>0||output>0||cacheRead>0||cacheWrite>0)return 'estimated';
@@ -66,14 +78,15 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const headers=buildRequestHeaders(settings,sessionId,options.headers);
     const nativeOptions={...options,headers};
     const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;
-    const sideOwner=sessionId&&/:side:\d+$/.test(sessionId)?sessionId.slice(0,sessionId.lastIndexOf(':side:')):undefined;
+    const suffix=sessionId?.search(/:(?:side|tan):\d+$/)??-1;
+    const sideOwner=suffix>0?sessionId?.slice(0,suffix):undefined;
     if(settings.stickySessions){
       // OMP builds native session headers and the implicit OpenAI prompt_cache_key
       // from these options after merging headers. Keep independent cache keys intact.
       if(sessionId)nativeOptions.sessionId=headers?.['X-Session-Id'];
       if(parentSessionId)nativeOptions.parentSessionId=model.api==='anthropic-messages'?undefined:sessionTag(parentSessionId);
-      // Handoff uses its owner's key without a parent ID; a fork can inherit an
-      // earlier ancestor's key, independently of both IDs on this request.
+      // Handoff and /tan can use a rotated owner's wire ID without a parent
+      // option, independently of the affinity inherited by the transcript.
       const key=options.promptCacheKey;
       if(key&&(key===sessionId||key===parentSessionId||key===inheritedKey||key===sideOwner)){
         nativeOptions.promptCacheKey=sessionTag(key);
@@ -87,6 +100,9 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       }
     }
     if(!settings.reportedCost&&!settings.inspectRequests) return delegate({...nativeOptions,fetch:rejectRedirects(options.fetch??fetch)});
+    // Positive cache reads let Chat finish before its trailing charge frame.
+    // Complete OMP's bounded drain before a discard can advance this observer.
+    if(model.api==='openai-completions')nativeOptions.waitForTerminalDrain=true;
     const output=createAssistantMessageEventStream();
     const secrets:string[]=[];
     if(settings.inspectRequests){
@@ -103,9 +119,9 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     let recorded=false;
     const finish=(message:AssistantMessage|{stopReason:string})=>{
       if(recorded)return;recorded=true;
-      const originalTotal='usage' in message?attempts.account(message,pricing==='estimated'):undefined;
+      const billing='usage' in message?attempts.account(message,pricing==='estimated'):undefined;
       if(!settings.inspectRequests)return;
-      try{deps.onRequest?.(observer.finish(message,Date.now(),originalTotal),sessionId,parentSessionId);}catch{/* Observability must not break inference. */}
+      try{deps.onRequest?.(observer.finish(message,Date.now(),billing?.estimate,billing?.usage),sessionId,parentSessionId);}catch{/* Observability must not break inference. */}
     };
     void(async()=>{
       try {
@@ -149,7 +165,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const guarded=options.waitForTerminalDrain===undefined?options:{
       ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
     };
-    const chat={...model,api:'openai-completions'} as Model<'openai-completions'>;
+    const chat=chatDispatchModel(model);
     return stream(chat,guarded,opts=>send(chat,context,opts));
   };
   const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>{
@@ -157,7 +173,19 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       model=withoutAuthorization(model);
       options=withoutAuthorization(options);
     }
-    return legacyChat(model,context,withoutCopilotTier(model,options),streamSimple);
+    return legacyChat(model,context,withoutCopilotTier(model,options),(chat,ctx,opts)=>{
+      // On a scoped legacy row the outer dispatcher already resolved auth and
+      // took the permit. Re-entering streamSimple with the inner cap disabled
+      // would also overwrite waitForTerminalDrain with false on OMP 19.5.1.
+      if(!nativeStreams||options.waitForTerminalDrain===undefined||!opts.waitForTerminalDrain||typeof opts.apiKey!=='string'){
+        return streamSimple(chat,ctx,opts);
+      }
+      return nativeStreams.streamOpenAICompletions(chat,ctx,{
+        ...opts,apiKey:opts.apiKey,maxTokens:opts.maxTokens??chat.maxTokens??undefined,maxTokensExplicit:opts.maxTokens!==undefined,
+        reasoning:chat.reasoning&&chat.thinking?opts.reasoning:undefined,
+        disableReasoning:opts.disableReasoning||opts.forceReasoningOff,
+      });
+    });
   };
   const native=nativeStreams && ((model:Model<Api>,context:Context,options:StreamOptions)=>{
     if(model.api!=='anthropic-messages'&&typeof options.apiKey==='string'){
@@ -186,7 +214,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,context,opts));
       }
       case 'openai-completions': {
-        const chat=model as Model<'openai-completions'>;
+        const chat=chatDispatchModel(model);
         const completionOptions:OpenAICompletionsOptions=tierOptions;
         return stream(chat,completionOptions,opts=>nativeStreams.streamOpenAICompletions(chat,context,opts));
       }

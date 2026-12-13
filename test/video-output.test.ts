@@ -44,6 +44,20 @@ test('base64 video bytes are written owner-only and existing files are never rep
   assert.deepEqual(await readdir(cwd),['take-1.mp4']);
 });
 
+test('WebM saves both one-byte and empty unsigned encodings of Cluster Timestamp zero',async t=>{
+  const cwd=await directory(t);
+  const emptyTimestamp=Buffer.from(webm);
+  // A two-byte size of zero keeps the following SimpleBlock and all seek offsets in place.
+  const timestamp=webm.indexOf(Buffer.from('e78100a3','hex'));
+  assert.notEqual(timestamp,-1);
+  emptyTimestamp.write('e74000',timestamp,'hex');
+  for(const [name,bytes] of [['zero.webm',webm],['empty.webm',emptyTimestamp]] as const){
+    const size=await saveVideo(config,key,offline,cwd,name,{b64_json:bytes.toString('base64')});
+    assert.equal(size,bytes.length);
+    assert.deepEqual(await readFile(join(cwd,name)),bytes);
+  }
+});
+
 test('padded base64 across decode chunks preserves the complete WebM byte sequence',async t=>{
   const cwd=await directory(t);
   // Append an EBML Void inside the Segment, preserving the existing seek offsets.
