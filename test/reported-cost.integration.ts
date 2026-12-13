@@ -12,6 +12,7 @@ import {Agent} from '@oh-my-pi/pi-agent-core';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {runExtensionSetModel} from '@oh-my-pi/pi-coding-agent/extensibility/extensions/compact-handler';
 import {ModelControls,type ModelControlsHost} from '@oh-my-pi/pi-coding-agent/session/model-controls';
+import {RequestTrace} from '@oh-my-pi/pi-coding-agent/session/request-trace';
 import {installRetryFallbackRole} from '@oh-my-pi/pi-coding-agent/session/retry-fallback-chains';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {TurnRecovery,type TurnRecoveryHost} from '@oh-my-pi/pi-coding-agent/session/turn-recovery';
@@ -371,6 +372,8 @@ type BoundSession={
   readonly sourceId:string;
   readonly selected:Model|undefined;
   readonly nativeHook:ProviderConfig['stream'];
+  readonly noticeType:string|undefined;
+  periodic:()=>Promise<unknown>;
   command:(name:string,args?:string)=>Promise<string>;
   beginTurn:()=>Promise<void>;
   completeTurn:(requestId:string,wireId:string)=>Promise<Headers>;
@@ -420,13 +423,15 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       const selection=typeof restore==='object'?restore:undefined;
       const handlers=new Map<string,Function>();const commands=new Map<string,any>();
       const pending:{name:string;config:ProviderConfig}[]=[];
-      let notice='';let selected:Model|undefined;
+      let notice='';let noticeType:string|undefined;let selected:Model|undefined;
+      let interval:()=>Promise<unknown>;
       const agent:ExtensionContext['agent']=kind==='sub'
         ?{kind,id:'0-Explore',name:'explore',parentId:'Main',depth:1}
         :{kind,id:'Main',name:'main',depth:0};
       const ctx={modelRegistry:registry,models:{current:selection?.current??(()=>selected)},isIdle:()=>true,hasUI:false,
-        agent,sessionManager:selection?.sessionManager??{getSessionId:()=>sessionId},ui:{notify:(message:string)=>{notice=message;}},
-        setInterval:()=>1,clearTimer:()=>{}};
+        agent,sessionManager:selection?.sessionManager??{getSessionId:()=>sessionId},
+        ui:{notify:(message:string,type?:string)=>{notice=message;noticeType=type;}},
+        setInterval:(callback:()=>Promise<unknown>)=>{interval=callback;return 1;},clearTimer:()=>{}};
       const pi={
         on:(name:string,handler:Function)=>handlers.set(name,handler),
         registerCommand:(name:string,command:any)=>commands.set(name,command),
@@ -455,7 +460,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       };
       const binding:BoundSession={
         sourceId,get nativeHook(){return nativeHook;},get selected(){return ctx.models.current();},
-        command:async(name,args='')=>{notice='';await commands.get(name).handler(args,ctx);return notice;},
+        get noticeType(){return noticeType;},periodic:()=>interval(),
+        command:async(name,args='')=>{notice='';noticeType=undefined;await commands.get(name).handler(args,ctx);return notice;},
         beginTurn:async()=>{
           await handlers.get('before_agent_start')?.({type:'before_agent_start',reason:'prompt',prompt:'Hello',systemPrompt:[]},ctx);
           await handlers.get('agent_start')?.({type:'agent_start'},ctx);
@@ -463,7 +469,12 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         completeTurn:async(requestId,wireId)=>{
           const target=registry.find('omniroute',chatRow.id);
           expect(target?.api).toBe('openai-completions');
-          const {headers}=await nativeExchange(target!,requestId,{sessionId:wireId,providerSessionState});
+          const options={sessionId:wireId,providerSessionState};
+          const trace=RequestTrace.forModel(target!);
+          let headers:Headers;
+          try {
+            headers=(await nativeExchange(target!,requestId,{...options,...trace.instrument(options)})).headers;
+          } finally {trace.end();}
           await handlers.get('agent_end')?.({type:'agent_end',messages:[]},ctx);
           return headers;
         },
@@ -612,7 +623,8 @@ test('gateway Claude effort and no-think aliases do not acquire a competing OMP 
       expect(getSupportedEfforts(target!)).toEqual([]);
       for(const controls of [{disableReasoning:true},{reasoning:'low' as Effort}]){
         const {body}=await nativeExchange(target!,'alias-request',{sessionId,...controls});
-        expect(body).not.toHaveProperty('reasoning_effort');
+        if(id==='cc/claude-opus-5-5-high')expect(body).toHaveProperty('reasoning_effort','high');
+        else expect(body).not.toHaveProperty('reasoning_effort');
         expect(body).not.toHaveProperty('reasoning.effort');
         expect(body).not.toHaveProperty('output_config.effort');
       }
@@ -828,6 +840,165 @@ test('picker-only refresh restores native controls when startup has no roster',a
     online=true;
     await registry.refreshProvider('omniroute','online');
     expectPrivate(await nativeRequest(registry,'picker-recovered','picker-session'));
+  });
+},10000);
+
+for(const order of ['before','after']){
+  test(`[R12] periodic discovery finishing ${order} F5 leaves the real picker and inspector on the F5 catalog`,async()=>{
+    await withNativeRegistry(async(registry,bind)=>{
+      const periodicStarted=Promise.withResolvers<void>(),pickerStarted=Promise.withResolvers<void>();
+      const periodicGate=Promise.withResolvers<void>(),pickerGate=Promise.withResolvers<void>();
+      const catalog=(context_length:number)=>Response.json({data:[{...chatRow,context_length}]});
+      let requests=0;
+      const session=await bind('refresh-race',{},async url=>{
+        const path=new URL(String(url)).pathname;
+        if(path==='/v1/models/health')return Response.json({data:[{id:chatRow.id,state:'ok'}]});
+        if(path!=='/v1/models')throw new Error(`Unexpected discovery path ${path}`);
+        if(++requests===1)return catalog(8192);
+        if(requests===2){
+          periodicStarted.resolve();await periodicGate.promise;
+          return catalog(16384);
+        }
+        pickerStarted.resolve();await pickerGate.promise;
+        return catalog(32768);
+      });
+      // Exercise OMP's cache restore, not just the in-memory row left by session_start.
+      await registry.refreshDiscoverableProviders(['omniroute'],'offline');
+      expect(registry.getProviderDiscoveryState('omniroute')).toMatchObject({source:'cache',models:[chatRow.id]});
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(8192);
+
+      const periodic=session.periodic();
+      let picker:Promise<void>|undefined;
+      try {
+        await Promise.race([periodicStarted.promise,periodic.then(()=>{throw new Error('Periodic discovery skipped');})]);
+        picker=registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+        await Promise.race([pickerStarted.promise,picker.then(()=>{throw new Error('F5 discovery skipped');})]);
+        if(order==='before'){periodicGate.resolve();await periodic;}
+        pickerGate.resolve();await picker;
+        expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
+        if(order==='after'){periodicGate.resolve();await periodic;}
+        const discovery=registry.getProviderDiscoveryState('omniroute');
+        const status=await session.command('omniroute-status');
+        const details=JSON.parse(await session.command('omniroute-model',chatRow.id));
+        expect(status).toMatch(/catalog freshness: fresh/i);
+        expect(details).toMatchObject({accepted:true,raw:{context_length:32768},limits:{contextWindow:32768}});
+        expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
+        expect(discovery).toMatchObject({status:'ok',stale:false,source:'provider',models:[chatRow.id]});
+        expect(discovery?.error).toBeUndefined();
+      } finally {
+        periodicGate.resolve();pickerGate.resolve();
+        await Promise.allSettled([periodic,picker]);
+      }
+    });
+  },10000);
+}
+
+async function pickerSnapshot(registry:ModelRegistry,parent:BoundSession){
+  const details=JSON.parse(await parent.command('omniroute-model',chatRow.id));
+  return {picker:registry.find('omniroute',chatRow.id)?.contextWindow,accepted:details.accepted,
+    raw:details.raw.context_length,mapped:details.limits.contextWindow,
+    discovery:registry.getProviderDiscoveryState('omniroute'),status:await parent.command('omniroute-status')};
+}
+
+function freshSnapshot(window:number){
+  return {picker:window,accepted:true,raw:window,mapped:window,status:expect.stringMatching(/catalog freshness: fresh/i),
+    discovery:{status:'ok',stale:false,source:'provider',models:[chatRow.id]}};
+}
+
+test('[R12] a /tan factory drain without session_start keeps F5 and lifecycle discovery with the private parent',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    let context_length=8192;
+    const discover=async(url:RequestInfo|URL)=>{
+      const path=new URL(String(url)).pathname;
+      if(path==='/v1/models/health')return Response.json({data:[{id:chatRow.id,state:'ok'}]});
+      if(path!=='/v1/models')throw new Error(`Unexpected discovery path ${path}`);
+      return Response.json({data:[{...chatRow,context_length}]});
+    };
+    const id='tan-parent',parent=await bind(id,{},discover);
+    await parent.command('omniroute-controls','private on');
+    await parent.beginTurn();
+    expectPrivate(await parent.completeTurn('before-drain',id));
+
+    // sdk.ts drains the prepared factory into this same registry before the clone prompts.
+    await bind(undefined,{},discover,'sub');
+    await registry.refreshRuntimeProviders('offline');
+    expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(8192);
+    context_length=16384;
+    await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    const picker=await pickerSnapshot(registry,parent);
+    expectPrivate(await nativeRequest(registry,'after-picker',id));
+
+    context_length=32768;
+    await parent.command('omniroute-refresh');
+    const lifecycle=await pickerSnapshot(registry,parent);
+    await parent.beginTurn();
+    expectPrivate(await parent.completeTurn('after-refresh',id));
+    expect((await inspected(parent)).map(row=>row.requestId)).toEqual(['after-refresh','after-picker','before-drain']);
+    expect([picker,lifecycle]).toMatchObject([freshSnapshot(16384),freshSnapshot(32768)]);
+  });
+},10000);
+
+test('[R12] branching during periodic discovery cannot roll the same registry back after F5 lands',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    let context_length=8192;
+    const parent=await bind('before-branch',{},async url=>{
+      const path=new URL(String(url)).pathname;
+      if(path==='/v1/models/health')return Response.json({data:[{id:chatRow.id,state:'ok'}]});
+      if(path!=='/v1/models')throw new Error(`Unexpected discovery path ${path}`);
+      const row={...chatRow,context_length};
+      if(context_length===16384){entered.resolve();await release.promise;}
+      return Response.json({data:[row]});
+    });
+    await registry.refreshDiscoverableProviders(['omniroute'],'offline');
+    expect(registry.getProviderDiscoveryState('omniroute')).toMatchObject({source:'cache',models:[chatRow.id]});
+    expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(8192);
+
+    // Supersession can release the lifecycle caller before OMP lands its manager's rows.
+    const refresh=registry.refreshDiscoverableProviders,managers:Promise<void>[]=[];
+    registry.refreshDiscoverableProviders=(ids,strategy)=>{
+      const manager=refresh.call(registry,ids,strategy);
+      managers.push(manager);
+      return manager;
+    };
+    context_length=16384;
+    const periodic=parent.periodic();
+    try {
+      await Promise.race([entered.promise,periodic.then(()=>{throw new Error('Periodic discovery skipped');})]);
+      await parent.branch('after-branch');
+      context_length=32768;
+      await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
+    } finally {
+      release.resolve();
+      registry.refreshDiscoverableProviders=refresh;
+      await Promise.all([periodic,...managers]);
+    }
+    expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(32768));
+    expect(registry.getProviderDiscoveryState('omniroute')?.error).toBeUndefined();
+  });
+},10000);
+
+test('[R13] F5 restoring the same selection clears its missing-model warning without a lifecycle refresh',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    await bind();
+    await registry.refreshRuntimeProviders('online');
+    let present=false;
+    const session=await bind('picker-restore',{},async()=>Response.json({data:present?[chatRow,messagesRow]:[messagesRow]}),'main',chatRow.id);
+    const selected=session.selected;
+    expect(selected?.id).toBe(chatRow.id);
+    expect(registry.find('omniroute',chatRow.id)).toBeUndefined();
+    expect(await session.command('omniroute-status')).toMatch(/selected model: missing/i);
+    expect(session.noticeType).toBe('warning');
+
+    present=true;
+    await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    expect(registry.find('omniroute',chatRow.id)?.id).toBe(chatRow.id);
+    expect(session.selected).toBe(selected);
+    const status=await session.command('omniroute-status');
+    expect(status).toMatch(/selected model: compatible with chat/i);
+    expect(status).not.toMatch(/absent|missing/i);
+    expect(session.noticeType).toBe('info');
   });
 },10000);
 

@@ -1,10 +1,14 @@
-import {lstat} from 'node:fs/promises';
+import {lstat,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,isModelId,type Config} from './catalog.ts';
 import {asRecord,FalSubmissionError,GatewayError,localFalId,requestGateway} from './gateway.ts';
 import {validCredential} from './redaction.ts';
-import {preflightVideoOutput,saveVideo,validateVideoFilename} from './video-output.ts';
+import {sharedOwners} from './registration-owners.ts';
+import {preflightVideoOutput,saveVideo,UnsupportedVideoUrl,validateVideoFilename} from './video-output.ts';
+
+// Independent OMP registrations can submit concurrently, even across an extension reload.
+const outputs=sharedOwners('video-output',()=>new Set<string>());
 
 const filenameHint='<filename.mp4|filename.webm>';
 const generationMinutes=10;
@@ -96,18 +100,18 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
     'OmniRoute video request failed. Check the gateway before resubmitting a paid request.';
 }
 
-async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{action:'queue'}>,current:()=>boolean):Promise<boolean> {
+async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{action:'queue'}>,directory:string,current:()=>boolean):Promise<boolean> {
   if(command.action==='generate'){
-    try {await preflightVideoOutput(ctx.cwd);}
+    try {await preflightVideoOutput(ctx.cwd,directory);}
     catch {
-      if(current())ctx.ui.notify('Cannot safely save video in the current directory. Choose a private, writable directory. No request sent.','error');
+      if(current())ctx.ui.notify('Cannot safely save video in the current directory. Choose a private, writable directory supporting hard links. No request sent.','error');
       return false;
     }
     if(!current())return false;
   }
   // Check the destination last, including dangling symlinks. Publication remains exclusive.
   try {
-    await lstat(join(ctx.cwd,command.filename));
+    await lstat(join(directory,command.filename));
   } catch(error){
     if(error instanceof Error && 'code' in error && error.code==='ENOENT')return true;
     if(current())ctx.ui.notify('Could not check the video output. Check current directory permissions.','error');
@@ -117,8 +121,9 @@ async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{acti
   return false;
 }
 
-async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,cwd:string,current:()=>boolean):Promise<Notice|undefined> {
-  let saving=false;
+async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,directory:string,current:()=>boolean):Promise<Notice|undefined> {
+  let saving=false,cleanupWarning=false;
+  let reference:string|undefined;
   try {
     // Ordinary generation polls at the gateway; its provider request_id is not a native Fal job.
     const {payload,falRequestId}=command.action==='generate'?
@@ -134,8 +139,9 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       if(failed.includes(status))return ['Video generation failed or was cancelled.','error'];
       item=videoItem(first);
       const requestId=first?.request_id;
-      if(!item && (!status || pending.includes(status)) && safeReference(requestId,key,command.prompt)){
-        return [`Video pending (callback-only request_id: ${requestId}). Check with the provider; this is not a pollable Fal job.`,'warning'];
+      if(safeReference(requestId,key,command.prompt))reference=requestId;
+      if(!item && (!status || pending.includes(status)) && reference){
+        return [`Video pending (callback-only request_id: ${reference}). Check with the provider; this is not a pollable Fal job.`,'warning'];
       }
     } else {
       const status=typeof result?.status==='string'?result.status.toUpperCase():'';
@@ -167,25 +173,31 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
     }
     if(!item)return ['OmniRoute returned no usable video. Check the gateway before submitting again.','error'];
     saving=true;
-    let cleanupWarning=false;
-    const bytes=await saveVideo(config,key,fetchImpl,cwd,command.filename,item,undefined,()=>{cleanupWarning=true;});
+    const bytes=await saveVideo(config,key,fetchImpl,directory,command.filename,item,undefined,()=>{cleanupWarning=true;});
     const saved=`Saved ${command.filename.includes(key)?'video':command.filename} (${bytes} bytes).`;
     return cleanupWarning?[`${saved} Temporary file cleanup was incomplete. Do not resubmit.`,'warning']:[saved,'info'];
   } catch(error){
     if(command.action==='queue' && error instanceof FalSubmissionError){
       return [uncertainSubmission({requestId:localFalId(error.requestId,key,command.prompt),status:error.status}),'warning'];
     }
-    return [failure(error,saving,command.action),'error'];
+    if(error instanceof UnsupportedVideoUrl){
+      const id=reference?` (request_id: ${reference})`:'';
+      return [`Unsupported video URL${id}. External results cannot be downloaded. You may have been charged. Do not resubmit; contact the gateway operator or provider.`,'error'];
+    }
+    const message=failure(error,saving,command.action);
+    return [cleanupWarning?`${message} Temporary file cleanup was incomplete.`:message,'error'];
   }
 }
 
 export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
   wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId()):void {
-  const limits=`64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
+  const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
   const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint}. Generate and queue require confirmation in the TUI and may incur charges. ${limits}`;
-  let outstanding=0;
+  let outstanding=0,transition=0;
   function guard(){
     if(outstanding>0)return {cancel:true};
+    // OMP can spend time tearing down the old session before either ID changes.
+    transition++;
   }
   pi.on('session_before_switch',guard);
   pi.on('session_before_branch',guard);
@@ -202,34 +214,46 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
         }
       }
       const cwd=ctx.cwd;
+      const started=transition;
       const session=ctx.sessionManager.getSessionId();
       // A resolver returning undefined means provider-wide auth, never a transcript pin.
       const wireId=wireSessionId(ctx);
       // OMP snapshots ctx.cwd when creating the command context; /move updates the session manager.
-      const current=()=>session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
+      const current=()=>started===transition && session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
         (typeof ctx.sessionManager.getCwd!=='function' || cwd===ctx.sessionManager.getCwd());
+      let directory=cwd,reservation:string|undefined,approved=false;
       if(command.action!=='queue'){
         try {validateVideoFilename(command.filename);}
         catch {return ctx.ui.notify('Choose a plain .mp4 or .webm filename in the current directory, not a path.','warning');}
-        if(!await readyForOutput(ctx,command,current) || !current())return;
-      }
-      let key:string|undefined;
-      try {key=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wireId));}
-      catch {
-        if(current())ctx.ui.notify('Could not resolve the OmniRoute API key for this session.','error');
-        return;
-      }
-      if(!current())return;
-      if(!key)return ctx.ui.notify('Check the OmniRoute API key for this session.','error');
-      if(command.action==='poll' && !safeReference(command.id,key,''))return ctx.ui.notify('Invalid Fal job ID.','error');
-      if(paid){
-        if(await ctx.ui.confirm('Submit a potentially billable video request?',limits)!==true || !current())return;
-        // OMP checks the transition guard only once, before asynchronously switching sessions.
-        outstanding++;
+        try {directory=await realpath(cwd);}
+        catch {
+          if(current())ctx.ui.notify('Could not check the video output directory. No request sent.','error');
+          return;
+        }
+        if(!current())return;
+        const path=join(directory,command.filename);
+        reservation=process.platform==='win32' || process.platform==='darwin'?path.toLowerCase():path;
+        if(outputs.has(reservation))return ctx.ui.notify('Video output is already reserved by another command. No request sent.','warning');
+        outputs.add(reservation);
       }
       try {
-        if(command.action==='generate' && (!await readyForOutput(ctx,command,current) || !current()))return;
-        const notice=await runVideo(command,config,key,fetchImpl,cwd,current);
+        if(command.action!=='queue' && (!await readyForOutput(ctx,command,directory,current) || !current()))return;
+        let key:string|undefined;
+        try {key=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wireId));}
+        catch {
+          if(current())ctx.ui.notify('Could not resolve the OmniRoute API key for this session.','error');
+          return;
+        }
+        if(!current())return;
+        if(!key)return ctx.ui.notify('Check the OmniRoute API key for this session.','error');
+        if(command.action==='poll' && !safeReference(command.id,key,''))return ctx.ui.notify('Invalid Fal job ID.','error');
+        if(paid){
+          if(await ctx.ui.confirm('Submit a potentially billable video request?',limits)!==true || !current())return;
+          approved=true;
+          outstanding++;
+        }
+        if(command.action==='generate' && (!await readyForOutput(ctx,command,directory,current) || !current()))return;
+        const notice=await runVideo(command,config,key,fetchImpl,directory,current);
         if(notice && (paid || current())){
           // If the TUI cannot display the receipt, let OMP report the same
           // sanitized message, never a raw UI error or a generic retry hint.
@@ -237,7 +261,8 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
           catch {throw new Error(notice[0]);}
         }
       } finally {
-        if(paid)outstanding--;
+        if(approved)outstanding--;
+        if(reservation)outputs.delete(reservation);
       }
     },
   });

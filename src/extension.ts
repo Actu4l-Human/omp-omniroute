@@ -205,9 +205,12 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
       const input=args.trim();
       // Exact gateway IDs win when an ID itself begins with "omniroute/".
       const id=catalog.metadata.has(input) || catalog.rejections.has(input)?input:input.startsWith(`${PROVIDER}/`)?input.slice(PROVIDER.length+1):input;
-      const details=catalog.metadata.get(id);const reasons=catalog.rejections.get(id);
-      if(!details && !reasons){show(ctx,'No metadata for that ID in the last successful discovery. Use /omniroute-refresh, then pass the exact gateway model ID or omniroute/<gateway ID>.','warning');return;}
+      const missing='No metadata for that ID in the last successful discovery. Use /omniroute-refresh, then pass the exact gateway model ID or omniroute/<gateway ID>.';
+      if(!catalog.metadata.has(id) && !catalog.rejections.has(id)){show(ctx,missing,'warning');return;}
       await modelHealth(ctx,id,(health,key)=>{
+        const latest=provider.state.catalog;
+        const details=latest.metadata.get(id),reasons=latest.rejections.get(id);
+        if(!details && !reasons){show(ctx,missing,'warning');return;}
         show(ctx,{id,accepted:!!details,...(details?displayMetadata(details):{}),health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
           ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute-refresh.'}:{})},details?'info':'warning',key);
       });

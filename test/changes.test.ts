@@ -72,22 +72,40 @@ test('changes to independent token ceilings are visible even when OMP limits sta
   const totalBound=(max_input_tokens:number)=>catalog([row('a',{context_length:4096,max_input_tokens})]);
   assert.deepEqual(diffCatalog(totalBound(8192),totalBound(16384))?.changed[0]?.categories,['limits']);
 });
+test('[R28] only effective image-count budget changes appear as limits',()=>{
+  const data=[row('vision',{capabilities:{vision:true}}),row('text')];
+  const before=mapCatalog({data},{...config,imageCountBudget:20});
+  const overridden=mapCatalog({data},{...config,imageCountBudget:20},{vision:{image_count_budget:8}});
+  assert.deepEqual(diffCatalog(before,overridden)?.changed.map(({id,categories})=>[id,categories]),[['vision',['limits']]]);
+  assert.deepEqual(diffCatalog(before,catalog(data))?.changed.map(({id,categories})=>[id,categories]),[['vision',['limits']]]);
+  assert.equal(diffCatalog(overridden,mapCatalog({data},{...config,imageCountBudget:8})),undefined);
+});
 test('a speech-format restriction is a capability change independent of order',()=>{
   const speech=(speech_formats:string[])=>catalog([row('a',{type:'audio',subtype:'speech',speech_formats})]);
   const before=speech(['pcm','wav']);
   assert.equal(diffCatalog(before,speech(['wav','pcm'])),undefined);
   assert.deepEqual(diffCatalog(before,speech(['wav']))?.changed[0]?.categories,['capabilities']);
 });
-test('audio twins diff independently of row order and identify the added or removed listing',()=>{
+test('[R28] audio twin additions, removals and changes identify the kind and selector even with identical names',()=>{
   const id='vendor/duplex';
-  const speech=row(id,{name:'Voice',type:'audio',subtype:'speech',speech_formats:['wav']});
-  const transcription=row(id,{name:'Transcript',type:'audio',subtype:'transcription',pricing:{input:3,output:4,cached:0}});
-  const both=catalog([speech,transcription]);
-  assert.equal(diffCatalog(both,catalog([transcription,speech])),undefined);
-  assert.deepEqual(diffCatalog(catalog([transcription]),both),{added:[{id,name:'Voice'}],removed:[],changed:[]});
-  assert.deepEqual(diffCatalog(both,catalog([speech])),{added:[],removed:[{id,name:'Transcript'}],changed:[]});
-  const next=catalog([transcription,{...speech,speech_formats:['pcm']}]);
-  assert.deepEqual(diffCatalog(both,next),{added:[],removed:[],changed:[{id,name:'Voice',categories:['capabilities']}]});
+  for(const [voice,transcript] of [['Duplex','Duplex'],['Voice','Transcript']]){
+    const speech=row(id,{name:voice,type:'audio',subtype:'speech',speech_formats:['wav']});
+    const transcription=row(id,{name:transcript,type:'audio',subtype:'transcription',pricing:{input:3,output:4,cached:0}});
+    const tts={id,name:voice,kind:'tts',selector:'omniroute-speech/vendor/duplex'};
+    const stt={id,name:transcript,kind:'stt',selector:'omniroute/vendor/duplex'};
+    const both=catalog([speech,transcription]);
+    assert.equal(diffCatalog(both,catalog([transcription,speech])),undefined);
+    assert.deepEqual(diffCatalog(catalog([transcription]),both),{added:[tts],removed:[],changed:[]});
+    assert.deepEqual(diffCatalog(both,catalog([speech])),{added:[],removed:[stt],changed:[]});
+    assert.deepEqual(diffCatalog(both,catalog([transcription])),{added:[],removed:[tts],changed:[]});
+    const next=catalog([transcription,{...speech,speech_formats:['pcm']}]);
+    assert.deepEqual(diffCatalog(both,next),{added:[],removed:[],changed:[{...tts,categories:['capabilities']}]});
+    const solo=catalog([{...speech,speech_formats:['pcm']}]);
+    assert.deepEqual(diffCatalog(both,solo),{added:[],removed:[stt],changed:[{...tts,selector:'omniroute/vendor/duplex',categories:['capabilities']}]});
+    assert.deepEqual(diffCatalog(solo,both),{added:[stt],removed:[],changed:[{...tts,categories:['capabilities']}]});
+    const repriced=catalog([speech,{...transcription,pricing:{input:5,output:4,cached:0}}]);
+    assert.deepEqual(diffCatalog(both,repriced),{added:[],removed:[],changed:[{...stt,categories:['rates']}]});
+  }
 });
 test('local transport controls do not read as catalog changes',()=>{
   const rows=[row('a')];

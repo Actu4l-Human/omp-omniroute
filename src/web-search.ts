@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {PROVIDER,type Config} from './catalog.ts';
@@ -48,10 +49,59 @@ function searchResponse(payload:unknown,limit:number):SearchResponse {
   return response;
 }
 
+type SearchParams=Parameters<NonNullable<ProviderConfig['webSearch']>>[0];
+type SearchBody={query:string;max_results:number;time_range:SearchParams['recency']};
+type HostedRetry={fingerprint:string;expires:number};
+
+// OMP deduplicates selectors before expanding web/hosted. Its direct chain shares
+// one parsedQuery. webSearchOnMain copies that record and always adds a fetch
+// field, but preserves the signal. No tool-call ID crosses the provider boundary.
+function hostedRetryGuard(){
+  const direct=new WeakMap<NonNullable<SearchParams['parsedQuery']>,Set<string>>();
+  const pending=new WeakMap<AbortSignal,HostedRetry[]>();
+  return (params:SearchParams,body:SearchBody)=>{
+    const {parsedQuery,signal,sessionId,model,explicit}=params;
+    if(!parsedQuery || params.fetch || explicit===undefined)return;
+    if(!Object.hasOwn(params,'fetch')){
+      // The query is fixed for this invocation. Model and session select the
+      // credential; neither thinking nor explicitness changes the POST.
+      const route=JSON.stringify([sessionId,model.id,body.max_results,body.time_range]);
+      const attempts=direct.get(parsedQuery);
+      if(attempts?.has(route))throw new Error('OmniRoute search skipped: already attempted on this model');
+      return ()=>{
+        if(attempts)attempts.add(route);
+        else direct.set(parsedQuery,new Set([route]));
+      };
+    }
+    // RPC can share a signal across identical independent calls. Only correlate
+    // an explicit failure with an automatic fallback, never another explicit call.
+    if(!signal || (!explicit && !pending.has(signal)))return;
+    const fingerprint=createHash('sha256').update(JSON.stringify([sessionId,model.id,body])).digest('hex');
+    if(!explicit){
+      const retries=pending.get(signal)!;
+      const index=retries.findIndex(retry=>retry.fingerprint===fingerprint && retry.expires>performance.now());
+      if(index<0)return;
+      retries.splice(index,1);
+      if(!retries.length)pending.delete(signal);
+      throw new Error('OmniRoute search skipped: already attempted on this model');
+    }
+    // Keep one ticket per failed attempt, never the query, response or key.
+    return ()=>{
+      const retries=pending.get(signal)??[];
+      if(retries.length>=256)retries.shift();
+      // The default web/parallel candidate can run before web/hosted.
+      const expires=performance.now()+(params.timeoutMs??0)+1000;
+      retries.push({fingerprint,expires});
+      pending.set(signal,retries);
+    };
+  };
+}
+
 export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<ProviderConfig,'rules'|'webSearch'> {
   // Mirrored calls run here, but RPC loses SearchProviderError identity in the worker.
   // Mirror OMP's five-minute window within this registration, never across gateways.
   const rateLimitedUntil=new Map<string,number>();
+  const checkHostedRetry=hostedRetryGuard();
   return {
     // This selects OMP's API-key availability check, not its OpenAI search transport.
     ...(config.webSearch?{rules:{'web-search':'openai'}}:{}),
@@ -83,12 +133,22 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<Provi
       if(!key)throw new GatewayError('OmniRoute search credentials unavailable','config');
       // Gateway model names would select search combos, not the chat model that chose this hook.
       const body={query,max_results:limit,time_range:recency};
+      const remember=checkHostedRetry(params,body);
       try{
         const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
         signal?.throwIfAborted();
-        return searchResponse(payload,limit);
+        const response=searchResponse(payload,limit);
+        // The host retries a valid response if its scope filter removes every source.
+        if(remember && params.parsedQuery?.hasConstraints){
+          // Load OMP's Bun-only SDK inside the hook, not at Node adapter startup.
+          const {applyQueryConstraints}=await import('@oh-my-pi/pi-coding-agent/web/search/query');
+          signal?.throwIfAborted();
+          if(!applyQueryConstraints(response.sources,params.parsedQuery).sources.length)remember();
+        }
+        return response;
       }catch(error){
         signal?.throwIfAborted();
+        if(!(error instanceof GatewayError) || error.status!==429)remember?.();
         if(!(error instanceof GatewayError) || error.code!=='http')throw error;
         if(error.status===429){
           rateLimitedUntil.delete(model.id);

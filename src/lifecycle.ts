@@ -5,7 +5,7 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError} from './gateway.ts';
 import {judgmentProviders} from './judgments.ts';
-import {discoveryScope,type Registration} from './registration.ts';
+import {refreshPrimary,type Registration} from './registration.ts';
 import {refreshProvider} from './registry-guard.ts';
 
 function isChat(model:{kind?:Model['kind']}):boolean {
@@ -109,8 +109,18 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   }
 
   const currentModelUpdate=(ctx:ExtensionContext)=>{
+    if(!modelUpdate)return;
     const selected=ctx.models.current();
-    if(selected?.provider!==PROVIDER || selected.id!==modelUpdate?.id || (provider.state.lastGood && modelUpdate?.state==='missing'))modelUpdate=undefined;
+    if(selected?.provider!==PROVIDER || selected.id!==modelUpdate.id || provider.state.lastError || discoverySkipped())modelUpdate=undefined;
+    else {
+      // F5 updates the registry without invoking this lifecycle's rebind.
+      const row=chatRow(ctx,selected);
+      if(typeof row==='string') {
+        if(row==='unknown')modelUpdate=undefined;
+        else modelUpdate.state=row;
+      } else if(modelUpdate.state==='missing' || modelUpdate.state==='incompatible' || modelUpdate.state==='alias' ||
+        sameModelMetadata(row,selected))modelUpdate=undefined;
+    }
     return modelUpdate;
   };
   const hasWarning=(ctx?:ExtensionContext)=>{
@@ -150,7 +160,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     ctx.ui.setStatus('omniroute',failedJudgments.length?`${status}; refresh failed: ${failedJudgments.join(', ')}`:status);
   }
   function setModelUpdate(ctx:ExtensionContext,id:string,state:ModelUpdateState):void {
-    const previous=currentModelUpdate(ctx);
+    const previous=modelUpdate;
     modelUpdate={id,state};
     updateStatus(ctx);
     if(state!=='pending' && (previous?.id!==id || previous.state!==state))show(ctx,modelUpdateMessages[state],'warning');
@@ -206,10 +216,9 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   async function discoverCatalog(ctx:ExtensionContext,generation:number):Promise<number|undefined> {
     const owner=provider.state;
     const {discoveryAttempts,catalog,lastGood,lastSuccess}=owner;
-    const pass={owner,generation:owner.discoveryGeneration};
-    const accepted=await discoveryScope.run(pass,refreshProvider,ctx.modelRegistry,PROVIDER);
-    // A newer picker pass owns both the pending request and the snapshot,
-    // even if the older manager has just reported a stale cache fallback.
+    const pass=await refreshPrimary(owner,ctx.modelRegistry);
+    const {accepted}=pass;
+    // A superseded manager follows the winner without rebinding or projecting twice.
     if(generation!==sessionGeneration || pass.generation!==owner.discoveryGeneration)return;
     // A configured manager can shadow the extension. An advanced attempt
     // counter alone is not success: OMP's timeout doesn't cancel the callback.
@@ -246,7 +255,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     pendingControlRevision=owner.controlRevision;
     pending=(async()=>{
       try {
-        if(typeof ctx.modelRegistry.refreshDiscoverableProviders!=='function')throw new Error('This extension requires OMP 18.18.1 or later');
+        if(typeof ctx.modelRegistry.refreshDiscoverableProviders!=='function')throw new Error('This extension requires OMP 19.5.1 or later');
         clearIdleRebind();
         // Once fired, the timer's setModel can still be awaiting authentication.
         // Let that write land before comparing the next roster to the selection.
@@ -282,13 +291,13 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     try {await pending;} finally {pending=undefined;}
     return generation===sessionGeneration;
   }
-  function stop(shutdown=false):void {
+  function stop(next?:ExtensionContext):void {
     sessionGeneration++;clearIdleRebind();modelUpdate=undefined;
     cancelInterval?.();cancelInterval=undefined;
-    provider.detach(shutdown);
+    provider.detach(next?.modelRegistry);
   }
   function start(ctx:ExtensionContext):boolean {
-    stop();
+    stop(ctx);
     const previous=provider.state;
     provider.attach(ctx);
     if(previous!==provider.state){skippedAt=undefined;failedJudgments=[];}
@@ -312,7 +321,12 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.on('session_branch',transition);
   // /clear rotates the provider session without changing the transcript binding.
   pi.on('session_clear',()=>provider.resetWireSession());
-  pi.on('session_shutdown',()=>stop(true));
+  // session.compacting carries the wire ID. The earlier session_before_compact
+  // veto hook carries none and subscribing to it disables background compaction.
+  pi.on('session.compacting',event=>provider.compacting(event.sessionId));
+  pi.on('session_compact',()=>provider.compacting());
+  pi.on('auto_compaction_end',()=>provider.compacting());
+  pi.on('session_shutdown',()=>stop());
   pi.on('agent_end',()=>provider.foreground(false));
   async function prepareTurn(event:{type:string},ctx:ExtensionContext):Promise<void> {
     const generation=sessionGeneration;

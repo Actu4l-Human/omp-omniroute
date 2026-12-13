@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { fetchCatalog, readConfig } from '../src/catalog.ts';
+import { fetchCatalog, mapCatalog, readConfig } from '../src/catalog.ts';
 import { getCatalogPages } from '../src/catalog-pages.ts';
 import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, requestGateway } from '../src/gateway.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
@@ -243,6 +243,64 @@ test('a 200 error or refusal cannot publish an empty or partially successful cat
    assert.equal(requests,page);
   }
  }
+});
+test('[R26] removing the cursor from 501 distinct models cannot publish a restarted page with one new ID',async()=>{
+ const rows=Array.from({length:501},(_,i)=>({id:`provider/chat-${i}`,type:'chat'}));
+ const cursors:(string|null)[]=[];
+ await assert.rejects(fetchCatalog(local,'fixture-key',async url=>{
+  const query=new URL(String(url)).searchParams;
+  const after=query.get('after');
+  cursors.push(after);
+  if(cursors.length===2)rows.splice(499,1);
+  // OmniRoute continues after the first match, restarting at zero for a missing ID.
+  const start=rows.findIndex(row=>row.id===after)+1;
+  const end=start+Number(query.get('limit'));
+  const data=rows.slice(start,end);
+  return Response.json({object:'list',data,has_more:end<rows.length,last_id:data.at(-1)?.id});
+ }),{code:'invalid-shape'});
+ assert.deepEqual(cursors,[null,'provider/chat-499']);
+});
+test('[R26] a cursor on the second audio twin permits the exact suffix after the first twin',async()=>{
+ const id='provider/audio';
+ const transcription={id,type:'audio',subtype:'transcription'};
+ const speech={id,type:'audio',subtype:'speech'};
+ const middle={id:'provider/middle',type:'chat'};
+ const next={id:'provider/next',type:'chat'};
+ const first=[...Array.from({length:497},(_,i)=>({id:`provider/chat-${i}`,type:'chat'})),transcription,middle,speech];
+ const cursors:(string|null)[]=[];
+ const result=await fetchCatalog(local,'fixture-key',async url=>{
+  cursors.push(new URL(String(url)).searchParams.get('after'));
+  return Response.json(cursors.length===1?{data:first,has_more:true,last_id:id}:{data:[middle,speech,next],has_more:false,last_id:next.id});
+ });
+ assert.deepEqual(cursors,[null,id]);
+ assert.deepEqual(result.data,[...first,next]);
+ const {models}=mapCatalog(result,local);
+ assert.deepEqual(models.slice(497).map(({id,kind})=>[id,kind]),[
+  [id,'stt'],['provider/middle','chat'],[id,'tts'],['provider/next','chat'],
+ ]);
+});
+test('[R26] an audio cursor does not excuse a truncated, reordered or extended replay',async()=>{
+ const id='provider/audio';
+ const transcription={id,type:'audio',subtype:'transcription'};
+ const speech={id,type:'audio',subtype:'speech'};
+ const middle={id:'provider/middle',type:'chat'};
+ const next={id:'provider/next',type:'chat'};
+ for(const replay of [[],[speech],[speech,middle],[middle,transcription],[middle,speech,transcription]]){
+  let requests=0;
+  await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+   if(++requests===1)return Response.json({data:[transcription,middle,speech],has_more:true,last_id:id});
+   return Response.json({data:[...replay,next],has_more:false,last_id:next.id});
+  }),{code:'invalid-shape'});
+  assert.equal(requests,2);
+ }
+});
+test('[R26] same-page duplicates are legal but cannot authorize a cursor replay',async()=>{
+ const duplicate={id:'provider/chat',type:'chat'};
+ const next={id:'provider/next'};
+ const data=[duplicate,duplicate];
+ assert.deepEqual((await fetchCatalog(local,'fixture-key',async()=>Response.json({data}))).data,data);
+ const pages=[{data,has_more:true,last_id:duplicate.id},{data:[duplicate,next],has_more:false}];
+ await assert.rejects(fetchCatalog(local,'fixture-key',async()=>Response.json(pages.shift())),{code:'invalid-shape'});
 });
 test('a terminal speech twin after a full page ending in transcription preserves all 501 listings',async()=>{
  const id='provider/audio';

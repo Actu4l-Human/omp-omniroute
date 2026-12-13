@@ -92,12 +92,12 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   const noteUsage=(usage:unknown,event:string,observe?:ObserveUsage)=>{
     if(!usage||typeof usage!=='object'||Array.isArray(usage))return;
     observe?.(usage as Record<string,unknown>,event);
+    // Replayed credits and USD describe the original request, not the zero-cost hit.
+    if(info.reportedCostSource==='cache-hit')return;
     if(inspect){
       const credits=nonnegative((usage as Record<string,unknown>).provider_credits);
       if(credits!==undefined)info.providerCredits=credits;
     }
-    // Replayed usage describes the original request. Never charge it on a zero-cost hit.
-    if(info.reportedCostSource==='cache-hit')return;
     const amount=readUsageCost(usage);
     if(!amount||(info.reportedCostSource==='usage.cost_in_usd_ticks'&&amount.source==='usage.cost'))return;
     info.reportedUsd=amount.usd;
@@ -211,10 +211,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     get reportedCost(){return info.reportedUsd;},
     get discardReason():DiscardedAttemptReason{return emptyRetry?'empty-completion':'provider-error';},
-    finish(message:unknown,ended=Date.now(),originalTotal?:number,observedUsage?:unknown):RequestRecord {
+    finish(message:unknown,ended=Date.now(),originalTotal?:number|null,observedUsage?:unknown):RequestRecord {
       const m=obj(message);const usage=obj(observedUsage??m.usage);
       const ompTotalUsd=nonnegative(obj(obj(m.usage).cost).total);
-      const estimatedUsd=pricingStatus==='estimated'?nonnegative(originalTotal??ompTotalUsd):undefined;
+      // null means an interrupted attempt supplied no counters, not an explicit zero.
+      const estimatedUsd=pricingStatus==='estimated'?nonnegative(originalTotal===undefined?ompTotalUsd:originalTotal):undefined;
       const source=info.reportedUsd!==undefined?'reported':estimatedUsd!==undefined?'estimated':'unknown';
       const ttftMs=info.ttftMs??nonnegative(m.ttft);
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
@@ -224,7 +225,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         ...(requested!==undefined?{requestedTier:requested}:{}),servedTier:served??'unknown',
         startedAt:new Date(started).toISOString(),finishedAt:new Date(ended).toISOString(),elapsedMs:Math.max(0,ended-started),
         outcome:text(m.stopReason)??'error',
-        tokens:{input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens)},
+        tokens:originalTotal===null?undefined:{input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens)},
         ompTotalUsd,estimatedUsd,
         ...(discardedCount>0?{discardedAttempts:{count:discardedCount,reasons:{...discardedReasons},tokens:discardedTokens,...(discardedUsd!==undefined?{reportedUsd:discardedUsd}:{})}}:{}),
         cost:{source,...(source!=='unknown'?{usd:info.reportedUsd??estimatedUsd}:{})},

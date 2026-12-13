@@ -134,6 +134,23 @@ test('current and scoped spend use the chat attribution tag, not the raw session
   assert.deepEqual(h.events.map(event=>event.type),['info','info','info']);
 });
 
+test('[R19] with interception disabled, session spend labels tagged coverage without querying untagged requests',async()=>{
+  const h=commandHost(url=>{
+    const sessions=[row,{...row,id:'as_native',clientSessionId:session,costUsd:3}].filter(s=>s.clientSessionId===url.searchParams.get('clientSessionId'));
+    return Response.json({sessions,total:sessions.length,limit:100,offset:0});
+  });
+  await h.install({...env,OMNIROUTE_INSPECT_REQUESTS:'false'});
+  await h.run('spend','session');
+  assert.deepEqual(h.requests.map(({url})=>[url.pathname,url.searchParams.getAll('clientSessionId')]),[['/v1/me/sessions',[tag]]]);
+  assert.ok(!h.requests[0].url.href.includes(session));
+  assert.equal(h.notices[0].type,'info');
+  const report=JSON.parse(h.notices[0].message);
+  assert.partialDeepStrictEqual(report,{scope:'session',incomplete:false,sessionCount:1,summary:{requests:3,costUsd:0.25}});
+  const notes=report.notes.join(' ');
+  assert.match(notes,/\b(?:tagged|attributed|attribution)\b/i);
+  assert.match(notes,/transcript|interception|untagged|unattributed/i);
+});
+
 test('project spend without a name resolves the attributed project before requesting its totals',async()=>{
   const h=harness(()=>Response.json({sessions:[row],total:1,limit:20,offset:0}));
   await h.run('spend','project');

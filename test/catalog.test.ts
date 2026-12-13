@@ -290,7 +290,62 @@ test('only complementary audio listings may share a gateway ID, without changing
   assert.deepEqual(chatFirst.models.map(m=>[m.id,m.kind]),[[id,'chat']]);
   assert.equal(chatFirst.diagnostics.skippedByReason.duplicate,2);
 });
-test('Gemini and Vertex speech serve WAV or PCM and MiniMax serves MP3 unless explicitly overridden',()=>{
+test('[R22] Polly engines expose MP3, PCM and Opus, never a WAV container; only uc/jade is fixed to MP3',()=>{
+  const speech={type:'audio',subtype:'speech',speech_formats:['wav','aac','flac']};
+  const polly=['standard','neural','long-form','generative'].map(engine=>`aws-polly/${engine}`);
+  const data=[
+    ...polly.map(id=>({...speech,id,owned_by:'aws-polly'})),
+    {...speech,id:'uc/jade',owned_by:'uc'},
+    {...speech,id:'uc/jade-preview',owned_by:'uc'},
+    {...speech,id:'aws-polly/neural-preview',owned_by:'aws-polly'},
+    {...speech,id:'other/jade',owned_by:'other'},
+    {...speech,id:'other/neural',owned_by:'other'},
+  ];
+  const formats=new Map(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]));
+  for(const id of polly)assert.deepEqual(formats.get(id)?.toSorted(),['mp3','opus','pcm'],id);
+  assert.deepEqual(formats.get('uc/jade'),['mp3']);
+  for(const id of ['uc/jade-preview','aws-polly/neural-preview','other/jade','other/neural']){
+    assert.deepEqual(formats.get(id),speech.speech_formats,id);
+  }
+});
+test('[R22] registered Google and Vertex speech use WAV or PCM even outside the built-in Gemini list',()=>{
+  const custom={type:'audio',subtype:'speech',custom:true,root:'studio-voice',api_format:'audio-speech',
+    supported_endpoints:['audio-speech'],speech_formats:['mp3']};
+  const data=[
+    {...custom,id:'google/studio-voice',owned_by:'google'},
+    {...custom,id:'vertex/studio-voice',owned_by:'vertex'},
+    {...custom,id:'google/foreign',owned_by:'other',root:'foreign'},
+    {...custom,id:'other/studio-voice',owned_by:'vertex'},
+    {...custom,id:'vertex/unregistered',owned_by:'vertex',root:'unregistered',custom:false},
+  ];
+  assert.deepEqual(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]),[
+    ['google/studio-voice',['wav','pcm']],['vertex/studio-voice',['wav','pcm']],
+    ['google/foreign',['mp3']],['other/studio-voice',['mp3']],['vertex/unregistered',['mp3']],
+  ]);
+});
+test('[R22] reviewed overrides can narrow speech codecs but cannot enable a mislabeled container',()=>{
+  const speech={type:'audio',subtype:'speech'};
+  const custom={...speech,custom:true,root:'studio',api_format:'audio-speech',supported_endpoints:['audio-speech']};
+  const data=[
+    {...speech,id:'aws-polly/neural',owned_by:'aws-polly'},
+    {...speech,id:'uc/jade',owned_by:'uc'},
+    {...custom,id:'google/studio',owned_by:'google'},
+    {...custom,id:'vertex/studio',owned_by:'vertex'},
+    {...speech,id:'google/gemini-2.5-flash-preview-tts',owned_by:'google'},
+  ];
+  const {models}=mapCatalog({data},config(),{
+    'aws-polly/neural':{speech_formats:['wav','pcm','flac']},
+    'uc/jade':{speech_formats:['wav']},
+    'google/studio':{speech_formats:['mp3','wav']},
+    'vertex/studio':{speech_formats:['mp3','pcm']},
+    'google/gemini-2.5-flash-preview-tts':{speech_formats:['mp3','wav']},
+  });
+  assert.deepEqual(models.map(m=>[m.id,m.speechFormats]),[
+    ['aws-polly/neural',['pcm']],['uc/jade',['mp3']],['google/studio',['wav']],['vertex/studio',['pcm']],
+    ['google/gemini-2.5-flash-preview-tts',['wav']],
+  ]);
+});
+test('Gemini and Vertex speech allow narrowing to WAV or PCM while MiniMax stays MP3-only',()=>{
   const speech={type:'audio',subtype:'speech'} as const;
   const gemini=['gemini-2.5-flash-preview-tts','gemini-2.5-pro-preview-tts','gemini-3.1-flash-tts-preview',
     'gemini-3.8-flash-tts','gemini-3.8-flash-lite-tts'];
@@ -308,10 +363,10 @@ test('Gemini and Vertex speech serve WAV or PCM and MiniMax serves MP3 unless ex
   } satisfies Parameters<typeof mapCatalog>[2];
   const reviewed=mapCatalog({data},config(),overrides);
   for(const [id,override] of Object.entries(overrides)){
-    assert.deepEqual(reviewed.models.find(m=>m.id===id)?.speechFormats,override.speech_formats,id);
+    assert.deepEqual(reviewed.models.find(m=>m.id===id)?.speechFormats,id===minimax?['mp3']:override.speech_formats,id);
   }
 });
-test('Hyperbolic Melo and registered MiniMax speech are MP3-only unless explicitly overridden',()=>{
+test('Hyperbolic Melo and registered MiniMax speech stay MP3-only despite incompatible overrides',()=>{
   const speech={type:'audio',subtype:'speech',speech_formats:['wav','mp3']};
   const custom={...speech,custom:true,api_format:'audio-speech',supported_endpoints:['audio-speech']};
   const hyperbolic='hyperbolic/melo-tts',minimax='minimax/speech-studio';
@@ -333,10 +388,10 @@ test('Hyperbolic Melo and registered MiniMax speech are MP3-only unless explicit
   const reviewed=mapCatalog({data},config(),{
     [hyperbolic]:{speech_formats:['flac']},[minimax]:{speech_formats:['pcm','wav']},
   });
-  assert.deepEqual(reviewed.models.find(m=>m.id===hyperbolic)?.speechFormats,['flac']);
-  assert.deepEqual(reviewed.models.find(m=>m.id===minimax)?.speechFormats,['pcm','wav']);
+  assert.deepEqual(reviewed.models.find(m=>m.id===hyperbolic)?.speechFormats,['mp3']);
+  assert.deepEqual(reviewed.models.find(m=>m.id===minimax)?.speechFormats,['mp3']);
 });
-test('speech formats are model-specific and reviewed overrides take precedence',()=>{
+test('speech formats are model-specific and Phonon cannot return FLAC',()=>{
   const speech={type:'audio',subtype:'speech'} as const;
   const rows={data:[
     {id:'ollama-local/phonon',...speech},{id:'gtts/default',...speech},
@@ -352,7 +407,7 @@ test('speech formats are model-specific and reviewed overrides take precedence',
     ['custom',['wav','pcm']],['stt',undefined],
   ]);
   const {models}=mapCatalog(rows,config(),{'ollama-local/phonon':{...speech,speech_formats:['flac']}});
-  assert.deepEqual(models[0].speechFormats,['flac']);
+  assert.deepEqual(models[0].speechFormats,['wav','pcm']);
 });
 test('preserves explicit empty effort tiers and false capabilities', () => {
   const {models,metadata} = mapCatalog({data:[chat({capabilities:{reasoning:true,tool_calling:false,vision:false,effort_tiers:[]}, input_modalities:['text']})]},config());

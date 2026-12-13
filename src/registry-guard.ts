@@ -13,6 +13,13 @@ export function rememberDiscovery(fetcher:object,search:object):void {
   searches.add(search);
 }
 
+export const DECISIONS=`${PROVIDER}-decisions`;
+const decisionTables=sharedOwners('decisionTables',()=>new WeakMap<object,object>());
+
+export function rememberDecisions(fetcher:object,table:object):void {
+  decisionTables.set(fetcher,table);
+}
+
 // An online pass can resolve with cached rows and a discovery error. A
 // successful empty result, however, is authoritative.
 export async function refreshProvider(registry:Registry,id:string):Promise<boolean> {
@@ -49,6 +56,22 @@ export class RegistryGuard {
   }
   owns(fetcher:object):boolean {
     return this.registered && (!this.#unsubscribe || this.#fetcher===fetcher);
+  }
+  ownsDecisions(table:object):boolean {
+    const registry=this.#registry;
+    if(!registry?.subscribeMirror || !registry.getDiscoveryProviderId(DECISIONS))return false;
+    // Even disabled configured providers have discovery IDs. OMP removes live
+    // registrations before notifying rule listeners, but queues mirror deltas.
+    const {snapshot,unsubscribe}=registry.subscribeMirror(()=>{});
+    unsubscribe();
+    if(!this.registered)return false;
+    for(let i=snapshot.changes.length-1;i>=0;i--) {
+      const change=snapshot.changes[i];
+      if(change.kind==='register' && change.name===DECISIONS && change.config.fetchDynamicModels) {
+        return decisionTables.get(change.config.fetchDynamicModels)===table;
+      }
+    }
+    return false;
   }
   canRestore():boolean {
     // A second removal in this same turn may still be waiting for its batch.

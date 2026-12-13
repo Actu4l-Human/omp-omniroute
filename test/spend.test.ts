@@ -89,6 +89,18 @@ test('session spend uses actual session totals, not key usage or a sum of overla
     cacheRead:30,cacheCreation:3,uncachedInput:7,reasoning:4,costUsd:1.5,unpricedCount:0});
   assert.doesNotMatch(JSON.stringify(report),/private|as_1|clientSessionId|listPriceUsd/);
 });
+test('[R19] complete tagged pages do not imply complete transcript spend after interception resumes',async()=>{
+  const report=await scopedSpend(config,'secret','session',sessionId,async input=>{
+    const offset=Number(new URL(String(input)).searchParams.get('offset'));
+    return Response.json({sessions:[offset===0?row:{...row,id:'as_2',costUsd:0.25}],total:2,limit:1,offset});
+  });
+  assert.equal(report.incomplete,false);
+  assert.equal(report.sessionCount,2);
+  assert.equal(report.summary.costUsd,1.75);
+  const notes=report.notes.join(' ');
+  assert.match(notes,/\b(?:tagged|attributed|attribution)\b/i);
+  assert.match(notes,/transcript|interception|untagged|unattributed/i);
+});
 test('implicit project resolves the current row first, then pages the exact project and flags unpriced requests',async()=>{
   const urls:URL[]=[];
   const report=await scopedSpend(config,'secret','project',sessionId,(async input=>{

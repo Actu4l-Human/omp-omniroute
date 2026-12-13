@@ -7,12 +7,14 @@ import {RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
 export type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
-export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'>;
+export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'|'stallSignal'|'initiatorOverride'>;
 type StateMap=NonNullable<StreamOptions['providerSessionState']>;
 export interface Session {
   id:string;
   wireId?:string;
+  compactingId?:string;
   inheritedKey?:string;
+  child?:(id:string)=>Session;
   foreground?:boolean;
   stateful?:boolean;
   wireState?:{map:StateMap;key:string;close():void};
@@ -43,6 +45,7 @@ export function resetWireSession(session:Session):void {
   if(binding && binding.map.get(binding.key)===binding)binding.map.delete(binding.key);
   session.wireState=undefined;
   session.wireId=undefined;
+  session.compactingId=undefined;
   session.foreground=false;
 }
 
@@ -110,6 +113,7 @@ export class SessionRoutes {
   readonly #ref=new WeakRef(this);
   #registry?:Registry;
 
+  get registry():Registry|undefined {return this.#registry;}
   attach(registry:Registry,session:Session):void {
     this.#registry=registry;
     this.sessions.add(session);
@@ -169,10 +173,13 @@ function refuse():never {
 // A string denotes a worker-only child: its inspection lives for one request.
 export function routeSession(model:Model,options:RouteOptions|undefined,owner:SessionRoutes):Session|string {
   const id=options?.sessionId,parent=options?.parentSessionId;
-  const marker=id?.indexOf(':side:')??-1;
+  const map=options?.providerSessionState;
+  // Only OMP's main loop adds RequestTrace's stall signal. Advisors share
+  // the provider map and judges can carry the same ID and metadata.
+  const loop=!!(map && !parent && options?.stallSignal);
+  const marker=loop?-1:id?.lastIndexOf(':side:')??-1;
   const primary=marker<0?id:id?.slice(0,marker);
   if(marker>=0 && (!primary || parent && parent!==primary))return refuse();
-  const map=options?.providerSessionState;
   const previous=map && mapOwners.get(map)?.deref();
   const mapped=previous?.stateful?previous:undefined;
   const candidates:Session[]=[];
@@ -199,27 +206,40 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   }
   const direct=primary?candidates.filter(session=>matches(session,primary)):[];
   if(identified && !direct.length)return refuse(); // Registry and session disagree.
+  // /tan inherits the parent's cache affinity, but uses a new provider map
+  // without a Task session_start. Never adopt that map or the current hook's owner.
+  const tan=map && !direct.length && id?.match(/^(.+):tan:\d+$/s);
+  if(tan) {
+    const parents=candidates.filter(session=>matches(session,tan[1]));
+    if(mapped || !options?.stallSignal || parent && parent!==tan[1] || parents.length!==1)return refuse();
+    const source=parents[0];
+    // A resumed transcript can fork before its first turn. A known wire
+    // pin takes precedence over the transcript, including after /fresh.
+    if(!source.child || (source.wireId??(source.synthetic?undefined:source.id))!==tan[1])return refuse();
+    return source.child(tan[0]);
+  }
   let targets=direct;
   if(!targets.length && parent)targets=candidates.filter(session=>matches(session,parent));
-  // Before the first dispatch after rotation, a side call needs a unique
-  // map or registry owner. Don't guess from the agent or selected model.
-  if(!targets.length && marker>=0)targets=candidates;
+  // A mapless handoff after /fresh can use the host's temporary compaction
+  // evidence. It must never establish a credential pin or displace a map.
+  if(!targets.length && marker>=0) {
+    if(!map && !parent && options?.initiatorOverride==='agent' && /:side:\d+$/.test(id!)) {
+      targets=candidates.filter(session=>session.compactingId===primary);
+    }
+    if(!targets.length)targets=candidates;
+  }
   if(!targets.length) {
     if(parent)return refuse();
     targets=candidates;
-    if(targets.length>1 && id && uuidV7.test(id)) {
-      targets=targets.filter(session=>session.agent==='main');
-    }
+    if(targets.length>1 && loop)targets=targets.filter(session=>session.foreground);
+    else if(targets.length>1 && id && uuidV7.test(id))targets=targets.filter(session=>session.agent==='main');
     if(targets.length>1)targets=targets.filter(session=>sameRow(session.selected?.(),model));
   }
   if(targets.length!==1)return refuse();
   const target=targets[0];
   if(map && target.stateful && !mapped)return refuse();
   if(marker>=0 && target.wireId && target.wireId!==primary)return refuse();
-  // Judges can reuse the transcript ID without a map; advisors can share
-  // the map. Neither alone proves a foreground dispatch.
-  if(id && marker<0 && !parent && map && target.foreground && !target.wireId &&
-    (id===target.id && !target.synthetic || target.agent==='main' && uuidV7.test(id))) {
+  if(id && loop && map && target.foreground && !target.wireId) {
     const selected=target.selected?.();
     if(!selected || selected.provider===PROVIDER && selected.id===model.id)trackPrimary(target,id,map);
   }

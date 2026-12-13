@@ -2,7 +2,9 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. Both development SDKs are pinned to **19.5.1**. Use a host that provides OMP's project dotenv filtering; if the extension cannot check the settings source, it disables registration. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
+**OMP 19.5.1 is the minimum supported host and the only version verified for this revision.** Both development SDKs are pinned to 19.5.1. Earlier checks are historical only: they do not establish that this revision can verify project dotenv settings or run a sessionless CLI request from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
+
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
 Package version: **1.8.1**. <!-- x-release-please-version -->
 
@@ -37,7 +39,7 @@ OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its
 read -rp 'OmniRoute HTTPS API root: ' OMNIROUTE_BASE_URL
 read -rsp 'OmniRoute API key: ' OMNIROUTE_API_KEY; echo
 export OMNIROUTE_BASE_URL OMNIROUTE_API_KEY
-omp models omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/omp-omniroute/index.ts"
+omp models find omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/omp-omniroute/index.ts"
 ```
 
 ### PowerShell 7.1+
@@ -45,7 +47,7 @@ omp models omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/
 ```powershell
 $env:OMNIROUTE_BASE_URL = Read-Host 'OmniRoute HTTPS API root'
 $env:OMNIROUTE_API_KEY = Read-Host 'OmniRoute API key' -MaskInput
-omp models omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/omp-omniroute/index.ts"
+omp models find omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/omp-omniroute/index.ts"
 ```
 
 These prompts keep the key out of shell history, not the process environment. For persistence, use a secret manager or put **both** settings in the trusted active profile's `agent/.env`. Remove conflicting shell exports and project dotenv entries before launching. Existing nonempty process variables take precedence. Set unwanted optional features explicitly to `false` in the trusted configuration. [.env.example](.env.example) is a reference, not a project `.env` to copy. See [environment precedence](docs/configuration.md#environment).
@@ -59,7 +61,7 @@ Alternatively, copy the complete extension folder to `~/.omp/agent/extensions/om
 The manifest declares `omp.extensions: ["./index.ts"]`, and the root loader imports `src/extension.ts`. This exact directory layout was exercised in a fresh isolated profile without local dependencies. Do not install multiple copies or also load a different copy with `-e`.
 
 ```bash
-omp models omniroute --kind all --json
+omp models find omniroute --kind all --json
 omp
 ```
 
@@ -67,7 +69,7 @@ omp
 
 Choose a chat model in OMP's picker, or pass the exact `selector` returned by the model listing to `omp --model`. Gateway IDs are unchanged: if an ID contains `/`, retain the entire ID after the `omniroute/` provider prefix. Do not use the display name or its pricing label as an ID. Explicit-only installations must also pass `--no-extensions -e /path/to/index.ts` when starting OMP.
 
-- **Audio:** If the catalog lists both transcription and speech for the same ID, select `omniroute/<gateway-id>` for transcription (`stt`) and `omniroute-speech/<gateway-id>` for speech (`tts`). Only these speech twins use the extra provider. Both send the original gateway ID. Check [speech formats](docs/configuration.md#audio-selectors) before choosing a codec: Hyperbolic Melo and recognized MiniMax speech routes return MP3 even if you request WAV.
+- **Audio:** Use `models find omniroute` as shown above. The exact provider lookup `models omniroute` hides the speech companion. If the catalog lists both transcription and speech for the same ID, select `omniroute/<gateway-id>` for transcription (`stt`) and `omniroute-speech/<gateway-id>` for speech (`tts`). Only these speech twins use the extra provider. Both send the original gateway ID. Check [speech formats](docs/configuration.md#audio-selectors) before choosing a codec: Hyperbolic Melo and recognized MiniMax speech routes return MP3 even if you request WAV.
 - **Images:** Image generation requires **text input**, even for edits. A route accepting text and images can qualify; an image-only route cannot.
 - **Chat:** On OMP 19.5.1, eligible routes can use native [Responses and Claude Messages](docs/configuration.md#native-chat-protocols). For eligible Codex routes, `/fast on`, `/fast off` and `:fast` control priority; `/slow on` requests Flex. `/omniroute-last` distinguishes requested and reported tiers. [Account and gateway restrictions](docs/configuration.md#native-speed-controls) apply. For a recognized fixed-effort alias, including generated DeepSeek variants, select the base model instead if you want to adjust thinking.
 
@@ -96,12 +98,16 @@ All three are **off by default**. Set only the environment variables you need be
 | Enable | Use |
 | --- | --- |
 | `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays; OMP splits batches above 400 questions). Review fallback judges before sharing inputs. |
-| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. After a 429, session-bound searches skip that model for five minutes. Only explicit calls without a session ID bypass the local cooldown. Even with `web: []` in the fallback chain, OMP can try xAI or Hacker News first for unpinned X/HN searches. |
+| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. After a 429, session-bound searches skip that model for five minutes. Only explicit calls without a session ID bypass the local cooldown. |
 | `OMNIROUTE_VIDEO=true` | Run `/omniroute-video` for limits **before paying**. `generate` and Fal `queue` require confirmation in the interactive OMP TUI, not RPC, ACP, print or JSON mode. Keep any receipt. A timeout or missing file does not mean there was no charge. |
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Chat controls do not cover these operations. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
-**Paid video:** Check the [proxy routes](#self-hosted-gateway-requirements) first. For `generate` and `poll`, choose a new `.mp4` or `.webm` filename in the working directory. The command checks container structure and a video track, not playability. Keep the TUI open in the same session and directory until the receipt arrives. An HTTP error, unreadable receipt or failed download can still mean a charge. **Do not resubmit an uncertain request.** Keep any references for the operator: a Fal `X-Request-ID` alone does not prove a job exists. `poll` is for tracked Fal job IDs, not a timed-out `generate`. A cleanup warning after a successful save does not mean generation failed.
+**Web search:** The extension cannot reliably distinguish every [worker retry](docs/configuration.md#web-search) from an independent search, so duplicate requests are possible. To avoid retrying the same model through `web/hosted`, set [`retry.fallbackChains.web: []`](docs/configuration.md#role-configuration). This is not an allowlist: OMP can still try xAI or Hacker News first for unpinned X/HN searches.
+
+**Paid video:** Check the [proxy routes](#self-hosted-gateway-requirements) first. For `generate` and `poll`, choose a new `.mp4` or `.webm` filename in the working directory. The command checks container structure and a video track, not playability. Keep the TUI open in the same session and directory until the receipt arrives. An HTTP error, unreadable receipt or failed download can still mean a charge.
+
+A provider can charge for a successful `generate` but return only an external URL. The [video command](docs/configuration.md#video) will not fetch it. Changing the filename cannot recover the result. **Do not resubmit if you get an external URL or the outcome is uncertain.** Keep any references for the operator: a Fal `X-Request-ID` alone does not prove a job exists. `poll` is for tracked Fal job IDs, not `generate`. A cleanup warning after a successful save does not mean generation failed.
 
 ### Inspect requests and spending
 
@@ -122,7 +128,9 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 
 `/omniroute-sessions current`, `/omniroute-spend session` and `/omniroute-spend project` without a name require a **verified primary provider session**. After opening or resuming a session, `/fresh` or `/clear`, wait for OMP to dispatch a foreground OmniRoute chat request with the session's provider state map. A transcript ID, starting a turn or sending a side request is not enough. Without that identity, unscoped commands such as video can use the provider-wide credential rather than a session-pinned key. Check which key you intend to charge.
 
-[Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps, not every rounded counter or reported weekly window. Check `/omniroute-usage` for informational limits and scoped quotas. [Chat estimates](docs/configuration.md#pricing-and-reported-costs) use the effective input rate when no cache rate is supplied; explicit zero is preserved. With `OMNIROUTE_REPORTED_COST=true`, reported charges for discarded attempts count separately from the replacement attempt. Neither estimates nor inspection are a settled bill.
+[Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps, not every rounded counter or reported weekly window. Check `/omniroute-usage` for informational limits and scoped quotas. [Chat estimates](docs/configuration.md#pricing-and-reported-costs) use the effective input rate when no cache rate is supplied; explicit zero is preserved. Neither estimates nor inspection are a settled bill.
+
+**`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), OMP 19.5.1 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). Its live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
 
 ## Self-hosted gateway requirements
 

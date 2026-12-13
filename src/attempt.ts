@@ -9,65 +9,96 @@ import type {AttemptObserver} from './telemetry.ts';
 export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
   reportedCost:boolean,onDiscardedAttempt:StreamOptions['onDiscardedAttempt']) {
   let timestamp=0;
-  let input=0,output=0,cacheRead=0,cacheWrite=0;
-  let cttl:AssistantMessage['usage']['cttl'];
-  let failure:AssistantMessage|undefined;
+  let observed:AssistantMessage|undefined;
+  let sawCounters=false;
   const message=():AssistantMessage=>({
     role:'assistant',api:model.api,provider:model.provider,model:model.id,content:[],timestamp,stopReason:'error',
-    usage:{input,output,cacheRead,cacheWrite,...(cttl?{cttl}:{}),totalTokens:input+output+cacheRead+cacheWrite,
+    usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
   });
   // Messages updates are cumulative snapshots with optional fields. Responses
   // clears its failed output *before* notifying the host of an internal retry.
   function usage(frame:Record<string,unknown>,event:string) {
-    if(model.api==='anthropic-messages'&&(event==='message_start'||event==='message_delta')){
-      input=nonnegative(frame.input_tokens)??input;
-      output=nonnegative(frame.output_tokens)??output;
-      cacheRead=nonnegative(frame.cache_read_input_tokens)??cacheRead;
-      cacheWrite=nonnegative(frame.cache_creation_input_tokens)??cacheWrite;
+    const chat=model.api==='openai-completions';
+    const prompt=nonnegative(chat?frame.prompt_tokens:frame.input_tokens);
+    const output=nonnegative(chat?frame.completion_tokens:frame.output_tokens);
+    const counters=prompt!==undefined||output!==undefined||frame.total_tokens===0;
+    if(model.api==='anthropic-messages'){
+      if(event!=='message_start'&&event!=='message_delta')return;
+      const u=(observed??=message()).usage;
+      u.input=prompt??u.input;
+      u.output=output??u.output;
+      u.cacheRead=nonnegative(frame.cache_read_input_tokens)??u.cacheRead;
+      u.cacheWrite=nonnegative(frame.cache_creation_input_tokens)??u.cacheWrite;
+      u.totalTokens=u.input+u.output+u.cacheRead+u.cacheWrite;
+      sawCounters||=counters||u.totalTokens>0;
       // As in OMP's applyAnthropicUsageExtras, an omitted breakdown carries
       // forward; a supplied breakdown replaces both buckets, even at zero.
       const creation=frame.cache_creation as Record<string,unknown>|undefined;
       if(creation!=null){
         const ephemeral5m=nonnegative(creation.ephemeral_5m_input_tokens);
         const ephemeral1h=nonnegative(creation.ephemeral_1h_input_tokens);
-        cttl=ephemeral5m||ephemeral1h?{...(ephemeral5m?{ephemeral5m}:{}),...(ephemeral1h?{ephemeral1h}:{})}:undefined;
+        if(ephemeral5m||ephemeral1h)u.cttl={...(ephemeral5m?{ephemeral5m}:{}),...(ephemeral1h?{ephemeral1h}:{})};
+        else delete u.cttl;
       }
-    }else if(model.api==='openai-responses'&&event==='response.failed'&&
-      (frame.input_tokens!==undefined||frame.output_tokens!==undefined)){
-      const failed=message();
-      populateResponsesUsageFromResponse(failed,frame);
-      failure=failed;
-    }else if(model.api==='openai-completions'&&event==='error'){
-      // In-band Chat errors throw before OMP parses the chunk's usage.
-      const details=frame.prompt_tokens_details as Record<string,unknown>|undefined;
-      cacheRead=nonnegative(details?.cached_tokens)??nonnegative(frame.cached_tokens)??nonnegative(frame.prompt_cache_hit_tokens)??0;
-      cacheWrite=nonnegative(details?.cache_write_tokens)??0;
-      input=Math.max(0,(nonnegative(frame.prompt_tokens)??0)-cacheRead-cacheWrite);
-      output=nonnegative(frame.completion_tokens)??0;
+      return;
     }
+    const details=(chat?frame.prompt_tokens_details:frame.input_tokens_details) as Record<string,unknown>|undefined;
+    const creation=nonnegative(details?.cache_creation_tokens);
+    const native=nonnegative(details?.cache_write_tokens);
+    const writes=creation??native??0;
+    if(!counters&&!writes)return; // A later charge-only frame must not erase token evidence.
+    sawCounters=true;
+    // OMP expects writes inside the prompt. OmniRoute's Claude translation can
+    // report them separately; Responses normally folds them back in already.
+    const extra=details?.cache_creation_in_prompt===false?writes:0;
+    const translated=extra>0||(creation!==undefined&&creation!==(native??0));
+    // Keep the SDK's own accounting unless translation is needed or it can
+    // throw before parsing Chat usage / clear a failed Responses attempt.
+    if(!translated&&event!==(chat?'error':'response.failed'))return;
+    const snapshot=message();
+    if(chat){
+      const u=snapshot.usage;
+      u.cacheRead=nonnegative(details?.cached_tokens)??nonnegative(frame.cached_tokens)??nonnegative(frame.prompt_cache_hit_tokens)??0;
+      u.cacheWrite=writes;
+      u.input=Math.max(0,(prompt??0)+extra-u.cacheRead-writes);
+      u.output=output??0;
+      u.totalTokens=u.input+u.output+u.cacheRead+u.cacheWrite;
+    }else{
+      const total=nonnegative(frame.total_tokens);
+      populateResponsesUsageFromResponse(snapshot,translated?{
+        ...frame,input_tokens:(prompt??0)+extra,total_tokens:total===undefined?undefined:total+extra,
+        input_tokens_details:{...details,cache_write_tokens:writes},
+      }:frame);
+    }
+    observed=snapshot;
   }
   function charge(result:AssistantMessage) {
     const reported=observer.reportedCost;
     if(reportedCost&&reported!==undefined)applyReportedCost(result.usage.cost,reported);
   }
-  function account(result:AssistantMessage,estimateFailure=false) {
-    // Cancellation during a Responses retry wait delivers an empty native
-    // result. Inspect the retained failure, but only bill the delivered result.
-    const inspected=result.stopReason==='aborted'&&result.usage.totalTokens===0&&failure?failure:result;
+  function account(result:AssistantMessage,estimateUsage=false) {
+    const interrupted=result.stopReason==='error'||result.stopReason==='aborted';
+    const cleared=interrupted&&result.usage.totalTokens===0;
+    // Native Messages can include more than the last snapshot. Only fall back
+    // to that snapshot if cancellation or an error cleared the native usage.
+    const inspected=observed&&(model.api!=='anthropic-messages'||cleared)?observed:result;
     const {usage}=inspected;
-    // response.failed bypasses native pricing. Never change OMP's totals just to estimate it.
-    const estimate=estimateFailure&&model.api==='openai-responses'&&inspected.stopReason==='error'&&usage.totalTokens>0&&usage.cost.total===0
-      ?calculateCost(model,{...usage,cost:{...usage.cost}},inspected.timestamp).total:usage.cost.total;
+    const estimate=cleared&&!sawCounters?null:estimateUsage&&inspected!==result
+      ?calculateCost(model,usage,inspected.timestamp).total:usage.cost.total;
     charge(result);
     return {estimate,usage};
   }
   function reset() {
-    input=output=cacheRead=cacheWrite=0;
-    cttl=undefined;
-    failure=undefined;
+    observed=undefined;
+    sawCounters=false;
   }
   function discarded(result:AssistantMessage,reason:DiscardedAttemptReason) {
+    // The journal consumes this attempt alone, not the delivered replacement.
+    if(observed&&(result===observed||model.api!=='anthropic-messages')){
+      if(result!==observed)result={...result,usage:{...result.usage,...observed.usage}};
+      calculateCost(model,result.usage,result.timestamp);
+    }
     charge(result);
     reset();
     observer.discarded(result,reason);
@@ -76,11 +107,10 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
   function begin() {
     // A host discard already consumed both its usage and its observed cost. A
     // cancelled backoff never reaches this point, so it keeps the original bill.
-    if((observer.reportedCost??0)>0||(failure?.usage.totalTokens??0)>0||input+output+cacheRead+cacheWrite>0){
-      const prior=failure??message();
+    if((observer.reportedCost??0)>0||(observed?.usage.totalTokens??0)>0){
+      const prior=observed??message();
       const reason=observer.discardReason;
       if(reason==='empty-completion')prior.stopReason='stop';
-      if(prior.usage.totalTokens>0)calculateCost(model,prior.usage,prior.timestamp);
       discarded(prior,reason);
     }else reset();
     timestamp=Date.now();

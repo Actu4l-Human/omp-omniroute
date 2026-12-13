@@ -135,6 +135,61 @@ for(const [query,reason] of [['unavailable',/503/],['no sources',/no .*sources/i
   });
 }
 
+function expandedWebSettings(){
+  // Leave retry.fallbackChains unset: web/hosted expands to the same model as the explicit role.
+  return Settings.isolated({modelRoles:webRole.modelRoles,'models.offline':true});
+}
+
+const expandedCases=[
+  ['unavailable',/503/],
+  ['no sources',/no .*sources/i],
+  // Valid gateway results which OMP itself discards after applying site constraints.
+  ['release site:elsewhere.test',undefined],
+] as const;
+
+function expectExpandedSearch(details:SearchResultDetails,query:string,reason:RegExp|undefined,attempt:number){
+  expect(requests).toHaveLength(attempt);
+  expect(requests[attempt-1]).toMatchObject({path:'/proxy/v1/search',method:'POST',authorization:'Bearer fixture-session',
+    body:{query,max_results:5}});
+  if(reason)expect(details.error).toMatch(reason);
+  else expect(details.error).toBeUndefined();
+  expect(details.response.sources).toEqual([]);
+  expect(JSON.stringify(details)).not.toMatch(/private-|fixture-session/);
+}
+
+for(const [query,reason] of expandedCases){
+  test(`[R25] explicit web and default hosted send one POST per independent search: ${query}`,async()=>{
+    const options={...context(),settings:expandedWebSettings()};
+    for(const attempt of [1,2]){
+      const {details}=await runSearchQuery({query},options);
+      expectExpandedSearch(details,query,reason,attempt);
+    }
+  });
+}
+
+for(const configured of [true,false]){
+  const chain=configured?'explicit web with configured web/hosted':'thinking-qualified web with default hosted';
+  test(`[R25] ${chain} sends one POST per direct search on a shared signal`,async()=>{
+    const roles=configured?{modelRoles:webRole.modelRoles,'retry.fallbackChains':{web:['web/hosted']}}:
+      {modelRoles:{web:'omniroute/fixture-chat:high'}};
+    const options={...context(),settings:Settings.isolated({...roles,'models.offline':true}),signal:AbortSignal.timeout(3000)};
+    for(const attempt of [1,2]){
+      const {details}=await runSearchQuery({query:'unavailable'},options);
+      expectExpandedSearch(details,'unavailable',/503/,attempt);
+      expect(requests[attempt-1].body).toEqual({query:'unavailable',max_results:5});
+    }
+  });
+}
+
+test('[R25] a direct automatic search is independent of a failed explicit-only call on the same signal',async()=>{
+  const options={...context(),signal:AbortSignal.timeout(3000)};
+  const explicit=await runSearchQuery({query:'unavailable'},options);
+  const automatic=await runSearchQuery({query:'unavailable'},{...options,settings:Settings.isolated({'models.offline':true})});
+  expect(requests).toHaveLength(2);
+  expect(explicit.details.error).toMatch(/503/);
+  expect(automatic.details.error).toMatch(/503/);
+});
+
 test('disabling search on a fresh offline registry prevents sessionless web-role requests through either transport',async()=>{
   // Only discovery is offline: a sessionless query with models.offline would skip every provider.
   const oneShot=Settings.isolated({...webRole,'models.offline':false,'providers.webKeyless':false});
@@ -218,7 +273,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
       },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
       settingsThreadService.installWorker(link);
       authService.installWorker(link);
-      link.handle('boot',async({registry,settings,otherSettings,cooldownId,report,disableProvider})=>{
+      link.handle('boot',async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch})=>{
         if(disableProvider){
           const sessionModel=registry.find('omniroute','fixture-chat');
           if(!sessionModel)throw new Error('Missing mirrored session model');
@@ -228,7 +283,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
           await report(await search('must stay local'));
           return;
         }
-        if(otherSettings){
+        if(otherSettings || repeatQuery || batch){
           // Keep the session model fixed: only the configured web role switches candidates.
           const sessionModel=registry.find('omniroute','fixture-chat');
           if(!sessionModel)throw new Error('Missing mirrored session model');
@@ -237,6 +292,23 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
             getActiveModel:()=>sessionModel,getSessionId:()=>'search-session',
           });
           const primary=tool(settings);
+          if(batch){
+            const signal=AbortSignal.timeout(3000);
+            for(const group of batch){
+              const results=await Promise.all(group.map(({other,id,...params})=>
+                (other?tool(otherSettings):primary).execute(id,params,signal)));
+              await report(...results.map(result=>result.details));
+            }
+            return;
+          }
+          if(repeatQuery){
+            // OMP can share a signal between independent tool calls in the same batch.
+            const signal=AbortSignal.timeout(3000);
+            for(const id of ['first','second']){
+              await report((await primary.execute(id,{query:repeatQuery},signal)).details);
+            }
+            return;
+          }
           const search=async(target,query)=>(await target.execute(query,{query},AbortSignal.timeout(3000))).details;
           await report(await search(primary,'rate limited'),await search(primary,'must skip'),
             await search(tool(otherSettings),'other model'));
@@ -290,6 +362,51 @@ test('[H5] a worker retaining a mirrored hosted model cannot POST after main dis
     await link.call('boot',{registry,settings:Settings.isolated({'models.offline':true}),disableProvider,
       report:(details:SearchResultDetails)=>{results.push(details);}});
     expectDisabledSearch(results[0]);
+  }),15000);
+
+for(const [query,reason] of expandedCases){
+  test(`[R25] mirrored web tool sends one POST per independent call with default hosted: ${query}`,()=>
+    withSearchWorker(async link=>{
+      let calls=0;
+      await link.call('boot',{registry,settings:expandedWebSettings(),repeatQuery:query,
+        report:(details:SearchResultDetails)=>expectExpandedSearch(details,query,reason,++calls)});
+      expect(calls).toBe(2);
+    }),15000);
+}
+
+test('[R25] mirrored concurrent searches consume only their own hosted retries, once',()=>
+  withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,settings:expandedWebSettings(),otherSettings:Settings.isolated({'models.offline':true}),
+      batch:[
+        [{id:'a',query:'unavailable'},{id:'b',query:'unavailable'},{id:'c',query:'no sources'}],
+        [{id:'d',query:'unavailable',other:true}],
+      ],report:(...details:SearchResultDetails[])=>{results.push(...details);}});
+    expect(requests.map(({body})=>body && typeof body==='object' && 'query' in body && body.query).sort()).toEqual([
+      'no sources','unavailable','unavailable','unavailable',
+    ]);
+    expect(results[0].error).toMatch(/503/);
+    expect(results[1].error).toMatch(/503/);
+    expect(results[2].error).toMatch(/no .*sources/i);
+    expect(results[3].error).toMatch(/503/);
+  }),15000);
+
+test('[R25] mirrored success and changed search parameters never block independent automatic calls',()=>
+  withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,settings,otherSettings:Settings.isolated({'models.offline':true}),
+      batch:[
+        [{id:'a',query:'release'}],[{id:'b',query:'release',other:true}],
+        [{id:'c',query:'no sources',limit:1}],[{id:'d',query:'no sources',limit:2,other:true}],
+      ],report:(...details:SearchResultDetails[])=>{results.push(...details);}});
+    expect(requests.map(request=>request.body)).toEqual([
+      {query:'release',max_results:5},{query:'release',max_results:5},
+      {query:'no sources',max_results:1},{query:'no sources',max_results:2},
+    ]);
+    expect(results[0].response.sources[0].title).toBe('Release');
+    expect(results[1].response.sources[0].title).toBe('Release');
+    expect(results[2].error).toMatch(/no .*sources/i);
+    expect(results[3].error).toMatch(/no .*sources/i);
   }),15000);
 
 async function mirroredSearch(configured:boolean){

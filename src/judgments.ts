@@ -1,9 +1,35 @@
-import type {ExtensionAPI,ProviderModelConfig} from '@oh-my-pi/pi-coding-agent';
+import type * as cascadeSdk from '@oh-my-pi/pi-catalog/compat/cascade';
+import type {ExtensionAPI,ProviderConfig,ProviderModelConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,compileGlob,isModelId,positiveInt,type Config} from './catalog.ts';
 import {getCatalogPages} from './catalog-pages.ts';
 import {asRecord,GatewayError,safeLabel} from './gateway.ts';
+import {sharedOwners} from './registration-owners.ts';
+import {DECISIONS,rememberDecisions} from './registry-guard.ts';
+import {activeRoutes} from './session-routing.ts';
 
-export const judgmentProviders=[`${PROVIDER}-systemone`,`${PROVIDER}-decisions`] as const;
+export const judgmentProviders=[`${PROVIDER}-systemone`,DECISIONS] as const;
+const decisionRules={'judgment-questions-max':400};
+const watched=sharedOwners('decisionRules',()=>new WeakSet<object>());
+
+// Runtime rules are shared across registries. A new judge snapshots the cap
+// immediately, before asynchronous mirror notifications can repair a clear.
+function watchDecisions(cascade:typeof cascadeSdk):void {
+  const table=cascade.setRuntimeProviderRule;
+  if(watched.has(table))return;
+  watched.add(table);
+  const target={provider:DECISIONS,api:'openai-decisions',model:'',class:'',reasoning:true};
+  cascade.onCascadeRulesChange(()=>{
+    if(cascade.resolveCascadeCatalogAxis(target,'judgmentQuestionsMax')!==undefined)return;
+    for(const {guard} of activeRoutes()) {
+      if(!guard.ownsDecisions(table))continue;
+      // Taking the snapshot can flush pending listeners. Never replace another
+      // provider rule, even one that only sets wire or thinking directives.
+      const {catalog,wire,thinking}=cascade.resolveCascade(target);
+      if(!Object.keys(catalog).length && !Object.keys(wire).length && !Object.keys(thinking).length)table(DECISIONS,decisionRules);
+      return;
+    }
+  });
+}
 
 function isJudgeRow(row:Record<string,unknown>):boolean {
   if(row.api_format!=='systemone' && row.api_format!=='decisions')return false;
@@ -23,7 +49,12 @@ async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeo
   return payload.data;
 }
 
-export function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,envKey?:string):void {
+export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,envKey?:string):Promise<void> {
+  // Node adapters have no OMP dispatcher; standalone builds may omit the subpath.
+  const cascade=process.versions.bun?await import('@oh-my-pi/pi-catalog/compat/cascade').catch((error:unknown)=>{
+    if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
+  }):undefined;
+  if(cascade)watchDecisions(cascade);
   const include=config.include.map(compileGlob),exclude=config.exclude.map(compileGlob);
   // Both providers read the same catalog. Share only overlapping reads for the same resolved key.
   const pending=new Map<string|undefined,Promise<unknown[]>>();
@@ -42,9 +73,9 @@ export function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:typeof
     [judgmentProviders[1],'decisions','openai-decisions',config.baseUrl],
   ] as const){
     const stateHint=format==='systemone'?' [state: nonempty string or record; wrap arrays in {items}]':'';
-    pi.registerProvider(provider,{
+    const registration:ProviderConfig={
       api,baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,
-      ...(format==='decisions'?{rules:{'judgment-questions-max':400}}:{}),
+      ...(format==='decisions'?{rules:decisionRules}:{}),
       async fetchDynamicModels(key){
         const rows=await discover(key);
         const seen=new Set<string>();
@@ -59,13 +90,16 @@ export function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           seen.add(id);
           const context=positiveInt(row.context_length),input=positiveInt(row.max_input_tokens);
           const contextWindow=context && input?Math.min(context,input):context??input??8192;
+          const drex=format==='systemone' && (id==='nace/drex-max-v1.2' || id==='nace/drex-max-finance');
           // Neither credits nor a same-ID chat rate is a judgment tariff. OMP requires numeric placeholders.
-          models.push({id,name:`${safeLabel(row.name,id)}${stateHint} [price unknown]`,api,kind:'judge',input:['text'],
+          models.push({id,name:`${safeLabel(row.name,id)}${stateHint} [price unknown]`,api:drex?'nace-systemone':api,kind:'judge',input:['text'],
             reasoning:false,supportsTools:false,contextWindow,maxTokens:Math.min(positiveInt(row.max_output_tokens)??2048,contextWindow),
             cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
         }
         return models;
       },
-    });
+    };
+    if(cascade && format==='decisions')rememberDecisions(registration.fetchDynamicModels!,cascade.setRuntimeProviderRule);
+    pi.registerProvider(provider,registration);
   }
 }

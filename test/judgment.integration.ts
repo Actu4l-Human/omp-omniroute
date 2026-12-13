@@ -1,12 +1,15 @@
 import {afterAll,afterEach,beforeAll,beforeEach,expect,test} from 'bun:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AuthStorage,createNativeJudge,type FetchImpl,type Model} from '@oh-my-pi/pi-ai';
+import {resolveJudgmentQuestionsMax} from '@oh-my-pi/pi-catalog/compat/judgment-questions';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {installOmniRoute} from '../src/extension.ts';
 
@@ -17,12 +20,14 @@ const first={id:jev,object:'model',type:'decisions',api_format:'systemone',owned
   capabilities:{tool_calling:false},context_length:16000,max_input_tokens:12000,max_output_tokens:512,
   pricing:{credits:7},headers:{Authorization:'untrusted'},baseUrl:'https://not-the-gateway.invalid'};
 const second={id:luna,object:'model',type:'decisions',api_format:'decisions',owned_by:'openai',pricing:null};
+const drex=['nace/drex-max-v1.2','nace/drex-max-finance'];
+const mirrored='openrouter/nace/drex-max-v1.2';
 const keys=new Map([['omniroute','fixture-chat'],[systemone,'fixture-systemone'],[decisions,'fixture-decisions']]);
 const providers=new Map<string,ProviderConfig>();
 const posts:{path:string;body:unknown}[]=[];
 const discoveryKeys=new Set<string>();
 let server:Bun.Server<undefined>,origin:string,root:string,auth:AuthStorage,registry:ModelRegistry;
-let status:'complete'|'partial'|'unavailable'|'outage'|'malformed'|'empty'='complete';
+let status:'complete'|'partial'|'unavailable'|'outage'|'malformed'|'empty'|'drex'='complete';
 let failedKey:string|undefined;
 interface JudgmentHost {
   notices:{message:string;type:string}[];
@@ -42,6 +47,11 @@ function isPredicateBatch(body:unknown):body is {questions:{name:string}[]}{
       && typeof question.instructions==='string' && question.instructions.length>0);
 }
 
+function isSystemOneBatch(body:unknown):body is {model:string;questions:Record<string,unknown>}{
+  return !!body && typeof body==='object' && 'model' in body && typeof body.model==='string'
+    && 'questions' in body && !!body.questions && typeof body.questions==='object' && !Array.isArray(body.questions);
+}
+
 beforeAll(()=>{
   server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async request=>{
     const {pathname:path,searchParams}=new URL(request.url);
@@ -59,6 +69,11 @@ beforeAll(()=>{
         null,{...first,id:'typesafe/bad\u001b'},{...second,id:'x'.repeat(513)},{id:4,api_format:'decisions'},
       ]});
       if(status==='empty')return Response.json({object:'list',data:[]});
+      if(status==='drex')return Response.json({object:'list',data:[first,second,
+        ...drex.map(id=>({id,object:'model',owned_by:'nace',root:id.slice(5),type:'decisions',
+          api_format:'systemone',supported_endpoints:['decisions']})),
+        {id:mirrored,object:'model',owned_by:'openrouter',type:'decisions',api_format:'systemone'},
+      ]});
       const after=searchParams.get('after');
       if(!after)return Response.json({object:'list',has_more:true,last_id:jev,data:[
         null,{id:4,api_format:'systemone'},{id:'typesafe/bad\u001b',api_format:'systemone'},
@@ -66,7 +81,7 @@ beforeAll(()=>{
         {id:'typesafe/excluded',api_format:'systemone'},{id:'other/model',api_format:'decisions'},first,
       ]},{headers:{'X-OmniRoute-Catalog-Status':'complete'}});
       if(after===jev)return Response.json({object:'list',has_more:false,data:status==='partial'?
-        [{id:'openai/incomplete',api_format:'decisions'}]:[first,second,second]},
+        [{id:'openai/incomplete',api_format:'decisions'}]:[second,second]},
         {headers:{'X-OmniRoute-Catalog-Status':status}});
     }
     if(request.method==='POST' && path===`${prefix}/systemone` && key==='Bearer fixture-systemone'){
@@ -76,7 +91,10 @@ beforeAll(()=>{
       if(typeof state==='string'?!state.trim():!state || typeof state!=='object' || Array.isArray(state)){
         return Response.json({error:{message:'Invalid request',type:'invalid_request_error',code:'bad_request'}},{status:400});
       }
-      return Response.json({model:jev,answers:{ready:{type:'noul',noul:0.875}},usage:{input_tokens:15,output_tokens:1,cost:0.003}});
+      if(!isSystemOneBatch(body))return new Response('Invalid System One batch',{status:400});
+      const names=Object.keys(body.questions);
+      const answers=Object.fromEntries(names.map(name=>[name,{type:'noul',noul:0.875}]));
+      return Response.json({model:body.model,answers,usage:{input_tokens:15,output_tokens:names.length,cost:0.003}});
     }
     if(request.method==='POST' && path===`${prefix}/decisions` && key==='Bearer fixture-decisions'){
       const body:unknown=await request.json();
@@ -93,11 +111,14 @@ beforeAll(()=>{
 });
 afterAll(()=>{server?.stop(true);});
 
-async function openRegistry(exclude='*/excluded'):Promise<JudgmentHost>{
-  registry=new ModelRegistry(auth,join(root,'models.yml'),{
+function createRegistry(storage:AuthStorage){
+  return new ModelRegistry(storage,join(root,'models.yml'),{
     ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
+}
+
+async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=root):Promise<JudgmentHost>{
   const handlers=new Map<string,Function>(),commands=new Map<string,Function>();
   const notices:JudgmentHost['notices']=[];
   let selected:Model|undefined;
@@ -112,11 +133,11 @@ async function openRegistry(exclude='*/excluded'):Promise<JudgmentHost>{
         assert.equal(config.apiKey,'OMNIROUTE_API_KEY');
         providers.set(name,config);
       }
-      registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:keys.get(name)}:{})},root);
+      registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:keys.get(name)}:{})},source);
     }};
   await installOmniRoute(pi as unknown as ExtensionAPI,{
     OMNIROUTE_BASE_URL:origin+prefix,OMNIROUTE_API_KEY:'fixture-env',OMNIROUTE_JUDGMENTS:'true',
-    OMNIROUTE_INCLUDE:'typesafe/*,openai/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
+    OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
   },loopbackFetch as typeof fetch);
   return {
     notices,
@@ -138,7 +159,8 @@ beforeEach(async()=>{
   restoreDirs=__saveDirsForTests();
   setAgentDir(root);
   auth=await AuthStorage.create(':memory:');
-  host=await openRegistry();
+  registry=createRegistry(auth);
+  host=await openRegistry(registry);
   await registry.refreshRuntimeProviders('online');
   discoveryKeys.clear();
 },10000);
@@ -220,28 +242,122 @@ test('native Decisions encodes raw array state as JSON input',async()=>{
   }}]);
 });
 
-test('native Decisions splits 401 questions within the gateway cap and merges every answer and token count',async()=>{
+async function expectDecisionSplit(state:string){
   const names=Array.from({length:401},(_,i)=>`check${i}`);
   const questions=Object.fromEntries(names.map(name=>[name,{type:'noul' as const,instructions:`Did ${name} pass?`}]));
-  const result=await nativeJudge(decisions,luna).judge({state:'Test run',questions},{signal:AbortSignal.timeout(3000)});
-  expect(posts).toHaveLength(2);
-  const sent=posts.flatMap(({path,body})=>{
+  const result=await nativeJudge(decisions,luna).judge({state,questions},{signal:AbortSignal.timeout(3000)});
+  const batches=posts.map(({path,body})=>{
     expect(path).toBe(`${prefix}/decisions`);
-    expect(body).toMatchObject({model:luna,input:'Test run'});
+    expect(body).toMatchObject({model:luna,input:state});
     assert.ok(isPredicateBatch(body));
-    expect(body.questions.length).toBeLessThanOrEqual(400);
     return body.questions.map(question=>question.name);
   });
-  expect(sent.sort()).toEqual([...names].sort());
+  expect(batches.map(batch=>batch.length).sort((a,b)=>a-b)).toEqual([1,400]);
+  expect(batches.flat().sort()).toEqual([...names].sort());
   expect(result.answers).toEqual(Object.fromEntries(names.map((name,i)=>[name,{type:'noul',noul:i===400?0.25:0.625}])));
   expect(result.usage).toMatchObject({input:18,output:401,totalTokens:419});
+}
+
+test('native Decisions splits 401 questions within the gateway cap and merges every answer and token count',async()=>{
+  await expectDecisionSplit('Test run');
 });
+
+test('[R23] a new Decisions judge retains the 400 cap after another registry unloads, only until final clear',async()=>{
+  await host.start();
+  const storage=await AuthStorage.create(':memory:');
+  const other=createRegistry(storage),source=join(root,'neighbor');
+  try {
+    const neighbor=await openRegistry(other,undefined,source);
+    try {
+      await neighbor.start();
+      expect(other.find(decisions,luna)?.kind).toBe('judge');
+    } finally {await neighbor.shutdown();}
+  } finally {
+    other.clearSourceRegistrations(source);
+    storage.close();
+  }
+  // createNativeJudge snapshots the cap. No refresh or pre-existing judge may rescue this call.
+  await expectDecisionSplit('After neighbor unload');
+  const retained=registry.find(decisions,luna)!;
+  registry.clearSourceRegistrations(root);
+  expect(registry.find(decisions,luna)).toBeUndefined();
+  expect(resolveJudgmentQuestionsMax(retained)).toBeUndefined();
+},10000);
+
+test('[R23] removing Decisions alone leaves no gateway cap on a disabled same-ID configured provider',async()=>{
+  await host.shutdown();
+  registry.clearSourceRegistrations(root);
+  const path=join(root,'models.yml'),settings=Settings.isolated();
+  await writeFile(path,JSON.stringify({providers:{[decisions]:{
+    api:'openai-decisions',baseUrl:origin+'/configured/v1',apiKey:'fixture-configured',
+    discovery:{type:'openai-models-list'},models:[{id:'configured-judge',kind:'judge'}],
+  }}}));
+  registry=new ModelRegistry(auth,path,{settings,fetch:async()=>{throw new Error('Unexpected registry network request');}});
+  expect(registry.getDiscoverableProviders()).toContain(decisions);
+  const configured=registry.find(decisions,'configured-judge');
+  assert.ok(configured);
+  expect(resolveJudgmentQuestionsMax(configured)).toBeUndefined();
+
+  host=await openRegistry(registry);
+  expect(resolveJudgmentQuestionsMax(configured)).toBe(400);
+  cfgDisabledProviders.set(settings,[decisions]);
+  await host.start();
+  try {
+    registry.unregisterProvider(decisions);
+    expect(registry.find('omniroute',luna)?.kind).toBe('chat');
+    expect(registry.getDiscoveryProviderId(decisions)).toBe(decisions);
+    expect(registry.getDiscoverableProviders()).not.toContain(decisions);
+    cfgDisabledProviders.set(settings,[]);
+    const restored=registry.find(decisions,'configured-judge');
+    assert.ok(restored);
+    expect(restored.baseUrl).toBe(origin+'/configured/v1');
+    expect(resolveJudgmentQuestionsMax(restored)).toBeUndefined();
+  } finally {
+    // A failed assertion must not leak a restored process-wide rule to the next case.
+    cfgDisabledProviders.set(settings,[]);
+    registry.unregisterProvider(decisions);
+  }
+},10000);
+
+for(const id of drex){
+  test(`[R24] ${id} splits 513 System One questions and describes inline media on both requests`,async()=>{
+    status='drex';
+    await host.start();
+    const names=Array.from({length:513},(_,i)=>`item${i}`);
+    const questions=Object.fromEntries(names.map(name=>[name,{type:'noul' as const,instructions:`Is ${name} present?`}]));
+    const state={notes:['Scan data:image/png;base64,AAAA here','data:text/plain;base64,aGk=']};
+    const result=await nativeJudge(systemone,id).judge({state,questions},{signal:AbortSignal.timeout(3000)});
+    const batches=posts.map(({path,body})=>{
+      expect(path).toBe(`${prefix}/systemone`);
+      assert.ok(isSystemOneBatch(body));
+      expect(body).toMatchObject({model:id,state:{notes:['Scan [image/png base64 data URL] here','data:text/plain;base64,aGk=']}});
+      return Object.keys(body.questions);
+    });
+    expect(batches.map(batch=>batch.length).sort((a,b)=>a-b)).toEqual([1,512]);
+    expect(batches.flat().sort()).toEqual([...names].sort());
+    expect(result).toMatchObject({api:'nace-systemone',provider:systemone,model:id,usage:{input:30,output:513}});
+    expect(Object.keys(result.answers).sort()).toEqual(names.sort());
+  },10000);
+}
+
+test('[R24] generic and mirrored System One rows keep inline media verbatim',async()=>{
+  status='drex';
+  await host.start();
+  const state={note:'Scan data:image/png;base64,AAAA here'};
+  const questions={ready:{type:'noul' as const,instructions:'Ready?'}};
+  for(const id of [jev,mirrored]){
+    const result=await nativeJudge(systemone,id).judge({state,questions},{signal:AbortSignal.timeout(3000)});
+    expect(result).toMatchObject({api:'typesafe',provider:systemone,model:id,answers:{ready:{type:'noul',noul:0.875}}});
+  }
+  expect(posts).toEqual([jev,mirrored].map(model=>({path:`${prefix}/systemone`,body:{model,state,questions}})));
+},10000);
 
 test('startup and manual refresh reapply exclusions to both freshly cached judge providers',async()=>{
   await host.shutdown();
   registry.clearSourceRegistrations(root);
   closeModelCache();
-  host=await openRegistry(`*/excluded,${jev}`);
+  registry=createRegistry(auth);
+  host=await openRegistry(registry,`*/excluded,${jev}`);
   await registry.refreshRuntimeProviders('offline');
   expect(discoveryKeys.size).toBe(0);
   expect(registry.find(systemone,jev)?.kind).toBe('judge');

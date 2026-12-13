@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, mkdir, copyFile, cp, open, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, copyFile, cp, open, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { readModelCache } from '@oh-my-pi/pi-catalog/model-cache';
+import { DEFAULT_CACHE_TTL_MS } from '@oh-my-pi/pi-catalog/model-manager';
 import { RpcClient } from '@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client';
 import { smokeCliPath, testEnvironment } from './run-bun.ts';
 
@@ -81,6 +82,12 @@ function record(value:unknown):Record<string,unknown>{
 }
 function records(value:unknown):Record<string,unknown>[]{
   assert.ok(Array.isArray(value),'Expected a JSON array');return value.map(record);
+}
+function satisfiesHost(version:string,host:string){
+  const runtime=record(globalThis).Bun;
+  const semver=record(record(runtime).semver);
+  assert.ok(typeof semver.satisfies==='function','CLI smoke requires Bun.semver.satisfies');
+  return semver.satisfies(version,host)===true;
 }
 let gatewayPrefix='/v1';let nativeFailure:unknown;let fastRequested=false;
 const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)=>{
@@ -280,14 +287,39 @@ async function run(args:string[], reported:boolean,extraEnv:Record<string,string
   }
   assert.equal(code,0,stderr+'\n'+stdout);return stdout;
 }
+const privateControls={OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'};
+async function checkWarmChat(env:Record<string,string>,api:'openai-completions'|'omniroute-chat'){
+  const cacheArgs=['omniroute',DEFAULT_CACHE_TTL_MS,Date.now,join(env.PI_CODING_AGENT_DIR,'models.db')] as const;
+  // The SDK can reuse parsed model objects across reads; snapshot the complete entry, including side-row freshness.
+  const snapshot=structuredClone(readModelCache(...cacheArgs));
+  assert.ok(snapshot?.payloadIdentity,'Expected a materialized host cache payload');
+  assert.ok(snapshot.fresh && snapshot.authoritative && snapshot.payloadAuthoritative,'Expected a fresh authoritative discovery');
+  assert.equal(snapshot.models.find(row=>row.id==='fixture-chat')?.api,api);
+  if(api==='omniroute-chat')assert.equal(snapshot.models.length,1,'Only the legacy chat row should be seeded');
+  const before=calls.length;
+  failModels=true;
+  const request={id:'warm',path:'/v1/chat/completions',body:{model:'omniroute/fixture-chat',messages:[{role:'user',content:'Say hello.'}]}};
+  const output=await run(['auth-gateway','stdio'],true,{...env,...privateControls},undefined,request);
+  failModels=false;
+  const replies=output.trim().split(/\r?\n/).map(line=>record(JSON.parse(line)));
+  const reply=replies.find(line=>line.id===request.id);
+  assert.ok(reply,output);
+  assert.equal(reply.status,200,output);
+  const choices=records(record(reply.body).choices);
+  assert.equal(record(choices[0].message).content,'OmniRoute smoke passed.');
+  assert.deepEqual(calls.slice(before),['/v1/chat/completions'],`${api} cache must serve one chat without rediscovery`);
+  const sent=chatRequests.at(-1)!;
+  assert.equal(sent.model,'fixture-chat');
+  assert.match(sent.headers.get('x-omniroute-session-id')??'',/^omp-[a-f0-9]{32}$/);
+  for(const name of ['x-omniroute-no-cache','x-omniroute-no-memory','x-omniroute-no-log'])assert.equal(sent.headers.get(name),'true',name);
+  assert.deepEqual(readModelCache(...cacheArgs),snapshot,`Sessionless dispatch must not rewrite the ${api} cache or refresh its timestamp`);
+}
 let cliEnv:Record<string,string>;
 try {
   cliEnv=await testEnvironment(root);
-  if(externalCli!==undefined){
-    const version=(await run(['--version'],false)).trim();
-    assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
-    console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version}));
-  }
+  const version=(await run(['--version'],false)).trim();
+  assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+  if(externalCli!==undefined)console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version}));
   const extensionDir=join(root,'agent','extensions','omniroute');await mkdir(extensionDir,{recursive:true});
   if(process.argv[2]){
     const unpack=Bun.spawn(['tar','-xzf',process.argv[2],'-C',extensionDir,'--strip-components=1'],{env:cliEnv,stdout:'pipe',stderr:'pipe',timeout:10000});
@@ -298,6 +330,11 @@ try {
     await cp(join(repo,'src'),join(extensionDir,'src'),{recursive:true});
   }
   const extension=join(extensionDir,'index.ts');
+  // OMP reads omp.extensions, not omp.compatibility. Check the actual staged manifest against the selected CLI.
+  const manifest=JSON.parse(await readFile(join(extensionDir,'package.json'),'utf8'));
+  const host:unknown=manifest.omp.compatibility.host;
+  assert.ok(typeof host==='string');
+  assert.ok(satisfiesHost(version.slice(4),host),`[R33] ${version} is outside the advertised host range ${host}`);
   const discovered=JSON.parse(await run(['models','omniroute','--kind','all','--json'],false));
   assert.ok(calls.includes('/v1/models'),'Fresh profile must discover models through the authenticated loopback fixture');
   assert.deepEqual(records(record(discovered).models).map(m=>({id:m.id,kind:m.kind})).sort((a,b)=>String(a.id).localeCompare(String(b.id))),[
@@ -307,6 +344,8 @@ try {
     {id:responsesAliasId,kind:'chat'},
   ]);
   console.log('Automatic directory discovery in a fresh profile:',JSON.stringify(discovered));
+  await checkWarmChat(cliEnv,'openai-completions');
+  console.log('[R34] CLI sessionless native cache hit: one private chat, no rediscovery or cache changes');
   const judgeArgs=['models','find','omniroute','--kind','judge','--json'];
   assert.deepEqual(record(JSON.parse(await run(judgeArgs,false))).models,[],'Judgment providers must be opt-in');
   const beforeUsage=calls.length;
@@ -405,7 +444,7 @@ try {
   // runs in auth-gateway stdio, so the upgraded factory must protect the first dispatch.
   failModels=false;
   const upgradeRoot=join(root,'upgrade');
-  const upgradeEnv={...await testEnvironment(upgradeRoot),OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'};
+  const upgradeEnv={...await testEnvironment(upgradeRoot),...privateControls};
   const upgradeDir=join(upgradeRoot,'agent','extensions','omniroute');
   const upgradeIndex=join(upgradeDir,'index.ts');
   await cp(extensionDir,upgradeDir,{recursive:true});
@@ -425,30 +464,11 @@ try {
     }
   `);
   await run(['models','omniroute','--kind','all','--json'],true,upgradeEnv);
-  const cachedApis=()=>readModelCache('omniroute',0,Date.now,join(upgradeRoot,'agent','models.db'))?.models.map(({id,api})=>({id,api}));
-  const legacyRows=[{id:'fixture-chat',api:'omniroute-chat'}];
-  assert.deepEqual(cachedApis(),legacyRows,'Host discovery must persist the legacy API before upgrade');
   await copyFile(extension,upgradeIndex);
-  failModels=true;
-  const beforeUpgrade=calls.length;
-  const request={id:'upgrade',path:'/v1/chat/completions',body:{model:'omniroute/fixture-chat',messages:[{role:'user',content:'Say hello.'}]}};
-  const output=await run(['auth-gateway','stdio'],true,upgradeEnv,undefined,request);
-  const replies=output.trim().split(/\r?\n/).map(line=>record(JSON.parse(line)));
-  const reply=replies.find(line=>line.id===request.id);
-  assert.ok(reply,output);
-  assert.equal(reply.status,200,output);
-  const choices=records(record(reply.body).choices);
-  assert.equal(record(choices[0].message).content,'OmniRoute smoke passed.');
-  assert.deepEqual(calls.slice(beforeUpgrade),['/v1/chat/completions'],'Fresh legacy cache must serve one chat without rediscovery');
-  const upgraded=chatRequests.at(-1)!;
-  assert.equal(upgraded.model,'fixture-chat');
-  assert.match(upgraded.headers.get('x-omniroute-session-id')??'',/^omp-[a-f0-9]{32}$/);
-  for(const name of ['x-omniroute-no-cache','x-omniroute-no-memory','x-omniroute-no-log'])assert.equal(upgraded.headers.get(name),'true',name);
-  assert.deepEqual(cachedApis(),legacyRows,'Sessionless dispatch must not rewrite the legacy cache');
-  console.log('CLI sessionless upgrade from cached omniroute-chat: one private chat, no rediscovery');
+  await checkWarmChat(upgradeEnv,'omniroute-chat');
+  console.log('[R35] CLI sessionless upgrade from cached omniroute-chat: one private chat, no rediscovery or cache changes');
 
   // One-shot listings must expose both audio routes without a session_start or a second discovery.
-  failModels=false;
   const audioRoot=join(root,'audio');
   const audioEnv=await testEnvironment(audioRoot);
   await cp(extensionDir,join(audioRoot,'agent','extensions','omniroute'),{recursive:true});
@@ -462,10 +482,10 @@ try {
       {provider:'omniroute',id:'duplex',kind:'stt',selector:'omniroute/duplex'},
       {provider:'omniroute-speech',id:'duplex',kind:'tts',selector:'omniroute-speech/duplex'},
     ],`${phase} CLI listing must retain both same-ID audio routes`);
-    if(phase==='first')assert.ok(calls.slice(before).includes('/audio/v1/models'),'Expected authenticated audio discovery');
-    else assert.equal(calls.length,before,'Cached audio listing must not rediscover the catalog');
+    assert.deepEqual(calls.slice(before),phase==='first'?['/audio/v1/models']:[],
+      `[R35] ${phase} audio listing: expected one authenticated cold GET and no warm requests`);
   }
-  console.log('CLI first and cached listings: same-ID transcription and speech selectors preserved');
+  console.log('[R35] CLI first and cached listings: both audio selectors preserved, one cold GET and no warm requests');
 
   // A fresh profile keeps the default catalog and persisted overrides out of opt-in discovery.
   const optRoot=join(root,'opt-in');

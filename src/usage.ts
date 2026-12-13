@@ -91,8 +91,9 @@ function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:Usag
  }
 }
 const limitSourceLabels:Readonly<Record<string,string>>={usage_limit:'Spend limit',budget:'Budget',token_limit:'Token limit',key_quota:'Key quota'};
+const minuteBucket='sliding minute bucket edge';
 // OmniRoute 3.8.54+ key-scoped spend, token totals and limit entries.
-function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:UsageLabeler,startedAt:number):void{
+function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:UsageLabeler,expired:(at:number|undefined)=>boolean):void{
  const usage=asRecord(root.usage);const cost=asRecord(usage?.cost);const tokens=asRecord(usage?.tokens);
  const usedUsd=numeric(cost?.usedUsd),limitUsd=numeric(cost?.limitUsd);
  const period=cost?.period==='daily'||cost?.period==='weekly'||cost?.period==='monthly'?cost.period:undefined;
@@ -113,16 +114,15 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   if(used===undefined && limit===undefined && !(l.exceeded===true && window && unit!=='unknown'))continue;
   seen.add(l.id);
   const scope=asRecord(l.scope),global=l.scope===undefined || scope?.type==='global';
-  // A week that ended during the probes cannot confirm the legacy window.
-  // Keep both readings separate rather than assigning either one to the new week.
-  const expired=window==='weekly' && resetsAt!==undefined && startedAt<resetsAt && resetsAt<=report.fetchedAt;
   // Only the primary "budget" aliases usage.cost. "budget:monthly" etc.
   // enforce separate periods and must keep their own counters and reset times.
   let duplicate:UsageLimit|undefined;
   if(global && unit==='usd' && window){
    if(l.source==='budget' && l.id==='budget' && window===period)duplicate=spend;
-   if(!expired && l.source==='usage_limit' && l.id===`usage_limit:${window}`)duplicate=report.limits.find(row=>row.id===`personal:${window}`);
+   if(l.source==='usage_limit' && l.id===`usage_limit:${window}`)duplicate=report.limits.find(row=>row.id===`personal:${window}`);
   }
+  // Neither probe can confirm a reading from the other side of a rollover.
+  if(duplicate && expired(resetsAt)!==expired(duplicate.window?.resetsAt))duplicate=undefined;
   if(duplicate){
    const amount=duplicate.amount,priorReset=duplicate.window?.resetsAt;
    // Concurrent probes can straddle midnight. Daily resets are comparable;
@@ -141,6 +141,13 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
     continue;
    }
    if(duplicate.window && duplicate.window.resetsAt===undefined && resetsAt!==undefined)duplicate.window.resetsAt=resetsAt;
+   // usage.cost has no enforcement flag. The primary budget can allow exact
+   // equality or block below its cap because of unpriced requests.
+   if(duplicate===spend && typeof l.exceeded==='boolean'){
+    delete duplicate.notes;
+    Object.assign(duplicate,allowance(unit,used??amount.used,limit??amount.limit,l.exceeded));
+    continue;
+   }
    if(amount.used===undefined || amount.limit===undefined || (l.exceeded===true && duplicate.status!=='exhausted')){
     const merged=allowance(unit,amount.used??used,amount.limit??limit,duplicate.status==='exhausted'?true:l.exceeded);
     if(duplicate.status!=='exhausted')delete duplicate.notes;
@@ -154,9 +161,9 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   const value=scope?.type==='provider'||scope?.type==='model'?labelText(scope.value,''):'';
   if(value)parts.push(`[${value}]`);
   const id='status:'+opaqueId('quota','status',l.id),label=parts.join(' ');
-  const row:UsageLimit={id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id,shared:global && !expired,...(l.source==='budget'?{tier:'metered'}:{}),...(scope?.type==='model' && value?{modelId:value}:{})},
-   window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},...allowance(unit,used,limit,l.exceeded)};
-  if(expired)(row.notes??=[]).push('This weekly window expired during the usage checks; current allowance is unknown.');
+  const row:UsageLimit={id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id,shared:global,...(l.source==='budget'?{tier:'metered'}:{}),...(scope?.type==='model' && value?{modelId:value}:{})},
+   window:{id,label,...(resetsAt!==undefined?{resetsAt}:{}),...(window==='minute'?{resetLabel:minuteBucket}:{})},...allowance(unit,used,limit,l.exceeded)};
+  if(window==='minute')(row.notes??=[]).push('Sliding minute quota: the previous bucket still counts after rollover. The bucket edge is not an unblock deadline.');
   report.limits.push(row);
  }
  const parts:string[]=[];
@@ -208,8 +215,14 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
   }
  }
  const hasReadings=report.limits.length>personalCount;
- if(self?.data)mergeSelfStatus(report,self.data,labelText,startedAt);
+ const expired=(at:number|undefined)=>at!==undefined && startedAt<=at && at<=report.fetchedAt;
+ if(self?.data)mergeSelfStatus(report,self.data,labelText,expired);
  if(weekly && !weekly.scope.shared)(weekly.notes??=[]).push('Weekly reset not confirmed by self-service; this provider-specific window may differ from key enforcement.');
+ for(const row of report.limits){
+  if(row.window?.resetLabel===minuteBucket || !expired(row.window?.resetsAt))continue;
+  row.scope.shared=false;
+  (row.notes??=[]).push('This window expired during the usage checks; current allowance is unknown.');
+ }
  const usable=report.limits.length>0 || report.notes.length>0;
  const statusNote=self?self.error:SELF_STATUS_SKIPPED;
  if(legacy.error && !usable)throw new Error(statusNote && statusNote!==legacy.error?`${legacy.error}; ${statusNote}`:legacy.error);
@@ -227,6 +240,8 @@ function nativeReport(report:UsageReport):UsageReport{
  const notes=report.notes!;
  let scoped=false;
  report.limits=report.limits.filter(row=>{
+  // OMP schedules by timestamp alone, ignoring the descriptive reset label.
+  if(row.window?.resetLabel===minuteBucket)delete row.window.resetsAt;
   // An accounting rollover is not a quota reset. Even a global budget
   // only gates metered routes, never an eligible flat-rate subscription.
   const metered=row.scope.tier==='metered',uncapped=row.amount.limit===undefined && row.status!=='exhausted';
@@ -236,20 +251,20 @@ function nativeReport(report:UsageReport):UsageReport{
   if(!scoped)notes.push('Informational only: these readings cannot determine key-wide headroom or resets. See /omniroute-usage for details.');
   scoped=true;
   // OMP deduplicates note text. Distinguish equal readings without exposing connection IDs.
+  const deadline=row.window?.resetsAt,ended=deadline!==undefined && deadline<=report.fetchedAt;
   const kind=row.scope.accountId?`Account ${row.scope.accountId.slice(-12)}`:row.scope.modelId?'Model'
-   :metered?'Metered routes':!row.scope.shared?'Provider':uncapped?'Uncapped':'Key';
+   :metered?'Metered routes':ended?'Past window':!row.scope.shared?'Provider':uncapped?'Uncapped':'Key';
   const {used,limit,remaining,unit}=row.amount;
   const measurement=unit==='percent'?(used!==undefined?`${used}% used`:`${remaining}% remaining`)
    :`${used??'unknown'} / ${limit??'unknown'}${unit==='unknown'?'':` ${unit}`}`;
-  const deadline=row.window?.resetsAt;
-  notes.push(`${kind}: ${row.label}: ${measurement}, ${row.status}${deadline===undefined?'':`, resets ${new Date(deadline).toISOString()}`}${row.notes?`. ${row.notes.join(' ')}`:''}`);
+  notes.push(`${kind}: ${row.label}: ${measurement}, ${row.status}${deadline===undefined?'':`, ${ended?'ended':'resets'} ${new Date(deadline).toISOString()}`}${row.notes?`. ${row.notes.join(' ')}`:''}`);
   return false;
  });
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- // Keep both modes separate from each other and from pre-consent reports (v12).
- return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?14:13,retainLastGoodOnFailure:false,validatesCredentials:false,
+ // Keep both modes separate and retire reports with stale or sliding reset deadlines.
+ return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?16:15,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

@@ -116,9 +116,11 @@ export async function scopedSpend(config:Config,key:string,args:string,sessionId
     }
     if(!seen.size)throw new Error(`No attributed sessions found for this ${scope}. Spend is unavailable.`);
     const notes=['Gateway session aggregates at request-time prices, not key-wide billed or list-price totals.'];
-    if(partial||seen.size!==total)notes.push('Incomplete session coverage: pagination was limited, inconsistent or missing. Only distinct returned sessions are included.');
+    if(scope==='session')notes.push('Coverage is limited to requests tagged for this session, not the full transcript. Untagged requests, including those made with interception off, are excluded.');
+    const incompletePages=partial||seen.size!==total;
+    if(incompletePages)notes.push('Incomplete session coverage: pagination was limited, inconsistent or missing. Only distinct returned sessions are included.');
     if(missing)notes.push('Some session counters were unavailable. Only reported values are summed; missing fields do not mean zero.');
     if(summary.unpricedCount)notes.push('Unpriced requests are present; the cost is partial.');
-    return {scope,projectName,sessionCount:seen.size,summary,incomplete:notes.length>1,notes};
+    return {scope,projectName,sessionCount:seen.size,summary,incomplete:incompletePages||missing||!!summary.unpricedCount,notes};
   }finally{clearTimeout(timer);}
 }

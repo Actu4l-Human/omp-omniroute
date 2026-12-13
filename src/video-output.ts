@@ -1,6 +1,6 @@
 import { access, constants, link, lstat, mkdtemp, open, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, parse } from 'node:path';
+import { dirname, join, parse, resolve } from 'node:path';
 import type { Config } from './catalog.ts';
 import { GatewayError } from './gateway.ts';
 import { invalidVideo as invalid, validateVideoContainer } from './video-container.ts';
@@ -19,12 +19,20 @@ export function validateVideoFilename(filename:string):void {
 
 function isVideoRoute(route:string,format:string):boolean {
   const media=/^\/(?:api\/)?v1\/media\/[a-zA-Z0-9_-]{1,200}(?:\.(mp4|webm))?$/.exec(route);
-  if(media)return !media[1]||media[1]===format;
+  if(media){
+    if(media[1]&&media[1]!==format)throw invalid();
+    return true;
+  }
   return /^\/(?:api\/)?v1\/fal\/jobs\/[a-zA-Z0-9_-]{1,200}\?artifact=[a-zA-Z0-9_-]{1,200}$/.test(route);
 }
 
+export class UnsupportedVideoUrl extends GatewayError {
+  constructor(){super('Unsupported OmniRoute video URL','invalid-shape');}
+}
+
 function videoUrl(config:Config,value:string,format:string):string {
-  if(typeof value!=='string'||value.length>4096)throw invalid();
+  if(typeof value!=='string')throw invalid();
+  if(value.length>4096)throw new UnsupportedVideoUrl();
   const base=new URL(config.baseUrl);
   if(!['https:','http:'].includes(base.protocol)||base.username||base.password||base.search||base.hash||!base.pathname.endsWith('/v1')){
     throw new GatewayError('Invalid OmniRoute base URL','config');
@@ -34,7 +42,7 @@ function videoUrl(config:Config,value:string,format:string):string {
   const prefix=base.pathname.slice(0,-3);
   // The gateway can emit root-relative routes even when mounted behind a proxy.
   if(prefix&&path.startsWith(prefix+'/')&&isVideoRoute(path.slice(prefix.length),format))return base.origin+path;
-  if(!isVideoRoute(path,format))throw invalid();
+  if(!isVideoRoute(path,format))throw new UnsupportedVideoUrl();
   return base.origin+prefix+path;
 }
 
@@ -107,24 +115,22 @@ async function writeVideo(file:FileHandle,chunks:Iterable<Uint8Array>|AsyncItera
   };
   const signature=Buffer.alloc(format==='mp4'?12:4);
   let total=0;
-  try {
-    for await(const chunk of chunks){
-      check();
-      if(total<signature.length){
-        signature.set(chunk.subarray(0,signature.length-total),total);
-        if(total+chunk.length>=signature.length){
-          const match=format==='webm'?signature.readUInt32BE(0)===0x1a45dfa3:signature.toString('latin1',4,8)==='ftyp';
-          if(!match)throw invalid();
-        }
-      }
-      await file.writeFile(chunk);
-      total+=chunk.byteLength;
-    }
+  for await(const chunk of chunks){
     check();
-    if(total<signature.length)throw invalid();
-    await validateVideoContainer(file,total,format,check);
-    return total;
-  } finally {await file.close();}
+    if(total<signature.length){
+      signature.set(chunk.subarray(0,signature.length-total),total);
+      if(total+chunk.length>=signature.length){
+        const match=format==='webm'?signature.readUInt32BE(0)===0x1a45dfa3:signature.toString('latin1',4,8)==='ftyp';
+        if(!match)throw invalid();
+      }
+    }
+    await file.writeFile(chunk);
+    total+=chunk.byteLength;
+  }
+  check();
+  if(total<signature.length)throw invalid();
+  await validateVideoContainer(file,total,format,check);
+  return total;
 }
 
 // Check canonical paths from the root down: even a private directory can be
@@ -138,13 +144,14 @@ async function inspectDirectory(path:string,uid:number):Promise<{dev:number;prot
 }
 
 async function stagingParent(directory:string):Promise<string> {
+  if(resolve(directory)!==directory)throw new Error('Expected a canonical video directory');
   // Windows mode bits do not describe ACLs. Inherit the user profile's ACL, not the workspace's.
   if(process.platform==='win32'){
     const profile=await realpath(homedir());
     const output=await lstat(directory);
     const staging=await lstat(profile);
     if(!output.isDirectory()||!staging.isDirectory()||staging.dev!==output.dev||
-      parse(profile).root.toLowerCase()!==parse(directory).root.toLowerCase()){
+      parse(profile).root.toLowerCase()!==parse(directory).root.toLowerCase()||await realpath(directory)!==directory){
       throw new Error('No safe video staging directory');
     }
     return profile;
@@ -159,49 +166,60 @@ async function stagingParent(directory:string):Promise<string> {
   return temp;
 }
 
-// Advisory only: saveVideo resolves and checks the directories again after generation.
-export async function preflightVideoOutput(cwd:string):Promise<void> {
+// Advisory only: saveVideo rechecks the reserved directory after generation.
+export async function preflightVideoOutput(cwd:string,directory:string):Promise<void> {
   try {
-    const directory=await realpath(cwd);
+    if(cwd!==directory && await realpath(cwd)!==directory)throw new Error('Video directory changed');
     const parent=await stagingParent(directory);
-    const permissions=constants.W_OK|constants.X_OK;
-    await access(directory,permissions);
-    if(parent!==directory)await access(parent,permissions);
+    await access(directory,constants.W_OK|constants.X_OK);
+    // Probe on the staging filesystem, never against the requested output name.
+    const stage=await mkdtemp(join(parent,'.omniroute-'));
+    const source=join(stage,'probe'),target=join(stage,'link');
+    try {
+      const file=await open(source,'wx',0o600);
+      try {
+        await file.close();
+        await link(source,target);
+        await unlink(target);
+      } finally {await unlink(source);}
+    } finally {await rmdir(stage);}
   } catch {
     throw new Error('Could not verify safe video output in the working directory');
   }
 }
 
-export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,cwd:string,filename:string,
+// Use the reserved canonical path. Resolving it again could follow a replacement symlink.
+export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,directory:string,filename:string,
   item:{url?:string;b64_json?:string;format?:string},signal?:AbortSignal,onCleanupWarning?:()=>void):Promise<number> {
   validateVideoFilename(filename);
   const format=filename.slice(filename.lastIndexOf('.')+1).toLowerCase();
-  if(!item||(item.url===undefined)===(item.b64_json===undefined)||(item.format!==undefined&&item.format!==format))throw invalid();
+  if(!item||(item.url===undefined)===(item.b64_json===undefined))throw invalid();
   if(signal?.aborted)throw cancelled();
   const expiresAt=performance.now()+config.timeoutMs;
   const chunks=item.url===undefined?decodeVideo(item.b64_json!):downloadVideo(videoUrl(config,item.url,format),format,key,fetchImpl,expiresAt,signal);
+  if(item.format!==undefined&&item.format!==format)throw invalid();
   try {
-    const directory=await realpath(cwd);
     const stage=await mkdtemp(join(await stagingParent(directory),'.omniroute-'));
     const temp=join(stage,'video.tmp');
-    let created=false,published=false;
+    let created=false,failed=false;
     try {
       const file=await open(temp,'wx+',0o600);
       created=true;
-      const total=await writeVideo(file,chunks,format,expiresAt,signal);
+      let total:number;
+      try {total=await writeVideo(file,chunks,format,expiresAt,signal);}
+      finally {await file.close().catch(()=>{failed=true;});}
+      if(failed)throw new Error('Could not close video');
       if(signal?.aborted)throw cancelled();
       if(performance.now()>=expiresAt)throw timeout();
       // A hard link, unlike rename, cannot overwrite an existing file or symlink.
       await link(temp,join(directory,filename));
-      published=true;
       return total;
     } finally {
       // Cleanup must not replace either the committed receipt or the original error.
-      let failed=false;
       if(created)await unlink(temp).catch(()=>{failed=true;});
       await rmdir(stage).catch(()=>{failed=true;});
-      if(published&&failed){
-        try {await onCleanupWarning?.();} catch { /* Already published. */ }
+      if(failed){
+        try {await onCleanupWarning?.();} catch { /* Preserve the save outcome. */ }
       }
     }
   } catch(error){

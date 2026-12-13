@@ -126,6 +126,22 @@ test('an explicit cache hit with zero incremental cost overrides replayed usage 
     assert.deepEqual(r.cost,{source:'reported',usd:0});
   }
 });
+test('[R19] a semantic cache replay does not report a second provider-credit debit',()=>{
+  const o=createRequestObserver('kr/fixture-chat','unknown',0);
+  const usage=JSON.stringify({usage:{provider_credits:0.2,cost_in_usd_ticks:40_000_000}});
+  o.response({status:200,headers:{'x-omniroute-cache':'MISS','x-omniroute-response-cost':'0'}});
+  o.sse(usage);
+  const first=o.finish({},10);
+  assert.equal(first.providerCredits,0.2);
+  assert.equal(first.reportedUsd,0.004);
+  o.response({status:200,headers:{'x-omniroute-cache':'HIT','x-omniroute-cache-hit':'true',
+    'x-omniroute-cache-similarity':'0.9810','x-omniroute-response-cost':'0.0000000000','x-omniroute-cost-saved':'0.004'}});
+  o.sse(usage);
+  const replay=o.finish({},20);
+  assert.deepEqual(replay.cost,{source:'reported',usd:0});
+  assert.equal(replay.costSavedUsd,0.004);
+  assert.equal(replay.providerCredits,undefined);
+});
 test('neither a MISS nor an incomplete or invalid cache signal can zero a bill',()=>{
   for(const headers of [
     {'x-omniroute-cache':'MISS','x-omniroute-response-cost':'0'},

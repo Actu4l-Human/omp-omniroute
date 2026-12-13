@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -18,7 +18,7 @@ const offline=async()=>{throw new Error('unexpected HTTP request');};
 async function directory(t:TestContext){
   const cwd=await mkdtemp(join(tmpdir(),'omp-video-'));
   t.after(()=>rm(cwd,{recursive:true,force:true}));
-  return cwd;
+  return realpath(cwd);
 }
 
 test('video filenames reject paths, devices, hidden names and unsafe extensions before retrieval',async t=>{
@@ -85,6 +85,31 @@ test('failed staging cleanup warns without reporting an already published video 
   assert.equal(warnings.length,1);
   assert.ok(!String(warnings).includes(cwd));
   assert.doesNotMatch(String(warnings),/private-marker|fixture-key/);
+});
+
+test('[R32] failed staging cleanup warns independently and cannot replace the original download error',{skip:process.platform==='win32'},async t=>{
+  const cwd=await directory(t);
+  const warnings:unknown[][]=[];
+  const saving=saveVideo(config,key,async()=>{
+    const [stage]=await readdir(cwd);
+    await writeFile(join(cwd,stage,'private-marker'),'keep');
+    return new Response('private-error',{status:503});
+  },cwd,'failed.mp4',{url:media},undefined,(...args:unknown[])=>{
+    warnings.push(args);
+    throw new Error(`private-warning ${cwd} ${key}`);
+  });
+  await assert.rejects(saving,error=>{
+    assert.ok(error instanceof Error && 'code' in error && 'status' in error);
+    assert.equal(error.code,'http');
+    assert.equal(error.status,503);
+    assert.ok(!error.message.includes(cwd));
+    assert.doesNotMatch(error.message,/private-|fixture-key|\.omniroute-/);
+    return true;
+  });
+  assert.equal(warnings.length,1);
+  assert.ok(!String(warnings).includes(cwd));
+  assert.doesNotMatch(String(warnings),/private-marker|fixture-key|\.omniroute-/);
+  await assert.rejects(lstat(join(cwd,'failed.mp4')),{code:'ENOENT'});
 });
 
 test('video output refuses both existing and dangling symlinks',{skip:process.platform==='win32'},async t=>{

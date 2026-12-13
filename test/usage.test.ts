@@ -227,7 +227,7 @@ for(const access of ['denied','omitted']){
   const native=await run(true);
   assert.deepEqual(native.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.limit,l.status,l.window?.resetsAt]),[
    ['usd',2,8,'ok',Date.parse(dailyReset)],
-   ...(access==='denied'?[]:[['requests',2,10,'ok',Date.parse(rpm.resetAt)]]),
+   ...(access==='denied'?[]:[['requests',2,10,'ok',undefined]]),
   ]);
   const notes=native.notes!.join(' ');
   assert.match(notes,/weekly.*\b9\b.*\b8\b/i);
@@ -266,6 +266,85 @@ for(const native of [false,true]){
   }
  });
 }
+for(const native of [false,true]){
+ test(`[R18] a daily token limit expiring during the probes is informational in the ${native?'native':'full'} report`,async t=>{
+  const resetAt='2026-12-10T00:00:00Z',next='2026-12-11T00:00:00Z';
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(resetAt)-1_000});
+  const daily={id:'token_limit:daily',source:'token_limit',metric:'tokens',window:'daily',scope:{type:'global',value:null},
+   periodStartAt:'2026-12-09T00:00:00Z',resetAt,used:2500,limit:2500,remaining:0,utilization:1,exceeded:true};
+  const fetchImpl:typeof fetch=async url=>{
+   if(String(url).endsWith('/v1/me/status'))return Response.json({generatedAt:new Date().toISOString(),limits:[daily]});
+   await Promise.resolve();
+   t.mock.timers.tick(2_000);
+   return Response.json({allowed:true,personal:{dailyWindowStartIso:resetAt,dailyResetAtIso:next,dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false}});
+  };
+  const report=native?await createUsageProvider(liveConfig,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
+   :await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
+  assert.ok(report);
+  assert.deepEqual(report.limits.filter(l=>native||l.scope.shared).map(l=>[l.amount.unit,l.amount.remaining,l.status,l.window?.resetsAt]),
+   [['usd',7,'ok',Date.parse(next)]]);
+  const expired=report.limits.find(l=>l.amount.unit==='tokens');
+  if(!native)assert.equal(expired?.amount.used,2500);
+  const notes=(native?report.notes:expired?.notes)?.join(' ')??'';
+  if(native)assert.match(notes,/2500.*tokens/i);
+  assert.match(notes,/expired|stale|rollover|no longer current/i);
+ });
+}
+test('[R18] stored daily usage that expires while reading cannot bind the new day without live refresh',async t=>{
+ const resetAt='2026-12-10T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse(resetAt)-1_000});
+ const fetchImpl:typeof fetch=async()=>{
+  const personal={dailySpentUsd:5,dailyLimitUsd:5,dailyExceeded:true,dailyResetAtIso:resetAt};
+  t.mock.timers.tick(1_000);
+  return Response.json({allowed:true,personal});
+ };
+ const native=await createUsageProvider(config,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl});
+ assert.deepEqual(native?.limits,[]);
+ assert.match(native!.notes!.join(' '),/expired|stale|rollover|no longer current/i);
+});
+test('[R18] a month ending mid-probe cannot supply headroom or mix old spend with a new budget',async t=>{
+ const edge='2027-01-01T00:00:00Z',next='2027-02-01T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse(edge)-1_000});
+ const fetchImpl:typeof fetch=async url=>{
+  if(!String(url).endsWith('/v1/me/status'))return Response.json({allowed:true});
+  const cost={period:'monthly',usedUsd:10,limitUsd:10,resetAt:edge};
+  const quota={id:'key_quota:monthly',source:'key_quota',window:'monthly',metric:'usd',used:5,limit:8,exceeded:false,resetAt:edge};
+  t.mock.timers.tick(1_000);
+  const budget={id:'budget',source:'budget',window:'monthly',metric:'usd',used:0,limit:10,exceeded:false,resetAt:next};
+  return Response.json({usage:{cost},limits:[quota,budget]});
+ };
+ const report=await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
+ const expired=report.limits.filter(l=>l.window?.resetsAt===Date.parse(edge));
+ assert.deepEqual(expired.map(l=>l.amount.used),[10,5]);
+ for(const row of expired){
+  assert.equal(row.scope.shared,false);
+  assert.match(row.notes?.join(' ')??'',/expired|stale|rollover/i);
+ }
+ const current=report.limits.find(l=>l.window?.resetsAt===Date.parse(next));
+ assert.equal(current?.scope.tier,'metered');
+ assert.equal(current?.amount.remaining,10);
+});
+test('[R18] a sliding minute bucket edge is not an unblock deadline, even with the scheduler grace period',async t=>{
+ const edge='2026-12-09T12:01:00Z',fixedReset='2027-01-01T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse(edge)-1_000});
+ const scope={type:'global',value:null};
+ const monthly={id:'key_quota:monthly',source:'key_quota',window:'monthly',scope,metric:'usd',used:2,limit:5,exceeded:false,resetAt:fixedReset};
+ // With no new traffic, half the previous bucket still counts at OMP's +30s grace.
+ for(const [used,periodStartAt,resetAt] of [[3000,'2026-12-09T12:00:00Z',edge],[1500,edge,'2026-12-09T12:02:00Z']] as const){
+  const tpm={id:'key_quota:tpm',source:'key_quota',window:'minute',scope,metric:'tokens',used,limit:1000,
+   remaining:0,utilization:1,exceeded:true,periodStartAt,resetAt};
+  const self={generatedAt:new Date().toISOString(),limits:[tpm,monthly]};
+  const native=await usageReport(true,'secret',{allowed:true},self);
+  assert.deepEqual(native.limits.map(l=>[l.amount.unit,l.amount.used,l.status,l.window?.resetsAt]),[
+   ['tokens',used,'exhausted',undefined],['usd',2,'ok',Date.parse(fixedReset)],
+  ]);
+  const full=await usageReport(false,'secret',{allowed:true},self);
+  const minute=full.limits.find(l=>l.amount.unit==='tokens');
+  assert.equal(minute?.amount.used,used);
+  assert.match([minute?.window?.resetLabel,...(minute?.notes??[]),...(full.notes??[])].join(' '),/sliding|bucket/i);
+  if(resetAt===edge)t.mock.timers.tick(31_000);
+ }
+});
 test('weekly spend, cap, block and reset come from the same enforcement window in both reports',async()=>{
  const resetAt='2026-12-14T00:00:00Z';
  const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},
@@ -331,7 +410,7 @@ for(const entry of [
    for(const native of [false,true]){
     const report=await usageReport(native,'secret',{allowed:false},{limits:[limit]});
     assert.deepEqual(report.limits.map(l=>[l.status,l.window?.resetsAt,l.amount]),[
-     ['exhausted',Date.parse(entry.resetAt),{unit:entry.metric,used:1,limit:1,usedFraction:1,remaining:0,remainingFraction:0}],
+     ['exhausted',native&&entry.window==='minute'?undefined:Date.parse(entry.resetAt),{unit:entry.metric,used:1,limit:1,usedFraction:1,remaining:0,remainingFraction:0}],
     ]);
    }
   }
@@ -374,6 +453,24 @@ test('only the matching primary budget merges in the full report, keeping fail-c
  const partial=await usageReport(false,'secret',{allowed:true},{usage:{cost:{period:'daily',usedUsd:2,limitUsd:null}},limits:[daily]});
  assert.deepEqual(partial.limits.map(l=>[l.id,l.amount.limit,l.status,l.window?.resetsAt]),[['status:daily',10,'exhausted',Date.parse(daily.resetAt)]]);
 });
+for(const exceeded of [false,true]){
+ test(`[R17] the primary metered budget respects exceeded=${exceeded} at the displayed cap`,async()=>{
+  const periodStartAt='2026-12-09T00:00:00Z',resetAt='2026-12-10T00:00:00Z';
+  const cost={period:'daily',currency:'USD',usedUsd:10,limitUsd:10,remainingUsd:0,usedPercent:100,periodStartAt,resetAt};
+  const budget={id:'budget',source:'budget',scope:{type:'global',value:null},window:'daily',metric:'usd',
+   used:10,limit:10,remaining:0,utilization:1,periodStartAt,resetAt,exceeded};
+  const self={usage:{cost},limits:[budget]};
+  const full=await usageReport(false,'secret',{allowed:true},self);
+  assert.deepEqual(full.limits.map(l=>[l.amount.used,l.amount.limit,l.status,l.amount.usedFraction,l.amount.remaining,l.amount.remainingFraction]),
+   [[10,10,exceeded?'exhausted':'unknown',exceeded?1:undefined,exceeded?0:undefined,exceeded?0:undefined]]);
+  const native=await usageReport(true,'secret',{allowed:true},self);
+  assert.deepEqual(native.limits,[]);
+  const note=native.notes!.find(n=>/metered.*daily.*10.*10/i.test(n));
+  assert.ok(note);
+  if(exceeded)assert.match(note,/exhausted/i);
+  else assert.doesNotMatch(note,/exhausted/i);
+ });
+}
 test('exhausted metered budgets cannot block a subscription or replace the key-wide reset',async()=>{
  const scope={type:'global',value:null};
  const daily={id:'budget',source:'budget',scope,metric:'usd',window:'daily',used:10,limit:10,exceeded:true,resetAt:'2026-12-10T00:00:00Z'};

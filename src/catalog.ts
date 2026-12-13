@@ -154,21 +154,33 @@ function applyLongContext(cost: ModelCost, value: unknown, flatRead: number | un
 // Exact MP3-only routes from OmniRoute's audio registry, including the Qwen routing alias.
 const mp3OnlySpeech: Record<string,true> = {
   'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true, 'hyperbolic/melo-tts':true, 'minimax/speech-2.8-hd':true,
+  'uc/jade':true,
   'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus':true, 'qct/qwen-audio-3.0-tts-plus':true,
   'deapi/Kokoro':true, 'deapi/Chatterbox':true,
   'deapi/Qwen3_TTS_12Hz_1_7B_CustomVoice':true, 'deapi/Qwen3_TTS_12Hz_1_7B_VoiceDesign':true,
 };
-function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
-  if(override?.speech_formats)return override.speech_formats;
+function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]|undefined {
+  // Polly accepts WAV but responds with headerless PCM.
+  if(/^aws-polly\/(?:standard|neural|long-form|generative)$/.test(id))return ['mp3','pcm','opus'];
   if(id==='ollama-local/phonon'||/^(?:google|vertex)\/gemini-(?:2\.5-(?:flash|pro)-preview-tts|3\.1-flash-tts-preview|3\.8-flash(?:-lite)?-tts)$/.test(id))return ['wav','pcm'];
   if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
   // Registered models use the same fixed-codec handlers as the built-in speech routes.
   const owner=row.owned_by;
-  if(row.custom===true && (owner==='minimax'||owner==='hyperbolic') && id.startsWith(`${owner}/`) && id.length>owner.length+1)return ['mp3'];
+  if(row.custom!==true || typeof owner!=='string' || !id.startsWith(`${owner}/`) || id.length<=owner.length+1)return;
+  if(owner==='minimax'||owner==='hyperbolic')return ['mp3'];
+  if(owner==='google'||owner==='vertex')return ['wav','pcm'];
+}
+function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
+  const fixed=fixedSpeechFormats(id,row);
+  if(override?.speech_formats){
+    if(!fixed)return override.speech_formats;
+    const narrowed=override.speech_formats.filter(format=>fixed.includes(format));
+    return narrowed.length?narrowed:fixed;
+  }
   const formats=row.speech_formats;
-  if(!Array.isArray(formats))return undefined;
-  const supported=SPEECH_FORMATS.filter(format=>formats.includes(format));
-  return supported.length?supported:undefined;
+  if(!Array.isArray(formats))return fixed;
+  const supported=(fixed??SPEECH_FORMATS).filter(format=>formats.includes(format));
+  return supported.length?supported:fixed;
 }
 const literalTierProviders: Record<string,true> = {
   cursor:true, cu:true, 'cursor-api':true, cua:true,
@@ -210,6 +222,15 @@ function fixedDeepSeekEffort(id:string,owner:string,original:Record<string,unkno
   }else if(owner!==prefix)return false;
   const tiers=record(original.capabilities)?.effort_tiers;
   return Array.isArray(tiers) && tiers.includes(effort);
+}
+// OMP's V4.0 vision exemption is scoped to its own DeepSeek provider. Only
+// lift the strip on a gateway-confirmed official Flash row or generated tier.
+function officialFlashVision(id:string,owner:string,original:Record<string,unknown>,fixedEffort:boolean):boolean {
+  if((owner!=='deepseek' && owner!=='ds') || original.custom===true)return false;
+  const base=fixedEffort?id.slice(0,id.lastIndexOf('-')):id;
+  if(base!=='ds/deepseek-v4-flash' && base!=='deepseek/deepseek-v4-flash')return false;
+  const vision=record(original.capabilities)?.vision;
+  return Array.isArray(original.input_modalities)?vision!==false && original.input_modalities.includes('image'):vision===true;
 }
 function chatApi(row:Record<string,unknown>,override:ModelOverride|undefined,config:Config,nativeChat:boolean,directClaude:boolean,fixedEffort:boolean) {
   if(!nativeChat)return usesChatAdapter(config)?'omniroute-chat':'openai-completions';
@@ -286,7 +307,8 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const owner = typeof row.owned_by === 'string' ? row.owned_by.trim().toLowerCase() : '';
     const directClaude=kind==='chat' && ((row.owned_by==='claude' && /^(?:cc|claude)\/claude-[^/]+$/.test(id)) ||
       (row.owned_by==='anthropic' && /^anthropic\/claude-[^/]+$/.test(id)));
-    const fixedEffort=kind==='chat' && (fixedClaudeEffort(id,owner,directClaude) || fixedDeepSeekEffort(id,owner,original));
+    const fixedEffort=kind==='chat' && ((!directClaude || original.custom!==true) && fixedClaudeEffort(id,owner,directClaude) ||
+      fixedDeepSeekEffort(id,owner,original));
     const api=kind==='chat'?chatApi(row,applied,config,nativeChat,directClaude,fixedEffort):API_BY_KIND[kind];
     const tiers = Array.isArray(caps.effort_tiers) ? caps.effort_tiers : Array.isArray(row.effort_tiers) ? row.effort_tiers : [];
     const efforts = EFFORTS.filter(e => tiers.includes(e)) as Effort[];
@@ -355,6 +377,9 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       cost,
       ...(kind === 'chat' && api!=='anthropic-messages' ? {compat: {supportsReasoningEffort: dialsEffort,
         ...(fixedEffort ? {supportsReasoningParams:false,omitReasoningEffort:true,reasoningDisableMode:'omit' as const} : {}),
+        // Direct Claude resolves the suffix to the base before the Chat translator sees it.
+        ...(directClaude && fixedEffort ? {extraBody:{reasoning_effort:id.slice(id.lastIndexOf('-')+1).toLowerCase()}} : {}),
+        ...(input.includes('image') && officialFlashVision(id,owner,original,fixedEffort) ? {stripImageInput:false} : {}),
         ...(dialsEffort ? {omitReasoningEffort: false, reasoningEffortMap: effortMap,
           ...(acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {})} : {}),
         trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),

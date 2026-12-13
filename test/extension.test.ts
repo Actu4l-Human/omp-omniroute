@@ -186,6 +186,28 @@ test('a branch clears doctor state and ignores late doctor and model inspection 
   await status.handler('',h.ctx);
   assert.match(h.notices.at(-1)!,/sessions: warning/i);
 });
+test('[R13] delayed healthy results cannot endorse a model removed during inspection',{timeout:5000},async(t)=>{
+  const entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>();
+  let present=true;
+  const h=harness(async url=>{
+    const path=new URL(String(url)).pathname;
+    if(path==='/v1/models')return Response.json({data:[{id:present?'m':'replacement',context_length:8192}]});
+    if(path==='/v1/models/health'){entered.resolve();await gate.promise;}
+    return doctorResponse(path);
+  });
+  let inspection:Promise<void>|undefined;
+  t.after(async()=>{gate.resolve();await inspection;await h.handlers.get('session_shutdown')!({},h.ctx);});
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  inspection=h.commands.get('omniroute-model').handler('m',h.ctx);
+  await entered.promise;
+  present=false;await h.timers[0]();
+  assert.deepEqual(h.registry.map(model=>model.id),['replacement']);
+  const next=h.notices.length;
+  gate.resolve();await inspection;
+  assert.equal(h.noticeTypes[next],'warning');
+  assert.match(h.notices[next],/no metadata|removed|no longer/i);
+  assert.doesNotMatch(h.notices[next],/"accepted":\s*true|context_length/i);
+});
 test('doctor follows live inspection controls and does not promise attribution when the selected model failed to rebind',async()=>{
   let accept=true;
   const h=harness(async url=>doctorResponse(new URL(String(url)).pathname),async()=>accept,{OMNIROUTE_INSPECT_REQUESTS:'false'});

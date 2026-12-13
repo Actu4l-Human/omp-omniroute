@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +42,43 @@ test('A linked Bun launcher runs a relative script, preserves path arguments and
     `);
     const result=await launch(root,env,['./relative probe.ts','./input file.txt','../another.txt'],entry);
     assert.equal(result.code,17,result.stderr);
+  }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+});
+
+test('[R35] smoke aliases resolve a caller-relative tarball without rewriting arbitrary arguments',{timeout:40000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-bun-alias-'));
+  try{
+    const env=await testEnvironment(root);
+    // Stage the real launcher beside a smoke probe to observe what Bun receives after the cwd change.
+    const dir=join(root,'test'),entry=join(dir,'run-bun.ts'),probe=join(dir,'cli-smoke.ts');
+    await mkdir(dir);
+    await copyFile(launcher,entry);
+    await mkdir(join(root,'node_modules'));
+    await symlink(fileURLToPath(new URL('../node_modules/bun',import.meta.url)),join(root,'node_modules','bun'),'junction');
+    await symlink(dir,join(root,'linked test'),'junction');
+    const aliases=['./linked test/cli-smoke.ts'];
+    if(process.platform!=='win32'){
+      await symlink(probe,join(root,'renamed smoke.ts'));
+      aliases.push('./renamed smoke.ts');
+    }
+    const tarball='./fixture archive.tgz',args=['../untouched.txt','--literal-option','./fixture archive.tgz'];
+    await writeFile(join(root,tarball),'caller archive');
+    await writeFile(probe,`
+      import assert from 'node:assert/strict';
+      import { isAbsolute } from 'node:path';
+      assert.ok(isAbsolute(process.argv[2]),process.argv[2]);
+      assert.equal(await Bun.file(process.argv[2]).text(),'caller archive');
+      assert.deepEqual(process.argv.slice(3),${JSON.stringify(args)});
+    `);
+    // A different program with the same basename owns even its first argument.
+    await writeFile(join(root,'cli-smoke.ts'),`
+      import assert from 'node:assert/strict';
+      assert.deepEqual(process.argv.slice(2),${JSON.stringify([tarball,...args])});
+    `);
+    for(const script of ['./cli-smoke.ts',...aliases]){
+      const result=await launch(root,env,[script,tarball,...args],entry);
+      assert.equal(result.code,0,`${script}: ${result.stderr}`);
+    }
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
 

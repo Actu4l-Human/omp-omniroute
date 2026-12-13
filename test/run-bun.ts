@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { constants, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -43,9 +43,14 @@ function bunArguments(){
     }
     args.splice(1,0,'--no-env-file');
   }else{
-    if(args[0]&&!args[0].startsWith('-'))args[0]=resolve(args[0]);
-    // Only the smoke script takes a tarball; other scripts own their arguments verbatim.
-    if(args[0]===fileURLToPath(new URL('./cli-smoke.ts',import.meta.url))&&args[1])args[1]=resolve(args[1]);
+    if(args[0]&&!args[0].startsWith('-')){
+      args[0]=resolve(args[0]);
+      // Follow links only for identification. Leave other scripts' arguments and missing-script errors to Bun.
+      const smoke=new URL('./cli-smoke.ts',import.meta.url);
+      if(args[1]&&existsSync(args[0])&&existsSync(smoke)&&realpathSync.native(args[0])===realpathSync.native(smoke)){
+        args[1]=resolve(args[1]);
+      }
+    }
     args.unshift('--no-env-file');
   }
   return args;

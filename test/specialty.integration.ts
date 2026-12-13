@@ -24,6 +24,10 @@ const forcedRoutes={
 const qwenSpeech='qwen-cloud-token-plan/qwen-audio-3.0-tts-plus';
 const geminiSpeech='google/gemini-2.5-flash-preview-tts';
 const vertexSpeech='vertex/gemini-2.5-pro-preview-tts';
+const pollySpeech='aws-polly/neural';
+const jadeSpeech='uc/jade';
+const customGoogle='google/gemini-3.1-flash-tts';
+const customVertex='vertex/gemini-2.5-pro-tts';
 const minimaxSpeech='minimax/speech-2.8-hd';
 const customMiniMax='minimax/speech-studio';
 const hyperbolicSpeech='hyperbolic/melo-tts';
@@ -52,6 +56,13 @@ const data=[
   {id:qwenSpeech,owned_by:'qwen-cloud-token-plan',type:'audio',subtype:'speech'},
   {id:geminiSpeech,owned_by:'google',type:'audio',subtype:'speech'},
   {id:vertexSpeech,owned_by:'vertex',type:'audio',subtype:'speech'},
+  {id:pollySpeech,owned_by:'aws-polly',type:'audio',subtype:'speech'},
+  {id:jadeSpeech,owned_by:'uc',type:'audio',subtype:'speech'},
+  ...[customGoogle,customVertex].map(id=>{
+    const [owner,name]=id.split('/');
+    return {id,owned_by:owner,type:'audio',subtype:'speech',custom:true,
+      root:name,name,api_format:'audio-speech',supported_endpoints:['audio-speech']};
+  }),
   {id:minimaxSpeech,owned_by:'minimax',type:'audio',subtype:'speech'},
   {id:customMiniMax,owned_by:'minimax',type:'audio',subtype:'speech',custom:true,
     root:'speech-studio',api_format:'audio-speech',supported_endpoints:['audio-speech']},
@@ -112,7 +123,13 @@ beforeAll(async()=>{
       if(path==='/v1/audio/speech'){
         assert.equal(payload.input,'hello');
         requests.push({path,model:payload.model,format:payload.response_format});
-        const wav=payload.model===geminiSpeech || payload.model===vertexSpeech || payload.model==='ollama-local/phonon' || payload.model==='restricted-tts';
+        // Polly maps WAV to headerless PCM; Jade always returns MPEG. Gemini wraps all non-PCM output as WAV.
+        const gemini=payload.model===geminiSpeech || payload.model===vertexSpeech || payload.model===customGoogle || payload.model===customVertex;
+        if((payload.model===pollySpeech && (payload.response_format==='wav' || payload.response_format==='pcm')) ||
+          (gemini && payload.response_format==='pcm')){
+          return new Response(wavAudio.subarray(44),{headers:{'content-type':'audio/pcm'}});
+        }
+        const wav=gemini || payload.model==='ollama-local/phonon' || payload.model==='restricted-tts';
         return new Response(wav?wavAudio:mp3Audio,{headers:{'content-type':wav?'audio/wav':'audio/mpeg'}});
       }
       requests.push({path,model:payload.model});
@@ -131,7 +148,11 @@ beforeAll(async()=>{
   }});
   const env={OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/v1`,OMNIROUTE_API_KEY:'fixture-key',
     OMNIROUTE_TIMEOUT_MS:'2000',OMNIROUTE_OVERRIDES_FILE:join(root,'overrides.json')};
-  await Bun.write(env.OMNIROUTE_OVERRIDES_FILE,JSON.stringify({...forcedRoutes,'restricted-tts':{speech_formats:['wav']}}));
+  await Bun.write(env.OMNIROUTE_OVERRIDES_FILE,JSON.stringify({
+    ...forcedRoutes,'restricted-tts':{speech_formats:['wav']},
+    [pollySpeech]:{speech_formats:['wav','mp3']},[jadeSpeech]:{speech_formats:['wav']},
+    [customGoogle]:{speech_formats:['mp3','wav']},[customVertex]:{speech_formats:['mp3','wav','pcm']},
+  }));
   auth=await AuthStorage.create(':memory:');
   registry=new ModelRegistry(auth,join(root,'models.yml'),{
     ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
@@ -235,7 +256,11 @@ for(const id of ['fixture-tts','type-tts','api-tts']){
     expect(result.audio).toEqual(mp3Audio);expect(result.mimeType).toBe('audio/mpeg');
   });
 }
-for(const [id,formats,requested,codec] of [
+for(const [id,formats,requested,codec,prefix=''] of [
+  [pollySpeech,['mp3'],'wav','mp3','[R22] '],
+  [jadeSpeech,['mp3'],'wav','mp3','[R22] '],
+  [customGoogle,['wav'],'mp3','wav','[R22] '],
+  [customVertex,['wav','pcm'],'mp3','wav','[R22] '],
   ['ollama-local/phonon',['wav','pcm'],'mp3','wav'],
   ['gtts/default',['mp3'],'wav','mp3'],
   [qwenSpeech,['mp3'],'wav','mp3'],
@@ -246,7 +271,7 @@ for(const [id,formats,requested,codec] of [
   [hyperbolicSpeech,['mp3'],'wav','mp3'],
   ['restricted-tts',['wav'],'mp3','wav'],
 ] as const){
-  test(`OMP rebuilds ${id} speech formats and writes ${codec} instead of unsupported ${requested}`,async()=>{
+  test(`${prefix}OMP rebuilds ${id} speech formats and writes ${codec} instead of unsupported ${requested}`,async()=>{
     const target=model(id);
     const settings=Settings.isolated({modelRoles:{speech:`omniroute/${id}`},'retry.fallbackChains':{speech:[]}});
     const stem=id.replaceAll('/','-');

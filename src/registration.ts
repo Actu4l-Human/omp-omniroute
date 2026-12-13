@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -22,7 +23,12 @@ interface ProviderState {
   catalog:Catalog;
   discoveryAttempts:number;
   discoveryGeneration:number;
-  discoveryPending?:Promise<Catalog['models']>;
+  discoveryFloor:number;
+  discoveryPending?:{
+    rows:Promise<Catalog['models']>;
+    supersede?:()=>void;
+    handoff(winner:Promise<Catalog['models']>):void;
+  };
   speech?:Catalog['models'];
   lastGood:boolean;
   lastSuccess?:number;
@@ -34,11 +40,22 @@ interface ProviderState {
 
 // Registry refreshes can overlap, including during async key resolution. Only
 // the callback in this refresh's async chain can claim its generation.
-export const discoveryScope=sharedOwners('discovery',()=>new AsyncLocalStorage<{
+const discoveryScope=sharedOwners('discovery',()=>new AsyncLocalStorage<{
   owner:ProviderState;
   generation:number;
+  supersede?:()=>void;
   projectSpeech?:()=>Catalog['models'];
 }>());
+
+// Release the old lifecycle caller on supersession. Its OMP manager still
+// needs to land the winner, not the cache it captured before starting.
+export async function refreshPrimary(owner:ProviderState,registry:ExtensionContext['modelRegistry']) {
+  const {promise,resolve,reject}=Promise.withResolvers<boolean>();
+  const pass={owner,generation:owner.discoveryGeneration,supersede:()=>resolve(false)};
+  discoveryScope.run(pass,refreshProvider,registry,PROVIDER).then(resolve,reject);
+  const accepted=await promise;
+  return {generation:pass.generation,accepted};
+}
 
 function speechRows({models,speechTwins}:Catalog):Catalog['models'] {
   return speechTwins?models.filter(row=>row.kind==='tts' && speechTwins.has(row.id)):[];
@@ -50,10 +67,11 @@ export interface Registration {
   readonly inspection:RequestInspection;
   doctorChecks?:DoctorCheck[];
   attach(ctx:ExtensionContext):void;
-  detach(shutdown?:boolean):void;
+  detach(nextRegistry?:ExtensionContext['modelRegistry']):void;
   invalidateDiscovery():void;
   wireSessionId(ctx:ExtensionContext):string|undefined;
   resetWireSession():void;
+  compacting(id?:string):void;
   foreground(active:boolean):void;
   /** True when replacing the registration cleared OMP's in-memory roster. */
   syncModels(ctx:ExtensionContext,beforeTurn?:boolean):boolean;
@@ -62,7 +80,7 @@ export interface Registration {
 
 // Task children bind fresh extension instances, replacing both the discovery
 // callback and the wire hook. Their registry, not the most recent factory, owns
-// the live controls and catalog. The registry becomes available at session_start.
+// the live controls and catalog. A /tan clone may never emit session_start.
 type Adapter=NonNullable<ProviderConfig['streamSimple']>;
 type Transport='native'|'scoped';
 const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('registries',()=>({
@@ -75,7 +93,7 @@ const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('regist
 }));
 
 function invalidate(owner:ProviderState):void {
-  owner.discoveryGeneration++;
+  owner.discoveryFloor=++owner.discoveryGeneration;
   owner.discoveryPending=undefined;
 }
 
@@ -209,7 +227,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   let liveSource=()=>true;
   function initialState():ProviderState {
     return {config,controlRevision:0,catalog:mapCatalog({data:[]},config),discoveryAttempts:0,
-      discoveryGeneration:0,lastGood:false,
+      discoveryGeneration:0,discoveryFloor:0,lastGood:false,
       routes:new SessionRoutes(),history:new RequestHistory()};
   }
   let state=initialState();
@@ -224,7 +242,31 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   let session=newSession();
   let createStream:((target:Session,owner:ProviderState)=>Session['stream'])|undefined;
 
+  // OMP keys rows by provider + id. Move only exact speech twins to the
+  // companion, preserving both wire IDs and primary transcription.
+  function primaryRows({models,speechTwins}:Catalog) {
+    return speechProvider && speechTwins?models.filter(row=>row.kind!=='tts' || !speechTwins.has(row.id)):models;
+  }
   const retired=()=>new GatewayError('OmniRoute discovery is no longer active','cancelled');
+  function discoveryOwner():ProviderState {
+    // Prepared extensions can replace an attached registry's managers before
+    // session_start. Only its exact per-registration web callback identifies
+    // the host; neither the endpoint nor the global stream hook does.
+    if(!registry && session.inspection.binding && registration.webSearch) {
+      for(const routes of activeRoutes()) {
+        const host=routes.registry;
+        if(!host || host.getProviderWebSearch?.(PROVIDER)!==registration.webSearch)continue;
+        const owner=registries.get(host);
+        if(owner?.routes!==routes)continue;
+        registry=host;
+        state=owner;
+        cli?.detach();
+        cli=undefined;
+        break;
+      }
+    }
+    return state;
+  }
   function liveDiscovery(owner:ProviderState):boolean {
     return owner===state && (registry?owner.routes.guard.owns(registration.fetchDynamicModels!):!!session.inspection.binding && liveSource());
   }
@@ -233,12 +275,17 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     api:'omniroute-chat',streamSimple:adapter,
     ...webSearchConfig(config,fetchImpl),
     fetchDynamicModels(key) {
-      const owner=state;
+      const owner=discoveryOwner();
       const pass=discoveryScope.getStore();
-      if(!liveDiscovery(owner) || pass && (pass.owner!==owner || pass.generation!==owner.discoveryGeneration || pass.projectSpeech)) {
+      if(!liveDiscovery(owner) || pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.projectSpeech)) {
         return Promise.reject(retired());
       }
-      const concurrent=!!owner.discoveryPending;
+      // The picker can also win while the lifecycle manager is resolving auth.
+      if(pass && pass.generation!==owner.discoveryGeneration) {
+        pass.supersede?.();
+        return owner.discoveryPending?.rows??(owner.lastError?Promise.reject(retired()):Promise.resolve(primaryRows(owner.catalog)));
+      }
+      const pending=owner.discoveryPending;
       const generation=++owner.discoveryGeneration;
       if(pass)pass.generation=generation;
       const current=()=>owner.discoveryGeneration===generation && liveDiscovery(owner);
@@ -249,15 +296,15 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         if(!current())throw retired();
         const host=registry?.getProviderDiscoveryState?.(PROVIDER);
         const ms=Math.floor(deadline-performance.now());
-        // A superseded manager can publish its own failure while this GET is
-        // in flight. Such a shared state is not a timeout of the newer pass.
-        if(ms<=0 || !concurrent && host && host!==previous && (host.stale || host.error || host.status==='unavailable' || host.status==='unauthenticated')) {
+        // A superseded manager can time out on its own, earlier deadline.
+        if(ms<=0 || !pending && host && host!==previous && (host.stale || host.error || host.status==='unavailable' || host.status==='unauthenticated')) {
           throw new GatewayError('OmniRoute discovery expired before publication','timeout');
         }
         return ms;
       };
       owner.discoveryAttempts++;
-      owner.discoveryPending=(async()=>{
+      const {promise,resolve,reject}=Promise.withResolvers<Catalog['models']>();
+      const work=(async()=>{
         const overrides=await loadOverrides(owner.config.overridesFile);
         const budget=remaining();
         const settings=owner.config;
@@ -272,11 +319,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
         }
         remaining();
-        // OMP keys rows by provider + id. Keep transcription on the primary
-        // provider and move only its exact speech twins, never changing a wire ID.
-        const {models,speechTwins}=catalog;
-        const primary=speechProvider && speechTwins
-          ?models.filter(row=>row.kind!=='tts' || !speechTwins.has(row.id)):models;
+        const {speechTwins}=catalog;
+        const primary=primaryRows(catalog);
         remaining();
         // F5 restores the other providers from their warm caches. Update a
         // changed projection before that restore, without another catalog GET.
@@ -309,16 +353,25 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         // Throw rather than return []: OMP retains its last successful catalog.
         throw error;
       }).finally(()=>{
-        if(owner.discoveryGeneration===generation)owner.discoveryPending=undefined;
+        if(owner.discoveryPending?.rows===promise)owner.discoveryPending=undefined;
       });
-      return owner.discoveryPending;
+      // Adopt the next manager's exact result as soon as it takes ownership,
+      // even if this GET hangs, rejects, or completes before the winner.
+      owner.discoveryPending={rows:promise,supersede:pass?.supersede,handoff(winner){resolve(winner);pass?.supersede?.();}};
+      work.then(resolve,reject);
+      pending?.handoff(promise);
+      return promise;
     },
   };
 
+  function childSession(id:string,owner:ProviderState,inheritedKey?:string):Session {
+    const child:Session={id,wireId:id,inheritedKey,synthetic:false,agent:'sub',inspection:owner.history.bind(id,'sub')};
+    child.stream=createStream!(child,owner);
+    return child;
+  }
   function route(model:Model,options?:RouteOptions) {
     const target=routeSession(model,options,state.routes);
-    if(typeof target!=='string')return target.stream!;
-    return createStream!({id:target,wireId:target,synthetic:false,agent:'sub',inspection:state.history.bind(target,'sub')},state)!;
+    return (typeof target==='string'?childSession(target,state):target).stream!;
   }
   function routedStream():Adapter {
     return (model,context,options)=>route(model,options)(model,context,options);
@@ -396,7 +449,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   if(speechProvider)pi.registerProvider(speechProvider,{
     baseUrl:registration.baseUrl,apiKey:registration.apiKey,authHeader:true,api:'openai-speech',
     async fetchDynamicModels() {
-      const owner=state,binding=session;
+      const owner=discoveryOwner(),binding=session;
       // A nested picker projection must not await its own primary callback.
       const pass=discoveryScope.getStore();
       if(pass?.projectSpeech) {
@@ -405,7 +458,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       }
       // OMP starts both managers concurrently. Coalesce callbacks in this
       // batch before taking the primary promise, regardless of callback order.
-      await (owner.discoveryPending??Promise.resolve().then(()=>owner.discoveryPending));
+      await (owner.discoveryPending?.rows??Promise.resolve().then(()=>owner.discoveryPending?.rows));
       if(binding!==session || !liveDiscovery(owner) || owner.discoveryPending || owner.lastError)throw retired();
       const {speechTwins,metadata}=owner.catalog;
       // A companion-only cache miss or server fallback cannot establish a
@@ -490,14 +543,19 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     transport='scoped';
     return true;
   }
-  function detach(shutdown=false):void {
+  function detach(nextRegistry?:ExtensionContext['modelRegistry']):void {
     cli?.detach();
     cli=undefined;
     const routes=state.routes;
     const final=routes.sessions.size===1 && routes.sessions.has(session);
-    const survivor=shutdown && final && pair && routes.guard.registered?nativeSurvivor(routes):undefined;
+    const survivor=!nextRegistry && final && pair && routes.guard.registered?nativeSurvivor(routes):undefined;
     const unregister=survivor && routes.guard.canRestore();
-    if(!registry || routes.sessions.has(session))invalidate(state);
+    if(registry && registry===nextRegistry && routes.sessions.has(session)) {
+      // Retire this transcript's work, but keep the registry manager's
+      // handoff until its GET settles or the next discovery takes over.
+      state.discoveryGeneration++;
+      state.discoveryPending?.supersede?.();
+    } else if(!registry || routes.sessions.has(session))invalidate(state);
     routes.detach(session);
     session.inspection.detach();
     provider.doctorChecks=undefined;
@@ -535,7 +593,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       });
     }
     session=newSession(ctx);
-    session.stream=createStream?.(session,state);
+    if(createStream) {
+      const attached=state,{inheritedKey}=session;
+      session.stream=createStream(session,attached);
+      session.child=id=>childSession(id,attached,inheritedKey);
+    }
     if(pair)session.ensureNative=ensureNative;
     state.routes.attach(registry,session);
   }
@@ -555,7 +617,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       return registry===ctx.modelRegistry?state.routes.wireId(session):undefined;
     },
     resetWireSession(){resetWireSession(session);},
-    foreground(active){session.foreground=active;},
+    compacting(id){session.compactingId=id;},
+    foreground(active){session.foreground=active;session.compactingId=undefined;},
   };
   return provider;
 }

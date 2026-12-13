@@ -3,6 +3,10 @@ import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {AssistantMessage,Context,Model,StreamOptions} from '@oh-my-pi/pi-ai';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {CostGate} from '@oh-my-pi/pi-coding-agent/session/cost-gate';
+import {journalCompletion} from '@oh-my-pi/pi-coding-agent/session/model-usage-journal';
+import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import type {RequestRecord} from '../src/telemetry.ts';
@@ -17,6 +21,9 @@ const messages=model({id:'cc/claude-sonnet-5-5',owned_by:'claude',pricing:{input
 const responses=model({id:'codex/gpt-6.1-sol',api_format:'responses',pricing:{input:1,output:2}});
 const free=model({id:'fixture-free',api_format:'responses',pricing:{input:0,output:0,cached:0,cache_creation:0}});
 const credits=model({id:'kr/fixture-chat',owned_by:'kiro'});
+const pricing={input:1,output:2,cached:0.25,cache_creation:3};
+const pricedChat=model({id:'fixture-chat',pricing});
+const pricedResponses=model({id:'fixture-responses',api_format:'responses',pricing});
 const frame=(data:unknown)=>`data: ${JSON.stringify(data)}\n\n`;
 const sse=(id:string,body:string|ReadableStream<Uint8Array>)=>new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-request-id':id}});
 
@@ -25,7 +32,7 @@ function interruptedMessages(usage:Record<string,unknown>={input_tokens:8,output
     type:'message',id:'msg_partial',model:messages.id,role:'assistant',content:[],stop_reason:null,usage,
   }})+(delta?'event: message_delta\n'+frame({type:'message_delta',delta:{stop_reason:null},usage:delta}):''));
 }
-function failedResponses(target:Model,error:{code:string;message:string},usage:Record<string,number>){
+function failedResponses(target:Model,error:{code:string;message:string},usage:Record<string,unknown>){
   const response={id:'resp_first',model:target.id,output:[]};
   return sse('first',frame({type:'response.created',response:{...response,status:'in_progress'}})+
     frame({type:'response.failed',response:{...response,status:'failed',error,usage}}));
@@ -35,9 +42,11 @@ function interruptedResponses(){
     {input_tokens:8,output_tokens:0,total_tokens:8,cost:0.125});
 }
 function chat(id:string,content:string,input:number,charge:Record<string,number>){
-  const chunk={id,object:'chat.completion.chunk',model:credits.id};
   const output=content?1:0;
-  const usage={prompt_tokens:input,completion_tokens:output,total_tokens:input+output,...charge};
+  return chatReply(credits,id,content,{prompt_tokens:input,completion_tokens:output,total_tokens:input+output,...charge});
+}
+function chatReply(target:Model,id:string,content:string,usage:Record<string,unknown>){
+  const chunk={id,object:'chat.completion.chunk',model:target.id};
   return sse(id,frame({...chunk,choices:[{index:0,delta:{role:'assistant'},finish_reason:null}]})+
     (content?frame({...chunk,choices:[{index:0,delta:{content},finish_reason:null}]}):'')+
     frame({...chunk,choices:[{index:0,delta:{},finish_reason:'stop'}],usage})+'data: [DONE]\n\n');
@@ -77,6 +86,128 @@ async function exchange(target:Model,inspectRequests:boolean,replies:Response[],
   expect(records).toHaveLength(inspectRequests?1:0);
   return {result,record:records[0]!,discarded};
 }
+
+for(const [included,native] of [[false,false],[true,false],[true,true]] as const){
+  test(`[R14] translated Chat prices cache writes once (included=${included}, native counter=${native})`,async()=>{
+    const usage={prompt_tokens:included?2100:100,completion_tokens:10,total_tokens:included?2110:110,
+      prompt_tokens_details:{cache_creation_tokens:2000,cache_creation_in_prompt:included,...(native?{cache_write_tokens:2000}:{})}};
+    const {result,record}=await exchange(pricedChat,true,[chatReply(pricedChat,'translated','ok',usage)]);
+    expect(result.stopReason).toBe('stop');
+    expect(record.tokens).toEqual({input:100,output:10,cacheRead:0,cacheWrite:2000,total:2110});
+    expect(record.cost.source).toBe('estimated');
+    expect(record.estimatedUsd).toBeCloseTo(0.00612,12);
+    expect(record.cost.usd).toBeCloseTo(0.00612,12);
+    // Inspection is not authority to replace the native bill.
+    expect(result.usage.cost.total).toBeCloseTo(native?0.00612:included?0.00212:0.00012,12);
+    expect(record.ompTotalUsd).toBe(result.usage.cost.total);
+  },5000);
+}
+
+const inclusiveUsage={input_tokens:2140,output_tokens:10,total_tokens:2150,
+  input_tokens_details:{cached_tokens:40,cache_creation_tokens:2000,cache_creation_in_prompt:true}};
+
+test('[R14] inclusive Responses keeps reads, writes and uncached input distinct without changing the native bill',async()=>{
+  const message={type:'message',id:'msg_fixture',role:'assistant',status:'completed',content:[{type:'output_text',text:'ok'}]};
+  const response={id:'resp_fixture',model:pricedResponses.id};
+  const reply=sse('translated',frame({type:'response.created',response:{...response,status:'in_progress'}})+
+    frame({type:'response.output_item.added',output_index:0,item:{...message,content:[]}})+
+    frame({type:'response.output_text.delta',item_id:message.id,output_index:0,content_index:0,delta:'ok'})+
+    frame({type:'response.output_item.done',output_index:0,item:message})+
+    frame({type:'response.completed',response:{...response,status:'completed',output:[message],usage:inclusiveUsage}}));
+  const {result,record}=await exchange(pricedResponses,true,[reply]);
+  expect(result.stopReason).toBe('stop');
+  expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
+  expect(record.estimatedUsd).toBeCloseTo(0.00613,12);
+  expect(record.cost.source).toBe('estimated');
+  expect(record.cost.usd).toBeCloseTo(0.00613,12);
+  expect(result.usage.cost.total).toBeCloseTo(0.00213,12);
+  expect(record.ompTotalUsd).toBe(result.usage.cost.total);
+},5000);
+
+test('[R14] an empty Chat discard journals exclusive cache writes once and leaves the replacement alone',async()=>{
+  const empty=chatReply(pricedChat,'empty','',{prompt_tokens:100,completion_tokens:0,total_tokens:100,
+    prompt_tokens_details:{cache_creation_tokens:2000,cache_creation_in_prompt:false}});
+  const next=chatReply(pricedChat,'next','ok',{prompt_tokens:8,completion_tokens:1,total_tokens:9});
+  const {record,result,discarded}=await exchange(pricedChat,true,[empty,next]);
+  expect(discarded).toHaveLength(1);
+  expect(discarded[0]).toMatchObject({reason:'empty-completion',tokens:2100,requests:1});
+  expect(discarded[0]!.usd).toBeCloseTo(0.0061,12);
+  expect(record.discardedAttempts).toEqual({count:1,reasons:{'empty-completion':1},tokens:2100});
+  expect(record.tokens).toEqual({input:8,output:1,cacheRead:0,cacheWrite:0,total:9});
+  expect(record.estimatedUsd).toBeCloseTo(0.00001,12);
+  expect(result.usage.cost.total).toBeCloseTo(0.00001,12);
+},5000);
+
+test('[R14] an internally retried Responses failure journals inclusive writes at the write rate',async()=>{
+  const failure=failedResponses(pricedResponses,{code:'stream_incomplete',message:'Upstream websocket closed before response.completed'},inclusiveUsage);
+  const rejected=Response.json({error:{type:'invalid_request_error',message:'Invalid request'}},{status:400});
+  const {record,result,discarded}=await exchange(pricedResponses,true,[failure,rejected]);
+  expect(result.errorStatus).toBe(400);
+  expect(result.usage.cost.total).toBe(0);
+  expect(discarded).toHaveLength(1);
+  expect(discarded[0]).toMatchObject({reason:'provider-error',tokens:2150,requests:1});
+  expect(discarded[0]!.usd).toBeCloseTo(0.00613,12);
+  expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:2150});
+},5000);
+
+test('[R15] cancelling Messages backoff retains observed counters and an estimate, not a second charge',async()=>{
+  const partial=interruptedMessages({input_tokens:100,output_tokens:0,cache_read_input_tokens:40,cache_creation_input_tokens:2000});
+  const {result,record,discarded}=await exchange(messages,true,[partial],true);
+  expect(result.stopReason).toBe('aborted');
+  expect(result.usage.totalTokens).toBe(0);
+  expect(result.usage.cost.total).toBe(0);
+  expect(record.ompTotalUsd).toBe(0);
+  expect(discarded).toEqual([]);
+  expect(record.discardedAttempts).toBeUndefined();
+  expect(record.tokens).toEqual({input:100,output:0,cacheRead:40,cacheWrite:2000,total:2140});
+  expect(record.cost.source).toBe('estimated');
+  expect(record.estimatedUsd).toBeCloseTo(0.00264,12);
+  expect(record.cost.usd).toBeCloseTo(0.00264,12);
+},5000);
+
+for(const explicitZero of [false,true]){
+  test(`[R15] Chat EOF after visible text distinguishes missing usage from zero (explicit zero=${explicitZero})`,async()=>{
+    const chunk={id:'partial',object:'chat.completion.chunk',model:pricedChat.id};
+    const partial=sse('partial',frame({...chunk,choices:[{index:0,delta:{role:'assistant',content:'partial text'},finish_reason:null}]})+
+      (explicitZero?frame({...chunk,choices:[],usage:{prompt_tokens:0,completion_tokens:0,total_tokens:0}}):''));
+    const {result,record,discarded}=await exchange(pricedChat,true,[partial]);
+    expect(result.stopReason).toBe('error');
+    expect(result.content).toContainEqual(expect.objectContaining({type:'text',text:'partial text'}));
+    expect(result.usage.cost.total).toBe(0);
+    expect(record.ompTotalUsd).toBe(0);
+    expect(discarded).toEqual([]);
+    expect(record.estimatedUsd).toBe(explicitZero?0:undefined);
+    expect(record.cost).toEqual(explicitZero?{source:'estimated',usd:0}:{source:'unknown'});
+  },5000);
+}
+
+test('[R16] OMP 19.5.1 journals both attempts but the live cost gate meters only the replacement',async()=>{
+  const ledger=SessionManager.inMemory();
+  const settings=Settings.isolated({'session.maxCost':0.003});
+  const gate=new CostGate(settings,ledger.getUsageStatistics().cost,()=>{});
+  const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:false})},builtins);
+  const replies=[emptyCredits(),replacement()];
+  const events=gate.meter(adapter.native!(credits,context,{
+    apiKey:'fixture-key',signal:AbortSignal.timeout(3500),providerRetryWait:async()=>{},
+    fetch:async()=>{
+      const reply=replies.shift();
+      if(!reply)throw new Error('Unexpected replay');
+      return reply;
+    },
+    onDiscardedAttempt:(message,reason)=>journalCompletion(ledger,{purpose:`stream-retry:${reason}`,usageOnly:true})?.(message),
+  }));
+  for await(const _ of events){}
+  const result=await events.result();
+  expect(result.stopReason).toBe('stop');
+  expect(result.usage.cost.total).toBe(0.001);
+  expect(ledger.getUsageStatistics().cost).toBe(0.004);
+  ledger.appendMessage(result);
+  const recorded=ledger.getUsageStatistics().cost;
+  expect(recorded).toBeCloseTo(0.005,12);
+  expect(gate.spent).toBe(0.001);
+  expect(gate.check()).toBeUndefined();
+  expect(new CostGate(settings,recorded,()=>{}).check()?.cap).toBe(0.003);
+},5000);
 
 test('cancelled Responses backoff inspects the failed usage without billing the cleared native result',async()=>{
   const failure=failedResponses(responses,{code:'stream_incomplete',message:'Upstream websocket closed before response.completed'},

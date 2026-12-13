@@ -3,10 +3,11 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthStorage,streamSimple,type Context,type Effort,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
+import {AuthStorage,shouldSendServiceTier,streamSimple,type Context,type Effort,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
+import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type {SessionHeader} from '@oh-my-pi/pi-coding-agent/session/session-entries';
@@ -262,9 +263,9 @@ async function withSession(initial:SessionHeader,run:(session:BoundSession)=>Pro
   });
 }
 
-async function exchange(target:Model,options:SimpleStreamOptions,reply:()=>Response){
+async function exchange(target:Model,options:SimpleStreamOptions,reply:()=>Response,input:Context=context){
   const calls:Request[]=[];
-  const events=streamSimple(target,context,{
+  const events=streamSimple(target,input,{
     apiKey:'fixture-key',...options,signal:AbortSignal.timeout(2500),
     fetch:async(input,init)=>{calls.push(new Request(input,init));return reply();},
   });
@@ -306,6 +307,31 @@ test('sticky Messages tags OMP session metadata without replacing independent us
       expect(body.metadata).toMatchObject({user_id:userId});
       expect(wire).not.toContain(source.id);
       expect(wire).not.toContain(parentSessionId);
+    }
+    expect(generated.user_id).toBe(JSON.stringify({session_id:source.id}));
+  });
+},10000);
+
+test('[R11] sticky Messages masks the step-summary owner without a parent option or state map',async()=>{
+  await withSession(source,async({registry})=>{
+    const target=registry.find('omniroute',messagesRow.id);
+    expect(target?.api).toBe('anthropic-messages');
+    // completeSideRequest routes the caption independently; prepareSimpleStreamOptions adds the owner's metadata.
+    const sessionId=`${source.id}-step-summary`;
+    const caller=JSON.stringify({session_id:'independent-caller'});
+    const generated=buildSessionMetadata(source.id,'omniroute',undefined);
+    for(const [metadata,userId] of [
+      [{user_id:caller},caller],
+      [generated,JSON.stringify({session_id:expectedTag(source.id)})],
+    ] as const){
+      const {headers,body,path,wire}=await exchange(target!,{
+        sessionId,metadata,disableReasoning:true,maxTokens:512,temperature:0,
+      },messagesReply);
+      expect(path).toBe('/v1/messages');
+      expect(headers.get('x-omniroute-session-id')).toBe(expectedTag(sessionId));
+      expect(headers.get('x-session-id')).toBe(expectedTag(sessionId));
+      expect(body.metadata).toMatchObject({user_id:userId});
+      expect(wire).not.toContain(source.id);
     }
     expect(generated.user_id).toBe(JSON.stringify({session_id:source.id}));
   });
@@ -359,6 +385,102 @@ for(const [name,promptCacheKey,expected] of [
       expect(record).toMatchObject({outcome:'stop',sessionTag:expectedTag(tanId),
         requestId:expect.stringContaining('req_'),responseModel:expect.stringContaining('served_')});
       expect(JSON.parse(history).requests).toEqual([record]);
+    });
+  },10000);
+}
+
+test('[R20] generated low and high selectors reach direct Claude with distinct fixed adaptive efforts',async()=>{
+  await withRegistry(async(registry,bind)=>{
+    // Only the base is live and authorized. /models appends variants, copying the base capabilities.
+    const base={id:'cc/claude-opus-5-5',root:'claude-opus-5-5',owned_by:'claude',pricing:priced.pricing,
+      context_length:1_000_000,max_output_tokens:128_000,
+      capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','medium','high','xhigh']}};
+    const variants=['low','high'].map(level=>({...base,id:`${base.id}-${level}`,root:`${base.root}-${level}`}));
+    await bind(async()=>Response.json({data:[base,...variants]}));
+    await registry.refreshRuntimeProviders('online');
+
+    function directClaude(body:Record<string,unknown>){
+      // 68b36be model.ts + chatHelpers.ts: fold the variant before chatCore sees the body.
+      // resolvedThinkingEffort is metadata, not a direct-Claude fallback in upstreamBody.ts.
+      const selected=variants.find(row=>row.id===body.model);
+      if(!selected)throw new Error('Unknown Claude selector');
+      const model=selected.root.slice(0,selected.root.lastIndexOf('-'));
+      if(model!==base.root)throw new Error('Unauthorized Claude base');
+      // openai-to-claude/thinkingConfig.ts: explicit thinking wins; only reasoning_effort
+      // maps to adaptive output_config.effort on Opus 5.5 with no forced rule.
+      if(body.thinking && typeof body.thinking==='object')return {model,thinking:body.thinking};
+      const effort=String(body.reasoning_effort??'').toLowerCase();
+      return ['low','medium','high','xhigh','max'].includes(effort)
+        ?{model,thinking:{type:'adaptive'},output_config:{effort}}:{model};
+    }
+
+    for(const options of [{},{reasoning:'medium' as Effort},{disableReasoning:true}]){
+      const upstream=[];
+      for(const row of variants){
+        const target=registry.find('omniroute',row.id);
+        expect(target?.api).toBe('openai-completions');
+        expect(getSupportedEfforts(target!)).toEqual([]);
+        const {body,path}=await exchange(target!,options,()=>chatReply('fixed-claude','ok',{
+          prompt_tokens:8,completion_tokens:2,total_tokens:10,
+        },row.id));
+        expect(path).toBe('/v1/chat/completions');
+        upstream.push(directClaude(body));
+      }
+      expect(upstream).toEqual([
+        {model:base.root,thinking:{type:'adaptive'},output_config:{effort:'low'}},
+        {model:base.root,thinking:{type:'adaptive'},output_config:{effort:'high'}},
+      ]);
+    }
+  });
+},10000);
+
+test('[R21] official vision-enabled DeepSeek V4 Flash sends PNG bytes while other V4 lanes omit them',async()=>{
+  await withRegistry(async(registry,bind)=>{
+    const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const text={type:'text' as const,text:'Describe this pixel'};
+    const input:Context={messages:[{role:'user',timestamp:1,content:[text,{type:'image',mimeType:'image/png',data:png}]}]};
+    const flash={id:'ds/deepseek-v4-flash',owned_by:'deepseek',input_modalities:['text','image'],
+      capabilities:{vision:true,tool_calling:true,reasoning:true,effort_tiers:['none','low','high','max']}};
+    const other={...flash,id:'vendor/deepseek-v4-flash',owned_by:'vendor'};
+    const pro={...flash,id:'ds/deepseek-v4-pro',input_modalities:['text'],capabilities:{...flash.capabilities,vision:false}};
+    await bind(async()=>Response.json({data:[flash,other,pro]}));
+    await registry.refreshRuntimeProviders('online');
+    for(const row of [other,pro,flash]){
+      const target=registry.find('omniroute',row.id);
+      expect(target?.api).toBe('openai-completions');
+      const {body,path}=await exchange(target!,{},()=>chatReply('vision','ok',{
+        prompt_tokens:8,completion_tokens:2,total_tokens:10,
+      },row.id),input);
+      expect(path).toBe('/v1/chat/completions');
+      const attachment=row===flash?{type:'image_url',image_url:{url:`data:image/png;base64,${png}`}}
+        :{type:'text',text:'[image omitted: model does not support vision]'};
+      expect(body.messages).toEqual([{role:'user',content:[text,attachment]}]);
+    }
+  });
+},10000);
+
+for(const api of ['openai-completions','openai-responses'] as const){
+  test(`[R27] native ${api} suppresses priority and flex on Claude discovery mirrors of Copilot only`,async()=>{
+    await withRegistry(async(registry,bind)=>{
+      const rows=['codex','ghe-copilot','github','gh'].map(prefix=>({
+        id:`claude/${prefix}/gpt-6.1-sol`,root:'gpt-6.1-sol',owned_by:prefix==='gh'?'github':prefix,
+        ...(api==='openai-responses'?{api_format:'responses'}:{}),
+      }));
+      const registration=await bind(async()=>Response.json({data:rows}));
+      await registry.refreshRuntimeProviders('online');
+      for(const row of rows){
+        const target=registry.find('omniroute',row.id);
+        expect(target?.api).toBe(api);
+        for(const serviceTier of ['priority','flex'] as const){
+          expect(shouldSendServiceTier(serviceTier,target!)).toBe(true);
+          const {body,path}=await exchange(target!,{serviceTier},()=>api==='openai-responses'
+            ?responsesReply(row.id):chatReply('mirror-tier','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10},row.id));
+          const expected=row.owned_by==='codex'?serviceTier:undefined;
+          expect(path).toBe(api==='openai-responses'?'/v1/responses':'/v1/chat/completions');
+          expect(body.service_tier).toBe(expected);
+          expect(registration.inspection.lastRequest).toMatchObject({requestedModel:row.id,requestedTier:expected??'not-requested'});
+        }
+      }
     });
   },10000);
 }

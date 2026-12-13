@@ -16,6 +16,7 @@ export interface AdapterDependencies {
 }
 type NativeChatStreams=Pick<typeof builtins,'streamOpenAICompletions'|'streamOpenAIResponses'|'streamAnthropic'>;
 type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
+const STEP_SUMMARY_SUFFIX='-step-summary';
 /** Refuse to follow redirects on chat requests: the API key must only reach the configured gateway origin. */
 export function rejectRedirects(base:FetchImpl,attempts?:{begin():void;failedResponse(status:number):void}):FetchImpl {
   const guarded:FetchImpl=async(input,init)=>{
@@ -44,7 +45,7 @@ function withoutAuthorization<T extends {headers?:Record<string,string>}>(source
   return headers?{...source,headers}:source;
 }
 function withoutCopilotTier<T extends SimpleStreamOptions|StreamOptions>(model:Model<Api>,options:T):T {
-  return 'serviceTier' in options&&options.serviceTier&&/^(?:gh|github|ghe-copilot)\//.test(model.id)?{...options,serviceTier:undefined}:options;
+  return 'serviceTier' in options&&options.serviceTier&&/^(?:claude\/)?(?:gh|github|ghe-copilot)\//.test(model.id)?{...options,serviceTier:undefined}:options;
 }
 function chatDispatchModel(model:Model<Api>):Model<'openai-completions'> {
   const chat=model as Model<'openai-completions'>;
@@ -80,6 +81,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;
     const suffix=sessionId?.search(/:(?:side|tan):\d+$/)??-1;
     const sideOwner=suffix>0?sessionId?.slice(0,suffix):undefined;
+    const summaryOwner=sessionId?.endsWith(STEP_SUMMARY_SUFFIX)?sessionId.slice(0,-STEP_SUMMARY_SUFFIX.length):undefined;
     if(settings.stickySessions){
       // OMP builds native session headers and the implicit OpenAI prompt_cache_key
       // from these options after merging headers. Keep independent cache keys intact.
@@ -95,7 +97,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       // string. Don't parse, rewrite, or discard independently supplied user IDs.
       const userId=options.metadata?.user_id;
       if(typeof userId==='string'){
-        const owner=[sessionId,parentSessionId,sideOwner].find(id=>id&&userId===JSON.stringify({session_id:id}));
+        const owner=[sessionId,parentSessionId,sideOwner,summaryOwner].find(id=>id&&userId===JSON.stringify({session_id:id}));
         if(owner)nativeOptions.metadata={...options.metadata,user_id:JSON.stringify({session_id:sessionTag(owner)})};
       }
     }
@@ -110,6 +112,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       if(typeof options.apiKey==='string')secrets.push(options.apiKey);
       if(sessionId)secrets.push(sessionId);
       if(sideOwner)secrets.push(sideOwner);
+      if(summaryOwner)secrets.push(summaryOwner);
       if(parentSessionId)secrets.push(parentSessionId);
       if(inheritedKey)secrets.push(inheritedKey);
     }
