@@ -1,4 +1,13 @@
 type Secrets=readonly (string|undefined)[];
+
+/** Validate before trimming so even a trailing CR/LF cannot become a usable bearer. */
+export function validCredential(key:string|undefined):string|undefined {
+  if(!key || /[\x00-\x1f\x7f]/.test(key))return;
+  const value=key.trim();
+  if(!value || value==='N/A' || value==='OMNIROUTE_API_KEY')return;
+  return value;
+}
+
 const normalize=(value:string)=>value.replace(/[\x00-\x1f\x7f-\x9f]/g,'');
 // The gateway trims bearer padding. The remaining token also matches the raw
 // echo without consuming adjacent whitespace in labels or cached metadata.

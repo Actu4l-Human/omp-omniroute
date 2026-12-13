@@ -1,15 +1,21 @@
 import {afterAll,afterEach,beforeAll,beforeEach,expect,test} from 'bun:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {basename,join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {AuthStorage,type FetchImpl,type Model} from '@oh-my-pi/pi-ai';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {roleCandidatePool} from '@oh-my-pi/pi-coding-agent/config/model-roles';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import type {MainThreadLink} from '@oh-my-pi/pi-coding-agent/thread/protocol';
+import {type RpcFrame,RpcLink} from '@oh-my-pi/pi-coding-agent/thread/rpc';
+import {authService} from '@oh-my-pi/pi-coding-agent/thread/services/auth';
+import {settingsThreadService} from '@oh-my-pi/pi-coding-agent/thread/services/settings';
 import {runSearchQuery} from '@oh-my-pi/pi-coding-agent/web/search';
+import type {SearchResultDetails} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {readConfig} from '../src/catalog.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
@@ -161,6 +167,84 @@ test('an HTTP 429 cools down the automatic hosted search candidate without sendi
   expect(second.details.error).toMatch(/skipped.*rate-limited.*429/i);
   expect(JSON.stringify([first,second])).not.toMatch(/private-|fixture-session/);
 });
+
+test('a mirrored automatic search respects a 429 across worker RPC without blocking another model',async()=>{
+  // Use OMP's real service codecs in a separate realm: an error factory installed only on main
+  // cannot restore SearchProviderError identity in the worker running the automatic chain.
+  const workerPath=join(root,'search-mirror.ts');
+  const moduleUrl=(name:string)=>JSON.stringify(import.meta.resolve(name));
+  await writeFile(workerPath,`
+    import {parentPort} from 'node:worker_threads';
+    import {setAgentDir} from ${moduleUrl('@oh-my-pi/pi-utils')};
+    import {RpcLink} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/rpc')};
+    import {authService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/auth')};
+    import {settingsThreadService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/settings')};
+    import {runSearchQuery} from ${moduleUrl('@oh-my-pi/pi-coding-agent/web/search')};
+
+    parentPort.once('message',({root,port,counter})=>{
+      setAgentDir(root);
+      const link=new RpcLink({
+        send:frame=>parentPort.postMessage(frame),
+        listen(handler){
+          parentPort.on('message',handler);
+          return ()=>parentPort.off('message',handler);
+        },
+      },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
+      settingsThreadService.installWorker(link);
+      authService.installWorker(link);
+      link.handle('boot',async({registry,settings,cooldownId,report})=>{
+        const search=async(id,query)=>{
+          const sessionModel=registry.find('omniroute',id);
+          if(!sessionModel)throw new Error('Missing mirrored model: '+id);
+          const {details}=await runSearchQuery({query},{sessionModel,settings,modelRegistry:registry,
+            authStorage:registry.authStorage,signal:AbortSignal.timeout(3000)});
+          return details;
+        };
+        await report(await search(cooldownId,'rate limited'),await search(cooldownId,'must skip'),
+          await search('fixture-chat','other model'));
+      });
+      parentPort.postMessage('ready');
+    });
+  `);
+  const worker=new Worker(pathToFileURL(workerPath).href,{type:'module'});
+  const {port1,port2}=new MessageChannel(),counter=new SharedArrayBuffer(4);
+  const ready=Promise.withResolvers<void>();
+  const link:MainThreadLink=new RpcLink({
+    send:frame=>worker.postMessage(frame),
+    listen(handler){
+      const receive=({data}:MessageEvent<RpcFrame|'ready'>)=>data==='ready'?ready.resolve():handler(data);
+      worker.addEventListener('message',receive);
+      return ()=>worker.removeEventListener('message',receive);
+    },
+  },{name:'search-main',syncReplies:{port:port1,counter:new Int32Array(counter)}});
+  const peer={threadId:'w1' as const,link},services=[settingsThreadService,authService];
+  const fail=(message:string)=>{ready.reject(new Error(message));link.close(message);};
+  worker.onerror=event=>fail(event.message);
+  const timer=setTimeout(()=>fail('Search worker timed out'),10000);
+  try{
+    for(const service of services)service.installMain?.(peer);
+    worker.postMessage({root,port:port2,counter},[port2]);
+    await ready.promise;
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,cooldownId,settings:Settings.isolated({'models.offline':true}),
+      report:(...details:SearchResultDetails[])=>{results.push(...details);}});
+    const [first,second,other]=results;
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({path:'/proxy/v1/search',method:'POST',body:{query:'rate limited'}});
+    expect(requests[1]).toMatchObject({path:'/proxy/v1/search',method:'POST',body:{query:'other model'}});
+    expect(first.error).toMatch(/429/);
+    expect(second.error).toMatch(/429|rate[- ]limit/i);
+    expect(other.error).toBeUndefined();
+    expect(other.response).toMatchObject({provider:'omniroute',model:'brave-search'});
+    expect(JSON.stringify(results)).not.toMatch(/private-|fixture-session/);
+  }finally{
+    clearTimeout(timer);
+    link.close();
+    for(const service of services)service.onWorkerExit?.(peer,'test done');
+    port1.close();
+    await worker.terminate();
+  }
+},15000);
 
 test('a cancelled search or invalid query never submits a gateway request',async()=>{
   const before=requests.length;

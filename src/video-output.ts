@@ -3,9 +3,9 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, parse } from 'node:path';
 import type { Config } from './catalog.ts';
 import { GatewayError } from './gateway.ts';
+import { invalidVideo as invalid, validateVideoContainer } from './video-container.ts';
 
 const MAX_BYTES=64*1024*1024;
-const invalid=()=>new GatewayError('Invalid OmniRoute video or output format','invalid-shape');
 const tooLarge=()=>new GatewayError('OmniRoute video exceeds 64 MiB','too-large');
 const cancelled=()=>new GatewayError('OmniRoute video download cancelled','cancelled');
 const timeout=()=>new GatewayError('OmniRoute video download failed (timeout)','timeout');
@@ -101,12 +101,15 @@ async function* downloadVideo(url:string,format:string,key:string,fetchImpl:type
 }
 
 async function writeVideo(file:FileHandle,chunks:Iterable<Uint8Array>|AsyncIterable<Uint8Array>,format:string,expiresAt:number,signal?:AbortSignal):Promise<number> {
+  const check=()=>{
+    if(signal?.aborted)throw cancelled();
+    if(performance.now()>=expiresAt)throw timeout();
+  };
   const signature=Buffer.alloc(format==='mp4'?12:4);
   let total=0;
   try {
     for await(const chunk of chunks){
-      if(signal?.aborted)throw cancelled();
-      if(performance.now()>=expiresAt)throw timeout();
+      check();
       if(total<signature.length){
         signature.set(chunk.subarray(0,signature.length-total),total);
         if(total+chunk.length>=signature.length){
@@ -117,7 +120,9 @@ async function writeVideo(file:FileHandle,chunks:Iterable<Uint8Array>|AsyncItera
       await file.writeFile(chunk);
       total+=chunk.byteLength;
     }
+    check();
     if(total<signature.length)throw invalid();
+    await validateVideoContainer(file,total,format,check);
     return total;
   } finally {await file.close();}
 }
@@ -168,7 +173,7 @@ export async function preflightVideoOutput(cwd:string):Promise<void> {
 }
 
 export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,cwd:string,filename:string,
-  item:{url?:string;b64_json?:string;format?:string},signal?:AbortSignal):Promise<number> {
+  item:{url?:string;b64_json?:string;format?:string},signal?:AbortSignal,onCleanupWarning?:()=>void):Promise<number> {
   validateVideoFilename(filename);
   const format=filename.slice(filename.lastIndexOf('.')+1).toLowerCase();
   if(!item||(item.url===undefined)===(item.b64_json===undefined)||(item.format!==undefined&&item.format!==format))throw invalid();
@@ -178,18 +183,27 @@ export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,
   try {
     const directory=await realpath(cwd);
     const stage=await mkdtemp(join(await stagingParent(directory),'.omniroute-'));
+    const temp=join(stage,'video.tmp');
+    let created=false,published=false;
     try {
-      const temp=join(stage,'video.tmp');
-      const file=await open(temp,'wx',0o600);
-      try {
-        const total=await writeVideo(file,chunks,format,expiresAt,signal);
-        if(signal?.aborted)throw cancelled();
-        if(performance.now()>=expiresAt)throw timeout();
-        // A hard link, unlike rename, cannot overwrite an existing file or symlink.
-        await link(temp,join(directory,filename));
-        return total;
-      } finally {await unlink(temp);}
-    } finally {await rmdir(stage);}
+      const file=await open(temp,'wx+',0o600);
+      created=true;
+      const total=await writeVideo(file,chunks,format,expiresAt,signal);
+      if(signal?.aborted)throw cancelled();
+      if(performance.now()>=expiresAt)throw timeout();
+      // A hard link, unlike rename, cannot overwrite an existing file or symlink.
+      await link(temp,join(directory,filename));
+      published=true;
+      return total;
+    } finally {
+      // Cleanup must not replace either the committed receipt or the original error.
+      let failed=false;
+      if(created)await unlink(temp).catch(()=>{failed=true;});
+      await rmdir(stage).catch(()=>{failed=true;});
+      if(published&&failed){
+        try {await onCleanupWarning?.();} catch { /* Already published. */ }
+      }
+    }
   } catch(error){
     if(error instanceof GatewayError)throw error;
     if(error instanceof Error&&'code' in error&&error.code==='EEXIST')throw new Error('Video output already exists; refusing to overwrite it');

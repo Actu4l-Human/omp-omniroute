@@ -3,16 +3,15 @@ import assert from 'node:assert/strict';
 import {chmodSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerVideo} from '../src/video.ts';
+import {mp4 as video,webm} from './video-fixtures.ts';
 
 const root='https://127.0.0.1:20128/proxy';
 const config=readConfig({OMNIROUTE_BASE_URL:root,OMNIROUTE_VIDEO:'true'});
 const key='fixture-effective-key';
 const job='5da65bda-d5a8-434a-a941-772c852c341d';
-const video=Buffer.from('000000186674797069736f6d0000020069736f6d6d703432','hex');
-const webm=Buffer.from('1a45dfa3874282847765626d','hex');
 const media=`${root}/api/v1/media/0123456789abcdef__5da65bdad5a8434aa941772c852c341d.mp4`;
 const item={b64_json:video.toString('base64'),format:'mp4'};
 const prompt='private-prompt  with spacing';
@@ -20,24 +19,49 @@ const generate=`generate provider/family/model-v1.1 clip.mp4 ${prompt}`;
 const queue=`queue bytedance/seedance-2.5/text-to-video ${prompt}`;
 const poll=`poll ${job} clip.mp4`;
 
-function harness(t:TestContext,serve:()=>Response,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
-  provider==='omniroute' && id==='video-session'?key:undefined) {
+const transitions=[
+  {type:'session_before_switch',reason:'new'},
+  {type:'session_before_branch',reason:'branch',entryId:'fixture-entry'},
+] as const;
+
+function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
+  provider==='omniroute' && id==='video-session'?key:undefined,
+  options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
   const commands=new Map<string,Command>();
-  const pi={registerCommand:(name:string,command:Command)=>commands.set(name,command)} as unknown as ExtensionAPI;
+  const handlers=new Map<string,Function>();
+  const pi={registerCommand:(name:string,command:Command)=>commands.set(name,command),
+    on:(name:string,handler:Function)=>handlers.set(name,handler)} as unknown as ExtensionAPI;
   const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
   const notices:{message:string;type?:string}[]=[];
-  const ctx={cwd,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},modelRegistry:{getApiKeyForProvider:resolve},
+  const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session'},modelRegistry:{getApiKeyForProvider:resolve},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
-  registerVideo(pi,config,async(input,init)=>{
+  registerVideo(pi,{...config,timeoutMs:options.timeoutMs??config.timeoutMs},async(input,init)=>{
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
       auth:new Headers(init?.headers).get('authorization')});
     return serve();
-  });
+  },options.wireSessionId);
   const run=(args:string,hasUI=true)=>commands.get('omniroute-video')!.handler(args,{...ctx,hasUI});
-  return {ctx,run,requests,notices,cwd,files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
+  async function assertTransitionsBlocked(blocked:boolean){
+    for(const event of transitions){
+      const result=await handlers.get(event.type)?.(event,ctx);
+      assert.equal(result?.cancel===true,blocked,event.type);
+    }
+  }
+  function assertUncertainSubmission(){
+    assert.deepEqual(requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/fal/run`]]);
+    assert.deepEqual(readdirSync(cwd),[]);
+    const notice=notices.at(-1)!;
+    assert.equal(notice.type,'warning');
+    assert.ok(notice.message.includes(job));
+    assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
+    assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
+    assert.doesNotMatch(JSON.stringify(notices),/upstream-id|private-error|fixture-effective|private-prompt|https:|saved/i);
+  }
+  return {ctx,run,requests,notices,cwd,assertTransitionsBlocked,assertUncertainSubmission,
+    files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
 
 function paidCommand(t:TestContext,args:string) {
@@ -91,11 +115,13 @@ test('declining generation or queue after seeing delivery limits sends no reques
     h.ctx.ui.confirm=async(title,message)=>{
       assert.deepEqual(h.requests,[]);
       assertDeliveryLimits(`${title} ${message}`);
+      await h.assertTransitionsBlocked(false);
       confirmations++;
       return false;
     };
     await h.run(args,true);
     assert.equal(confirmations,1);
+    await h.assertTransitionsBlocked(false);
     assert.deepEqual(h.requests,[]);
     assert.deepEqual(h.files(),[]);
     assert.deepEqual(h.notices,[]);
@@ -116,6 +142,67 @@ test('approving generation or queue after switching sessions cannot submit with 
     assert.deepEqual(h.requests,[]);
     assert.deepEqual(h.files(),[]);
     assert.deepEqual(h.notices,[]);
+  }
+});
+
+for(const outcome of ['generation','queued','uncertain'] as const){
+  test(`paid ${outcome} POST blocks session switches and branches until delivery`,async t=>{
+    const dispatched=Promise.withResolvers<void>();
+    const response=Promise.withResolvers<Response>();
+    const h=harness(t,()=>{
+      dispatched.resolve();
+      return response.promise;
+    });
+    h.ctx.ui.confirm=async()=>{
+      await h.assertTransitionsBlocked(false);
+      return true;
+    };
+    const running=h.run(outcome==='generation'?generate:queue);
+    try {
+      await Promise.race([dispatched.promise,running]);
+      assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+      await h.assertTransitionsBlocked(true);
+    } finally {
+      response.resolve(outcome==='generation'?Response.json({data:[item]}):
+        outcome==='queued'?Response.json({id:job,status:'IN_QUEUE'},{status:202}):
+          Response.json({error:{message:`upstream-id ${key} ${prompt}`}},{status:502,headers:{'X-Request-ID':job}}));
+      await running;
+    }
+    const notice=h.notices.at(-1)!;
+    if(outcome==='generation'){
+      assert.deepEqual(h.clip(),video);
+      assert.match(notice.message,/clip\.mp4/);
+    } else if(outcome==='queued')assert.ok(notice.message.includes(`/omniroute-video poll ${job} `));
+    else h.assertUncertainSubmission();
+    await h.assertTransitionsBlocked(false);
+    assert.equal(h.requests.length,1);
+    assert.doesNotMatch(JSON.stringify(h.notices),/upstream-id|fixture-effective|private-prompt/);
+  });
+}
+
+test('video commands use the credential pinned to the resolved wire session, not the transcript',async t=>{
+  for(const args of [generate,queue,poll]){
+    const h=harness(t,()=>args===generate?Response.json({data:[item]}):Response.json({id:job,status:'IN_QUEUE'}),
+      async(provider,id)=>provider==='omniroute' && id==='wire-session'?'wire-key':'transcript-key',
+      {wireSessionId:ctx=>ctx.sessionManager.getSessionId()==='video-session'?'wire-session':undefined});
+    await h.run(args);
+    assert.deepEqual(h.requests.map(r=>r.auth),['Bearer wire-key']);
+    assert.doesNotMatch(JSON.stringify(h.notices),/wire-key|transcript-key/);
+  }
+});
+
+test('approval cannot charge a stale wire identity after a reset in the same transcript',async t=>{
+  for(const args of [generate,queue]){
+    let wireId='initial-wire';
+    const h=harness(t,()=>Response.json({}),async()=>key,{wireSessionId:()=>wireId});
+    h.ctx.ui.confirm=async()=>{
+      wireId='replacement-wire';
+      return true;
+    };
+    await h.run(args);
+    assert.equal(wireId,'replacement-wire');
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
   }
 });
 
@@ -193,21 +280,44 @@ test('SUBMITTED without tracking retains the local reference but does not recomm
   }
 });
 
-for(const status of [400,502,503,504]){
-  test(`an uncertain Fal submission preserves the local ${status} receipt and warns against resubmission`,async t=>{
-    const h=harness(t,()=>Response.json({error:{message:`upstream-id ${key} ${prompt} ${media}`}},
-      {status,headers:{'X-Request-ID':job}}));
+const privateDetail=`private-error upstream-id ${key} ${prompt} ${media}`;
+const accepted={status:202,headers:{'X-Request-ID':job}};
+for(const [failure,serve] of [
+  ['malformed JSON',()=>new Response(privateDetail,accepted)],
+  ['truncated JSON',()=>new Response(JSON.stringify({request_id:privateDetail,status:'IN_QUEUE'}).slice(0,-1),accepted)],
+  ['unreadable body',()=>new Response(new ReadableStream({start(controller){controller.error(new Error(privateDetail));}}),accepted)],
+  ['missing job ID',()=>Response.json({status:'IN_QUEUE',request_id:'upstream-id',error:privateDetail},accepted)],
+  ['invalid receipt',()=>Response.json({id:key,status:'IN_QUEUE',request_id:'upstream-id',error:privateDetail},accepted)],
+  ['invalid job status',()=>Response.json({id:job,status:privateDetail},accepted)],
+] as const){
+  test(`Fal 202 with ${failure} retains the safe header and warns against resubmission`,async t=>{
+    const h=harness(t,serve);
     await h.run(queue);
-    assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/fal/run`]]);
-    assert.deepEqual(h.files(),[]);
-    const notice=h.notices[0];
-    assert.notEqual(notice.type,'info');
-    assert.ok(notice.message.includes(job));
-    assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
-    assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
-    assert.doesNotMatch(JSON.stringify(h.notices),/upstream-id|fixture-effective|private-prompt|https:|saved/i);
+    h.assertUncertainSubmission();
   });
+}
 
+test('Fal 202 with a stalled body retains the safe header across the request deadline',{timeout:1000},async t=>{
+  let cancelled=false;
+  const h=harness(t,()=>new Response(new ReadableStream({
+    start(controller){controller.enqueue(Buffer.from(`{"request_id":"${privateDetail}`));},
+    cancel(){cancelled=true;},
+  }),accepted),undefined,{timeoutMs:30});
+  await h.run(queue);
+  h.assertUncertainSubmission();
+  assert.ok(cancelled);
+});
+
+const uncertainStatuses=[400,500,501,502,503,504,599];
+for(const status of uncertainStatuses){
+  test(`an uncertain Fal submission preserves the local ${status} receipt and warns against resubmission`,async t=>{
+    const h=harness(t,()=>Response.json({error:{message:privateDetail}},{status,headers:{'X-Request-ID':job}}));
+    await h.run(queue);
+    h.assertUncertainSubmission();
+  });
+}
+
+for(const status of [202,...uncertainStatuses]){
   test(`uncertain Fal ${status} errors never echo invalid, secret or prompt-matching request IDs`,async t=>{
     for(const [id,credential,input] of [
       ['../invalid-job',key,prompt],
@@ -323,6 +433,19 @@ test('existing video outputs prevent a paid generation request',async t=>{
   await h.run(generate);
   assert.deepEqual(h.requests,[]);
   assert.equal(h.clip().toString(),'keep');
+  assert.match(h.notices[0].message,/exists|unused|new filename/i);
+});
+
+test('a destination created during confirmation prevents a paid generation request',async t=>{
+  const h=paidCommand(t,generate);
+  h.ctx.ui.confirm=async()=>{
+    writeFileSync(join(h.cwd,'clip.mp4'),'keep');
+    return true;
+  };
+  await h.run(generate);
+  assert.deepEqual(h.requests,[]);
+  assert.equal(h.clip().toString(),'keep');
+  assert.deepEqual(h.files(),['clip.mp4']);
   assert.match(h.notices[0].message,/exists|unused|new filename/i);
 });
 

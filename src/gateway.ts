@@ -1,4 +1,5 @@
 import type { Config } from './catalog.ts';
+import { validCredential } from './redaction.ts';
 export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'meStatus' | 'meUsage';
 type RequestEndpoint = 'search' | 'video' | 'falSubmit' | 'falStatus';
 export type GatewayErrorCode = 'config' | 'cancelled' | 'timeout' | 'network' | 'http' | 'too-large' | 'too-deep' | 'invalid-json' | 'invalid-shape';
@@ -7,13 +8,17 @@ export class GatewayError extends Error {
   readonly status?: number;
   constructor(message: string, code: GatewayErrorCode, status?: number) {super(message); this.name='GatewayError';this.code=code;this.status=status;}
 }
-/** Fal can charge a failed submission. Keep only its local randomUUID, out of serialized errors. */
+/** The native Fal gateway assigns local randomUUIDs, not upstream request IDs. */
+export function localFalId(value:unknown,key:string,input:string):string|undefined {
+  if(typeof value==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value) &&
+    !value.includes(key) && !key.includes(value) && !input.includes(value) && !(input.length>=8 && value.includes(input)))return value;
+}
+/** A failed submission may be billable. Keep the recovery ID out of serialized errors. */
 export class FalSubmissionError extends GatewayError {
   readonly #jobId?:string;
-  constructor(status:number,id:string|null,key:string,body:string){
-    super(`OmniRoute Fal submission outcome unknown (HTTP ${status})`,'http',status);
-    if(id && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) &&
-      !id.includes(key.trim()) && !key.includes(id) && !body.includes(id))this.#jobId=id;
+  constructor(code:GatewayErrorCode,status?:number,id?:string){
+    super(`OmniRoute Fal submission outcome unknown${status?` (HTTP ${status})`:''}`,code,status);
+    this.#jobId=id;
   }
   get jobId(){return this.#jobId;}
 }
@@ -76,7 +81,7 @@ export async function getGatewayJson(config:Config, endpoint:GatewayEndpoint, ke
 
 /** Dispatch one request. Never retry a submission that may already have incurred a charge. */
 export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:string,fetchImpl:typeof fetch,
-  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string}):Promise<{payload:unknown;headers:Headers}> {
+  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string}):Promise<{payload:unknown;headers:Headers;falJobId?:string}> {
   const {base,path}=gatewayBase(config);
   const {jobId,signal,timeoutMs=config.timeoutMs,body}=options;
   if(endpoint==='search')base.pathname=path+'/search';
@@ -109,12 +114,13 @@ function encodeBody(value:unknown,maxBytes:number):string {
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
   options:{method:'GET'|'POST';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
-  if(!key || key==='OMNIROUTE_API_KEY' || /[\r\n]/.test(key)) throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
+  const credential=validCredential(key);
+  if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
   if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
   if(budget && (budget.deadline.aborted || performance.now()>=budget.expiresAt))throw timeoutError();
   if(!Number.isFinite(timeoutMs) || timeoutMs<=0 || timeoutMs>2147483647)throw new GatewayError('Invalid OmniRoute timeout','config');
   const expiresAt=budget?.expiresAt??performance.now()+timeoutMs;
-  const headers:Record<string,string>={Authorization:`Bearer ${key}`,Accept:'application/json'};
+  const headers:Record<string,string>={Authorization:`Bearer ${credential}`,Accept:'application/json'};
   const body=method==='POST'?encodeBody(options.body,maxBytes):undefined;
   if(body!==undefined){
     headers['Content-Type']='application/json';
@@ -130,17 +136,19 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   signal?.addEventListener('abort',abort,{once:true});
   budget?.deadline.addEventListener('abort',expire,{once:true});
   const timer=budget?undefined:setTimeout(expire,Math.ceil(remaining));
+  // The deadline can win the race while reading an accepted submission's body.
+  let falStatus:number|undefined,falJobId:string|undefined;
   const work=async()=>{
     let response:Response;
     try {response=await fetchImpl(url,{method,redirect:'error',headers,body,signal:controller.signal});}
     catch{throw new GatewayError('OmniRoute request failed (network, redirect, or timeout)','network');}
+    if(options.falSubmit && body){
+      falStatus=response.status;
+      falJobId=localFalId(response.headers.get('X-Request-ID'),credential,body);
+    }
     const cancel=()=>{void response.body?.cancel().catch(()=>{});};
     if(!response.ok){
       cancel();
-      // Fal may also report malformed upstream JSON as HTTP 400 after dispatch.
-      if(options.falSubmit && body && [400,502,503,504].includes(response.status)){
-        throw new FalSubmissionError(response.status,response.headers.get('X-Request-ID'),key,body);
-      }
       throw new GatewayError(`OmniRoute request failed (HTTP ${response.status})`,'http',response.status);
     }
     if(controller.signal.aborted){cancel();throw new GatewayError('OmniRoute request failed (timeout or cancelled)','timeout');}
@@ -169,10 +177,17 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     // Parsing and immediately settled reads can delay the deadline callback.
     if(performance.now()>=expiresAt)throw timeoutError();
     if(budget)budget.remainingBytes-=total;
-    return {payload,headers:response.headers};
+    return {payload,headers:response.headers,...(falJobId?{falJobId}:{})};
   };
   try{return await Promise.race([work(),interrupted]);}
-  finally{
+  catch(error){
+    // HTTP 400 can result from malformed upstream JSON after dispatch. A
+    // missing response or an unreadable success body is also inconclusive.
+    if(options.falSubmit && (falStatus===undefined || (falStatus>=200 && falStatus<300) || falStatus===400 || falStatus>=500)){
+      throw new FalSubmissionError(error instanceof GatewayError?error.code:'network',falStatus,falJobId);
+    }
+    throw error;
+  } finally{
     clearTimeout(timer);
     signal?.removeEventListener('abort',abort);
     budget?.deadline.removeEventListener('abort',expire);

@@ -16,14 +16,20 @@ function status(amount:UsageAmount):UsageLimit['status']{
 }
 type UsageLabeler=(value:unknown,fallback:string)=>string;
 type Report=UsageReport & {notes:string[]};
-function allowance(unit:UsageAmount['unit'],used:number|undefined,limit:number|undefined,exceeded:boolean,reason?:string):Pick<UsageLimit,'amount'|'status'|'notes'>{
+function allowance(unit:UsageAmount['unit'],used:number|undefined,limit:number|undefined,exceeded:unknown,reason?:string):Pick<UsageLimit,'amount'|'status'|'notes'>{
  const amount:UsageAmount={unit,...(used!==undefined?{used}:{}),...(limit!==undefined?{limit}:{})};
+ // Status rounds USD to six decimals and sliding counters to two. An explicit
+ // non-block at equality leaves headroom unknown, not zero. A directional
+ // token limit of zero, unlike a tiny USD cap, is an actual zero allowance.
+ if(exceeded===false && limit!==undefined && used===limit && (limit>0 || unit==='usd')){
+  return {amount,status:'unknown',notes:['Gateway reports this limit is not exceeded; rounded counters cannot determine remaining allowance.']};
+ }
  if(used!==undefined && limit!==undefined && limit>0){
   amount.usedFraction=usedFraction(used,limit);amount.remaining=Math.max(0,limit-used);amount.remainingFraction=amount.remaining/limit;
  }
  // OMP computes headroom from the fraction, not just status. A pricing block can
  // exhaust the window even when the known, priced portion is well below its cap.
- if(exceeded && amount.usedFraction!==1){
+ if(exceeded===true && amount.usedFraction!==1){
   amount.usedFraction=1;amount.remainingFraction=0;
   if(limit!==undefined)amount.remaining=0;
   return {amount,status:'exhausted',notes:[`Gateway marked this limit exceeded${reason?` (${reason})`:''}; raw usage is retained but no allowance is available.`]};
@@ -33,12 +39,13 @@ function allowance(unit:UsageAmount['unit'],used:number|undefined,limit:number|u
 function mapPersonal(report:Report,personal:Record<string,unknown>):void{
  for(const [key,period] of [['daily','daily'],['weekly','weekly'],['fiveHour','five-hour']] as const){
   const used=numeric(personal[key+'SpentUsd']),limit=numeric(personal[key+'LimitUsd']),resetsAt=reset(personal[key+'ResetAtIso']);
-  const exceeded=personal[key+'Exceeded']===true;
-  if(used===undefined && limit===undefined && !exceeded)continue;
+  const exceeded=personal[key+'Exceeded'];
+  if(used===undefined && limit===undefined && exceeded!==true)continue;
   // The gateway skips measuring a disabled five-hour window and returns a synthetic zero.
-  if(key==='fiveHour' && personal.fiveHourLimitUsd===null && used===0 && !exceeded)continue;
+  if(key==='fiveHour' && personal.fiveHourLimitUsd===null && used===0 && exceeded!==true)continue;
   const reason=personal[key+'PricingFailure']===true?'pricing failure':personal[key+'HasUnpricedUsage']===true?'unpriced usage':undefined;
-  report.limits.push({id:`personal:${period}`,label:`Personal ${period}`,scope:{provider:PROVIDER,windowId:period,shared:true},
+  // Only self-service can confirm the enforcement window for provider-based weekly resets.
+  report.limits.push({id:`personal:${period}`,label:`Personal ${period}`,scope:{provider:PROVIDER,windowId:period,shared:key!=='weekly'},
    window:{id:period,label:period,...(resetsAt!==undefined?{resetsAt}:{})},...allowance('usd',used,limit,exceeded,reason)});
  }
 }
@@ -93,7 +100,7 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   const resetsAt=reset(cost?.resetAt),windowId=`status-${period??'cost'}`;
   const label=period?`${period[0].toUpperCase()}${period.slice(1)} spend`:'Spend';
   spend={id:`status:${period??'cost'}`,label,scope:{provider:PROVIDER,windowId,shared:true,tier:'metered'},
-   window:{id:windowId,label:period??'spend',...(resetsAt!==undefined?{resetsAt}:{})},...allowance('usd',usedUsd,limitUsd,cost?.exceeded===true)};
+   window:{id:windowId,label:period??'spend',...(resetsAt!==undefined?{resetsAt}:{})},...allowance('usd',usedUsd,limitUsd,cost?.exceeded)};
   report.limits.push(spend);
  }
  const seen=new Set<string>();
@@ -113,21 +120,26 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
    if(l.source==='usage_limit' && l.id===`usage_limit:${window}`)duplicate=report.limits.find(row=>row.id===`personal:${window}`);
   }
   if(duplicate){
-   const amount=duplicate.amount;
-   // Legacy weekly windows can be provider-specific. Self-service uses
-   // the policy enforcer's window; never carry a block across two weeks.
-   if(l.source==='usage_limit' && window==='weekly' && (duplicate.window?.resetsAt!==resetsAt ||
-    amount.used!==used || amount.limit!==limit || (l.exceeded===false && duplicate.status==='exhausted'))){
+   const amount=duplicate.amount,priorReset=duplicate.window?.resetsAt;
+   // Concurrent probes can straddle midnight. Daily resets are comparable;
+   // weekly ones may be provider-specific, so self-service takes precedence.
+   const rollover=l.source==='usage_limit' && window==='daily' && priorReset!==undefined && resetsAt!==undefined && priorReset!==resetsAt;
+   if(rollover && priorReset>resetsAt)continue;
+   const weekly=l.source==='usage_limit' && window==='weekly';
+   if(weekly)duplicate.scope.shared=true;
+   if(rollover || (weekly && (priorReset!==resetsAt || amount.used!==used || amount.limit!==limit ||
+    (l.exceeded===false && duplicate.status==='exhausted')))){
     duplicate.window={id:window,label:window,...(resetsAt!==undefined?{resetsAt}:{})};
     delete duplicate.notes;
-    // The configured cap is independent of the window. Status rounds USD to six decimals.
-    const cap=amount.limit!==undefined && Number(amount.limit.toFixed(6))===limit?amount.limit:limit;
-    Object.assign(duplicate,allowance(unit,used,cap,l.exceeded===true));
+    // Recover the configured weekly cap only when it rounds to the reported value.
+    const cap=weekly && amount.limit!==undefined && Number(amount.limit.toFixed(6))===limit?amount.limit:limit;
+    Object.assign(duplicate,allowance(unit,used,cap,l.exceeded));
     continue;
    }
    if(duplicate.window && duplicate.window.resetsAt===undefined && resetsAt!==undefined)duplicate.window.resetsAt=resetsAt;
    if(amount.used===undefined || amount.limit===undefined || (l.exceeded===true && duplicate.status!=='exhausted')){
-    const merged=allowance(unit,amount.used??used,amount.limit??limit,l.exceeded===true || duplicate.status==='exhausted');
+    const merged=allowance(unit,amount.used??used,amount.limit??limit,duplicate.status==='exhausted'?true:l.exceeded);
+    if(duplicate.status!=='exhausted')delete duplicate.notes;
     duplicate.amount=merged.amount;duplicate.status=merged.status;duplicate.notes??=merged.notes;
    }
    continue;
@@ -139,7 +151,7 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   if(value)parts.push(`[${value}]`);
   const id='status:'+opaqueId('quota','status',l.id),label=parts.join(' ');
   report.limits.push({id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id,shared:global,...(l.source==='budget'?{tier:'metered'}:{}),...(scope?.type==='model' && value?{modelId:value}:{})},
-   window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},...allowance(unit,used,limit,l.exceeded===true)});
+   window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},...allowance(unit,used,limit,l.exceeded)});
  }
  const parts:string[]=[];
  if(tokens)for(const [key,label] of [['inputTokens','input'],['outputTokens','output'],['cacheReadTokens','cache read'],['cacheCreationTokens','cache write'],['reasoningTokens','reasoning']] as const){const v=numeric(tokens[key]);if(v!==undefined)parts.push(`${label}: ${v}`);}
@@ -173,6 +185,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  const labelText:UsageLabeler=(value,fallback)=>safeLabel(typeof value==='string'?redactCredentials(value,secrets):value,fallback);
  const personal=asRecord(legacy.data?.personal);
  if(personal)mapPersonal(report,personal);
+ const weekly=report.limits.find(row=>row.id==='personal:weekly');
  const providers=legacy.data?.providers,provider=legacy.data?.provider;
  const accounts=self.data?.accountQuotas,account=self.data?.accountQuota;
  mapAccounts(readings,Array.isArray(providers)&&providers.length?providers:provider?[provider]:[],labelText,'usage');
@@ -187,6 +200,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  }
  const hasReadings=report.limits.length>personalCount;
  if(self.data)mergeSelfStatus(report,self.data,labelText);
+ if(weekly && !weekly.scope.shared)(weekly.notes??=[]).push('Weekly reset not confirmed by self-service; this provider-specific window may differ from key enforcement.');
  const usable=report.limits.length>0 || report.notes.length>0;
  if(legacy.error && !usable)throw new Error(self.error && self.error!==legacy.error?`${legacy.error}; ${self.error}`:legacy.error);
  if(legacy.error)report.notes.push(legacy.error);
@@ -206,12 +220,14 @@ function nativeReport(report:UsageReport):UsageReport{
   // An accounting rollover is not a quota reset. Even a global budget
   // only gates metered routes, never an eligible flat-rate subscription.
   const metered=row.scope.tier==='metered',uncapped=row.amount.limit===undefined && row.status!=='exhausted';
-  if(row.scope.shared && !metered && !uncapped)return true;
-  if(!scoped)notes.push('Informational only: these readings are not key-wide limits. See /omniroute-usage for details.');
+  // OMP infers a fraction from used / limit even if we omit usedFraction.
+  const uncertain=row.status==='unknown' && row.amount.used!==undefined && row.amount.limit!==undefined;
+  if(row.scope.shared && !metered && !uncapped && !uncertain)return true;
+  if(!scoped)notes.push('Informational only: these readings cannot determine key-wide headroom or resets. See /omniroute-usage for details.');
   scoped=true;
   // OMP deduplicates note text. Distinguish equal readings without exposing connection IDs.
   const kind=row.scope.accountId?`Account ${row.scope.accountId.slice(-12)}`:row.scope.modelId?'Model'
-   :metered?'Metered routes':row.scope.shared?'Uncapped':'Provider';
+   :metered?'Metered routes':!row.scope.shared?'Provider':uncapped?'Uncapped':'Key';
   const {used,limit,remaining,unit}=row.amount;
   const measurement=unit==='percent'?(used!==undefined?`${used}% used`:`${remaining}% remaining`)
    :`${used??'unknown'} / ${limit??'unknown'}${unit==='unknown'?'':` ${unit}`}`;
@@ -222,7 +238,7 @@ function nativeReport(report:UsageReport):UsageReport{
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- return {id:PROVIDER,cacheVersion:10,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:11,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

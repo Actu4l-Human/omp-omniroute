@@ -1,9 +1,9 @@
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,readConfig,type CatalogSkipReason,type Config} from './catalog.ts';
+import {PROVIDER,readConfig,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
 import {registerDiagnosticCommands} from './commands.ts';
 import {registerJudgments} from './judgments.ts';
 import {registerLifecycle,type Show} from './lifecycle.ts';
-import {redactCredentials} from './redaction.ts';
+import {redactCredentials,validCredential} from './redaction.ts';
 import {registerOmniRouteProvider} from './registration.ts';
 import {registerVideo} from './video.ts';
 
@@ -15,11 +15,68 @@ const skipDescriptions:Record<CatalogSkipReason,string>={
   invalid:'Invalid catalog row or model ID',duplicate:'Duplicate model ID',
   include:'Does not match OMNIROUTE_INCLUDE',exclude:'Matches OMNIROUTE_EXCLUDE',
   'unsupported-type':'Model type has no supported OMP transport','tools-required':'Tool calling is explicitly disabled while OMNIROUTE_REQUIRE_TOOLS is true',
-  'unsupported-input':'No supported text or image input modality',
+  'unsupported-input':'Text input is required for this route; image input alone is not enough',
 };
 
+async function trustedProcessEnv() {
+  // OMP and Bun merge dotenv per name. Use the host's launch-directory pin
+  // and the real env object so OMP can distinguish exports from Bun autoload.
+  let filtered:Record<string,string>;
+  try {
+    const [{filterChildShellEnv},{getDotenvProjectDir}]=await Promise.all([
+      import('@oh-my-pi/pi-utils/env'),import('@oh-my-pi/pi-utils/dotenv-pin'),
+    ]);
+    filtered=filterChildShellEnv(process.env,getDotenvProjectDir());
+  } catch {
+    throw new Error('Cannot verify the source of OmniRoute settings. Use an OMP host with project dotenv filtering (19.5.1 or later).');
+  }
+  // The registry resolves auth from the live environment, not our snapshot.
+  // Do not restore one half of a conflicting pair or register with the other.
+  if(filtered.OMNIROUTE_BASE_URL!==process.env.OMNIROUTE_BASE_URL || filtered.OMNIROUTE_API_KEY!==process.env.OMNIROUTE_API_KEY)
+    throw new Error('Project dotenv cannot supply OmniRoute credentials or the gateway URL. Set OMNIROUTE_BASE_URL and OMNIROUTE_API_KEY together in the launch environment or profile, remove project overrides, and restart OMP.');
+  return filtered;
+}
+
+// Bound both indentation and escaped text before pretty-printing. The raw
+// gateway row must not consume the space for mapped limits, prices or health.
+function displayMetadata({raw,...mapped}:ModelMetadata) {
+  let entries=256,characters=4096,omitted=false;
+  function project(value:unknown,depth:number):unknown {
+    if(typeof value==='string'){
+      // Omit whole strings, never a prefix of a potential credential echo.
+      if(value.length>1024 || value.length>characters){omitted=true;return '[omitted]';}
+      characters-=value.length;
+    }
+    if(value===null || typeof value!=='object')return value;
+    if(depth>=6){omitted=true;return '[omitted]';}
+    if(Array.isArray(value)){
+      const result:unknown[]=[];
+      for(const item of value){
+        if(!entries){omitted=true;break;}
+        entries--;
+        result.push(project(item,depth+1));
+      }
+      return result;
+    }
+    const row=value as Record<string,unknown>;
+    const result:Record<string,unknown>=Object.create(null);
+    for(const name in row){
+      if(!Object.hasOwn(row,name))continue;
+      if(!entries){omitted=true;break;}
+      entries--;
+      if(name.length>256 || name.length>characters){omitted=true;continue;}
+      characters-=name.length;
+      result[name]=project(row[name],depth+1);
+    }
+    return result;
+  }
+  const preview=project(raw,0);
+  return {...mapped,raw:preview,...(omitted?{rawMetadataOmitted:true}:{})};
+}
+
 /** Runtime dependencies are injectable for offline verification; no credentials are persisted. */
-export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|undefined>=process.env,fetchImpl:typeof fetch=fetch,adapter?:NonNullable<ProviderConfig['streamSimple']>):Promise<void> {
+export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,string|undefined>=process.env,fetchImpl:typeof fetch=fetch,adapter?:NonNullable<ProviderConfig['streamSimple']>):Promise<void> {
+  const env:{OMNIROUTE_API_KEY?:string}={};
   const show:Show=(ctx,data,type='info',effectiveKey)=>{
     // Match the exact display representation, including JSON escapes and
     // stripped DEL/C1 bytes. A resolved credential can differ from the env key.
@@ -31,8 +88,10 @@ export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|
   };
   let config:Config;
   try {
-    config=readConfig(env);
-    if(!env.OMNIROUTE_API_KEY || env.OMNIROUTE_API_KEY==='OMNIROUTE_API_KEY' || /[\r\n]/.test(env.OMNIROUTE_API_KEY))throw new Error('Set a valid OMNIROUTE_API_KEY before starting OMP');
+    const trusted=settings===process.env?await trustedProcessEnv():settings;
+    config=readConfig(trusted);
+    env.OMNIROUTE_API_KEY=validCredential(trusted.OMNIROUTE_API_KEY);
+    if(!env.OMNIROUTE_API_KEY)throw new Error('Set a valid OMNIROUTE_API_KEY before starting OMP');
   } catch(error) {
     const message=error instanceof Error?error.message:'Invalid OmniRoute configuration';
     pi.on('session_start',(_event,ctx)=>{show(ctx,`OmniRoute disabled: ${message}`,'warning');});
@@ -41,7 +100,7 @@ export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|
   }
   const provider=await registerOmniRouteProvider(pi,config,fetchImpl,env,adapter);
   if(config.judgments)await registerJudgments(pi,config,fetchImpl,env.OMNIROUTE_API_KEY);
-  if(config.video)await registerVideo(pi,config,fetchImpl);
+  if(config.video)await registerVideo(pi,config,fetchImpl,ctx=>provider.wireSessionId(ctx));
   const refresh=registerLifecycle(pi,provider,show);
   const modelHealth=registerDiagnosticCommands(pi,config,fetchImpl,env,show,report=>{
     provider.doctorChecks=report.checks.map(({id,status})=>({id,status}));
@@ -109,7 +168,7 @@ export async function installOmniRoute(pi:ExtensionAPI,env:Record<string,string|
       const details=catalog.metadata.get(id);const reasons=catalog.rejections.get(id);
       if(!details && !reasons){show(ctx,'No metadata for that ID in the last successful discovery. Use /omniroute-refresh, then pass the exact gateway model ID or omniroute/<gateway ID>.','warning');return;}
       await modelHealth(ctx,id,(health,key)=>{
-        show(ctx,{id,accepted:!!details,...details,health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
+        show(ctx,{id,accepted:!!details,...(details?displayMetadata(details):{}),health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
           ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute-refresh.'}:{})},details?'info':'warning',key);
       });
     }});

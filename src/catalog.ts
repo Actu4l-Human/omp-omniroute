@@ -27,6 +27,7 @@ export interface Config {
   imageCountBudget?: number;
 }
 export interface ModelMetadata {
+  kind: ModelKind;
   raw: Record<string, unknown>;
   appliedOverrides?: ModelOverride;
   tools: boolean | null;
@@ -51,6 +52,8 @@ export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' 
 export interface Catalog {
   models: OmniRouteModel[];
   metadata: Map<string, ModelMetadata>;
+  /** For shared audio IDs, metadata holds transcription and this map holds speech. */
+  speechTwins?: Map<string, ModelMetadata>;
   skipped: number;
   rejections: Map<string, CatalogSkipReason[]>;
   diagnostics: {
@@ -132,7 +135,7 @@ function price(pricing: Record<string, unknown>, perMillion: string, perToken: s
   const converted = fallback === undefined ? undefined : fallback * 1e6;
   return converted !== undefined && Number.isFinite(converted) ? converted : undefined;
 }
-function applyLongContext(cost: ModelCost, value: unknown): void {
+function applyLongContext(cost: ModelCost, value: unknown, flatRead: number | undefined, flatWrite: number | undefined): void {
   const tier = record(value);
   if (!tier) return;
   const {threshold, inclusive = false} = tier;
@@ -140,21 +143,22 @@ function applyLongContext(cost: ModelCost, value: unknown): void {
   // OMP replaces the full rate card at the boundary; OmniRoute only replaces specified legs.
   const input = tier.input === undefined ? cost.input : nonnegative(tier.input);
   const output = tier.output === undefined ? cost.output : nonnegative(tier.output);
-  const cacheRead = tier.cached === undefined ? cost.cacheRead : nonnegative(tier.cached);
-  const cacheWrite = tier.cache_creation === undefined ? cost.cacheWrite : nonnegative(tier.cache_creation);
+  // Only an explicit flat cache rate carries over; otherwise use the tier's input price.
+  const cacheRead = tier.cached === undefined ? flatRead ?? input : nonnegative(tier.cached);
+  const cacheWrite = tier.cache_creation === undefined ? flatWrite ?? input : nonnegative(tier.cache_creation);
   if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) return;
   cost.longContext = {inputThreshold:threshold, inputThresholdInclusive:inclusive, input, output, cacheRead, cacheWrite};
 }
 // Exact MP3-only routes from OmniRoute's audio registry, including the Qwen routing alias.
 const mp3OnlySpeech: Record<string,true> = {
-  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true,
+  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true, 'minimax/speech-2.8-hd':true,
   'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus':true, 'qct/qwen-audio-3.0-tts-plus':true,
   'deapi/Kokoro':true, 'deapi/Chatterbox':true,
   'deapi/Qwen3_TTS_12Hz_1_7B_CustomVoice':true, 'deapi/Qwen3_TTS_12Hz_1_7B_VoiceDesign':true,
 };
 function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
   if(override?.speech_formats)return override.speech_formats;
-  if(id==='ollama-local/phonon')return ['wav','pcm'];
+  if(id==='ollama-local/phonon'||/^(?:google|vertex)\/gemini-(?:2\.5-(?:flash|pro)-preview-tts|3\.1-flash-tts-preview|3\.8-flash(?:-lite)?-tts)$/.test(id))return ['wav','pcm'];
   if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
   const formats=row.speech_formats;
   if(!Array.isArray(formats))return undefined;
@@ -188,6 +192,19 @@ function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean 
   const match=/^(?:(?:(?:eu|us|global)\.)?anthropic\.)?claude-(\w+-\d+(?:[.-]\d{1,2})?)(?:-\d{8}|-fast)?$/i.exec(base);
   return !!match && Object.hasOwn(claudeEffortBases,match[1].toLowerCase().replace('.','-'));
 }
+// Generated V4 aliases inherit the base's tiers. Do not infer aliases from arbitrary suffixes.
+function fixedDeepSeekEffort(id:string,owner:string,original:Record<string,unknown>):boolean {
+  if(original.custom===true)return false;
+  const match=/^(ds|deepseek|opencode-go|opencode-zen)\/deepseek-v4-(pro|flash|flash-vision-exp)-(none|low|high|max)$/.exec(id);
+  if(!match)return false;
+  const [,prefix,base,effort]=match;
+  if(base==='flash-vision-exp' && prefix!=='opencode-go')return false;
+  if(prefix==='ds'||prefix==='deepseek'){
+    if(owner!=='deepseek' && owner!=='ds')return false;
+  }else if(owner!==prefix)return false;
+  const tiers=record(original.capabilities)?.effort_tiers;
+  return Array.isArray(tiers) && tiers.includes(effort);
+}
 function chatApi(row:Record<string,unknown>,override:ModelOverride|undefined,config:Config,nativeChat:boolean,directClaude:boolean,fixedEffort:boolean) {
   if(!nativeChat)return usesChatAdapter(config)?'omniroute-chat':'openai-completions';
   // Native Messages bypasses the translation that turns a fixed suffix into reasoning_effort.
@@ -212,6 +229,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   const include=config.include.map(compileGlob), exclude=config.exclude.map(compileGlob), variablePrice=config.variablePrice.map(compileGlob);
   const models: OmniRouteModel[] = [];
   const metadata = new Map<string, ModelMetadata>();
+  let speechTwins: Map<string, ModelMetadata> | undefined;
   const rejections = new Map<string, CatalogSkipReason[]>();
   const rawIds=new Set<string>();
   if(Object.keys(overrides).length)for(const candidate of envelope.data){const id=record(candidate)?.id;if(isModelId(id))rawIds.add(id);}
@@ -238,7 +256,6 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const original = record(candidate);
     const id = original?.id;
     if (!original || !isModelId(id)) { reject('invalid'); continue; }
-    if (metadata.has(id)) { reject('duplicate', id); continue; }
     if (include.length > 0 && !include.some(pattern => pattern.test(id))) { reject('include', id); continue; }
     if (exclude.some(pattern => pattern.test(id))) { reject('exclude', id); continue; }
     const {effective:row,applied}=applyOverridesToRow(original,overrides);
@@ -250,6 +267,11 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const kind: ModelKind | undefined = type === 'embedding' ? 'embedding' : type === 'image' ? 'image' : type === 'rerank' ? 'rerank'
       : type === 'audio' ? (subtype === 'speech' ? 'tts' : subtype === 'transcription' ? 'stt' : undefined)
       : type === 'chat' || type === 'text' || type === 'completion' ? 'chat' : undefined;
+    const existing = metadata.get(id);
+    if (existing && (speechTwins?.has(id) ||
+      !(existing.kind === 'tts' && kind === 'stt' || existing.kind === 'stt' && kind === 'tts'))) {
+      reject('duplicate', id); continue;
+    }
     if (!kind) { reject('unsupported-type', id); continue; }
     const specialty = kind === 'tts' || kind === 'stt' || kind === 'rerank';
     const caps = record(row.capabilities) ?? {};
@@ -258,7 +280,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const owner = typeof row.owned_by === 'string' ? row.owned_by.trim().toLowerCase() : '';
     const directClaude=kind==='chat' && ((row.owned_by==='claude' && /^(?:cc|claude)\/claude-[^/]+$/.test(id)) ||
       (row.owned_by==='anthropic' && /^anthropic\/claude-[^/]+$/.test(id)));
-    const fixedEffort=kind==='chat' && fixedClaudeEffort(id,owner,directClaude);
+    const fixedEffort=kind==='chat' && (fixedClaudeEffort(id,owner,directClaude) || fixedDeepSeekEffort(id,owner,original));
     const api=kind==='chat'?chatApi(row,applied,config,nativeChat,directClaude,fixedEffort):API_BY_KIND[kind];
     const tiers = Array.isArray(caps.effort_tiers) ? caps.effort_tiers : Array.isArray(row.effort_tiers) ? row.effort_tiers : [];
     const efforts = EFFORTS.filter(e => tiers.includes(e)) as Effort[];
@@ -292,9 +314,9 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       variable && applied?.pricingStatus!=='estimated' ? 'variable' : rates.input===undefined || rates.output===undefined ? 'unknown' : 'estimated';
     // Unknown and variable prices use numeric placeholders, not a claim that the route is free.
     const cost: ModelCost = pricingStatus === 'estimated'
-      ? {input:rates.input ?? 0, output:rates.output ?? 0, cacheRead:rates.cacheRead ?? 0, cacheWrite:rates.cacheWrite ?? 0}
+      ? {input:rates.input ?? 0, output:rates.output ?? 0, cacheRead:rates.cacheRead ?? rates.input ?? 0, cacheWrite:rates.cacheWrite ?? rates.input ?? 0}
       : {input:0, output:0, cacheRead:0, cacheWrite:0};
-    if (pricingStatus === 'estimated') applyLongContext(cost, pricing.long_context);
+    if (pricingStatus === 'estimated') applyLongContext(cost, pricing.long_context, rates.cacheRead, rates.cacheWrite);
     const defaultsUsed: string[] = [];
     // Token limits do not apply to speech, transcription or rerank rows: use placeholders without reporting fallbacks.
     const tracked = kind === 'chat' || kind === 'embedding' || kind === 'image' ? kind : undefined;
@@ -332,11 +354,16 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
         trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),
       ...(api==='openai-responses'?{preferWebsockets:false}:{}),
     });
-    metadata.set(id, {raw:structuredClone(original),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,
+    const details: ModelMetadata = {kind,raw:structuredClone(original),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,
       ...(tracked?{limits:{contextLength,maxInputTokens,maxOutputTokens,contextWindow,maxTokens}}:{}),
-      ...(creditMetered?{creditMetered:true}:{}),cost,missingPriceFields,defaultsUsed});
+      ...(creditMetered?{creditMetered:true}:{}),cost,missingPriceFields,defaultsUsed};
+    if (existing) {
+      speechTwins ??= new Map();
+      speechTwins.set(id, kind === 'tts' ? details : existing);
+    }
+    if (!existing || kind === 'stt') metadata.set(id, details);
   }
-  return {models, metadata, skipped, rejections, diagnostics};
+  return {models, metadata, ...(speechTwins ? {speechTwins} : {}), skipped, rejections, diagnostics};
 }
 export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string): Promise<{data: unknown[];lastGood?:true}> {
   try {

@@ -1,11 +1,13 @@
-import {afterAll,beforeAll,beforeEach,expect,test} from 'bun:test';
+import {afterAll,afterEach,beforeAll,beforeEach,expect,test} from 'bun:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthStorage,createNativeJudge,type FetchImpl} from '@oh-my-pi/pi-ai';
+import {AuthStorage,createNativeJudge,type FetchImpl,type Model} from '@oh-my-pi/pi-ai';
+import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {installOmniRoute} from '../src/extension.ts';
 
 const prefix='/proxy/v1/tenant/v1';
@@ -20,14 +22,27 @@ const providers=new Map<string,ProviderConfig>();
 const posts:{path:string;body:unknown}[]=[];
 const discoveryKeys=new Set<string>();
 let server:Bun.Server<undefined>,origin:string,root:string,auth:AuthStorage,registry:ModelRegistry;
-let status:'complete'|'partial'|'unavailable'|'outage'='complete';
+let status:'complete'|'partial'|'unavailable'|'outage'|'malformed'|'empty'='complete';
+let failedKey:string|undefined;
+interface JudgmentHost {
+  notices:{message:string;type:string}[];
+  start():Promise<void>;
+  command(name:string):Promise<void>;
+  shutdown():Promise<void>;
+}
+let restoreDirs:()=>void,host:JudgmentHost;
 const loopbackFetch:FetchImpl=async(input,init)=>{
   assert.equal(new URL(input instanceof Request?input.url:String(input)).origin,origin);
   return fetch(input,{...init,redirect:'error'});
 };
 
-beforeAll(async()=>{
-  root=await mkdtemp(join(tmpdir(),'omp-judgment-'));
+function isPredicateBatch(body:unknown):body is {questions:{name:string}[]}{
+  return !!body && typeof body==='object' && 'questions' in body && Array.isArray(body.questions)
+    && body.questions.every(question=>question?.type==='predicate' && typeof question.name==='string' && question.name.length>0
+      && typeof question.instructions==='string' && question.instructions.length>0);
+}
+
+beforeAll(()=>{
   server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async request=>{
     const {pathname:path,searchParams}=new URL(request.url);
     const key=request.headers.get('authorization');
@@ -37,8 +52,13 @@ beforeAll(async()=>{
     if(request.method==='GET' && path===`${prefix}/systemone/models` &&
       (key==='Bearer fixture-systemone' || key==='Bearer fixture-decisions')){
       discoveryKeys.add(key);
-      if(status==='outage'||status==='unavailable')return Response.json({object:'list',data:[],error:{message:'unavailable'}},
-        {status:status==='outage'?503:200,headers:{'X-OmniRoute-Catalog-Status':'unavailable'}});
+      const outage=status==='outage'||key===failedKey;
+      if(outage||status==='unavailable')return Response.json({object:'list',data:[],error:{message:'unavailable'}},
+        {status:outage?503:200,headers:{'X-OmniRoute-Catalog-Status':'unavailable'}});
+      if(status==='malformed')return Response.json({object:'list',data:[
+        null,{...first,id:'typesafe/bad\u001b'},{...second,id:'x'.repeat(513)},{id:4,api_format:'decisions'},
+      ]});
+      if(status==='empty')return Response.json({object:'list',data:[]});
       const after=searchParams.get('after');
       if(!after)return Response.json({object:'list',has_more:true,last_id:jev,data:[
         null,{id:4,api_format:'systemone'},{id:'typesafe/bad\u001b',api_format:'systemone'},
@@ -59,36 +79,77 @@ beforeAll(async()=>{
       return Response.json({model:jev,answers:{ready:{type:'noul',noul:0.875}},usage:{input_tokens:15,output_tokens:1,cost:0.003}});
     }
     if(request.method==='POST' && path===`${prefix}/decisions` && key==='Bearer fixture-decisions'){
-      posts.push({path,body:await request.json()});
-      return Response.json({model:luna,answers:[{name:'ready',type:'predicate',probability:0.625}],usage:{input_tokens:9,output_tokens:1}});
+      const body:unknown=await request.json();
+      posts.push({path,body});
+      if(!isPredicateBatch(body)||!body.questions.length||body.questions.length>400){
+        return Response.json({error:{message:'Expected 1 to 400 questions',code:'bad_request'}},{status:400});
+      }
+      const answers=body.questions.map(({name})=>({name,type:'predicate',probability:name==='check400'?0.25:0.625}));
+      return Response.json({model:luna,answers,usage:{input_tokens:9,output_tokens:answers.length}});
     }
     return new Response('Unexpected endpoint or credential',{status:401});
   }});
   origin=`http://127.0.0.1:${server.port}`;
-  auth=await AuthStorage.create(':memory:');
+});
+afterAll(()=>{server?.stop(true);});
+
+async function openRegistry(exclude='*/excluded'):Promise<JudgmentHost>{
   registry=new ModelRegistry(auth,join(root,'models.yml'),{
     ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
-  const handlers=new Map<string,unknown>(),commands=new Map<string,unknown>();
-  const pi={on:handlers.set.bind(handlers),registerCommand:commands.set.bind(commands),
+  const handlers=new Map<string,Function>(),commands=new Map<string,Function>();
+  const notices:JudgmentHost['notices']=[];
+  let selected:Model|undefined;
+  const ctx={modelRegistry:registry,models:{current:()=>selected},isIdle:()=>true,hasUI:false,
+    sessionManager:{getSessionId:()=>'fixture-session'},setInterval,clearTimer:clearInterval,
+    ui:{notify:(message:string,type:string)=>notices.push({message,type})}};
+  const pi={on:handlers.set.bind(handlers),
+    registerCommand:(name:string,command:{handler:Function})=>commands.set(name,command.handler),
+    setModel:async(model:Model)=>{selected=model;return true;},
     registerProvider(name:string,config:ProviderConfig){
-      assert.equal(config.apiKey,'OMNIROUTE_API_KEY');
-      providers.set(name,config);
-      registry.registerProvider(name,{...config,apiKey:keys.get(name)},root);
+      if(config.apiKey){
+        assert.equal(config.apiKey,'OMNIROUTE_API_KEY');
+        providers.set(name,config);
+      }
+      registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:keys.get(name)}:{})},root);
     }};
   await installOmniRoute(pi as unknown as ExtensionAPI,{
     OMNIROUTE_BASE_URL:origin+prefix,OMNIROUTE_API_KEY:'fixture-env',OMNIROUTE_JUDGMENTS:'true',
-    OMNIROUTE_INCLUDE:'typesafe/*,openai/*',OMNIROUTE_EXCLUDE:'*/excluded',OMNIROUTE_TIMEOUT_MS:'2000',
+    OMNIROUTE_INCLUDE:'typesafe/*,openai/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
   },loopbackFetch as typeof fetch);
+  return {
+    notices,
+    start:async()=>{
+      selected=registry.find('omniroute',luna);
+      await handlers.get('session_start')!({type:'session_start'},ctx);
+    },
+    command:async(name:string)=>{
+      notices.length=0;
+      await commands.get(name)!('',ctx);
+    },
+    shutdown:async()=>{await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);},
+  };
+}
+
+beforeEach(async()=>{
+  posts.length=0;status='complete';failedKey=undefined;
+  root=await mkdtemp(join(tmpdir(),'omp-judgment-'));
+  restoreDirs=__saveDirsForTests();
+  setAgentDir(root);
+  auth=await AuthStorage.create(':memory:');
+  host=await openRegistry();
   await registry.refreshRuntimeProviders('online');
+  discoveryKeys.clear();
 },10000);
 
-beforeEach(()=>{posts.length=0;});
-
-afterAll(async()=>{
-  server?.stop(true);registry?.clearSourceRegistrations(root);auth?.close();
-  if(root)await rm(root,{recursive:true,force:true});
+afterEach(async()=>{
+  try {await host?.shutdown();}
+  finally {
+    registry?.clearSourceRegistrations(root);providers.clear();auth?.close();
+    closeModelCache();restoreDirs();
+    await rm(root,{recursive:true,force:true});
+  }
 });
 
 test('the authorized decision catalog isolates wire formats, filters IDs and does not inherit chat pricing or headers',async()=>{
@@ -158,6 +219,79 @@ test('native Decisions encodes raw array state as JSON input',async()=>{
     model:luna,input:'["unit","integration"]',questions:[{name:'ready',type:'predicate',instructions:'Ready?'}],
   }}]);
 });
+
+test('native Decisions splits 401 questions within the gateway cap and merges every answer and token count',async()=>{
+  const names=Array.from({length:401},(_,i)=>`check${i}`);
+  const questions=Object.fromEntries(names.map(name=>[name,{type:'noul' as const,instructions:`Did ${name} pass?`}]));
+  const result=await nativeJudge(decisions,luna).judge({state:'Test run',questions},{signal:AbortSignal.timeout(3000)});
+  expect(posts).toHaveLength(2);
+  const sent=posts.flatMap(({path,body})=>{
+    expect(path).toBe(`${prefix}/decisions`);
+    expect(body).toMatchObject({model:luna,input:'Test run'});
+    assert.ok(isPredicateBatch(body));
+    expect(body.questions.length).toBeLessThanOrEqual(400);
+    return body.questions.map(question=>question.name);
+  });
+  expect(sent.sort()).toEqual([...names].sort());
+  expect(result.answers).toEqual(Object.fromEntries(names.map((name,i)=>[name,{type:'noul',noul:i===400?0.25:0.625}])));
+  expect(result.usage).toMatchObject({input:18,output:401,totalTokens:419});
+});
+
+test('startup and manual refresh reapply exclusions to both freshly cached judge providers',async()=>{
+  await host.shutdown();
+  registry.clearSourceRegistrations(root);
+  closeModelCache();
+  host=await openRegistry(`*/excluded,${jev}`);
+  await registry.refreshRuntimeProviders('offline');
+  expect(discoveryKeys.size).toBe(0);
+  expect(registry.find(systemone,jev)?.kind).toBe('judge');
+  expect(registry.find(decisions,luna)?.kind).toBe('judge');
+
+  for(const refresh of [host.start,()=>host.command('omniroute-refresh')]){
+    discoveryKeys.clear();
+    await refresh();
+    expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
+    expect(registry.find(systemone,jev)).toBeUndefined();
+    expect(registry.getProviderModels(decisions).map(row=>row.id)).toEqual([luna]);
+  }
+  const result=await nativeJudge(decisions,luna).judge({state:'Test run',questions:{ready:{type:'noul',instructions:'Ready?'}}},
+    {signal:AbortSignal.timeout(3000)});
+  expect(result.answers.ready).toEqual({type:'noul',noul:0.625});
+},10000);
+
+test('a failed Decisions refresh warns separately while System One updates and chat remains ready',async()=>{
+  failedKey='Bearer fixture-decisions';
+  status='empty';
+  await host.start();
+  expect(host.notices.some(({message,type})=>type==='warning' && /decisions/i.test(message))).toBe(true);
+  expect(registry.getProviderModels(systemone)).toEqual([]);
+  expect(registry.find(decisions,luna)?.kind).toBe('judge');
+  for(const command of ['omniroute-refresh','omniroute-status']){
+    await host.command(command);
+    const summary=host.notices.map(({message})=>message).join('\n');
+    expect(summary).toMatch(/Catalog freshness: fresh/i);
+    expect(summary).toMatch(/Chat interception: ready/i);
+    expect(host.notices.some(({message,type})=>type==='warning' && /decisions/i.test(message))).toBe(true);
+    expect(registry.find('omniroute',luna)?.kind).toBe('chat');
+    expect(registry.find(decisions,luna)?.kind).toBe('judge');
+  }
+  failedKey=undefined;status='complete';
+  await host.command('omniroute-refresh');
+  expect(host.notices.at(-1)?.type).toBe('info');
+  expect(registry.find(systemone,jev)?.kind).toBe('judge');
+},10000);
+
+test('a malformed nonempty judge snapshot retains both rosters but a genuine empty one removes them',async()=>{
+  status='malformed';
+  await registry.refreshRuntimeProviders('online');
+  expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
+  expect(registry.getProviderModels(systemone).map(row=>row.id)).toEqual([jev]);
+  expect(registry.getProviderModels(decisions).map(row=>row.id)).toEqual([luna]);
+  status='empty';
+  await registry.refreshRuntimeProviders('online');
+  expect(registry.getProviderModels(systemone)).toEqual([]);
+  expect(registry.getProviderModels(decisions)).toEqual([]);
+},10000);
 
 test('an unavailable or partially refreshed decision catalog leaves both last-good rosters in OMP',async()=>{
   try {

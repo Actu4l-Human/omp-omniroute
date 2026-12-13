@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
+import type {DoctorReport} from '../src/doctor.ts';
 import {installOmniRoute} from '../src/extension.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
 import {buildRequestHeaders} from '../src/telemetry.ts';
@@ -29,7 +33,7 @@ function commandHost(serve:(url:URL)=>Response,resolve:(provider:string,id?:stri
     registerProvider:(_name:string,value:ProviderConfig)=>{provider=value;}} as unknown as ExtensionAPI;
   const requests:{url:URL;authorization:string|null}[]=[];
   const notices:{message:string;type:string}[]=[];
-  const ctx={sessionManager:{getSessionId:()=>session},modelRegistry:{getApiKeyForProvider:resolve},
+  const ctx={sessionManager:{getSessionId:()=>session},modelRegistry:{getApiKeyForProvider:resolve},models:{current:()=>undefined},
     ui:{notify:(message:string,type:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   const fetchImpl:typeof fetch=async(input,init)=>{
     const url=new URL(String(input));
@@ -38,7 +42,7 @@ function commandHost(serve:(url:URL)=>Response,resolve:(provider:string,id?:stri
   };
   const command=(name:string)=>commands.get(`omniroute-${name}`)!;
   const run=(name:string,args='')=>command(name).handler(args,ctx);
-  const install=(environment=env)=>installOmniRoute(pi,environment,fetchImpl,noInference);
+  const install=(environment:Record<string,string|undefined>=env)=>installOmniRoute(pi,environment,fetchImpl,noInference);
   const discover=(key=effectiveKey)=>provider.fetchDynamicModels!(key);
   return {pi,ctx,fetchImpl,command,run,requests,notices,install,discover};
 }
@@ -237,6 +241,49 @@ test('doctor records the actual completed report before notifying; model health 
   assert.equal(h.requests.at(-1)!.url.pathname,'/v1/models/health');
   assert.equal(h.requests.at(-1)!.authorization,'Bearer fixture-effective');
   assert.equal(h.events.length,2);
+});
+
+test('doctor without a session key rechecks local overrides and replaces successful permissions without any requests',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'omp-doctor-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'private-overrides.json');
+  let key:string|undefined=effectiveKey;
+  const h=commandHost(url=>{
+    switch(url.pathname){
+      case '/v1/models':return Response.json({data:[{id:'m'}]});
+      case '/v1/models/health':return Response.json({data:[{id:'m',state:'ok'}]});
+      case '/v1/me/sessions':return Response.json({sessions:[],total:0,limit:20,offset:0});
+      case '/v1/me/usage':return Response.json({range:'1d',summary:{requests:1}});
+      case '/api/usage/om-usage':return Response.json({allowed:true,personal:{dailySpentUsd:1}});
+      case '/v1/me/status':return Response.json({usage:{tokens:{totalTokens:1}}});
+      default:return new Response(null,{status:404});
+    }
+  },async()=>key);
+  await h.install({...env,OMNIROUTE_OVERRIDES_FILE:file});
+  for(const missing of [undefined,'N/A']){
+    key=effectiveKey;
+    await writeFile(file,'{"m":{}}');
+    await h.run('doctor');
+    await h.run('status');
+    const before=h.notices.at(-1)!.message;
+    for(const id of ['authentication','usage','self-status','sessions','self-usage'])assert.ok(before.includes(`${id}: ok`),before);
+
+    key=missing;
+    if(missing===undefined)await writeFile(file,'{broken');
+    const requestCount=h.requests.length;
+    await h.run('doctor');
+    const notice=h.notices.at(-1)!;
+    await h.run('status');
+    const after=h.notices.at(-1)!.message;
+    assert.equal(h.requests.length,requestCount);
+    assert.doesNotMatch(after,/(?:authentication|usage|self-status|sessions|self-usage): ok/i);
+    assert.match(after,/authentication: error/i);
+    assert.doesNotMatch(notice.message+after,/private-overrides|fixture-effective|fixture-environment/);
+    const report:DoctorReport=JSON.parse(notice.message);
+    assert.equal(report.checks.find(c=>c.id==='authentication')?.status,'error');
+    assert.equal(report.checks.find(c=>c.id==='overrides-file')?.status,missing===undefined?'error':'ok');
+    assert.ok(!report.checks.some(c=>c.id==='overrides-match'));
+  }
 });
 
 test('a session switch while doctor is running cannot record or display the old report in the next session',async()=>{

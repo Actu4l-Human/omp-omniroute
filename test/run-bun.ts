@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { constants, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export async function testEnvironment(root:string,source:NodeJS.ProcessEnv=process.env):Promise<Record<string,string>>{
   const env:Record<string,string>={};
@@ -15,6 +15,11 @@ export async function testEnvironment(root:string,source:NodeJS.ProcessEnv=proce
   return {...env,HOME:root,USERPROFILE:root,PI_CODING_AGENT_DIR:join(root,'agent'),
     TMPDIR:temp,TEMP:temp,TMP:temp,XDG_CACHE_HOME:cache,XDG_CONFIG_HOME:config,XDG_DATA_HOME:data,
     LOCALAPPDATA:cache,APPDATA:config,BUN_INSTALL_CACHE_DIR:join(cache,'bun'),
+    // Isolate OMP's built-in registry transport in the test runtime.
+    PI_TEST_RUNTIME:'1',NODE_ENV:'test',
+    // Bun builds can inline NODE_ENV. Pin OMP 19.5.1's catalog/src/wire/codex.ts
+    // CODEX_CLIENT_VERSION explicitly to disable the separate npm version refresh.
+    PI_AI_CODEX_CLIENT_VERSION:'0.172.0',
     DO_NOT_TRACK:'1',BUN_RUNTIME_TRANSPILER_CACHE_PATH:'0',CI:'1',NO_COLOR:'1',TERM:'dumb'};
 }
 
@@ -68,4 +73,4 @@ async function main(){
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 }
 
-if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href)await main();
+if(import.meta.main)await main();

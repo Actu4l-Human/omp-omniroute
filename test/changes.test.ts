@@ -30,6 +30,15 @@ test('tier rates, threshold, boundary and tier removal are rate changes',()=>{
   assert.deepEqual(diffCatalog(before,priced())?.changed[0]?.categories,['rates']);
   assert.equal(diffCatalog(before,priced({...tier,inclusive:false,output:2})),undefined);
 });
+test('cache price changes distinguish identical effective rates from newly confirmed flat prices',()=>{
+  const priced=(flat:object,tier:object)=>catalog([row('a',{pricing:{
+    input:2,output:8,...flat,long_context:{threshold:200000,input:4,...tier},
+  }})]);
+  const inferred=priced({},{});
+  assert.equal(diffCatalog(inferred,priced({},{cached:4,cache_creation:4})),undefined);
+  assert.deepEqual(diffCatalog(inferred,priced({},{cached:0}))?.changed[0]?.categories,['rates']);
+  assert.deepEqual(diffCatalog(inferred,priced({cached:2,cache_creation:2},{cached:4,cache_creation:4}))?.changed[0]?.categories,['rates']);
+});
 test('credit metering is distinct from unknown pricing but ignores changes to unusable token rates',()=>{
   const unknown=catalog([row('a',{pricing:{}})]);
   const credit=catalog([row('a',{owned_by:'kr',pricing:{}})]);
@@ -40,7 +49,10 @@ test('credit metering is distinct from unknown pricing but ignores changes to un
 });
 test('ignores ordering of semantic sets and reports meaningful capability changes',()=>{
   const a=catalog([row('a',{capabilities:{reasoning:true,effort_tiers:['low','high']}})]);
-  const b=structuredClone(a); b.models[0].thinking!.efforts!.reverse();
+  const b=structuredClone(a);
+  const {thinking}=b.models[0];
+  assert.ok(thinking);
+  thinking.efforts=[...thinking.efforts].reverse();
   assert.equal(diffCatalog(a,b),undefined);
   b.metadata.get('a')!.tools=false;
   assert.deepEqual(diffCatalog(a,b)?.changed[0]?.categories,['capabilities']);
@@ -65,6 +77,17 @@ test('a speech-format restriction is a capability change independent of order',(
   const before=speech(['pcm','wav']);
   assert.equal(diffCatalog(before,speech(['wav','pcm'])),undefined);
   assert.deepEqual(diffCatalog(before,speech(['wav']))?.changed[0]?.categories,['capabilities']);
+});
+test('audio twins diff independently of row order and identify the added or removed listing',()=>{
+  const id='vendor/duplex';
+  const speech=row(id,{name:'Voice',type:'audio',subtype:'speech',speech_formats:['wav']});
+  const transcription=row(id,{name:'Transcript',type:'audio',subtype:'transcription',pricing:{input:3,output:4,cached:0}});
+  const both=catalog([speech,transcription]);
+  assert.equal(diffCatalog(both,catalog([transcription,speech])),undefined);
+  assert.deepEqual(diffCatalog(catalog([transcription]),both),{added:[{id,name:'Voice'}],removed:[],changed:[]});
+  assert.deepEqual(diffCatalog(both,catalog([speech])),{added:[],removed:[{id,name:'Transcript'}],changed:[]});
+  const next=catalog([transcription,{...speech,speech_formats:['pcm']}]);
+  assert.deepEqual(diffCatalog(both,next),{added:[],removed:[],changed:[{id,name:'Voice',categories:['capabilities']}]});
 });
 test('local transport controls do not read as catalog changes',()=>{
   const rows=[row('a')];

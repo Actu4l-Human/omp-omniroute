@@ -5,9 +5,9 @@ const response=(data:unknown)=> (async()=>Response.json(data)) as typeof fetch;
 function endpoints(legacy:()=>Response,self:()=>Response):typeof fetch{
  return (async(url:unknown)=>String(url).endsWith('/v1/me/status')?self():legacy()) as typeof fetch;
 }
-async function usageReport(native:boolean,key:string,payload:unknown,self:unknown={}){
- const fetchImpl=endpoints(()=>Response.json(payload),()=>Response.json(self));
- const report=native?await createUsageProvider(config,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(config,key,fetchImpl);
+async function usageReport(native:boolean,key:string,payload:unknown,self:unknown={},envKey?:string){
+ const fetchImpl=endpoints(()=>Response.json(payload),()=>self instanceof Response?self:Response.json(self));
+ const report=native?await createUsageProvider(config,fetchImpl,envKey).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(config,key,fetchImpl,undefined,envKey);
  assert.ok(report);return report;
 }
 test('personal daily and weekly USD usage maps without fabricating absent fields',async()=>{
@@ -131,6 +131,54 @@ test('cancelling a probe never returns a partial report or discloses the abort r
  });
  await assert.rejects(fetchUsageSnapshot(config,'secret',fetchImpl,controller.signal),{code:'cancelled',message:/cancelled$/});
 });
+for(const newer of ['legacy','self']){
+ test(`daily rollover keeps the entire later ${newer} window in both reports`,async()=>{
+  const yesterday='2026-12-08T03:00:00Z',today='2026-12-09T03:00:00Z',tomorrow='2026-12-10T03:00:00Z';
+  for(const blocked of [false,true]){
+   const previous={periodStartAt:yesterday,resetAt:today,used:blocked?1:6,limit:6,exceeded:!blocked};
+   const current={periodStartAt:today,resetAt:tomorrow,used:blocked?5.25:0,limit:5,exceeded:blocked};
+   const [legacy,self]=newer==='legacy'?[current,previous]:[previous,current];
+   const personal={dailyWindowStartIso:legacy.periodStartAt,dailyResetAtIso:legacy.resetAt,
+    dailySpentUsd:legacy.used,dailyLimitUsd:legacy.limit,dailyExceeded:legacy.exceeded};
+   const daily={id:'usage_limit:daily',source:'usage_limit',metric:'usd',window:'daily',scope:{type:'global',value:null},...self};
+   for(const native of [false,true]){
+    const report=await usageReport(native,'secret',{allowed:true,personal},{limits:[daily]});
+    assert.deepEqual(report.limits.map(l=>[l.id,l.window?.resetsAt,l.status]),[
+     ['personal:daily',Date.parse(tomorrow),blocked?'exhausted':'ok'],
+    ]);
+    assert.deepEqual(report.limits[0].amount,blocked
+     ?{unit:'usd',used:5.25,limit:5,usedFraction:1,remaining:0,remainingFraction:0}
+     :{unit:'usd',used:0,limit:5,usedFraction:0,remaining:5,remainingFraction:1});
+   }
+  }
+ });
+}
+for(const access of ['denied','omitted']){
+ test(`legacy weekly measurement stays informational when self-service weekly is ${access}`,async()=>{
+  const dailyReset='2026-12-10T03:00:00Z',weeklyReset='2026-12-11T12:00:00Z';
+  const legacy={allowed:true,personal:{
+   dailySpentUsd:2,dailyLimitUsd:8,dailyResetAtIso:dailyReset,dailyExceeded:false,
+   weeklyWindowStartIso:'2026-12-04T12:00:00Z',weeklyResetAtIso:weeklyReset,weeklySpentUsd:9,weeklyLimitUsd:8,weeklyExceeded:true,
+  }};
+  const rpm={id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},
+   used:2,limit:10,exceeded:false,resetAt:'2026-12-09T12:01:00Z'};
+  const run=(native:boolean)=>usageReport(native,'secret',legacy,access==='denied'?new Response(null,{status:403}):{limits:[rpm]});
+  const full=await run(false);
+  const weekly=full.limits.find(l=>l.id==='personal:weekly');
+  assert.ok(weekly);assert.equal(weekly.window?.resetsAt,Date.parse(weeklyReset));
+  assert.deepEqual(weekly.amount,{unit:'usd',used:9,limit:8,usedFraction:1,remaining:0,remainingFraction:0});
+  if(access==='denied')assert.match(full.notes!.join(' '),/self:usage/);
+  const native=await run(true);
+  assert.deepEqual(native.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.limit,l.status,l.window?.resetsAt]),[
+   ['usd',2,8,'ok',Date.parse(dailyReset)],
+   ...(access==='denied'?[]:[['requests',2,10,'ok',Date.parse(rpm.resetAt)]]),
+  ]);
+  const notes=native.notes!.join(' ');
+  assert.match(notes,/weekly.*\b9\b.*\b8\b/i);
+  assert.match(notes,/unconfirmed|not confirmed|unverified|provider[- ]specific|may differ|not verified|not corroborated|uncorroborated/i);
+  assert.doesNotMatch(notes,/No usable usage/);
+ });
+}
 test('weekly spend, cap, block and reset come from the same enforcement window in both reports',async()=>{
  const resetAt='2026-12-14T00:00:00Z';
  const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},
@@ -170,6 +218,38 @@ test('six-decimal weekly status rounding does not exhaust a precise personal cap
   }
  }
 });
+for(const entry of [
+ {id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',periodStartAt:'2026-12-07T00:00:00Z',resetAt:'2026-12-14T00:00:00Z'},
+ {id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',periodStartAt:'2026-12-09T12:00:00Z',resetAt:'2026-12-09T12:01:00Z'},
+]){
+ const counter={...entry,scope:{type:'global',value:null},used:1,limit:1,remaining:0,utilization:1};
+ test(`rounded self-only ${entry.id} equality cannot block a key explicitly marked below its limit`,async()=>{
+  const self={limits:[{...counter,exceeded:false}]};
+  const full=await usageReport(false,'secret',{allowed:false},self);
+  assert.deepEqual(full.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.limit,l.window?.resetsAt]),[
+   [entry.metric,1,1,Date.parse(entry.resetAt)],
+  ]);
+  const row=full.limits[0];
+  assert.notEqual(row.status,'exhausted');
+  assert.equal(row.amount.usedFraction,undefined);assert.equal(row.amount.remainingFraction,undefined);
+  const native=await usageReport(true,'secret',{allowed:false},self);
+  // OMP also derives a binding fraction from raw used / limit when the fraction is omitted.
+  assert.deepEqual(native.limits,[]);
+  const notes=native.notes!.join(' ');
+  assert.match(notes,entry.metric==='usd'?/weekly.*\b1\b.*\b1\b.*usd/i:/minute.*\b1\b.*\b1\b.*requests/i);
+  assert.match(notes,/round|precision/i);assert.doesNotMatch(notes,/No usable usage/);
+ });
+ test(`self-only ${entry.id} equality still blocks with explicit exhaustion or no enforcement flag`,async()=>{
+  for(const limit of [{...counter,exceeded:true},counter]){
+   for(const native of [false,true]){
+    const report=await usageReport(native,'secret',{allowed:false},{limits:[limit]});
+    assert.deepEqual(report.limits.map(l=>[l.status,l.window?.resetsAt,l.amount]),[
+     ['exhausted',Date.parse(entry.resetAt),{unit:entry.metric,used:1,limit:1,usedFraction:1,remaining:0,remainingFraction:0}],
+    ]);
+   }
+  }
+ });
+}
 test('uncapped accounting rollovers are visible but cannot supply a native reset',async()=>{
  const resetAt='2027-01-01T00:00:00Z';
  const self={usage:{cost:{period:'monthly',currency:'USD',usedUsd:3.25,limitUsd:null,remainingUsd:null,resetAt}},limits:[]};
@@ -251,8 +331,12 @@ test('list-price totals disclose unpriced requests even when the known subtotal 
  }
 });
 test('duplicate personal spend preserves a gateway pricing block without leaking unpriced model names',async()=>{
- const report=await usageReport(true,'secret',{allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false,weeklySpentUsd:0,weeklyLimitUsd:12,weeklyExceeded:true,weeklyHasUnpricedUsage:true,weeklyUnpricedModels:['private-name'],unpricedUsagePolicy:'fail_closed'}},
-  {limits:[{id:'usage_limit:daily',source:'usage_limit',metric:'usd',window:'daily',used:1,limit:8,exceeded:true,scope:{type:'global',value:null}}]});
+ const resetAt='2026-12-14T00:00:00Z';
+ const report=await usageReport(true,'secret',{allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false,weeklySpentUsd:0,weeklyLimitUsd:12,weeklyResetAtIso:resetAt,weeklyExceeded:true,weeklyHasUnpricedUsage:true,weeklyUnpricedModels:['private-name'],unpricedUsagePolicy:'fail_closed'}},
+  {limits:[
+   {id:'usage_limit:daily',source:'usage_limit',metric:'usd',window:'daily',used:1,limit:8,exceeded:true,scope:{type:'global',value:null}},
+   {id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',used:0,limit:12,exceeded:true,scope:{type:'global',value:null},resetAt},
+  ]});
  assert.deepEqual(report.limits.map(l=>[l.id,l.status,l.amount.used,l.amount.usedFraction,l.amount.remaining]),[
   ['personal:daily','exhausted',1,1,0],['personal:weekly','exhausted',0,1,0],
  ]);
@@ -366,14 +450,14 @@ for(const native of [false,true]){
  const mode=native?'native':'direct';
  test(`${mode} usage normalizes credential echoes before redaction and truncation`,async()=>{
   const marker='sk-private-test-value',controlEcho='sk-\x1bprivate-test-value';
-  for(const key of [marker,controlEcho]){
+  for(const [key,envKey] of [[marker,undefined],['fixture-key',controlEcho]] as const){
    const report=await usageReport(native,key,{allowed:true,providers:[{
     provider:`provider-${controlEcho}`,connectionId:`account-${controlEcho}`,quotas:{
      [`window-${marker}`]:{usedPercentage:25},
      [`window-${controlEcho}`]:{usedPercentage:100},
      ['x'.repeat(115)+controlEcho]:{usedPercentage:30},
     },
-   },{provider:'x'.repeat(115)+controlEcho,connectionId:'x'.repeat(115)+controlEcho,quotas:{session:{usedPercentage:40}}}]});
+   },{provider:'x'.repeat(115)+controlEcho,connectionId:'x'.repeat(115)+controlEcho,quotas:{session:{usedPercentage:40}}}]},{},envKey);
    const text=JSON.stringify(report);assert.ok(!text.includes(marker));assert.ok(!text.includes('sk-pr'));assert.ok(!text.includes('\\u001b'));assert.match(text,/redacted/);
    if(native){assert.deepEqual(report.limits,[]);assert.match(report.notes!.join(' '),/provider-\[redacted\] window-\[redacted\].*25%/);continue;}
    assert.equal(report.limits.length,4);assert.equal(report.limits[0].label,'provider-[redacted] window-[redacted] (raw)');assert.equal(report.limits[0].window?.label,'window-[redacted]');

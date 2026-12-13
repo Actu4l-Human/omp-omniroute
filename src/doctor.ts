@@ -3,7 +3,7 @@ import {getCatalogPages} from './catalog-pages.ts';
 import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,gatewayUrl} from './gateway.ts';
 import {loadOverrides,auditOverrides,type ModelOverrides,type OverrideDiagnostics} from './overrides.ts';
-import {redactCredentials} from './redaction.ts';
+import {redactCredentials,validCredential} from './redaction.ts';
 import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
@@ -139,6 +139,12 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
    report.checks.push({id:'overrides-file',status:'ok',message:'OMNIROUTE_OVERRIDES_FILE is readable, bounded, and contains valid model overrides. Matching requires a successful catalog GET.'});
   }catch(error){report.checks.push({id:'overrides-file',status:'error',message:error instanceof Error?error.message:'Cannot load model overrides; check the file configured by OMNIROUTE_OVERRIDES_FILE.'});}
  }
+ key=validCredential(key);
+ if(!key){
+  report.checks.push({id:'models',status:'error',message:'Catalog check skipped; no valid API key. Inference was not tested.'});
+  report.checks.push({id:'authentication',status:'error',message:'OMP could not resolve a valid OmniRoute API key for this session. Check provider authentication.'});
+  return report;
+ }
  if(!endpointValid)return report;
  try {
   const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey);
@@ -189,7 +195,9 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
     case 'health':return summarizeHealth(root.data,catalogIds,report);
     case 'sessions':{
      const page=mapSessions(root,undefined,secrets);
-     if(page.incomplete || (!page.sessions.length && (page.total!==0 || page.limit===undefined || page.offset!==0)))return warning('Invalid sessions response.');
+     // Display can tolerate omitted pagination; authentication needs the entire first page.
+     if(page.incomplete || page.total===undefined || page.limit===undefined || page.offset!==0
+       || page.sessions.length!==Math.min(page.total,page.limit))return warning('Invalid sessions response.');
      message=`Agent-session endpoint available (self:usage). ${attribution} /omniroute-sessions lists attributed sessions.`;
      break;
     }

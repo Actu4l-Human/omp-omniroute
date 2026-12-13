@@ -1,6 +1,7 @@
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, mkdir, copyFile, cp, open, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { readModelCache } from '@oh-my-pi/pi-catalog/model-cache';
@@ -22,6 +23,9 @@ async function standaloneCli(path:string){
       // ELF64, little endian, executable or position-independent executable.
       assert.ok(magic===0x7f454c46&&header[4]===2&&header[5]===1&&[2,3].includes(header.readUInt16LE(16))&&header.readBigUInt64LE(24)!==0n,message);
     }else if(process.platform==='win32'){
+      // Bun's global package launcher is itself a PE executable.
+      const {dir,name}=parse(target);
+      assert.ok(!existsSync(join(dir,`${name}.bunx`)),message);
       assert.equal(header.readUInt16BE(0),0x4d5a,message);
       await read(header.readUInt32LE(60));
       // PE signature and IMAGE_FILE_EXECUTABLE_IMAGE, excluding DLLs.
@@ -79,13 +83,19 @@ function records(value:unknown):Record<string,unknown>[]{
   assert.ok(Array.isArray(value),'Expected a JSON array');return value.map(record);
 }
 let gatewayPrefix='/v1';let nativeFailure:unknown;let fastRequested=false;
-const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
+const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)=>{
   // A configured gateway prefix precedes /v1 on the wire; strip it so each route asserts the full path once.
   const pathname=new URL(request.url).pathname;calls.push(pathname);
   const path=pathname.slice(gatewayPrefix.length);
   if(request.headers.get('authorization')!=='Bearer fixture-key'){
     if(toolScenario)toolScenario.failure=new Error('Missing fixture bearer');
     return new Response('Unauthorized',{status:401});
+  }
+  if(pathname==='/audio/v1/models' && request.method==='GET' && !request.headers.has('x-api-key')){
+    return Response.json({object:'list',data:[
+      {id:'duplex',type:'audio',subtype:'speech'},
+      {id:'duplex',type:'audio',subtype:'transcription'},
+    ]});
   }
   if(pathname==='/v1/systemone/models' && request.method==='GET' && !request.headers.has('x-api-key')){
     return Response.json({object:'list',data:[
@@ -234,14 +244,32 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request)=>{
     }catch(error){nativeFailure=error;return new Response('Invalid native scenario request',{status:400});}
   }
 }});
+// Observe HTTP and HTTPS CONNECT attempts even if discovery swallows the error.
+let blockedConnections=0;
+const blockedHosts=new Set<string>();
+const denyProxy=Bun.listen({hostname:'127.0.0.1',port:0,socket:{
+  open(){blockedConnections++;},
+  data(socket:{end(response:string):void},data:Uint8Array){
+    // Keep only an unambiguous proxy target host, never userinfo, paths, queries or headers.
+    const prefix=new TextDecoder().decode(data.subarray(0,512));
+    const host=/^(?:CONNECT |[A-Z]+ https?:\/\/)([a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d+)?[ /?#]/i.exec(prefix)?.[1];
+    if(host)blockedHosts.add(host);
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  },
+}});
+const proxy=`http://127.0.0.1:${denyProxy.port}`;
+const assertIsolated=()=>assert.equal(blockedConnections,0,'Unexpected HTTP(S) egress from the OMP smoke child'+
+  (blockedHosts.size?`: ${[...blockedHosts].join(', ')}`:''));
 const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`http://127.0.0.1:${server.port}/v1`):Record<string,string>=>({...cliEnv,
   OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extra,
+  HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,NO_PROXY:`127.0.0.1:${server.port}`,
 });
 async function run(args:string[], reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string,input?:Record<string,unknown>):Promise<string> {
   const env=cliEnvironment(reported,extraEnv,baseUrl);
   const stdin=input===undefined?'ignore':Buffer.from(JSON.stringify(input)+'\n');
   const proc=Bun.spawn([...cliCommand,...args],{cwd:env.HOME,env,stdin,stdout:'pipe',stderr:'pipe',timeout:45000});
   const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);
+  assertIsolated();
   if(nativeFailure)throw nativeFailure;
   // `omp models` can report loader errors on stderr and still exit 0 with an empty catalog.
   if(args[0]==='models'&&stderr.includes('Failed to load extension:')){
@@ -271,6 +299,7 @@ try {
   }
   const extension=join(extensionDir,'index.ts');
   const discovered=JSON.parse(await run(['models','omniroute','--kind','all','--json'],false));
+  assert.ok(calls.includes('/v1/models'),'Fresh profile must discover models through the authenticated loopback fixture');
   assert.deepEqual(records(record(discovered).models).map(m=>({id:m.id,kind:m.kind})).sort((a,b)=>String(a.id).localeCompare(String(b.id))),[
     {id:anthropicId,kind:'chat'},
     {id:claudeId,kind:'chat'},{id:responsesId,kind:'chat'},{id:codexId,kind:'chat'},
@@ -354,6 +383,7 @@ try {
     await rpc.setModel('omniroute','fixture-chat');
     await assert.rejects(rpc.setFastMode(true),/Fast mode is unavailable/);
   } finally {await rpc.stop();}
+  assertIsolated();
   const fastSelector=await run([...chatArgs,'--model',`omniroute/${codexId}:fast`,'--mode','json','-p','Run with the fast selector.'],true);
   assert.ok(fastSelector.includes('0.0123'));
   assert.deepEqual(codexRequests.map(r=>[r.model,r.tier]),[[codexId,'priority'],[codexId,undefined],[codexId,'flex'],[codexId,'priority']]);
@@ -415,8 +445,27 @@ try {
   assert.deepEqual(cachedApis(),legacyRows,'Sessionless dispatch must not rewrite the legacy cache');
   console.log('CLI sessionless upgrade from cached omniroute-chat: one private chat, no rediscovery');
 
-  // A fresh profile keeps the default catalog and persisted overrides out of opt-in discovery.
+  // One-shot listings must expose both audio routes without a session_start or a second discovery.
   failModels=false;
+  const audioRoot=join(root,'audio');
+  const audioEnv=await testEnvironment(audioRoot);
+  await cp(extensionDir,join(audioRoot,'agent','extensions','omniroute'),{recursive:true});
+  const audioBase=`http://127.0.0.1:${server.port}/audio/v1`;
+  for(const phase of ['first','cached']){
+    const before=calls.length;
+    // `models omniroute` prefers an exact provider match and would hide the speech companion.
+    const listing=await run(['models','find','omniroute','--kind','all','--json'],false,audioEnv,audioBase);
+    const rows=records(record(JSON.parse(listing)).models);
+    assert.deepEqual(rows.map(({provider,id,kind,selector})=>({provider,id,kind,selector})),[
+      {provider:'omniroute',id:'duplex',kind:'stt',selector:'omniroute/duplex'},
+      {provider:'omniroute-speech',id:'duplex',kind:'tts',selector:'omniroute-speech/duplex'},
+    ],`${phase} CLI listing must retain both same-ID audio routes`);
+    if(phase==='first')assert.ok(calls.slice(before).includes('/audio/v1/models'),'Expected authenticated audio discovery');
+    else assert.equal(calls.length,before,'Cached audio listing must not rediscover the catalog');
+  }
+  console.log('CLI first and cached listings: same-ID transcription and speech selectors preserved');
+
+  // A fresh profile keeps the default catalog and persisted overrides out of opt-in discovery.
   const optRoot=join(root,'opt-in');
   const optEnv={...await testEnvironment(optRoot),OMNIROUTE_JUDGMENTS:'true',OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_VIDEO:'true'};
   await cp(extensionDir,join(optRoot,'agent','extensions','omniroute'),{recursive:true});
@@ -440,5 +489,6 @@ try {
     assert.equal(calls.filter(path=>path==='/v1/search').length,1);
     assert.ok(JSON.stringify(search).includes('Search results verified.'));
   } finally {toolScenario=undefined;await optRpc.stop();}
+  assertIsolated();
   console.log('CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search and video command.');
-} finally {server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+} finally {denyProxy.stop(true);server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}

@@ -1,4 +1,4 @@
-import type {Config} from './catalog.ts';
+import {isModelId,type Config} from './catalog.ts';
 import {asRecord,GatewayError,getGatewayJson} from './gateway.ts';
 import {containsCredential,redactCredentials} from './redaction.ts';
 
@@ -27,11 +27,18 @@ function sanitizeMetadata(value:unknown,secrets:readonly (string|undefined)[]):u
   return value;
 }
 
+function modelListing(id:string,row:Record<string,unknown>):string {
+  const type=typeof row.type==='string'?row.type.toLowerCase():'';
+  const subtype=typeof row.subtype==='string'?row.subtype.toLowerCase():'';
+  return JSON.stringify([id,type,subtype]);
+}
+
 /** Read one complete snapshot or throw, so a failed continuation never replaces the cached roster. */
-export async function getCatalogPages(config:Config,key?:string,fetchImpl:typeof fetch=fetch,endpoint:'models'|'judges'='models',envKey?:string):Promise<{payload:{data:unknown[]};headers:Headers}> {
+export async function getCatalogPages(config:Config,key?:string,fetchImpl:typeof fetch=fetch,endpoint:'models'|'judges'='models',
+  envKey?:string,usableRow?:(row:Record<string,unknown>)=>boolean):Promise<{payload:{data:unknown[]};headers:Headers}> {
   const secrets=[key,envKey];
   const query=new URLSearchParams({limit:'500'});
-  const seen=new Set<string>();
+  const seenIds=new Set<string>(),listings=new Set<string>();
   let data:unknown[]|undefined;
   let headers:Headers|undefined;
   const deadline=new AbortController();
@@ -58,19 +65,26 @@ export async function getCatalogPages(config:Config,key?:string,fetchImpl:typeof
       }
       // OmniRoute trims `after` and restarts at the first row for an unknown ID.
       if(more){
-        if(typeof cursor!=='string' || !cursor || cursor.length>2048 || cursor!==cursor.trim() || /[\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(cursor)
-          || cursor!==asRecord(rows.at(-1))?.id || seen.has(cursor) || containsCredential(cursor,secrets))throw new GatewayError('OmniRoute response has an invalid or repeated cursor','invalid-shape');
+        if(!isModelId(cursor) || cursor!==cursor.trim() || /[\ud800-\udfff]/u.test(cursor)
+          || cursor!==asRecord(rows.at(-1))?.id || seenIds.has(cursor) || containsCredential(cursor,secrets))throw new GatewayError('OmniRoute response has an invalid or repeated cursor','invalid-shape');
         query.set('after',cursor);
       }
-      const before=seen.size;
+      const before=listings.size;
+      let usable=false;
       for(const candidate of rows){
         const row=asRecord(candidate);
         if(typeof row?.id!=='string')continue;
         // Count unsafe IDs as malformed, never as routable or completable redacted IDs.
-        if(containsCredential(row.id,secrets))delete row.id;
-        else if((data || more) && row.id.trim())seen.add(row.id);
+        if(containsCredential(row.id,secrets)){delete row.id;continue;}
+        if(!isModelId(row.id))continue;
+        // Cursors address IDs, but a terminal audio twin is a distinct model listing.
+        if(more)seenIds.add(row.id);
+        if(usableRow && !usableRow(row))continue;
+        usable=true;
+        if(data || more)listings.add(endpoint==='models'?modelListing(row.id,row):row.id);
       }
-      if((data || more) && seen.size===before)throw new GatewayError('OmniRoute response has a non-progressing page','invalid-shape');
+      if(rows.length && !usable)throw new GatewayError('OmniRoute response has no usable catalog rows','invalid-shape');
+      if((data || more) && listings.size===before)throw new GatewayError('OmniRoute response has a non-progressing page','invalid-shape');
       sanitizeMetadata(rows,secrets);
       if(performance.now()>=budget.expiresAt)throw new GatewayError('OmniRoute request failed (timeout)','timeout');
       if(data)data.push(...rows);

@@ -25,6 +25,18 @@ test('the requested range wins over the echoed one and model rows are bounded',(
   assert.equal(r.range,'90d');assert.equal(r.byModel.length,10);assert.equal(r.byModelTruncated,true);assert.equal(r.byModel[0].model,'m0');
   assert.equal(mapSpend(payload({byModelTruncated:true}),'7d').byModelTruncated,true);
 });
+test('hiding a path-like model marks the breakdown incomplete without changing billed totals',()=>{
+  for(const count of [1,10]){
+    const visible=Array.from({length:count},(_,i)=>({model:`m${i}`,requests:1,costUsd:1}));
+    const hidden={model:'C:\\models\\private-local.gguf',requests:1,costUsd:2};
+    const summary={requests:count+1,uniqueModels:count+1,costUsd:count+2};
+    const report=mapSpend(payload({summary,byProvider:[],byModel:[hidden,...visible]}),'7d');
+    assert.partialDeepStrictEqual(report.summary,summary);
+    assert.deepEqual(report.byModel.map(row=>row.model),visible.map(row=>row.model));
+    assert.doesNotMatch(JSON.stringify(report),/private-local|gguf|C:\\/);
+    assert.equal(report.byModelTruncated,true);
+  }
+});
 test('remote labels are sanitized and bounded; retention truncation adds a note',()=>{
   const r=mapSpend(payload({byModel:[{model:'bad\u001b[31m'+'x'.repeat(500)}],coverage:{truncatedByRetention:true}}),'30d');
   assert.ok(!r.byModel[0].model.includes('\u001b'));assert.ok(r.byModel[0].model.length<=120);

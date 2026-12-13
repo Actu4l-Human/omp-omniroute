@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
+import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
+import { redactCredentials } from './redaction.ts';
 
 /** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
@@ -57,8 +58,7 @@ function retryReason(status:unknown,reason:unknown):string {
   return 'other';
 }
 export function redactText(s:string,secrets:string[]=[]):string {
-  for(const secret of secrets.filter(x=>x.length>0))s=s.split(secret).join('[redacted]');
-  return s.replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]').replace(/\bsk-[A-Za-z0-9_-]{8,}/g,'[redacted]')
+  return redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]').replace(/\bsk-[A-Za-z0-9_-]{8,}/g,'[redacted]')
     .replace(/[\x00-\x1f\x7f-\x9f]/g,' ').slice(0,300);
 }
 export function sessionTag(sessionId:string):string {
@@ -79,10 +79,19 @@ export function buildRequestHeaders(controls:RequestControls,sessionId?:string,h
   if(controls.noLog)set('x-omniroute-no-log','true');
   return result;
 }
+export interface AttemptObserver {
+  readonly reportedCost:number|undefined;
+  readonly discardReason:DiscardedAttemptReason;
+  discarded(message:unknown,reason:DiscardedAttemptReason):void;
+  payload():void;
+  failedResponse(status:number):void;
+}
 export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[],inspect=true) {
   let info:Partial<RequestRecord>={};let attempts=0;
-  const noteUsage=(usage:unknown)=>{
+  type ObserveUsage=(usage:Record<string,unknown>,event:string)=>void;
+  const noteUsage=(usage:unknown,event:string,observe?:ObserveUsage)=>{
     if(!usage||typeof usage!=='object'||Array.isArray(usage))return;
+    observe?.(usage as Record<string,unknown>,event);
     if(inspect){
       const credits=nonnegative((usage as Record<string,unknown>).provider_credits);
       if(credits!==undefined)info.providerCredits=credits;
@@ -96,12 +105,20 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   };
   // Not reset by response(): discarded attempts precede the delivered one.
   let discardedCount=0,discardedTokens=0,discardedUsd:number|undefined;const discardedReasons:Record<string,number>={};
-  // Per request, not per response: a retry only reports the payload again when onPayload fires again.
-  let requested:RequestedTier|undefined;
+  // A retry may reuse prepared parameters without calling onPayload again.
+  // Stage only the allowlisted selection, never the body or an unrecognized value.
+  let prepared:RequestedTier|undefined,requested:RequestedTier|undefined;
+  const prepare=(payload:unknown)=>{
+    if(!payload||typeof payload!=='object'||Array.isArray(payload))return;
+    const body=payload as Record<string,unknown>;
+    const speed=body.service_tier===undefined;
+    const sent=speed?body.speed:body.service_tier;
+    prepared=sent===undefined?'not-requested':literal(sent,speed?CLAUDE_SPEEDS:OPENAI_TIERS)?sent:'other';
+  };
   let served:Tier|undefined;
   let retries:RequestRecord['retries'];
-  let retryPending=false;
-  const resetAttempt=()=>{info={};served=undefined;retryPending=false;};
+  let emptyRetry=false;
+  const resetAttempt=()=>{info={};served=undefined;emptyRetry=false;};
   const noteServed=<T extends Tier>(v:unknown,allow:readonly T[])=>{if(literal(v,allow))served=v;};
   const text=(v:unknown)=>typeof v==='string'&&v.length>0?redactText(v,secrets):undefined;
   return {
@@ -129,22 +146,19 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       for(const [name,value] of Object.entries(h))if((RATE_LIMIT.test(name)||UNIFIED_LIMIT.test(name)) && typeof value==='string' && value.trim())rateLimits[name]=redactText(value,secrets);
       if(Object.keys(rateLimits).length)info.rateLimits=rateLimits;
     },
-    /** Outgoing request body as sent. Reads only the allowlisted tier/speed literals; never retains prompt bytes. */
-    payload(payload:unknown) {
-      // OMP can replay a tokenless attempt without issuing onDiscardedAttempt.
-      if(retryPending)resetAttempt();
-      if(!payload||typeof payload!=='object'||Array.isArray(payload))return;
-      const body=payload as Record<string,unknown>;
-      // JSON serialization drops `undefined` properties, so only a defined value reached the wire.
-      // Each field validates against its own protocol: `service_tier` is OpenAI's, `speed` is Claude's.
-      const speed=body.service_tier===undefined;
-      const sent=speed?body.speed:body.service_tier;
-      if(sent===undefined)requested='not-requested';
-      else if(literal(sent,speed?CLAUDE_SPEEDS:OPENAI_TIERS))requested=sent;
-      else requested='other';
+    prepare,
+    /** Actual dispatch, with either a fresh payload or the last staged selection. */
+    payload(payload?:unknown) {
+      resetAttempt();
+      if(payload!==undefined)prepare(payload);
+      requested=prepared;
+    },
+    /** Non-2xx responses can bypass OMP's response hook. Don't count them as hook observations. */
+    failedResponse(status:number) {
+      if(inspect&&httpStatus(status))info.status=status;
     },
     /** One SSE frame; `event` is the frame's `event:` name when the transport supplies one. */
-    sse(data:string,event?:string|null) {
+    sse(data:string,event?:string|null,observe?:ObserveUsage) {
       // Read only routing identifiers, the served tier and usage cost. Never retain prompt/content bytes.
       try {
         const payload:unknown=JSON.parse(data);
@@ -156,8 +170,8 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         const response=obj(frame.response);
         if(type==='response.in_progress'&&typeof response.id==='string'&&/^resp_keepalive_omniroute(?:_|$)/.test(response.id))return;
         const envelope=terminal?response.usage:type==='message_start'?obj(frame.message).usage:frame.usage;
-        if(envelope!==frame.usage)noteUsage(envelope);
-        noteUsage(frame.usage);
+        if(envelope!==frame.usage)noteUsage(envelope,type,observe);
+        noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
         // Chat chunks name the model at the top level; Responses and Messages name it inside their envelope.
         const envelopeModel=type==='message_start'?obj(frame.message).model:response.model;
@@ -175,7 +189,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     retry(value:unknown):void {
       if(!value||typeof value!=='object'||Array.isArray(value))return;
       // OMP reports the wait BEFORE the billing hook. Leave the old cost intact until discard or replay.
-      retryPending=true;
+      emptyRetry=obj(value).reason==='empty completion';
       if(!inspect)return;
       const {status,reason,delayMs}=obj(value);
       const bucket=retryReason(status,reason);
@@ -196,6 +210,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       resetAttempt();
     },
     get reportedCost(){return info.reportedUsd;},
+    get discardReason():DiscardedAttemptReason{return emptyRetry?'empty-completion':'provider-error';},
     finish(message:unknown,ended=Date.now(),originalTotal?:number):RequestRecord {
       const m=obj(message);const usage=obj(m.usage);const ompTotalUsd=nonnegative(obj(usage.cost).total);
       const estimatedUsd=pricingStatus==='estimated'?nonnegative(originalTotal??ompTotalUsd):undefined;

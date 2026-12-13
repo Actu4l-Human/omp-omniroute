@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AuthStorage,completeSimple,embed,generateImage,synthesizeSpeech,transcribeAudio,rerank,type Model,type Api,type Effort,type FetchImpl} from '@oh-my-pi/pi-ai';
 import {speechModelSupportsFormat} from '@oh-my-pi/pi-ai/speech';
+import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
@@ -22,6 +23,20 @@ const forcedRoutes={
   'type-embedding':{type:'embedding'},'api-embedding':{api:'openai-embeddings'},
 };
 const qwenSpeech='qwen-cloud-token-plan/qwen-audio-3.0-tts-plus';
+const geminiSpeech='google/gemini-2.5-flash-preview-tts';
+const vertexSpeech='vertex/gemini-2.5-pro-preview-tts';
+const minimaxSpeech='minimax/speech-2.8-hd';
+const audioTwin='fixture/duplex';
+// One silent PCM16 sample in a mono 24 kHz RIFF/WAVE container.
+const wavAudio=new Uint8Array([
+  0x52,0x49,0x46,0x46,38,0,0,0,0x57,0x41,0x56,0x45,0x66,0x6d,0x74,0x20,
+  16,0,0,0,1,0,1,0,0xc0,0x5d,0,0,0x80,0xbb,0,0,2,0,16,0,
+  0x64,0x61,0x74,0x61,2,0,0,0,0,0,
+]);
+// One MPEG-1 Layer III frame, 128 kbps, 44.1 kHz mono.
+const mp3Audio=new Uint8Array(417);
+mp3Audio.set([0xff,0xfb,0x90,0xc0]);
+const deepseek='ds/deepseek-v4-flash';
 const fixedClaude='tabitoken/claude-opus-5-thinking-high';
 const literalClaude='cu/claude-opus-5-thinking-high';
 const data=[
@@ -30,6 +45,16 @@ const data=[
   {id:'ollama-local/phonon',owned_by:'ollama-local',type:'audio',subtype:'speech'},
   {id:'gtts/default',owned_by:'gtts',type:'audio',subtype:'speech'},
   {id:qwenSpeech,owned_by:'qwen-cloud-token-plan',type:'audio',subtype:'speech'},
+  {id:geminiSpeech,owned_by:'google',type:'audio',subtype:'speech'},
+  {id:vertexSpeech,owned_by:'vertex',type:'audio',subtype:'speech'},
+  {id:minimaxSpeech,owned_by:'minimax',type:'audio',subtype:'speech'},
+  {id:audioTwin,type:'audio',subtype:'transcription'},{id:audioTwin,type:'audio',subtype:'speech'},
+  ...[deepseek,`${deepseek}-none`,`${deepseek}-max`].map(id=>({
+    id,owned_by:'deepseek',type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']},
+  })),
+  ...[{id:'cache-absent',rates:{}},{id:'cache-zero',rates:{cached:0}}].map(({id,rates})=>({
+    id,type:'chat',context_length:400_000,pricing:{input:2,output:8,...rates,long_context:{threshold:200_000,input:4}},
+  })),
   ...[{id:fixedClaude,owned_by:'tabitoken'},{id:literalClaude,owned_by:'cursor'}].map(row=>({
     ...row,type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','medium','high']},
   })),
@@ -71,8 +96,8 @@ beforeAll(async()=>{
       if(path==='/v1/audio/speech'){
         assert.equal(payload.input,'hello');
         requests.push({path,model:payload.model,format:payload.response_format});
-        const wav=payload.model!==qwenSpeech && payload.response_format==='wav';
-        return new Response(new Uint8Array([1,2,3,4]),{headers:{'content-type':wav?'audio/wav':'audio/mpeg'}});
+        const wav=payload.model===geminiSpeech || payload.model===vertexSpeech || payload.model==='ollama-local/phonon' || payload.model==='restricted-tts';
+        return new Response(wav?wavAudio:mp3Audio,{headers:{'content-type':wav?'audio/wav':'audio/mpeg'}});
       }
       requests.push({path,model:payload.model});
       if(path==='/v1/embeddings'){
@@ -105,8 +130,8 @@ afterAll(async()=>{
   if(root)await rm(root,{recursive:true,force:true});
 });
 
-function model(id:string):Model<Api>{
-  const found=registry.find('omniroute',id);
+function model(id:string,provider='omniroute'):Model<Api>{
+  const found=registry.find(provider,id);
   assert.ok(found,`Missing registry model: ${id}`);
   assert.equal(found.baseUrl,`http://127.0.0.1:${server.port}/v1`);
   return found;
@@ -124,20 +149,38 @@ function expectRequest(model:string,path:string,format?:string){
   expect(requests.filter(request=>request.model===model)).toEqual([{path,model,...(format?{format}:{})}]);
 }
 
-for(const id of [fixedClaude,literalClaude]){
-  test(`explicit low effort ${id===fixedClaude?'cannot override the gateway alias':'reaches the literal upstream ID'} ${id}`,async()=>{
+for(const [id,requested,wireEffort] of [
+  [fixedClaude,'low',undefined],[literalClaude,'low','low'],
+  [`${deepseek}-none`,'high',undefined],[`${deepseek}-max`,'off',undefined],
+  [deepseek,'high','high'],[deepseek,'off','none'],
+] as const){
+  test(`${id} with thinking ${requested} ${wireEffort?`sends effort ${wireEffort}`:'leaves effort to the gateway alias'}`,async()=>{
     const target=model(id);
+    const start=chatRequests.length;
     const result=await completeSimple(target,{messages:[{role:'user',content:'hello',timestamp:1}]},{
-      ...options(target),reasoning:'low' as Effort,
+      ...options(target),...(requested==='off'?{disableReasoning:true}:{reasoning:requested as Effort}),
     });
     expect(result.stopReason).toBe('stop');
-    const calls=chatRequests.filter(body=>body.model===id);
+    const calls=chatRequests.filter((body,index)=>index>=start && body.model===id);
     expect(calls).toHaveLength(1);
-    if(id===literalClaude)expect(calls[0].reasoning_effort).toBe('low');
+    if(wireEffort)expect(calls[0].reasoning_effort).toBe(wireEffort);
     else expect(calls[0]).not.toHaveProperty('reasoning_effort');
-    expect(calls[0]).not.toHaveProperty('reasoning.effort');
+    expect(calls[0]).not.toHaveProperty('reasoning');
+    expect(calls[0]).not.toHaveProperty('thinking');
     expect(calls[0]).not.toHaveProperty('output_config.effort');
   },10000);
+}
+for(const [id,prompt,expected] of [
+  ['cache-absent',200_000,0.40],['cache-zero',200_000,0.20],
+  ['cache-absent',300_000,1.20],['cache-zero',300_000,0.80],
+] as const){
+  test(`OMP prices ${prompt} prompt tokens including 100k cached for ${id}`,()=>{
+    const cost=calculateCost(model(id),{
+      input:prompt-100_000,cacheRead:100_000,cacheWrite:0,output:0,totalTokens:prompt,
+      cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0},
+    });
+    expect(cost.total).toBeCloseTo(expected,10);
+  });
 }
 for(const id of ['fixture-embedding','type-embedding','api-embedding']){
   test(`${id} invokes the native embedding transport and returns indexed vectors and usage`,async()=>{
@@ -165,13 +208,16 @@ for(const id of ['fixture-tts','type-tts','api-tts']){
     const target=model(id);
     const result=await synthesizeSpeech(target,{text:'hello',format:'mp3'},options(target));
     expectRequest(id,'/v1/audio/speech','mp3');
-    expect([...result.audio]).toEqual([1,2,3,4]);expect(result.mimeType).toBe('audio/mpeg');
+    expect(result.audio).toEqual(mp3Audio);expect(result.mimeType).toBe('audio/mpeg');
   });
 }
 for(const [id,formats,requested,codec] of [
   ['ollama-local/phonon',['wav','pcm'],'mp3','wav'],
   ['gtts/default',['mp3'],'wav','mp3'],
   [qwenSpeech,['mp3'],'wav','mp3'],
+  [geminiSpeech,['wav','pcm'],'mp3','wav'],
+  [vertexSpeech,['wav','pcm'],'mp3','wav'],
+  [minimaxSpeech,['mp3'],'wav','mp3'],
   ['restricted-tts',['wav'],'mp3','wav'],
 ] as const){
   test(`OMP rebuilds ${id} speech formats and writes ${codec} instead of unsupported ${requested}`,async()=>{
@@ -186,11 +232,32 @@ for(const [id,formats,requested,codec] of [
     expect(target.speechFormats).toEqual(formats);
     expect(speechModelSupportsFormat(target,requested)).toBe(false);
     expect(speechModelSupportsFormat(target,codec)).toBe(true);
-    expect(result.details).toMatchObject({backend:'openai-speech',codec,bytes:4});
-    expect([...await Bun.file(join(root,`${stem}.${codec}`)).bytes()]).toEqual([1,2,3,4]);
+    const expected=codec==='wav'?wavAudio:mp3Audio;
+    expect(result.details).toMatchObject({backend:'openai-speech',codec,bytes:expected.length});
+    expect(await Bun.file(join(root,`${stem}.${codec}`)).bytes()).toEqual(expected);
     expect(await Bun.file(join(root,`${stem}.${requested}`)).exists()).toBe(false);
   },10000);
 }
+test('same-ID speech and transcription twins are individually selectable and keep their gateway ID on both wires',async()=>{
+  function twin(kind:'tts'|'stt'){
+    const rows=registry.getAll(kind).filter(row=>row.id===audioTwin);
+    expect(rows).toHaveLength(1);
+    const target=model(audioTwin,rows[0].provider);
+    expect(target.kind).toBe(kind);
+    return target;
+  }
+  const speech=twin('tts'),transcription=twin('stt');
+  const result=await synthesizeSpeech(speech,{text:'hello',format:'mp3'},options(speech));
+  expect(result.audio).toEqual(mp3Audio);
+  const transcript=await transcribeAudio(transcription,{
+    audio:result.audio,mimeType:result.mimeType,fileName:'twin.mp3',responseFormat:'json',
+  },options(transcription));
+  expect(transcript.text).toBe('hello');
+  expect(requests.filter(request=>request.model===audioTwin)).toEqual([
+    {path:'/v1/audio/speech',model:audioTwin,format:'mp3'},
+    {path:'/v1/audio/transcriptions',model:audioTwin},
+  ]);
+},10000);
 for(const id of ['fixture-stt','type-stt','api-stt']){
   test(`${id} posts multipart to /audio/transcriptions and returns text`,async()=>{
     const target=model(id);

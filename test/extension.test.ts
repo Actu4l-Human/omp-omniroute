@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
 import { installOmniRoute } from '../src/extension.ts';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 const env = { OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1', OMNIROUTE_API_KEY:'test-key' };
@@ -234,6 +235,35 @@ test('failed refresh does not replace retained metadata or claim success',async(
   await h.install();await h.handlers.get('session_start')!({},h.ctx);fail=true;
   await h.commands.get('omniroute-refresh').handler('',h.ctx);assert.match(h.notices.at(-1)!,/HTTP 503/);
   await h.commands.get('omniroute-model').handler('m',h.ctx);assert.match(h.notices.at(-1)!,/effort_tiers/);
+});
+test('a discovery finishing after the host timed out cannot replace retained metadata or freshness',{timeout:5000},async(t)=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const entered=Promise.withResolvers<void>();const gate=Promise.withResolvers<void>();
+  let delayed=false;
+  const h=harness(async()=>{
+    if(delayed){entered.resolve();await gate.promise;}
+    return Response.json({data:[{id:'m',context_length:delayed?32768:8192,effort_tiers:[delayed?'low':'high']}]});
+  });
+  const pending:Promise<unknown>[]=[];
+  t.after(async()=>{gate.resolve();await Promise.allSettled(pending);await h.handlers.get('session_shutdown')!({},h.ctx);});
+  await h.install();h.ctx.model={provider:'omniroute',id:'m'};
+  await h.handlers.get('session_start')!({},h.ctx);
+  assert.equal(h.ctx.model.contextWindow,8192);
+  t.mock.timers.tick(60_000);delayed=true;
+  h.ctx.modelRegistry.refreshDiscoverableProviders=async()=>{
+    pending.push(h.provider.fetchDynamicModels(env.OMNIROUTE_API_KEY));
+    await entered.promise;
+    // OMP's timeout returns with last-good rows without cancelling the underlying request.
+  };
+  await h.commands.get('omniroute-refresh').handler('',h.ctx);
+  gate.resolve();await Promise.allSettled(pending);
+  await h.commands.get('omniroute-model').handler('m',h.ctx);
+  const details=JSON.parse(h.notices.at(-1)!);
+  assert.equal(details.raw.context_length,8192);assert.deepEqual(details.raw.effort_tiers,['high']);
+  await h.commands.get('omniroute-status').handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/last fresh success: 2026-01-01T00:00:00\.000Z/i);
+  assert.match(h.notices.at(-1)!,/catalog freshness: (?:stale|unknown)/i);
+  assert.equal(h.ctx.model.contextWindow,8192);
 });
 test('all-malformed discovery retains selected model metadata and freshness history without inventing removals',async(t)=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
@@ -541,6 +571,31 @@ test('a busy refresh applies changed metadata on becoming idle without another d
   assert.equal(requests,2);assert.equal(h.timeouts.size,0);
   await h.timers[0]();assert.equal(h.selections.length,1);
   await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+test('a fired idle rebind awaiting authentication cannot leave B selected after a refresh reverts to A',{timeout:5000},async(t)=>{
+  const entered=Promise.withResolvers<void>();const gate=Promise.withResolvers<void>();
+  let context=8192;let idle=true;
+  const h=harness(async()=>Response.json({data:[{id:'m',context_length:context}]}),async model=>{
+    if(model.contextWindow===16384){entered.resolve();await gate.promise;}
+    return true;
+  });
+  h.ctx.isIdle=()=>idle;
+  const work:Promise<unknown>[]=[];
+  t.after(async()=>{gate.resolve();await Promise.allSettled(work);await h.handlers.get('session_shutdown')!({},h.ctx);});
+  await h.install();h.ctx.model={provider:'omniroute',id:'m'};
+  await h.handlers.get('session_start')!({},h.ctx);
+  assert.equal(h.ctx.model.contextWindow,8192);
+  idle=false;context=16384;await h.timers[0]();
+  assert.equal(h.registry[0].contextWindow,16384);assert.equal(h.timeouts.size,1);
+  idle=true;work.push([...h.timeouts.values()][0]());
+  await entered.promise;
+  context=8192;work.push(h.commands.get('omniroute-refresh').handler('',h.ctx));
+  // Drain the in-memory refresh, but also allow hosts that serialize it behind setModel.
+  await setImmediate();
+  gate.resolve();await Promise.all(work);
+  assert.equal(h.registry[0].contextWindow,8192);
+  assert.equal(h.ctx.model.contextWindow,8192);
+  assert.equal(h.timeouts.size,0);
 });
 test('deferred rebinds stop after selection changes, discovery failure, session switch, branch or shutdown',async()=>{
   for(const stop of ['selection','failure','switch','branch','shutdown']) {

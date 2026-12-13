@@ -3,9 +3,11 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,fetchCatalog,mapCatalog,usesChatAdapter,type Catalog,type Config} from './catalog.ts';
 import type {DoctorCheck} from './doctor.ts';
-import {classifyGatewayError,type GatewayFailure} from './gateway.ts';
+import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.ts';
 import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
+import {CliOwner} from './registration-owners.ts';
+import {rememberDiscovery} from './registry-guard.ts';
 import {activeRoutes,nativeRow,resetWireSession,routeSession,SessionRoutes,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import {webSearchConfig} from './web-search.ts';
@@ -15,6 +17,9 @@ interface ProviderState {
   controlRevision:number;
   catalog:Catalog;
   discoveryAttempts:number;
+  discoveryGeneration:number;
+  discoveryPending?:Promise<Catalog['models']>;
+  speech?:Catalog['models'];
   lastGood:boolean;
   lastSuccess?:number;
   lastError?:string;
@@ -25,10 +30,12 @@ interface ProviderState {
 
 export interface Registration {
   readonly state:ProviderState;
+  readonly speechProvider?:string;
   readonly inspection:RequestInspection;
   doctorChecks?:DoctorCheck[];
   attach(ctx:ExtensionContext):void;
-  detach():void;
+  detach(shutdown?:boolean):void;
+  invalidateDiscovery():void;
   wireSessionId(ctx:ExtensionContext):string|undefined;
   resetWireSession():void;
   foreground(active:boolean):void;
@@ -47,7 +54,20 @@ type Adapter=NonNullable<ProviderConfig['streamSimple']>;
 type Transport='native'|'scoped';
 const adapters=new WeakMap<Adapter,Transport>();
 const hooks=new WeakSet<NativeHook>();
-const recheck=new WeakSet<SessionRoutes>();
+
+function invalidate(owner:ProviderState):void {
+  owner.discoveryGeneration++;
+  owner.discoveryPending=undefined;
+}
+
+function nativeSurvivor(retiring:SessionRoutes):Session|undefined {
+  for(const routes of activeRoutes()) {
+    if(routes===retiring || !routes.guard.canRestore())continue;
+    // Even an empty runtime roster can have a retained native row in flight.
+    if(!routes.hasChat(nativeRow) && routes.hasChat(legacy))continue;
+    for(const survivor of routes.sessions)if(survivor.ensureNative)return survivor;
+  }
+}
 
 function legacy(model:Model|undefined):boolean {
   return model?.provider===PROVIDER && model.api==='omniroute-chat';
@@ -67,53 +87,97 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   let readHook:(()=>NativeHook|undefined)|undefined;
   let witnessedHook=false;
   let lateRegistration=false;
+  let cli:CliOwner|undefined;
+  let cached:readonly Model[]|undefined;
+  const speechProvider=adapter?undefined:'omniroute-speech';
+  let cachedSpeech:(()=>readonly Model[]|undefined)|undefined;
+  let liveSource=()=>true;
   function initialState():ProviderState {
-    return {config,controlRevision:0,catalog:mapCatalog({data:[]},config),discoveryAttempts:0,lastGood:false,
+    return {config,controlRevision:0,catalog:mapCatalog({data:[]},config),discoveryAttempts:0,
+      discoveryGeneration:0,lastGood:false,
       routes:new SessionRoutes(),history:new RequestHistory()};
   }
   let state=initialState();
   let registry:ExtensionContext['modelRegistry']|undefined;
   function newSession(ctx?:ExtensionContext):Session {
-    const wireId=ctx?.sessionManager?.getSessionId?.() || undefined;
-    const id=wireId??randomUUID();
+    const transcript=ctx?.sessionManager?.getSessionId?.() || undefined;
+    const id=transcript??randomUUID();
+    const inheritedKey=ctx?.sessionManager?.getHeader?.()?.providerPromptCacheKey;
     const agent=ctx?.agent?.kind??'main';
-    return {id,wireId,synthetic:!wireId,agent,selected:ctx?.models.current,inspection:state.history.bind(id,agent)};
+    return {id,inheritedKey,synthetic:!transcript,agent,selected:ctx?.models.current,inspection:state.history.bind(id,agent)};
   }
   let session=newSession();
   let createStream:((target:Session,owner:ProviderState)=>Session['stream'])|undefined;
+
+  const retired=()=>new GatewayError('OmniRoute discovery is no longer active','cancelled');
+  function liveDiscovery(owner:ProviderState):boolean {
+    return owner===state && (registry?owner.routes.guard.owns(registration.fetchDynamicModels!):!!session.inspection.binding && liveSource());
+  }
   const registration:ProviderConfig={
     baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY),
     api:'omniroute-chat',streamSimple:adapter,
     ...webSearchConfig(config,fetchImpl),
-    async fetchDynamicModels(key) {
+    fetchDynamicModels(key) {
       const owner=state;
+      if(!liveDiscovery(owner))return Promise.reject(retired());
+      const generation=++owner.discoveryGeneration;
+      const current=()=>owner.discoveryGeneration===generation && liveDiscovery(owner);
+      // OMP's 15s clock includes override I/O and does not cancel the fetcher.
+      const deadline=performance.now()+14_500;
+      const previous=registry?.getProviderDiscoveryState?.(PROVIDER);
+      const remaining=()=>{
+        if(!current())throw retired();
+        const host=registry?.getProviderDiscoveryState?.(PROVIDER);
+        const ms=Math.floor(deadline-performance.now());
+        if(ms<=0 || host && host!==previous && (host.stale || host.error || host.status==='unavailable' || host.status==='unauthenticated')) {
+          throw new GatewayError('OmniRoute discovery expired before publication','timeout');
+        }
+        return ms;
+      };
       owner.discoveryAttempts++;
-      try {
+      owner.discoveryPending=(async()=>{
         const overrides=await loadOverrides(owner.config.overridesFile);
-        const payload=await fetchCatalog(owner.config,key,fetchImpl,env.OMNIROUTE_API_KEY);
+        const budget=remaining();
+        const settings=owner.config;
+        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,env.OMNIROUTE_API_KEY);
+        remaining();
         // Never publish native rows before the hook is active. A one-shot
         // CLI may queue a late registration without ever draining it.
-        const nativeChat=!!pair && (currentTransport()==='native' || owner===state && resumeNative());
-        owner.catalog=mapCatalog(payload,owner.config,overrides,nativeChat);
+        const nativeChat=!!pair && (currentTransport()==='native' || resumeNative());
+        const catalog=mapCatalog(payload,owner.config,overrides,nativeChat);
         if(pair && !nativeChat && !usesChatAdapter(owner.config)) {
           // Even with observation and controls off, keep the redirect guard.
-          for(const row of owner.catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
+          for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
         }
+        remaining();
+        // OMP keys rows by provider + id. Keep transcription on the primary
+        // provider and move only its exact speech twins, never changing a wire ID.
+        const {models,speechTwins}=catalog;
+        const primary=speechProvider && speechTwins
+          ?models.filter(row=>row.kind!=='tts' || !speechTwins.has(row.id)):models;
+        remaining();
+        cli?.remember(primary);
+        owner.catalog=catalog;
         owner.lastGood=payload.lastGood===true;
         if(!owner.lastGood)owner.lastSuccess=Date.now();
         owner.lastError=undefined;owner.lastFailure=undefined;
-      } catch(error) {
-        owner.lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
-        owner.lastFailure=classifyGatewayError(error);
+        return primary;
+      })().catch((error:unknown)=>{
+        if(current()) {
+          owner.lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
+          owner.lastFailure=classifyGatewayError(error);
+        }
         // Throw rather than return []: OMP retains its last successful catalog.
         throw error;
-      }
-      return owner.catalog.models;
+      }).finally(()=>{
+        if(owner.discoveryGeneration===generation)owner.discoveryPending=undefined;
+      });
+      return owner.discoveryPending;
     },
   };
 
   function route(model:Model,options?:RouteOptions) {
-    const target=routeSession(model,options,state.routes,!registry && session.inspection.binding?session:undefined);
+    const target=routeSession(model,options,state.routes);
     if(typeof target!=='string')return target.stream!;
     return createStream!({id:target,wireId:target,synthetic:false,agent:'sub',inspection:state.history.bind(target,'sub')},state)!;
   }
@@ -131,6 +195,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     createStream=(target,owner)=>createOmniRouteStream({
       getSettings:()=>owner.config,
       getSessionId:()=>target.wireId??(target.synthetic?target.id:undefined),
+      getInheritedPromptCacheKey:()=>target.inheritedKey,
       getSecrets:()=>[target.id,target.wireId??'',env.OMNIROUTE_API_KEY??''],
       onRequest:target.inspection.record,
     },builtins);
@@ -155,11 +220,51 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         });
         if(table)readHook=()=>table.getProviderHooks(PROVIDER)?.stream;
         const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
-        const cached=readModelCache(PROVIDER,0,Date.now)?.models;
+        cached=readModelCache(PROVIDER,0,Date.now)?.models;
+        if(speechProvider)cachedSpeech=()=>readModelCache(speechProvider,0,Date.now)?.models;
         if(cached?.some(legacy) && !cached.some(nativeRow) && !nativeRequired())transport='scoped';
+        // session_start never runs for the model CLI. A source-scoped API
+        // survives another factory replacing the common hook, but OMP removes
+        // it on source clear. It uses the real adapter and never touches rows
+        // or headers, including rows serialized in the shared model cache.
+        const alias=`omniroute-chat-${randomUUID()}`;
+        pi.registerProvider(PROVIDER,{api:alias,streamSimple:registration.streamSimple});
+        let observed=false;
+        liveSource=()=>{
+          if(getCustomApi(alias)?.streamSimple===registration.streamSimple)observed=true;
+          else if(observed || readAdapter?.())return false;
+          return true;
+        };
       }
     }
   }
+  rememberDiscovery(registration.fetchDynamicModels!);
+  if(session.stream)cli=new CliOwner(session,config.baseUrl,liveSource,cached);
+  // The models CLI drains factory registrations just once. Give the projection
+  // its own OMP cache, but never start discovery from it: the primary manager
+  // may have a cache hit or be shadowed by models.yml.
+  if(speechProvider)pi.registerProvider(speechProvider,{
+    baseUrl:registration.baseUrl,apiKey:registration.apiKey,authHeader:true,api:'openai-speech',
+    async fetchDynamicModels() {
+      const owner=state,binding=session;
+      // OMP starts both managers concurrently. Coalesce callbacks in this
+      // batch before taking the primary promise, regardless of callback order.
+      await (owner.discoveryPending??Promise.resolve().then(()=>owner.discoveryPending));
+      if(binding!==session || !liveDiscovery(owner) || owner.discoveryPending || owner.lastError)throw retired();
+      const {models,speechTwins,metadata}=owner.catalog;
+      // A companion-only cache miss or server fallback cannot establish a
+      // removal. Let OMP keep its own snapshot rather than replaying cached
+      // runtime rows (which can include host-specific resolvers) as definitions.
+      if(owner.lastGood || owner.lastSuccess===undefined) {
+        const previous=owner.speech??registry?.getProviderModels(speechProvider)??cachedSpeech?.();
+        if(previous?.some(row=>!speechTwins?.has(row.id)) && !previous.some(row=>metadata.get(row.id)?.kind==='tts')) {
+          throw new GatewayError('OmniRoute speech is retaining the last successful catalog','cancelled');
+        }
+      }
+      owner.speech=speechTwins?models.filter(row=>row.kind==='tts' && speechTwins.has(row.id)):[];
+      return owner.speech;
+    },
+  });
   pi.registerProvider(PROVIDER,transport==='native'?{...registration,...pair}:registration);
 
   function currentTransport():Transport|'lost' {
@@ -177,7 +282,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     return transport;
   }
   function resumeNative():boolean {
-    if(!pair)return false;
+    if(!pair || registry && !state.routes.guard.canRestore())return false;
     if(!registry) {
       // A sessionless SDK can install this pair immediately; a one-shot CLI
       // can leave it queued forever. Only the paired wrapper proves the drain.
@@ -191,27 +296,25 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     transport='native';
     return currentTransport()==='native';
   }
-  function ensureNative():boolean {
-    const restore=recheck.delete(state.routes);
-    return currentTransport()==='native' && (!restore || witnessedHook) || resumeNative();
+  function ensureNative(force=false):boolean {
+    return state.routes.guard.registered && (!force && currentTransport()==='native' || resumeNative());
   }
   function syncModels(ctx:ExtensionContext,beforeTurn=false):boolean {
-    if(!pair)return false;
+    if(!pair || !state.routes.guard.registered)return false;
     const installed=currentTransport();
     const selected=ctx.models.current();
-    const restore=recheck.delete(state.routes);
     if(selected?.provider===PROVIDER)state.routes.remember(selected);
-    if(beforeTurn && !restore && installed==='native' && !legacy(selected))return false;
+    if(beforeTurn && installed==='native' && !legacy(selected))return false;
     const models=ctx.modelRegistry.getProviderModels(PROVIDER);
     for(const model of models)state.routes.remember(model);
     // A stale custom selection cannot be mapped by OMP while the hook is
     // installed. Fail that selection closed rather than unguard native chat.
     if(!state.routes.hasChat(legacy) || nativeRequired()) {
-      if(restore || installed!=='native')resumeNative();
+      if(installed!=='native')resumeNative();
       return false;
     }
     if(installed!=='native') {
-      if(restore || installed==='lost')pi.registerProvider(PROVIDER,{api:'omniroute-chat',streamSimple:registration.streamSimple});
+      if(installed==='lost')pi.registerProvider(PROVIDER,{api:'omniroute-chat',streamSimple:registration.streamSimple});
       return false;
     }
     // Only a legacy-only roster can safely use the scoped adapter alone.
@@ -221,17 +324,28 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     transport='scoped';
     return true;
   }
-  function detach():void {
-    state.routes.detach(session);
+  function detach(shutdown=false):void {
+    cli?.detach();
+    cli=undefined;
+    const routes=state.routes;
+    const final=routes.sessions.size===1 && routes.sessions.has(session);
+    const survivor=shutdown && final && pair && routes.guard.registered?nativeSurvivor(routes):undefined;
+    const unregister=survivor && routes.guard.canRestore();
+    if(!registry || routes.sessions.has(session))invalidate(state);
+    routes.detach(session);
     session.inspection.detach();
     provider.doctorChecks=undefined;
     session.selected=undefined;
     resetWireSession(session);
-    if(registry && !state.routes.sessions.size) {
+    if(registry && final) {
       registries.delete(registry);
-      // Another registry clearing its source can remove the provider-wide
-      // hook even if the surviving source still owns the custom API.
-      if(pair)for(const routes of activeRoutes())recheck.add(routes);
+      if(survivor) {
+        // Auth may already have resolved before a request queued for a slot.
+        // Sever this source's association before restoring the shared hook,
+        // so the host's subsequent source clear cannot remove it again.
+        if(unregister)registry.unregisterProvider(PROVIDER);
+        survivor.ensureNative!(true);
+      }
     }
   }
   function attach(ctx:ExtensionContext):void {
@@ -241,7 +355,19 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       if(registry && registry!==ctx.modelRegistry)state=initialState();
       registries.set(ctx.modelRegistry,state);
     }
+    cli?.detach();
+    cli=undefined;
     registry=ctx.modelRegistry;
+    if(!state.routes.sessions.size) {
+      const attached=state;
+      const host=registry;
+      attached.routes.guard.start(host,()=>{
+        invalidate(attached);
+        nativeSurvivor(attached.routes)?.ensureNative?.(true);
+      },()=>{
+        if(pair)for(const row of host.getProviderModels(PROVIDER))attached.routes.remember(row);
+      });
+    }
     session=newSession(ctx);
     session.stream=createStream?.(session,state);
     if(pair)session.ensureNative=ensureNative;
@@ -249,13 +375,15 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   }
   function readiness(ctx:ExtensionContext):boolean {
     const selected=ctx.models?.current();
+    if(registry && !state.routes.guard.registered)return false;
     if(pair)return currentTransport()===(legacy(selected)?'scoped':'native');
     if(legacy(selected))return true;
     if(selected?.provider===PROVIDER)return false;
     return state.catalog.models.some(model=>model.api==='omniroute-chat');
   }
   const provider:Registration={
-    get state(){return state;},get inspection(){return session.inspection;},attach,detach,syncModels,readiness,
+    get state(){return state;},get inspection(){return session.inspection;},speechProvider,attach,detach,syncModels,readiness,
+    invalidateDiscovery(){invalidate(state);},
     wireSessionId(ctx) {
       if(!registry)return ctx.sessionManager?.getSessionId?.();
       return registry===ctx.modelRegistry?state.routes.wireId(session):undefined;

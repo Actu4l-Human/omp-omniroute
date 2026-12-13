@@ -182,6 +182,25 @@ test('malformed recognized fields and a bare allow flag are not protected authen
   assert.doesNotMatch(JSON.stringify(report),/private detail|secret/);
  }
 });
+test('only a coherent first page of sessions can independently verify the bearer',async()=>{
+ const sessions=[{id:'as_private'}];
+ for(const [payload,expected] of [
+  [{sessions,total:1,limit:20,offset:0},'ok'],
+  [{sessions,total:2,limit:1,offset:0},'ok'],
+  [{sessions},'warning'],
+  [{sessions,limit:20,offset:0},'warning'],
+  [{sessions,total:1,offset:0},'warning'],
+  [{sessions,total:1,limit:20},'warning'],
+  [{sessions,total:0,limit:20,offset:0},'warning'],
+  [{sessions,total:2,limit:20,offset:1},'warning'],
+  [{sessions,total:2,limit:20,offset:0},'warning'],
+  [{sessions:[...sessions,{id:'as_second'}],total:2,limit:1,offset:0},'warning'],
+ ] as const){
+  const report=await doctorWithOnly(protectedPaths.sessions,Response.json(payload));
+  for(const id of ['sessions','authentication'])assert.equal(report.checks.find(c=>c.id===id)?.status,expected,JSON.stringify(payload));
+  assert.doesNotMatch(JSON.stringify(report),/as_private|as_second/);
+ }
+});
 test('each protected route can independently verify a bearer even with zero usage or no configured limits',async()=>{
  for(const [id,path] of Object.entries(protectedPaths)){
   const report=await doctorWithOnly(path,fixture(path));

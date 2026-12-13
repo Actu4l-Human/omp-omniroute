@@ -3,8 +3,17 @@ import {PROVIDER,compileGlob,isModelId,positiveInt,type Config} from './catalog.
 import {getCatalogPages} from './catalog-pages.ts';
 import {asRecord,GatewayError,safeLabel} from './gateway.ts';
 
+export const judgmentProviders=[`${PROVIDER}-systemone`,`${PROVIDER}-decisions`] as const;
+
+function isJudgeRow(row:Record<string,unknown>):boolean {
+  if(row.api_format!=='systemone' && row.api_format!=='decisions')return false;
+  return row.type===undefined || row.type==='decisions' ||
+    (row.api_format==='systemone' && Array.isArray(row.supported_endpoints) && row.supported_endpoints.includes('decisions'));
+}
+
 async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeof fetch,envKey?:string):Promise<unknown[]> {
-  const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'judges',envKey);
+  // Validate the shared catalog before filtering: a valid empty selection must clear the cached roster.
+  const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'judges',envKey,isJudgeRow);
   const status=headers.get('X-OmniRoute-Catalog-Status')?.trim().toLowerCase();
   const marker=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
   // Returning a partial roster would evict authorized last-good rows from OMP's cache.
@@ -28,20 +37,21 @@ export function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:typeof
   }
 
   // OMP applies base URLs provider-wide. TypeSafe appends /v1/systemone; Decisions appends /decisions.
-  for(const [format,api,baseUrl] of [
-    ['systemone','typesafe',config.baseUrl.replace(/\/v1$/,'')],
-    ['decisions','openai-decisions',config.baseUrl],
+  for(const [provider,format,api,baseUrl] of [
+    [judgmentProviders[0],'systemone','typesafe',config.baseUrl.replace(/\/v1$/,'')],
+    [judgmentProviders[1],'decisions','openai-decisions',config.baseUrl],
   ] as const){
     const stateHint=format==='systemone'?' [state: nonempty string or record; wrap arrays in {items}]':'';
-    pi.registerProvider(`${PROVIDER}-${format}`,{
+    pi.registerProvider(provider,{
       api,baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,
+      ...(format==='decisions'?{rules:{'judgment-questions-max':400}}:{}),
       async fetchDynamicModels(key){
         const rows=await discover(key);
         const seen=new Set<string>();
         const models:(ProviderModelConfig & {supportsTools:false})[]=[];
         for(const candidate of rows){
           const row=asRecord(candidate);
-          if(!row || row.api_format!==format)continue;
+          if(!row || row.api_format!==format || !isJudgeRow(row))continue;
           const id=row.id;
           if(!isModelId(id)||seen.has(id))continue;
           if(include.length && !include.some(pattern=>pattern.test(id)))continue;

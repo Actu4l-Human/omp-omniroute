@@ -83,6 +83,14 @@ test('paid requests send JSON once to the configured gateway; fal polling only r
   assert.equal(request.headers.get('authorization'),'Bearer fixture-key');
  }
 });
+test('usage rejects C0 and DEL in bearer credentials before dispatch',async()=>{
+ let sent=false;
+ const send:typeof fetch=async()=>{sent=true;return Response.json({});};
+ for(const key of ['\x00key','\tkey','bad\nkey','key\r','bad\x1bkey','\x1fkey','\x7fkey']){
+  await assert.rejects(getGatewayJson(local,'usage',key,send),{code:'config'});
+ }
+ assert.equal(sent,false);
+});
 test('invalid job IDs, credentials, cancellation and unserializable bodies never dispatch a request',async()=>{
  let sent=false;
  const send:typeof fetch=async()=>{sent=true;return Response.json({});};
@@ -235,6 +243,47 @@ test('a 200 error or refusal cannot publish an empty or partially successful cat
    assert.equal(requests,page);
   }
  }
+});
+test('a terminal speech twin after a full page ending in transcription preserves all 501 listings',async()=>{
+ const id='provider/audio';
+ const first=[...Array.from({length:499},(_,i)=>({id:`provider/chat-${i}`,type:'chat'})),{id,type:'audio',subtype:'transcription'}];
+ const speech={id,type:'audio',subtype:'speech'};
+ const cursors:(string|null)[]=[];
+ const result=await fetchCatalog(local,'fixture-key',async url=>{
+  cursors.push(new URL(String(url)).searchParams.get('after'));
+  return Response.json(cursors.length===1?{data:first,has_more:true,last_id:id}:{data:[speech],has_more:false,last_id:id});
+ });
+ assert.deepEqual(cursors,[null,id]);
+ assert.deepEqual(result.data,[...first,speech]);
+});
+test('new metadata cannot advance a repeated listing and a new subtype cannot advance a repeated cursor',async()=>{
+ const id='provider/audio';
+ const transcription={id,type:'audio',subtype:'transcription'};
+ for(const end of [
+  {data:[{...transcription,created:2}],has_more:false,last_id:id},
+  {data:[{...transcription,subtype:'speech'}],has_more:true,last_id:id},
+ ]){
+  let requests=0;
+  await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+   if(++requests===1)return Response.json({data:[{...transcription,created:1}],has_more:true,last_id:id});
+   return Response.json(end);
+  }),{code:'invalid-shape'});
+  assert.equal(requests,2);
+ }
+});
+test('only unusable IDs on a continuation invalidate the entire catalog',async()=>{
+ for(const id of ['x'.repeat(513),'vendor/bad\x00id','vendor/bad\x85id']){
+  let requests=0;
+  await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+   if(++requests===1)return Response.json({data:[{id:'a'}],has_more:true,last_id:'a'});
+   return Response.json({data:[{id}],has_more:false});
+  }),{code:'invalid-shape'});
+  assert.equal(requests,2);
+ }
+});
+test('an explicitly empty first and only page is a complete catalog',async()=>{
+ const result=await fetchCatalog(local,'fixture-key',async()=>Response.json({data:[],has_more:false,last_id:null}));
+ assert.deepEqual(result,{data:[]});
 });
 test('cycles, repeated terminal pages and empty follow-ups never return a partial roster',async()=>{
  const a={data:[{id:'a'}],has_more:true,last_id:'a'};

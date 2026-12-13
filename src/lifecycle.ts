@@ -4,6 +4,7 @@ import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError} from './gateway.ts';
+import {judgmentProviders} from './judgments.ts';
 import type {Registration} from './registration.ts';
 
 function isChat(model:{kind?:Model['kind']}):boolean {
@@ -23,6 +24,7 @@ const modelUpdateMessages={
   pending:'Selected-model metadata is waiting for the session to become idle.',
   missing:'The selected OmniRoute model is absent from the latest discovered catalog. It remains selected; choose an available model or check filters and refresh.',
   incompatible:'The selected OmniRoute model has an incompatible kind for chat. The selection was not changed; choose a chat model or check the catalog and refresh.',
+  alias:'OMP resolved the selected OmniRoute ID to a different model. The selection was not changed; choose an exact match or check the catalog and refresh.',
   rejected:'Selected-model metadata was not applied because OMP could not resolve model authentication. Check authentication and run /omniroute-refresh while idle.',
   failed:'Selected-model metadata could not be applied. The catalog was refreshed; retry /omniroute-refresh while idle and check OMP diagnostics if this persists.',
 } as const;
@@ -56,22 +58,42 @@ function discoverySummary(state:Registration['state'],skipped:boolean):string {
   return `Connectivity: ${connectivity}. Credentials: ${credentials}.\nCatalog freshness: ${freshness}.${retained}${warning}`;
 }
 
+// OMP can resolve a failed online pass with cached rows and an error in the
+// discovery state. A successful empty result, however, is authoritative.
+async function refreshProvider(ctx:ExtensionContext,id:string):Promise<boolean> {
+  const registry=ctx.modelRegistry;
+  try {
+    await registry.refreshDiscoverableProviders([id],'online');
+    if(typeof registry.getProviderDiscoveryState!=='function')return true;
+    const state=registry.getProviderDiscoveryState(id);
+    return !!state && state.error===undefined && !state.stale && (state.status==='ok' || state.status==='empty');
+  } catch {
+    // Never expose host errors, which may include credential resolver details.
+    return false;
+  }
+}
+
 export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Show) {
   let alertBaseline:Catalog|undefined;
   let lastChanges:{at:string;changes:CatalogDiff}|undefined;
   let pending:Promise<void>|undefined;
   let pendingGeneration=0;let sessionGeneration=0;
   let pendingControlRevision=0;
+  let discovering=false;
+  let failedJudgments:readonly string[]=[];
+  let idleRebind:Promise<void>|undefined;
   let cancelIdleRebind:(()=>void)|undefined;
   let cancelInterval:(()=>void)|undefined;
   let modelUpdate:{id:string;state:ModelUpdateState}|undefined;
   let skippedAt:number|undefined;
   const discoverySkipped=()=>skippedAt===provider.state.discoveryAttempts;
 
-  function chatRow(ctx:ExtensionContext,selected:Model):Model|'missing'|'incompatible'|'unknown' {
+  function chatRow(ctx:ExtensionContext,selected:Model):Model|'missing'|'incompatible'|'alias'|'unknown' {
     const current=ctx.modelRegistry.find(PROVIDER,selected.id);
     const discovered=provider.state.catalog.models.find(model=>model.id===selected.id);
     if(!discovered || !current)return provider.state.lastGood?'unknown':'missing';
+    // OMP's find can resolve a collapsed thinking variant to the base model.
+    if(current.provider!==selected.provider || current.id!==selected.id)return 'alias';
     // A refreshed ID can change role, and OMP's rebuilt row can differ from discovery.
     if(!isChat(selected) || !isChat(discovered) || !isChat(current))return 'incompatible';
     return current;
@@ -94,7 +116,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   const hasWarning=(ctx?:ExtensionContext)=>{
     const {lastError,lastGood,catalog}=provider.state;
     const update=ctx && currentModelUpdate(ctx);
-    return !!lastError || lastGood || discoverySkipped() || catalog.diagnostics.overrides.unmatched.length>0 || (!!update && update.state!=='pending');
+    return !!lastError || lastGood || discoverySkipped() || failedJudgments.length>0 || catalog.diagnostics.overrides.unmatched.length>0 || (!!update && update.state!=='pending');
   };
   const summary=(ctx:ExtensionContext)=>{
     const {catalog,lastSuccess,lastError,lastFailure,lastGood}=provider.state;
@@ -109,6 +131,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       discoverySummary(provider.state,discoverySkipped()),
       `${catalog.models.length} model(s), ${catalog.skipped} skipped${skipped?` (${skipped})`:''}. Last fresh success: ${lastSuccess!==undefined?new Date(lastSuccess).toISOString():'none in this session'}.`,
       failure,
+      ...failedJudgments.map(id=>`Judgment refresh failed for ${id}. OMP may be using cached models.`),
       `Chat interception: ${provider.readiness(ctx)?'ready':'not ready'}. Selected model: ${selectionSummary(ctx)}.${update?` ${modelUpdateMessages[update.state]}`:''}`,
       permissionSummary(provider),
       fallbacks?`Fallback limits (${fallbacks}). Use /omniroute-model <id> and exact-ID overrides to supply verified limits.`:'',
@@ -124,7 +147,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     if(!ctx.hasUI)return;
     const status=lastError?stale:discoverySkipped()?'OmniRoute: extension discovery not invoked':
       `OmniRoute: ${catalog.models.length} models${lastGood?'; reachable, last-good catalog':''}${unmatched?`; ${unmatched} unmatched overrides`:''}${update?`; selected model ${update.state}`:''}`;
-    ctx.ui.setStatus('omniroute',status);
+    ctx.ui.setStatus('omniroute',failedJudgments.length?`${status}; refresh failed: ${failedJudgments.join(', ')}`:status);
   }
   function setModelUpdate(ctx:ExtensionContext,id:string,state:ModelUpdateState):void {
     const previous=currentModelUpdate(ctx);
@@ -156,10 +179,11 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       setModelUpdate(ctx,id,'pending');
       // agent_end can precede the host becoming idle. A managed timer also covers
       // discovery completing during that unwind, without another catalog request.
-      const idleTimer=ctx.setTimeout(()=>{
+      const idleTimer=ctx.setTimeout(async()=>{
         if(cancelIdleRebind!==cancel)return;
         cancelIdleRebind=undefined;
-        return rebindSelected(ctx,id,generation);
+        idleRebind=rebindSelected(ctx,id,generation);
+        try {await idleRebind;} finally {idleRebind=undefined;}
       },100);
       const cancel=()=>ctx.clearTimer(idleTimer);
       cancelIdleRebind=cancel;
@@ -178,6 +202,33 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       if(generation===sessionGeneration)updateStatus(ctx);
     }
   }
+  async function discoverCatalog(ctx:ExtensionContext,generation:number):Promise<void> {
+    const owner=provider.state;
+    const {discoveryAttempts,catalog,lastGood,lastSuccess}=owner;
+    discovering=true;
+    const accepted=await refreshProvider(ctx,PROVIDER);
+    discovering=false;
+    if(generation!==sessionGeneration)return;
+    // A configured manager can shadow the extension. An advanced attempt
+    // counter alone is not success: OMP's timeout doesn't cancel the callback.
+    const invoked=owner.discoveryAttempts!==discoveryAttempts;
+    skippedAt=accepted && !invoked?discoveryAttempts:undefined;
+    if(accepted && invoked && owner.catalog!==catalog && !owner.lastError) {
+      // Only project an accepted pass. A configured manager can shadow the
+      // primary, and a failed refresh must not clear the cached speech roster.
+      const speech=provider.speechProvider;
+      if(speech && ctx.modelRegistry.hasProvider?.(speech))await refreshProvider(ctx,speech);
+      return;
+    }
+    provider.invalidateDiscovery();
+    if(discoverySkipped())return;
+    // The callback may have published just before the host rejected its result.
+    owner.catalog=catalog;owner.lastGood=lastGood;owner.lastSuccess=lastSuccess;
+    if(!invoked || !owner.lastError) {
+      owner.lastError='OMP did not accept the OmniRoute discovery result';
+      owner.lastFailure=undefined;
+    }
+  }
   // A stale caller must neither schedule a trailing pass nor notify the new session.
   async function refresh(ctx:ExtensionContext):Promise<boolean> {
     const generation=sessionGeneration;
@@ -193,12 +244,18 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     pending=(async()=>{
       try {
         if(typeof ctx.modelRegistry.refreshDiscoverableProviders!=='function')throw new Error('This extension requires OMP 18.18.1 or later');
-        const attempts=owner.discoveryAttempts;
-        await ctx.modelRegistry.refreshDiscoverableProviders([PROVIDER],'online');
-        if(generation!==sessionGeneration)return;
-        // OMP can run a configured discovery manager instead of fetchDynamicModels.
-        skippedAt=owner.discoveryAttempts===attempts?attempts:undefined;
         clearIdleRebind();
+        // Once fired, the timer's setModel can still be awaiting authentication.
+        // Let that write land before comparing the next roster to the selection.
+        if(idleRebind)await idleRebind;
+        if(generation!==sessionGeneration)return;
+        const discovery=discoverCatalog(ctx,generation);
+        if(owner.config.judgments) {
+          const [,results]=await Promise.all([discovery,Promise.all(judgmentProviders.map(id=>refreshProvider(ctx,id)))]);
+          if(generation!==sessionGeneration)return;
+          failedJudgments=judgmentProviders.filter((_,index)=>!results[index]);
+        } else await discovery;
+        if(generation!==sessionGeneration)return;
         if(provider.syncModels(ctx))await rehydrate(ctx);
         if(generation!==sessionGeneration)return;
         const selected=ctx.models.current();
@@ -223,16 +280,17 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     try {await pending;} finally {pending=undefined;}
     return generation===sessionGeneration;
   }
-  function stop():void {
+  function stop(shutdown=false):void {
     sessionGeneration++;clearIdleRebind();modelUpdate=undefined;
     cancelInterval?.();cancelInterval=undefined;
-    provider.detach();
+    if(discovering)provider.invalidateDiscovery();
+    provider.detach(shutdown);
   }
   function start(ctx:ExtensionContext):boolean {
     stop();
     const previous=provider.state;
     provider.attach(ctx);
-    if(previous!==provider.state)skippedAt=undefined;
+    if(previous!==provider.state){skippedAt=undefined;failedJudgments=[];}
     const needsRefresh=provider.syncModels(ctx);
     const generation=sessionGeneration;
     const timer=ctx.setInterval(()=>{if(generation===sessionGeneration)return refresh(ctx);},provider.state.config.refreshMs);
@@ -253,9 +311,9 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.on('session_branch',transition);
   // /clear rotates the provider session without changing the transcript binding.
   pi.on('session_clear',()=>provider.resetWireSession());
-  pi.on('session_shutdown',stop);
+  pi.on('session_shutdown',()=>stop(true));
   pi.on('agent_end',()=>provider.foreground(false));
-  pi.on('before_agent_start',async(_event,ctx)=>{
+  async function prepareTurn(event:{type:string},ctx:ExtensionContext):Promise<void> {
     const generation=sessionGeneration;
     // A picker can replace a cached selection, or a different registry can
     // clear the provider-wide hook without changing this session's roster.
@@ -263,10 +321,13 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     if(generation!==sessionGeneration)return;
     const selected=ctx.models.current();
     provider.foreground(!selected || selected.provider===PROVIDER);
-    if(selected?.provider===PROVIDER && selected.api==='omniroute-chat' && !provider.readiness(ctx)) {
+    if(event.type!=='agent_start' && selected?.provider===PROVIDER && selected.api==='omniroute-chat' && !provider.readiness(ctx)) {
       show(ctx,'This legacy OmniRoute selection cannot use the active native chat hook. Select a current chat model before retrying.','warning');
     }
-  });
+  }
+  pi.on('before_agent_start',prepareTurn);
+  // Bare resume and manual retry can bypass before_agent_start.
+  pi.on('agent_start',prepareTurn);
   pi.registerCommand('omniroute-refresh',{description:'Refresh only the OmniRoute model catalog now',handler:async(_args,ctx)=>{
     if(await refresh(ctx))show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
   }});

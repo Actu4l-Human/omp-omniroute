@@ -5,6 +5,8 @@ import {asRecord,GatewayError,requestGateway} from './gateway.ts';
 
 // OMP types only list built-in engines, but its presenter also displays extension provider IDs.
 const searchProvider=PROVIDER as SearchProviderId;
+const cooldownMs=5*60_000;
+const maxCooldowns=256;
 
 function text(value:unknown,limit:number):string|undefined {
   if(typeof value!=='string')return undefined;
@@ -47,6 +49,9 @@ function searchResponse(payload:unknown,limit:number):SearchResponse {
 }
 
 export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<ProviderConfig,'rules'|'webSearch'> {
+  // Mirrored calls run here, but RPC loses SearchProviderError identity in the worker.
+  // Mirror OMP's five-minute window within this registration, never across gateways.
+  const rateLimitedUntil=new Map<string,number>();
   return {
     // This selects OMP's API-key availability check, not its OpenAI search transport.
     ...(config.webSearch?{rules:{'web-search':'openai'}}:{}),
@@ -59,6 +64,14 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<Provi
       const query=params.query.trim();
       if(!query || query.length>500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(query)){
         throw new GatewayError('OmniRoute search requires a query of 1 to 500 characters without control codes','config');
+      }
+      if(!params.explicit){
+        const until=rateLimitedUntil.get(model.id);
+        if(until!==undefined){
+          // A local skip is not another HTTP 429: don't restart OMP's cooldown.
+          if(until>Date.now())throw new Error('OmniRoute search skipped: rate-limited (429)');
+          rateLimitedUntil.delete(model.id);
+        }
       }
       const requested=params.numSearchResults??params.limit??5;
       const limit=Number.isFinite(requested)?Math.min(100,Math.max(1,Math.trunc(requested))):5;
@@ -74,6 +87,11 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch):Pick<Provi
       }catch(error){
         signal?.throwIfAborted();
         if(!(error instanceof GatewayError) || error.code!=='http')throw error;
+        if(error.status===429){
+          rateLimitedUntil.delete(model.id);
+          if(rateLimitedUntil.size>=maxCooldowns)rateLimitedUntil.delete(rateLimitedUntil.keys().next().value!);
+          rateLimitedUntil.set(model.id,Date.now()+cooldownMs);
+        }
         // OMP checks class identity for cooldowns; its Bun module cannot load at Node adapter startup.
         const {SearchProviderError}=await import('@oh-my-pi/pi-coding-agent/web/search/types');
         signal?.throwIfAborted();

@@ -5,12 +5,11 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { readConfig } from '../src/catalog.ts';
 import { saveVideo, validateVideoFilename } from '../src/video-output.ts';
+import { mp4, webm } from './video-fixtures.ts';
 
 const origin='http://127.0.0.1:8888';
 const config=readConfig({OMNIROUTE_BASE_URL:origin+'/proxy/v1'});
 const key='fixture-key';
-const mp4=Buffer.from('000000186674797069736f6d0000020069736f6d6d703432','hex');
-const webm=Buffer.from('1a45dfa3874282847765626d','hex');
 const media='/proxy/v1/media/none__0123456789abcdef0123456789abcdef.mp4';
 const artifact='/api/v1/fal/jobs/5da65bda-d5a8-434a-a941-772c852c341d?artifact=39b027b0-01a3-4fc8-9021-f28840224f56';
 const headers={'content-type':'video/mp4'};
@@ -39,17 +38,39 @@ test('base64 video bytes are written owner-only and existing files are never rep
   const file=join(cwd,'take-1.mp4');
   assert.equal(await saveVideo(config,key,offline,cwd,'take-1.mp4',inline),mp4.length);
   if(process.platform!=='win32')assert.equal((await lstat(file)).mode&0o777,0o600);
-  await assert.rejects(saveVideo(config,key,offline,cwd,'take-1.mp4',{b64_json:Buffer.concat([mp4,mp4]).toString('base64')}),/exist|overwrite/i);
+  const alternate=Buffer.concat([mp4,Buffer.from('0000000866726565','hex')]); // Empty free box.
+  await assert.rejects(saveVideo(config,key,offline,cwd,'take-1.mp4',{b64_json:alternate.toString('base64')}),/exist|overwrite/i);
   assert.deepEqual(await readFile(file),mp4);
   assert.deepEqual(await readdir(cwd),['take-1.mp4']);
 });
 
 test('padded base64 across decode chunks preserves the complete WebM byte sequence',async t=>{
   const cwd=await directory(t);
-  const bytes=Buffer.concat([webm,Buffer.alloc(200000,0x71)]);
+  // Append an EBML Void inside the Segment, preserving the existing seek offsets.
+  const padding=Buffer.alloc(200004,0x71);
+  padding[0]=0xec;
+  padding.writeUIntBE(0x200000+padding.length-4,1,3);
+  const bytes=Buffer.concat([webm,padding]);
+  const sizeOffset=webm.indexOf(Buffer.from('18538067','hex'))+4;
+  bytes.writeBigUInt64BE(webm.readBigUInt64BE(sizeOffset)+BigInt(padding.length),sizeOffset);
   const size=await saveVideo(config,key,offline,cwd,'scene.webm',{b64_json:bytes.toString('base64')});
   assert.equal(size,bytes.length);
   assert.deepEqual(await readFile(join(cwd,'scene.webm')),bytes);
+});
+
+test('failed staging cleanup warns without reporting an already published video as lost',{skip:process.platform==='win32'},async t=>{
+  const cwd=await directory(t);
+  const warnings:unknown[][]=[];
+  const size=await saveVideo(config,key,async()=>{
+    const [stage]=await readdir(cwd);
+    await writeFile(join(cwd,stage,'private-marker'),'keep');
+    return new Response(webm,{headers:{'content-type':'video/webm'}});
+  },cwd,'published.webm',{url:'/v1/media/clip.webm'},undefined,(...args:unknown[])=>{warnings.push(args);});
+  assert.equal(size,webm.length);
+  assert.deepEqual(await readFile(join(cwd,'published.webm')),webm);
+  assert.equal(warnings.length,1);
+  assert.ok(!String(warnings).includes(cwd));
+  assert.doesNotMatch(String(warnings),/private-marker|fixture-key/);
 });
 
 test('video output refuses both existing and dangling symlinks',{skip:process.platform==='win32'},async t=>{
@@ -125,6 +146,36 @@ test('base64 requires one unambiguous, bounded, canonical video matching the req
   assert.deepEqual(await readdir(cwd),[]);
 });
 
+test('inline and downloaded videos must contain more than a signature, complete headers or a truncated container',async t=>{
+  const cwd=await directory(t);
+  const image=Buffer.from(mp4);
+  image.write('pict',image.indexOf('vide')); // Keep the MP4 brand but replace the video handler.
+  const otherEbml=Buffer.from(webm);
+  otherEbml.write('fake',otherEbml.indexOf('webm'));
+  const audioOnly=Buffer.from(webm);
+  audioOnly[audioOnly.indexOf(Buffer.from('838101','hex'))+2]=2; // TrackType: audio.
+  const segment=webm.indexOf(Buffer.from('18538067','hex'));
+  const cluster=webm.lastIndexOf(Buffer.from('1f43b675','hex'));
+  for(const [description,format,bytes] of [
+    ['MP4 signature','mp4',mp4.subarray(0,12)],
+    ['ftyp only','mp4',mp4.subarray(0,mp4.readUInt32BE(0))],
+    ['image handler','mp4',image],
+    ['truncated moov','mp4',mp4.subarray(0,-1)],
+    ['EBML signature','webm',webm.subarray(0,4)],
+    ['EBML header only','webm',webm.subarray(0,segment)],
+    ['non-WebM document','webm',otherEbml],
+    ['no video track','webm',audioOnly],
+    ['truncated cluster','webm',webm.subarray(0,cluster+16)],
+  ] as const){
+    const filename=`invalid.${format}`;
+    await assert.rejects(saveVideo(config,key,offline,cwd,filename,{b64_json:bytes.toString('base64')}),{code:'invalid-shape'},description);
+    assert.deepEqual(await readdir(cwd),[],description);
+    const fetchImpl=async()=>new Response(bytes,{headers:{'content-type':`video/${format}`}});
+    await assert.rejects(saveVideo(config,key,fetchImpl,cwd,filename,{url:`/v1/media/${filename}`}),{code:'invalid-shape'},description);
+    assert.deepEqual(await readdir(cwd),[],description);
+  }
+});
+
 test('only gateway media and artifact GETs receive the bearer; split signatures survive streaming',async t=>{
   const cwd=await directory(t);
   const root=readConfig({OMNIROUTE_BASE_URL:origin});
@@ -148,7 +199,7 @@ test('only gateway media and artifact GETs receive the bearer; split signatures 
       calls.push([String(url),init?.method,init?.redirect,new Headers(init?.headers).get('authorization')]);
       return new Response(new ReadableStream({start(stream){
         stream.enqueue(mp4.subarray(0,5));stream.enqueue(mp4.subarray(5));stream.close();
-      }}),{headers:{'content-type':'Video/MP4; codecs="avc1"'}});
+      }}),{headers:{'content-type':'Video/MP4; codecs="vp09"'}});
     },cwd,filename,{url:path});
     assert.equal(size,mp4.length);
     assert.deepEqual(await readFile(join(cwd,filename)),mp4);

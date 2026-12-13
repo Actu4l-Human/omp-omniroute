@@ -1,7 +1,7 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Config} from './catalog.ts';
 import {fetchModelHealth,runDoctor,type DoctorReport} from './doctor.ts';
-import {redactCredentials} from './redaction.ts';
+import {redactCredentials,validCredential} from './redaction.ts';
 import type {Registration} from './registration.ts';
 import {querySessions,scopedSpend} from './session-query.ts';
 import {fetchSpend,SPEND_RANGES} from './spend.ts';
@@ -34,10 +34,7 @@ function sessionCompletions(prefix:string) {
 
 async function credentials(ctx:ExtensionContext,sessionId:string|undefined) {
   try {
-    const key=await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,sessionId);
-    const value=key?.trim();
-    if(!key || !value || value==='N/A' || value==='OMNIROUTE_API_KEY' || /[\r\n]/.test(key))return undefined;
-    return value;
+    return validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,sessionId));
   } catch {return undefined;}
 }
 
@@ -54,7 +51,7 @@ export function registerDiagnosticCommands(
     const sessionId=wireId();
     return {sessionId,current:()=>owner===binding?.() && sessionId===wireId()};
   }
-  async function lookup<T>(ctx:ExtensionContext,request:(key:string,sessionId?:string)=>Promise<T>,onReport?:(report:T)=>NoticeType,requiresSession=false):Promise<void> {
+  async function lookup(ctx:ExtensionContext,request:(key:string,sessionId?:string)=>Promise<unknown>,requiresSession=false):Promise<void> {
     const {sessionId,current}=session(ctx);
     if(requiresSession && !sessionId?.trim()){
       show(ctx,'The current OMP session ID is unavailable.','warning');
@@ -66,7 +63,7 @@ export function registerDiagnosticCommands(
       show(ctx,'OMP could not resolve a valid OmniRoute API key for this session. Check provider authentication.','warning');
       return;
     }
-    let report:T;
+    let report:unknown;
     try {report=await request(key,sessionId);}
     catch(error) {
       if(!current())return;
@@ -74,11 +71,7 @@ export function registerDiagnosticCommands(
       show(ctx,message,'warning',key);
       return;
     }
-    if(!current())return;
-    let type:NoticeType;
-    try {type=onReport?.(report)??'info';}
-    catch {show(ctx,'Unable to record the OmniRoute diagnostic report.','warning',key);return;}
-    show(ctx,report,type,key);
+    if(current())show(ctx,report,'info',key);
   }
 
   pi.registerCommand('omniroute-usage',{description:'Read key-scoped gateway usage and quota data',
@@ -89,7 +82,7 @@ export function registerDiagnosticCommands(
   });
   pi.registerCommand('omniroute-sessions',{description:`Inspect by id or list key-scoped sessions: /omniroute-sessions [id | [current] [--sort ${sessionSorts.join('|')}] [--limit 1-100] [--offset N] [--order asc|desc] [--from ISO] [--to ISO] [--project name] [--client name]]`,
     getArgumentCompletions:sessionCompletions,
-    handler:(args,ctx)=>lookup(ctx,(key,id)=>querySessions(settings(),key,args,id,fetchImpl,env.OMNIROUTE_API_KEY),undefined,/^current(?:\s|$)/.test(args.trimStart())),
+    handler:(args,ctx)=>lookup(ctx,(key,id)=>querySessions(settings(),key,args,id,fetchImpl,env.OMNIROUTE_API_KEY),/^current(?:\s|$)/.test(args.trimStart())),
   });
   pi.registerCommand('omniroute-spend',{description:`Show key, session or project usage and cost: ${spendUsage}`,
     getArgumentCompletions:prefix=>completions(prefix.trimStart(),spendChoices),
@@ -98,19 +91,25 @@ export function registerDiagnosticCommands(
       const range=SPEND_RANGES.find(value=>value===input);
       if(range)return lookup(ctx,key=>fetchSpend(settings(),key,range,fetchImpl,undefined,env.OMNIROUTE_API_KEY));
       if(!/^(session|project)(?:\s|$)/.test(input)){show(ctx,`Usage: ${spendUsage}`,'warning');return;}
-      await lookup(ctx,(key,id)=>scopedSpend(settings(),key,args,id,fetchImpl,env.OMNIROUTE_API_KEY),undefined,input==='session'||input==='project');
+      await lookup(ctx,(key,id)=>scopedSpend(settings(),key,args,id,fetchImpl,env.OMNIROUTE_API_KEY),input==='session'||input==='project');
     },
   });
+  let doctorGeneration=0;
   pi.registerCommand('omniroute-doctor',{description:'Validate local overrides and read-only authenticated catalog, version and health checks',
     handler:async(args,ctx)=>{
       if(args.trim()){show(ctx,'Usage: /omniroute-doctor','warning');return;}
-      await lookup(ctx,key=>{
-        const ready=provider?!!ctx.models && provider.readiness(ctx):undefined;
-        return runDoctor(settings(),key,fetchImpl,ready,env.OMNIROUTE_API_KEY);
-      },report=>{
-        onDoctor(report);
-        return report.checks.some(c=>c.status==='error')?'error':report.checks.some(c=>c.status==='warning')?'warning':'info';
-      });
+      // A newer local credential failure must supersede even an in-flight successful probe.
+      const generation=++doctorGeneration;
+      const {sessionId,current}=session(ctx);
+      const key=await credentials(ctx,sessionId);
+      if(generation!==doctorGeneration || !current())return;
+      const ready=key && provider?!!ctx.models && provider.readiness(ctx):undefined;
+      const report=await runDoctor(settings(),key,fetchImpl,ready,env.OMNIROUTE_API_KEY);
+      if(generation!==doctorGeneration || !current())return;
+      try {onDoctor(report);}
+      catch {show(ctx,'Unable to record the OmniRoute diagnostic report.','warning',key);return;}
+      const type=report.checks.some(c=>c.status==='error')?'error':report.checks.some(c=>c.status==='warning')?'warning':'info';
+      show(ctx,report,type,key);
     },
   });
   return async(ctx,id,display)=>{

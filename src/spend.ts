@@ -42,11 +42,11 @@ export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (stri
     if(byProvider.length>=MAX_PROVIDERS)break;
     byProvider.push({provider,...totals(r),successRatePct:num(r.successRatePct),avgLatencyMs:num(r.avgLatencyMs)});
   }
-  const models:SpendReport['byModel']=[];let validModels=0;
-  for(const candidate of Array.isArray(root.byModel)?root.byModel:[]) {
+  const models:SpendReport['byModel']=[];
+  const rows=Array.isArray(root.byModel)?root.byModel:[];
+  for(const candidate of rows) {
+    if(models.length>=MAX_MODELS)break;
     const r=asRecord(candidate);const model=str(r?.model);if(!r || !model)continue;
-    validModels++;
-    if(models.length>=MAX_MODELS)continue;
     models.push({model,provider:str(r.provider),...totals(r),successRatePct:num(r.successRatePct),avgLatencyMs:num(r.avgLatencyMs),lastUsed:str(r.lastUsed,40)});
   }
   const notes=['costUsd is the billed cost (flat-rate subscriptions count $0); listPriceUsd prices the same usage at list price. Totals can be partial for requests without a price.'];
@@ -55,7 +55,7 @@ export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (stri
     range,generatedAt:str(root.generatedAt,40),
     ...(coverage?{coverage:{from:str(coverage.from,40),to:str(coverage.to,40),retentionDays:num(coverage.retentionDays),...(typeof coverage.truncatedByRetention==='boolean'?{truncatedByRetention:coverage.truncatedByRetention}:{})}}:{}),
     summary:{...summaryTotals,successRatePct:num(summary.successRatePct),uniqueModels:num(summary.uniqueModels),avgLatencyMs:num(summary.avgLatencyMs),firstRequest:str(summary.firstRequest,40),lastRequest:str(summary.lastRequest,40)},
-    byProvider,byModel:models,byModelTruncated:root.byModelTruncated===true || validModels>MAX_MODELS,notes,
+    byProvider,byModel:models,byModelTruncated:root.byModelTruncated===true || models.length<rows.length,notes,
   };
 }
 export async function fetchSpend(config:Config,key:string|undefined,range:SpendRange='30d',fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string):Promise<SpendReport> {

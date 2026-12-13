@@ -4,9 +4,13 @@
 
 ## Environment
 
-Settings are read from the OMP process environment at extension load. Restart/reload after changing them. The extension does not load dotenv files itself, and [.env.example](../.env.example) is never loaded automatically. **OMP does load dotenv settings**, including the active profile's `agent/.env`; for a named profile the default path is `~/.omp/profiles/<name>/agent/.env`.
+**Set `OMNIROUTE_BASE_URL` and `OMNIROUTE_API_KEY` together in a trusted launch environment or the active profile's `agent/.env`.** For a named profile the default path is `~/.omp/profiles/<name>/agent/.env`; launch with `omp --profile <name>`. Keep both values out of project dotenv files. Start OMP only in a directory you trust: discovery can send a bearer before you start a turn.
 
-Existing nonempty process variables take precedence over OMP's dotenv loader. OMP checks project, active agent/profile, configuration-root, then home `.env` values for unset variables; Bun may already have loaded project dotenv values before OMP starts. A stale exported `OMNIROUTE_API_KEY` can therefore override the key in a named profile. Check the launching shell's environment without printing credentials, clear unintended overrides there, and launch with `omp --profile <name>`. The extension does not modify these sources. `/omniroute-controls` changes only in-memory settings shared by sessions using the same model registry; an override file is reread on discovery attempts.
+OMP resolves variables **one name at a time**, not as a URL/key pair. Nonempty process values win; OMP then checks project, active agent/profile, configuration-root and home `.env` files. Bun can load project dotenv values even earlier. A project URL could therefore be paired with a profile key, or a stale exported key with a profile URL. HTTPS would protect the connection to the wrong server.
+
+The extension uses OMP's launch-directory dotenv filter. If filtering changes either the URL or the key, or the host cannot provide the filter, the extension disables registration rather than silently falling back to another pair. Remove project overrides, check both exported names without printing the key, clear unintended overrides and restart OMP. The filter depends on what the host can identify; it cannot tell that a launcher exported untrusted values or bind a key to an approved origin. Check the effective OMP provider credential too.
+
+Settings are read at extension load. The extension does not edit dotenv files or load [.env.example](../.env.example). Restart OMP after changing the environment. `/omniroute-controls` changes only in-memory settings shared by sessions using the same model registry; an override file is reread on discovery attempts.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -26,7 +30,7 @@ Existing nonempty process variables take precedence over OMP's dotenv loader. OM
 | `OMNIROUTE_CATALOG_ALERTS` | `true` | Notify on meaningful catalog changes after the initial baseline |
 | `OMNIROUTE_OVERRIDES_FILE` | none | JSON override path; absolute recommended, relative resolved from OMP's working directory |
 | `OMNIROUTE_IMAGE_COUNT_BUDGET` | unset | Maximum images per request for vision-capable chat models, integer 1–2000; unset keeps OMP's default of 5, beyond which it drops older images (which also changes the cached prompt prefix). An exact-ID `image_count_budget` override wins. Too high a value makes an upstream reject image-heavy requests; if the gateway routes one model to several upstreams, use the smallest of their limits. For reference, OMP's own budgets are 90 for Claude through `anthropic` (600 on the official host), 200 for OpenAI and Gemini, 90 for OpenRouter, and 60 for xAI |
-| `OMNIROUTE_STICKY_SESSIONS` | `false` | Mask [chat session headers and session-derived Responses cache keys](#request-attribution-and-rate-limit-visibility-omniroute-3854) with opaque tags |
+| `OMNIROUTE_STICKY_SESSIONS` | `false` | Mask [recognized chat session headers, Messages metadata and Responses cache keys](#request-attribution-and-rate-limit-visibility-omniroute-3854) with opaque tags |
 | `OMNIROUTE_BYPASS_CACHE` | `false` | Ask the gateway to bypass its semantic cache for chat |
 | `OMNIROUTE_BYPASS_MEMORY` | `false` | Skip gateway memory/skills injection for chat |
 | `OMNIROUTE_NO_LOG` | `false` | Ask the gateway to omit request/response payloads from call logs while keeping the row (`x-omniroute-no-log`; unsupported servers may ignore it) |
@@ -38,7 +42,7 @@ HTTPS is recommended. URLs with embedded credentials, query parameters, or fragm
 
 Discovery and doctor request `GET /v1/models?limit=500`. When `has_more` is `true`, the next request sends the page's `last_id` as the URL-encoded `after` cursor. A legacy response with `data` and no `has_more` is a complete list. All pages share one `OMNIROUTE_TIMEOUT_MS` deadline, with limits of 5 MiB per page, 20 MiB decoded in total, 50 pages and 10,000 rows.
 
-A missing, repeated or mismatched cursor, a failed page, an explicit error or denial (even on HTTP 200), or an exceeded limit fails the whole fetch. A nonempty model catalog with **no usable IDs** also fails, preserving the prior catalog. A genuinely empty list or a valid list filtered down to zero is different: both can replace the roster.
+A missing, repeated or mismatched cursor, a failed page, an explicit error or denial (even on HTTP 200), or an exceeded limit fails the whole fetch. Each nonempty page must have a usable ID, and each continuation must add a usable listing. A speech row and a transcription row with the same ID count as distinct listings, not a repeated page. A genuinely empty catalog or a valid list filtered down to zero can replace the roster.
 
 The extension rejects catalog IDs and cursors that echo the effective key or `OMNIROUTE_API_KEY` before caching or reuse. It redacts known key echoes in catalog metadata before retention and in usage, session and spend labels before clipping. This does not protect arbitrary secrets or data already sent to the gateway. Never put credentials in model IDs, filters or project names.
 
@@ -46,7 +50,7 @@ The extension rejects catalog IDs and cursors that echo the effective key or `OM
 
 | Command | Effect |
 | --- | --- |
-| `/omniroute-refresh` | Force online discovery for this provider only |
+| `/omniroute-refresh` | Refresh `omniroute` and both enabled judge providers online; leave unrelated providers alone |
 | `/omniroute-status` | Show discovery and selected-model status, interception readiness, last doctor checks, skipped/fallback and unmatched override counts, and pricing caveats |
 | `/omniroute-model <ID or selector>` | Show mapping and override guidance or rejection reasons, plus [exact-ID health observations](#doctor-and-health) when available |
 | `/omniroute-usage` | Show detailed key usage, budgets, scoped limits and shared account snapshots from the [independently permitted usage endpoints](#usage-permission-and-reverse-proxies) |
@@ -61,7 +65,9 @@ The extension rejects catalog IDs and cursors that echo the effective key or `OM
 | `/omniroute-controls` | Show registry-wide settings; append a control and `on`/`off` to change it |
 | `/omniroute-video` | With `OMNIROUTE_VIDEO=true`, [generate a video or submit/poll a Fal job](#video) |
 
-`/omniroute-usage`, `/omniroute-sessions`, `/omniroute-spend`, `/omniroute-doctor` and the health lookup in `/omniroute-model` use the effective `omniroute` credential resolved by OMP, which can differ from `OMNIROUTE_API_KEY`. If a report shows unexpected usage or permissions, check OMP's provider credential as well as the launching environment. These commands do not use the key of another selected provider.
+`/omniroute-usage`, `/omniroute-sessions`, `/omniroute-spend`, `/omniroute-doctor`, model health and video use the effective `omniroute` credential resolved by OMP, not the key of another selected provider. OMP can pin a different credential to the verified primary provider session. Before that identity is known, unscoped operations use provider-wide resolution, not a possibly stale transcript ID. [Current-session lookups](#gateway-sessions-and-scoped-spend) require the verified identity.
+
+If resolution fails, these commands do not retry with an environment key. Blank values, `N/A`, the literal name `OMNIROUTE_API_KEY` and keys containing control characters such as CR or LF are not usable credentials. Remove stray whitespace when configuring the bearer. If reports differ between sessions, check provider authentication and the launch environment without displaying either key.
 
 Controls are `sticky`, `cache-bypass`, `memory-bypass`, `no-log`, `private`, `inspect`, and `alerts`. Change them while idle. They apply to subsequent requests across conversations sharing the model registry, not just the conversation that ran the command. Switching conversations does not reset controls; reloading the extension restores environment defaults. See [request controls](#inspector-alerts-and-request-controls) for what `private` changes.
 
@@ -71,14 +77,16 @@ Tab completion supplies control names with `on`/`off`, and known accepted or rej
 
 `/omniroute-status` reports local state, not a new permission probe. Read the results separately:
 
-- **Last doctor checks:** a snapshot for this session, not a guarantee about the key now in use. A missing check is not a denial. Run `/omniroute-doctor` after a key, permission or proxy change.
+- **Last doctor checks:** a snapshot for this session, not a guarantee about the key now in use. A missing check is not a denial. Run `/omniroute-doctor` after a key, permission or proxy change. If OMP can no longer resolve a valid key, the new local failure replaces the previous permission results.
 - **Catalog freshness:** even a successful GET can return a cached snapshot. `X-OmniRoute-Catalog: last-good` or `stale` on any page is not a fresh discovery and does not advance the last fresh success time. Retry `/omniroute-refresh` once the gateway recovers.
 - **Discovery shadowing:** if OMP finishes an online refresh without calling this provider's discovery, check for an `omniroute` discovery configuration in `models.yml`. This does not establish reachability, key validity, freshness or whether the selected model is missing.
 - **Chat interception readiness:** whether the extension can intercept the selected chat transport. This is separate from catalog freshness and from which controls are enabled. If not ready, check the selection and refresh while idle before relying on inspection, attribution, reported-cost accounting or request headers. Readiness does not guarantee that the gateway honors a header.
 
-Switching or branching starts a new session binding: the previous session's last request, doctor results, pending model update and late responses do not carry over. [Registry history](#inspector-alerts-and-request-controls) remains shared. Startup and periodic refreshes use OMP's provider-scoped discovery. Concurrent refreshes are coalesced, shutdown clears timers, and failures retain the last successful catalog. Catalog and diagnostic GETs contact the configured gateway, not an external metadata service. Native image downloads have a separate trust boundary described below.
+Switching or branching starts a new session binding: the previous session's last request, doctor results, pending model update and late responses do not carry over. [Registry history](#inspector-alerts-and-request-controls) remains shared. Startup, periodic and manual refreshes use OMP's provider-scoped discovery. Concurrent refreshes are coalesced. OMP's 15-second discovery limit includes reading overrides, not just the gateway GET. A failed or timed-out refresh retains the last accepted catalog; a late result is not a fresh success. Shutdown stops refreshes.
 
-After successful discovery, an idle session updates its selected OmniRoute **chat** model only when the configuration differs, including transport, capabilities or prices. The selection, discovered row and OMP registry entry must all be chat models with the same ID. If a refresh reclassifies that ID as a specialty model, status shows `incompatible` and the selection stays unchanged. Choose a chat model or correct the mapping and refresh.
+Catalog and diagnostic GETs contact the configured gateway, not an external metadata service. Native image downloads have a [separate trust boundary](#catalog-to-omp-mapping).
+
+After successful discovery, an idle session updates its selected OmniRoute **chat** model only when the configuration differs, including transport, capabilities or prices. The selected model, discovered row and registry entry must agree on the exact provider and ID. If OMP resolves a variant to a different ID (for example, a `-thinking` variant to its base), status shows `alias`. A change to a specialty kind shows `incompatible`. Neither changes your selection. Choose an exact chat model or correct the mapping and refresh.
 
 Refresh reads the live selection after discovery, so it respects changes made during discovery. Structurally unchanged refreshes do not trigger model selection. If the session is busy, a managed idle check applies the pending metadata without another catalog request; it never rebinds during a stream. A changed selection, session switch, failed refresh, or shutdown cancels that pending rebind.
 
@@ -94,9 +102,9 @@ When the selected model disappears or is filtered out, the extension warns but d
 
 With chat interception ready and at least one interception feature enabled, the extension hashes the request's OMP session ID into an opaque `X-OmniRoute-Session-Id`. A side request can have its own tag without becoming the primary session for [current-session reports](#gateway-sessions-and-scoped-spend). With all interception features off, the extension adds no attribution tag.
 
-**Sticky off (default):** OMP 19.5.1 can still send raw IDs in `X-Session-Id` (the parent ID on side requests), Claude's `X-Claude-Code-Session-Id` and the Responses JSON `prompt_cache_key`. An opaque attribution header alone does not mask these fields.
+**Sticky off (default):** OMP 19.5.1 can still send raw IDs in `X-Session-Id` (the parent ID on side requests), Claude's `X-Claude-Code-Session-Id`, Messages `metadata.user_id` and Responses `prompt_cache_key`. An opaque attribution header alone does not mask these fields.
 
-**Sticky on:** set `OMNIROUTE_STICKY_SESSIONS=true` or run `/omniroute-controls sticky on`. For intercepted chat, this masks those session headers and the implicit Responses cache key. It also masks an explicit `promptCacheKey` equal to the request or parent session ID. For an OMP handoff with ID `<owner>:side:<number>`, a cache key equal to `<owner>` uses the owner's opaque tag even without a separate parent ID. Unrelated custom keys, arbitrary payload fields and prompt text are not scrubbed. `private on` does not turn on sticky mode.
+**Sticky on:** set `OMNIROUTE_STICKY_SESSIONS=true` or run `/omniroute-controls sticky on`. For intercepted chat, opaque tags replace those session headers, the session ID in OMP-generated Messages user metadata and the implicit Responses cache key. Recognized explicit cache keys include the request or parent ID, OMP's inherited cache key on a branch or reopened fork, and `<owner>` for a handoff named `<owner>:side:<number>`. The inherited key uses the source's tag, not the new conversation's tag. Unrelated custom keys and user IDs, arbitrary payload fields and prompt text are not scrubbed. `private on` does not turn on sticky mode.
 
 Stable tags can still link requests. OmniRoute can use session hints for routing or derive its own cache key. Sticky mode does not guarantee account affinity, a cache hit, cache bypass, anonymity or any gateway or upstream retention policy.
 
@@ -118,7 +126,7 @@ On OMP 19.4.4 or later, rows with `api_format: "responses"` or HTTP `responses` 
 
 Other chat rows keep `/v1/chat/completions`. Use an exact-ID `api` override to opt a verified route into Responses or Messages when its catalog metadata is missing, or to keep a route on Chat Completions. The extension does not automatically resend a failed turn over another protocol. These transport choices do not change gateway-wide settings.
 
-**Fixed thinking choices.** Recognized Claude effort aliases ending in `-low`, `-medium`, `-high`, `-xhigh` or `-max` (including `tabitoken/claude-opus-5-thinking-high`) stay on Chat Completions even with a chat API override. The gateway translates the suffix; a client-supplied effort could override it. These aliases and `no-think/` IDs have no adjustable thinking level. Choose the unsuffixed base model to change effort. A suffix alone does not identify an alias: combo names and literal tier IDs on Cursor, Devin CLI/Desktop and Antigravity Claude 5.x are not treated as fixed Claude aliases.
+**Fixed thinking choices.** Recognized Claude effort aliases ending in `-low`, `-medium`, `-high`, `-xhigh` or `-max` (including `tabitoken/claude-opus-5-thinking-high`) stay on Chat Completions even with a chat API override. The gateway translates the suffix; a client-supplied effort could override it. These aliases, `no-think/` IDs and recognized generated DeepSeek V4 selectors such as `ds/deepseek-v4-flash-none` have no adjustable thinking level, even when they advertise the base model's tiers. Choose the unsuffixed base model to change effort. A suffix alone does not identify an alias: combo names and literal tier IDs on Cursor, Devin CLI/Desktop and Antigravity Claude 5.x are not treated as fixed Claude aliases.
 
 ## Optional judgments, web search and video
 
@@ -146,15 +154,21 @@ Use `/model` → **Roles** → **judge** or set `modelRoles.judge` in the active
 
 **System One requires `state` to be a nonempty string or a JSON object.** OMP's native TypeSafe transport sends a bare array unchanged; the gateway rejects it with HTTP 400. Wrap it as `{"items":[...]}` or choose a Decisions judge, which encodes arrays as JSON input.
 
+**Decisions accepts up to 400 questions per request.** OMP splits larger sets, combines the answers and sums token usage. One judgment can therefore make several billable requests. The 400-question setting does not apply to System One. Neither judge inherits chat pricing; zero-valued placeholders mean unknown cost.
+
+Both companions refresh at startup, periodically and with `/omniroute-refresh`. Include/exclude globs apply to raw IDs. A malformed nonempty judge catalog is not an empty roster. Check `/omniroute-status` for failures by provider: a failed companion can retain cached rows even when chat and the other judge refresh successfully. Confirm a successful refresh after changing filters; restrict access at the gateway.
+
 OMP can send state, questions and supporting inputs to another judge on failure, including for automatic tasks. To avoid unintended fallback judges, use one exact selector, verify it resolves to a compatible native judge and explicitly set `retry.fallbackChains.judge` to `[]` as below. If no compatible native candidate resolves, OMP can still use the session model. Do not submit sensitive inputs unless all possible destinations are acceptable.
 
 ### Web search
 
 Set `OMNIROUTE_WEB_SEARCH=true`, then choose an eligible `omniroute/<gateway-chat-id>` under `/model` → **Roles** → **web**. OMP offers chat models with search grounding for this role; the switch does not create a standalone `--kind search` model. If the desired model isn't offered, check the refreshed chat catalog and OMP's role picker.
 
-When OMP selects that model for `web_search`, the native provider `webSearch` hook sends the query to `POST /v1/search`. The chat selector does **not** force that model or its vendor to run the search. OmniRoute chooses a backend under its `search` policy and the key's connection scope. The gateway exposes `GET /v1/search` for provider discovery, not for running a query.
+When OMP selects that model for `web_search`, the native provider `webSearch` hook sends the query, result limit and optional recency to `POST /v1/search` with the OMP-resolved gateway key. Queries must be 1–500 characters after trimming; the result limit defaults to 5 and is bounded to 1–100. The chat selector does **not** force that model or its vendor to run the search. OmniRoute chooses a backend under its `search` policy and the key's connection scope. The gateway exposes `GET /v1/search` for provider discovery, not for running a query.
 
-To opt out, set `OMNIROUTE_WEB_SEARCH=false` and restart OMP with the extension loaded. Even if an old cached model still advertises search, the extension refuses the query rather than letting OMP send it through Responses. This does **not** disable other OMP search providers. After a gateway HTTP 429, OMP skips that provider/model for five minutes on automatic searches; an explicit one-shot model selector can still retry it.
+After HTTP 429, automatic searches skip that model for five minutes. The extension also tracks the cooldown for worker searches forwarded to the same provider registration, where OMP can lose the error type. This is local, bounded state, not a gateway-wide limit. Another model can still run, and an explicit one-shot selector can retry the rate-limited model. No usable sources means a failed search, not evidence that nothing matches.
+
+To opt out, set `OMNIROUTE_WEB_SEARCH=false` and restart OMP with the extension loaded. Even if an old cached model still advertises search, the extension refuses the query rather than letting OMP send it through Responses. This does **not** disable other OMP search providers.
 
 ### Role configuration
 
@@ -174,7 +188,9 @@ An empty list disables that role's fallback chain; an unset chain uses OMP defau
 
 ### Video
 
-Set `OMNIROUTE_VIDEO=true`. Paid `generate` and `queue` submissions require **explicit confirmation in the interactive OMP TUI**. RPC, ACP, print and JSON modes are refused even if a client can prompt for approval, because it may not display the receipt. Keep the session open and copy any job ID.
+Set `OMNIROUTE_VIDEO=true`. Paid `generate` and `queue` submissions require **explicit confirmation in the interactive OMP TUI**. RPC, ACP, print and JSON modes are refused even if a client can prompt for approval, because it may not display the receipt. Before the first verified chat request, video uses OMP's provider-wide `omniroute` credential. If you rely on a session-pinned key, establish the intended primary session first.
+
+A change to the transcript or verified provider session during approval invalidates the submission. Once a paid POST starts, OMP session switches and branches are blocked until the command delivers the outcome. Keep the TUI open and copy the receipt. Closing the process or losing the connection can still leave a paid request without a local receipt.
 
 **Before paying:** run `/omniroute-video` without arguments for help. A successful upstream job can still leave you without a file:
 
@@ -192,29 +208,33 @@ Use the **raw** video model ID from `GET /v1/videos/generations`, not an OMP cha
 
 - **Generate:** sends `POST /v1/videos/generations`. OmniRoute handles any upstream job polling within that request. This is not OMP's `openrouter-video` transport, and `poll` does not resume a timed-out `generate`.
 - **Queue:** sends `POST /v1/fal/run` with the queue transport. Keep the gateway job `id`, not the upstream `request_id`. This separate workflow requires `FAL_NATIVE_ENABLED` on the gateway and permission to use the Fal connection.
-- **Poll:** checks `GET /v1/fal/jobs/<job-id>?result=true` with the owning key. For a tracked pending job, repeat `poll` later with the same ID. `SUBMITTED` can mean tracking is missing: repeated polls may return HTTP 202 indefinitely. A callback-only `generate` reference is not a Fal job ID.
+- **Poll:** checks `GET /v1/fal/jobs/<job-id>?result=true` once with the owning key. For a tracked pending job, repeat `poll` later with the same ID. If saving a completed job fails, correct the delivery problem and poll the same job with a new filename. `poll` does not submit another generation. A callback-only `generate` reference is not a Fal job ID.
 
-**Uncertain Fal submission:** HTTP 400, a 5xx response (including 502, 503 or 504), or `SUBMISSION_UNKNOWN` can occur after dispatch. Fal may have accepted a billable request. Keep any validated local ID the command shows (from `X-Request-ID` on those HTTP errors). It is a reference for the gateway operator, not proof of tracking or completion. Check the gateway before resubmitting, even if no ID was shown. Repeating `queue` or `generate` can incur a second charge.
+**Uncertain Fal submission:** HTTP 400, any 5xx, `SUBMISSION_UNKNOWN` or even HTTP 202 with a missing, invalid, truncated or timed-out receipt can follow a billable dispatch. Keep any validated local job ID shown, including one recovered from `X-Request-ID` when the body is unusable. It is a reference for the gateway operator, not proof of tracking or completion. `SUBMITTED` can mean tracking is missing; repeated polls may return HTTP 202 indefinitely. **Do not resubmit.** Ask the operator to reconcile the request and charges, even if no safe ID was available. Repeating `queue` or `generate` can incur a second charge.
 
 For `generate` and `poll`, choose a **new, plain filename** in OMP's working directory, such as `clip.mp4` or `clip.webm`. The filename must end in `.mp4` or `.webm` and match the returned format. The command does not convert video. Paths, hidden names and reserved device names are rejected. If the output already exists, `generate` stops before sending the billable request. Saving never overwrites an existing file or symlink.
 
-**Safe staging:** before sending a paid request, `generate` checks that it can use a protected staging directory on the same filesystem as the output. `queue` has no output filename and does not run this check. The same restrictions apply when `generate` or `poll` saves a file. Saving requires hard-link support; a successful preflight does not guarantee a successful save.
+**Safe staging:** `generate` checks the destination and protected staging on the same filesystem before confirmation and again just before submission. `queue` has no output filename and does not run this check. The same restrictions apply when `generate` or `poll` saves a file. Saving requires hard-link support; another process can still create the destination after submission. A warning about staging cleanup **after saving** means the output was published. Check the saved file and protect any leftover temporary data; do not repeat the paid request.
 
 - **Windows:** choose a working directory on the same volume as your user profile. Temporary files are staged under the profile, not in the workspace.
 - **POSIX:** the resolved working directory and its ancestors must belong to you or root. Group- or world-writable ancestors must have the sticky bit set. If the working directory itself is writable by others without the sticky bit, staging requires a protected temporary directory on the same filesystem.
 
-The command decodes inline video locally, either as raw base64 in `b64_json` or as a data URL (`data:video/mp4;base64,…` or `data:video/webm;base64,…`). For downloads, it accepts only these routes on the configured gateway origin:
+The command decodes inline video locally, either as raw base64 in `b64_json` or as a data URL (`data:video/mp4;base64,…` or `data:video/webm;base64,…`). For inline and downloaded files it checks bounded MP4 or WebM container structure, a video track and nonempty media data. It does not decode every frame, verify playback or guarantee support for every valid container variant.
 
-- **Media:** `/api/v1/media/<id>` or `/v1/media/<id>`.
-- **Fal artifacts:** `/api/v1/fal/jobs/<job-id>?artifact=<artifact-id>` or `/v1/fal/jobs/<job-id>?artifact=<artifact-id>`. The `?result=true` polling URL is not a download link.
+**Reverse-proxy result routes:** downloads carry the bearer only to the configured gateway origin. With `OMNIROUTE_BASE_URL=https://gateway.example/proxy/v1`, forward the applicable GET routes below, preserving `Authorization` and the artifact query:
 
-Both route types accept links with or without the configured reverse-proxy prefix. The command keeps the prefix exactly once. For example, with `OMNIROUTE_BASE_URL=https://gateway.example/proxy/v1`, both `/api/v1/media/clip.mp4` and `/proxy/api/v1/media/clip.mp4` download from `https://gateway.example/proxy/api/v1/media/clip.mp4`. The command never follows redirects or downloads third-party URLs. A job that returns only a third-party CDN URL can succeed upstream without a local file.
+| Result | Accepted GET paths behind the proxy |
+| --- | --- |
+| Media | `/proxy/api/v1/media/<id>` or `/proxy/v1/media/<id>` (optionally ending in a matching `.mp4` or `.webm`) |
+| Fal artifact | `/proxy/api/v1/fal/jobs/<job-id>?artifact=<artifact-id>` or `/proxy/v1/fal/jobs/<job-id>?artifact=<artifact-id>` |
+
+The returned link may include or omit `/proxy`; the command applies it exactly once. For example, `/api/v1/media/clip.mp4` downloads from `https://gateway.example/proxy/api/v1/media/clip.mp4`, not `/proxy/v1/media/clip.mp4`. The polling route `/proxy/v1/fal/jobs/<job-id>?result=true` is **not** an artifact link. Redirects, extra query parameters and third-party URLs are refused. Even a completed Fal job can return only a signed CDN URL. Ask the gateway operator about delivery rather than forwarding the gateway bearer to the CDN or buying another generation.
 
 ## Catalog-to-OMP mapping
 
 | Gateway field | OMP interpretation |
 | --- | --- |
-| `id` | Preserved unchanged; select as `omniroute/` plus the complete ID |
+| `id` | Preserved unchanged; select as `omniroute/` plus the complete ID, except for [same-ID speech and transcription](#audio-selectors) |
 | `name` | Display name; an empty or whitespace-only name after terminal-control removal falls back to the unchanged ID |
 | `type: "chat"`, `"text"` or `"completion"` | Chat kind; see [native chat protocols](#native-chat-protocols). Older OMP hosts keep Chat Completions through `omniroute-chat` when interception features are enabled. |
 | `type` absent | Normally chat. A route advertising only `images-generations` in `supported_endpoints` maps to image generation; an additional `chat` or `responses` endpoint keeps the row in chat. |
@@ -223,7 +243,7 @@ Both route types accept links with or without the configured reverse-proxy prefi
 | `type: "audio"` with `subtype: "speech"` | Text-to-speech kind `tts`, `openai-speech` (`POST {base}/audio/speech`) |
 | `type: "audio"` with `subtype: "transcription"` | Speech-to-text kind `stt`, `openai-transcriptions` (`POST {base}/audio/transcriptions`, multipart); a declared `audio` input modality does not reject the row |
 | `type: "rerank"` | Rerank kind, `openrouter-rerank` (`POST {base}/rerank`, Cohere-shaped) |
-| Ambiguous `audio` rows (missing or unsupported `subtype`) | Skipped, even when both speech and transcription endpoints are listed. OMP needs one kind per ID. Use an [exact-ID override](#exact-id-overrides) to choose one verified role. |
+| Ambiguous `audio` rows (missing or unsupported `subtype`) | Skipped, even when both endpoints are listed on one row. Use an [exact-ID override](#exact-id-overrides) to choose one verified role. Two distinct rows with explicit subtypes are different. |
 | Other types (`video`, `music`, `moderation`, `ocr`, `decisions`) or unsupported input-only modalities | Skipped rather than registered as chat. [Video commands and companion judges](#optional-judgments-web-search-and-video) are separate from the main model catalog. |
 | `capabilities.reasoning`, `thinking`, `supportsThinking` | Reasoning capability; explicit false preserved |
 | `capabilities.effort_tiers` or top-level `effort_tiers` | Selectable levels on adjustable reasoning rows: the advertised subset of `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. `none` is an off switch, not a selectable level. |
@@ -238,11 +258,29 @@ Both route types accept links with or without the configured reverse-proxy prefi
 
 Image, embedding, speech, transcription and rerank models have their own roles or tools, not chat-picker entries. Speech, transcription and rerank rows always report text input and use placeholder limits without recording them in `defaultsUsed` or the fallback counts, because token limits do not apply to them.
 
-**Speech formats.** Ollama Phonon (`ollama-local/phonon`) supports `wav` and `pcm`; `gtts/default` and `qwen-cloud-token-plan/qwen-audio-3.0-tts-plus` support only `mp3`. OMP 19.5.1's `tts` tool writes MP3 or WAV and can switch to the other format when the requested one is unavailable. For other routes, an absent format list means OMP has no restriction to consult, not that the gateway can return every format. Use a verified `speech_formats` override to specify the available formats.
+### Audio selectors
 
-**Using speech, transcription and rerank models:** the `tts` tool reads the `speech` role and dictation reads the `dictation` role. Their built-in defaults are provider-qualified local or xAI models. To use a gateway model, add its full selector under `modelRoles` in the [role configuration](#role-configuration), for example `speech: omniroute/gtts/default` if listed. Find rerank rows with `omp models omniroute --kind rerank`; use them through pi-ai's `rerank()` or `omp auth-gateway`, not as chat models.
+The `tts` tool reads `modelRoles.speech`; dictation reads `modelRoles.dictation`. Their defaults are provider-qualified local or xAI models. For a gateway ID listed in only one audio role, use `omniroute/<gateway-id>`, for example `speech: omniroute/gtts/default` if listed.
 
-**Native image download boundary:** OMP 19.4.0 requests base64 images, but its native decoder also accepts a response's `data.url` and downloads that destination, following redirects. That second request does not carry the gateway Bearer token. The extension's bounded, redirect-rejecting gateway GET helper does not govern these image downloads. Use a trusted gateway; a compromised or untrusted response could select another network destination. Since OMP 19.1.0 a provider can register its own `generateImage` hook, so an extension could own image generation and its download policy; this extension does not, because that would replace the native image transport. Enforcement is deferred rather than breaking valid CDN URLs.
+If the gateway lists **both** `speech` and `transcription` rows for the same ID, OMP needs different provider names to select them independently. Only the colliding speech row moves to `omniroute-speech`. For example, if both rows are named `vendor/duplex`, merge these selectors into the [role configuration](#role-configuration):
+
+```yaml
+modelRoles:
+  speech: omniroute-speech/vendor/duplex
+  dictation: omniroute/vendor/duplex
+```
+
+Both send `vendor/duplex` unchanged. The companion comes from the main catalog, not another gateway endpoint. After a refresh adds or removes a collision, check the available speech selector before using it. `/omniroute-model vendor/duplex` shows the primary transcription mapping. Filters and overrides use the raw ID, not the provider prefix, so they cannot address the two rows independently.
+
+**Speech formats.** Ollama Phonon (`ollama-local/phonon`) and recognized Gemini TTS routes under `google/` and `vertex/` use `wav` or `pcm`. MP3-only examples include `minimax/speech-2.8-hd`, `gtts/default` and `qwen-cloud-token-plan/qwen-audio-3.0-tts-plus`. OMP 19.5.1's `tts` tool writes MP3 or WAV and can switch between them when the requested format is unavailable. An absent format list does not mean every format works. A verified `speech_formats` override takes precedence; an incorrect one can leave the filename inconsistent with the returned bytes.
+
+### Other specialty models
+
+Find rerank rows with `omp models omniroute --kind rerank`; use them through pi-ai's `rerank()` or `omp auth-gateway`, not as chat models.
+
+**Native image download boundary:** OMP's native image decoder can accept a response's `data.url` instead of inline base64 and download that destination, following redirects. That second request does not carry the gateway bearer token. The extension's bounded, redirect-rejecting gateway GETs and video download restrictions do not govern native image downloads. Use a trusted gateway; an untrusted response could select another network destination.
+
+### Inspecting catalog rows
 
 The last successful accepted rows and mapping metadata are kept in memory for `/omniroute-model`. Rejected valid IDs retain rejection reasons, not their raw payloads. `/omniroute-status` counts malformed rows/IDs, accepted-ID duplicates, include/exclude filtering, unsupported types/inputs, and explicit lack of required tools. Each skipped row counts under its first rejection; one ID can accumulate distinct reasons, including a discarded duplicate after an accepted row. Malformed IDs contribute only to counts.
 
@@ -259,7 +297,9 @@ Fallback context/output counts are grouped by chat, embedding, and image kind. T
 
 `auto/*`, `combo/*`, `owned_by: "combo"`, and explicit variable-pricing metadata identify variable routes. OmniRoute's bare `auto` row is covered by its `owned_by: "combo"` metadata. Other aliases need explicit metadata or `OMNIROUTE_VARIABLE_PRICE`; names alone are not reliable.
 
-**Long-context estimates.** For estimated models, `/omniroute-model` shows a valid `pricing.long_context` tier as `cost.longContext`. OMP compares the prompt size, including cache reads and writes, with `inputThreshold`. The tier applies **above** the threshold, or **at or above** it when `inclusive: true` maps to `inputThresholdInclusive: true`. Its rates apply to the whole request, not just the excess tokens. Omitted tier rates inherit the corresponding flat rates after exact-ID overrides. With extended context off, OMP 19.5.1 can cap the working context window at this pricing threshold.
+**Long-context estimates.** For estimated models, `/omniroute-model` shows a valid `pricing.long_context` tier as `cost.longContext`. OMP compares the prompt size, including cache reads and writes, with `inputThreshold`. The tier applies **above** the threshold, or **at or above** it when `inclusive: true` maps to `inputThresholdInclusive: true`. Its rates apply to the whole request, not just the excess tokens. Omitted input and output rates inherit the corresponding flat rates after exact-ID overrides. With extended context off, OMP 19.5.1 can cap the working context window at this pricing threshold.
+
+**Cache rates.** For reads and writes separately, estimates use the active tier's explicit cache rate, then the explicit flat cache rate, then the effective input rate. Zero is an explicit price; a missing rate is not free. For example, at $4 per million input tokens with no cache rates, 200,000 uncached plus 100,000 cached input tokens cost an estimated $1.20 before output. Missing-rate diagnostics still identify the omitted fields.
 
 **Credit metering.** Rows owned by `kiro` or `kr` (`owned_by`) are marked `[price unknown] [credit-metered]`. A nominal token price is not a tariff for a request billed in credits. Even a local rate or `estimated` override cannot turn these rows into token-priced models. `usage.provider_credits` records the measured quantity, not dollars. The extension never converts credits to USD or adds them to a reported cost.
 
@@ -347,13 +387,14 @@ Overrides apply before capability filtering. Explicit reasoning/vision overrides
 
 A key with `self:usage` can get status even when legacy usage returns 403, and a legacy-only key can still get its snapshot. If one source fails, the report keeps the other source's usable data and notes the gap. If neither yields a usable report, check authentication (401), the relevant permission (403), endpoint availability or forwarding (404), and gateway errors. A valid empty snapshot means no usable data, **not zero usage**. Missing account snapshots can mean no permission or nothing to report. The extension never retries with a different key, grants access or requests management credentials.
 
-For an API root ending in `/prefix/v1`, forward both `/prefix/v1/me/status` and the sibling `/prefix/api/usage/om-usage?format=json`. Inference, catalog and other `/v1/me/*` routes stay under `/prefix/v1/`. Preserve `Authorization` and SSE; do not redirect API traffic to a dashboard login. There is no separate usage origin.
+For an API root ending in `/prefix/v1`, forward both `/prefix/v1/me/status` and the sibling `/prefix/api/usage/om-usage?format=json`. Inference, catalog and other `/v1/me/*` routes stay under `/prefix/v1/`. Preserve `Authorization`, query strings and SSE; do not redirect API traffic to a dashboard login. There is no separate usage origin. For [video delivery](#video), also forward the returned media and Fal artifact routes, including `/prefix/api/v1/media/<id>` and `/prefix/api/v1/fal/jobs/<job-id>?artifact=<artifact-id>` when used.
 
 ### Reading limits and resets
 
-- **Personal spend** uses daily, weekly and rolling five-hour USD windows. If legacy and self-service weekly windows differ, the self-service enforcement window supplies the spend, cap, block and reset together. When the legacy cap rounds to the same self-service value at six decimal places, the report retains its extra precision. Without a configured five-hour limit, OmniRoute skips that spend scan. A zero for this disabled window is unmeasured. An active rolling reset can mean only the oldest spend ages out.
+- **Personal spend** uses daily, weekly and rolling five-hour USD windows. If daily readings straddle a rollover, the later reset determines which whole window to use; yesterday's block does not carry into today's counters. Without a configured five-hour limit, OmniRoute skips that spend scan. A zero for this disabled window is unmeasured. An active rolling reset can mean only the oldest spend ages out.
+- **Weekly enforcement** can differ from a connection-specific legacy measurement. When windows disagree, self-service supplies the spend, cap, block and reset together. A legacy cap that rounds to the same self-service value at six decimal places retains its extra precision. If self-service is denied or omits the weekly limit, the legacy weekly reading is informational only, not a native block or reset candidate.
 - **Self-service budgets** can enforce daily, weekly and monthly caps at the same time. Read each against its own spend and reset, not the spend of the summary period. The `usage.cost` summary describes one period; a matching budget should not be counted twice, and the summary does not replace other windows. With no active budget, monthly spend is not itself a cap. Token totals can include input, output, cache reads/writes and reasoning; list price is not an additional charge.
-- **Blocked allowance** takes precedence over arithmetic. If the gateway flags a window as exceeded, it has no usable headroom even if measured spend is below the limit, for example when pricing fails or unpriced usage blocks the key. The measured amount remains visible. Fractions are bounded to 0–1; missing values remain unknown and zero limits are never divisors.
+- **Blocked allowance** takes precedence over arithmetic. If the gateway flags a window as exceeded, it has no usable headroom even if measured spend is below the limit, for example when pricing fails or unpriced usage blocks the key. Conversely, a rounded USD or request counter can equal its cap while `exceeded: false`. The measured values remain visible, but remaining allowance is unknown rather than an inferred block. Fractions are bounded to 0–1; missing values remain unknown and zero limits are never divisors.
 
 Use **`/omniroute-usage` for detail**. It separates spend, budgets, token and request limits, scoped limits and shared accounts. A counter without a unit is not a percentage. If requests are unpriced, list price is a **partial subtotal**, even when it reads $0.
 
@@ -367,7 +408,7 @@ Usage labels strip terminal controls and redact credential echoes before truncat
 
 With no argument or a time range, `/omniroute-spend` reads `GET /v1/me/usage?range=…` under the configured API root. This is a separate endpoint from `/v1/me/status`: it needs the `self:usage` scope **and** the `QUOTA_SELF_PANEL` feature flag. A 404 can mean an unsupported build or disabled flag; it does not establish that status is unavailable.
 
-The report shows request and token counts, billed cost (`costUsd`, $0 for flat-rate subscriptions) and the same usage at list price (`listPriceUsd`). Totals can be partial for unpriced requests or when the range exceeds gateway retention. The report shows at most 20 providers and 10 models, with `byModelTruncated` set when more models exist; daily series are not shown. The requested range is displayed, not the one the server echoes.
+The report shows request and token counts, billed cost (`costUsd`, $0 for flat-rate subscriptions) and the same usage at list price (`listPriceUsd`). Totals can be partial for unpriced requests or when the range exceeds gateway retention. The report shows at most 20 providers and 10 models. `byModelTruncated` also covers omitted rows such as unsafe path-like labels; visible subtotals may not add up to the total. Daily series are not shown. The requested range is displayed, not the one the server echoes.
 
 ### Gateway sessions and scoped spend
 
@@ -397,7 +438,7 @@ A list is one page. Keep filters and ordering fixed and increase `--offset` by t
 
 `/omniroute-sessions current` and `/omniroute-spend session` use the **verified primary provider session's** opaque tag (`clientSessionId`) and its OMP-resolved credential. Side requests, including titles, task labels and advisor calls, can have their own IDs even without a parent ID. They do not replace the primary ID or its credential.
 
-`/fresh` and `/clear` can rotate that ID without changing the transcript. Immediately after a reset, current attribution is unavailable: the extension does not query the previous session. Starting a turn alone is not enough. Wait for the next identifiable foreground chat request before asking for current-session or inferred-project spend.
+A new or resumed transcript alone does **not** establish the provider session. `/fresh` and `/clear` can rotate its ID without changing the transcript, even before the first intercepted chat. Reopening the same file does not restore a verified ID. Wait for an identifiable foreground OmniRoute chat request before asking for current-session or inferred-project spend. Starting a turn, running `/btw` or making a handoff alone is not enough. With all interception features off, there may be no attribution tag to look up.
 
 `/omniroute-spend project` infers a project from that exact session, not your working directory. A project name echoing a known key is not reused in a query URL. To select a project explicitly, supply its non-sensitive name.
 
@@ -418,7 +459,7 @@ Scoped spend uses gateway session counters and request-time costs, not a `30d` r
 | `/api/usage/om-usage?format=json` | Legacy usage (`allowUsageCommand`) |
 | `/v1/me/status` | Self-service status (`self:usage`) |
 
-**Catalog access does not verify identity.** Models and health can be public. Doctor looks for recognizable key-scoped data, not merely HTTP 200, `allowed: true` or malformed usage fields. An unverified identity does not establish that the key works or that it is invalid. The sessions check describes attribution based on current controls and interception readiness; it cannot prove the gateway recorded a turn.
+**Catalog access does not verify identity.** Models and health can be public. Doctor looks for recognizable key-scoped data, not merely HTTP 200, `allowed: true` or malformed usage fields. A session ID alone is not proof: the returned rows must agree with the page's `limit`, `offset` and `total`. An unverified identity does not establish that the key works or that it is invalid. The sessions check describes attribution based on current controls and interception readiness; it cannot prove the gateway recorded a turn.
 
 For a 401 check the effective key and proxy forwarding; for a 403 check the endpoint's permission. A 404 can mean missing proxy routes, an unsupported gateway or a disabled feature. A 404 on `/v1/me/usage` appears as `self-usage: unavailable` in status. This is informational: it affects **range-based spend**, not session/project spend, self-service status or inference.
 
@@ -428,7 +469,9 @@ Health states other than `ok` warn. Unknown states normalize to `unknown`; unsup
 
 Partial or disjoint coverage is informational: unobserved IDs are not evidence of unhealthy models. `ok` describes only the returned observations and means no pause observed by that instance, not guaranteed upstream availability; connection-level pauses may be absent.
 
-For a known ID, `/omniroute-model` combines local discovery metadata with a read-only health lookup. Look for the observation time and, for a cooling model, the suggested retry delay (`retry_after`) in **seconds**. The gateway rounds up to the next whole second, so a remaining delay of 6,001 ms appears as `retry_after: 7`. An absent delay is unknown, not an instruction to retry immediately. Health does not automatically change model selection or retry a turn.
+For a known ID, `/omniroute-model` combines local discovery metadata with a read-only health lookup. The raw row is a bounded preview; `rawMetadataOmitted: true` indicates omitted content, not missing model capabilities. Use the mapped fields for token limits and pricing. Health can be absent even when local mapping is available.
+
+Look for the observation time and, for a cooling model, the suggested retry delay (`retry_after`) in **seconds**. The gateway rounds up to the next whole second, so a remaining delay of 6,001 ms appears as `retry_after: 7`. An absent delay is unknown, not an instruction to retry immediately. Health does not automatically change model selection or retry a turn.
 
 The gateway can also report whether requests for `reasoning_effort=none` appeared to be honored (`none_honored`), with sample size (`none_sample_size`) and window in hours (`none_window_hours`). A negative result means reasoning was observed in the sample; a positive one is not a promise for the next request. Missing or insufficient evidence is **unknown**, not `false`. This is a gateway observation, not an inference test, a per-key guarantee or a change to the [thinking choices](#native-chat-protocols) OMP exposes.
 
@@ -443,7 +486,9 @@ The gateway can also report whether requests for `reasoning_effort=none` appeare
 | `/omniroute-requests failed` | Retained errors, aborted requests and HTTP statuses of 400 or higher across the registry |
 | `/omniroute-requests current` | Retained requests owned by the current conversation, including side requests that used a different wire tag |
 
-Inspection records metadata such as agent kind, opaque session tag, model and routing identifiers, request ID, status, outcome, timing, tokens and cost provenance. It does not keep prompts, completions, tool arguments, raw OMP session IDs, API keys, cookies or arbitrary headers in request history. Forwarded rate-limit headers are available in `/omniroute-last`, not the shared history. **Metadata can still identify activity.** Other sessions sharing the registry can see it, and stable tags allow correlation. `/omniroute-controls inspect off` stops new inspection, not access to previously captured records. It does not erase gateway logs or disable attribution when other interception features are on.
+Inspection records metadata such as agent kind, opaque session tag, model and routing identifiers, request ID, status, outcome, timing, tokens and cost provenance. It does not collect prompts, completions, tool arguments, raw OMP session IDs, API keys, cookies or arbitrary headers as history fields. Known environment and effective key echoes are redacted before shortening gateway labels, including streamed identifiers and allowed rate-limit headers. Forwarded rate-limit headers are available in `/omniroute-last`, not the shared history.
+
+**Metadata can still identify activity.** Redaction is not a general secret scanner. Other sessions sharing the registry can see retained metadata, and stable tags allow correlation. `/omniroute-controls inspect off` stops new inspection, not access to previously captured records. It does not erase gateway logs or disable attribution when other interception features are on.
 
 `elapsedMs` covers the request. `ttftMs` measures time from request start to the first delivered nonempty text, thinking or tool-call delta, including prior waits. Headers, keepalives, empty deltas and discarded responses are not first tokens. Without a matching delta, the inspector can use OMP's reported time to first token; missing timing is not zero.
 
@@ -451,7 +496,9 @@ Inspection records metadata such as agent kind, opaque session tag, model and ro
 
 Compare `estimatedUsd` (when known, before adjustment), `reportedUsd` and `reportedCostSource` (`usage.cost_in_usd_ticks`, `usage.cost` or `cache-hit`) with `ompTotalUsd` (the amount OMP receives). `providerCredits` records credit units; `costSavedUsd` records avoided USD. Neither is added to the charge. See [reported chat costs](#reported-chat-costs) for precedence.
 
-When OMP discards an attempt and retries, `discardedAttempts` records the count, reasons (`empty-completion`, `provider-error`, `other`), discarded tokens and the sum of reported USD when available. With reported-cost accounting on, each discarded attempt gets its own adjustment before OMP's retry callback journals it. With it off, OMP keeps its original accounting. Discarded costs are never added to the delivered message; the session can therefore cost more than the final reply.
+When OMP discards an attempt and retries, `discardedAttempts` records the count, reasons (`empty-completion`, `provider-error`, `other`), discarded tokens and the sum of reported USD when available. With reported-cost accounting on, a billed empty completion can contribute a discarded charge even with **zero tokens**. If it reports $0.004 and its replacement reports $0.001, the replacement carries $0.001, not $0.005. With accounting off, OMP keeps its own estimates. The session can cost more than the final reply.
+
+A retry notification is not a new request. Cancelling during backoff before replay can leave the interrupted attempt's reported charge on the aborted result, not a second discard. Once a new request starts, its status, request ID, usage and reported cost are separate, even if it fails before streaming. A failed response can still report billable tokens. Treat a missing estimate as unknown, not a free attempt.
 
 If the gateway opens a slow stream with a synthetic keepalive, it does not count as the response model or request ID. Routing fields the gateway omits remain absent.
 
@@ -459,9 +506,9 @@ If the gateway opens a slow stream with a synthetic keepalive, it does not count
 
 `requestedTier` reports the outgoing tier or speed (`not-requested` if the observed payload omitted it). `servedTier` is the response-reported tier or speed, not confirmed service. `unknown` means no recognized tier was observed in this response; that can follow an error, an unrecognized value, or a response that carries no tier field, so one `unknown` does not establish how a route behaves. Some Codex responses report `default` even when a different tier was requested. The reported value, the requested value, and a successful reply are not proof of billing, of the tier actually served, or of a downgrade.
 
-Malformed JSON, terminal `[DONE]` events and non-object payloads do not clear previously observed cost or routing identifiers. A new response resets the per-attempt observation.
+Within an attempt, malformed JSON, terminal `[DONE]` events and non-object payloads do not clear previously observed cost or routing identifiers.
 
-After the first successful baseline, catalog changes track additions/removals and changed limits, capabilities, transports, or pricing. Unchanged results and raw field ordering do not notify. Alerts contain counts; `/omniroute-changes` provides details. Both baseline and latest change are process-local, not an audit log. Disable notifications with `OMNIROUTE_CATALOG_ALERTS=false` or `/omniroute-controls alerts off`.
+After the first successful baseline, catalog changes track additions/removals and changed limits, capabilities, transports, or pricing. Speech and transcription rows with the same ID count separately. Unchanged results and raw field ordering do not notify. Alerts contain counts; `/omniroute-changes` provides details. Both baseline and latest change are process-local, not an audit log. Disable notifications with `OMNIROUTE_CATALOG_ALERTS=false` or `/omniroute-controls alerts off`.
 
 ```text
 /omniroute-controls sticky on
@@ -489,11 +536,13 @@ OMP caches extension catalogs by provider name without an extension configuratio
 
 A one-shot host that cannot register hooks after startup can stay on the scoped adapter after online discovery. An SDK registry's custom cache path is not visible to the extension at startup; sessionless `streamSimple` on its legacy rows may require an online refresh first. See [SDK cache and selection limits](compatibility.md#sessionless-upgrades-on-omp-1951).
 
+**Concurrent SDK registries:** do not use registration order, a shared gateway URL or the same model ID to infer which registry owns a request. A request without a unique owner can be refused rather than borrowing another registry's controls, credentials or history. Let queued and running requests finish before clearing or reloading provider registrations. OMP can look up a native hook only after a concurrency slot opens; a readiness check before queuing is not a guarantee for later dispatch. Use separate processes when independent registries need strict isolation.
+
 **After changing configuration, confirm a successful `/omniroute-refresh` before selecting a model.** Use separate OMP profiles for separate gateways when cache isolation matters, and gateway API-key permissions for access control.
 
 | Symptom | Check |
 | --- | --- |
-| No provider/models | Process environment, root entry point, `/omniroute-doctor`, then `/omniroute-status`; do not assume `.env` was loaded |
+| No provider/models | Run `/omniroute-doctor`; check the trusted URL/key pair, conflicting project dotenv values and root entry point, then `/omniroute-status` if registered |
 | Authentication failure or redirect | OMP's effective `omniroute` credential, unintended inherited environment overriding profile dotenv, proxy `Authorization` forwarding, non-dashboard API URL |
 | Old filters/prices/transports | Successful online refresh; cached listing alone is insufficient |
 | Catalog current but selected metadata unchanged | Selected-model status in `/omniroute-status`; resolve authentication or retry refresh while idle |
