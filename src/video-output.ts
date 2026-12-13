@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { access, constants, link, lstat, mkdtemp, open, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
@@ -143,7 +144,7 @@ async function inspectDirectory(path:string,uid:number):Promise<{dev:number;prot
   return {dev:info.dev,protected:!(info.mode&0o022)||!!(info.mode&0o1000)};
 }
 
-async function stagingParent(directory:string):Promise<string> {
+async function stagingParent(directory:string,operation:'probe'|'save'):Promise<string> {
   if(resolve(directory)!==directory)throw new Error('Expected a canonical video directory');
   // Windows mode bits do not describe ACLs. Inherit the user profile's ACL, not the workspace's.
   if(process.platform==='win32'){
@@ -160,6 +161,9 @@ async function stagingParent(directory:string):Promise<string> {
   if(uid===undefined)throw new Error('Cannot establish video directory ownership');
   const output=await inspectDirectory(directory,uid);
   if(output.protected)return directory;
+  // A nonsticky writer can replace the probe between an identity check and unlink.
+  // Publication itself only adds an exclusive link and never removes it.
+  if(operation==='probe')throw new Error('Cannot safely remove a probe in a shared directory');
   const temp=await realpath(tmpdir());
   const staging=await inspectDirectory(temp,uid);
   if(!staging.protected||staging.dev!==output.dev)throw new Error('No safe video staging directory');
@@ -170,18 +174,27 @@ async function stagingParent(directory:string):Promise<string> {
 export async function preflightVideoOutput(cwd:string,directory:string):Promise<void> {
   try {
     if(cwd!==directory && await realpath(cwd)!==directory)throw new Error('Video directory changed');
-    const parent=await stagingParent(directory);
+    const parent=await stagingParent(directory,'probe');
     await access(directory,constants.W_OK|constants.X_OK);
-    // Probe on the staging filesystem, never against the requested output name.
     const stage=await mkdtemp(join(parent,'.omniroute-'));
-    const source=join(stage,'probe'),target=join(stage,'link');
+    const source=join(stage,'probe');
+    // POSIX must cross into the protected output directory even when device IDs match.
+    // Windows workspace ACLs are unknown, so only unlink inside private profile staging.
+    const target=process.platform==='win32'?join(stage,'probe-link'):join(directory,`.omniroute-${randomUUID()}`);
     try {
       const file=await open(source,'wx',0o600);
       try {
-        await file.close();
-        await link(source,target);
-        await unlink(target);
-      } finally {await unlink(source);}
+        const probe=await file.stat({bigint:true});
+        const removeProbe=async(path:string)=>{
+          const entry=await lstat(path,{bigint:true});
+          if(!entry.isFile()||entry.dev!==probe.dev||entry.ino!==probe.ino)throw new Error('Video probe replaced');
+          await unlink(path);
+        };
+        try {
+          await link(source,target);
+          await removeProbe(target);
+        } finally {await removeProbe(source);}
+      } finally {await file.close();}
     } finally {await rmdir(stage);}
   } catch {
     throw new Error('Could not verify safe video output in the working directory');
@@ -199,7 +212,7 @@ export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,
   const chunks=item.url===undefined?decodeVideo(item.b64_json!):downloadVideo(videoUrl(config,item.url,format),format,key,fetchImpl,expiresAt,signal);
   if(item.format!==undefined&&item.format!==format)throw invalid();
   try {
-    const stage=await mkdtemp(join(await stagingParent(directory),'.omniroute-'));
+    const stage=await mkdtemp(join(await stagingParent(directory,'save'),'.omniroute-'));
     const temp=join(stage,'video.tmp');
     let created=false,failed=false;
     try {

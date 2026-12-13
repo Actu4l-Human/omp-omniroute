@@ -6,7 +6,7 @@ import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError} from './gateway.ts';
 import {judgmentProviders} from './judgments.ts';
 import {refreshPrimary,type Registration} from './registration.ts';
-import {refreshProvider} from './registry-guard.ts';
+import {providerDisabled,refreshProvider} from './registry-guard.ts';
 
 function isChat(model:{kind?:Model['kind']}):boolean {
   return (model.kind??'chat')==='chat';
@@ -57,7 +57,7 @@ function permissionSummary(provider:Registration):string {
 }
 
 function hasCatalog(state:Registration['state']):boolean {
-  // Even a first GET can return a server fallback without a fresh timestamp.
+  // Even the first GET can return a reported server fallback.
   return state.lastGood || state.lastSuccess!==undefined;
 }
 
@@ -68,7 +68,7 @@ function discoverySummary(state:Registration['state'],skipped:boolean):string {
   const rejected=!skipped && lastFailure==='unauthorized';
   const connectivity=success || rejected?'reachable':!skipped && lastFailure==='unreachable'?'unreachable or overloaded':'unknown';
   const credentials=rejected?'rejected':success?'catalog GET succeeded; inference not tested':'unknown';
-  const freshness=skipped?'unknown':!available?'unavailable':lastError?'stale':lastGood?'last-good (server fallback)':'fresh at last discovery';
+  const freshness=skipped?'unknown':!available?'unavailable':lastError?'stale':lastGood?'last-good (server fallback)':'unconfirmed';
   const retained=lastGood && !success?' The retained catalog is a server last-good fallback.':'';
   const warning=skipped?' OMP did not invoke extension discovery. Configured discovery in models.yml may be shadowing the extension; check the omniroute provider and run /omniroute-refresh.':'';
   return `Connectivity: ${connectivity}. Credentials: ${credentials}.\nCatalog freshness: ${freshness}.${retained}${warning}`;
@@ -101,6 +101,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   function selectionSummary(ctx:ExtensionContext):string {
     const selected=ctx.models.current();
     if(selected?.provider!==PROVIDER)return 'no OmniRoute model selected';
+    if(providerDisabled(ctx.modelRegistry,PROVIDER))return 'unknown while the provider is disabled';
     const state=provider.state;
     if(discoverySkipped() || state.lastError || !hasCatalog(state))return 'unknown without current discovery';
     const row=chatRow(ctx,selected);
@@ -111,7 +112,8 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   const currentModelUpdate=(ctx:ExtensionContext)=>{
     if(!modelUpdate)return;
     const selected=ctx.models.current();
-    if(selected?.provider!==PROVIDER || selected.id!==modelUpdate.id || provider.state.lastError || discoverySkipped())modelUpdate=undefined;
+    if(selected?.provider!==PROVIDER || selected.id!==modelUpdate.id || provider.state.lastError || discoverySkipped() ||
+      providerDisabled(ctx.modelRegistry,PROVIDER))modelUpdate=undefined;
     else {
       // F5 updates the registry without invoking this lifecycle's rebind.
       const row=chatRow(ctx,selected);
@@ -139,7 +141,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     const failure=lastError?`Refresh failed: ${lastError}.${hint}${!lastGood && lastSuccess!==undefined?' Retaining last successful catalog.':''}`:'';
     return [
       discoverySummary(provider.state,discoverySkipped()),
-      `${catalog.models.length} model(s), ${catalog.skipped} skipped${skipped?` (${skipped})`:''}. Last fresh success: ${lastSuccess!==undefined?new Date(lastSuccess).toISOString():'none in this session'}.`,
+      `${catalog.models.length} model(s), ${catalog.skipped} skipped${skipped?` (${skipped})`:''}. Last successful catalog GET without a reported fallback: ${lastSuccess!==undefined?new Date(lastSuccess).toISOString():'none in this session'}.`,
       failure,
       ...failedJudgments.map(id=>`Judgment refresh failed for ${id}. OMP may be using cached models.`),
       `Chat interception: ${provider.readiness(ctx)?'ready':'not ready'}. Selected model: ${selectionSummary(ctx)}.${update?` ${modelUpdateMessages[update.state]}`:''}`,
@@ -150,6 +152,8 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     ].filter(Boolean).join('\n');
   };
   function updateStatus(ctx:ExtensionContext):void {
+    // A host refresh or live setting change can bypass our lifecycle entirely.
+    if(failedJudgments.length)failedJudgments=failedJudgments.filter(id=>!providerDisabled(ctx.modelRegistry,id));
     const {catalog,lastError,lastFailure,lastGood}=provider.state;
     const update=currentModelUpdate(ctx);
     const unmatched=catalog.diagnostics.overrides.unmatched.length;
@@ -178,6 +182,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   }
   async function rebindSelected(ctx:ExtensionContext,id:string,generation:number):Promise<void> {
     if(generation!==sessionGeneration || provider.state.lastError || discoverySkipped())return;
+    if(providerDisabled(ctx.modelRegistry,PROVIDER)){updateStatus(ctx);return;}
     // Command contexts snapshot ctx.model; the query facade reads the live selection.
     const selected=ctx.models.current();
     if(selected?.provider!==PROVIDER || selected.id!==id){updateStatus(ctx);return;}
@@ -204,6 +209,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     try {if(!await pi.setModel(current))state='rejected';}
     catch {state='failed';}
     if(generation!==sessionGeneration)return;
+    if(providerDisabled(ctx.modelRegistry,PROVIDER)){updateStatus(ctx);return;}
     const latest=ctx.models.current();
     if(latest?.provider!==PROVIDER || latest.id!==id){updateStatus(ctx);return;}
     if(state)setModelUpdate(ctx,id,state);
@@ -215,7 +221,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   }
   async function discoverCatalog(ctx:ExtensionContext,generation:number):Promise<number|undefined> {
     const owner=provider.state;
-    const {discoveryAttempts,catalog,lastGood,lastSuccess}=owner;
+    const {discoveryAttempts,catalog,lastGood,lastSuccess,lastError,lastFailure}=owner;
     const pass=await refreshPrimary(owner,ctx.modelRegistry);
     const {accepted}=pass;
     // A superseded manager follows the winner without rebinding or projecting twice.
@@ -223,8 +229,10 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     // A configured manager can shadow the extension. An advanced attempt
     // counter alone is not success: OMP's timeout doesn't cancel the callback.
     const invoked=owner.discoveryAttempts!==discoveryAttempts;
-    skippedAt=accepted && !invoked?discoveryAttempts:undefined;
-    if(accepted && invoked && owner.catalog!==catalog && !owner.lastError) {
+    // Live settings can change while OMP resolves credentials or awaits the GET.
+    const disabled=providerDisabled(ctx.modelRegistry,PROVIDER);
+    skippedAt=!disabled && accepted && !invoked?discoveryAttempts:undefined;
+    if(!disabled && accepted && invoked && owner.catalog!==catalog && !owner.lastError) {
       // Only project an accepted pass. A configured manager can shadow the
       // primary, and a failed refresh must not clear the cached speech roster.
       const speech=provider.speechProvider;
@@ -235,7 +243,9 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     if(discoverySkipped())return owner.discoveryGeneration;
     // The callback may have published just before the host rejected its result.
     owner.catalog=catalog;owner.lastGood=lastGood;owner.lastSuccess=lastSuccess;
-    if(!invoked || !owner.lastError) {
+    if(disabled) {
+      owner.lastError=lastError;owner.lastFailure=lastFailure;
+    } else if(!invoked || !owner.lastError) {
       owner.lastError='OMP did not accept the OmniRoute discovery result';
       owner.lastFailure=undefined;
     }
@@ -261,12 +271,15 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
         // Let that write land before comparing the next roster to the selection.
         if(idleRebind)await idleRebind;
         if(generation!==sessionGeneration)return;
-        const discovery=discoverCatalog(ctx,generation);
+        const disabled=providerDisabled(ctx.modelRegistry,PROVIDER);
+        const discovery=disabled?owner.discoveryGeneration:discoverCatalog(ctx,generation);
         if(owner.config.judgments) {
-          const [attempt,results]=await Promise.all([discovery,Promise.all(judgmentProviders.map(id=>refreshProvider(ctx.modelRegistry,id)))]);
+          const enabled=judgmentProviders.filter(id=>!providerDisabled(ctx.modelRegistry,id));
+          const [attempt,results]=await Promise.all([discovery,Promise.all(enabled.map(id=>refreshProvider(ctx.modelRegistry,id)))]);
           if(generation!==sessionGeneration || attempt!==owner.discoveryGeneration)return;
-          failedJudgments=judgmentProviders.filter((_,index)=>!results[index]);
+          failedJudgments=enabled.filter((_,index)=>!results[index]);
         } else if(await discovery!==owner.discoveryGeneration || generation!==sessionGeneration)return;
+        if(disabled || providerDisabled(ctx.modelRegistry,PROVIDER)){updateStatus(ctx);return;}
         if(provider.syncModels(ctx))await rehydrate(ctx);
         if(generation!==sessionGeneration)return;
         const selected=ctx.models.current();

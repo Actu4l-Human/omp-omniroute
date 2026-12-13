@@ -86,9 +86,16 @@ function uncertainSubmission({receipt,requestId,status}:{receipt?:string;request
   return `Fal submission outcome unknown${http}${body}${header}. You may have been charged. Do not resubmit; check with the gateway operator.`;
 }
 
+function failedDelivery(reason:string,reference?:string):string {
+  const id=reference?` (request_id: ${reference})`:'';
+  return `${reason} You may have been charged. Do not resubmit; contact the gateway operator or provider${id}.`;
+}
+
 function failure(error:unknown,saving:boolean,action:Command['action']):string {
+  if(error instanceof UnsupportedVideoUrl)return 'Unsupported video URL. External results cannot be downloaded.';
   if(error instanceof GatewayError){
-    if(error.code==='timeout')return 'OmniRoute video request timed out. Check gateway status before resubmitting a paid request.';
+    if(error.code==='timeout')return saving?'OmniRoute video download or save timed out.':
+      'OmniRoute video request timed out. Check gateway status before resubmitting a paid request.';
     if(error.code==='too-large')return 'The OmniRoute video response exceeded the size limit.';
     if(error.code==='http'){
       if(error.status===401 || error.status===403)return 'OmniRoute denied the video request. Check the session API key and permissions.';
@@ -96,8 +103,9 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
       return `OmniRoute video request failed (HTTP ${error.status}).`;
     }
   }
-  return saving?'Could not save the video. Use a new filename matching the MP4 or WebM result, returned inline or via a supported gateway media URL.':
-    'OmniRoute video request failed. Check the gateway before resubmitting a paid request.';
+  if(!saving)return 'OmniRoute video request failed. Check the gateway before resubmitting a paid request.';
+  return action==='poll'?'Could not save the video. Repeat the poll with a new filename matching the MP4 or WebM result.':
+    'Could not save the generated video.';
 }
 
 async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{action:'queue'}>,directory:string,current:()=>boolean):Promise<boolean> {
@@ -137,6 +145,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       const first=Array.isArray(result?.data)?asRecord(result.data[0]):undefined;
       const status=typeof first?.status==='string'?first.status.toUpperCase():'';
       if(failed.includes(status))return ['Video generation failed or was cancelled.','error'];
+      saving=true;
       item=videoItem(first);
       const requestId=first?.request_id;
       if(safeReference(requestId,key,command.prompt))reference=requestId;
@@ -170,9 +179,12 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       }
       if(status!=='COMPLETED')return ['Fal video still pending. Run the same poll command again later.','info'];
       if(result)item=falVideo(result);
+      saving=true;
     }
-    if(!item)return ['OmniRoute returned no usable video. Check the gateway before submitting again.','error'];
-    saving=true;
+    if(!item){
+      const reason='OmniRoute returned no usable video.';
+      return [command.action==='generate'?failedDelivery(reason,reference):`${reason} Check the Fal job with the gateway operator.`,'error'];
+    }
     const bytes=await saveVideo(config,key,fetchImpl,directory,command.filename,item,undefined,()=>{cleanupWarning=true;});
     const saved=`Saved ${command.filename.includes(key)?'video':command.filename} (${bytes} bytes).`;
     return cleanupWarning?[`${saved} Temporary file cleanup was incomplete. Do not resubmit.`,'warning']:[saved,'info'];
@@ -180,11 +192,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
     if(command.action==='queue' && error instanceof FalSubmissionError){
       return [uncertainSubmission({requestId:localFalId(error.requestId,key,command.prompt),status:error.status}),'warning'];
     }
-    if(error instanceof UnsupportedVideoUrl){
-      const id=reference?` (request_id: ${reference})`:'';
-      return [`Unsupported video URL${id}. External results cannot be downloaded. You may have been charged. Do not resubmit; contact the gateway operator or provider.`,'error'];
-    }
-    const message=failure(error,saving,command.action);
+    let message=failure(error,saving,command.action);
+    if((saving && command.action==='generate') || error instanceof UnsupportedVideoUrl)message=failedDelivery(message,reference);
     return [cleanupWarning?`${message} Temporary file cleanup was incomplete.`:message,'error'];
   }
 }

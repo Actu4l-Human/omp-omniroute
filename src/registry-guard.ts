@@ -1,6 +1,6 @@
-import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
-import {sharedOwners} from './registration-owners.ts';
+import {sharedOwners,type CliHook} from './registration-owners.ts';
 
 type Registry=ExtensionContext['modelRegistry'];
 type Batch=Parameters<Parameters<Registry['subscribeMirror']>[0]>[0];
@@ -8,16 +8,91 @@ const {discoveries,searches}=sharedOwners('callbacks',()=>({
   discoveries:new WeakSet<object>(),searches:new WeakSet<object>(),
 }));
 
-export function rememberDiscovery(fetcher:object,search:object):void {
-  discoveries.add(fetcher);
-  searches.add(search);
+// Node adapters have no OMP settings singleton. Standalone hosts can omit
+// SDK subpaths; uninitialized settings mean no disabled IDs, as in OMP.
+const settingsSdk=process.versions.bun?await Promise.all([
+  import('@oh-my-pi/pi-coding-agent/config/model-settings'),
+  import('@oh-my-pi/pi-coding-agent/config/settings'),
+]).catch((error:unknown)=>{
+  if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
+}):undefined;
+
+export function providerDisabled(registry:Registry,id:string):boolean {
+  if(!settingsSdk)return false;
+  const [{cfgDisabledProviders},{settings}]=settingsSdk;
+  try {return cfgDisabledProviders.get(registry.mirrorInputs().settings??settings).includes(id);}
+  catch {return false;}
 }
 
 export const DECISIONS=`${PROVIDER}-decisions`;
-const decisionTables=sharedOwners('decisionTables',()=>new WeakMap<object,object>());
+interface JudgeBinding {
+  registry?:WeakRef<Registry>;
+  decision?:{ref:WeakRef<object>;restore:()=>void};
+  registered?:()=>boolean;
+  witnessed:boolean;
+}
+const {sources,judges,decisions}=sharedOwners('judgments',()=>({
+  sources:new WeakMap<ExtensionAPI,()=>boolean>(),
+  judges:new WeakMap<object,JudgeBinding>(),
+  decisions:new Set<WeakRef<object>>(),
+}));
 
-export function rememberDecisions(fetcher:object,table:object):void {
-  decisionTables.set(fetcher,table);
+export function rememberDiscovery(fetcher:object,search:object,pi:ExtensionAPI,hook?:CliHook):void {
+  discoveries.add(fetcher);
+  searches.add(search);
+  if(hook)sources.set(pi,hook.registered);
+}
+
+// The dynamic callback gets only a key. Bind it by exact callback identity
+// when OMP supplies the registry, never by provider ID, key or gateway URL.
+export function rememberJudgment(pi:ExtensionAPI,id:string,fetcher:object,restore?:()=>void):()=>boolean {
+  const registered=restore && sources.get(pi);
+  const decision=restore && {ref:new WeakRef(fetcher),restore};
+  const binding:JudgeBinding={decision,registered,witnessed:!!registered?.()};
+  judges.set(fetcher,binding);
+  if(decision)decisions.add(decision.ref);
+  return ()=>{
+    const registry=binding.registry?.deref();
+    if(registry)return providerDisabled(registry,id);
+    if(binding.registered?.())binding.witnessed=true;
+    return false;
+  };
+}
+
+function ownsDecisions(registry:Registry,fetcher:object):boolean {
+  if(!registry.getDiscoveryProviderId(DECISIONS))return false;
+  // A configured provider can share the ID. The mirror snapshot, unlike a
+  // queued change notification, already excludes an unregistered callback.
+  const {snapshot,unsubscribe}=registry.subscribeMirror(()=>{});
+  unsubscribe();
+  for(let i=snapshot.changes.length-1;i>=0;i--) {
+    const change=snapshot.changes[i];
+    if(change.kind==='register' && change.name===DECISIONS)return change.config.fetchDynamicModels===fetcher;
+  }
+  return false;
+}
+
+export function decisionsSurvive(restore:()=>void):boolean {
+  let live=false,retired=false;
+  const unattached:WeakRef<object>[]=[];
+  for(const ref of decisions) {
+    const fetcher=ref.deref();
+    if(!fetcher){decisions.delete(ref);continue;}
+    const binding=judges.get(fetcher)!;
+    if(binding.decision?.restore!==restore || !binding.witnessed)continue;
+    const registry=binding.registry?.deref();
+    if(registry && ownsDecisions(registry,fetcher))live=true;
+    else if(!binding.registry && binding.registered?.())unattached.push(ref);
+    else {
+      // A collected registry isn't evidence of which registration just left.
+      if(registry || !binding.registry)retired=true;
+      decisions.delete(ref);
+    }
+  }
+  // Before attachment a source alias can prove a neighbor disappeared, but
+  // unregisterProvider alone leaves aliases intact. Don't guess who survived.
+  if(!retired)for(const ref of unattached)decisions.delete(ref);
+  return live || retired && unattached.length>0;
 }
 
 // An online pass can resolve with cached rows and a discovery error. A
@@ -57,22 +132,6 @@ export class RegistryGuard {
   owns(fetcher:object):boolean {
     return this.registered && (!this.#unsubscribe || this.#fetcher===fetcher);
   }
-  ownsDecisions(table:object):boolean {
-    const registry=this.#registry;
-    if(!registry?.subscribeMirror || !registry.getDiscoveryProviderId(DECISIONS))return false;
-    // Even disabled configured providers have discovery IDs. OMP removes live
-    // registrations before notifying rule listeners, but queues mirror deltas.
-    const {snapshot,unsubscribe}=registry.subscribeMirror(()=>{});
-    unsubscribe();
-    if(!this.registered)return false;
-    for(let i=snapshot.changes.length-1;i>=0;i--) {
-      const change=snapshot.changes[i];
-      if(change.kind==='register' && change.name===DECISIONS && change.config.fetchDynamicModels) {
-        return decisionTables.get(change.config.fetchDynamicModels)===table;
-      }
-    }
-    return false;
-  }
   canRestore():boolean {
     // A second removal in this same turn may still be waiting for its batch.
     return this.registered && (this.#registry!.hasProvider?.(PROVIDER)??true);
@@ -83,6 +142,22 @@ export class RegistryGuard {
     const apply=({changes,discovery}:Batch,initial=false)=>{
       let cleared=false;
       for(const change of changes) {
+        if(change.kind==='register' && change.config.fetchDynamicModels) {
+          const fetcher=change.config.fetchDynamicModels;
+          const judge=judges.get(fetcher);
+          if(judge) {
+            const {decision}=judge;
+            // A same-source drain can erase both aliases. Only a current,
+            // exact registration (not a queued, retired one) restores ownership.
+            if(decision && (change.name!==DECISIONS || !ownsDecisions(registry,fetcher)))continue;
+            judge.registry=new WeakRef(registry);
+            judge.witnessed=true;
+            if(decision) {
+              decisions.add(decision.ref);
+              decision.restore();
+            }
+          }
+        }
         if(change.kind==='register' && change.name===PROVIDER) {
           const fetcher=change.config.fetchDynamicModels;
           if(change.sourceId!==this.#source || fetcher) {

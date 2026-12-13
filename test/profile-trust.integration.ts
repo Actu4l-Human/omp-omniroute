@@ -17,6 +17,11 @@ const scenarios={
 };
 type Scenario=keyof typeof scenarios;
 
+const launchPolicies=['OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO'] as const;
+type LaunchPolicy=typeof launchPolicies[number];
+// Still loopback, but not one of readConfig's automatic HTTP exceptions.
+const restrictedUrl='http://127.0.0.2:20128/v1';
+
 const privateFlags={OMNIROUTE_NO_LOG:'true',OMNIROUTE_INSPECT_REQUESTS:'false'};
 const inspectFlags={OMNIROUTE_NO_LOG:'false',OMNIROUTE_INSPECT_REQUESTS:'true'};
 type PrivacyCase={profile:typeof privateFlags;project?:Partial<typeof privateFlags>;launcher?:typeof privateFlags};
@@ -78,10 +83,12 @@ async function checkChat(send:typeof streamSimple,model:Model,key:string,session
   });
 }
 
-async function probe(name:Scenario,projectEnv:string,phase:string){
+async function probe(name:Scenario,projectEnv:string,phase:string,policy?:LaunchPolicy){
   // Static imports would also load OMP in the parent. In the child, load OMP's
   // env module before the extension and verify the actual per-name dotenv merge.
   const layered=layeredCases[phase];
+  const trusted=phase==='trusted-policy';
+  if(policy)assert.equal(process.env[policy],trusted || phase==='replacement'?'true':undefined,`Launcher ${policy}`);
   if(layered)for(const [key,value] of Object.entries(layered.launcher))assert.equal(process.env[key],value,`Launcher ${key}`);
   await import('@oh-my-pi/pi-utils/env');
   // --no-env-file: OMP fills empty exports from .env, not the .env.local overlay.
@@ -90,11 +97,13 @@ async function probe(name:Scenario,projectEnv:string,phase:string){
   }
   const scenario=scenarios[name];
   const url=layered?.launcher.OMNIROUTE_BASE_URL || layered?.project.OMNIROUTE_BASE_URL ||
-    (scenario.launcher?launcherUrl:scenario.project?projectUrl:profileUrl);
+    (scenario.launcher?launcherUrl:scenario.project?projectUrl:
+      policy==='OMNIROUTE_ALLOW_INSECURE_HTTP' && phase!=='clean'?restrictedUrl:profileUrl);
   const key=scenario.launcher?'fixture-launcher-key':'fixture-profile-key';
   const privacy=privacyCases[phase];
   const projectQuota=phase==='restart-quota'||phase==='replacement-quota';
-  if(phase!=='replacement'){
+  if(policy)assert.equal(process.env[policy],phase==='clean'?'false':'true',`Merged ${policy}`);
+  if(phase!=='replacement' || policy){
     assert.equal(process.env.OMNIROUTE_BASE_URL,url);
     assert.equal(process.env.OMNIROUTE_API_KEY,key);
     if(projectQuota)assert.equal(process.env.OMNIROUTE_LIVE_QUOTA_REFRESH,'true');
@@ -127,6 +136,11 @@ async function probe(name:Scenario,projectEnv:string,phase:string){
     } as unknown as ExtensionAPI,undefined,async(input,init)=>{
       const request=new Request(input,init),target=new URL(request.url);
       requests.push({url:target.origin+target.pathname,authorization:request.headers.get('authorization')});
+      if(target.pathname==='/v1/systemone/models')return Response.json({data:[
+        {id:'fixture-systemone',type:'decisions',api_format:'systemone'},
+        {id:'fixture-decisions',type:'decisions',api_format:'decisions'},
+      ]});
+      if(target.pathname==='/v1/search')return Response.json({results:[{url:`${profileUrl}/result`,title:'Fixture'}]});
       return Response.json({data:[{id:'fixture-chat'}]});
     });
     const handlers=new Map<string,Function>();
@@ -140,6 +154,40 @@ async function probe(name:Scenario,projectEnv:string,phase:string){
       await registry.refreshRuntimeProviders('offline');
       await handlers.get('session_start')?.({},ctx);
       const model=registry.find('omniroute','fixture-chat');
+      if(policy){
+        const video=handlers.has('omniroute-video'),search=registry.getProviderWebSearch('omniroute');
+        const judges=['omniroute-systemone','omniroute-decisions'].map(id=>registry.hasProvider(id));
+        if(!trusted && phase!=='clean'){
+          const startupNotice=notice;
+          await handlers.get('omniroute-doctor')!('',ctx);
+          await handlers.get('omniroute-usage')?.('',ctx);
+          // Check both processes even if the first bind already leaked discovery.
+          return {requests,registrations,model,video,search,judges,startupNotice};
+        }
+        assert.ok(model);
+        assert.equal(model.baseUrl,url);
+        assert.equal(video,trusted && policy==='OMNIROUTE_VIDEO');
+        const judgments=trusted && policy==='OMNIROUTE_JUDGMENTS';
+        assert.deepEqual(judges,[judgments,judgments]);
+        const endpoints=new Set([`${url}/models`]);
+        if(judgments){
+          endpoints.add(`${url}/systemone/models`);
+          assert.equal(registry.find('omniroute-systemone','fixture-systemone')?.kind,'judge');
+          assert.equal(registry.find('omniroute-decisions','fixture-decisions')?.kind,'judge');
+        }
+        if(policy==='OMNIROUTE_WEB_SEARCH'){
+          // Even disabled search has a hook to stop cached rows using OMP's fallback.
+          assert.ok(search);
+          const result=search({model,modelRegistry:registry,authStorage:auth,systemPrompt:'',query:'fixture'});
+          if(trusted){
+            endpoints.add(`${url}/search`);
+            assert.equal((await result).sources[0]?.title,'Fixture');
+          }else await assert.rejects(result,/search is disabled/i);
+        }
+        assert.deepEqual(new Set(requests.map(request=>request.url)),endpoints);
+        for(const request of requests)assert.equal(request.authorization,`Bearer ${key}`);
+        return;
+      }
       if(projectQuota || (layered && !layered.trusted) || phase==='replacement-layered-quota'){
         const startupNotice=notice;
         await handlers.get('omniroute-doctor')!('',ctx);
@@ -211,17 +259,17 @@ async function probe(name:Scenario,projectEnv:string,phase:string){
   }
 }
 
-async function launch(project:string,env:NodeJS.ProcessEnv,name:Scenario,phase:string){
+async function launch(project:string,env:NodeJS.ProcessEnv,name:Scenario,phase:string,policy?:LaunchPolicy){
   // Keep the original Bun autoload case. Otherwise exercise OMP's own merge.
   const flags=phase==='bind' && !scenarios[name].profileUrl?[]:['--no-env-file'];
-  const child=Bun.spawn([process.execPath,...flags,import.meta.filename,'--profile-probe',name,join(project,'.env'),phase],
+  const child=Bun.spawn([process.execPath,...flags,import.meta.filename,'--profile-probe',name,join(project,'.env'),phase,...(policy?[policy]:[])],
     {cwd:project,env,stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:phase.startsWith('restart-')?35000:15000});
   const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
   assert.equal(code,0,`${phase}: ${stderr}\n${stdout}`);
 }
 
 const cleanProfile='profile pair without a project override';
-async function exercise(name:Scenario,phase='bind'){
+async function exercise(name:Scenario,phase='bind',policy?:LaunchPolicy){
   const root=await mkdtemp(join(tmpdir(),'omp-profile-trust-'));
   try {
     const env=await testEnvironment(root);
@@ -232,10 +280,15 @@ async function exercise(name:Scenario,phase='bind'){
     const scenario=scenarios[name],privacy=privacyCases[phase],layered=layeredCases[phase];
     const dotenv=(settings:Record<string,string>)=>Object.entries(settings).map(([k,v])=>`${k}=${v}\n`).join('');
     const profileKey='OMNIROUTE_API_KEY=fixture-profile-key\n';
-    const pair=profileKey+`OMNIROUTE_BASE_URL=${profileUrl}\n`;
-    const profile=privacy?.profile??layered?.profile;
+    const pair=profileKey+`OMNIROUTE_BASE_URL=${policy==='OMNIROUTE_ALLOW_INSECURE_HTTP'?restrictedUrl:profileUrl}\n`;
+    const profile=policy?{[policy]:'false'}:privacy?.profile??layered?.profile;
     await writeFile(join(agent,'.env'),(scenario.profileUrl?pair:profileKey)+(profile?dotenv(profile):''));
     const projectEnv=join(project,'.env');
+    if(policy){
+      const trusted=phase==='trusted-policy';
+      if(trusted)env[policy]='true';
+      await writeFile(projectEnv,dotenv({[policy]:trusted?'false':'true'}));
+    }
     if(layered){
       Object.assign(env,layered.launcher);
       await writeFile(projectEnv,dotenv(layered.project));
@@ -246,11 +299,14 @@ async function exercise(name:Scenario,phase='bind'){
     if(phase==='restart-quota')await writeFile(projectEnv,'OMNIROUTE_LIVE_QUOTA_REFRESH=true\n');
     if(scenario.launcher){env.OMNIROUTE_BASE_URL=launcherUrl;env.OMNIROUTE_API_KEY='fixture-launcher-key';}
     if(privacy?.launcher)Object.assign(env,privacy.launcher);
-    await launch(project,env,name,phase);
+    await launch(project,env,name,phase,policy);
     if(phase==='restart-removed'){
       // A fresh external launch does not inherit the rejected process's merge.
       if(!scenario.profileUrl)await writeFile(join(agent,'.env'),pair);
-      await launch(project,env,cleanProfile,'clean');
+      // Keep the HTTP opt-out and restore a permitted address for fresh discovery.
+      if(policy==='OMNIROUTE_ALLOW_INSECURE_HTTP')await writeFile(join(agent,'.env'),
+        profileKey+dotenv({OMNIROUTE_BASE_URL:profileUrl,[policy]:'false'}));
+      await launch(project,env,cleanProfile,'clean',policy);
     }
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 }
@@ -261,7 +317,8 @@ if(process.argv[2]==='--profile-probe'){
   globalThis.fetch=async()=>{unexpectedFetch=true;throw new Error('Unexpected network request');};
   try {
     const name=process.argv[3] as Scenario,projectEnv=process.argv[4]!,phase=process.argv[5]!;
-    await probe(name,projectEnv,phase);
+    const policy=process.argv[6] as LaunchPolicy|undefined;
+    const refusal=await probe(name,projectEnv,phase,policy);
     assert.equal(unexpectedFetch,false,'A request bypassed the injected transport');
     if(phase.startsWith('restart-')){
       assert.equal(projectEnv,join(process.env.HOME!,'project','.env'));
@@ -270,7 +327,16 @@ if(process.argv[2]==='--profile-probe'){
       // Only the isolated probe copies its merged environment, just like OMP's
       // exec/supervisor handoff. The replacement has no process-local trust cache.
       const replacement=phase.endsWith('-quota')?phase.replace('restart-','replacement-'):'replacement';
-      await launch(process.cwd(),{...process.env},name,replacement);
+      await launch(process.cwd(),{...process.env},name,replacement,policy);
+    }
+    if(refusal){
+      assert.deepEqual(refusal.requests,[],`${phase}: project ${policy} must not authorize discovery or diagnostics`);
+      assert.deepEqual(refusal.registrations,[]);
+      assert.equal(refusal.model,undefined);
+      assert.equal(refusal.video,false);
+      assert.equal(refusal.search,undefined);
+      assert.deepEqual(refusal.judges,[false,false]);
+      assert.match(refusal.startupNotice,/OmniRoute disabled/i);
     }
   }finally{globalThis.fetch=originalFetch;}
 }else{
@@ -286,6 +352,14 @@ if(process.argv[2]==='--profile-probe'){
   }
   test('[H2] Project live quota opt-in is refused before discovery and after /restart without the file',
     ()=>exercise(cleanProfile,'restart-quota'),55000);
+  for(const policy of launchPolicies){
+    for(const state of ['present','removed']){
+      test(`[PR19] Project ${policy} cannot override profile opt-out across /restart with dotenv ${state}`,
+        ()=>exercise(cleanProfile,`restart-${state}`,policy),55000);
+    }
+    test(`[PR19] Explicit launcher ${policy} opt-in wins over project and profile opt-outs`,
+      ()=>exercise(cleanProfile,'trusted-policy',policy),20000);
+  }
   for(const phase of Object.keys(layeredCases)){
     test(`[H2] Layered project dotenv: ${phase}`,()=>exercise(cleanProfile,phase),phase.startsWith('restart-')?55000:20000);
   }

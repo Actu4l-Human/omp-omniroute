@@ -880,7 +880,7 @@ for(const order of ['before','after']){
         const discovery=registry.getProviderDiscoveryState('omniroute');
         const status=await session.command('omniroute-status');
         const details=JSON.parse(await session.command('omniroute-model',chatRow.id));
-        expect(status).toMatch(/catalog freshness: fresh/i);
+        expect(status).toMatch(/catalog freshness: unconfirmed/i);
         expect(details).toMatchObject({accepted:true,raw:{context_length:32768},limits:{contextWindow:32768}});
         expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
         expect(discovery).toMatchObject({status:'ok',stale:false,source:'provider',models:[chatRow.id]});
@@ -901,7 +901,7 @@ async function pickerSnapshot(registry:ModelRegistry,parent:BoundSession){
 }
 
 function freshSnapshot(window:number){
-  return {picker:window,accepted:true,raw:window,mapped:window,status:expect.stringMatching(/catalog freshness: fresh/i),
+  return {picker:window,accepted:true,raw:window,mapped:window,status:expect.stringMatching(/catalog freshness: unconfirmed/i),
     discovery:{status:'ok',stale:false,source:'provider',models:[chatRow.id]}};
 }
 
@@ -1551,8 +1551,19 @@ test('same-origin sessionless registries cannot borrow the latest binding for an
   },undefined,'once');
 },15000);
 
+const sharedCacheRow={...chatRow,id:'fixture-shared-cache'};
+async function seedSharedCache(previous:ModelRegistry,sourceId:string){
+  const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+  previous.registerProvider('omniroute',{
+    baseUrl:config.baseUrl,apiKey:'fixture-key',authHeader:true,api:'openai-completions',
+    fetchDynamicModels:async()=>mapCatalog({data:[sharedCacheRow]},config,{},true).models,
+  },sourceId);
+  await previous.refreshRuntimeProviders('online');
+  expect(previous.find('omniroute',sharedCacheRow.id)?.api).toBe('openai-completions');
+}
+
 test('two live sessionless registries sharing an extension path cannot trade controls through a warm catalog',async()=>{
-  const row={...chatRow,id:'fixture-shared-cache'};
+  const row=sharedCacheRow;
   await withNativeRegistry(async(first,bindFirst,_root,openRegistry)=>{
     let discoveries=0;
     const offline=async()=>{discoveries++;throw new Error('Expected a warm catalog');};
@@ -1580,15 +1591,56 @@ test('two live sessionless registries sharing an extension path cannot trade con
       expect(answer.headers.get('x-session-id')).toBe(tag);
     }
     expect(await inspected(ordinaryCli,'last 10')).toEqual([]);
-  },async(previous,sourceId)=>{
-    const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
-    previous.registerProvider('omniroute',{
-      baseUrl:config.baseUrl,apiKey:'fixture-key',authHeader:true,api:'openai-completions',
-      fetchDynamicModels:async()=>mapCatalog({data:[row]},config,{},true).models,
-    },sourceId);
-    await previous.refreshRuntimeProviders('online');
-    expect(previous.find('omniroute',row.id)?.api).toBe('openai-completions');
-  },'once');
+  },seedSharedCache,'once');
+},15000);
+
+test('[PR19] a third one-shot CLI cannot claim a private warm-cache row after a same-path neighbor clears',async()=>{
+  await withNativeRegistry(async(first,bindFirst,_root,openRegistry)=>{
+    let discoveries=0;
+    const offline=async()=>{discoveries++;throw new Error('Expected a warm catalog');};
+    const privateCli=await bindFirst(undefined,protectedEnv,offline);
+    await first.refreshRuntimeProviders();
+    const retained=first.find('omniroute',sharedCacheRow.id)!;
+    expect(retained.api).toBe('openai-completions');
+
+    const openOrdinary=async()=>{
+      const {registry,bind}=openRegistry();
+      const cli=await bind(undefined,{},offline);
+      expect(cli.sourceId).toBe(privateCli.sourceId);
+      await registry.refreshRuntimeProviders();
+      const model=registry.find('omniroute',sharedCacheRow.id)!;
+      expect(model).toMatchObject({id:retained.id,api:retained.api,baseUrl:retained.baseUrl});
+      expect(model).not.toBe(retained);
+      expect(discoveries).toBe(0);
+      return {registry,cli,model};
+    };
+
+    // B's clear removes shared aliases, not A's provider. Let C drain before
+    // A's first dispatch, with no discovery or prior request to identify A.
+    const second=await openOrdinary();
+    second.registry.clearSourceRegistrations(second.cli.sourceId);
+    expect(second.registry.hasProvider('omniroute')).toBe(false);
+    const third=await openOrdinary();
+    expect(first.hasProvider('omniroute')).toBe(true);
+    await privateCliChat(privateCli,retained,'retained-private');
+    expect(await inspected(second.cli,'last 10')).toEqual([]);
+    expect(await inspected(third.cli,'last 10')).toEqual([]);
+
+    third.registry.clearSourceRegistrations(third.cli.sourceId);
+    first.clearSourceRegistrations(privateCli.sourceId);
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+    expect(getCustomApi('omniroute-chat')).toBeUndefined();
+
+    // A new, non-overlapping owner must be able to use the very same cache.
+    const clean=await openOrdinary();
+    expectPrivate((await nativeExchange(clean.model,'clean-owner',{})).headers,false);
+    expect((await inspected(clean.cli,'last 10')).map(row=>row.requestId)).toEqual(['clean-owner']);
+    expect((await inspected(privateCli,'last 10')).map(row=>row.requestId)).not.toContain('clean-owner');
+    expect(discoveries).toBe(0);
+    clean.registry.clearSourceRegistrations(clean.cli.sourceId);
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+    expect(getCustomApi('omniroute-chat')).toBeUndefined();
+  },seedSharedCache,'once');
 },15000);
 
 async function checkSurvivingSource(registry:ModelRegistry,bind:BindFactory,removeOtherSource:(survivor:BoundSession)=>Promise<void>){

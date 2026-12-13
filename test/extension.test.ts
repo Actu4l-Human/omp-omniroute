@@ -58,7 +58,7 @@ test('an online pass that bypasses extension discovery cannot confirm freshness 
   assert.equal(h.ctx.model,selected);assert.equal(h.selections.length,0);assert.equal(calls,1);
   h.ctx.modelRegistry.refreshDiscoverableProviders=refresh;
   await h.commands.get('omniroute-refresh').handler('',h.ctx);
-  assert.equal(h.noticeTypes.at(-1),'info');assert.match(h.notices.at(-1)!,/catalog freshness: fresh/i);
+  assert.equal(h.noticeTypes.at(-1),'info');assert.match(h.notices.at(-1)!,/catalog freshness: unconfirmed/i);
   assert.match(h.notices.at(-1)!,/selected model: compatible/i);
   assert.doesNotMatch(h.notices.at(-1)!,/shadow/i);
   assert.equal(h.ctx.model.id,'new');assert.equal(calls,2);
@@ -74,7 +74,7 @@ test('status distinguishes a server fallback from failed discovery and reports l
   assert.match(notice,/connectivity: reachable/i);assert.match(notice,/credentials:.*catalog/i);
   assert.match(notice,/catalog freshness: last-good/i);assert.match(h.statuses.at(-1)!,/last-good/i);
   assert.match(notice,/catalog GET succeeded; inference not tested/i);
-  assert.match(notice,/last fresh success: none/i);assert.match(h.statuses.at(-1)!,/reachable/i);
+  assert.match(notice,/last successful catalog GET without a reported fallback: none/i);assert.match(h.statuses.at(-1)!,/reachable/i);
   assert.match(notice,/selected model: compatible with chat in last-good catalog/i);
   assert.match(notice,/chat interception: ready/i);assert.match(notice,/permissions: unknown.*\/omniroute-doctor/i);
   assert.doesNotMatch(notice,/refresh failed/i);assert.equal(h.noticeTypes.at(-1),'warning');
@@ -82,7 +82,7 @@ test('status distinguishes a server fallback from failed discovery and reports l
   await h.commands.get('omniroute-status').handler('',h.ctx);
   assert.match(h.notices.at(-1)!,/chat interception: not ready/i);assert.equal(calls,1);
   await h.commands.get('omniroute-refresh').handler('',h.ctx);
-  assert.match(h.notices.at(-1)!,/catalog freshness: fresh/i);assert.doesNotMatch(h.notices.at(-1)!,/last-good/i);
+  assert.match(h.notices.at(-1)!,/catalog freshness: unconfirmed/i);assert.doesNotMatch(h.notices.at(-1)!,/last-good/i);
   assert.equal(h.noticeTypes.at(-1),'info');assert.equal(calls,2);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
@@ -99,13 +99,13 @@ test('network failure after a first server fallback reports an unreachable gatew
   const notice=h.notices.at(-1)!;
   assert.match(notice,/connectivity: unreachable/i);assert.match(notice,/credentials: unknown/i);
   assert.match(notice,/catalog freshness: stale.*retained.*last-good/i);
-  assert.match(notice,/last fresh success: none/i);assert.match(notice,/refresh failed:.*network/i);
+  assert.match(notice,/last successful catalog GET without a reported fallback: none/i);assert.match(notice,/refresh failed:.*network/i);
   assert.match(notice,/selected model: unknown/i);assert.doesNotMatch(notice,/catalog GET succeeded/i);
   assert.equal(h.statuses.at(-1),'OmniRoute: gateway unreachable');
   assert.equal(h.noticeTypes.at(-1),'warning');assert.equal(calls,2);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
-test('a stale snapshot cannot advance the fresh timestamp or establish that a selected model is missing',async(t)=>{
+test('a stale snapshot cannot advance the unmarked GET timestamp or establish that a selected model is missing',async(t)=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
   let stale=false;
   const h=harness(async()=>stale?Response.json({data:[]},{headers:{'X-OmniRoute-Catalog':'stale'}}):Response.json({data:[{id:'m'}]}));
@@ -114,11 +114,38 @@ test('a stale snapshot cannot advance the fresh timestamp or establish that a se
   t.mock.timers.tick(60_000);stale=true;
   await h.commands.get('omniroute-refresh').handler('',h.ctx);
   const notice=h.notices.at(-1)!;
-  assert.match(notice,/last fresh success: 2026-01-01T00:00:00\.000Z/i);
+  assert.match(notice,/last successful catalog GET without a reported fallback: 2026-01-01T00:00:00\.000Z/i);
   assert.match(notice,/catalog freshness: last-good/i);assert.match(notice,/selected model: unknown/i);
   assert.doesNotMatch(h.notices.join('\n'),/absent|missing/i);
   assert.doesNotMatch(h.statuses.at(-1)!,/missing/i);assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
   await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+test('[PR19] repeated unmarked catalog GETs advance the request timestamp without confirming cache freshness',async(t)=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const requests:string[]=[];
+  const h=harness(async(url,init)=>{
+    requests.push(`${init?.method} ${url}`);
+    return Response.json({data:[{id:'m'}]});
+  });
+  await h.install();
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  h.ctx.model=h.registry[0];
+  // The gateway can serve the same unmarked page during its 30s revalidation window after a 60s TTL.
+  t.mock.timers.tick(70_000);
+  await h.commands.get('omniroute-refresh').handler('',h.ctx);
+  t.mock.timers.tick(10_000);
+  await h.commands.get('omniroute-status').handler('',h.ctx);
+  const page='GET http://127.0.0.1:20128/v1/models?limit=500';
+  assert.deepEqual(requests,[page,page]);
+  assert.deepEqual(h.noticeTypes,['info','info']);
+  for(const notice of h.notices){
+    assert.match(notice,/catalog GET succeeded; inference not tested/i);
+    assert.match(notice,/catalog freshness: unconfirmed/i);
+    assert.match(notice,/last successful catalog GET without a reported fallback: 2026-01-01T00:01:10\.000Z/i);
+    assert.match(notice,/selected model: compatible with chat/i);
+    assert.doesNotMatch(notice,/\bfresh\b|last-good|\bstale\b/i);
+  }
 });
 function doctorResponse(path:string):Response {
   switch(path){
@@ -283,7 +310,7 @@ test('a discovery finishing after the host timed out cannot replace retained met
   const details=JSON.parse(h.notices.at(-1)!);
   assert.equal(details.raw.context_length,8192);assert.deepEqual(details.raw.effort_tiers,['high']);
   await h.commands.get('omniroute-status').handler('',h.ctx);
-  assert.match(h.notices.at(-1)!,/last fresh success: 2026-01-01T00:00:00\.000Z/i);
+  assert.match(h.notices.at(-1)!,/last successful catalog GET without a reported fallback: 2026-01-01T00:00:00\.000Z/i);
   assert.match(h.notices.at(-1)!,/catalog freshness: (?:stale|unknown)/i);
   assert.equal(h.ctx.model.contextWindow,8192);
 });
@@ -326,8 +353,8 @@ for(const order of ['before','after']) {
     await h.commands.get('omniroute-status').handler('',h.ctx);
     const status=h.notices.at(-1)!;
     assert.equal(h.noticeTypes.at(-1),'info');
-    assert.match(status,/catalog freshness: fresh/i);
-    assert.match(status,/last fresh success: 2026-01-01T00:02:00\.000Z/i);
+    assert.match(status,/catalog freshness: unconfirmed/i);
+    assert.match(status,/last successful catalog GET without a reported fallback: 2026-01-01T00:02:00\.000Z/i);
     assert.match(status,/tools-required: 1/);
     assert.doesNotMatch(status,/refresh failed|stale|shadow/i);
     await h.commands.get('omniroute-model').handler('m',h.ctx);
@@ -351,7 +378,7 @@ test('all-malformed discovery retains selected model metadata and freshness hist
   assert.equal(h.noticeTypes.at(-1),'warning');
   const notice=h.notices.at(-1)!;
   assert.match(notice,/refresh failed/i);assert.match(notice,/catalog freshness: stale/i);
-  assert.match(notice,/last fresh success: 2026-01-01T00:00:00\.000Z/i);
+  assert.match(notice,/last successful catalog GET without a reported fallback: 2026-01-01T00:00:00\.000Z/i);
   assert.doesNotMatch(h.notices.join('\n'),/catalog GET succeeded|catalog changed|\d+ removed|selected .*model.*(?:absent|missing)/i);
   assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
   assert.equal(h.registry[0].contextWindow,16384);

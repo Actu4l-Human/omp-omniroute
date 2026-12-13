@@ -28,6 +28,8 @@ type PrimarySession={
   compacting:(id:string)=>Promise<void>;
   compacted:()=>Promise<void>;
   refuseHandoff:(id:string,owner:string)=>Promise<void>;
+  refuse:(id:string,options:DispatchOptions)=>Promise<void>;
+  refuseLoop:(id:string,map:ProviderState,promptCacheKey?:string)=>Promise<void>;
   beforeTurn:()=>Promise<void>;
   beginTurn:()=>Promise<void>;
   startAgent:()=>Promise<void>;
@@ -38,7 +40,7 @@ type PrimarySession={
   checkSpend:(id:string)=>Promise<void>;
   history:(filter?:'current'|'')=>Promise<{agent:string;sessionTag:string}[]>;
 };
-type Scenario=(session:PrimarySession,retainChild:()=>Promise<PrimarySession>)=>Promise<void>;
+type Scenario=(session:PrimarySession,retainAnother:(kind?:'main'|'sub')=>Promise<PrimarySession>)=>Promise<void>;
 
 async function withTranscript(run:Scenario,noLog=false){
   const root=await mkdtemp(join(tmpdir(),'omp-primary-wire-'));
@@ -72,7 +74,7 @@ async function withTranscript(run:Scenario,noLog=false){
           ...config,...(config.apiKey?{apiKey:'fixture-catalog'}:{}),
         },sourceId),
       };
-      if(kind==='sub')registry.clearSourceRegistrations(sourceId);
+      if(transcript!==primary)registry.clearSourceRegistrations(sourceId);
       await installOmniRoute(pi as unknown as ExtensionAPI,{
         OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-catalog',
         OMNIROUTE_INSPECT_REQUESTS:'true',OMNIROUTE_TIMEOUT_MS:'1000',OMNIROUTE_NO_LOG:String(noLog),
@@ -138,21 +140,23 @@ async function withTranscript(run:Scenario,noLog=false){
           noLog:noLog?'true':null}]);
         credentialIds.length=0;
       };
-      const refuseHandoff=async(id:string,owner:string)=>{
-        const {calls,response}=exchange(id,{promptCacheKey:owner,initiatorOverride:'agent'},owner);
+      const refuse=async(id:string,options:DispatchOptions,credentialId=id)=>{
+        const {calls,response}=exchange(id,options,credentialId);
         const error=await response.then(message=>message.errorMessage,String);
         expect(calls).toEqual([]);
         expect(error).toMatch(/OmniRoute.*(?:identify|ambiguous|refus)/i);
         credentialIds.length=0;
       };
+      const refuseHandoff=(id:string,owner:string)=>refuse(id,{promptCacheKey:owner,initiatorOverride:'agent'},owner);
       // sdk.ts instruments main-loop requests (including a tan's loop), not advisor or judge calls.
-      const dispatchLoop=async(id:string,map:ProviderState,promptCacheKey?:string)=>{
+      const traced=(send:typeof refuse)=>async(id:string,map:ProviderState,promptCacheKey?:string)=>{
         const trace=RequestTrace.forModel(selected!);
         try {
-          await dispatch(id,{providerSessionState:map,promptCacheKey,
+          await send(id,{providerSessionState:map,promptCacheKey,
             metadata:buildSessionMetadata(id,selected!.provider,auth),...trace.instrument({})});
         } finally {trace.end();}
       };
+      const dispatchLoop=traced(dispatch),refuseLoop=traced(refuse);
       const checkCurrent=async(id?:string)=>{
         if(!id){
           for(const [command,args] of [['omniroute-sessions','current'],['omniroute-spend','session'],['omniroute-spend','project']] as const){
@@ -188,7 +192,7 @@ async function withTranscript(run:Scenario,noLog=false){
         await commands.get('omniroute-requests')!(filter,ctx);
         return JSON.parse(notice).requests;
       };
-      return {state,freshSession,reload,compacting,compacted,refuseHandoff,beforeTurn,beginTurn,startAgent,
+      return {state,freshSession,reload,compacting,compacted,refuseHandoff,refuse,refuseLoop,beforeTurn,beginTurn,startAgent,
         dispatch,dispatchLoop,dispatchPrimary,checkCurrent,checkSpend,history};
     };
     try {
@@ -199,7 +203,7 @@ async function withTranscript(run:Scenario,noLog=false){
         credentialIds.push(id);
         return {apiKey:keyFor(id)};
       };
-      await run(parent,()=>bind(child,'sub'));
+      await run(parent,(kind='sub')=>bind(child,kind));
     } finally {
       try {await Promise.all(shutdown.map(stop=>stop()));}
       finally {registry.clearSourceRegistrations(sourceId);}
@@ -386,6 +390,70 @@ test('[R8] a /tan keeps its own registry privacy and history across a native hoo
       await parent.checkCurrent(primary);
     });
   },true);
+},10000);
+
+test('[PR19] /tan immediately after /fresh stays private and child-only until the parent rebinds',async()=>{
+  await withTranscript(async parent=>{
+    await parent.beginTurn();
+    await parent.dispatchPrimary(primary);
+    parent.freshSession();
+    await parent.checkCurrent();
+    // /tan copies the rotated cache affinity, not the transcript ID or the parent's state map.
+    const id=`${fresh}:tan:731842596014382083`,clone:ProviderState=new Map();
+    try {
+      await parent.dispatchLoop(id,clone,fresh);
+      await parent.checkCurrent();
+      const history=await parent.history('');
+      expect(history).toMatchObject([
+        {agent:'sub',sessionTag:tagFor(id)},
+        {agent:'main',sessionTag:tagFor(primary)},
+      ]);
+      expect(JSON.stringify(history)).not.toContain(fresh);
+      expect(await parent.history()).toMatchObject([{agent:'main',sessionTag:tagFor(primary)}]);
+      await parent.beginTurn();
+      // Even a traced request with the right rotated ID cannot bind through the clone's map.
+      await parent.refuseLoop(fresh,clone);
+      await parent.checkCurrent();
+      await parent.dispatchPrimary(fresh);
+    } finally {
+      for(const entry of clone.values())entry.close();
+      clone.clear();
+    }
+    await parent.checkCurrent(fresh);
+    await parent.checkSpend(fresh);
+  },true);
+},10000);
+
+test('[PR19] a reset parent rejects a /tan on its own map, an untraced clone and an unknown foreground map',async()=>{
+  await withPrimary(async parent=>{
+    const id=`${fresh}:tan:731842596014382084`;
+    await parent.refuseLoop(id,new Map(),fresh);
+    await parent.checkCurrent(primary);
+    parent.freshSession();
+    await parent.refuseLoop(id,parent.state,fresh);
+    await parent.refuse(id,{providerSessionState:new Map(),promptCacheKey:fresh});
+    await parent.checkCurrent();
+    await parent.beginTurn();
+    await parent.refuseLoop(fresh,new Map());
+    await parent.checkCurrent();
+    await parent.dispatchPrimary(fresh);
+  });
+},10000);
+
+test('[PR19] a traced /tan cannot choose between two reset main sessions sharing a registry',async()=>{
+  await withPrimary(async(parent,retainAnother)=>{
+    const other=await retainAnother('main');
+    await other.beginTurn();
+    await other.dispatchPrimary(child);
+    parent.freshSession();
+    other.freshSession();
+    await parent.refuseLoop(`${fresh}:tan:731842596014382085`,new Map(),fresh);
+    await parent.checkCurrent();
+    await other.checkCurrent();
+    await parent.beginTurn();
+    await parent.dispatchPrimary(fresh);
+    await other.checkCurrent();
+  });
 },10000);
 
 test('[R9] only the active compaction routes a mapless /handoff after /fresh with a retained task child',async()=>{

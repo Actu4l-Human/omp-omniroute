@@ -4,9 +4,10 @@ import type {AssistantMessage,Context,Model,StreamOptions} from '@oh-my-pi/pi-ai
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
-import {CostGate} from '@oh-my-pi/pi-coding-agent/session/cost-gate';
+import {CostCapError,CostGate,guardStreamFn} from '@oh-my-pi/pi-coding-agent/session/cost-gate';
 import {journalCompletion} from '@oh-my-pi/pi-coding-agent/session/model-usage-journal';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import {createSettingsAwareStreamFn} from '@oh-my-pi/pi-coding-agent/session/settings-stream-fn';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import type {RequestRecord} from '../src/telemetry.ts';
@@ -55,7 +56,7 @@ const emptyCredits=()=>chat('credit-only','',0,{provider_credits:0.2,cost_in_usd
 const replacement=()=>chat('replacement','ok',8,{cost:0.001});
 
 async function exchange(target:Model,inspectRequests:boolean,replies:Response[],cancelDuringWait=false,
-  controls:Pick<StreamOptions,'onResponse'|'waitForTerminalDrain'>={}){
+  controls:Pick<StreamOptions,'onResponse'|'waitForTerminalDrain'|'onDiscardedAttempt'>={}){
   const records:RequestRecord[]=[];
   const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests}),
     onRequest:record=>{records.push(record);}},builtins);
@@ -70,8 +71,10 @@ async function exchange(target:Model,inspectRequests:boolean,replies:Response[],
       if(cancelDuringWait)abort.abort();
       signal.throwIfAborted();
     },
-    onDiscardedAttempt:({usage},reason)=>{
+    onDiscardedAttempt:(message,reason)=>{
+      const {usage}=message;
       discarded.push({reason,tokens:usage.totalTokens,usd:usage.cost.total,requests,...(usage.cttl?{cttl:usage.cttl}:{})});
+      controls.onDiscardedAttempt?.(message,reason);
     },
     fetch:async()=>{
       const response=replies[requests++];
@@ -106,15 +109,18 @@ for(const [included,native] of [[false,false],[true,false],[true,true]] as const
 const inclusiveUsage={input_tokens:2140,output_tokens:10,total_tokens:2150,
   input_tokens_details:{cached_tokens:40,cache_creation_tokens:2000,cache_creation_in_prompt:true}};
 
-test('[R14] inclusive Responses keeps reads, writes and uncached input distinct without changing the native bill',async()=>{
+function completedResponses(usage:Record<string,unknown>){
   const message={type:'message',id:'msg_fixture',role:'assistant',status:'completed',content:[{type:'output_text',text:'ok'}]};
   const response={id:'resp_fixture',model:pricedResponses.id};
-  const reply=sse('translated',frame({type:'response.created',response:{...response,status:'in_progress'}})+
+  return sse('translated',frame({type:'response.created',response:{...response,status:'in_progress'}})+
     frame({type:'response.output_item.added',output_index:0,item:{...message,content:[]}})+
     frame({type:'response.output_text.delta',item_id:message.id,output_index:0,content_index:0,delta:'ok'})+
     frame({type:'response.output_item.done',output_index:0,item:message})+
-    frame({type:'response.completed',response:{...response,status:'completed',output:[message],usage:inclusiveUsage}}));
-  const {result,record}=await exchange(pricedResponses,true,[reply]);
+    frame({type:'response.completed',response:{...response,status:'completed',output:[message],usage}}));
+}
+
+test('[R14] inclusive Responses keeps reads, writes and uncached input distinct without changing the native bill',async()=>{
+  const {result,record}=await exchange(pricedResponses,true,[completedResponses(inclusiveUsage)]);
   expect(result.stopReason).toBe('stop');
   expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
   expect(record.estimatedUsd).toBeCloseTo(0.00613,12);
@@ -150,6 +156,82 @@ test('[R14] an internally retried Responses failure journals inclusive writes at
   expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:2150});
 },5000);
 
+const mixedTtl={ephemeral_5m_input_tokens:400,ephemeral_1h_input_tokens:1600};
+for(const target of [pricedChat,pricedResponses]){
+  const isChat=target===pricedChat;
+  const completed=(usage:Record<string,unknown>)=>isChat?chatReply(target,'translated','ok',usage):completedResponses(usage);
+  function mixedUsage(output:number,native:boolean){
+    const details={...inclusiveUsage.input_tokens_details,...(native?{cache_write_tokens:2000,cache_creation:mixedTtl}:{})};
+    return {
+      ...(isChat?{prompt_tokens:2140,completion_tokens:output,prompt_tokens_details:details}:
+        {input_tokens:2140,output_tokens:output,input_tokens_details:details}),
+      total_tokens:2140+output,...(native?{}:{cache_creation:mixedTtl}),
+    };
+  }
+
+  for(const native of [false,true]){
+    test(`[PR19] ${target.api} estimates ${native?'nested mixed TTL with matching native writes':'top-level mixed TTL'} without changing delivered usage`,async()=>{
+      const {result,record}=await exchange(target,true,[completed(mixedUsage(10,native))]);
+      expect(result.stopReason).toBe('stop');
+      expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
+      // $/M: 100 input + 10×2 output + 40×0.25 reads + 400×3 five-minute + 1600×2 one-hour.
+      expect(record.estimatedUsd).toBeCloseTo(0.00453,12);
+      expect(record.cost.source).toBe('estimated');
+      expect(record.cost.usd).toBeCloseTo(0.00453,12);
+      expect(result.usage).toMatchObject({input:native?100:2100,output:10,cacheRead:40,cacheWrite:native?2000:0,totalTokens:2150});
+      expect(result.usage.cost.total).toBeCloseTo(native?0.00613:0.00213,12);
+      expect(record.ompTotalUsd).toBe(result.usage.cost.total);
+    },5000);
+  }
+
+  for(const settled of [false,true]){
+    test(`[PR19] ${target.api} journals a mixed-TTL discard once and isolates the replacement (settled=${settled})`,async()=>{
+      const ledger=SessionManager.inMemory();
+      const usage={...mixedUsage(0,!settled),...(settled?{cost_in_usd_ticks:40_000_000}:{})};
+      const first=isChat?chatReply(target,'empty','',usage):
+        failedResponses(target,{code:'stream_incomplete',message:'Upstream websocket closed before response.completed'},usage);
+      const next=completed(settled?{...mixedUsage(10,true),cost_in_usd_ticks:10_000_000}:
+        isChat?{prompt_tokens:8,completion_tokens:1,total_tokens:9}:{input_tokens:8,output_tokens:1,total_tokens:9});
+      const {result,record,discarded}=await exchange(target,true,[first,next],false,{
+        onDiscardedAttempt:(message,reason)=>journalCompletion(ledger,{purpose:`stream-retry:${reason}`,usageOnly:true})?.(message),
+      });
+      const reason=isChat?'empty-completion':'provider-error';
+      expect(discarded).toHaveLength(1);
+      expect(discarded[0]).toMatchObject({reason,requests:1,tokens:2140,cttl:{ephemeral5m:400,ephemeral1h:1600}});
+      expect(discarded[0]!.usd).toBeCloseTo(settled?0.004:0.00451,12);
+      expect(ledger.getUsageStatistics().cost).toBeCloseTo(settled?0.004:0.00451,12);
+      expect(record.discardedAttempts).toEqual({count:1,reasons:{[reason]:1},tokens:2140,...(settled?{reportedUsd:0.004}:{})});
+      expect(result.stopReason).toBe('stop');
+      expect(result.usage.totalTokens).toBe(settled?2150:9);
+      expect(result.usage.cost.total).toBeCloseTo(settled?0.001:0.00001,12);
+      expect(record.ompTotalUsd).toBe(result.usage.cost.total);
+      expect(record.estimatedUsd).toBeCloseTo(settled?0.00453:0.00001,12);
+      expect(record.cost.source).toBe(settled?'reported':'estimated');
+      expect(record.cost.usd).toBeCloseTo(settled?0.001:0.00001,12);
+      ledger.appendMessage(result);
+      expect(ledger.getUsageStatistics().cost).toBeCloseTo(settled?0.005:0.00452,12);
+    },5000);
+  }
+}
+
+for(const [scenario,tiers,status,estimate] of [
+  ['partial one-hour tier with flat-rate remainder',{ephemeral_1h_input_tokens:1600},undefined,0.00453],
+  ['overcounted tiers',{...mixedTtl,ephemeral_5m_input_tokens:401},undefined,0.00613],
+  ['invalid five-minute tier',{...mixedTtl,ephemeral_5m_input_tokens:'400'},undefined,0.00613],
+  ['gateway-rejected tiers',mixedTtl,'invalid',0.00613],
+] as const){
+  test(`[PR19] translated Chat prices exclusive writes once with ${scenario}`,async()=>{
+    const usage={prompt_tokens:140,completion_tokens:10,total_tokens:150,prompt_tokens_details:{
+      cached_tokens:40,cache_creation_tokens:2000,cache_creation_in_prompt:false,
+      cache_creation:tiers,cache_creation_tier_status:status,
+    }};
+    const {result,record}=await exchange(pricedChat,true,[chatReply(pricedChat,'translated','ok',usage)]);
+    expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
+    expect(record.estimatedUsd).toBeCloseTo(estimate,12);
+    expect(result.usage.cost.total).toBeCloseTo(0.00013,12);
+  },5000);
+}
+
 test('[R15] cancelling Messages backoff retains observed counters and an estimate, not a second charge',async()=>{
   const partial=interruptedMessages({input_tokens:100,output_tokens:0,cache_read_input_tokens:40,cache_creation_input_tokens:2000});
   const {result,record,discarded}=await exchange(messages,true,[partial],true);
@@ -181,32 +263,48 @@ for(const explicitZero of [false,true]){
   },5000);
 }
 
-test('[R16] OMP 19.5.1 journals both attempts but the live cost gate meters only the replacement',async()=>{
+test('[R16] OMP journals both attempts but the live cost gate meters only the replacement',async()=>{
   const ledger=SessionManager.inMemory();
-  const settings=Settings.isolated({'session.maxCost':0.003});
-  const gate=new CostGate(settings,ledger.getUsageStatistics().cost,()=>{});
-  const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:false})},builtins);
-  const replies=[emptyCredits(),replacement()];
-  const events=gate.meter(adapter.native!(credits,context,{
-    apiKey:'fixture-key',signal:AbortSignal.timeout(3500),providerRetryWait:async()=>{},
-    fetch:async()=>{
-      const reply=replies.shift();
-      if(!reply)throw new Error('Unexpected replay');
-      return reply;
-    },
-    onDiscardedAttempt:(message,reason)=>journalCompletion(ledger,{purpose:`stream-retry:${reason}`,usageOnly:true})?.(message),
-  }));
-  for await(const _ of events){}
-  const result=await events.result();
-  expect(result.stopReason).toBe('stop');
-  expect(result.usage.cost.total).toBe(0.001);
-  expect(ledger.getUsageStatistics().cost).toBe(0.004);
-  ledger.appendMessage(result);
-  const recorded=ledger.getUsageStatistics().cost;
-  expect(recorded).toBeCloseTo(0.005,12);
-  expect(gate.spent).toBe(0.001);
-  expect(gate.check()).toBeUndefined();
-  expect(new CostGate(settings,recorded,()=>{}).check()?.cap).toBe(0.003);
+  try{
+    const settings=Settings.isolated({'session.maxCost':0.003});
+    const gate=new CostGate(settings,ledger.getUsageStatistics().cost,()=>{});
+    let currentGate=gate;
+    const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:false})},builtins);
+    const replies=[emptyCredits(),replacement()];
+    const stream=createSettingsAwareStreamFn(settings,(target,ctx,options)=>adapter.native!(target,ctx,{
+      ...options,apiKey:'fixture-key',
+      fetch:async()=>{
+        const reply=replies.shift();
+        if(!reply)throw new Error('Unexpected replay');
+        return reply;
+      },
+    }));
+    const send=guardStreamFn(stream,()=>currentGate);
+    const pending=send(credits,context,{
+      signal:AbortSignal.timeout(3500),providerRetryWait:async()=>{},
+      onDiscardedAttempt:(message,reason)=>journalCompletion(ledger,{purpose:`stream-retry:${reason}`,usageOnly:true})?.(message),
+    });
+    // A session switch during the replay must not move either charge to the new gate.
+    currentGate=new CostGate(settings,0,()=>{});
+    const events=await pending;
+    for await(const _ of events){}
+    const result=await events.result();
+    expect(replies).toHaveLength(0);
+    expect(result.stopReason).toBe('stop');
+    expect(result.usage.cost.total).toBe(0.001);
+    expect(ledger.getUsageStatistics().cost).toBe(0.004);
+    ledger.appendMessage(result);
+    const recorded=ledger.getUsageStatistics().cost;
+    expect(recorded).toBeCloseTo(0.005,12);
+    expect(currentGate.spent).toBe(0);
+    expect(gate.spent).toBe(0.001);
+    expect(gate.check()).toBeUndefined();
+    currentGate=new CostGate(settings,recorded,()=>{});
+    expect(currentGate.check()?.cap).toBe(0.003);
+    await expect(Promise.resolve(send(credits,context))).rejects.toBeInstanceOf(CostCapError);
+  }finally{
+    await ledger.close();
+  }
 },5000);
 
 test('cancelled Responses backoff inspects the failed usage without billing the cleared native result',async()=>{

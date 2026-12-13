@@ -11,8 +11,8 @@ import type {DoctorCheck} from './doctor.ts';
 import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.ts';
 import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
-import {CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
-import {refreshProvider,rememberDiscovery} from './registry-guard.ts';
+import {clearCliConflicts,CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
+import {providerDisabled,refreshProvider,rememberDiscovery} from './registry-guard.ts';
 import {activeRoutes,nativeRow,resetWireSession,routeSession,SessionRoutes,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import {webSearchConfig} from './web-search.ts';
@@ -133,13 +133,18 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       if(!source)return;
       // Even an idle installation can clear another's hook. Count distinct
       // drains, not paths or restorations of a previously witnessed stream.
-      installs++;
-      if(overlapping)return;
+      if(++installs===1)owner.startAlone();
       const previous=sources.get(source);
-      if(previous && !getCustomApi(previous.alias) && previous.owner.deref()?.hasNative) {
+      if(overlapping || previous && !getCustomApi(previous.alias) && previous.owner.deref()?.hasNative) {
         // After the collision, a clear cannot tell us *which* registry left.
         overlapping=true;
         sources.clear();
+        // Another same-path drain may replace this alias before any clear.
+        // Its cache need not contain the displaced registry's warm rows.
+        for(const candidate of cliOwners()) {
+          const prior=candidate.hook;
+          if(prior?.table===read && installedHooks.get(prior.stream)===read && !prior.registered())candidate.displace();
+        }
       } else sources.set(source,{alias:hook.alias,owner:new WeakRef(owner)});
       return;
     }
@@ -161,8 +166,11 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       if(!installs || sources.size===before) {
         for(const owner of cliOwners()) {
           const hook=owner.hook;
-          if(hook?.table===read && installedHooks.get(hook.stream)===read)owner.detach();
+          if(hook?.table!==read || installedHooks.get(hook.stream)!==read)continue;
+          if(installs)owner.displace();
+          else owner.detach();
         }
+        if(!installs)clearCliConflicts(read);
         sources.clear();
         overlapping=installs>0;
       }
@@ -277,7 +285,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     fetchDynamicModels(key) {
       const owner=discoveryOwner();
       const pass=discoveryScope.getStore();
-      if(!liveDiscovery(owner) || pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.projectSpeech)) {
+      if(!liveDiscovery(owner) || registry && providerDisabled(registry,PROVIDER) ||
+        pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.projectSpeech)) {
         return Promise.reject(retired());
       }
       // The picker can also win while the lifecycle manager is resolving auth.
@@ -307,6 +316,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       const work=(async()=>{
         const overrides=await loadOverrides(owner.config.overridesFile);
         const budget=remaining();
+        if(registry && providerDisabled(registry,PROVIDER))throw retired();
         const settings=owner.config;
         const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,env.OMNIROUTE_API_KEY);
         remaining();
@@ -441,7 +451,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       }
     }
   }
-  rememberDiscovery(registration.fetchDynamicModels!,registration.webSearch!);
+  rememberDiscovery(registration.fetchDynamicModels!,registration.webSearch!,pi,cliHook);
   if(session.stream)cli=new CliOwner(session,config.baseUrl,liveSource,cached,cliHook);
   // The models CLI drains factory registrations just once. Give the projection
   // its own OMP cache, but never start discovery from it: the primary manager

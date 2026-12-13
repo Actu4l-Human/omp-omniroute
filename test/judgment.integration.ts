@@ -25,13 +25,16 @@ const mirrored='openrouter/nace/drex-max-v1.2';
 const keys=new Map([['omniroute','fixture-chat'],[systemone,'fixture-systemone'],[decisions,'fixture-decisions']]);
 const providers=new Map<string,ProviderConfig>();
 const posts:{path:string;body:unknown}[]=[];
-const discoveryKeys=new Set<string>();
+const discoveryKeys=new Set<string|null>(),chatDiscoveryKeys=new Set<string|null>();
 let server:Bun.Server<undefined>,origin:string,root:string,auth:AuthStorage,registry:ModelRegistry;
+let runtimeSettings:Settings;
+let httpRequests=0;
 let status:'complete'|'partial'|'unavailable'|'outage'|'malformed'|'empty'|'drex'='complete';
 let failedKey:string|undefined;
 interface JudgmentHost {
   notices:{message:string;type:string}[];
   start():Promise<void>;
+  periodic():Promise<void>;
   command(name:string):Promise<void>;
   shutdown():Promise<void>;
 }
@@ -54,14 +57,17 @@ function isSystemOneBatch(body:unknown):body is {model:string;questions:Record<s
 
 beforeAll(()=>{
   server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async request=>{
+    httpRequests++;
     const {pathname:path,searchParams}=new URL(request.url);
     const key=request.headers.get('authorization');
+    // Count denied or unauthenticated probes too: disabled providers must not send a GET.
+    if(request.method==='GET' && path===`${prefix}/models`)chatDiscoveryKeys.add(key);
+    if(request.method==='GET' && path===`${prefix}/systemone/models`)discoveryKeys.add(key);
     if(request.method==='GET' && path===`${prefix}/models` && key==='Bearer fixture-chat'){
       return Response.json({object:'list',data:[{id:luna,owned_by:'openai',type:'chat',pricing:{input:3,output:9}}]});
     }
     if(request.method==='GET' && path===`${prefix}/systemone/models` &&
       (key==='Bearer fixture-systemone' || key==='Bearer fixture-decisions')){
-      discoveryKeys.add(key);
       const outage=status==='outage'||key===failedKey;
       if(outage||status==='unavailable')return Response.json({object:'list',data:[],error:{message:'unavailable'}},
         {status:outage?503:200,headers:{'X-OmniRoute-Catalog-Status':'unavailable'}});
@@ -113,7 +119,7 @@ afterAll(()=>{server?.stop(true);});
 
 function createRegistry(storage:AuthStorage){
   return new ModelRegistry(storage,join(root,'models.yml'),{
-    ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
+    settings:runtimeSettings,ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
 }
@@ -121,30 +127,40 @@ function createRegistry(storage:AuthStorage){
 async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=root):Promise<JudgmentHost>{
   const handlers=new Map<string,Function>(),commands=new Map<string,Function>();
   const notices:JudgmentHost['notices']=[];
-  let selected:Model|undefined;
+  let selected:Model|undefined,interval:(()=>Promise<unknown>)|undefined;
   const ctx={modelRegistry:registry,models:{current:()=>selected},isIdle:()=>true,hasUI:false,
-    sessionManager:{getSessionId:()=>'fixture-session'},setInterval,clearTimer:clearInterval,
+    sessionManager:{getSessionId:()=>'fixture-session'},
+    setInterval:(callback:()=>Promise<unknown>)=>{interval=callback;return 1;},
+    clearTimer:()=>{interval=undefined;},
     ui:{notify:(message:string,type:string)=>notices.push({message,type})}};
+  const pending:{name:string;config:ProviderConfig}[]=[];
   const pi={on:handlers.set.bind(handlers),
     registerCommand:(name:string,command:{handler:Function})=>commands.set(name,command.handler),
     setModel:async(model:Model)=>{selected=model;return true;},
-    registerProvider(name:string,config:ProviderConfig){
-      if(config.apiKey){
-        assert.equal(config.apiKey,'OMNIROUTE_API_KEY');
-        providers.set(name,config);
-      }
-      registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:keys.get(name)}:{})},source);
-    }};
+    registerProvider(name:string,config:ProviderConfig){pending.push({name,config});}};
   await installOmniRoute(pi as unknown as ExtensionAPI,{
     OMNIROUTE_BASE_URL:origin+prefix,OMNIROUTE_API_KEY:'fixture-env',OMNIROUTE_JUDGMENTS:'true',
     OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
   },loopbackFetch as typeof fetch);
+  // OMP clears the path's shared aliases after the factory returns, before draining its queue.
+  registry.syncExtensionSources([source]);
+  registry.clearSourceRegistrations(source);
+  pi.registerProvider=(name,config)=>{
+    if(config.apiKey){
+      assert.equal(config.apiKey,'OMNIROUTE_API_KEY');
+      providers.set(name,config);
+    }
+    registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:keys.get(name)}:{})},source);
+  };
+  for(const {name,config} of pending)pi.registerProvider(name,config);
+  pending.length=0;
   return {
     notices,
     start:async()=>{
       selected=registry.find('omniroute',luna);
       await handlers.get('session_start')!({type:'session_start'},ctx);
     },
+    periodic:async()=>{assert.ok(interval);await interval();},
     command:async(name:string)=>{
       notices.length=0;
       await commands.get(name)!('',ctx);
@@ -159,10 +175,11 @@ beforeEach(async()=>{
   restoreDirs=__saveDirsForTests();
   setAgentDir(root);
   auth=await AuthStorage.create(':memory:');
+  runtimeSettings=Settings.isolated();
   registry=createRegistry(auth);
   host=await openRegistry(registry);
   await registry.refreshRuntimeProviders('online');
-  discoveryKeys.clear();
+  discoveryKeys.clear();chatDiscoveryKeys.clear();
 },10000);
 
 afterEach(async()=>{
@@ -262,10 +279,9 @@ test('native Decisions splits 401 questions within the gateway cap and merges ev
   await expectDecisionSplit('Test run');
 });
 
-test('[R23] a new Decisions judge retains the 400 cap after another registry unloads, only until final clear',async()=>{
-  await host.start();
+async function retireNeighbor(source:string){
   const storage=await AuthStorage.create(':memory:');
-  const other=createRegistry(storage),source=join(root,'neighbor');
+  const other=createRegistry(storage);
   try {
     const neighbor=await openRegistry(other,undefined,source);
     try {
@@ -276,12 +292,44 @@ test('[R23] a new Decisions judge retains the 400 cap after another registry unl
     other.clearSourceRegistrations(source);
     storage.close();
   }
+  return other;
+}
+
+async function expectCapAcrossNeighborUnload(){
+  await retireNeighbor(join(root,'neighbor'));
   // createNativeJudge snapshots the cap. No refresh or pre-existing judge may rescue this call.
   await expectDecisionSplit('After neighbor unload');
   const retained=registry.find(decisions,luna)!;
   registry.clearSourceRegistrations(root);
   expect(registry.find(decisions,luna)).toBeUndefined();
   expect(resolveJudgmentQuestionsMax(retained)).toBeUndefined();
+}
+
+test('[R23] a new Decisions judge retains the 400 cap after another registry unloads, only until final clear',async()=>{
+  await host.start();
+  await expectCapAcrossNeighborUnload();
+},10000);
+
+test('[PR19] before session_start a discovered Decisions registry retains the 400+1 split across neighbor unload until final clear',async()=>{
+  expect(registry.find(decisions,luna)?.kind).toBe('judge');
+  await expectCapAcrossNeighborUnload();
+},10000);
+
+test('[PR19] exact Decisions attachment after a same-source drain restores 400+1 through another unload without reviving the neighbor',async()=>{
+  const retained=registry.find(decisions,luna);
+  assert.ok(retained);
+  const retired=await retireNeighbor(root);
+  expect(retired.getDiscoveryProviderId(decisions)).toBeUndefined();
+  expect(registry.find(decisions,luna)?.kind).toBe('judge');
+  // Both aliases are gone. Until A attaches, the shared table cannot identify a live owner.
+  expect(resolveJudgmentQuestionsMax(retained)).toBeUndefined();
+
+  await host.start();
+  await expectDecisionSplit('After exact attachment');
+  expect(retired.getDiscoveryProviderId(decisions)).toBeUndefined();
+  posts.length=0;
+  await expectCapAcrossNeighborUnload();
+  expect(retired.getDiscoveryProviderId(decisions)).toBeUndefined();
 },10000);
 
 test('[R23] removing Decisions alone leaves no gateway cap on a disabled same-ID configured provider',async()=>{
@@ -375,6 +423,85 @@ test('startup and manual refresh reapply exclusions to both freshly cached judge
   expect(result.answers.ready).toEqual({type:'noul',noul:0.625});
 },10000);
 
+const liveRefreshes={
+  manual:()=>host.command('omniroute-refresh'),
+  periodic:()=>host.periodic(),
+  'host-initiated':()=>registry.refreshRuntimeProviders('online'),
+};
+
+async function expectJudgeDiscovery(refresh:()=>Promise<void>,disabled:string[],allowed:string[]){
+  cfgDisabledProviders.set(runtimeSettings,disabled);
+  discoveryKeys.clear();chatDiscoveryKeys.clear();host.notices.length=0;
+  await refresh();
+  expect([...discoveryKeys]).toEqual(allowed);
+  expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
+  expect(host.notices.filter(({type})=>type==='warning' || type==='error')).toEqual([]);
+  // A timer can record a failed probe without notifying until the next status command.
+  await host.command('omniroute-status');
+  expect(host.notices.at(-1)?.type).toBe('info');
+  expect(host.notices.at(-1)?.message).not.toMatch(/judgment refresh failed/i);
+}
+
+test('[PR19] session startup skips disabled runtime judge catalogs without a failure warning',async()=>{
+  await expectJudgeDiscovery(host.start,[systemone,decisions],[]);
+},10000);
+
+for(const [mode,refresh] of Object.entries(liveRefreshes)){
+  test(`[PR19] ${mode} discovery honors live, independent runtime judge toggles without failure warnings`,async()=>{
+    await host.start();
+    await expectJudgeDiscovery(refresh,[systemone,decisions],[]);
+    await expectJudgeDiscovery(refresh,[decisions],['Bearer fixture-systemone']);
+    await expectJudgeDiscovery(refresh,[systemone],['Bearer fixture-decisions']);
+  },10000);
+}
+
+test('[PR19] disabling the live runtime chat provider stops primary catalog GETs until re-enabled',async()=>{
+  await host.start();
+  for(const disabled of [true,false]){
+    cfgDisabledProviders.set(runtimeSettings,disabled?['omniroute']:[]);
+    for(const refresh of Object.values(liveRefreshes)){
+      chatDiscoveryKeys.clear();
+      await refresh();
+      expect([...chatDiscoveryKeys]).toEqual(disabled?[]:['Bearer fixture-chat']);
+    }
+  }
+},10000);
+
+test('[PR19] disabling chat during lifecycle credential resolution skips HTTP without failure or shadow warnings and refreshes after re-enable',async()=>{
+  await host.start();
+  cfgDisabledProviders.set(runtimeSettings,[systemone,decisions]);
+  chatDiscoveryKeys.clear();
+  const before=httpRequests;
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  auth.keys.setResolver(async config=>{
+    if(config==='fixture-chat'){entered.resolve();await release.promise;}
+    return config;
+  });
+  const refresh=host.command('omniroute-refresh');
+  try {
+    await Promise.race([entered.promise,refresh.then(()=>{throw new Error('Expected pending primary credential resolution');})]);
+    cfgDisabledProviders.set(runtimeSettings,[systemone,decisions,'omniroute']);
+  } finally {
+    release.resolve();
+    await refresh;
+  }
+  const expectNoFailure=()=>{
+    expect(host.notices.map(({type})=>type)).toEqual(['info']);
+    expect(host.notices[0].message).not.toMatch(/refresh failed|did not accept|did not invoke|shadow/i);
+  };
+  expect(httpRequests).toBe(before);
+  expectNoFailure();
+  await host.command('omniroute-status');
+  expectNoFailure();
+  expect(httpRequests).toBe(before);
+
+  cfgDisabledProviders.set(runtimeSettings,[systemone,decisions]);
+  await host.command('omniroute-refresh');
+  expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
+  expect(registry.getProviderDiscoveryState('omniroute')).toMatchObject({status:'ok',stale:false,source:'provider',models:[luna]});
+  expectNoFailure();
+},10000);
+
 test('a failed Decisions refresh warns separately while System One updates and chat remains ready',async()=>{
   failedKey='Bearer fixture-decisions';
   status='empty';
@@ -385,7 +512,7 @@ test('a failed Decisions refresh warns separately while System One updates and c
   for(const command of ['omniroute-refresh','omniroute-status']){
     await host.command(command);
     const summary=host.notices.map(({message})=>message).join('\n');
-    expect(summary).toMatch(/Catalog freshness: fresh/i);
+    expect(summary).toMatch(/Catalog freshness: unconfirmed/i);
     expect(summary).toMatch(/Chat interception: ready/i);
     expect(host.notices.some(({message,type})=>type==='warning' && /decisions/i.test(message))).toBe(true);
     expect(registry.find('omniroute',luna)?.kind).toBe('chat');

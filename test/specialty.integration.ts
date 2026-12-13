@@ -32,6 +32,7 @@ const minimaxSpeech='minimax/speech-2.8-hd';
 const customMiniMax='minimax/speech-studio';
 const hyperbolicSpeech='hyperbolic/melo-tts';
 const audioTwin='fixture/duplex';
+const transcriptionOnly='asr-node/whisper';
 const changingAudio='fixture/rolling';
 // One silent PCM16 sample in a mono 24 kHz RIFF/WAVE container.
 const wavAudio=new Uint8Array([
@@ -68,6 +69,10 @@ const data=[
     root:'speech-studio',api_format:'audio-speech',supported_endpoints:['audio-speech']},
   {id:hyperbolicSpeech,owned_by:'hyperbolic',type:'audio',subtype:'speech'},
   {id:audioTwin,type:'audio',subtype:'transcription'},{id:audioTwin,type:'audio',subtype:'speech'},
+  ...['transcription','speech'].map(subtype=>({
+    id:transcriptionOnly,object:'model',created:1,owned_by:'asr-node',permission:[],root:'whisper',parent:null,
+    type:'audio',subtype,supported_endpoints:['audio-transcriptions'],
+  })),
   {id:changingAudio,type:'audio',subtype:'speech'},
   ...[deepseek,`${deepseek}-none`,`${deepseek}-max`,deepseek41,`${deepseek41}-none`].map(id=>({
     id,owned_by:'deepseek',type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']},
@@ -289,6 +294,17 @@ for(const [id,formats,requested,codec,prefix=''] of [
     expect(await Bun.file(join(root,`${stem}.${requested}`)).exists()).toBe(false);
   },10000);
 }
+test('[PR19] a synced transcription-only node transcribes without registering a speech companion',async()=>{
+  const target=model(transcriptionOnly);
+  expect(target.kind).toBe('stt');
+  const transcript=await transcribeAudio(target,{
+    audio:wavAudio,mimeType:'audio/wav',fileName:'sample.wav',responseFormat:'json',
+  },options(target));
+  expect(transcript.text).toBe('hello');
+  expectRequest(transcriptionOnly,'/v1/audio/transcriptions');
+  expect(registry.getAll('tts').filter(row=>row.id===transcriptionOnly)).toEqual([]);
+  expect(registry.find('omniroute-speech',transcriptionOnly)).toBeUndefined();
+},10000);
 test('same-ID speech and transcription twins are individually selectable and keep their gateway ID on both wires',async()=>{
   function twin(kind:'tts'|'stt'){
     const rows=registry.getAll(kind).filter(row=>row.id===audioTwin);

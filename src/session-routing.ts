@@ -7,7 +7,7 @@ import {RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
 export type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
-export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'|'stallSignal'|'initiatorOverride'>;
+export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'promptCacheKey'|'providerSessionState'|'stallSignal'|'initiatorOverride'>;
 type StateMap=NonNullable<StreamOptions['providerSessionState']>;
 export interface Session {
   id:string;
@@ -182,12 +182,14 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   if(marker>=0 && (!primary || parent && parent!==primary))return refuse();
   const previous=map && mapOwners.get(map)?.deref();
   const mapped=previous?.stateful?previous:undefined;
+  const tan=map && id?.match(/^(.+):tan:\d+$/s);
   const candidates:Session[]=[];
-  let identified=false;
+  let identified=false,knownTanParent=false;
   for(const routes of activeRoutes()) {
     const owns=routes.owns(model);
     for(const session of routes.sessions) {
       if(primary && matches(session,primary))identified=true;
+      if(tan && matches(session,tan[1]))knownTanParent=true;
       if(owns && (!mapped || mapped===session))candidates.push(session);
     }
   }
@@ -208,14 +210,21 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   if(identified && !direct.length)return refuse(); // Registry and session disagree.
   // /tan inherits the parent's cache affinity, but uses a new provider map
   // without a Task session_start. Never adopt that map or the current hook's owner.
-  const tan=map && !direct.length && id?.match(/^(.+):tan:\d+$/s);
-  if(tan) {
+  if(map && tan && !direct.length) {
+    if(mapOwners.has(map) || !options?.stallSignal || parent && parent!==tan[1])return refuse();
+    if(!knownTanParent) {
+      // /fresh rotates the UUID without notifying the transcript. Only a
+      // traced clone copying that UUID as its cache affinity can use this gap.
+      if(!loop || !uuidV7.test(tan[1]) || options.promptCacheKey!==tan[1])return refuse();
+      const reset=candidates.filter(session=>session.agent==='main' && !session.synthetic && session.stateful && !session.wireId);
+      if(reset.length!==1 || !reset[0].child)return refuse();
+      return reset[0].child(tan[0]);
+    }
     const parents=candidates.filter(session=>matches(session,tan[1]));
-    if(mapped || !options?.stallSignal || parent && parent!==tan[1] || parents.length!==1)return refuse();
+    if(parents.length!==1)return refuse();
     const source=parents[0];
-    // A resumed transcript can fork before its first turn. A known wire
-    // pin takes precedence over the transcript, including after /fresh.
-    if(!source.child || (source.wireId??(source.synthetic?undefined:source.id))!==tan[1])return refuse();
+    // Only a first turn on resume may rely on the transcript instead of a pin.
+    if(!source.child || (source.wireId??(source.synthetic || source.stateful?undefined:source.id))!==tan[1])return refuse();
     return source.child(tan[0]);
   }
   let targets=direct;

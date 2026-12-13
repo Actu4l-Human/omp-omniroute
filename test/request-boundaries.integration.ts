@@ -389,25 +389,24 @@ for(const [name,promptCacheKey,expected] of [
   },10000);
 }
 
-test('[R20] generated low and high selectors reach direct Claude with distinct fixed adaptive efforts',async()=>{
+async function checkFoldedClaude(id:string,root:string,owned_by:string,effort_tiers:string[]){
   await withRegistry(async(registry,bind)=>{
     // Only the base is live and authorized. /models appends variants, copying the base capabilities.
-    const base={id:'cc/claude-opus-5-5',root:'claude-opus-5-5',owned_by:'claude',pricing:priced.pricing,
-      context_length:1_000_000,max_output_tokens:128_000,
-      capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','medium','high','xhigh']}};
+    const base={id,root,owned_by,pricing:priced.pricing,context_length:1_000_000,max_output_tokens:128_000,
+      capabilities:{reasoning:true,tool_calling:true,effort_tiers}};
     const variants=['low','high'].map(level=>({...base,id:`${base.id}-${level}`,root:`${base.root}-${level}`}));
     await bind(async()=>Response.json({data:[base,...variants]}));
     await registry.refreshRuntimeProviders('online');
 
-    function directClaude(body:Record<string,unknown>){
+    function translatedClaude(body:Record<string,unknown>){
       // 68b36be model.ts + chatHelpers.ts: fold the variant before chatCore sees the body.
-      // resolvedThinkingEffort is metadata, not a direct-Claude fallback in upstreamBody.ts.
+      // upstreamBody.ts doesn't restore resolvedThinkingEffort for either Claude-format target.
       const selected=variants.find(row=>row.id===body.model);
       if(!selected)throw new Error('Unknown Claude selector');
       const model=selected.root.slice(0,selected.root.lastIndexOf('-'));
       if(model!==base.root)throw new Error('Unauthorized Claude base');
       // openai-to-claude/thinkingConfig.ts: explicit thinking wins; only reasoning_effort
-      // maps to adaptive output_config.effort on Opus 5.5 with no forced rule.
+      // maps to adaptive output_config.effort on Opus 5 and 5.5 with no forced rule.
       if(body.thinking && typeof body.thinking==='object')return {model,thinking:body.thinking};
       const effort=String(body.reasoning_effort??'').toLowerCase();
       return ['low','medium','high','xhigh','max'].includes(effort)
@@ -424,7 +423,7 @@ test('[R20] generated low and high selectors reach direct Claude with distinct f
           prompt_tokens:8,completion_tokens:2,total_tokens:10,
         },row.id));
         expect(path).toBe('/v1/chat/completions');
-        upstream.push(directClaude(body));
+        upstream.push(translatedClaude(body));
       }
       expect(upstream).toEqual([
         {model:base.root,thinking:{type:'adaptive'},output_config:{effort:'low'}},
@@ -432,6 +431,34 @@ test('[R20] generated low and high selectors reach direct Claude with distinct f
       ]);
     }
   });
+}
+test('[R20] generated low and high selectors reach direct Claude with distinct fixed adaptive efforts',async()=>{
+  await checkFoldedClaude('cc/claude-opus-5-5','claude-opus-5-5','claude',['low','medium','high','xhigh']);
+},10000);
+test('[PR19] early-folded TabiToken Opus 5 low and high reach Claude with distinct adaptive efforts and no dial',async()=>{
+  await checkFoldedClaude('tabitoken/claude-opus-5','claude-opus-5','tabitoken',['low','medium','high','xhigh','max']);
+},10000);
+test('[PR19] TabiToken effort pins exclude the separate thinking base, custom IDs and literal provider tiers',async()=>{
+  // OMP collapses co-listed X-high and X-thinking-high into one effort-routed model.
+  for(const row of [
+    {id:'tabitoken/claude-opus-5-thinking-high',owned_by:'tabitoken'},
+    {id:'tabitoken/claude-opus-5-high',owned_by:'tabitoken',custom:true},
+    {id:'cu/claude-opus-5-high',owned_by:'cursor'},
+  ]){
+    await withRegistry(async(registry,bind)=>{
+      const data=[{...row,root:row.id.split('/')[1],capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','high']}}];
+      await bind(async()=>Response.json({data}));
+      await registry.refreshRuntimeProviders('online');
+      const target=registry.find('omniroute',row.id);
+      expect(target?.api).toBe('openai-completions');
+      const {body,path}=await exchange(target!,{reasoning:'low' as Effort},()=>chatReply('unfolded','ok',{
+        prompt_tokens:8,completion_tokens:2,total_tokens:10,
+      },row.id));
+      expect(path).toBe('/v1/chat/completions');
+      if(row.owned_by==='cursor')expect(body.reasoning_effort).toBe('low');
+      else expect(body).not.toHaveProperty('reasoning_effort');
+    });
+  }
 },10000);
 
 test('[R21] official vision-enabled DeepSeek V4 Flash sends PNG bytes while other V4 lanes omit them',async()=>{

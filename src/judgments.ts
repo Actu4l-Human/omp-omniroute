@@ -4,31 +4,37 @@ import {PROVIDER,compileGlob,isModelId,positiveInt,type Config} from './catalog.
 import {getCatalogPages} from './catalog-pages.ts';
 import {asRecord,GatewayError,safeLabel} from './gateway.ts';
 import {sharedOwners} from './registration-owners.ts';
-import {DECISIONS,rememberDecisions} from './registry-guard.ts';
-import {activeRoutes} from './session-routing.ts';
+import {DECISIONS,decisionsSurvive,rememberJudgment} from './registry-guard.ts';
 
 export const judgmentProviders=[`${PROVIDER}-systemone`,DECISIONS] as const;
 const decisionRules={'judgment-questions-max':400};
-const watched=sharedOwners('decisionRules',()=>new WeakSet<object>());
+const watched=sharedOwners('decisionRules',()=>new WeakMap<object,()=>void>());
 
 // Runtime rules are shared across registries. A new judge snapshots the cap
 // immediately, before asynchronous mirror notifications can repair a clear.
-function watchDecisions(cascade:typeof cascadeSdk):void {
+function watchDecisions(cascade:typeof cascadeSdk):()=>void {
   const table=cascade.setRuntimeProviderRule;
-  if(watched.has(table))return;
-  watched.add(table);
+  const existing=watched.get(table);
+  if(existing)return existing;
   const target={provider:DECISIONS,api:'openai-decisions',model:'',class:'',reasoning:true};
+  let installed=false;
+  // One repair callback per SDK rule table, shared across attachment cycles.
+  function restore() {
+    if(installed)return;
+    // Taking a mirror snapshot can flush pending listeners. Never replace
+    // another provider rule, even one that only sets wire or thinking directives.
+    const {catalog,wire,thinking}=cascade.resolveCascade(target);
+    if(!Object.keys(catalog).length && !Object.keys(wire).length && !Object.keys(thinking).length)table(DECISIONS,decisionRules);
+  }
+  watched.set(table,restore);
   cascade.onCascadeRulesChange(()=>{
-    if(cascade.resolveCascadeCatalogAxis(target,'judgmentQuestionsMax')!==undefined)return;
-    for(const {guard} of activeRoutes()) {
-      if(!guard.ownsDecisions(table))continue;
-      // Taking the snapshot can flush pending listeners. Never replace another
-      // provider rule, even one that only sets wire or thinking directives.
-      const {catalog,wire,thinking}=cascade.resolveCascade(target);
-      if(!Object.keys(catalog).length && !Object.keys(wire).length && !Object.keys(thinking).length)table(DECISIONS,decisionRules);
-      return;
-    }
+    const cap=cascade.resolveCascadeCatalogAxis(target,'judgmentQuestionsMax');
+    if(cap===decisionRules['judgment-questions-max']){installed=true;return;}
+    if(!installed)return;
+    installed=false;
+    if(decisionsSurvive(restore) && cap===undefined)restore();
   });
+  return restore;
 }
 
 function isJudgeRow(row:Record<string,unknown>):boolean {
@@ -54,7 +60,7 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
   const cascade=process.versions.bun?await import('@oh-my-pi/pi-catalog/compat/cascade').catch((error:unknown)=>{
     if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
   }):undefined;
-  if(cascade)watchDecisions(cascade);
+  const restore=cascade?watchDecisions(cascade):undefined;
   const include=config.include.map(compileGlob),exclude=config.exclude.map(compileGlob);
   // Both providers read the same catalog. Share only overlapping reads for the same resolved key.
   const pending=new Map<string|undefined,Promise<unknown[]>>();
@@ -77,6 +83,8 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
       api,baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,
       ...(format==='decisions'?{rules:decisionRules}:{}),
       async fetchDynamicModels(key){
+        // An empty return would authoritatively evict OMP's last-good roster.
+        if(disabled())throw new GatewayError('OmniRoute judgment discovery is disabled','cancelled');
         const rows=await discover(key);
         const seen=new Set<string>();
         const models:(ProviderModelConfig & {supportsTools:false})[]=[];
@@ -99,7 +107,7 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
         return models;
       },
     };
-    if(cascade && format==='decisions')rememberDecisions(registration.fetchDynamicModels!,cascade.setRuntimeProviderRule);
+    const disabled=rememberJudgment(pi,provider,registration.fetchDynamicModels!,format==='decisions'?restore:undefined);
     pi.registerProvider(provider,registration);
   }
 }

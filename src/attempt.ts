@@ -4,6 +4,22 @@ import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 import {applyReportedCost,nonnegative} from './cost.ts';
 import type {AttemptObserver} from './telemetry.ts';
 
+/** OmniRoute's tiers partition existing writes; they never add tokens. OMP
+ * prices the remainder at the flat rate when only one tier was reported. */
+function translatedTtl(frame:Record<string,unknown>,details:Record<string,unknown>|undefined,writes:number) {
+  const tiers=frame.cache_creation??details?.cache_creation;
+  if(!writes||!tiers||typeof tiers!=='object'||Array.isArray(tiers))return;
+  const status=frame.cache_creation_tier_status??details?.cache_creation_tier_status;
+  if(status==='invalid'||status==='inconsistent')return;
+  const {ephemeral_5m_input_tokens:five,ephemeral_1h_input_tokens:hour}=tiers as Record<string,unknown>;
+  const ephemeral5m=nonnegative(five??0);
+  const ephemeral1h=nonnegative(hour??0);
+  if(ephemeral5m===undefined||ephemeral1h===undefined||!Number.isSafeInteger(ephemeral5m)||!Number.isSafeInteger(ephemeral1h))return;
+  const sum=ephemeral5m+ephemeral1h;
+  if(!sum||sum>writes||(five!=null&&hour!=null&&sum!==writes))return;
+  return {...(ephemeral5m?{ephemeral5m}:{}),...(ephemeral1h?{ephemeral1h}:{})};
+}
+
 /** OMP journals its own replay-safe discards, but not provider-internal retries or
  * zero-token completions. Never retain the prompt, response body or raw error. */
 export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
@@ -53,9 +69,10 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     // report them separately; Responses normally folds them back in already.
     const extra=details?.cache_creation_in_prompt===false?writes:0;
     const translated=extra>0||(creation!==undefined&&creation!==(native??0));
-    // Keep the SDK's own accounting unless translation is needed or it can
-    // throw before parsing Chat usage / clear a failed Responses attempt.
-    if(!translated&&event!==(chat?'error':'response.failed'))return;
+    const cttl=translatedTtl(frame,details,writes);
+    // The SDK may recognize the write total but not Claude's TTL breakdown.
+    // It can also throw before parsing Chat usage / clear a failed Responses attempt.
+    if(!translated&&!cttl&&event!==(chat?'error':'response.failed'))return;
     const snapshot=message();
     if(chat){
       const u=snapshot.usage;
@@ -71,6 +88,7 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
         input_tokens_details:{...details,cache_write_tokens:writes},
       }:frame);
     }
+    if(cttl)snapshot.usage.cttl=cttl;
     observed=snapshot;
   }
   function charge(result:AssistantMessage) {

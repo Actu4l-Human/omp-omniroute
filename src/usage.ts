@@ -37,6 +37,7 @@ function allowance(unit:UsageAmount['unit'],used:number|undefined,limit:number|u
  }
  return {amount,status:status(amount)};
 }
+const oldestSpend='oldest spend expires';
 function mapPersonal(report:Report,personal:Record<string,unknown>):void{
  for(const [key,period] of [['daily','daily'],['weekly','weekly'],['fiveHour','five-hour']] as const){
   const used=numeric(personal[key+'SpentUsd']),limit=numeric(personal[key+'LimitUsd']),resetsAt=reset(personal[key+'ResetAtIso']);
@@ -47,7 +48,8 @@ function mapPersonal(report:Report,personal:Record<string,unknown>):void{
   const reason=personal[key+'PricingFailure']===true?'pricing failure':personal[key+'HasUnpricedUsage']===true?'unpriced usage':undefined;
   // Only self-service can confirm the enforcement window for provider-based weekly resets.
   report.limits.push({id:`personal:${period}`,label:`Personal ${period}`,scope:{provider:PROVIDER,windowId:period,shared:key!=='weekly'},
-   window:{id:period,label:period,...(resetsAt!==undefined?{resetsAt}:{})},...allowance('usd',used,limit,exceeded,reason)});
+   window:{id:period,label:period,...(resetsAt!==undefined?{resetsAt}:{}),...(key==='fiveHour' && resetsAt!==undefined?{resetLabel:oldestSpend}:{})},
+   ...allowance('usd',used,limit,exceeded,reason)});
  }
 }
 type Freshness={fetchedAt:number;stale:boolean};
@@ -240,8 +242,9 @@ function nativeReport(report:UsageReport):UsageReport{
  const notes=report.notes!;
  let scoped=false;
  report.limits=report.limits.filter(row=>{
-  // OMP schedules by timestamp alone, ignoring the descriptive reset label.
-  if(row.window?.resetLabel===minuteBucket)delete row.window.resetsAt;
+  // OMP schedules by timestamp alone. Later charges can still exhaust the
+  // five-hour cap after the oldest expires, just as a minute bucket can carry over.
+  if(row.window?.resetLabel===minuteBucket || row.window?.resetLabel===oldestSpend)delete row.window.resetsAt;
   // An accounting rollover is not a quota reset. Even a global budget
   // only gates metered routes, never an eligible flat-rate subscription.
   const metered=row.scope.tier==='metered',uncapped=row.amount.limit===undefined && row.status!=='exhausted';
@@ -264,7 +267,7 @@ function nativeReport(report:UsageReport):UsageReport{
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
  // Keep both modes separate and retire reports with stale or sliding reset deadlines.
- return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?16:15,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?18:17,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

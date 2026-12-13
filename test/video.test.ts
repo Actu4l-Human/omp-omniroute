@@ -1,13 +1,15 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
-import {chmodSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,readlinkSync,realpathSync,rmdirSync,rmSync,symlinkSync,writeFileSync,type PathLike} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {chmodSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,readlinkSync,realpathSync,rmdirSync,rmSync,symlinkSync,writeFileSync,type PathLike,type StatOptions} from 'node:fs';
 import fs from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
-import {tmpdir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
 import {dirname,join,sep} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerVideo} from '../src/video.ts';
+import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
 
 const root='https://127.0.0.1:20128/proxy';
@@ -692,6 +694,7 @@ for(const phase of ['initial','post-approval']){
     assert.ok(probes.length>0);
     for(const probe of probes){
       assert.ok(probe.source.startsWith(directory+sep) && probe.destination.startsWith(directory+sep));
+      assert.equal(dirname(probe.destination),directory);
       assert.notEqual(probe.destination,join(directory,'clip.mp4'));
       assert.ok(probe.file);
       assert.equal(probe.mode&0o077,0);
@@ -704,10 +707,136 @@ for(const phase of ['initial','post-approval']){
   });
 }
 
+// Keep built-in ESM spies, cwd changes and both filesystem roots in a dedicated process.
+function inProbeSandbox(t:TestContext):boolean {
+  if(process.env.OMP_VIDEO_LINK_CASE===t.name)return true;
+  const sandbox=mkdtempSync(join(tmpdir(),'omp-video-volume-'));
+  t.after(()=>rmSync(sandbox,{recursive:true,force:true}));
+  const profile=join(sandbox,'profile'),temp=join(sandbox,'temp');
+  mkdirSync(profile,{mode:0o700});
+  mkdirSync(temp,{mode:0o700});
+  const env={HOME:profile,USERPROFILE:profile,TMPDIR:temp,TMP:temp,TEMP:temp,OMP_VIDEO_LINK_CASE:t.name};
+  const pattern=t.name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const result=spawnSync(process.execPath,['--test','--test-reporter=tap',`--test-name-pattern=^${pattern}$`,import.meta.filename],
+    {cwd:sandbox,env,encoding:'utf8',timeout:10000});
+  if(result.error)throw result.error;
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/^# pass 1$/m,result.stdout);
+  return false;
+}
+
+test('[PR19] a nonsticky writable workspace refuses generation before probing or approval',{skip:process.platform==='win32'},async t=>{
+  if(!inProbeSandbox(t))return;
+  const h=paidCommand(t,generate);
+  chmodSync(h.cwd,0o770);
+  let approved=false;
+  h.ctx.ui.confirm=async()=>{approved=true;return true;};
+  const links=t.mock.method(fs,'link');
+  syncBuiltinESMExports();
+  try {await h.run(generate);}
+  finally {links.mock.restore();syncBuiltinESMExports();}
+  assert.equal(links.mock.callCount(),0);
+  assert.equal(approved,false);
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),[]);
+  assert.deepEqual(readdirSync(tmpdir()).map(name=>join(tmpdir(),name)),[h.cwd]);
+  assert.equal(h.notices.at(-1)?.type,'error');
+  assert.match(h.notices.at(-1)?.message??'',/link|save|directory|output/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private-volume|fixture-effective|private-prompt|\.omniroute-/);
+});
+
+test('[PR19] same-device EXDEV from private staging to the working directory prevents paid dispatch',{skip:process.platform==='win32'},async t=>{
+  if(!inProbeSandbox(t))return;
+  const h=paidCommand(t,generate);
+  const directory=realpathSync(h.cwd),staging=realpathSync(tmpdir());
+  chmodSync(directory,0o700);
+  assert.notEqual(directory,staging);
+  assert.equal(lstatSync(directory).dev,lstatSync(staging).dev);
+  const original=process.cwd();
+  const link=fs.link;
+  const collisions:string[]=[];
+  const mock=t.mock.method(fs,'link',async(source:PathLike,destination:PathLike)=>{
+    const from=String(source),to=String(destination);
+    // Links within the stage still work. Only crossing into the output directory fails.
+    if(dirname(dirname(from))!==directory||dirname(to)!==directory)return link(source,destination);
+    assert.equal(lstatSync(dirname(from)).mode&0o077,0);
+    assert.equal(lstatSync(from).dev,lstatSync(directory).dev);
+    // A failed link never owned the target. A racing writer's file must survive cleanup.
+    writeFileSync(to,'keep',{flag:'wx'});
+    collisions.push(to);
+    throw Object.assign(new Error(`private-volume ${directory} ${key}`),{code:'EXDEV'});
+  });
+  try {
+    process.chdir(directory);
+    h.ctx.cwd=process.cwd();
+    syncBuiltinESMExports();
+    await h.run(generate);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    process.chdir(original);
+  }
+  assert.deepEqual(h.requests,[]);
+  assert.equal(h.notices.at(-1)?.type,'error');
+  assert.match(h.notices.at(-1)?.message??'',/link|save|directory|output/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private-volume|fixture-effective|private-prompt|\.omniroute-/);
+  assert.equal(collisions.length,1);
+  assert.notEqual(collisions[0],join(directory,'clip.mp4'));
+  assert.equal(readFileSync(collisions[0],'utf8'),'keep');
+  assert.deepEqual(h.files().map(name=>join(directory,name)),collisions);
+  assert.deepEqual(readdirSync(staging).map(name=>join(staging,name)),[directory]);
+});
+
+test('[PR19] Windows probes hard links on the verified profile volume without unlinking workspace entries',{skip:process.platform!=='win32'},async t=>{
+  if(!inProbeSandbox(t))return;
+  assert.equal(homedir(),process.env.USERPROFILE);
+  const profile=realpathSync(homedir()),directory=realpathSync(tmpdir());
+  assert.notEqual(profile,directory);
+  assert.equal(lstatSync(profile).dev,lstatSync(directory).dev);
+  const links=t.mock.method(fs,'link'),removals=t.mock.method(fs,'unlink');
+  const lstat=fs.lstat;
+  let otherVolume=false;
+  const volumes=t.mock.method(fs,'lstat',async(path:PathLike,options?:StatOptions)=>{
+    const info=await lstat(path,options);
+    if(otherVolume&&String(path)===directory)info.dev=typeof info.dev==='bigint'?info.dev+1n:info.dev+1;
+    return info;
+  });
+  syncBuiltinESMExports();
+  try {
+    await preflightVideoOutput(directory,directory);
+    assert.equal(links.mock.callCount(),1);
+    const [source,target]=links.mock.calls[0].arguments.map(String);
+    assert.ok(source.startsWith(profile+sep)&&target.startsWith(profile+sep));
+    assert.notEqual(dirname(source),profile);
+    assert.equal(dirname(target),dirname(source));
+    assert.deepEqual(readdirSync(profile),[]);
+    assert.deepEqual(readdirSync(directory),[]);
+
+    // A matching drive letter alone does not establish a common volume.
+    otherVolume=true;
+    await assert.rejects(preflightVideoOutput(directory,directory));
+    assert.equal(links.mock.callCount(),1);
+    otherVolume=false;
+    links.mock.mockImplementation(async()=>{throw Object.assign(new Error('unsupported'),{code:'EOPNOTSUPP'});});
+    await assert.rejects(preflightVideoOutput(directory,directory));
+    assert.equal(links.mock.callCount(),2);
+    // A workspace writer could substitute a different file after any identity check.
+    assert.ok(removals.mock.callCount()>0);
+    for(const call of removals.mock.calls)assert.ok(String(call.arguments[0]).startsWith(profile+sep));
+    assert.deepEqual(readdirSync(profile),[]);
+    assert.deepEqual(readdirSync(directory),[]);
+  } finally {
+    volumes.mock.restore();
+    removals.mock.restore();
+    links.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test('[R32] failed video delivery reports both HTTP failure and incomplete cleanup without leaking paths',{skip:process.platform==='win32'},async t=>{
   let submitted=false;
   const h=harness(t,()=>{
-    if(!submitted){submitted=true;return Response.json({data:[{url:media,format:'mp4'}]});}
+    if(!submitted){submitted=true;return Response.json({data:[{url:media,format:'mp4',request_id:'render-503'}]});}
     const [stage]=h.files();
     writeFileSync(join(h.cwd,stage,'private-marker'),'keep');
     return new Response(`private-error ${key}`,{status:503});
@@ -715,7 +844,12 @@ test('[R32] failed video delivery reports both HTTP failure and incomplete clean
   await h.run(generate);
   assert.deepEqual(h.requests.map(r=>r.method),['POST','GET']);
   const message=h.notices.map(n=>n.message).join(' ');
-  assert.match(message,/503/);
+  assert.match(message,/HTTP 503/);
+  assert.match(message,/render-503/);
+  assert.match(message,/charg|bill/i);
+  assert.match(message,/do not resubmit/i);
+  assert.match(message,/operator|provider/i);
+  assert.doesNotMatch(message,/new filename|omniroute-video poll/i);
   assert.match(message,/cleanup|temporary|staging/i);
   assert.ok(!message.includes(h.cwd));
   assert.doesNotMatch(message,/\.omniroute-|private-marker|private-error|fixture-effective|private-prompt|https:|saved/i);
@@ -773,16 +907,45 @@ test('a dangling output symlink also prevents a paid request',{skip:process.plat
   assert.deepEqual(h.files(),['clip.mp4']);
 });
 
-test('exclusive publication still protects an output created during generation',async t=>{
+test('[PR19] exclusive publication protects a racing output and warns against resubmitting successful generation',async t=>{
+  for(const request_id of [undefined,'render_42-A',key,'private-prompt','sk-secret-id','../unsafe-id']){
+    const h=harness(t,()=>{
+      writeFileSync(join(h.cwd,'clip.mp4'),'keep',{flag:'wx'});
+      return Response.json({created:123,data:[{...item,request_id}]});
+    });
+    await h.run(generate);
+    assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`]]);
+    assert.equal(h.clip().toString(),'keep');
+    assert.deepEqual(h.files(),['clip.mp4']);
+    assert.equal(h.notices[0].type,'error');
+    const message=h.notices.map(n=>n.message).join(' ');
+    assert.match(message,/save|deliver|publish|writ/i);
+    assert.match(message,/charg|bill/i);
+    assert.match(message,/(?:do not|don't|avoid|never).*(?:resubmit|retry|generate again|repeat)/i);
+    assert.match(message,/operator|provider/i);
+    if(request_id==='render_42-A')assert.ok(message.includes(request_id));
+    assert.doesNotMatch(message,/(?:new|different|another|unused) file\s*name|omniroute-video poll|fixture-effective|private-prompt|sk-secret|unsafe-id|https:|base64/i);
+  }
+});
+
+test('[PR19] a completed Fal poll can recover a save collision with a new filename and no paid submission',async t=>{
   const h=harness(t,()=>{
-    writeFileSync(join(h.cwd,'clip.mp4'),'keep');
-    return Response.json({data:[item]});
+    if(h.requests.length===1)writeFileSync(join(h.cwd,'clip.mp4'),'keep',{flag:'wx'});
+    return Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]});
   });
-  await h.run(generate);
-  assert.equal(h.requests.length,1);
-  assert.equal(h.clip().toString(),'keep');
-  assert.deepEqual(h.files(),['clip.mp4']);
+  const lookup=['GET',`${root}/v1/fal/jobs/${job}?result=true`];
+  await h.run(poll);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[lookup]);
   assert.equal(h.notices[0].type,'error');
+  assert.match(h.notices[0].message,/(?:new|different|another|unused) file\s*name/i);
+  assert.deepEqual(h.files(),['clip.mp4']);
+  assert.equal(h.clip().toString(),'keep');
+  await h.run(`poll ${job} recovered.mp4`);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[lookup,lookup]);
+  assert.equal(h.clip().toString(),'keep');
+  assert.deepEqual(h.clip('recovered.mp4'),video);
+  assert.deepEqual(h.files().sort(),['clip.mp4','recovered.mp4']);
+  assert.match(h.notices.at(-1)?.message??'',/recovered\.mp4/);
 });
 
 test('invalid model, endpoint, prompt, job and output paths fail before any paid request',async t=>{

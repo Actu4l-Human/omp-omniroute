@@ -17,6 +17,15 @@ const {owners,inputs}=sharedOwners('cli',()=>({
   inputs:new WeakMap<object,WeakRef<CliOwner>>(),
 }));
 
+// An ambiguous unregister retires dispatch authority, not the surviving
+// registry's warm rows. Keep only endpoint/API/ID evidence, never a session,
+// hook or credential. Repeated drains of the same cache add no new entries.
+const displaced=sharedOwners('displaced',()=>new WeakMap<object,Map<string,Map<string,Set<string>>>>());
+
+export function clearCliConflicts(table:object):void {
+  displaced.delete(table);
+}
+
 export function* cliOwners() {
   for(const ref of owners) {
     const owner=ref.deref();
@@ -57,7 +66,7 @@ export class CliOwner {
     // source path. Remember overlapping cache hits before that evidence is lost.
     // Freshly discovered rows already have input-array provenance.
     if(this.#cached.size)for(const owner of cliOwners()) {
-      if(owner.baseUrl!==baseUrl || !owner.cached.size || !owner.live())continue;
+      if(owner.hook?.table!==hook?.table || owner.baseUrl!==baseUrl || !owner.cached.size || !owner.live())continue;
       for(const [id,api] of this.#cached)if(owner.cached.get(id)===api) {
         (this.#sharedCache??=new Map()).set(id,api);
       }
@@ -67,7 +76,24 @@ export class CliOwner {
   // Access through the original class: other module graphs have distinct brands.
   get cached():ReadonlyMap<string,string> {return this.#cached;}
   get active():boolean {return owners.has(this.#ref);}
+  // A replacement factory can be prepared before the previous registry is
+  // cleared. Only the drain tells us it actually starts a new installation set.
+  startAlone():void {this.#sharedCache=undefined;}
   detach():void {owners.delete(this.#ref);}
+  displace():void {
+    this.detach();
+    if(!this.hook || !this.#cached.size)return;
+    const {table}=this.hook;
+    let endpoints=displaced.get(table);
+    if(!endpoints)displaced.set(table,endpoints=new Map());
+    let apis=endpoints.get(this.baseUrl);
+    if(!apis)endpoints.set(this.baseUrl,apis=new Map());
+    for(const [id,api] of this.#cached) {
+      let ids=apis.get(api);
+      if(!ids)apis.set(api,ids=new Set());
+      ids.add(id);
+    }
+  }
   remember(models:readonly OmniRouteModel[]):void {
     this.#current.clear();
     for(const model of models)if(model.kind==='chat' && model.api) {
@@ -81,7 +107,8 @@ export class CliOwner {
     return model.baseUrl===this.baseUrl && (this.#current.get(model.id)===model.api || this.#cached.get(model.id)===model.api);
   }
   ambiguous(model:Model):boolean {
-    return this.#sharedCache?.get(model.id)===model.api;
+    return this.#sharedCache?.get(model.id)===model.api ||
+      !!this.hook && !!displaced.get(this.hook.table)?.get(this.baseUrl)?.get(model.api)?.has(model.id);
   }
 }
 

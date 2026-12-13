@@ -272,6 +272,51 @@ test('registers speech, transcription and rerank rows; ambiguous audio stays rej
   assert.deepEqual(result.diagnostics.fallbacks,{chat:{contextWindow:0,maxTokens:0},embedding:{contextWindow:0,maxTokens:0},image:{contextWindow:0,maxTokens:0}});
   for(const model of result.models){assert.deepEqual(model.input,['text']);assert.deepEqual(result.metadata.get(model.id)?.defaultsUsed,[]);}
 });
+const syncedAudio={id:'asr-node/whisper',object:'model',created:1,owned_by:'asr-node',permission:[],
+  root:'whisper',parent:null,type:'audio',supported_endpoints:['audio-transcriptions']};
+const syncedTranscript={...syncedAudio,subtype:'transcription'};
+const syncedSpeech={...syncedAudio,subtype:'speech'};
+test('[PR19] synced transcription-only nodes keep both raw cursor rows but publish only STT in either order',async()=>{
+  const {id}=syncedAudio;
+  const next={id:'vendor/next',type:'embedding'};
+  const local=readConfig({...env,OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+  for(const pair of [[syncedTranscript,syncedSpeech],[syncedSpeech,syncedTranscript]]){
+    // The gateway resumes after the first matching ID, replaying the second subtype.
+    const payload=await fetchCatalog(local,env.OMNIROUTE_API_KEY,async url=>Response.json(
+      new URL(String(url)).searchParams.get('after')===id
+        ?{data:[pair[1],next],has_more:false,last_id:next.id}
+        :{data:pair,has_more:true,last_id:id}));
+    assert.deepEqual(payload.data,[...pair,next]);
+    const result=mapCatalog(payload,local);
+    assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api]),[
+      [id,'stt','openai-transcriptions'],[next.id,'embedding','openai-embeddings'],
+    ]);
+    assert.deepEqual(result.metadata.get(id)?.raw,syncedTranscript);
+    assert.ok(!result.speechTwins?.has(id));
+    assert.equal(result.skipped,1);
+  }
+});
+test('[PR19] only explicit speech route overrides can bypass a transcription-only endpoint',()=>{
+  const {id}=syncedAudio;
+  const data=[syncedTranscript,syncedSpeech];
+  const narrowed=mapCatalog({data},config(),{[id]:{speech_formats:['wav']}});
+  assert.deepEqual(narrowed.models.map(m=>[m.kind,m.api]),[['stt','openai-transcriptions']]);
+  for(const route of [{api:'openai-speech'},{type:'audio',subtype:'speech'}] as const){
+    const result=mapCatalog({data},config(),{[id]:route});
+    assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api]),[[id,'tts','openai-speech']]);
+  }
+});
+test('[PR19] explicit speech, duplex and legacy audio endpoints retain genuine speech twins',()=>{
+  for(const supported_endpoints of [['audio-speech'],['audio-transcriptions','audio-speech'],['audio']]){
+    const speech={...syncedSpeech,supported_endpoints};
+    for(const data of [[syncedTranscript,speech],[speech,syncedTranscript]]){
+      const result=mapCatalog({data},config());
+      assert.deepEqual(result.models.map(m=>m.kind).sort(),['stt','tts']);
+      assert.deepEqual(result.speechTwins?.get(speech.id)?.raw,speech);
+      assert.deepEqual(result.metadata.get(speech.id)?.raw,syncedTranscript);
+    }
+  }
+});
 test('only complementary audio listings may share a gateway ID, without changing provider or wire ID',()=>{
   const id='vendor/duplex';
   const speech={id,type:'audio',subtype:'speech',provider:'openai',speech_formats:['wav'],pricing:{input:2,output:3}};

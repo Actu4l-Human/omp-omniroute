@@ -345,6 +345,47 @@ test('[R18] a sliding minute bucket edge is not an unblock deadline, even with t
   if(resetAt===edge)t.mock.timers.tick(31_000);
  }
 });
+for(const live of [false,true]){
+ const mode=live?'opted-in':'stored';
+ test(`[PR19] ${mode} usage labels the oldest five-hour spend expiry without scheduling it`,async()=>{
+  // Charges of $1.000001 and $5 an hour apart. At the first expiry plus OMP's
+  // 30-second grace, the second charge alone still exhausts the $5 cap.
+  const firstExpiry=Date.now()+3_600_000;
+  for(const [used,expiry] of [[6.000001,firstExpiry],[5,firstExpiry+3_600_000]] as const){
+   const personal={fiveHourSpentUsd:used,fiveHourLimitUsd:5,fiveHourExceeded:true,fiveHourResetAtIso:new Date(expiry).toISOString()};
+   const legacy={allowed:true,personal,provider:null,providers:[]},self=live?{limits:[]}:undefined;
+   const amount={unit:'usd',used,limit:5,usedFraction:1,remaining:0,remainingFraction:0};
+   const native=await usageReport(true,'fixture-key',legacy,self);
+   assert.deepEqual(native.limits.map(l=>[l.id,l.amount,l.status,l.window?.resetsAt]),[
+    ['personal:five-hour',amount,'exhausted',undefined],
+   ]);
+   const full=await usageReport(false,'fixture-key',legacy,self);
+   const five=full.limits.find(l=>l.id==='personal:five-hour');
+   assert.ok(five);assert.deepEqual(five.amount,amount);assert.equal(five.status,'exhausted');
+   assert.equal(five.window?.resetsAt,expiry);
+   assert.match(five.window?.resetLabel??'',/oldest (?:spend|charge|usage|request)/i);
+  }
+ });
+ test(`[PR19] ${mode} usage keeps fixed resets and five-hour enforcement even below the cap`,async()=>{
+  const expiry=new Date(Date.now()+3_600_000).toISOString(),resetAt=new Date(Date.now()+14*3_600_000).toISOString();
+  for(const exceeded of [false,true]){
+   const personal={dailySpentUsd:8,dailyLimitUsd:8,dailyExceeded:true,dailyResetAtIso:resetAt,
+    fiveHourSpentUsd:1.234375,fiveHourLimitUsd:4,fiveHourExceeded:exceeded,fiveHourPricingFailure:exceeded,fiveHourResetAtIso:expiry};
+   const self=live?{limits:[{id:'usage_limit:daily',source:'usage_limit',metric:'usd',window:'daily',scope:{type:'global',value:null},
+    used:8,limit:8,exceeded:true,resetAt}]}:undefined;
+   for(const native of [false,true]){
+    const report=await usageReport(native,'fixture-key',{allowed:true,personal},self);
+    const daily=report.limits.find(l=>l.id==='personal:daily'),five=report.limits.find(l=>l.id==='personal:five-hour');
+    assert.equal(daily?.window?.resetsAt,Date.parse(resetAt));
+    assert.ok(five);assert.equal(five.status,exceeded?'exhausted':'ok');
+    assert.deepEqual(five.amount,exceeded
+     ?{unit:'usd',used:1.234375,limit:4,usedFraction:1,remaining:0,remainingFraction:0}
+     :{unit:'usd',used:1.234375,limit:4,usedFraction:.30859375,remaining:2.765625,remainingFraction:.69140625});
+    assert.equal(five.window?.resetsAt,native?undefined:Date.parse(expiry));
+   }
+  }
+ });
+}
 test('weekly spend, cap, block and reset come from the same enforcement window in both reports',async()=>{
  const resetAt='2026-12-14T00:00:00Z';
  const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},

@@ -40,6 +40,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
   const launchControls=[
     'OMNIROUTE_NO_LOG','OMNIROUTE_INSPECT_REQUESTS','OMNIROUTE_STICKY_SESSIONS',
     'OMNIROUTE_BYPASS_CACHE','OMNIROUTE_BYPASS_MEMORY','OMNIROUTE_LIVE_QUOTA_REFRESH',
+    'OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO',
   ];
   let filtered:Record<string,string>,projectLoaded:boolean;
   try {
@@ -65,7 +66,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
   if(projectLoaded || filtered.OMNIROUTE_BASE_URL!==url || filtered.OMNIROUTE_API_KEY!==key ||
     launchControls.some(name=>filtered[name]!==process.env[name])) {
     process.env[refused]='1';
-    throw new Error(`Project dotenv cannot supply or shadow the OmniRoute gateway URL, key, chat privacy controls or live quota setting. ${recovery}`);
+    throw new Error(`Project dotenv cannot supply or shadow the OmniRoute gateway URL, key, insecure HTTP policy, chat privacy controls, live quota setting, web search, judgments or video settings. ${recovery}`);
   }
   const config=readConfig(filtered);
   // Keep only parsed settings and the original pair. The registry resolves

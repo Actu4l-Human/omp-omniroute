@@ -209,6 +209,15 @@ function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean 
   const match=/^(?:(?:(?:eu|us|global)\.)?anthropic\.)?claude-(\w+-\d+(?:[.-]\d{1,2})?)(?:-\d{8}|-fast)?$/i.exec(base);
   return !!match && Object.hasOwn(claudeEffortBases,match[1].toLowerCase().replace('.','-'));
 }
+// These lanes fold the suffix before the Chat-to-Claude translator sees it.
+function pinnedClaudeEffort(id:string,original:Record<string,unknown>,directClaude:boolean):string|undefined {
+  if(directClaude)return id.slice(id.lastIndexOf('-')+1).toLowerCase();
+  if(original.owned_by!=='tabitoken'||original.custom===true)return;
+  const match=/^tabitoken\/claude-opus-5-(low|medium|high|xhigh|max)$/.exec(id);
+  if(!match)return;
+  const tiers=record(original.capabilities)?.effort_tiers;
+  if(Array.isArray(tiers)&&tiers.includes(match[1]))return match[1];
+}
 // Generated aliases inherit the base's tiers. Only Go lists both spellings of V4.1 Flash.
 function fixedDeepSeekEffort(id:string,owner:string,original:Record<string,unknown>):boolean {
   if(original.custom===true)return false;
@@ -294,6 +303,12 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const kind: ModelKind | undefined = type === 'embedding' ? 'embedding' : type === 'image' ? 'image' : type === 'rerank' ? 'rerank'
       : type === 'audio' ? (subtype === 'speech' ? 'tts' : subtype === 'transcription' ? 'stt' : undefined)
       : type === 'chat' || type === 'text' || type === 'completion' ? 'chat' : undefined;
+    // Synced audio nodes also emit a speech row when only transcription is routable.
+    if (kind==='tts' && Array.isArray(endpoints) && endpoints.includes('audio-transcriptions') &&
+      !endpoints.includes('audio-speech') && !endpoints.includes('audio') &&
+      applied?.api!=='openai-speech' && applied?.subtype!=='speech') {
+      reject('unsupported-type',id); continue;
+    }
     const existing = metadata.get(id);
     if (existing && (speechTwins?.has(id) ||
       !(existing.kind === 'tts' && kind === 'stt' || existing.kind === 'stt' && kind === 'tts'))) {
@@ -309,6 +324,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       (row.owned_by==='anthropic' && /^anthropic\/claude-[^/]+$/.test(id)));
     const fixedEffort=kind==='chat' && ((!directClaude || original.custom!==true) && fixedClaudeEffort(id,owner,directClaude) ||
       fixedDeepSeekEffort(id,owner,original));
+    const pinnedEffort=fixedEffort?pinnedClaudeEffort(id,original,directClaude):undefined;
     const api=kind==='chat'?chatApi(row,applied,config,nativeChat,directClaude,fixedEffort):API_BY_KIND[kind];
     const tiers = Array.isArray(caps.effort_tiers) ? caps.effort_tiers : Array.isArray(row.effort_tiers) ? row.effort_tiers : [];
     const efforts = EFFORTS.filter(e => tiers.includes(e)) as Effort[];
@@ -377,8 +393,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       cost,
       ...(kind === 'chat' && api!=='anthropic-messages' ? {compat: {supportsReasoningEffort: dialsEffort,
         ...(fixedEffort ? {supportsReasoningParams:false,omitReasoningEffort:true,reasoningDisableMode:'omit' as const} : {}),
-        // Direct Claude resolves the suffix to the base before the Chat translator sees it.
-        ...(directClaude && fixedEffort ? {extraBody:{reasoning_effort:id.slice(id.lastIndexOf('-')+1).toLowerCase()}} : {}),
+        ...(pinnedEffort ? {extraBody:{reasoning_effort:pinnedEffort}} : {}),
         ...(input.includes('image') && officialFlashVision(id,owner,original,fixedEffort) ? {stripImageInput:false} : {}),
         ...(dialsEffort ? {omitReasoningEffort: false, reasoningEffortMap: effortMap,
           ...(acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {})} : {}),

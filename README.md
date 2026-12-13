@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**OMP 19.5.1 is the minimum supported host and the only version verified for this revision.** Both development SDKs are pinned to 19.5.1. Earlier checks are historical only: they do not establish that this revision can verify project dotenv settings or run a sessionless CLI request from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
+**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.6.0**. We test 19.5.1 and 19.6.0 with isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
@@ -29,7 +29,7 @@ Place this source folder at a permanent location, such as `$HOME/omp-extensions/
 
 **Set `OMNIROUTE_BASE_URL` and `OMNIROUTE_API_KEY` together in a trusted launcher** on the machine running OMP. Use the reachable HTTPS API root, optionally ending in `/v1`, and an inference API key rather than a dashboard password. Discovery can send the bearer before you run any command.
 
-OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes the URL, key, chat privacy controls or live quota setting. A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
+OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes the URL, key, chat privacy controls, live quota setting or [switches for insecure HTTP, web search, judgments or video](docs/configuration.md#environment). A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
 
 **After a project conflict, remove project overrides, quit OMP and relaunch from a clean trusted shell. Do not use `/restart`.** It inherits the merged environment and the refusal, even after the project file disappears. Reloading the extension or switching branches does not reset the decision.
 
@@ -71,7 +71,7 @@ Choose a chat model in OMP's picker, or pass the exact `selector` returned by th
 
 - **Audio:** Use `models find omniroute` as shown above. The exact provider lookup `models omniroute` hides the speech companion. If the catalog lists both transcription and speech for the same ID, select `omniroute/<gateway-id>` for transcription (`stt`) and `omniroute-speech/<gateway-id>` for speech (`tts`). Only these speech twins use the extra provider. Both send the original gateway ID. Check [speech formats](docs/configuration.md#audio-selectors) before choosing a codec: Hyperbolic Melo and recognized MiniMax speech routes return MP3 even if you request WAV.
 - **Images:** Image generation requires **text input**, even for edits. A route accepting text and images can qualify; an image-only route cannot.
-- **Chat:** On OMP 19.5.1, eligible routes can use native [Responses and Claude Messages](docs/configuration.md#native-chat-protocols). For eligible Codex routes, `/fast on`, `/fast off` and `:fast` control priority; `/slow on` requests Flex. `/omniroute-last` distinguishes requested and reported tiers. [Account and gateway restrictions](docs/configuration.md#native-speed-controls) apply. For a recognized fixed-effort alias, including generated DeepSeek variants, select the base model instead if you want to adjust thinking.
+- **Chat:** Eligible routes can use native [Responses and Claude Messages](docs/configuration.md#native-chat-protocols). For eligible Codex routes, `/fast on`, `/fast off` and `:fast` control priority; `/slow on` requests Flex. `/omniroute-last` distinguishes requested and reported tiers. [Account and gateway restrictions](docs/configuration.md#native-speed-controls) apply. For a recognized fixed-effort alias, including generated DeepSeek variants, select the base model instead if you want to adjust thinking.
 
 In the session:
 
@@ -85,15 +85,17 @@ In the session:
 
 **Live quota refresh can cost money.** By default, doctor, `/omniroute-usage` and automatic OMP usage polling use stored quota snapshots only. Doctor reports `self-status` as unavailable, not denied. Setting `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in trusted launch settings enables `GET /v1/me/status` for **all three**. On the [reviewed gateway](docs/configuration.md#usage-permission-and-reverse-proxies), refreshing stale or missing shared quotas can trigger upstream inference even without a chat turn.
 
-`/omniroute-status` distinguishes the last doctor checks from catalog freshness, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. Refresh updates a selection only for the **same provider and exact ID**. It defers metadata changes for non-default roles and active fallbacks to preserve retry routing. If a model disappears or OMP resolves a variant to a different ID, review the warning and reselect explicitly. Enabled judge providers refresh separately; a judge failure does not mean chat discovery failed. Cached rows can survive discovery errors, so filters are not access controls.
+`/omniroute-status` shows the last doctor checks, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. The [catalog timestamp](docs/configuration.md#reading-status-and-refreshing-models) records the last successful GET without a reported fallback. **Upstream cache age is unconfirmed:** the gateway can serve an expired snapshot while refreshing it.
+
+Refresh updates a selection only for the **same provider and exact ID**. It defers metadata changes for non-default roles and active fallbacks to preserve retry routing. If a model disappears or OMP resolves a variant to a different ID, review the warning and reselect explicitly. Enabled judge providers refresh separately; a judge failure does not mean chat discovery failed. Cached rows can survive discovery errors, so filters are not access controls.
 
 Use `/omniroute-model <gateway-id>` for mapping, retry timing and observations about whether the route honored thinking off. For audio twins this shows the primary transcription row. Large raw metadata may be omitted; missing observations are not failures. Tab completes model IDs and request controls.
 
-Upgrading from 1.8.1? OMP 19.5.1's standard profile cache can use legacy Chat Completions during a discovery outage. For [mixed selections or custom caches](docs/configuration.md#cache-limitations-and-troubleshooting), refresh online and reselect a current model before relying on native controls.
+Upgrading from 1.8.1? OMP's standard profile cache can use legacy Chat Completions during a discovery outage. For [mixed selections or custom caches](docs/configuration.md#cache-limitations-and-troubleshooting), refresh online and reselect a current model before relying on native controls.
 
 ### Optional judgments, web search and video
 
-All three are **off by default**. Set only the environment variables you need before starting OMP. On OMP 19.5.1, use `/model` → **Roles** for the first two:
+All three are **off by default**. Set only the environment variables you need before starting OMP. Use `/model` → **Roles** for the first two:
 
 | Enable | Use |
 | --- | --- |
@@ -103,11 +105,13 @@ All three are **off by default**. Set only the environment variables you need be
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Chat controls do not cover these operations. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
-**Web search:** The extension cannot reliably distinguish every [worker retry](docs/configuration.md#web-search) from an independent search, so duplicate requests are possible. To avoid retrying the same model through `web/hosted`, set [`retry.fallbackChains.web: []`](docs/configuration.md#role-configuration). This is not an allowlist: OMP can still try xAI or Hacker News first for unpinned X/HN searches.
+**Web search:** [Worker retry detection](docs/configuration.md#web-search) is partial: a retry can send a duplicate request, or an independent identical search can be skipped. Set [`retry.fallbackChains.web: []`](docs/configuration.md#role-configuration) to avoid retrying through `web/hosted`. OMP can still try xAI or Hacker News first for unpinned X/HN searches.
+
+**Restrict search backends at the gateway.** Neither an empty OMP fallback list nor disabling **Keyless Web Services** prevents OmniRoute from independently choosing a [keyless fallback](docs/configuration.md#web-search) such as DuckDuckGo.
 
 **Paid video:** Check the [proxy routes](#self-hosted-gateway-requirements) first. For `generate` and `poll`, choose a new `.mp4` or `.webm` filename in the working directory. The command checks container structure and a video track, not playability. Keep the TUI open in the same session and directory until the receipt arrives. An HTTP error, unreadable receipt or failed download can still mean a charge.
 
-A provider can charge for a successful `generate` but return only an external URL. The [video command](docs/configuration.md#video) will not fetch it. Changing the filename cannot recover the result. **Do not resubmit if you get an external URL or the outcome is uncertain.** Keep any references for the operator: a Fal `X-Request-ID` alone does not prove a job exists. `poll` is for tracked Fal job IDs, not `generate`. A cleanup warning after a successful save does not mean generation failed.
+**Do not resubmit if a save fails after generation, you get only an external URL or the submission outcome is uncertain.** The [video command](docs/configuration.md#video) will not fetch external URLs. Running `generate` with a new filename starts another potentially billable request. Keep any references and contact the operator: a Fal `X-Request-ID` alone does not prove a job exists. Only a tracked Fal job can be polled again to retry a save. A cleanup warning after a successful save does not mean generation failed.
 
 ### Inspect requests and spending
 
@@ -130,7 +134,7 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 
 [Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps, not every rounded counter or reported weekly window. Check `/omniroute-usage` for informational limits and scoped quotas. [Chat estimates](docs/configuration.md#pricing-and-reported-costs) use the effective input rate when no cache rate is supplied; explicit zero is preserved. Neither estimates nor inspection are a settled bill.
 
-**`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), OMP 19.5.1 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). Its live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
+**`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), OMP 19.5.1 and 19.6.0 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). The live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
 
 ## Self-hosted gateway requirements
 
@@ -147,7 +151,7 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 - [Compatibility findings, immutable sources, and observed verification](docs/compatibility.md)
 - [Development layout and test commands](docs/development.md)
 
-The CLI and SDK checks use isolated fixtures. A separate [OMP 19.4.4 live check](docs/compatibility.md#omp-1944-and-omniroute-3855-development-compatibility-2026-12-05) included chat and a `read` tool round trip. It does not verify a live gateway on **19.5.1**. Live specialty inference, settled billing, and native usage UI rendering remain unverified.
+The CLI and SDK checks use isolated fixtures. A separate [OMP 19.4.4 live check](docs/compatibility.md#omp-1944-and-omniroute-3855-development-compatibility-2026-12-05) included chat and a `read` tool round trip. It does not verify live gateway or provider behavior on **19.5.1 or 19.6.0**. Live specialty inference, settled billing, and native usage UI rendering remain unverified.
 
 ## License and contributions
 

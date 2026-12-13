@@ -1,10 +1,47 @@
-# Remediation — `fix/remediation-f1022cd`
+# OmniRoute remediation — `feat/omniroute-19-5-1-combined`
+
+## PR #19 — combined review of `5882306..8246906`
+
+The findings below concern the combined branch, not additional numbered findings in the historical checkpoints. References: OMP [19.5.1](https://github.com/can1357/oh-my-pi/tree/1260b67459232c47a4bfacc979d95c929f6e3525) (minimum) and [19.6.0](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de), OmniRoute [release/v3.8.56](https://github.com/cheaper-inference/OmniRoute/tree/68b36bec98bfa031d391f89472a7f9b1d0182e0d). Test filenames are relative to `test/`.
+
+| Finding | Disposition and scope | Evidence |
+|---|---|---|
+| High · warm-cache ownership | **FIXED** — retain conflict evidence, not dispatch authority, across ambiguous same-path clears. A third CLI cannot claim the surviving private row or its history. | `reported-cost.integration.ts` |
+| High · `/restart` policy | **FIXED** — project conflicts over insecure HTTP, search, judgments or video carry a refusal into the replacement process even if the project file disappears. | `profile-trust.integration.ts` |
+| Medium · `/tan` immediately after `/fresh` | **FIXED** — require a traced clone, separate map, matching cache affinity and one reset parent. Keep attribution child-only until the parent rebinds. | `primary-wire.integration.ts` |
+| Medium · rolling five-hour limit | **FIXED** — label the oldest spend expiry in detail, omit it from native scheduling and retain fixed deadlines. | `usage.test.ts` |
+| Medium · translated cache writes | **FIXED** — use valid mixed-TTL tiers in Chat and Responses estimates and unpriced discards without changing delivered usage or overriding reported charges. | `native-replay.integration.ts` |
+| Medium · Decisions cap before attachment | **FIXED for identifiable survivors** — a discovered registration retains the 400+1 split across a distinct source unload; final clear removes the rule. If a same-path clear erases both aliases, recovery waits for exact attachment. | `judgment.integration.ts` |
+| Medium · disabled runtime discovery | **FIXED for attached registries** — check live chat and individual judge toggles before authenticated discovery. Before attachment OMP supplies a key but no registry identity; the extension cannot enforce per-registry settings there. | `judgment.integration.ts` |
+| Medium · synthetic speech twin | **FIXED** — suppress speech on transcription-only endpoints unless explicitly overridden; preserve genuine twins and raw pagination. | `catalog.test.ts`, `specialty.integration.ts` |
+| Medium · TabiToken Opus 5 | **FIXED** — pin effort on early-folded Claude aliases; keep the separate thinking base, custom IDs and literal tiers distinct. | `request-boundaries.integration.ts` |
+| Medium · video publication and recovery | **FIXED** — probe the actual protected POSIX destination, refuse unsafe shared workspaces and catch same-device `EXDEV` before submission. Windows probes private staging on the verified volume, not workspace ACLs. After a save collision, retry a recoverable poll, not paid generation. | `video.test.ts` |
+| Medium · catalog freshness | **FIXED** — record successful GETs, not proof of freshness. An unmarked stale-while-revalidate response shows `unconfirmed`. | `extension.test.ts` |
+| Medium · keyless search policy | **DOCUMENTED** — neither OMP's keyless switch nor an empty fallback chain restricts gateway backend selection. Enforce restrictions at the gateway. | `docs/configuration.md`, `search.integration.ts` |
+| Compatibility · mixed CLI and SDK | **FIXED** — when cache policies differ, inspect the standalone writer's schema-15 fixture payload and matching freshness row read-only. | `cli-smoke.ts` |
+| CI · SDK policy | **FIXED locally** — both development pins and lock entries match npm `latest` at review (19.6.0); retain the 19.5.1 floor. | `manifest.test.ts`, `package.json`, `package-lock.json` |
+| CI · Windows search cleanup | **MITIGATION IMPLEMENTED** — close worker and main caches and ports, await termination and bound directory-removal retries. Final cleanup errors still fail the test. Check both Windows lanes on [PR #19](https://github.com/Actu4l-Human/omp-omniroute/pull/19/checks) for the current native result. | `search.integration.ts` |
+
+### Stock OMP 19.5.1 and 19.6.0
+
+- **Medium · #25 PARTIAL** (`search.integration.ts`). Direct search keeps its per-invocation parsed-query guard. Worker RPC copies the query and supplies no tool-call ID. Two separate `[PR19]` probes failed on stock OMP: an independent identical automatic search can consume an explicit failure's retry ticket on a shared signal, and a configured explicit `web/hosted` fallback can POST twice. Reliable separation needs host invocation identity or deduplication after route expansion.
+- **#16 BLOCKED upstream** (`native-replay.integration.ts`, `[R16]`). The journal records a $0.004 discard plus a $0.001 replacement. Against a $0.003 cap the live gate meters only $0.001; the restored gate sees $0.005. Inflating the replacement would double-count the journal. Use a gateway-enforced limit.
+
+**LOCAL-ONLY proposals, not stock results.** A separate OMP 19.6.0 test copy deduplicated expanded routes, scoped extension signals per search and charged discards once to the admitting gate while forwarding the journal callback. **91 upstream tests** and **69 extension search/replay tests** passed with local acceptance expectations, including the two worker probes. Neither proposal ships with this extension or was installed globally.
+
+### CI and local evidence
+
+[Original hosted run 49070400139](https://github.com/Actu4l-Human/omp-omniroute/actions/runs/49070400139) **failed** at `8246906`: SDK policy expected 19.6.0, found 19.5.1. Windows Node 26 locked had 268 passes / 5 failures; latest had 272 / 1. All six were `EBUSY` removing search fixtures, not deduplication assertion failures; the logs did not identify the open handle. Title and three Ubuntu jobs passed; release-binary smoke was skipped. No new hosted result is claimed.
+
+Local Linux arm64, Node 26.13.0, Bun 1.4.4: initial regressions produced **9 unit and 29 SDK failures**. After fixes, `npm test` passed **481** with **3 Windows-only skips**, `npm run test:integration` passed **313 on each stock SDK**, and `npm run typecheck` passed. CLI smoke passed for both matching versions and both mixed SDK/standalone directions. Isolated PTY checks covered unconfirmed status, quota opt-in, video cancellation in a private workspace and refusal in a nonsticky group-writable workspace. No live inference or native Windows verification.
+
+---
 
 ## Medium and Low findings, #8–35
 
-The follow-on scope authorized all 23 Medium and 5 Low findings, including publication of the High checkpoint and the verified follow-on changes to the same branch. Work started from a clean checkout at `aa37ebe002`. The seven High findings and their earlier verification are recorded separately below.
+**Historical checkpoint `aa37ebe..8246906`.** The follow-on scope authorized all 23 Medium and 5 Low findings, including publication of the High checkpoint and the verified follow-on changes to the same branch. Work started from a clean checkout at `aa37ebe002`. The seven High findings and their earlier verification are recorded separately below.
 
-**27 fixes in this repository. One upstream enforcement gap (#16)** was reproduced with the actual OMP cost gate, regression-tested and documented. The extension does not control that gate. There were no false positives or already-fixed items. See the [execution plan](remaining-plan.md) and individual evidence for [sessions and discovery](worker-E.md), [accounting and limits](worker-F.md), [protocols and catalog](worker-G.md), and [video and compatibility](worker-H.md).
+**26 fixed, 1 partial (#25), 1 blocked upstream (#16).** The combined review corrected #25's classification; the verification totals below are the original checkpoint results. The live enforcement gap was reproduced with the actual OMP cost gate, regression-tested and documented. The extension does not control that gate. There were no false positives or already-fixed items. See the [execution plan](remaining-plan.md) and individual evidence for [sessions and discovery](worker-E.md), [accounting and limits](worker-F.md), [protocols and catalog](worker-G.md), and [video and compatibility](worker-H.md).
 
 ### Status
 
@@ -29,7 +66,7 @@ The files column lists the primary implementation or documentation paths. The re
 | 22 | Fixed speech codecs mislabeled | FIXED | `src/catalog.ts` | `catalog.test.ts`, `specialty.integration.ts` (7): lookalikes, overrides, actual file signatures and extensions |
 | 23 | Decisions cap lost after another source unloaded | FIXED | `src/judgments.ts`, `src/registry-guard.ts` | `judgment.integration.ts` (2): new 400+1 judge after unload and disabled same-ID provider after removal |
 | 24 | Drex used generic System One | FIXED | `src/judgments.ts` | `judgment.integration.ts` (3): both authorized IDs split 512+1 with media substitution; generic control |
-| 25 | Repeated hosted search after candidate expansion | FIXED | `src/web-search.ts` | `search.integration.ts` (11): failures, filtered misses, configured and default fallbacks, concurrency and mirrored calls; see RPC limits below |
+| 25 | Repeated hosted search after candidate expansion | PARTIAL | `src/web-search.ts` | `search.integration.ts` (11): direct invocation guard and selected mirrored sequences; see stock RPC limits above and below |
 | 26 | Restarted catalog continuation mixed generations | FIXED | `src/catalog-pages.ts` | `gateway.test.ts` (4): 501-row restart, exact twin suffix, malformed replay, same-page duplicate |
 | 27 | Mirrored Copilot sent unsupported tiers | FIXED | `src/reported-cost.ts` | `request-boundaries.integration.ts` (2): Chat and Responses, mirrored Codex control |
 | 28 | Audio twins and image budget changes indistinguishable | FIXED | `src/changes.ts`, `README.md` | `changes.test.ts` (2): kind/selector and effective limits; `cli-smoke.ts` verifies both selectors |
@@ -80,7 +117,7 @@ OMNIROUTE_SMOKE_CLI="$hostomp" strace -f -qq -e trace=connect -o "$logs/r11final
 ### Remaining boundaries
 
 - **#16: live enforcement is upstream.** OMP 19.5.1 can journal $0.004 plus $0.001 but meter only $0.001 against a $0.003 live cap. The extension-side test and warning are complete. OMP must meter the discard exactly once; adding it to the replacement would double-count the journal. Use a gateway-enforced limit.
-- **#25: no universal exactly-once promise across worker RPC.** Direct callers share a parsed execution identity. Worker RPC lacks a tool-call ID; only a matching explicit-to-automatic fallback on a shared signal can be correlated. Independent identical calls can be ambiguous and explicit-to-explicit worker retries can escape suppression. `retry.fallbackChains.web: []` removes the default hosted fallback, not every other search provider.
+- **#25: partial on stock OMP 19.5.1 and 19.6.0.** Direct callers share a parsed execution identity. Worker RPC lacks a tool-call ID; matching an explicit failure to an automatic fallback on a shared signal is heuristic. It can suppress an independent identical call or miss an explicit-to-explicit retry. `retry.fallbackChains.web: []` removes the default hosted fallback, not every other search provider.
 - **#29–35:** destination reservations are process-local, not cross-process filesystem locks. Windows and earlier OMP binaries were not run. No settlement, live translator, live codec or external delivery claim is made. No other numbered review item was deferred.
 
 ---
