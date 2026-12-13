@@ -103,7 +103,7 @@ Startup, periodic and manual refreshes use OMP's provider-scoped discovery. The 
 
 Before attachment (including sessionless CLI discovery), OMP can invoke a runtime provider with a key but no registry settings. An authenticated catalog GET is then possible even for a disabled provider. To prevent that traffic, don't load the extension, or leave `OMNIROUTE_JUDGMENTS=false` for the judge catalogs.
 
-Catalog and diagnostic GETs contact the configured gateway, not an external metadata service. Native image downloads have a [separate trust boundary](#catalog-to-omp-mapping).
+Catalog and diagnostic GETs contact the configured gateway, not an external metadata service. [Image generation and edits](#other-specialty-models) require inline results.
 
 After successful discovery, an idle session updates its selected OmniRoute **chat** model only when the configuration differs, including transport, capabilities or prices. The selected model, discovered row and registry entry must agree on the exact provider and ID. If OMP resolves a variant to a different ID (for example, a `-thinking` variant to its base), status shows `alias`. A change to a specialty kind shows `incompatible`. Neither changes your selection. Choose an exact chat model or correct the mapping and refresh.
 
@@ -226,7 +226,7 @@ An empty list disables that role's fallback chain; an unset chain uses OMP defau
 
 ### Video
 
-Set `OMNIROUTE_VIDEO=true`. Paid `generate` and `queue` submissions require **explicit confirmation in the interactive OMP TUI**. RPC, ACP, print and JSON modes are refused even if a client can prompt for approval, because it may not display the receipt. Before the first verified chat request, video uses OMP's provider-wide `omniroute` credential. If you rely on a session-pinned key, establish the intended primary session first.
+Set `OMNIROUTE_VIDEO=true`. Generation, queue submission and [optional queue recovery](#queue-receipt-recovery) require **explicit confirmation in the interactive OMP TUI**. RPC, ACP, print and JSON modes are refused even if a client can prompt for approval, because it may not display the receipt. Before the first verified chat request, video uses OMP's provider-wide `omniroute` credential. If you rely on a session-pinned key, establish the intended primary session first.
 
 Keep the same session and working directory through confirmation and the final output checks. A switch or branch admitted during credential lookup or confirmation invalidates the pending approval immediately, even before the old session ID changes. Changing the transcript, verified provider session or working directory (`/move`) before submission also invalidates approval. After approval, switching and branching are blocked through the final checks and paid request. Keep the TUI open and copy the receipt. Closing the process or losing the connection can leave a paid request without a local receipt.
 
@@ -252,6 +252,23 @@ Use the **raw** video model ID from `GET /v1/videos/generations`, not an OMP cha
 **Uncertain Fal submission:** HTTP 400, any 5xx, `SUBMISSION_UNKNOWN` or even HTTP 202 with a missing, invalid, truncated or timed-out receipt can follow a billable dispatch. `SUBMITTED` can mean tracking is missing; repeated polls may return HTTP 202 indefinitely. **Do not resubmit.** Repeating `queue` or `generate` can incur a second charge.
 
 Keep any references shown and ask the gateway operator to reconcile the request and charges. The TUI shows a local summary, not the raw response payload. A valid Fal receipt's `id` identifies a gateway job; the `X-Request-ID` response header alone is only a **request reference**. The gateway can assign it before validating the prompt, even if it never creates a job. If the two IDs disagree, keep both with their labels rather than guessing which to poll. A missing receipt does not establish that the request was free.
+
+#### Queue receipt recovery
+
+**Recovery is a potentially billable POST, not a receipt lookup.** Use this option only after the operator confirms support for [owner-scoped Fal reservations](compatibility.md#optional-capability-contracts), forwarding of `Idempotency-Key`, and the exact Fal connection ID. Use the connection identifier, never a credential. Ordinary `queue` and `generate` requests cannot be recovered this way.
+
+```text
+/omniroute-video queue-recoverable <connection-id> <fal-endpoint> <prompt>
+/omniroute-video recover <local-reference> <same-prompt>
+```
+
+Each new recoverable submission gets a fresh random key. If the TUI gives you a local recovery reference instead of a usable receipt, check with the operator first. The local reference is **not** a job ID. Stay in the same session with the same gateway credential and repeat the exact prompt.
+
+You can confirm recovery once, within **10 minutes**. This local limit is not a promise that the gateway still has the reservation. Only the 16 most recent pending references are held in memory; restarting OMP or reloading the extension loses them. The extension does not save the prompt or key to disk. Protect command history as you would for an ordinary queue request.
+
+`recover` asks for fresh confirmation before sending the original queue request with the same connection and idempotency key. A missing or expired reservation, a proxy stripping the header or a gateway ignoring it can create a second job. Decline if you cannot accept another charge. There is no automatic retry. If a tracked receipt is available, use `poll` instead. If references conflict, stop and ask the operator to reconcile them.
+
+#### Video output
 
 For `generate` and `poll`, choose a **new, plain filename** in OMP's working directory, such as `clip.mp4` or `clip.webm`. The filename must end in `.mp4` or `.webm` and match the returned format. The command does not convert video. Paths, hidden names and reserved device names are rejected. If the output already exists, `generate` stops before sending the billable request. Saving never overwrites an existing file or symlink.
 
@@ -335,9 +352,9 @@ Custom routes require `custom: true` and a matching `owned_by` and ID prefix; a 
 
 Find rerank rows with `omp models omniroute --kind rerank`; use them through pi-ai's `rerank()` or `omp auth-gateway`, not as chat models.
 
-**Native image download boundary:** use only a trusted image gateway. Prefer inline `data[].b64_json` results, which require no second request. If the gateway returns `data[].url` instead, OMP can fetch that URL and follow redirects. The decoder does not attach the gateway bearer to this GET. Chat redirect protection and video download limits do **not** apply.
+**Images require inline results.** Configure the gateway to return `data[].b64_json` for every image. The extension uses OMP's OpenAI image client, but allows authenticated POSTs only to `images/generations` and `images/edits` under the configured API root. An edit returning HTTP 404 can fall back to the generations route with the input images. Redirects and secondary downloads are refused, including same-origin and signed URLs. The limit is **64 MiB per response** including JSON and base64 overhead, not 64 MiB per decoded image.
 
-Before allowing URL delivery, restrict outbound access from the OMP host to the configured gateway and explicitly approved HTTPS image origins. Require direct `image/*` responses and enforce size limits at the gateway or egress proxy. Block redirects to unapproved destinations. These are operator controls, not extension settings. If you cannot enforce them, require inline results at the gateway or disable image routes for the key. Catalog filters alone are not access controls.
+A rejected result can still incur a charge. Check with the operator before repeating the request. Keep outbound network restrictions on the host: the policy applies to calls through the registered OmniRoute image hook, not to unrelated providers, direct SDK adapters or calls made after unloading the extension. Do not reuse a cached model from a different gateway.
 
 ### Inspecting catalog rows
 

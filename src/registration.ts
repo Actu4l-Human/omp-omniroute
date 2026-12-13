@@ -13,7 +13,7 @@ import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
 import {clearCliConflicts,CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
-import {activeRoutes,nativeRow,resetWireSession,routeSession,SessionRoutes,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
+import {activeRoutes,imageGateway,nativeRow,resetWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import {webSearchConfig} from './web-search.ts';
 
@@ -95,6 +95,10 @@ const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('regist
   subscribed:new WeakSet<object>(),
 }));
 
+// A cached legacy chat uses only the scoped adapter, but its image hook
+// still identifies this installation when another registry clears the table.
+const imageInstalls=sharedOwners('image-installs',()=>new WeakMap<ImageHook,NativeHook>());
+
 function invalidate(owner:ProviderState):void {
   owner.discoveryFloor=++owner.discoveryGeneration;
   const pending=owner.discoveryPending;
@@ -114,6 +118,10 @@ function nativeSurvivor(retiring?:SessionRoutes,table=retiring?.guard.witnessedH
 
 function refuseUnownedChat():never {
   throw new Error('OmniRoute cannot verify native chat ownership; refusing dispatch.');
+}
+
+async function refuseUnownedImage():Promise<never> {
+  throw new Error('OmniRoute cannot verify the image source; refusing dispatch.');
 }
 
 // OMP clears the shared hook and the retiring registry's web callback before
@@ -140,7 +148,8 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       // drains, not paths or restorations of a previously witnessed stream.
       if(++installs===1)owner.startAlone();
       const previous=sources.get(source);
-      if(overlapping || previous && !getCustomApi(previous.alias) && previous.owner.deref()?.hasNative) {
+      const previousOwner=previous?.owner.deref();
+      if(overlapping || previous && !getCustomApi(previous.alias) && (previousOwner?.hasNative || previousOwner?.hasImages)) {
         // After the collision, a clear cannot tell us *which* registry left.
         overlapping=true;
         sources.clear();
@@ -159,7 +168,8 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
     if(restoring)return;
     const current=read(PROVIDER);
     if(current) {
-      if(current.stream)installed(current.stream);
+      const stream=(current.generateImage && imageInstalls.get(current.generateImage))??current.stream;
+      if(stream)installed(stream);
       return;
     }
     if(installs) {
@@ -183,14 +193,26 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
     restoring=true;
     try {
       const survivor=nativeSurvivor(undefined,read);
-      if(survivor?.ensureNative?.(true) || read(PROVIDER) || !installs)return;
+      if(survivor?.ensureNative?.(true) || read(PROVIDER))return;
+      let imageOnly:ImageHook|undefined;
+      for(const routes of activeRoutes()) {
+        if(routes.guard.witnessedHook===read && routes.guard.ownsWebSearch && routes.guard.canRestore() && routes.image) {
+          imageOnly=routes.image;
+          break;
+        }
+      }
+      if(!installs && !imageOnly)return;
       // A one-shot CLI never drains pi.registerProvider again. Its unique
       // custom API disappears *before* this notification on source clear.
       // Restore only a witnessed native hook with that alias still installed.
       for(const owner of cliOwners()) {
         const hook=owner.hook;
-        if(!owner.hasNative || hook?.table!==read || installedHooks.get(hook.stream)!==read || !hook.registered())continue;
-        table.setProviderHooks(PROVIDER,{stream:hook.stream});
+        if(hook?.table!==read || installedHooks.get(hook.stream)!==read || !hook.registered())continue;
+        if(!owner.hasNative) {
+          if(owner.hasImages)imageOnly??=hook.generateImage;
+          continue;
+        }
+        table.setProviderHooks(PROVIDER,{stream:hook.stream,generateImage:hook.generateImage});
         // Re-arm synchronous notification for further overlapping removals.
         cascade.setRuntimeProviderRule(PROVIDER,hook.rules);
         return;
@@ -198,7 +220,10 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       if(overlapping) {
         // Never dispatch through a displaced owner. An empty rule observes
         // the next removal without restoring any source or web capability.
-        table.setProviderHooks(PROVIDER,{stream:refuseUnownedChat});
+        table.setProviderHooks(PROVIDER,{stream:refuseUnownedChat,generateImage:imageOnly??refuseUnownedImage});
+        cascade.setRuntimeProviderRule(PROVIDER,{});
+      } else if(imageOnly) {
+        table.setProviderHooks(PROVIDER,{generateImage:imageOnly});
         cascade.setRuntimeProviderRule(PROVIDER,{});
       } else {
         installs=0;
@@ -241,7 +266,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function initialState():ProviderState {
     return {config,controlRevision:0,catalog:mapCatalog({data:[]},config),discoveryAttempts:0,
       discoveryGeneration:0,discoveryFloor:0,lastGood:false,
-      routes:new SessionRoutes(),history:new RequestHistory()};
+      routes:new SessionRoutes(config.baseUrl),history:new RequestHistory()};
   }
   let state=initialState();
   let registry:ExtensionContext['modelRegistry']|undefined;
@@ -426,9 +451,15 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     if(nativeChat) {
       const streamSimple=routedStream();
       adapters.set(registration.streamSimple,'scoped').set(streamSimple,'native');
-      pair={api:'omniroute-chat',streamSimple,
+      // The image delegate, like the chat adapter, requires OMP's Bun SDK.
+      const {generateOmniRouteImage}=await import('./images.ts');
+      const generateImage:ImageHook=async(model,request,options)=>
+        generateOmniRouteImage(imageGateway(model,state.routes,cli),model,request,options);
+      registration.generateImage=generateImage;
+      pair={api:'omniroute-chat',streamSimple,generateImage,
         stream:(model,context,options)=>route(model,options).native!(model,context,options)};
       hooks.add(pair.stream!);
+      imageInstalls.set(generateImage,pair.stream!);
       transport='native';
       // A hook makes OMP map simple options before dispatch, which fails for
       // a cached custom API. One-shot commands never emit session_start.
@@ -460,7 +491,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         const alias=`omniroute-chat-${randomUUID()}`;
         pi.registerProvider(PROVIDER,{api:alias,streamSimple:registration.streamSimple});
         const registered=()=>getCustomApi(alias)?.streamSimple===registration.streamSimple;
-        if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,registered,rules:registration.rules};
+        if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,generateImage,registered,rules:registration.rules};
         let observed=false;
         liveSource=()=>{
           if(cli && !cli.active)return false;
@@ -516,6 +547,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       transport=observed;
     }
     const hook=readHook?.();
+    if(registry && hookTable && hookTable.getProviderHooks(PROVIDER)?.generateImage===registration.generateImage) {
+      state.routes.guard.witnessedHook=hookTable.getProviderHooks;
+    }
     if(hook && hookTable && hooks.has(hook)) {
       installedHooks.set(hook,hookTable.getProviderHooks);
       witnessedHook=true;
@@ -629,6 +663,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       session.child=id=>childSession(id,attached,inheritedKey);
     }
     if(pair)session.ensureNative=ensureNative;
+    state.routes.image=registration.generateImage;
     state.routes.attach(registry,session);
   }
   function readiness(ctx:ExtensionContext):boolean {

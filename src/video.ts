@@ -1,3 +1,4 @@
+import {createHmac,randomUUID,timingSafeEqual} from 'node:crypto';
 import {lstat,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
@@ -16,22 +17,41 @@ const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'];
+type QueueCommand={action:'queue';id:string;prompt:string;connection?:string};
 type Command=
   | {action:'generate';id:string;filename:string;prompt:string}
-  | {action:'queue';id:string;prompt:string}
+  | QueueCommand
   | {action:'poll';id:string;filename:string};
+interface LostReceipt {
+  endpoint:string;
+  connection:string;
+  idempotencyKey:string;
+  binding:Buffer;
+  expires:number;
+  requestId?:string;
+  busy:boolean;
+}
+interface Submission {
+  idempotencyKey:string;
+  previousId?:string;
+  offer?:(requestId?:string)=>string;
+}
 type VideoItem=Parameters<typeof saveVideo>[5];
 type Notice=[message:string,type:'info'|'warning'|'error'];
 
-function parseCommand(args:string):Command|undefined {
+function parseCommand(args:string):Command|{action:'recover';id:string;prompt:string}|undefined {
   if(args.length>16_384 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(args))return;
-  const match=/^(generate|queue|poll)\s+(\S+)\s+(.+)$/s.exec(args.trim());
+  const match=/^(generate|queue|queue-recoverable|recover|poll)\s+(\S+)\s+(.+)$/s.exec(args.trim());
   if(!match)return;
   const [,action,id,rest]=match;
   if(action==='poll')return jobId.test(id) && !/\s/.test(rest)?{action,id,filename:rest}:undefined;
-  if(action==='queue'){
-    if(id.length>300 || !/^[\w-]+(?:\/[\w.-]+)+$/.test(id) || id.split('/').some(part=>part==='.' || part==='..'))return;
-    return {action,id,prompt:rest};
+  if(action==='recover')return /^vr:[0-9a-f-]{36}$/.test(id)?{action,id,prompt:rest}:undefined;
+  if(action==='queue' || action==='queue-recoverable'){
+    const pinned=action==='queue-recoverable'?/^(\S+)\s+(.+)$/s.exec(rest):undefined;
+    if(action==='queue-recoverable' && (!pinned || !/^[\w-]{1,100}$/.test(id)))return;
+    const endpoint=pinned?.[1]??id;
+    if(endpoint.length>300 || !/^[\w-]+(?:\/[\w.-]+)+$/.test(endpoint) || endpoint.split('/').some(part=>part==='.' || part==='..'))return;
+    return {action:'queue',id:endpoint,prompt:pinned?.[2]??rest,connection:pinned?id:undefined};
   }
   const output=/^(\S+)\s+(.+)$/s.exec(rest);
   if(!output || !isModelId(id) || !/^[\w-][\w.@:+-]*(?:\/[\w-][\w.@:+-]*)*$/.test(id))return;
@@ -79,11 +99,15 @@ function safeReference(value:unknown,key:string,prompt:string):value is string {
     !prompt.includes(value) && !(prompt.length>=8 && value.includes(prompt));
 }
 
-function uncertainSubmission({receipt,requestId,status}:{receipt?:string;requestId?:string;status?:number}):string {
+function uncertainSubmission({receipt,requestId,status}:{receipt?:string;requestId?:string;status?:number},submission?:Submission):Notice {
   const http=status?` (HTTP ${status})`:'';
   const body=receipt?` (receipt ID: ${receipt})`:'';
   const header=requestId && requestId!==receipt?` (request reference: ${requestId})`:'';
-  return `Fal submission outcome unknown${http}${body}${header}. You may have been charged. Do not resubmit; check with the gateway operator.`;
+  let message=`Fal submission outcome unknown${http}${body}${header}. You may have been charged. Do not resubmit; check with the gateway operator.`;
+  const previous=submission?.previousId;
+  if(previous && previous!==requestId && previous!==receipt)message+=` Original request reference: ${previous}.`;
+  if(!receipt && submission?.offer)message+=submission.offer(requestId);
+  return [message,'warning'];
 }
 
 function failedDelivery(reason:string,reference?:string):string {
@@ -128,7 +152,8 @@ async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{acti
   return false;
 }
 
-async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,directory:string,current:()=>boolean):Promise<Notice|undefined> {
+async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,directory:string,current:()=>boolean,
+  submission?:Submission):Promise<Notice|undefined> {
   let saving=false,cleanupWarning=false,dispatched=false;
   let reference:string|undefined;
   try {
@@ -140,7 +165,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         return fetchImpl(input,init);
       },{body:{model:command.id,prompt:command.prompt,response_format:'b64_json'},timeoutMs:generationMinutes*60_000}):
       command.action==='queue'?
-        await requestGateway(config,'falSubmit',key,fetchImpl,{body:{endpoint_id:command.id,transport:'queue',input:{prompt:command.prompt}}}):
+        await requestGateway(config,'falSubmit',key,fetchImpl,{idempotencyKey:submission?.idempotencyKey,
+          body:{endpoint_id:command.id,connection_id:command.connection,transport:'queue',input:{prompt:command.prompt}}}):
         await requestGateway(config,'falStatus',key,fetchImpl,{jobId:command.id});
     const result=asRecord(payload);
     let item:VideoItem|undefined;
@@ -160,9 +186,11 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       let id:string;
       if(command.action==='queue'){
         const requestId=localFalId(falRequestId,key,command.prompt);
-        const receipt=localFalId(result?.id,key,command.prompt);
-        if(!receipt || (requestId && requestId!==receipt) || result?.error || result?.allowed===false){
-          return [uncertainSubmission({receipt,requestId}),'warning'];
+        const candidate=localFalId(result?.id,key,command.prompt);
+        const receipt=candidate===command.connection || candidate===submission?.idempotencyKey.slice(4)?undefined:candidate;
+        if(result?.allowed===false || failed.includes(status) && !receipt)return uncertainSubmission({receipt,requestId});
+        if(!receipt || (requestId && requestId!==receipt) || (submission?.previousId && submission.previousId!==receipt) || result?.error){
+          return uncertainSubmission({receipt,requestId},submission);
         }
         id=receipt;
       } else {
@@ -171,10 +199,10 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         id=command.id;
       }
       if(failed.includes(status))return ['Fal video job failed or was cancelled.','error'];
-      if(status==='SUBMISSION_UNKNOWN')return [uncertainSubmission({receipt:id}),'warning'];
+      if(status==='SUBMISSION_UNKNOWN')return uncertainSubmission({receipt:id});
       if(status==='SUBMITTED')return [`Fal job ${id} was submitted, but tracking is incomplete. Do not resubmit; check with the gateway operator.`,'warning'];
       if(!pending.includes(status) && status!=='COMPLETED'){
-        return command.action==='queue'?[uncertainSubmission({receipt:id}),'warning']:['Unrecognized Fal job status. Check the gateway.','error'];
+        return command.action==='queue'?uncertainSubmission({receipt:id}):['Unrecognized Fal job status. Check the gateway.','error'];
       }
       if(command.action==='queue'){
         const state=status==='COMPLETED'?'completed':'pending';
@@ -193,7 +221,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
     return cleanupWarning?[`${saved} Temporary file cleanup was incomplete. Do not resubmit.`,'warning']:[saved,'info'];
   } catch(error){
     if(command.action==='queue' && error instanceof FalSubmissionError){
-      return [uncertainSubmission({requestId:localFalId(error.requestId,key,command.prompt),status:error.status}),'warning'];
+      return uncertainSubmission({requestId:localFalId(error.requestId,key,command.prompt),status:error.status},submission);
     }
     let message=failure(error,saving,command.action);
     // A download refusal is not a generation refusal. A proxy error or a
@@ -208,20 +236,23 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
 export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
   wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId()):void {
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
-  const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint}. Generate and queue require confirmation in the TUI and may incur charges. ${limits}`;
+  const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt> | recover <recovery-reference> <prompt>. All except poll require confirmation in the TUI and may incur charges. Recovery can submit a new paid job. ${limits}`;
+  const receipts=new Map<string,LostReceipt>();
+  const unavailable='Recovery reference unavailable, expired or not valid for this request. No request sent. Check with the gateway operator.';
   let outstanding=0,transition=0;
   function guard(){
     if(outstanding>0)return {cancel:true};
     // OMP can spend time tearing down the old session before either ID changes.
     transition++;
+    receipts.clear();
   }
   pi.on('session_before_switch',guard);
   pi.on('session_before_branch',guard);
   pi.registerCommand('omniroute-video',{description:usage,
     handler:async(args,ctx)=>{
-      const command=parseCommand(args);
-      if(!command)return ctx.ui.notify(usage,'warning');
-      const paid=command.action!=='poll';
+      const parsed=parseCommand(args);
+      if(!parsed)return ctx.ui.notify(usage,'warning');
+      const paid=parsed.action!=='poll';
       if(paid){
         if(typeof ctx.ui?.notify!=='function')return;
         // ACP can confirm via RPC but sends notifications only to its debug log.
@@ -229,13 +260,21 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
           return ctx.ui.notify('Video generation and queue submission require the TUI for confirmation and delivery of the receipt. No request sent.','warning');
         }
       }
-      const cwd=ctx.cwd;
+      let command:Command;
+      let recovery:{handle:string;ticket:LostReceipt}|undefined;
+      if(parsed.action==='recover'){
+        const ticket=receipts.get(parsed.id);
+        if(!ticket || ticket.busy || Date.now()>=ticket.expires)return ctx.ui.notify(unavailable,'warning');
+        recovery={handle:parsed.id,ticket};
+        command={action:'queue',id:ticket.endpoint,connection:ticket.connection,prompt:parsed.prompt};
+      }else command=parsed;
+      const cwd=ctx.cwd,baseUrl=config.baseUrl;
       const started=transition;
       const session=ctx.sessionManager.getSessionId();
       // A resolver returning undefined means provider-wide auth, never a transcript pin.
       const wireId=wireSessionId(ctx);
       // OMP snapshots ctx.cwd when creating the command context; /move updates the session manager.
-      const current=()=>started===transition && session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
+      const current=()=>started===transition && config.baseUrl===baseUrl && session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
         (typeof ctx.sessionManager.getCwd!=='function' || cwd===ctx.sessionManager.getCwd());
       let directory=cwd,reservation:string|undefined,approved=false;
       if(command.action!=='queue'){
@@ -252,6 +291,7 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
         if(outputs.has(reservation))return ctx.ui.notify('Video output is already reserved by another command. No request sent.','warning');
         outputs.add(reservation);
       }
+      if(recovery)recovery.ticket.busy=true;
       try {
         if(command.action!=='queue' && (!await readyForOutput(ctx,command,directory,current) || !current()))return;
         let key:string|undefined;
@@ -263,20 +303,53 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
         if(!current())return;
         if(!key)return ctx.ui.notify('Check the OmniRoute API key for this session.','error');
         if(command.action==='poll' && !safeReference(command.id,key,''))return ctx.ui.notify('Invalid Fal job ID.','error');
+        let submission:Submission|undefined;
+        if(command.action==='queue' && command.connection){
+          const {id:endpoint,connection,prompt}=command;
+          const idempotencyKey=recovery?.ticket.idempotencyKey??`omp-${randomUUID()}`;
+          // Bind this action, not all identical prompts. Never retain a prompt, session ID or credential.
+          const binding=createHmac('sha256',key).update(JSON.stringify([idempotencyKey,baseUrl,session,wireId,cwd,connection,endpoint,prompt])).digest();
+          if(!session || connection.includes(key) || endpoint.includes(key) ||
+            recovery && !timingSafeEqual(binding,recovery.ticket.binding))return ctx.ui.notify(unavailable,'warning');
+          submission=recovery?{idempotencyKey,previousId:recovery.ticket.requestId}:{idempotencyKey,offer(requestId){
+            const handle=`vr:${randomUUID()}`;
+            if(receipts.size>=16)receipts.delete(receipts.keys().next().value!);
+            receipts.set(handle,{endpoint,connection,idempotencyKey,binding,requestId,expires:Date.now()+600_000,busy:false});
+            return ` After checking with the operator, you have 10 minutes to use /omniroute-video recover ${handle} <same-prompt>. This may submit and charge again.`;
+          }};
+        }
         if(paid){
-          if(await ctx.ui.confirm('Submit a potentially billable video request?',limits)!==true || !current())return;
+          const warning=recovery?'This is not a lookup. The gateway may submit a new job and charge again if the key is ignored or the reservation expired. ':
+            submission?'Confirm the operator supports queue Idempotency-Key and the specified Fal connection. Recovery may charge again. ':'';
+          if(await ctx.ui.confirm(recovery?'Attempt potentially billable queue recovery?':'Submit a potentially billable video request?',warning+limits)!==true || !current())return;
+          if(submission){
+            let confirmed:string|undefined;
+            try {confirmed=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wireId));}
+            catch { /* A failed recheck cannot authorize a paid request. */ }
+            if(!current())return;
+            if(confirmed!==key || recovery && (Date.now()>=recovery.ticket.expires || receipts.get(recovery.handle)!==recovery.ticket)){
+              return ctx.ui.notify(unavailable,'warning');
+            }
+            // A lookup miss can submit a new job. Consume before dispatch, even if the response is lost.
+            if(recovery)receipts.delete(recovery.handle);
+          }
           approved=true;
           outstanding++;
         }
         if(command.action==='generate' && (!await readyForOutput(ctx,command,directory,current) || !current()))return;
-        const notice=await runVideo(command,config,key,fetchImpl,directory,current);
+        const notice=await runVideo(command,config,key,fetchImpl,directory,current,submission);
         if(notice && (paid || current())){
+          if(recovery){
+            notice[0]=`Recovery may have submitted a new paid job. ${notice[0]}`;
+            if(notice[1]==='info')notice[1]='warning';
+          }
           // If the TUI cannot display the receipt, let OMP report the same
           // sanitized message, never a raw UI error or a generic retry hint.
           try {ctx.ui.notify(...notice);}
           catch {throw new Error(notice[0]);}
         }
       } finally {
+        if(recovery)recovery.ticket.busy=false;
         if(approved)outstanding--;
         if(reservation)outputs.delete(reservation);
       }

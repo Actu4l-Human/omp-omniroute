@@ -101,7 +101,7 @@ All three are **off by default**. Set only the environment variables you need be
 | --- | --- |
 | `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays; OMP splits batches above 400 questions). Review fallback judges before sharing inputs. |
 | `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. After a 429, session-bound searches skip that model for five minutes. Only explicit calls without a session ID bypass the local cooldown. |
-| `OMNIROUTE_VIDEO=true` | Run `/omniroute-video` for limits **before paying**. `generate` and Fal `queue` require confirmation in the interactive OMP TUI, not RPC, ACP, print or JSON mode. Keep any receipt. A timeout or missing file does not mean there was no charge. |
+| `OMNIROUTE_VIDEO=true` | Run `/omniroute-video` for limits **before paying**. Generation, Fal submission and optional [queue receipt recovery](docs/configuration.md#queue-receipt-recovery) require confirmation in the interactive OMP TUI. Recovery can submit a new paid job. Keep any receipt. |
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Chat controls do not cover these operations. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
@@ -140,7 +140,7 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 
 - Expose the API to the OMP machine, not just a container-internal hostname. Forward Bearer `Authorization` and streaming SSE without redirecting to dashboard login.
 - Forward `/v1/*` for catalog, health, and supported inference routes. With a proxy prefix, preserve that prefix consistently.
-- For images, prefer inline `b64_json` from a trusted gateway. Before allowing [URL-based image downloads](docs/configuration.md#other-specialty-models), restrict the OMP host's outbound destinations and response sizes. Otherwise require inline results or disable image routes on the key.
+- For images, require inline `data[].b64_json` from a trusted gateway. The [image hook](docs/configuration.md#other-specialty-models) rejects redirects and URL-only results, even from the gateway itself. A rejected result may still be billable.
 - Optional self-service reports use `/v1/me/*`. Legacy usage is a **sibling route**: `/api/usage/om-usage?format=json`. Forward it separately from `/v1/*`, under the same prefix if configured. The extension does not change proxy rules or server permissions.
 - For video downloads, also forward authenticated **`GET /api/v1/media/<id>`** and, when the gateway supplies a Fal artifact, **`GET /api/v1/fal/jobs/<job-id>?artifact=<artifact-id>`**. Preserve the query string. The corresponding `/v1/media/…` and `/v1/fal/jobs/…` forms are also supported. Fal polling uses `?result=true`, not `?artifact=…`.
 - Keep the proxy prefix **once** on result routes: for `https://gateway.example/proxy/v1`, forward `/proxy/api/v1/media/…` and `/proxy/api/v1/fal/jobs/…` as well as `/proxy/v1/*`. Serve video directly with HTTP 200 and the matching `video/mp4` or `video/webm` content type. The command does not follow redirects or signed third-party URLs. A Fal job can succeed upstream yet return only an external URL and no downloadable local file.

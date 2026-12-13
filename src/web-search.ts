@@ -69,9 +69,9 @@ type SearchParams=Parameters<NonNullable<ProviderConfig['webSearch']>>[0];
 type SearchBody={query:string;max_results:number;time_range:SearchParams['recency']};
 type HostedRetry={fingerprint:string;expires:number};
 
-// OMP deduplicates selectors before expanding web/hosted. Its direct chain shares
-// one parsedQuery. webSearchOnMain copies that record and always adds a fetch
-// field, but preserves the signal. No tool-call ID crosses the provider boundary.
+// Stock OMP deduplicates selectors before expanding web/hosted. Its direct
+// chain shares one parsedQuery; webSearchOnMain copies that record and adds
+// a fetch field, but preserves the signal.
 function hostedRetryGuard(){
   const direct=new WeakMap<NonNullable<SearchParams['parsedQuery']>,Set<string>>();
   const pending=new WeakMap<AbortSignal,HostedRetry[]>();
@@ -89,6 +89,8 @@ function hostedRetryGuard(){
         else direct.set(parsedQuery,new Set([route]));
       };
     }
+    // An invocation-aware host deduplicates the expanded routes itself.
+    if('invocationId' in params && typeof params.invocationId==='string' && params.invocationId)return;
     // RPC can share a signal across identical independent calls. Only correlate
     // an explicit failure with an automatic fallback, never another explicit call.
     if(!signal || (!explicit && !pending.has(signal)))return;

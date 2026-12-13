@@ -1,6 +1,6 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import {PROVIDER,type OmniRouteModel} from './catalog.ts';
-import type {NativeHook,Session} from './session-routing.ts';
+import type {ImageHook,NativeHook,Session} from './session-routing.ts';
 
 // OMP can load multiple copies of the extension against one SDK dispatcher.
 // Share weak provenance indexes, not a "current" session or its credentials.
@@ -38,6 +38,7 @@ export interface CliHook {
   table:object;
   alias:string;
   stream:NativeHook;
+  generateImage:ImageHook;
   registered:()=>boolean;
   rules:Readonly<Record<string,unknown>>;
 }
@@ -52,15 +53,17 @@ export class CliOwner {
   readonly live:()=>boolean;
   readonly hook?:CliHook;
   hasNative=false;
+  hasImages=false;
   constructor(session:Session,baseUrl:string,live:()=>boolean,cached?:readonly Model[],hook?:CliHook) {
     this.session=session;
     this.baseUrl=baseUrl;
     this.live=live;
     this.hook=hook;
     if(cached)for(const model of cached) {
-      if(model.provider!==PROVIDER || (model.kind??'chat')!=='chat')continue;
+      if(model.provider!==PROVIDER || (model.kind??'chat')!=='chat' && model.kind!=='image')continue;
       this.#cached.set(model.id,model.api);
-      if(model.api!=='omniroute-chat')this.hasNative=true;
+      if(model.kind==='image')this.hasImages=true;
+      else if(model.api!=='omniroute-chat')this.hasNative=true;
     }
     // Draining this factory can clear a live registry's alias for the same
     // source path. Remember overlapping cache hits before that evidence is lost.
@@ -96,11 +99,12 @@ export class CliOwner {
   }
   remember(models:readonly OmniRouteModel[]):void {
     this.#current.clear();
-    for(const model of models)if(model.kind==='chat' && model.api) {
+    for(const model of models)if((model.kind==='chat' || model.kind==='image') && model.api) {
       inputs.set(model.input,this.#ref);
       this.#current.set(model.id,model.api);
       // A retained row can still be waiting for a provider slot after refresh.
-      if(model.api!=='omniroute-chat')this.hasNative=true;
+      if(model.kind==='image')this.hasImages=true;
+      else if(model.api!=='omniroute-chat')this.hasNative=true;
     }
   }
   matches(model:Model):boolean {
@@ -113,18 +117,18 @@ export class CliOwner {
 }
 
 // null is conflicting or retired evidence, never permission to try a mirror.
-export function cliSession(model:Model,mayMirror:boolean):Session|null|undefined {
-  if(model.provider!==PROVIDER || (model.kind??'chat')!=='chat')return;
+export function cliOwner(model:Model,mayMirror:boolean):CliOwner|null|undefined {
+  if(model.provider!==PROVIDER || (model.kind??'chat')!=='chat' && model.kind!=='image')return;
   const key=inputs.get(model.input);
   if(key) {
     const owner=key.deref();
-    return owner && owners.has(key) && owner.matches(model) && owner.live()?owner.session:null;
+    return owner && owners.has(key) && owner.matches(model) && owner.live()?owner:null;
   }
-  let match:Session|undefined;
+  let match:CliOwner|undefined;
   for(const owner of cliOwners()) {
     if(!owner.matches(model) || !owner.live())continue;
     if(mayMirror || match || owner.ambiguous(model))return null;
-    match=owner.session;
+    match=owner;
   }
   return match;
 }

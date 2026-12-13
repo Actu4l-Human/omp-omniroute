@@ -16,6 +16,7 @@ import {type RpcFrame,RpcLink} from '@oh-my-pi/pi-coding-agent/thread/rpc';
 import {authService} from '@oh-my-pi/pi-coding-agent/thread/services/auth';
 import {settingsThreadService} from '@oh-my-pi/pi-coding-agent/thread/services/settings';
 import {runSearchQuery} from '@oh-my-pi/pi-coding-agent/web/search';
+import {parseSearchQuery} from '@oh-my-pi/pi-coding-agent/web/search/query';
 import type {SearchResultDetails} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {readConfig} from '../src/catalog.ts';
@@ -561,6 +562,17 @@ test('a mirrored automatic search respects a 429 across worker RPC without block
 
 test('a session-bound worker tool respects a configured web role’s 429 without blocking another model',
   ()=>mirroredSearch(true),15000);
+
+test('independent worker searches with host invocation IDs do not suppress each other',async()=>{
+  const search=registry.getProviderWebSearch('omniroute')!;
+  const query='unavailable',signal=AbortSignal.timeout(3000);
+  for(const [invocationId,explicit] of [['explicit',true],['automatic',false]] as const){
+    const params={...context(),model:chat,query,systemPrompt:'',parsedQuery:parseSearchQuery(query),
+      fetch:undefined,signal,explicit,invocationId};
+    await expect(search(params)).rejects.toThrow(/503/);
+  }
+  expect(requests.map(r=>r.body)).toEqual([{query,max_results:5},{query,max_results:5}]);
+});
 
 test('a cancelled search or invalid query never submits a gateway request',async()=>{
   const before=requests.length;

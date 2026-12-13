@@ -33,7 +33,7 @@ export function classifyGatewayError(error: unknown): GatewayFailure | undefined
 }
 const MAX_JSON_DEPTH=64;
 const MAX_JSON_BYTES=5*1024*1024;
-const MAX_MEDIA_BYTES=64*1024*1024;
+export const MAX_MEDIA_BYTES=64*1024*1024;
 function jsonDepthExceeded(root:unknown):boolean {
   const stack:[unknown,number][]=[[root,1]];
   while(stack.length){
@@ -81,9 +81,13 @@ export async function getGatewayJson(config:Config, endpoint:GatewayEndpoint, ke
 
 /** Dispatch one request. Never retry a submission that may already have incurred a charge. */
 export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:string,fetchImpl:typeof fetch,
-  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string}):Promise<{payload:unknown;headers:Headers;falRequestId?:string}> {
+  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string;idempotencyKey?:string}):Promise<{payload:unknown;headers:Headers;falRequestId?:string}> {
   const {base,path}=gatewayBase(config);
-  const {jobId,signal,timeoutMs=config.timeoutMs,body}=options;
+  const {jobId,signal,timeoutMs=config.timeoutMs,body,idempotencyKey}=options;
+  if(idempotencyKey!==undefined && (endpoint!=='falSubmit' || asRecord(body)?.transport!=='queue' ||
+    !/^omp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(idempotencyKey))){
+    throw new GatewayError('Invalid Fal queue reservation','config');
+  }
   if(endpoint==='search')base.pathname=path+'/search';
   else if(endpoint==='video')base.pathname=path+'/videos/generations';
   else if(endpoint==='falSubmit')base.pathname=path+'/fal/run';
@@ -93,7 +97,7 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
     base.search='?result=true';
   }else throw new GatewayError('Unsupported OmniRoute endpoint','config');
   return sendGatewayJson(base.toString(),key,fetchImpl,{
-    method:endpoint==='falStatus'?'GET':'POST',body,signal,timeoutMs,falSubmit:endpoint==='falSubmit',
+    method:endpoint==='falStatus'?'GET':'POST',body,signal,timeoutMs,falSubmit:endpoint==='falSubmit',idempotencyKey,
     maxBytes:endpoint==='search'?MAX_JSON_BYTES:MAX_MEDIA_BYTES,
   });
 }
@@ -112,7 +116,7 @@ function encodeBody(value:unknown,maxBytes:number):string {
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'POST';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean}){
+  options:{method:'GET'|'POST';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   const credential=validCredential(key);
   if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
@@ -121,6 +125,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   if(!Number.isFinite(timeoutMs) || timeoutMs<=0 || timeoutMs>2147483647)throw new GatewayError('Invalid OmniRoute timeout','config');
   const expiresAt=budget?.expiresAt??performance.now()+timeoutMs;
   const headers:Record<string,string>={Authorization:`Bearer ${credential}`,Accept:'application/json'};
+  if(options.idempotencyKey)headers['Idempotency-Key']=options.idempotencyKey;
   const body=method==='POST'?encodeBody(options.body,maxBytes):undefined;
   if(body!==undefined){
     headers['Content-Type']='application/json';
@@ -145,6 +150,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     if(options.falSubmit && body){
       falStatus=response.status;
       falRequestId=localFalId(response.headers.get('X-Request-ID'),credential,body);
+      if(falRequestId===options.idempotencyKey?.slice(4))falRequestId=undefined;
     }
     const cancel=()=>{void response.body?.cancel().catch(()=>{});};
     if(!response.ok){
@@ -183,7 +189,8 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   catch(error){
     // HTTP 400 can result from malformed upstream JSON after dispatch. A
     // missing response or an unreadable success body is also inconclusive.
-    if(options.falSubmit && (falStatus===undefined || (falStatus>=200 && falStatus<300) || falStatus===400 || falStatus>=500)){
+    if(options.falSubmit && (falStatus===undefined || (falStatus>=200 && falStatus<300) || falStatus===400 ||
+      falStatus===408 && options.idempotencyKey || falStatus>=500)){
       throw new FalSubmissionError(error instanceof GatewayError?error.code:'network',falStatus,falRequestId);
     }
     throw error;

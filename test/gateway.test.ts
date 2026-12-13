@@ -83,6 +83,22 @@ test('paid requests send JSON once to the configured gateway; fal polling only r
   assert.equal(request.headers.get('authorization'),'Bearer fixture-key');
  }
 });
+test('idempotency is restricted to explicit Fal queue requests and never sent to other routes',async()=>{
+ const body={endpoint_id:'fixture/video',transport:'queue',connection_id:'fixture',input:{prompt:'sample'}};
+ const idempotencyKey='omp-5da65bda-d5a8-434a-a941-772c852c341d';
+ const sent:Request[]=[];
+ const send:typeof fetch=async(url,init)=>{sent.push(new Request(url,init));return Response.json({});};
+ await requestGateway(local,'falSubmit','fixture-key',send,{body,idempotencyKey});
+ for(const endpoint of ['search','video','falStatus'] as const){
+  await assert.rejects(requestGateway(local,endpoint,'fixture-key',send,{body,idempotencyKey,jobId:'job'}),{code:'config'});
+ }
+ await assert.rejects(requestGateway(local,'falSubmit','fixture-key',send,{body:{...body,transport:'direct'},idempotencyKey}),{code:'config'});
+ await assert.rejects(requestGateway(local,'falSubmit','fixture-key',send,{body,idempotencyKey:'bad\nvalue'}),{code:'config'});
+ assert.equal(sent.length,1);
+ assert.equal(sent[0].headers.get('Idempotency-Key'),idempotencyKey);
+ assert.equal(sent[0].redirect,'error');
+ assert.deepEqual(await sent[0].json(),body);
+});
 test('usage rejects C0 and DEL in bearer credentials before dispatch',async()=>{
  let sent=false;
  const send:typeof fetch=async()=>{sent=true;return Response.json({});};

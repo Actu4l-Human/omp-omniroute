@@ -54,6 +54,7 @@ const codexId='cx/gpt-6.1-sol';
 const codexRequests:{model:unknown;tier:unknown;tag:string|null}[]=[];
 const fixturePath=join(root,'tool-fixture.txt');const marker='OMNIROUTE_TOOL_FIXTURE_7b42';
 const searchQuery='loopback catalog fixture';const searchMarker='OMNIROUTE_SEARCH_FIXTURE_9a37';
+const inlineImage='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 let toolScenario:{name:'read'|'web_search';requests:number;followUp:boolean;failure?:unknown}|undefined;
 // Native-protocol rows: Responses is selected by api_format:'responses' or supported_endpoints without 'chat';
 // Messages only for verified Claude ownership. IDs are preserved verbatim on the wire, prefix included.
@@ -98,6 +99,7 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)
   const path=pathname.slice(gatewayPrefix.length);
   if(request.headers.get('authorization')!=='Bearer fixture-key'){
     if(toolScenario)toolScenario.failure=new Error('Missing fixture bearer');
+    if(path.startsWith('/images/'))nativeFailure=new Error('Missing image fixture bearer');
     return new Response('Unauthorized',{status:401});
   }
   if(pathname==='/audio/v1/models' && request.method==='GET' && !request.headers.has('x-api-key')){
@@ -116,6 +118,15 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)
     const body=record(await request.json());
     if(body.query!==searchQuery)return new Response('Unexpected search query',{status:400});
     return Response.json({provider:'brave-search',results:[{title:searchMarker,url:'https://example.test/result',snippet:'Fixture snippet'}],usage:{queries_used:1}});
+  }
+  if((path==='/images/generations' || path==='/images/edits') && request.method==='POST'){
+    const body=record(await request.json());
+    if(body.model!=='fixture-image' || body.prompt!=='a cube' || (path==='/images/edits' && !Array.isArray(body.images))){
+      nativeFailure=new Error('Invalid image request');
+      return new Response(null,{status:400});
+    }
+    if(path==='/images/generations')return Response.json({data:[{b64_json:inlineImage}]});
+    return Response.json({data:[{url:new URL('/unapproved-image',request.url).href}]});
   }
   if(path==='/models' && failModels){
     failedDiscoveries++;
@@ -374,6 +385,23 @@ try {
   console.log('Automatic directory discovery in a fresh profile:',JSON.stringify(discovered));
   await checkWarmChat(cliEnv,version,'openai-completions');
   console.log('[R34] CLI sessionless native cache hit: one private chat, no rediscovery or cache changes');
+  // The image hook must also run before session_start, with only cached rows.
+  for(const action of ['generations','edits']){
+    const path=`/v1/images/${action}`,before=calls.length;
+    const body={model:'omniroute/fixture-image',prompt:'a cube',...(action==='edits'?{image:inlineImage}:{})};
+    const output=await run(['auth-gateway','stdio'],false,{},undefined,{id:action,path,body});
+    const reply=output.trim().split(/\r?\n/).map(line=>record(JSON.parse(line))).find(line=>line.id===action);
+    assert.ok(reply,output);
+    assert.deepEqual(calls.slice(before),[path],'One authenticated image POST, no discovery or result download');
+    if(action==='generations'){
+      assert.equal(reply.status,200,output);
+      assert.equal(records(record(reply.body).data)[0].b64_json,inlineImage);
+    }else{
+      assert.ok(Number(reply.status)>=400,output);
+      assert.doesNotMatch(output,/unapproved-image/);
+    }
+  }
+  console.log('CLI cached images: accepted inline generation, refused a URL-only edit without a second request');
   const judgeArgs=['models','find','omniroute','--kind','judge','--json'];
   assert.deepEqual(record(JSON.parse(await run(judgeArgs,false))).models,[],'Judgment providers must be opt-in');
   const beforeUsage=calls.length;

@@ -255,6 +255,98 @@ for(const id of ['fixture-image','untyped-image','type-image','api-image']){
     expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
   });
 }
+test('image edits preserve native input encoding, 404 fallback, credential refresh and inline usage',async()=>{
+  const target=model('fixture-image');
+  const calls:{path:string;auth:string|null;body:unknown}[]=[];
+  const result=await generateImage(target,{prompt:'edit',inputImages:[{data:pngBase64,mimeType:'image/png'}]},{
+    signal:AbortSignal.timeout(3000),apiKey:({error})=>error?'refreshed':'initial',
+    fetch:async(input,init)=>{
+      const request=new Request(input,init);
+      expect(request.method).toBe('POST');
+      expect(request.redirect).toBe('error');
+      calls.push({path:request.url,auth:request.headers.get('authorization'),body:await request.json()});
+      if(calls.length===1)return new Response('private challenge',{status:401});
+      if(calls.length===2)return new Response('private error',{status:404});
+      return Response.json({data:[{b64_json:pngBase64,url:'https://unapproved.invalid/ignored'}],usage:{input_tokens:7,output_tokens:3,cost:0.03}});
+    },
+  });
+  expect(calls.map(({path,auth})=>[path,auth])).toEqual([
+    [`${target.baseUrl}/images/edits`,'Bearer initial'],
+    [`${target.baseUrl}/images/edits`,'Bearer refreshed'],
+    [`${target.baseUrl}/images/generations`,'Bearer initial'],
+  ]);
+  for(const call of calls)expect(call.body).toMatchObject({model:target.id,prompt:'edit',response_format:'b64_json',
+    images:[{image_url:`data:image/png;base64,${pngBase64}`}]});
+  expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
+  expect(result.usage).toMatchObject({input:7,output:3,cost:{total:0.03}});
+},5000);
+
+test('image URL-only replies never reach a secondary destination or expose the selected URL',async()=>{
+  const target=model('fixture-image');
+  for(const url of [`${target.baseUrl}/private-result`,'https://unapproved.invalid/private-result','data:image/png;base64,private-result']){
+    const sent:string[]=[];
+    await assert.rejects(generateImage(target,{prompt:'render'},{apiKey:'fixture-key',fetch:async input=>{
+      sent.push(String(input));
+      return Response.json({data:[{url}]});
+    }}),error=>/inline/i.test(String(error)) && !/private-result|fixture-key|unapproved/.test(String(error)));
+    expect(sent).toEqual([`${target.baseUrl}/images/generations`]);
+  }
+});
+
+test('image redirects, advertised oversize and HTTP errors cancel even a stalled body without reflecting it',async()=>{
+  const target=model('fixture-image');
+  for(const status of [307,503,200]){
+    let cancelled=false;
+    const error=await generateImage(target,{prompt:'render'},{apiKey:'fixture-key',signal:AbortSignal.timeout(2000),fetch:async()=>{
+      const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('private body'));},cancel(){cancelled=true;}});
+      return new Response(body,{status,headers:{location:'https://unapproved.invalid/',...(status===200?{'Content-Length':'67108865'}:{})}});
+    }}).then(()=>assert.fail('unsafe response accepted'),err=>err);
+    expect(cancelled).toBe(true);
+    expect(String(error)).toMatch(status===307?/redirect/i:status===503?/503/:/large|limit/i);
+    expect(String(error)).not.toMatch(/unapproved|private|fixture-key/);
+  }
+},5000);
+
+test('image decoding stops on the first excess chunk even when Content-Length claims one byte',async()=>{
+  const chunk=new Uint8Array(1024*1024);
+  let pulls=0,cancelled=false;
+  const request=generateImage(model('fixture-image'),{prompt:'render'},{apiKey:'fixture-key',signal:AbortSignal.timeout(4000),fetch:async()=>
+    new Response(new ReadableStream({
+      pull(controller){if(++pulls>65)controller.close();else controller.enqueue(chunk);},
+      cancel(){cancelled=true;},
+    },{highWaterMark:0}),{headers:{'Content-Length':'1'}})});
+  await assert.rejects(request,/large|limit/i);
+  expect(pulls).toBe(65);
+  expect(cancelled).toBe(true);
+},5000);
+
+for(const stage of ['before','fetch','body'] as const){
+  test(`image cancellation at ${stage} rejects promptly and cleans up a late or stalled body`,async()=>{
+    const abort=new AbortController();
+    const pending=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),cancelled=Promise.withResolvers<void>();
+    let sends=0;
+    if(stage==='before')abort.abort();
+    const request=generateImage(model('fixture-image'),{prompt:'render'},{apiKey:'fixture-key',signal:abort.signal,fetch:async()=>{
+      sends++;
+      if(stage==='fetch'){pending.resolve();await release.promise;}
+      return new Response(new ReadableStream({pull(){pending.resolve();},cancel(){cancelled.resolve();}},{highWaterMark:0}));
+    }});
+    try{
+      if(stage!=='before'){await pending.promise;abort.abort();}
+      await assert.rejects(request,{name:'AbortError'});
+    }finally{release.resolve();}
+    if(stage!=='before')await cancelled.promise;
+    expect(sends).toBe(stage==='before'?0:1);
+  },3000);
+}
+
+test('an image credential resolver failure cannot expose provider details',async()=>{
+  await assert.rejects(generateImage(model('fixture-image'),{prompt:'render'},{
+    apiKey:()=>{throw new Error('private resolver credential');},
+    fetch:async()=>assert.fail('credential failed before dispatch'),
+  }),error=>/image/i.test(String(error)) && !/private resolver/.test(String(error)));
+});
+
 for(const id of ['fixture-tts','type-tts','api-tts']){
   test(`${id} posts JSON to /audio/speech and returns the audio bytes`,async()=>{
     const target=model(id);

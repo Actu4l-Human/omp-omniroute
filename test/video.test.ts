@@ -40,13 +40,17 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
   const pi={registerCommand:(name:string,command:Command)=>commands.set(name,command),
     on:(name:string,handler:Function)=>handlers.set(name,handler)} as unknown as ExtensionAPI;
   const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
+  const marks:(string|null)[]=[];
   const notices:{message:string;type?:string}[]=[];
   const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
     modelRegistry:{getApiKeyForProvider:resolve},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
-  registerVideo(pi,{...config,timeoutMs:options.timeoutMs??config.timeoutMs},async(input,init)=>{
+  const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs};
+  registerVideo(pi,settings,async(input,init)=>{
+    const headers=new Headers(init?.headers);
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
-      auth:new Headers(init?.headers).get('authorization')});
+      auth:headers.get('authorization')});
+    marks.push(headers.get('idempotency-key'));
     return serve();
   },options.wireSessionId);
   const run=(args:string,hasUI=true)=>commands.get('omniroute-video')!.handler(args,{...ctx,hasUI});
@@ -77,7 +81,7 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute-video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,requests,notices,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
+  return {ctx,run,requests,marks,notices,settings,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
 
@@ -1055,4 +1059,191 @@ test('invalid receipts, mismatched jobs and upstream errors do not leak secrets 
     assert.notEqual(h.notices[0].type,'info');
     assert.doesNotMatch(JSON.stringify(h.notices),/not-a-local-job|private-prompt|fixture-effective|https:|another-job|saved/i);
   }
+});
+
+const connection='fixture-connection';
+const endpoint='bytedance/seedance-2.5/text-to-video';
+const recoverable=`queue-recoverable ${connection} ${endpoint} ${prompt}`;
+const otherJob='9b4b7a9e-6a2f-4f0e-9c47-2d0d3f5b6a11';
+const handlePattern=/\bvr:[0-9a-f-]{36}\b/;
+const hit=()=>Response.json({id:job,status:'IN_QUEUE'},accepted);
+const lost=()=>new Response(privateDetail,{status:502,headers:{'X-Request-ID':job}});
+const recoveryCommand=(message:string)=>{
+  const handle=handlePattern.exec(message)?.[0];
+  assert.ok(handle,'a lost recoverable receipt should offer a local reference');
+  return `recover ${handle} ${prompt}`;
+};
+
+test('plain queue, generation and polling never carry a reservation key or pinned connection',async t=>{
+  for(const args of [generate,queue,poll]){
+    const h=harness(t,()=>args===generate?Response.json({data:[item]}):Response.json({id:job,status:'IN_QUEUE'}));
+    await h.run(args);
+    assert.deepEqual(h.marks,[null]);
+    const {body}=h.requests[0];
+    assert.ok(body===undefined || typeof body==='object' && body!==null && !('connection_id' in body));
+  }
+});
+
+test('a lost queue receipt can be recovered once with the same binding and fresh consent; polling stays manual',async t=>{
+  const h=harness(t,()=>h.requests.length===1?lost():hit());
+  const dialogs:string[]=[];
+  let agree=false;
+  h.ctx.ui.confirm=async(title,body)=>{dialogs.push(`${title} ${body}`);return agree;};
+  await h.run(recoverable);
+  assert.equal(h.requests.length,0);
+  assertDeliveryLimits(dialogs[0]);
+  assert.match(dialogs[0],/operator/i);
+  assert.match(dialogs[0],/idempotency/i);
+  assert.match(dialogs[0],/connection/i);
+  agree=true;
+  await h.run(recoverable);
+  assert.equal(h.requests.length,1);
+  assert.match(h.notices[0].message,/may have been charged/i);
+  const retry=recoveryCommand(h.notices[0].message);
+  agree=false;
+  await h.run(retry);
+  assert.equal(h.requests.length,1);
+  assert.match(dialogs.at(-1)!,/charge.*again|second charge/i);
+  agree=true;
+  await h.run(retry);
+  assert.equal(dialogs.length,4);
+  assert.deepEqual(h.requests,Array(2).fill({url:`${root}/v1/fal/run`,method:'POST',auth:`Bearer ${key}`,
+    body:{endpoint_id:endpoint,connection_id:connection,transport:'queue',input:{prompt}}}));
+  assert.match(h.marks[0]!,/^omp-[0-9a-f-]{36}$/);
+  assert.equal(h.marks[0],h.marks[1]);
+  assert.ok(h.notices.at(-1)!.message.includes(`/omniroute-video poll ${job} `));
+  await h.run(retry);
+  assert.equal(h.requests.length,2);
+  await h.run(poll);
+  assert.equal(h.requests[2].method,'GET');
+  assert.equal(h.marks[2],null);
+  const output=JSON.stringify([...h.notices,...dialogs]);
+  assert.doesNotMatch(output,/fixture-effective|private-prompt|private-error|upstream-id/);
+  assert.ok(!output.includes(h.marks[0]!));
+  assert.deepEqual(h.files(),[]);
+});
+
+test('a reservation miss or ignored key can dispatch again; a mismatched reference is not a poll instruction',async t=>{
+  for(const original of [lost,()=>{throw new Error(privateDetail);}]){
+    const h=harness(t,()=>h.requests.length===1?original():Response.json({id:otherJob,status:'IN_QUEUE'},
+      {status:202,headers:{'X-Request-ID':otherJob}}));
+    await h.run(recoverable);
+    await h.run(recoveryCommand(h.notices[0].message));
+    assert.equal(h.requests.length,2);
+    const notice=h.notices.at(-1)!;
+    assert.equal(notice.type,'warning');
+    assert.ok(notice.message.includes(otherJob));
+    assert.match(notice.message,/new.*job|charged again/i);
+    if(original===lost){
+      assert.ok(notice.message.includes(job));
+      assert.doesNotMatch(notice.message,/omniroute-video poll/);
+    }
+    assert.doesNotMatch(notice.message,handlePattern);
+  }
+});
+
+test('known receipts, conflicting IDs and refused or unsupported connections never authorize a replay',async t=>{
+  for(const serve of [hit,()=>Response.json({id:otherJob,status:'IN_QUEUE'},accepted),
+    ()=>Response.json({id:job,status:'SUBMISSION_UNKNOWN'},accepted),
+    ...[401,403,404,422,429].map(status=>()=>new Response(privateDetail,{status}))]){
+    const h=harness(t,serve);
+    await h.run(recoverable);
+    assert.equal(h.requests.length,1);
+    assert.doesNotMatch(h.notices[0].message,handlePattern);
+    if(serve===hit)assert.ok(h.notices[0].message.includes(`/omniroute-video poll ${job} `));
+    else assert.doesNotMatch(h.notices[0].message,/omniroute-video poll|private-error/);
+  }
+});
+
+test('ambiguous receipt loss allows one confirmed replay, never an automatic or third submission',async t=>{
+  for(const first of [()=>new Response(null,{status:408}),()=>new Response('{',{status:202}),
+    ()=>new Response(null,{status:400,headers:{'X-Request-ID':job}})]){
+    const h=harness(t,()=>h.requests.length===1?first():new Response(privateDetail,{status:400,headers:{'X-Request-ID':otherJob}}));
+    await h.run(recoverable);
+    const retry=recoveryCommand(h.notices[0].message);
+    assert.equal(h.requests.length,1);
+    await h.run(retry);
+    assert.match(h.notices[1].message,/unknown/i);
+    assert.doesNotMatch(h.notices[1].message,/vr:|omniroute-video poll|private-error/);
+    await h.run(retry);
+    assert.equal(h.requests.length,2);
+  }
+});
+
+test('a reflected idempotency key cannot become a receipt or be disclosed after a failed recovery',async t=>{
+  const h=harness(t,()=>{
+    const mark=h.marks.at(-1)!;
+    return Response.json({id:mark.slice(4),status:'IN_QUEUE'},{status:202,headers:{'X-Request-ID':mark}});
+  });
+  await h.run(recoverable);
+  const retry=recoveryCommand(h.notices[0].message);
+  await h.run(retry);
+  await h.run(retry);
+  assert.equal(h.requests.length,2);
+  assert.doesNotMatch(JSON.stringify(h.notices),/omp-|omniroute-video poll/);
+  assert.ok(!JSON.stringify(h.notices).includes(h.marks[0]!.slice(4)));
+  assert.doesNotMatch(h.notices[1].message,handlePattern);
+});
+
+test('recovery is unavailable to headless clients and other registrations, credentials, sessions, roots or inputs',async t=>{
+  let activeKey=key,wire='pin';
+  const h=harness(t,lost,async()=>activeKey,{wireSessionId:()=>wire});
+  await h.run(recoverable);
+  const retry=recoveryCommand(h.notices[0].message);
+  const other=harness(t,lost);
+  await other.run(retry);
+  assert.equal(other.requests.length,0);
+  h.ctx.ui.confirm=async()=>assert.fail('invalid recovery reached confirmation');
+  for(const mode of ['rpc','json','print'] as const){
+    h.ctx.mode=mode;
+    await h.run(recoverable);await h.run(retry);
+    assert.match(h.notices.at(-1)!.message,/TUI/);
+  }
+  h.ctx.mode='tui';
+  await h.run(retry,false);
+  await h.run(retry+' changed');
+  await h.run(`poll ${retry.split(' ')[1]} clip.mp4`);
+  activeKey='another-key';await h.run(retry);activeKey=key;
+  wire='other';await h.run(retry);wire='pin';
+  const before=h.settings.baseUrl;
+  h.settings.baseUrl='https://other.invalid/v1';await h.run(retry);h.settings.baseUrl=before;
+  h.ctx.sessionManager.getSessionId=()=>'other-session';await h.run(retry);
+  assert.equal(h.requests.length,1);
+});
+
+test('expiry and credential rotation while a recovery confirmation is open prevent dispatch',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:1000});
+  for(const change of ['expire','rotate','switch']){
+    let activeKey=key;
+    const h=harness(t,lost,async()=>activeKey);
+    await h.run(recoverable);
+    let confirmations=0;
+    h.ctx.ui.confirm=async()=>{
+      confirmations++;
+      if(change==='expire')t.mock.timers.tick(600_000);
+      if(change==='rotate')activeKey='new-key';
+      if(change==='switch')await h.transitionBlocked(transitions[0]);
+      return true;
+    };
+    await h.run(recoveryCommand(h.notices[0].message));
+    assert.equal(confirmations,1);
+    assert.equal(h.requests.length,1);
+  }
+});
+
+test('independent submissions get distinct keys and a bounded reference can be claimed only once',{timeout:3000},async t=>{
+  const h=harness(t,lost);
+  for(let i=0;i<17;i++)await h.run(recoverable);
+  assert.equal(new Set(h.marks).size,17);
+  const first=recoveryCommand(h.notices[0].message),last=recoveryCommand(h.notices[16].message);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<boolean>();
+  h.ctx.ui.confirm=async()=>assert.fail('an evicted reference reached confirmation');
+  await h.run(first);
+  h.ctx.ui.confirm=async()=>{entered.resolve();return release.promise;};
+  const pending=h.run(last);
+  await Promise.race([entered.promise,pending.then(()=>assert.fail('confirmation expected'))]);
+  h.ctx.ui.confirm=async()=>assert.fail('a concurrent recovery reached confirmation');
+  try{await h.run(last);}finally{release.resolve(true);await pending;}
+  assert.equal(h.requests.length,18);
+  assert.equal(h.marks[17],h.marks[16]);
 });

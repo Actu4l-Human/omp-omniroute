@@ -6,7 +6,7 @@ import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
 import type { Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {AuthStorage} from '@oh-my-pi/pi-ai';
+import {AuthStorage,generateImage} from '@oh-my-pi/pi-ai';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Agent} from '@oh-my-pi/pi-agent-core';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
@@ -746,6 +746,107 @@ test('sessionless CLI discovery protects native requests and applies reported co
     expectPrivate(await nativeRequest(registry,'cli-cached'));
   });
 },10000);
+
+const imageRow={id:'fixture-render',type:'image'};
+const imageDiscovery=async()=>Response.json({data:[imageRow]});
+const imageRequest={prompt:'a square'};
+const imageResult='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+async function checkImageDispatch(target:Model,baseUrl:string){
+  const calls:{url:string;method?:string;redirect?:string;auth:string|null}[]=[];
+  let inline=true;
+  const send=()=>generateImage(target,imageRequest,{apiKey:'fixture-image-key',signal:AbortSignal.timeout(2000),
+    fetch:async(input,init)=>{
+      calls.push({url:String(input),method:init?.method,redirect:init?.redirect,auth:new Headers(init?.headers).get('authorization')});
+      return Response.json({data:[inline?{b64_json:imageResult}:{url:`${baseUrl}/private-result`}]});
+    }});
+  expect((await send()).images[0]?.data).toBe(imageResult);
+  inline=false;
+  await expect(send()).rejects.toThrow();
+  const post={url:`${baseUrl}/images/generations`,method:'POST',redirect:'error',auth:'Bearer fixture-image-key'};
+  expect(calls).toEqual([post,post]);
+}
+
+test('image hooks bind each registry to its own gateway and survive removal of the newer source',async()=>{
+  await withNativeRegistry(async(first,bindFirst)=>{
+    const a='http://127.0.0.1:20128/a/v1',b='http://127.0.0.1:20128/b/v1';
+    const original=await bindFirst('image-first',{OMNIROUTE_BASE_URL:a},imageDiscovery);
+    const retained=first.find('omniroute',imageRow.id)!;
+    await withNativeRegistry(async(second,bindSecond)=>{
+      const other=await bindSecond('image-second',{OMNIROUTE_BASE_URL:b},imageDiscovery);
+      const neighbor=second.find('omniroute',imageRow.id)!;
+      await checkImageDispatch({...retained},a);
+      await checkImageDispatch(neighbor,b);
+      let resolved=0;
+      const send=(model:Model)=>generateImage(model,imageRequest,{apiKey:()=>{resolved++;return 'fixture-key';},
+        fetch:async()=>Response.json({data:[{b64_json:imageResult}]})});
+      await expect(send({...retained,baseUrl:b})).rejects.toThrow();
+      second.clearSourceRegistrations(other.sourceId);
+      await checkImageDispatch(retained,a);
+      await expect(send(neighbor)).rejects.toThrow();
+      expect(resolved).toBe(0);
+    },undefined,'live',separateExtension);
+    const captured=getProviderHooks('omniroute')!.generateImage!;
+    first.clearSourceRegistrations(original.sourceId);
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+    let posts=0;
+    await expect(captured(retained,imageRequest,{apiKey:'fixture-key',fetch:async()=>{
+      posts++;return Response.json({data:[]});
+    }})).rejects.toThrow();
+    expect(posts).toBe(0);
+  });
+},15000);
+
+test('an ambiguous same-source CLI removal cannot expose the native URL downloader',async()=>{
+  await withNativeRegistry(async(first,bindFirst,_root,openRegistry)=>{
+    const owner=await bindFirst(undefined,{},imageDiscovery);
+    await first.refreshRuntimeProviders('online');
+    const target=first.find('omniroute',imageRow.id)!;
+    const next=openRegistry();
+    const neighbor=await next.bind();
+    expect(neighbor.sourceId).toBe(owner.sourceId);
+    next.registry.clearSourceRegistrations(neighbor.sourceId);
+    const calls:string[]=[];
+    await expect(generateImage(target,imageRequest,{apiKey:'fixture-key',fetch:async input=>{
+      calls.push(String(input));
+      return Response.json({data:[{url:'https://unapproved.invalid/result'}]});
+    }})).rejects.toThrow();
+    // Ambiguous ownership can refuse before the POST, never after a download.
+    expect(calls.filter(url=>url!==`${target.baseUrl}/images/generations`)).toEqual([]);
+    expect(calls.length).toBeLessThanOrEqual(1);
+    first.clearSourceRegistrations(owner.sourceId);
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+  },undefined,'once');
+},10000);
+
+for(const scoped of [false,true]){
+  test(`a warm image stays guarded without rediscovery after another CLI clears its hooks (legacy chat=${scoped})`,async()=>{
+    const baseUrl='http://127.0.0.1:20128/v1';
+    await withNativeRegistry(async(first,bindFirst)=>{
+      let discoveries=0;
+      const owner=await bindFirst(undefined,{},async()=>{discoveries++;return new Response(null,{status:503});});
+      await first.refreshRuntimeProviders('offline');
+      const cached=first.find('omniroute',imageRow.id)!;
+      if(scoped)expect(first.find('omniroute',chatRow.id)?.api).toBe('omniroute-chat');
+      await checkImageDispatch(cached,baseUrl);
+      await withNativeRegistry(async(second,bindSecond)=>{
+        const neighbor=await bindSecond();
+        await second.refreshRuntimeProviders('online');
+        second.clearSourceRegistrations(neighbor.sourceId);
+        await checkImageDispatch(cached,baseUrl);
+      },undefined,'once');
+      if(scoped)expect(getProviderHooks('omniroute')?.stream).toBeUndefined();
+      expect(discoveries).toBe(0);
+      first.clearSourceRegistrations(owner.sourceId);
+      expect(getProviderHooks('omniroute')).toBeUndefined();
+    },async(previous,sourceId)=>{
+      const config=readConfig({OMNIROUTE_BASE_URL:baseUrl});
+      previous.registerProvider('omniroute',{baseUrl,apiKey:'fixture-key',authHeader:true,
+        api:'omniroute-chat',streamSimple:streamOmniRoute,fetchDynamicModels:async()=>
+          mapCatalog({data:scoped?[chatRow,imageRow]:[imageRow]},config).models},sourceId);
+      await previous.refreshRuntimeProviders('online');
+    },'once');
+  },15000);
+}
 
 // Pin the old provider and row, independent of the upgraded extension's mapping.
 const legacyRow={id:'cx/gpt-6.1-sol',pricing:{input:1,output:2}};
