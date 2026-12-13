@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { readModelCache } from '@oh-my-pi/pi-catalog/model-cache';
 import { DEFAULT_CACHE_TTL_MS } from '@oh-my-pi/pi-catalog/model-manager';
 import { RpcClient } from '@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client';
+import { VERSION as sdkVersion } from '@oh-my-pi/pi-utils';
 import { smokeCliPath, testEnvironment } from './run-bun.ts';
 
 // The SDK launcher also prints omp/<version>. Check the resolved file before even running --version.
@@ -288,10 +290,36 @@ async function run(args:string[], reported:boolean,extraEnv:Record<string,string
   assert.equal(code,0,stderr+'\n'+stdout);return stdout;
 }
 const privateControls={OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'};
-async function checkWarmChat(env:Record<string,string>,api:'openai-completions'|'omniroute-chat'){
-  const cacheArgs=['omniroute',DEFAULT_CACHE_TTL_MS,Date.now,join(env.PI_CODING_AGENT_DIR,'models.db')] as const;
+function readWarmCache(path:string,version:string){
+  if(version===`omp/${sdkVersion}`){
+    const entry=readModelCache('omniroute',DEFAULT_CACHE_TTL_MS,Date.now,path);
+    if(entry||externalCli===undefined)return entry;
+  }
+  // [PR19] A standalone build's app version or rules hash can differ from the SDK's.
+  // Each fresh profile has one writer. Keep its exact payload and matching side row for comparison.
+  const db=new DatabaseSync(path,{readOnly:true});
+  try{
+    const rows=records(db.prepare(`
+      SELECT m.*, f.updated_at AS refreshed_at, f.authoritative AS refresh_authoritative
+      FROM model_cache m LEFT JOIN model_cache_freshness f
+        ON f.provider_id=m.provider_id AND f.materialization_policy=m.materialization_policy
+        AND f.payload_updated_at=m.updated_at
+      WHERE m.provider_id='omniroute' AND m.materialization_policy GLOB ?
+    `).all(`app-${version.slice(4)}:*`));
+    assert.equal(rows.length,1,`Expected one OmniRoute cache payload written by ${version}`);
+    const [row]=rows;
+    // In schema 15 only compat can be a compact reference; id and api are literal JSON fields.
+    assert.ok(row.version===15&&typeof row.models==='string',`Unsupported ${version} model cache; install the matching OMP SDK`);
+    const age=Date.now()-Number(row.refreshed_at??row.updated_at);
+    return {row:{...row},models:records(JSON.parse(row.models)),payloadIdentity:row.models_hash,
+      fresh:age>=0&&age<=DEFAULT_CACHE_TTL_MS,authoritative:(row.refresh_authoritative??row.authoritative)===1,
+      payloadAuthoritative:row.authoritative===1};
+  }finally{db.close();}
+}
+async function checkWarmChat(env:Record<string,string>,version:string,api:'openai-completions'|'omniroute-chat'){
+  const path=join(env.PI_CODING_AGENT_DIR,'models.db');
   // The SDK can reuse parsed model objects across reads; snapshot the complete entry, including side-row freshness.
-  const snapshot=structuredClone(readModelCache(...cacheArgs));
+  const snapshot=structuredClone(readWarmCache(path,version));
   assert.ok(snapshot?.payloadIdentity,'Expected a materialized host cache payload');
   assert.ok(snapshot.fresh && snapshot.authoritative && snapshot.payloadAuthoritative,'Expected a fresh authoritative discovery');
   assert.equal(snapshot.models.find(row=>row.id==='fixture-chat')?.api,api);
@@ -312,14 +340,14 @@ async function checkWarmChat(env:Record<string,string>,api:'openai-completions'|
   assert.equal(sent.model,'fixture-chat');
   assert.match(sent.headers.get('x-omniroute-session-id')??'',/^omp-[a-f0-9]{32}$/);
   for(const name of ['x-omniroute-no-cache','x-omniroute-no-memory','x-omniroute-no-log'])assert.equal(sent.headers.get(name),'true',name);
-  assert.deepEqual(readModelCache(...cacheArgs),snapshot,`Sessionless dispatch must not rewrite the ${api} cache or refresh its timestamp`);
+  assert.deepEqual(readWarmCache(path,version),snapshot,`Sessionless dispatch must not rewrite the ${api} cache or refresh its timestamp`);
 }
 let cliEnv:Record<string,string>;
 try {
   cliEnv=await testEnvironment(root);
   const version=(await run(['--version'],false)).trim();
   assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
-  if(externalCli!==undefined)console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version}));
+  if(externalCli!==undefined)console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version,sdkVersion}));
   const extensionDir=join(root,'agent','extensions','omniroute');await mkdir(extensionDir,{recursive:true});
   if(process.argv[2]){
     const unpack=Bun.spawn(['tar','-xzf',process.argv[2],'-C',extensionDir,'--strip-components=1'],{env:cliEnv,stdout:'pipe',stderr:'pipe',timeout:10000});
@@ -344,7 +372,7 @@ try {
     {id:responsesAliasId,kind:'chat'},
   ]);
   console.log('Automatic directory discovery in a fresh profile:',JSON.stringify(discovered));
-  await checkWarmChat(cliEnv,'openai-completions');
+  await checkWarmChat(cliEnv,version,'openai-completions');
   console.log('[R34] CLI sessionless native cache hit: one private chat, no rediscovery or cache changes');
   const judgeArgs=['models','find','omniroute','--kind','judge','--json'];
   assert.deepEqual(record(JSON.parse(await run(judgeArgs,false))).models,[],'Judgment providers must be opt-in');
@@ -465,7 +493,7 @@ try {
   `);
   await run(['models','omniroute','--kind','all','--json'],true,upgradeEnv);
   await copyFile(extension,upgradeIndex);
-  await checkWarmChat(upgradeEnv,'omniroute-chat');
+  await checkWarmChat(upgradeEnv,version,'omniroute-chat');
   console.log('[R35] CLI sessionless upgrade from cached omniroute-chat: one private chat, no rediscovery or cache changes');
 
   // One-shot listings must expose both audio routes without a session_start or a second discovery.

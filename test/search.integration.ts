@@ -40,6 +40,8 @@ beforeAll(()=>{
     if(path!=='/proxy/v1/search' || authorization!=='Bearer fixture-session')return new Response('wrong route',{status:401});
     if(body.query==='unavailable')return Response.json({error:{message:'private-upstream-error'}},{status:503});
     if(body.query==='rate limited')return Response.json({error:{message:'private-upstream-error'}},{status:429});
+    if(body.query==='keyless backend')return Response.json({provider:'duckduckgo-free',query:body.query,
+      results:[{url:'https://example.test/keyless',title:'Gateway fallback'}],usage:{queries_used:1}});
     if(body.query==='no sources')return Response.json({results:invalidSources,errors:[{message:'private-upstream-error'}],answer:{text:'private-answer'}});
     return Response.json({id:'search-fixture',provider:'brave-search',query:body.query,results:[
       ...invalidSources,
@@ -86,7 +88,7 @@ afterEach(async()=>{
   try {closeRegistry();}
   finally {
     try {closeModelCache();}
-    finally {restoreDirs();await rm(root,{recursive:true,force:true});}
+    finally {restoreDirs();await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
   }
 });
 
@@ -109,6 +111,16 @@ test('the native web role admits only OmniRoute chat rows and searches through t
   ]);
   expect(content[0].text).toContain('First release');
   expect(JSON.stringify(details)).not.toContain('private-upstream-error');
+});
+
+test('[PR19] a credentialed web role can return a gateway-selected keyless backend with OMP keyless services off',async()=>{
+  const options={...context(),settings:Settings.isolated({...webRole,'models.offline':true,'providers.webKeyless':false})};
+  const {details}=await runSearchQuery({query:'keyless backend'},options);
+  expect(requests).toEqual([{path:'/proxy/v1/search',method:'POST',authorization:'Bearer fixture-session',override:null,
+    body:{query:'keyless backend',max_results:5}}]);
+  expect(details.error).toBeUndefined();
+  expect(details.response).toMatchObject({provider:'omniroute',model:'duckduckgo-free',
+    sources:[{url:'https://example.test/keyless',title:'Gateway fallback'}]});
 });
 
 test('a per-call fetch and num_search_results override the defaults without selecting a chat backend',async()=>{
@@ -257,6 +269,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
   await writeFile(workerPath,`
     import {parentPort} from 'node:worker_threads';
     import {setAgentDir} from ${moduleUrl('@oh-my-pi/pi-utils')};
+    import {closeModelCache} from ${moduleUrl('@oh-my-pi/pi-catalog/model-cache')};
     import {RpcLink} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/rpc')};
     import {authService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/auth')};
     import {settingsThreadService} from ${moduleUrl('@oh-my-pi/pi-coding-agent/thread/services/settings')};
@@ -273,7 +286,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
       },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
       settingsThreadService.installWorker(link);
       authService.installWorker(link);
-      link.handle('boot',async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch})=>{
+      const run=async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch})=>{
         if(disableProvider){
           const sessionModel=registry.find('omniroute','fixture-chat');
           if(!sessionModel)throw new Error('Missing mirrored session model');
@@ -323,7 +336,9 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
         };
         await report(await search(cooldownId,'rate limited'),await search(cooldownId,'must skip'),
           await search('fixture-chat','other model'));
-      });
+      };
+      // The mirror opens its own models.db. Release it before the single boot RPC settles.
+      link.handle('boot',args=>run(args).finally(()=>{closeModelCache();port.close();}));
       parentPort.postMessage('ready');
     });
   `);
