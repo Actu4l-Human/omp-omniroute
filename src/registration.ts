@@ -12,8 +12,8 @@ import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.t
 import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
 import {clearCliConflicts,CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
-import {providerDisabled,refreshProvider,rememberDiscovery} from './registry-guard.ts';
-import {activeRoutes,nativeRow,resetWireSession,routeSession,SessionRoutes,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
+import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
+import {activeRoutes,imageGateway,nativeRow,resetWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import {webSearchConfig} from './web-search.ts';
 
@@ -24,10 +24,13 @@ interface ProviderState {
   discoveryAttempts:number;
   discoveryGeneration:number;
   discoveryFloor:number;
+  settingsUnreadable?:boolean;
+  speechRefreshFailed?:boolean;
   discoveryPending?:{
     rows:Promise<Catalog['models']>;
     supersede?:()=>void;
     handoff(winner:Promise<Catalog['models']>):void;
+    controller:AbortController;
   };
   speech?:Catalog['models'];
   lastGood:boolean;
@@ -38,13 +41,18 @@ interface ProviderState {
   history:RequestHistory;
 }
 
+interface SpeechProjection {
+  fromPicker?:()=>Catalog['models'];
+  rows?:Catalog['models'];
+}
+
 // Registry refreshes can overlap, including during async key resolution. Only
 // the callback in this refresh's async chain can claim its generation.
 const discoveryScope=sharedOwners('discovery',()=>new AsyncLocalStorage<{
   owner:ProviderState;
   generation:number;
   supersede?:()=>void;
-  projectSpeech?:()=>Catalog['models'];
+  speech?:SpeechProjection;
 }>());
 
 // Release the old lifecycle caller on supersession. Its OMP manager still
@@ -55,6 +63,18 @@ export async function refreshPrimary(owner:ProviderState,registry:ExtensionConte
   discoveryScope.run(pass,refreshProvider,registry,PROVIDER).then(resolve,reject);
   const accepted=await promise;
   return {generation:pass.generation,accepted};
+}
+
+// An ok/empty host result can belong to a configured manager with the same ID.
+// Only this refresh's callback can confirm that our projection was accepted.
+export async function refreshSpeech(owner:ProviderState,registry:ExtensionContext['modelRegistry'],id:string,
+  fromPicker?:SpeechProjection['fromPicker']):Promise<boolean> {
+  const generation=owner.discoveryGeneration;
+  const speech:SpeechProjection={fromPicker};
+  const accepted=await discoveryScope.run({owner,generation,speech},refreshProvider,registry,id);
+  if(!accepted || !speech.rows || generation!==owner.discoveryGeneration || !registry.hasProvider(id))return false;
+  owner.speech=speech.rows;
+  return true;
 }
 
 function speechRows({models,speechTwins}:Catalog):Catalog['models'] {
@@ -92,9 +112,15 @@ const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('regist
   subscribed:new WeakSet<object>(),
 }));
 
+// A cached legacy chat uses only the scoped adapter, but its image hook
+// still identifies this installation when another registry clears the table.
+const imageInstalls=sharedOwners('image-installs',()=>new WeakMap<ImageHook,NativeHook>());
+
 function invalidate(owner:ProviderState):void {
   owner.discoveryFloor=++owner.discoveryGeneration;
+  const pending=owner.discoveryPending;
   owner.discoveryPending=undefined;
+  pending?.controller.abort();
 }
 
 function nativeSurvivor(retiring?:SessionRoutes,table=retiring?.guard.witnessedHook):Session|undefined {
@@ -111,6 +137,10 @@ function refuseUnownedChat():never {
   throw new Error('OmniRoute cannot verify native chat ownership; refusing dispatch.');
 }
 
+async function refuseUnownedImage():Promise<never> {
+  throw new Error('OmniRoute cannot verify the image source; refusing dispatch.');
+}
+
 // OMP clears the shared hook and the retiring registry's web callback before
 // notifying rule listeners. Mirror batches arrive too late for a request that
 // has already acquired its provider slot. This listener outlives all sessions.
@@ -123,7 +153,7 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
   // our own native installs in this hook table, never on a normal source clear.
   const sources=new Map<string,{alias:string;owner:WeakRef<CliOwner>}>();
   let installs=0,overlapping=false;
-  function installed(stream:NativeHook):void {
+  function installed(stream:NativeHook,native:boolean):void {
     if(!hooks.has(stream) || installedHooks.get(stream)===read)return;
     installedHooks.set(stream,read);
     for(const owner of cliOwners()) {
@@ -131,11 +161,14 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       if(hook?.table!==read || hook.stream!==stream || !hook.registered())continue;
       const source=getCustomApi(hook.alias)?.sourceId;
       if(!source)return;
+      // The installed stream also guards native rows from unseen SDK caches.
+      if(native)owner.hasNative=true;
       // Even an idle installation can clear another's hook. Count distinct
       // drains, not paths or restorations of a previously witnessed stream.
       if(++installs===1)owner.startAlone();
       const previous=sources.get(source);
-      if(overlapping || previous && !getCustomApi(previous.alias) && previous.owner.deref()?.hasNative) {
+      // A live CLI can be serving images from a cache invisible to the factory.
+      if(overlapping || previous && !getCustomApi(previous.alias) && previous.owner.deref()?.active) {
         // After the collision, a clear cannot tell us *which* registry left.
         overlapping=true;
         sources.clear();
@@ -154,7 +187,8 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
     if(restoring)return;
     const current=read(PROVIDER);
     if(current) {
-      if(current.stream)installed(current.stream);
+      const stream=(current.generateImage && imageInstalls.get(current.generateImage))??current.stream;
+      if(stream)installed(stream,current.stream===stream);
       return;
     }
     if(installs) {
@@ -178,14 +212,26 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
     restoring=true;
     try {
       const survivor=nativeSurvivor(undefined,read);
-      if(survivor?.ensureNative?.(true) || read(PROVIDER) || !installs)return;
+      if(survivor?.ensureNative?.(true) || read(PROVIDER))return;
+      let imageOnly:ImageHook|undefined;
+      for(const routes of activeRoutes()) {
+        if(routes.guard.witnessedHook===read && routes.guard.ownsWebSearch && routes.guard.canRestore() && routes.image) {
+          imageOnly=routes.image;
+          break;
+        }
+      }
+      if(!installs && !imageOnly)return;
       // A one-shot CLI never drains pi.registerProvider again. Its unique
       // custom API disappears *before* this notification on source clear.
       // Restore only a witnessed native hook with that alias still installed.
       for(const owner of cliOwners()) {
         const hook=owner.hook;
-        if(!owner.hasNative || hook?.table!==read || installedHooks.get(hook.stream)!==read || !hook.registered())continue;
-        table.setProviderHooks(PROVIDER,{stream:hook.stream});
+        if(hook?.table!==read || installedHooks.get(hook.stream)!==read || !hook.registered())continue;
+        if(!owner.hasNative) {
+          imageOnly??=hook.generateImage;
+          continue;
+        }
+        table.setProviderHooks(PROVIDER,{stream:hook.stream,generateImage:hook.generateImage});
         // Re-arm synchronous notification for further overlapping removals.
         cascade.setRuntimeProviderRule(PROVIDER,hook.rules);
         return;
@@ -193,7 +239,10 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       if(overlapping) {
         // Never dispatch through a displaced owner. An empty rule observes
         // the next removal without restoring any source or web capability.
-        table.setProviderHooks(PROVIDER,{stream:refuseUnownedChat});
+        table.setProviderHooks(PROVIDER,{stream:refuseUnownedChat,generateImage:imageOnly??refuseUnownedImage});
+        cascade.setRuntimeProviderRule(PROVIDER,{});
+      } else if(imageOnly) {
+        table.setProviderHooks(PROVIDER,{generateImage:imageOnly});
         cascade.setRuntimeProviderRule(PROVIDER,{});
       } else {
         installs=0;
@@ -236,7 +285,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function initialState():ProviderState {
     return {config,controlRevision:0,catalog:mapCatalog({data:[]},config),discoveryAttempts:0,
       discoveryGeneration:0,discoveryFloor:0,lastGood:false,
-      routes:new SessionRoutes(),history:new RequestHistory()};
+      routes:new SessionRoutes(config.baseUrl),history:new RequestHistory()};
   }
   let state=initialState();
   let registry:ExtensionContext['modelRegistry']|undefined;
@@ -278,17 +327,25 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function liveDiscovery(owner:ProviderState):boolean {
     return owner===state && (registry?owner.routes.guard.owns(registration.fetchDynamicModels!):!!session.inspection.binding && liveSource());
   }
+  function discoveryRefusal(owner:ProviderState):GatewayError|undefined {
+    if(!registry)return;
+    const disabled=readDisabledProviders(registry);
+    owner.settingsUnreadable=disabled===undefined;
+    if(!disabled)return new GatewayError(settingsWarning,'cancelled');
+    if(disabled.includes(PROVIDER))return retired();
+  }
   const registration:ProviderConfig={
     baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY),
     api:'omniroute-chat',streamSimple:adapter,
-    ...webSearchConfig(config,fetchImpl),
+    ...webSearchConfig(config,fetchImpl,env.OMNIROUTE_API_KEY),
     fetchDynamicModels(key) {
       const owner=discoveryOwner();
       const pass=discoveryScope.getStore();
-      if(!liveDiscovery(owner) || registry && providerDisabled(registry,PROVIDER) ||
-        pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.projectSpeech)) {
+      if(!liveDiscovery(owner) || pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.speech)) {
         return Promise.reject(retired());
       }
+      const refusal=discoveryRefusal(owner);
+      if(refusal)return Promise.reject(refusal);
       // The picker can also win while the lifecycle manager is resolving auth.
       if(pass && pass.generation!==owner.discoveryGeneration) {
         pass.supersede?.();
@@ -303,6 +360,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       const previous=registry?.getProviderDiscoveryState?.(PROVIDER);
       const remaining=()=>{
         if(!current())throw retired();
+        const blocked=discoveryRefusal(owner);
+        if(blocked)throw blocked;
         const host=registry?.getProviderDiscoveryState?.(PROVIDER);
         const ms=Math.floor(deadline-performance.now());
         // A superseded manager can time out on its own, earlier deadline.
@@ -312,13 +371,14 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         return ms;
       };
       owner.discoveryAttempts++;
+      const controller=new AbortController();
       const {promise,resolve,reject}=Promise.withResolvers<Catalog['models']>();
       const work=(async()=>{
         const overrides=await loadOverrides(owner.config.overridesFile);
         const budget=remaining();
-        if(registry && providerDisabled(registry,PROVIDER))throw retired();
         const settings=owner.config;
-        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,env.OMNIROUTE_API_KEY);
+        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,
+          env.OMNIROUTE_API_KEY,controller.signal,remaining);
         remaining();
         // Never publish native rows before the hook is active. A one-shot
         // CLI may queue a late registration without ever draining it.
@@ -329,24 +389,18 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
         }
         remaining();
-        const {speechTwins}=catalog;
         const primary=primaryRows(catalog);
         remaining();
         // F5 restores the other providers from their warm caches. Update a
         // changed projection before that restore, without another catalog GET.
         // Lifecycle refreshes instead project after OMP accepts the primary.
-        if(!pass && !payload.lastGood && speechProvider && (speechTwins || owner.speech?.length!==0) &&
-          registry?.hasProvider?.(speechProvider)) {
+        if(!pass && !payload.lastGood && speechProvider && registry?.hasProvider?.(speechProvider) && !providerDisabled(registry,speechProvider)) {
           const next=speechRows(catalog);
-          if(!isDeepStrictEqual(next,owner.speech)) {
-            let projected=false;
-            const projectSpeech=()=>{remaining();projected=true;return next;};
-            const accepted=await discoveryScope.run({owner,generation,projectSpeech},refreshProvider,registry,speechProvider);
+          if(owner.speechRefreshFailed || !isDeepStrictEqual(next,owner.speech)) {
+            const accepted=await refreshSpeech(owner,registry,speechProvider,()=>{remaining();return next;});
             remaining();
-            if(!accepted || !projected || !registry.hasProvider(speechProvider)) {
-              throw new GatewayError('OmniRoute speech projection was not accepted','cancelled');
-            }
-            owner.speech=next;
+            // Keep the primary result even if OMP must restore cached speech.
+            owner.speechRefreshFailed=!accepted;
           }
         }
         cli?.remember(primary);
@@ -356,7 +410,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         owner.lastError=undefined;owner.lastFailure=undefined;
         return primary;
       })().catch((error:unknown)=>{
-        if(current()) {
+        if(current() && !(error instanceof GatewayError && error.code==='cancelled')) {
           owner.lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
           owner.lastFailure=classifyGatewayError(error);
         }
@@ -367,7 +421,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       });
       // Adopt the next manager's exact result as soon as it takes ownership,
       // even if this GET hangs, rejects, or completes before the winner.
-      owner.discoveryPending={rows:promise,supersede:pass?.supersede,handoff(winner){resolve(winner);pass?.supersede?.();}};
+      owner.discoveryPending={rows:promise,controller,supersede:pass?.supersede,handoff(winner){
+        resolve(winner);
+        pass?.supersede?.();
+        controller.abort();
+      }};
       work.then(resolve,reject);
       pending?.handoff(promise);
       return promise;
@@ -406,9 +464,15 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     if(nativeChat) {
       const streamSimple=routedStream();
       adapters.set(registration.streamSimple,'scoped').set(streamSimple,'native');
-      pair={api:'omniroute-chat',streamSimple,
+      // The image delegate, like the chat adapter, requires OMP's Bun SDK.
+      const {generateOmniRouteImage}=await import('./images.ts');
+      const generateImage:ImageHook=async(model,request,options)=>
+        generateOmniRouteImage(imageGateway(model,state.routes,cli),model,request,options);
+      registration.generateImage=generateImage;
+      pair={api:'omniroute-chat',streamSimple,generateImage,
         stream:(model,context,options)=>route(model,options).native!(model,context,options)};
       hooks.add(pair.stream!);
+      imageInstalls.set(generateImage,pair.stream!);
       transport='native';
       // A hook makes OMP map simple options before dispatch, which fails for
       // a cached custom API. One-shot commands never emit session_start.
@@ -440,7 +504,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         const alias=`omniroute-chat-${randomUUID()}`;
         pi.registerProvider(PROVIDER,{api:alias,streamSimple:registration.streamSimple});
         const registered=()=>getCustomApi(alias)?.streamSimple===registration.streamSimple;
-        if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,registered,rules:registration.rules};
+        if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,generateImage,registered,rules:registration.rules};
         let observed=false;
         liveSource=()=>{
           if(cli && !cli.active)return false;
@@ -462,9 +526,12 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       const owner=discoveryOwner(),binding=session;
       // A nested picker projection must not await its own primary callback.
       const pass=discoveryScope.getStore();
-      if(pass?.projectSpeech) {
-        if(pass.owner!==owner || !liveDiscovery(owner))throw retired();
-        return pass.projectSpeech();
+      if(pass?.speech) {
+        if(pass.owner!==owner || pass.generation!==owner.discoveryGeneration || !liveDiscovery(owner))throw retired();
+        if(pass.speech.fromPicker) {
+          pass.speech.rows=pass.speech.fromPicker();
+          return pass.speech.rows;
+        }
       }
       // OMP starts both managers concurrently. Coalesce callbacks in this
       // batch before taking the primary promise, regardless of callback order.
@@ -480,8 +547,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           throw new GatewayError('OmniRoute speech is retaining the last successful catalog','cancelled');
         }
       }
-      owner.speech=speechRows(owner.catalog);
-      return owner.speech;
+      const rows=speechRows(owner.catalog);
+      if(pass?.speech)pass.speech.rows=rows;
+      else owner.speech=rows;
+      return rows;
     },
   });
   pi.registerProvider(PROVIDER,transport==='native'?{...registration,...pair}:registration);
@@ -496,6 +565,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       transport=observed;
     }
     const hook=readHook?.();
+    if(registry && hookTable && hookTable.getProviderHooks(PROVIDER)?.generateImage===registration.generateImage) {
+      state.routes.guard.witnessedHook=hookTable.getProviderHooks;
+    }
     if(hook && hookTable && hooks.has(hook)) {
       installedHooks.set(hook,hookTable.getProviderHooks);
       witnessedHook=true;
@@ -609,6 +681,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       session.child=id=>childSession(id,attached,inheritedKey);
     }
     if(pair)session.ensureNative=ensureNative;
+    state.routes.image=registration.generateImage;
     state.routes.attach(registry,session);
   }
   function readiness(ctx:ExtensionContext):boolean {

@@ -16,10 +16,12 @@ import {type RpcFrame,RpcLink} from '@oh-my-pi/pi-coding-agent/thread/rpc';
 import {authService} from '@oh-my-pi/pi-coding-agent/thread/services/auth';
 import {settingsThreadService} from '@oh-my-pi/pi-coding-agent/thread/services/settings';
 import {runSearchQuery} from '@oh-my-pi/pi-coding-agent/web/search';
+import {parseSearchQuery} from '@oh-my-pi/pi-coding-agent/web/search/query';
 import type {SearchResultDetails} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {readConfig} from '../src/catalog.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
+import {webSearchConfig} from '../src/web-search.ts';
 
 const webRole={modelRoles:{web:'omniroute/fixture-chat'},'retry.fallbackChains':{web:[]}};
 let settings:Settings;
@@ -27,6 +29,25 @@ let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegi
 let restoreDirs:()=>void,discoveryRequests=0,cooldownId:string;
 const requests:{path:string;method:string;authorization:string|null;body:unknown;override:string|null}[]=[];
 const invalidSources=[null,{url:'javascript:alert(1)'},{url:'file:///tmp/data'},{url:'https://user:password@example.test/'},{url:'not a URL'}];
+const effectiveKey='fixture-session',launchKey='fixture-discovery';
+// The date and snippet limits cut through the key if clipping happens before redaction.
+const reflected={provider:launchKey,usage:{queries_used:2,llm_tokens:17},results:[
+  {url:`https://docs.example.test/${effectiveKey}`,title:'Effective key in a destination'},
+  {url:`https://docs.example.test/?token=${launchKey}`,title:'Launch key in a destination'},
+  {url:'https://docs.example.test/?token=fixture%2Dsession',title:'Encoded key in a destination'},
+  {url:'https://docs.example.test/title',title:`Token ${effectiveKey} in a title`,snippet:'The title is redacted, not the source'},
+  {url:'https://docs.example.test/controls',title:'Token fix\u202eture-session with a removed control',snippet:'Bearer fi\u0085xture-session redacted'},
+  {url:'https://docs.example.test/date',title:'Dated',published_at:'d'.repeat(54)+launchKey},
+  {url:'https://docs.example.test/clip',title:'Clip boundary',snippet:'s'.repeat(1014)+effectiveKey},
+  {url:'https://docs.example.test/last',title:'Still returned'},
+]};
+const redactedSources=[
+  {url:'https://docs.example.test/title',title:'Token [redacted] in a title',snippet:'The title is redacted, not the source'},
+  {url:'https://docs.example.test/controls',title:'Token [redacted] with a removed control',snippet:'Bearer [redacted] redacted'},
+  {url:'https://docs.example.test/date',title:'Dated',publishedDate:'d'.repeat(54)+'[redacted]'},
+  {url:'https://docs.example.test/clip',title:'Clip boundary',snippet:'s'.repeat(1014)+'[redacted]'},
+  {url:'https://docs.example.test/last',title:'Still returned'},
+];
 beforeAll(()=>{
   server=Bun.serve({port:0,hostname:'127.0.0.1',async fetch(request){
     const path=new URL(request.url).pathname,authorization=request.headers.get('authorization');
@@ -40,6 +61,8 @@ beforeAll(()=>{
     if(path!=='/proxy/v1/search' || authorization!=='Bearer fixture-session')return new Response('wrong route',{status:401});
     if(body.query==='unavailable')return Response.json({error:{message:'private-upstream-error'}},{status:503});
     if(body.query==='rate limited')return Response.json({error:{message:'private-upstream-error'}},{status:429});
+    if(body.query==='reflected')return Response.json({id:'search-fixture',query:body.query,...reflected,errors:[]});
+    if(body.query==='reflected only')return Response.json({results:reflected.results.slice(0,3)});
     if(body.query==='keyless backend')return Response.json({provider:'duckduckgo-free',query:body.query,
       results:[{url:'https://example.test/keyless',title:'Gateway fallback'}],usage:{queries_used:1}});
     if(body.query==='no sources')return Response.json({results:invalidSources,errors:[{message:'private-upstream-error'}],answer:{text:'private-answer'}});
@@ -55,7 +78,7 @@ afterAll(()=>{server?.stop(true);});
 
 async function openRegistry(activeSettings:Settings,enabled:boolean){
   const env={OMNIROUTE_WEB_SEARCH:String(enabled),OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/proxy/v1`,
-    OMNIROUTE_API_KEY:'fixture-discovery',OMNIROUTE_TIMEOUT_MS:'2000'};
+    OMNIROUTE_API_KEY:launchKey,OMNIROUTE_TIMEOUT_MS:'2000'};
   auth=await AuthStorage.create(':memory:');
   registry=new ModelRegistry(auth,undefined,{
     settings:activeSettings,ignoreLocalModelConfig:true,
@@ -67,7 +90,7 @@ async function openRegistry(activeSettings:Settings,enabled:boolean){
   const selected=registry.find('omniroute','fixture-chat');
   assert.ok(selected);chat=selected;
   assert.equal(chat.baseUrl,env.OMNIROUTE_BASE_URL);
-  auth.keys.setRuntime('omniroute','fixture-session');
+  auth.keys.setRuntime('omniroute',effectiveKey);
 }
 
 function closeRegistry(){
@@ -121,6 +144,43 @@ test('[PR19] a credentialed web role can return a gateway-selected keyless backe
   expect(details.error).toBeUndefined();
   expect(details.response).toMatchObject({provider:'omniroute',model:'duckduckgo-free',
     sources:[{url:'https://example.test/keyless',title:'Gateway fallback'}]});
+});
+
+test('[S-14] reflected credentials never reach tool text or structured details on a direct search',async()=>{
+  const {details,content}=await runSearchQuery({query:'reflected'},context());
+  expect(requests.at(-1)).toMatchObject({path:'/proxy/v1/search',authorization:'Bearer fixture-session',
+    body:{query:'reflected',max_results:5}});
+  expect(details.error).toBeUndefined();
+  expect(details.response).toMatchObject({provider:'omniroute',usage:{searchRequests:2,totalTokens:17}});
+  // Unsafe destinations and backend labels are dropped; safe sources keep their order.
+  expect(details.response.model).toBeUndefined();
+  expect(details.response.sources).toEqual(redactedSources);
+  expect(content[0].text).toContain('Token [redacted] in a title');
+  expect(JSON.stringify({details,content})).not.toMatch(/fixture-(?:se|di)|fixture%2Dsession/i);
+});
+
+test('[S-14] a response of only unsafe destinations fails without echoing one',async()=>{
+  const result=await runSearchQuery({query:'reflected only'},context());
+  expect(result.details.error).toMatch(/no .*sources/i);
+  expect(result.details.response.sources).toEqual([]);
+  expect(JSON.stringify(result)).not.toMatch(/private-|fixture-(?:se|di)|fixture%2Dsession/i);
+});
+
+test('[S-14] a destination carrying the resolved key is dropped as sent, normalized or percent-encoded',async()=>{
+  const search=registry.getProviderWebSearch('omniroute');assert.ok(search);
+  const key='fixture/session';
+  auth.keys.setRuntime('omniroute',key);
+  const respond:FetchImpl=async()=>Response.json({provider:'brave-search',results:[
+    {url:'https://docs.example.test/fixture/session/..',title:'Only present before normalization'},
+    {url:'https://docs.example.test/fixture/./session',title:'Only present after normalization'},
+    {url:'https://docs.example.test/?token=fixture%2Fsession',title:'Percent-encoded'},
+    {url:'https://docs.example.test/%zz?token=fixture%2Fsession',title:'Malformed escape beside the key'},
+    {url:`https://docs.example.test/?token=${launchKey}`,title:'Launch key'},
+    {url:'https://docs.example.test/kept',title:'Kept'},
+  ]});
+  const result=await search({...context(),model:chat,query:'destinations',fetch:respond});
+  expect(result.sources).toEqual([{url:'https://docs.example.test/kept',title:'Kept'}]);
+  expect(JSON.stringify(result)).not.toMatch(/fixture|session/);
 });
 
 test('a per-call fetch and num_search_results override the defaults without selecting a chat backend',async()=>{
@@ -237,6 +297,36 @@ test('an HTTP 429 cools down the automatic hosted search candidate without sendi
   expect(JSON.stringify([first,second])).not.toMatch(/private-|fixture-session/);
 });
 
+test('[G6] the 429 cooldown evicts the oldest model, respects refreshes and expires independently',async()=>{
+  // Exercise the hook directly, before the host's separate cooldown can intercept the request.
+  const search=registry.getProviderWebSearch('omniroute');assert.ok(search);
+  let posts=0;
+  const limited:FetchImpl=async()=>{posts++;return new Response(null,{status:429});};
+  const attempt=async(index:number,send:boolean,explicit=false)=>{
+    const before=posts;
+    const model={...chat,id:`fixture-evict-${index}`};
+    await expect(search({...context(),model,query:'test',fetch:limited,explicit,
+      sessionId:explicit?undefined:'search-session'})).rejects.toThrow(/429/);
+    expect(posts-before).toBe(send?1:0);
+  };
+  const realNow=Date.now;
+  let now=realNow();
+  try{
+    Date.now=()=>now;
+    for(let i=0;i<256;i++)await attempt(i,true);
+    await attempt(0,false);
+    now+=1000;
+    await attempt(0,true,true); // An explicit sessionless 429 renews model 0.
+    await attempt(256,true); // Evicts 1, not 0.
+    await attempt(0,false);
+    await attempt(1,true);
+    await attempt(3,false);
+    now+=299_000;
+    await attempt(3,true); // Five minutes after the original 429.
+    await attempt(0,false); // The renewal is still active.
+  }finally{Date.now=realNow;}
+},10000);
+
 async function disableProvider(enabled:SearchResultDetails){
   expect(enabled.error).toBeUndefined();
   expect(enabled.response).toMatchObject({provider:'omniroute',model:'brave-search'});
@@ -260,6 +350,36 @@ test('[H5] a retained hosted search cannot POST after disabledProviders changes 
   await disableProvider(await search('enabled control'));
   expectDisabledSearch(await search('must stay local'));
 });
+
+for(const change of ['disable','unreadable','remove','replace','none']){
+  test(`search checks the live registration after a credential lookup: ${change}`,async()=>{
+    const search=registry.getProviderWebSearch('omniroute');assert.ok(search);
+    const inputs=registry.mirrorInputs;
+    auth.keys.removeRuntime('omniroute');
+    auth.keys.setConfig('omniroute','fixture-config-key');
+    // OMP checks enablement before resolving a command-backed key.
+    auth.keys.setResolver(async()=>{
+      if(change==='disable')cfgDisabledProviders.set(settings,['omniroute']);
+      if(change==='unreadable')registry.mirrorInputs=()=>{throw new Error('private settings detail');};
+      if(change==='remove')registry.unregisterProvider('omniroute');
+      if(change==='replace'){
+        const config=readConfig({OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_BASE_URL:chat.baseUrl});
+        registry.registerProvider('omniroute',{baseUrl:chat.baseUrl,...webSearchConfig(config,fetch)},root);
+      }
+      return effectiveKey;
+    });
+    try{
+      const result=search({...context(),model:chat,query:'late key',signal:AbortSignal.timeout(3000)});
+      if(change==='none'){
+        expect((await result).sources[0]?.title).toBe('Release');
+        expect(requests.map(r=>r.path)).toEqual(['/proxy/v1/search']);
+      }else{
+        await assert.rejects(result,/no longer active/i);
+        expect(requests).toEqual([]);
+      }
+    }finally{registry.mirrorInputs=inputs;}
+  });
+}
 
 async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
   // Use OMP's real service codecs in a separate realm: an error factory installed only on main
@@ -286,7 +406,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
       },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
       settingsThreadService.installWorker(link);
       authService.installWorker(link);
-      const run=async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch})=>{
+      const run=async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch,reflect})=>{
         if(disableProvider){
           const sessionModel=registry.find('omniroute','fixture-chat');
           if(!sessionModel)throw new Error('Missing mirrored session model');
@@ -296,7 +416,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
           await report(await search('must stay local'));
           return;
         }
-        if(otherSettings || repeatQuery || batch){
+        if(otherSettings || repeatQuery || batch || reflect){
           // Keep the session model fixed: only the configured web role switches candidates.
           const sessionModel=registry.find('omniroute','fixture-chat');
           if(!sessionModel)throw new Error('Missing mirrored session model');
@@ -305,6 +425,13 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
             getActiveModel:()=>sessionModel,getSessionId:()=>'search-session',
           });
           const primary=tool(settings);
+          if(reflect){
+            for(const {id,query} of reflect){
+              const {content,details}=await primary.execute(id,{query},AbortSignal.timeout(3000));
+              await report(content,details);
+            }
+            return;
+          }
           if(batch){
             const signal=AbortSignal.timeout(3000);
             for(const group of batch){
@@ -379,6 +506,25 @@ test('[H5] a worker retaining a mirrored hosted model cannot POST after main dis
     expectDisabledSearch(results[0]);
   }),15000);
 
+test('a worker search cannot dispatch a key resolved while the main provider was disabled',()=>
+  withSearchWorker(async link=>{
+    const get=registry.getApiKey;
+    const results:SearchResultDetails[]=[];
+    try{
+      await link.call('boot',{registry,settings:Settings.isolated({'models.offline':true}),
+        disableProvider:(control:SearchResultDetails)=>{
+          expect(control.error).toBeUndefined();
+          registry.getApiKey=async function(...args){
+            const key=await get.call(this,...args);
+            cfgDisabledProviders.set(settings,['omniroute']);
+            return key;
+          };
+        },
+        report:(details:SearchResultDetails)=>{results.push(details);}});
+      expectDisabledSearch(results[0]);
+    }finally{registry.getApiKey=get;}
+  }),15000);
+
 for(const [query,reason] of expandedCases){
   test(`[R25] mirrored web tool sends one POST per independent call with default hosted: ${query}`,()=>
     withSearchWorker(async link=>{
@@ -424,6 +570,22 @@ test('[R25] mirrored success and changed search parameters never block independe
     expect(results[3].error).toMatch(/no .*sources/i);
   }),15000);
 
+test('[S-14] a mirrored worker search keeps reflected credentials out of its tool text and details',()=>
+  withSearchWorker(async link=>{
+    const results:{content:unknown;details:SearchResultDetails}[]=[];
+    await link.call('boot',{registry,settings,reflect:[{id:'a',query:'reflected'},{id:'b',query:'reflected only'}],
+      report:(content:unknown,details:SearchResultDetails)=>{results.push({content,details});}});
+    const [mirrored,unsafe]=results;
+    expect(requests.map(request=>request.body)).toEqual([{query:'reflected',max_results:5},{query:'reflected only',max_results:5}]);
+    expect(requests.every(request=>request.authorization==='Bearer fixture-session')).toBe(true);
+    expect(mirrored.details).toMatchObject({response:{provider:'omniroute',sources:redactedSources}});
+    expect(mirrored.details.response.model).toBeUndefined();
+    expect(JSON.stringify(mirrored.content)).toContain('Token [redacted] in a title');
+    expect(unsafe.details.error).toMatch(/no .*sources/i);
+    expect(unsafe.details.response.sources).toEqual([]);
+    expect(JSON.stringify(results)).not.toMatch(/fixture-(?:se|di)|fixture%2Dsession/i);
+  }),15000);
+
 async function mirroredSearch(configured:boolean){
   await withSearchWorker(async link=>{
     const results:SearchResultDetails[]=[];
@@ -450,6 +612,17 @@ test('a mirrored automatic search respects a 429 across worker RPC without block
 
 test('a session-bound worker tool respects a configured web role’s 429 without blocking another model',
   ()=>mirroredSearch(true),15000);
+
+test('independent worker searches with host invocation IDs do not suppress each other',async()=>{
+  const search=registry.getProviderWebSearch('omniroute')!;
+  const query='unavailable',signal=AbortSignal.timeout(3000);
+  for(const [invocationId,explicit] of [['explicit',true],['automatic',false]] as const){
+    const params={...context(),model:chat,query,systemPrompt:'',parsedQuery:parseSearchQuery(query),
+      fetch:undefined,signal,explicit,invocationId};
+    await expect(search(params)).rejects.toThrow(/503/);
+  }
+  expect(requests.map(r=>r.body)).toEqual([{query,max_results:5},{query,max_results:5}]);
+});
 
 test('a cancelled search or invalid query never submits a gateway request',async()=>{
   const before=requests.length;

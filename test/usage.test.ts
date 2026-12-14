@@ -188,8 +188,10 @@ test('cancelling a probe never returns a partial report or discloses the abort r
  await assert.rejects(fetchUsageSnapshot(liveConfig,'secret',fetchImpl,controller.signal),{code:'cancelled',message:/cancelled$/});
 });
 for(const newer of ['legacy','self']){
- test(`daily rollover keeps the entire later ${newer} window in both reports`,async()=>{
+ test(`daily rollover keeps the entire later ${newer} window in both reports`,async t=>{
+  // The read happens inside the later window; the earlier window ended nine hours ago.
   const yesterday='2026-12-08T03:00:00Z',today='2026-12-09T03:00:00Z',tomorrow='2026-12-10T03:00:00Z';
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T12:00:00Z')});
   for(const blocked of [false,true]){
    const previous={periodStartAt:yesterday,resetAt:today,used:blocked?1:6,limit:6,exceeded:!blocked};
    const current={periodStartAt:today,resetAt:tomorrow,used:blocked?5.25:0,limit:5,exceeded:blocked};
@@ -210,8 +212,9 @@ for(const newer of ['legacy','self']){
  });
 }
 for(const access of ['denied','omitted']){
- test(`legacy weekly measurement stays informational when self-service weekly is ${access}`,async()=>{
+ test(`legacy weekly measurement stays informational when self-service weekly is ${access}`,async t=>{
   const dailyReset='2026-12-10T03:00:00Z',weeklyReset='2026-12-11T12:00:00Z';
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T12:00:00Z')});
   const legacy={allowed:true,personal:{
    dailySpentUsd:2,dailyLimitUsd:8,dailyResetAtIso:dailyReset,dailyExceeded:false,
    weeklyWindowStartIso:'2026-12-04T12:00:00Z',weeklyResetAtIso:weeklyReset,weeklySpentUsd:9,weeklyLimitUsd:8,weeklyExceeded:true,
@@ -386,8 +389,9 @@ for(const live of [false,true]){
   }
  });
 }
-test('weekly spend, cap, block and reset come from the same enforcement window in both reports',async()=>{
+test('weekly spend, cap, block and reset come from the same enforcement window in both reports',async t=>{
  const resetAt='2026-12-14T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-10T00:00:00Z')});
  const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},
   periodStartAt:'2026-12-07T00:00:00Z',resetAt,limit:8};
  for(const native of [false,true]){
@@ -406,8 +410,9 @@ test('weekly spend, cap, block and reset come from the same enforcement window i
   }
  }
 });
-test('six-decimal weekly status rounding does not exhaust a precise personal cap',async()=>{
+test('six-decimal weekly status rounding does not exhaust a precise personal cap',async t=>{
  const resetAt='2026-12-14T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-10T00:00:00Z')});
  const weekly={id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',scope:{type:'global',value:null},
   periodStartAt:'2026-12-07T00:00:00Z',resetAt,limit:1,used:1,remaining:0,utilization:1,exceeded:false};
  for(const native of [false,true]){
@@ -430,7 +435,8 @@ for(const entry of [
  {id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',periodStartAt:'2026-12-09T12:00:00Z',resetAt:'2026-12-09T12:01:00Z'},
 ]){
  const counter={...entry,scope:{type:'global',value:null},used:1,limit:1,remaining:0,utilization:1};
- test(`rounded self-only ${entry.id} equality cannot block a key explicitly marked below its limit`,async()=>{
+ test(`rounded self-only ${entry.id} equality cannot block a key explicitly marked below its limit`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T12:00:00Z')});
   const self={limits:[{...counter,exceeded:false}]};
   const full=await usageReport(false,'secret',{allowed:false},self);
   assert.deepEqual(full.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.limit,l.window?.resetsAt]),[
@@ -446,7 +452,8 @@ for(const entry of [
   assert.match(notes,entry.metric==='usd'?/weekly.*\b1\b.*\b1\b.*usd/i:/minute.*\b1\b.*\b1\b.*requests/i);
   assert.match(notes,/round|precision/i);assert.doesNotMatch(notes,/No usable usage/);
  });
- test(`self-only ${entry.id} equality still blocks with explicit exhaustion or no enforcement flag`,async()=>{
+ test(`self-only ${entry.id} equality still blocks with explicit exhaustion or no enforcement flag`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T12:00:00Z')});
   for(const limit of [{...counter,exceeded:true},counter]){
    for(const native of [false,true]){
     const report=await usageReport(native,'secret',{allowed:false},{limits:[limit]});
@@ -472,7 +479,8 @@ test('uncapped accounting rollovers are visible but cannot supply a native reset
  assert.match(notes,/informational|uncapped|no (?:configured )?(?:limit|budget)/i);
  assert.doesNotMatch(notes,/No usable usage/);
 });
-test('only the matching primary budget merges in the full report, keeping fail-closed flags and independent resets',async()=>{
+test('only the matching primary budget merges in the full report, keeping fail-closed flags and independent resets',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-08T12:00:00Z')});
  const budget=(id:string,window:string,used:number,limit:number,resetAt:string)=>({id,source:'budget',metric:'usd',window,scope:{type:'global',value:null},used,limit,exceeded:true,resetAt});
  const daily=budget('budget','daily',2,10,'2026-12-09T00:00:00Z');
  const monthly=budget('budget:monthly','monthly',7,80,'2027-01-01T00:00:00Z');
@@ -494,6 +502,23 @@ test('only the matching primary budget merges in the full report, keeping fail-c
  const partial=await usageReport(false,'secret',{allowed:true},{usage:{cost:{period:'daily',usedUsd:2,limitUsd:null}},limits:[daily]});
  assert.deepEqual(partial.limits.map(l=>[l.id,l.amount.limit,l.status,l.window?.resetsAt]),[['status:daily',10,'exhausted',Date.parse(daily.resetAt)]]);
 });
+for(const [when,now] of [['future','2026-12-08T12:00:00Z'],['past','2026-12-10T12:00:00Z']] as const){
+ test(`different ${when} resets keep the primary budget and spend summary separate`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(now)});
+  const cost={period:'daily',usedUsd:4,limitUsd:10,resetAt:'2026-12-09T00:00:00Z'};
+  const budget={id:'budget',source:'budget',metric:'usd',window:'daily',used:9,limit:12,exceeded:true,resetAt:'2026-12-09T06:00:00Z'};
+  const self={usage:{cost},limits:[budget]};
+  const full=await usageReport(false,'secret',{allowed:true},self);
+  assert.deepEqual(full.limits.map(l=>[l.amount.used,l.amount.limit,l.status,l.window?.resetsAt,l.scope.tier,l.scope.shared]),[
+   [4,10,'ok',Date.parse(cost.resetAt),'metered',when==='future'],
+   [9,12,'exhausted',Date.parse(budget.resetAt),'metered',when==='future'],
+  ]);
+  const native=await usageReport(true,'secret',{allowed:true},self);
+  assert.deepEqual(native.limits,[]);
+  assert.ok(native.notes!.some(n=>/4 \/ 10 usd.*00:00:00/.test(n)));
+  assert.ok(native.notes!.some(n=>/9 \/ 12 usd.*06:00:00/.test(n)));
+ });
+}
 for(const exceeded of [false,true]){
  test(`[R17] the primary metered budget respects exceeded=${exceeded} at the displayed cap`,async()=>{
   const periodStartAt='2026-12-09T00:00:00Z',resetAt='2026-12-10T00:00:00Z';
@@ -512,7 +537,8 @@ for(const exceeded of [false,true]){
   else assert.doesNotMatch(note,/exhausted/i);
  });
 }
-test('exhausted metered budgets cannot block a subscription or replace the key-wide reset',async()=>{
+test('exhausted metered budgets cannot block a subscription or replace the key-wide reset',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T12:00:00Z')});
  const scope={type:'global',value:null};
  const daily={id:'budget',source:'budget',scope,metric:'usd',window:'daily',used:10,limit:10,exceeded:true,resetAt:'2026-12-10T00:00:00Z'};
  const monthly={...daily,id:'budget:monthly',window:'monthly',used:42,limit:40,resetAt:'2027-01-01T00:00:00Z'};
@@ -555,7 +581,8 @@ test('list-price totals disclose unpriced requests even when the known subtotal 
   assert.doesNotMatch(complete.notes!.join(' '),/partial/i);
  }
 });
-test('duplicate personal spend preserves a gateway pricing block without leaking unpriced model names',async()=>{
+test('duplicate personal spend preserves a gateway pricing block without leaking unpriced model names',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T12:00:00Z')});
  const resetAt='2026-12-14T00:00:00Z';
  const report=await usageReport(true,'secret',{allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false,weeklySpentUsd:0,weeklyLimitUsd:12,weeklyResetAtIso:resetAt,weeklyExceeded:true,weeklyHasUnpricedUsage:true,weeklyUnpricedModels:['private-name'],unpricedUsagePolicy:'fail_closed'}},
   {limits:[
@@ -567,7 +594,8 @@ test('duplicate personal spend preserves a gateway pricing block without leaking
  ]);
  assert.match(report.limits[1].notes!.join(' '),/unpriced/i);assert.doesNotMatch(JSON.stringify(report),/private-name/);
 });
-test('only key-wide windows enter native binding and reset scheduling; scoped measurements remain visible',async()=>{
+test('only key-wide windows enter native binding and reset scheduling; scoped measurements remain visible',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-07T12:00:00Z')});
  const account={provider:'upstream',connectionId:'private-id',quotas:{session:{usedPercentage:100,resetAt:'2027-01-01T00:00:00Z'}}};
  const legacy={allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8,dailyResetAtIso:'2026-12-08T00:00:00Z'},providers:[account]};
  const token={source:'token_limit',metric:'tokens',window:'weekly',limit:100,used:100,exceeded:true,resetAt:'2026-12-14T00:00:00Z'};
@@ -756,7 +784,8 @@ test('absent provider quota snapshots are explained; present ones are not',async
  const shown=await fetchUsageSnapshot(config,'secret',response({allowed:true,providers:[{provider:'claude',connectionId:'a',quotas:{session:{usedPercentage:10}}}]}));
  assert.doesNotMatch(shown.notes!.join(' '),/self:account-quota/);
 });
-test('self-status limits map the gateway entry shape: units, labels, exceeded flags, stable ids',async()=>{
+test('self-status limits map the gateway entry shape: units, labels, exceeded flags, stable ids',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-11-30T12:00:00Z')});
  const entry=(id:string,source:string,metric:string,window:string,used:number,limit:number,extra:object={})=>({id,source,metric,window,scope:{type:'global',value:null},limit,used,exceeded:false,resetAt:'2026-12-08T00:00:00Z',...extra});
  const limits=(used:number)=>[
   entry('usage_limit:weekly','usage_limit','usd','weekly',used,100),
@@ -765,7 +794,7 @@ test('self-status limits map the gateway entry shape: units, labels, exceeded fl
   entry('token_limit:t1','token_limit','tokens','daily',0,0,{tokenMetric:'input',scope:{type:'model',value:'vendor/chat'}}),
   entry('unrecognized','constructor','other','unknown',1,2,{scope:{type:'provider',value:'vendor/se\u0000cret'}}),
   entry('key_quota:tpm','key_quota','tokens','minute',999,1000),
-  entry('budget','budget','usd','weekly',2,8),
+  entry('budget','budget','usd','weekly',9,8,{exceeded:true}),
   entry('','key_quota','usd','monthly',1,2),
   entry('x'.repeat(257),'key_quota','usd','monthly',1,2),
   {id:'no-amount',exceeded:true},
@@ -782,15 +811,77 @@ test('self-status limits map the gateway entry shape: units, labels, exceeded fl
  assert.deepEqual(rest.map(l=>[l.label,l.amount.unit,l.status]),[
   ['Spend limit weekly (status)','usd','ok'],['Key quota minute tokens (status)','tokens','ok'],
   ['Key quota minute requests (status)','requests','exhausted'],['Token limit daily input tokens [vendor/chat] (status)','tokens','exhausted'],
-  ['Limit [vendor/[redacted]] (status)','unknown','ok'],
+  ['Limit [vendor/[redacted]] (status)','unknown','ok'],['Budget weekly (status)','usd','exhausted'],
  ]);
+ assert.equal(rest[5].amount.used,9);
+ assert.equal(rest[5].window?.resetsAt,Date.parse('2026-12-08T00:00:00Z'));
  assert.deepEqual(rest[0].amount,{unit:'usd',used:1,limit:100,usedFraction:.01,remaining:99,remainingFraction:.99});
  assert.deepEqual(rest[0].window,{id:rest[0].id,label:'Spend limit weekly',resetsAt:Date.parse('2026-12-08T00:00:00Z')});
- assert.equal(new Set(rest.map(l=>l.id)).size,5);assert.equal(rest[0].scope.windowId,rest[0].id);
+ assert.equal(new Set(rest.map(l=>l.id)).size,6);assert.equal(rest[0].scope.windowId,rest[0].id);
  assert.equal(rest[1].amount.used,10);assert.equal(b.limits.find(l=>l.label===rest[1].label)?.amount.used,999);
  const ids=(r:typeof a)=>Object.fromEntries(r.limits.map(l=>[l.label,l.id]));
  assert.deepEqual(ids(b),ids(a));assert.equal(b.limits.find(l=>l.label==='Spend limit weekly (status)')?.amount.usedFraction,.5);
  const both=await run(limits(1),{weeklySpentUsd:1,weeklyLimitUsd:100});
- assert.deepEqual(both.limits.map(l=>l.label).filter(label=>/weekly/i.test(label)),['Personal weekly','Weekly spend']);
+ assert.deepEqual(both.limits.map(l=>l.label).filter(label=>/weekly/i.test(label)),['Personal weekly','Weekly spend','Budget weekly (status)']);
  assert.match(a.notes!.join(' '),/input: 10, output: 4, list-price: 5/);assert.doesNotMatch(a.notes!.join(' '),/No usable usage data/);
+});
+
+for(const [when,offset] of [['already past',-1],['exact boundary',0],['future',1]] as const){
+ test(`[M1] fixed windows at ${when} preserve dated counters but only future limits bind`,async t=>{
+  const now=Date.parse('2026-12-09T12:00:00Z'),resetAt=new Date(now+offset).toISOString();
+  t.mock.timers.enable({apis:['Date'],now});
+  for(const used of [2,8]){
+   const legacy={allowed:true,personal:{dailySpentUsd:used,dailyLimitUsd:8,dailyResetAtIso:resetAt}};
+   const self={limits:[
+    {id:'token_limit:weekly',source:'token_limit',metric:'tokens',window:'weekly',used,limit:8,resetAt},
+    {id:'budget:monthly',source:'budget',metric:'usd',window:'monthly',used,limit:8,resetAt},
+   ]};
+   const full=await usageReport(false,'secret',legacy,self);
+   const status=used===8?'exhausted':'ok';
+   assert.deepEqual(full.limits.map(l=>[l.amount.used,l.status,l.scope.shared,l.window?.resetsAt]),
+    Array(3).fill([used,status,offset>0,now+offset]));
+   for(const mode of [undefined,self]){
+    const native=await usageReport(true,'secret',legacy,mode);
+    assert.deepEqual(native.limits.map(l=>l.amount.unit),offset<=0?[]:mode?['usd','tokens']:['usd']);
+    if(offset<=0){
+     const notes=native.notes!.join(' ');
+     assert.match(notes,/expired.*unknown/i);
+     assert.ok(notes.includes(`Personal daily: ${used} / 8 usd, ${status}, ended ${resetAt}`));
+    }
+   }
+  }
+ });
+}
+
+test('[M1] an expired week cannot confirm a live legacy cap or supply precision to a live self-service cap',async t=>{
+ const past='2026-12-09T00:00:00Z',future='2026-12-16T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T12:00:00Z')});
+ for(const staleSelf of [true,false]){
+  const legacy={allowed:true,personal:{weeklySpentUsd:2,weeklyLimitUsd:1.0000004,weeklyExceeded:true,
+   weeklyResetAtIso:staleSelf?future:past}};
+  const self={limits:[{id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',
+   used:0.25,limit:1,exceeded:false,resetAt:staleSelf?past:future}]};
+  const full=await usageReport(false,'secret',legacy,self);
+  assert.deepEqual(full.limits.map(l=>[l.amount.used,l.scope.shared,l.window?.resetsAt]),
+   [[2,false,Date.parse(staleSelf?future:past)],[0.25,!staleSelf,Date.parse(staleSelf?past:future)]]);
+  const native=await usageReport(true,'secret',legacy,self);
+  assert.deepEqual(native.limits.map(l=>[l.amount.used,l.amount.limit,l.amount.remaining,l.status]),
+   staleSelf?[]:[[0.25,1,0.75,'ok']]);
+ }
+});
+
+test('[M1] a past sliding edge or oldest charge expiry is not a fixed-window reset',async t=>{
+ const resetAt='2026-12-09T12:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse(resetAt)+1000});
+ const legacy={allowed:true,personal:{fiveHourSpentUsd:6,fiveHourLimitUsd:5,fiveHourResetAtIso:resetAt}};
+ const self={limits:[{id:'key_quota:tpm',source:'key_quota',metric:'tokens',window:'minute',used:900,limit:1000,resetAt}]};
+ const native=await usageReport(true,'secret',legacy,self);
+ assert.deepEqual(native.limits.map(l=>[l.amount.used,l.status,l.window?.resetsAt]),
+  [[6,'exhausted',undefined],[900,'warning',undefined]]);
+});
+
+test('[M1] stored and live quota caches cannot reuse either pre-expiry projection',()=>{
+ const versions=[createUsageProvider(config).cacheVersion,createUsageProvider(liveConfig).cacheVersion];
+ assert.notEqual(versions[0],versions[1]);
+ for(const version of versions)assert.ok(version!==undefined && version>18);
 });

@@ -6,7 +6,7 @@ import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
 import type { Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {AuthStorage} from '@oh-my-pi/pi-ai';
+import {AuthStorage,generateImage} from '@oh-my-pi/pi-ai';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Agent} from '@oh-my-pi/pi-agent-core';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
@@ -396,7 +396,7 @@ async function separateExtension(root:string):Promise<typeof installOmniRoute>{
   return copy.installOmniRoute;
 }
 
-type OpenRegistry=()=>{registry:ModelRegistry;bind:BindFactory};
+type OpenRegistry=(cacheDbPath?:string)=>{registry:ModelRegistry;bind:BindFactory};
 async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,root:string,openRegistry:OpenRegistry)=>Promise<void>,
   seed?:(previous:ModelRegistry,sourceId:string)=>Promise<void>,registrations:'live'|'once'='live',load?:typeof separateExtension){
   const root=await mkdtemp(join(tmpdir(),'omp-native-lifecycle-'));
@@ -409,8 +409,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
     setAgentDir(root);
     auth=await AuthStorage.create(join(root,'auth.db'));
     auth.keys.setResolver(async()=> 'fixture-key');
-    const createRegistry=()=>new ModelRegistry(auth!,undefined,{
-      ignoreLocalModelConfig:true,
+    const createRegistry=(cacheDbPath?:string)=>new ModelRegistry(auth!,undefined,{
+      ignoreLocalModelConfig:true,cacheDbPath,
       fetch:async()=>{throw new Error('Unexpected registry network request');},
     });
     if(seed){
@@ -501,8 +501,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       return binding;
     };
     const registries:ModelRegistry[]=[];
-    const openRegistry:OpenRegistry=()=>{
-      const registry=createRegistry();
+    const openRegistry:OpenRegistry=cacheDbPath=>{
+      const registry=createRegistry(cacheDbPath);
       registries.push(registry);
       return {registry,bind:bindRegistry(registry)};
     };
@@ -746,6 +746,211 @@ test('sessionless CLI discovery protects native requests and applies reported co
     expectPrivate(await nativeRequest(registry,'cli-cached'));
   });
 },10000);
+
+const imageRow={id:'fixture-render',type:'image'};
+const imageDiscovery=async()=>Response.json({data:[imageRow]});
+const imageRequest={prompt:'a square'};
+const imageResult='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+async function checkImageDispatch(target:Model,baseUrl:string){
+  const calls:{url:string;method?:string;redirect?:string;auth:string|null}[]=[];
+  let inline=true;
+  const send=()=>generateImage(target,imageRequest,{apiKey:'fixture-image-key',signal:AbortSignal.timeout(2000),
+    fetch:async(input,init)=>{
+      calls.push({url:String(input),method:init?.method,redirect:init?.redirect,auth:new Headers(init?.headers).get('authorization')});
+      return Response.json({data:[inline?{b64_json:imageResult}:{url:`${baseUrl}/private-result`}]});
+    }});
+  expect((await send()).images[0]?.data).toBe(imageResult);
+  inline=false;
+  await expect(send()).rejects.toThrow();
+  const post={url:`${baseUrl}/images/generations`,method:'POST',redirect:'error',auth:'Bearer fixture-image-key'};
+  expect(calls).toEqual([post,post]);
+}
+
+test('image hooks bind each registry to its own gateway and survive removal of the newer source',async()=>{
+  await withNativeRegistry(async(first,bindFirst)=>{
+    const a='http://127.0.0.1:20128/a/v1',b='http://127.0.0.1:20128/b/v1';
+    const original=await bindFirst('image-first',{OMNIROUTE_BASE_URL:a},imageDiscovery);
+    const retained=first.find('omniroute',imageRow.id)!;
+    await withNativeRegistry(async(second,bindSecond)=>{
+      const other=await bindSecond('image-second',{OMNIROUTE_BASE_URL:b},imageDiscovery);
+      const neighbor=second.find('omniroute',imageRow.id)!;
+      await checkImageDispatch({...retained},a);
+      await checkImageDispatch(neighbor,b);
+      let resolved=0;
+      const send=(model:Model)=>generateImage(model,imageRequest,{apiKey:()=>{resolved++;return 'fixture-key';},
+        fetch:async()=>Response.json({data:[{b64_json:imageResult}]})});
+      await expect(send({...retained,baseUrl:b})).rejects.toThrow();
+      // Removing the registry that installed the shared hook must not retire the selected owner.
+      const targets:string[]=[];
+      await generateImage(retained,imageRequest,{
+        apiKey:async()=>{second.clearSourceRegistrations(other.sourceId);return 'fixture-key';},
+        fetch:async input=>{targets.push(String(input));return Response.json({data:[{b64_json:imageResult}]});},
+      });
+      expect(targets).toEqual([`${a}/images/generations`]);
+      await checkImageDispatch(retained,a);
+      await expect(send(neighbor)).rejects.toThrow();
+      expect(resolved).toBe(0);
+    },undefined,'live',separateExtension);
+    const captured=getProviderHooks('omniroute')!.generateImage!;
+    let posts=0;
+    const send=async()=>{posts++;return Response.json({data:[]});};
+    await expect(generateImage({...retained,resolveHeaders:undefined},imageRequest,{
+      apiKey:async()=>{first.clearSourceRegistrations(original.sourceId);return 'fixture-key';},fetch:send,
+    })).rejects.toThrow();
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+    await expect(captured(retained,imageRequest,{apiKey:'fixture-key',fetch:send})).rejects.toThrow();
+    expect(posts).toBe(0);
+  });
+},15000);
+
+test('an ambiguous same-source CLI removal cannot expose the native URL downloader',async()=>{
+  await withNativeRegistry(async(first,bindFirst,_root,openRegistry)=>{
+    const owner=await bindFirst(undefined,{},imageDiscovery);
+    await first.refreshRuntimeProviders('online');
+    const target=first.find('omniroute',imageRow.id)!;
+    const next=openRegistry();
+    const neighbor=await next.bind();
+    expect(neighbor.sourceId).toBe(owner.sourceId);
+    next.registry.clearSourceRegistrations(neighbor.sourceId);
+    const calls:string[]=[];
+    await expect(generateImage(target,imageRequest,{apiKey:'fixture-key',fetch:async input=>{
+      calls.push(String(input));
+      return Response.json({data:[{url:'https://unapproved.invalid/result'}]});
+    }})).rejects.toThrow();
+    // Ambiguous ownership can refuse before the POST, never after a download.
+    expect(calls.filter(url=>url!==`${target.baseUrl}/images/generations`)).toEqual([]);
+    expect(calls.length).toBeLessThanOrEqual(1);
+    first.clearSourceRegistrations(owner.sourceId);
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+  },undefined,'once');
+},10000);
+
+async function seedImageCache(previous:ModelRegistry,sourceId:string,scoped=false){
+  const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+  previous.registerProvider('omniroute',{baseUrl:config.baseUrl,apiKey:'fixture-key',authHeader:true,
+    api:'omniroute-chat',streamSimple:streamOmniRoute,fetchDynamicModels:async()=>
+      mapCatalog({data:scoped?[chatRow,imageRow]:[imageRow]},config).models},sourceId);
+  await previous.refreshRuntimeProviders('online');
+}
+
+async function expectAmbiguousImage(target:Model){
+  let lookups=0,posts=0;
+  await expect(generateImage(target,imageRequest,{
+    apiKey:()=>{lookups++;return 'fixture-key';},
+    fetch:async()=>{posts++;return Response.json({data:[{b64_json:imageResult}]});},
+  })).rejects.toThrow(/image source/i);
+  expect(lookups).toBe(0);
+  expect(posts).toBe(0);
+}
+
+test('a private image cache cannot borrow a second live CLI at the same gateway',async()=>{
+  await withNativeRegistry(async(_first,_bind,root,openRegistry)=>{
+    const {registry,bind}=openRegistry(join(root,'private.db'));
+    await seedImageCache(registry,join(root,'seed.ts'));
+    await bind();
+    await registry.refreshRuntimeProviders('offline');
+    const cached=registry.find('omniroute',imageRow.id)!;
+    await withNativeRegistry(async(other,bindOther)=>{
+      const neighbor=await bindOther(undefined,{},imageDiscovery);
+      await expectAmbiguousImage(cached);
+      await other.refreshRuntimeProviders('online');
+      // Fresh provenance still works; just matching an ID and URL is not enough.
+      await checkImageDispatch(other.find('omniroute',imageRow.id)!,cached.baseUrl);
+      await expectAmbiguousImage(cached);
+      other.clearSourceRegistrations(neighbor.sourceId);
+      await checkImageDispatch(cached,cached.baseUrl);
+    },undefined,'once');
+  },undefined,'once');
+},15000);
+
+test('a sessionless image in a private offline cache stays guarded across distinct and same-path clears',async()=>{
+  await withNativeRegistry(async(samePath,bindSame,root,openRegistry)=>{
+    const {registry,bind}=openRegistry(join(root,'private.db'));
+    await seedImageCache(registry,join(root,'seed.ts'));
+    let discoveries=0;
+    const owner=await bind(undefined,{},async()=>{discoveries++;return new Response(null,{status:503});});
+    await registry.refreshRuntimeProviders('offline');
+    const cached=registry.find('omniroute',imageRow.id)!;
+    expect(cached.kind).toBe('image');
+    await withNativeRegistry(async(other,bindOther)=>{
+      const neighbor=await bindOther();
+      other.clearSourceRegistrations(neighbor.sourceId);
+      await checkImageDispatch(cached,cached.baseUrl);
+    },undefined,'once');
+
+    // Losing the alias makes ownership ambiguous. Refusal is safe, SDK fallback is not.
+    const neighbor=await bindSame();
+    await expectAmbiguousImage(cached);
+    samePath.clearSourceRegistrations(neighbor.sourceId);
+    await expectAmbiguousImage(cached);
+    expect(discoveries).toBe(0);
+    registry.clearSourceRegistrations(owner.sourceId);
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+  },undefined,'once');
+},15000);
+
+for(const [stage,status] of [['initial lookup',0],['credential refresh',401],['edit fallback',404]] as const){
+  test(`removing a cached CLI image source during ${stage} blocks the pending POST`,async()=>{
+    await withNativeRegistry(async(registry,bind)=>{
+      let discoveries=0;
+      const offline=async()=>{discoveries++;return new Response(null,{status:503});};
+      const owner=await bind(undefined,{},offline);
+      await registry.refreshRuntimeProviders('offline');
+      const cached=registry.find('omniroute',imageRow.id)!;
+      const request=status===404?{...imageRequest,inputImages:[{data:imageResult,mimeType:'image/png'}]}:imageRequest;
+      const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+      const posts:string[]=[];
+      const result=generateImage(cached,request,{
+        signal:AbortSignal.timeout(3000),
+        apiKey:async()=>{
+          if(status && !posts.length)return 'initial-key';
+          entered.resolve();
+          await release.promise;
+          return 'late-key';
+        },
+        fetch:async input=>{
+          posts.push(new URL(String(input)).pathname);
+          if(status && posts.length===1)return new Response(null,{status});
+          return Response.json({data:[{b64_json:imageResult}]});
+        },
+      }).then(()=>undefined,error=>error);
+      try{
+        await Promise.race([entered.promise,result.then(()=>{throw new Error('Expected pending image credentials');})]);
+        registry.clearSourceRegistrations(owner.sourceId);
+        // An identical replacement registration cannot authorize the old request.
+        if(status)await bind(undefined,{},offline);
+      }finally{release.resolve();}
+      const error=await result;
+      expect(posts).toEqual(status?[status===404?'/v1/images/edits':'/v1/images/generations']:[]);
+      expect(String(error)).toMatch(/image source.*no longer active/i);
+      expect(discoveries).toBe(0);
+    },seedImageCache,'once');
+  },10000);
+}
+
+for(const scoped of [false,true]){
+  test(`a warm image stays guarded without rediscovery after another CLI clears its hooks (legacy chat=${scoped})`,async()=>{
+    const baseUrl='http://127.0.0.1:20128/v1';
+    await withNativeRegistry(async(first,bindFirst)=>{
+      let discoveries=0;
+      const owner=await bindFirst(undefined,{},async()=>{discoveries++;return new Response(null,{status:503});});
+      await first.refreshRuntimeProviders('offline');
+      const cached=first.find('omniroute',imageRow.id)!;
+      if(scoped)expect(first.find('omniroute',chatRow.id)?.api).toBe('omniroute-chat');
+      await checkImageDispatch(cached,baseUrl);
+      await withNativeRegistry(async(second,bindSecond)=>{
+        const neighbor=await bindSecond();
+        await second.refreshRuntimeProviders('online');
+        second.clearSourceRegistrations(neighbor.sourceId);
+        await checkImageDispatch(cached,baseUrl);
+      },undefined,'once');
+      if(scoped)expect(getProviderHooks('omniroute')?.stream).toBeUndefined();
+      expect(discoveries).toBe(0);
+      first.clearSourceRegistrations(owner.sourceId);
+      expect(getProviderHooks('omniroute')).toBeUndefined();
+    },(previous,sourceId)=>seedImageCache(previous,sourceId,scoped),'once');
+  },15000);
+}
 
 // Pin the old provider and row, independent of the upgraded extension's mapping.
 const legacyRow={id:'cx/gpt-6.1-sol',pricing:{input:1,output:2}};
@@ -1163,10 +1368,11 @@ function expectProtected(headers:Headers,id:string){
   expect(headers.get('x-session-id')).toBe(expectedTag(id));
 }
 
-async function privateChatOrRefusal(owner:BoundSession,target:Model,requestId:string,options:SimpleStreamOptions){
+async function privateChatOrRefusal(owner:BoundSession,target:Model,requestId:string,options:SimpleStreamOptions,
+  send:typeof streamSimple|typeof stream=streamSimple){
   const requests:Request[]=[];
   const dispatch=async()=>{
-    const events=streamSimple(target,context,{
+    const events=send(target,context,{
       ...options,apiKey:'fixture-key',signal:AbortSignal.timeout(2500),
       fetch:async(input,init)=>{
         requests.push(new Request(input,init));
@@ -1186,12 +1392,12 @@ async function privateChatOrRefusal(owner:BoundSession,target:Model,requestId:st
     return;
   }
   expect(result.stopReason).toBe('stop');
-  expect(result.usage.cost.total).toBe(0.0123);
   expect(requests).toHaveLength(1);
   const request=requests[0];
+  expectPrivate(request.headers);
   expect(request.redirect).toBe('manual');
   expect(request.headers.get('authorization')).toBe('Bearer fixture-key');
-  expectPrivate(request.headers);
+  expect(result.usage.cost.total).toBe(0.0123);
   expect(await request.json()).toMatchObject({model:target.id});
   const record=(await inspected(owner,'last 10')).find(row=>row.requestId===requestId);
   expect(record).toMatchObject({requestedModel:target.id,observedResponses:1,cost:{source:'reported',usd:0.0123},
@@ -1561,6 +1767,25 @@ async function seedSharedCache(previous:ModelRegistry,sourceId:string){
   await previous.refreshRuntimeProviders('online');
   expect(previous.find('omniroute',sharedCacheRow.id)?.api).toBe('openai-completions');
 }
+
+test('a private offline native chat cache stays protected after a distinct CLI unloads',async()=>{
+  await withNativeRegistry(async(_first,_bind,root,openRegistry)=>{
+    const {registry,bind}=openRegistry(join(root,'private.db'));
+    await seedSharedCache(registry,join(root,'seed.ts'));
+    const cli=await bind(undefined,protectedEnv);
+    await registry.refreshRuntimeProviders('offline');
+    const target=registry.find('omniroute',sharedCacheRow.id)!;
+    expect(target.api).toBe('openai-completions');
+    await withNativeRegistry(async(other,bindOther)=>{
+      const neighbor=await bindOther();
+      other.clearSourceRegistrations(neighbor.sourceId);
+      await privateChatOrRefusal(cli,target,'private-simple',{},streamSimple);
+      await privateChatOrRefusal(cli,target,'private-raw',{},stream);
+    },undefined,'once');
+    await registry.refreshRuntimeProviders('online');
+    expectPrivate(await nativeRequest(registry,'after-private-refresh'));
+  },undefined,'once');
+},15000);
 
 test('two live sessionless registries sharing an extension path cannot trade controls through a warm catalog',async()=>{
   const row=sharedCacheRow;

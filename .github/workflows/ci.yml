@@ -20,6 +20,19 @@ on:
         type: string
         required: false
         default: ''
+    outputs:
+      filename:
+        description: Canonical npm tarball filename
+        value: ${{ jobs.verify.outputs.filename }}
+      sha256:
+        description: SHA-256 of the canonical npm tarball
+        value: ${{ jobs.verify.outputs.sha256 }}
+      node:
+        description: Exact Node version whose bundled npm dry-ran the canonical tarball
+        value: ${{ jobs.minimum-host.outputs.node }}
+      npm:
+        description: Exact npm version that dry-ran the canonical tarball
+        value: ${{ jobs.minimum-host.outputs.npm }}
 
 permissions:
   contents: read
@@ -157,20 +170,29 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
+          CANONICAL: ${{ matrix.canonical }}
         run: |
           mkdir -p dist
           ${{ matrix.npm }} pack --ignore-scripts --json --pack-destination dist > dist/pack.json
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
-          import { readFileSync, appendFileSync } from 'node:fs';
+          import { appendFileSync, lstatSync, readFileSync } from 'node:fs';
+          import { hash } from 'node:crypto';
           const pack = JSON.parse(readFileSync('dist/pack.json', 'utf8'))['@actu4l-human/omp-omniroute'];
           assert.equal(pack.name, '@actu4l-human/omp-omniroute');
           assert.match(pack.version, /^\d+\.\d+\.\d+$/);
+          assert.equal(pack.filename, `actu4l-human-omp-omniroute-${pack.version}.tgz`);
           if (process.env.RELEASE_TAG) assert.equal(process.env.RELEASE_TAG, `v${pack.version}`);
           const allowed = new Set(['package.json', 'index.ts', 'README.md', 'CHANGELOG.md', 'LICENSE', '.env.example', 'overrides.example.json']);
           const paths = new Set(pack.files.map(file => file.path));
           for (const file of paths) assert.ok(allowed.has(file) || /^(src\/[^/]+\.ts|docs\/[^/]+\.md)$/.test(file), `Unexpected package file: ${file}`);
           for (const file of [...allowed, 'src/extension.ts']) assert.ok(paths.has(file), `Missing package file: ${file}`);
+          // Hash the package before the first smoke, not the artifact ZIP.
+          if (process.env.CANONICAL === 'true') {
+            const path = `dist/${pack.filename}`;
+            assert.ok(lstatSync(path).isFile());
+            appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${hash('sha256', readFileSync(path))}\n`);
+          }
           appendFileSync(process.env.GITHUB_OUTPUT, `filename=${pack.filename}\n`);
           NODE
       - name: Exercise the packed extension with the real OMP CLI
@@ -182,6 +204,9 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
           retention-days: 14
+    outputs:
+      filename: ${{ matrix.canonical && steps.pack.outputs.filename || '' }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
 
   host-binary:
     name: Host binary smoke (OMP release, linux-x64)
@@ -189,7 +214,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
@@ -198,14 +224,17 @@ jobs:
           node-version: '26'
           check-latest: true
           cache: npm
-      - name: Install pinned package manager
+      - &pinned-npm
+        name: Install pinned package manager
         run: npm install --global npm@12.2.2
       - name: Install dependencies
         run: npm ci
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+      - &package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npm-package
           path: dist
+          digest-mismatch: error
       - name: Download and verify the OMP release binary matching the pinned SDK
         shell: bash
         env:
@@ -224,6 +253,93 @@ jobs:
           chmod +x "$dir/omp-linux-x64"
           test "$("$dir/omp-linux-x64" --version)" = "omp/$version"
           echo "OMNIROUTE_SMOKE_CLI=$dir/omp-linux-x64" >> "$GITHUB_ENV"
+      - &integrity
+        name: Verify the single downloaded package before use
+        id: integrity
+        shell: bash
+        env:
+          EXPECTED_FILENAME: ${{ needs.verify.outputs.filename }}
+          EXPECTED_SHA256: ${{ needs.verify.outputs.sha256 }}
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { appendFileSync, createReadStream, lstatSync, readdirSync } from 'node:fs';
+          const { EXPECTED_FILENAME, EXPECTED_SHA256 } = process.env;
+          assert.match(EXPECTED_SHA256 ?? '', /^[0-9a-f]{64}$/);
+          assert.deepEqual(readdirSync('dist'), [EXPECTED_FILENAME]);
+          const path = `dist/${EXPECTED_FILENAME}`;
+          assert.ok(lstatSync(path).isFile());
+          const digest = createHash('sha256');
+          for await (const chunk of createReadStream(path)) digest.update(chunk);
+          assert.equal(digest.digest('hex'), EXPECTED_SHA256, 'Package SHA-256 mismatch');
+          appendFileSync(process.env.GITHUB_OUTPUT, `tarball=${path}\n`);
+          NODE
       - name: Exercise the packed extension with the release binary
         shell: bash
-        run: npm run test:cli -- dist/*.tgz
+        env:
+          VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
+        run: npm run test:cli -- "$VERIFIED_TARBALL"
+
+  minimum-host:
+    name: Minimum supported OMP host (linux-x64)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      node: ${{ steps.dry-run.outputs.node }}
+      npm: ${{ steps.dry-run.outputs.npm }}
+    steps:
+      - *checkout
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26'
+          check-latest: true
+          package-manager-cache: false
+      - *package
+      - *integrity
+      # Exercise the publisher's bundled npm here, before installing the development pin.
+      - name: Dry-run the verified package without credentials
+        id: dry-run
+        shell: bash
+        env:
+          VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
+        run: |
+          node_version=$(node -p 'process.versions.node')
+          npm_version=$(npm --version)
+          [[ "$node_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$npm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          npm publish "./$VERIFIED_TARBALL" --dry-run --offline --ignore-scripts --registry=https://npm.pkg.github.com
+          printf 'node=%s\nnpm=%s\n' "$node_version" "$npm_version" >> "$GITHUB_OUTPUT"
+      - name: Resolve the declared host minimum
+        id: floor
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { appendFileSync, readFileSync } from 'node:fs';
+          const { host, tested } = JSON.parse(readFileSync('package.json', 'utf8')).omp.compatibility;
+          assert.match(host, /^>=\d+\.\d+\.\d+$/);
+          const version = host.slice(2);
+          assert.ok(Array.isArray(tested) && tested.includes(version), 'Missing tested minimum host');
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+          NODE
+      - *pinned-npm
+      - run: npm ci
+      - name: Install and verify both minimum SDKs without changing the lockfile
+        env:
+          FLOOR: ${{ steps.floor.outputs.version }}
+        run: |
+          npm install --no-save --package-lock=false "@oh-my-pi/pi-ai@$FLOOR" "@oh-my-pi/pi-coding-agent@$FLOOR"
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          for (const name of ['@oh-my-pi/pi-ai', '@oh-my-pi/pi-coding-agent']) {
+            const { version } = JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8'));
+            assert.equal(version, process.env.FLOOR, name);
+            console.log(`${name}: ${version}`);
+          }
+          NODE
+      - run: npm run test:integration
+      - name: Exercise the canonical package with the minimum OMP CLI
+        env:
+          VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
+        run: npm run test:cli -- "$VERIFIED_TARBALL"

@@ -123,13 +123,14 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
    if(l.source==='budget' && l.id==='budget' && window===period)duplicate=spend;
    if(l.source==='usage_limit' && l.id===`usage_limit:${window}`)duplicate=report.limits.find(row=>row.id===`personal:${window}`);
   }
-  // Neither probe can confirm a reading from the other side of a rollover.
-  if(duplicate && expired(resetsAt)!==expired(duplicate.window?.resetsAt))duplicate=undefined;
+  // Take a later daily reading whole. A budget cannot supply counters for
+  // a different summary window, even if neither reset has passed yet.
+  const priorReset=duplicate?.window?.resetsAt;
+  const differentResets=priorReset!==undefined && resetsAt!==undefined && priorReset!==resetsAt;
+  const rollover=l.source==='usage_limit' && window==='daily' && differentResets;
+  if(duplicate && !rollover && (expired(resetsAt)!==expired(priorReset) || duplicate===spend && differentResets))duplicate=undefined;
   if(duplicate){
-   const amount=duplicate.amount,priorReset=duplicate.window?.resetsAt;
-   // Concurrent probes can straddle midnight. Daily resets are comparable;
-   // weekly ones may be provider-specific, so self-service takes precedence.
-   const rollover=l.source==='usage_limit' && window==='daily' && priorReset!==undefined && resetsAt!==undefined && priorReset!==resetsAt;
+   const amount=duplicate.amount;
    if(rollover && priorReset>resetsAt)continue;
    const weekly=l.source==='usage_limit' && window==='weekly';
    if(weekly)duplicate.scope.shared=true;
@@ -193,7 +194,6 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  }
  // These permissions are independent. Neither a refusal nor a missing proxy
  // route on one endpoint should hide measurements from the other.
- const startedAt=Date.now();
  const [legacy,self]=await Promise.all([probe('usage'),config.liveQuotaRefresh===true?probe('meStatus'):undefined]);
  if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
  const report:Report={provider:PROVIDER,fetchedAt:Date.now(),limits:[],notes:[]};
@@ -217,13 +217,14 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
   }
  }
  const hasReadings=report.limits.length>personalCount;
- const expired=(at:number|undefined)=>at!==undefined && startedAt<=at && at<=report.fetchedAt;
+ const expired=(at:number|undefined)=>at!==undefined && at<=report.fetchedAt;
  if(self?.data)mergeSelfStatus(report,self.data,labelText,expired);
  if(weekly && !weekly.scope.shared)(weekly.notes??=[]).push('Weekly reset not confirmed by self-service; this provider-specific window may differ from key enforcement.');
  for(const row of report.limits){
-  if(row.window?.resetLabel===minuteBucket || !expired(row.window?.resetsAt))continue;
+  // Neither a sliding bucket edge nor the oldest rolling charge ends a fixed window.
+  if(row.window?.resetLabel===minuteBucket || row.window?.resetLabel===oldestSpend || !expired(row.window?.resetsAt))continue;
   row.scope.shared=false;
-  (row.notes??=[]).push('This window expired during the usage checks; current allowance is unknown.');
+  (row.notes??=[]).push('This window has expired; current allowance is unknown.');
  }
  const usable=report.limits.length>0 || report.notes.length>0;
  const statusNote=self?self.error:SELF_STATUS_SKIPPED;
@@ -266,8 +267,8 @@ function nativeReport(report:UsageReport):UsageReport{
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- // Keep both modes separate and retire reports with stale or sliding reset deadlines.
- return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?18:17,retainLastGoodOnFailure:false,validatesCredentials:false,
+ // Only live reports include self-service budgets.
+ return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?21:19,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

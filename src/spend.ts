@@ -51,6 +51,7 @@ export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (stri
   }
   const notes=['costUsd is the billed cost (flat-rate subscriptions count $0); listPriceUsd prices the same usage at list price. Totals can be partial for requests without a price.'];
   if(coverage?.truncatedByRetention===true)notes.push('The requested range exceeds the gateway usage-history retention; totals cover retained history only.');
+  if(root.range!==undefined && root.range!==range)notes.push('The gateway range does not match the requested range. Totals may cover a different period.');
   return {
     range,generatedAt:str(root.generatedAt,40),
     ...(coverage?{coverage:{from:str(coverage.from,40),to:str(coverage.to,40),retentionDays:num(coverage.retentionDays),...(typeof coverage.truncatedByRetention==='boolean'?{truncatedByRetention:coverage.truncatedByRetention}:{})}}:{}),

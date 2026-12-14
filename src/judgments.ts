@@ -43,9 +43,10 @@ function isJudgeRow(row:Record<string,unknown>):boolean {
     (row.api_format==='systemone' && Array.isArray(row.supported_endpoints) && row.supported_endpoints.includes('decisions'));
 }
 
-async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeof fetch,envKey?:string):Promise<unknown[]> {
+async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeof fetch,envKey:string|undefined,
+  signal:AbortSignal,beforeNextPage:()=>void):Promise<unknown[]> {
   // Validate the shared catalog before filtering: a valid empty selection must clear the cached roster.
-  const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'judges',envKey,isJudgeRow);
+  const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'judges',envKey,{usableRow:isJudgeRow,signal,beforeNextPage});
   const status=headers.get('X-OmniRoute-Catalog-Status')?.trim().toLowerCase();
   const marker=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
   // Returning a partial roster would evict authorized last-good rows from OMP's cache.
@@ -63,14 +64,28 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
   const restore=cascade?watchDecisions(cascade):undefined;
   const include=config.include.map(compileGlob),exclude=config.exclude.map(compileGlob);
   // Both providers read the same catalog. Share only overlapping reads for the same resolved key.
-  const pending=new Map<string|undefined,Promise<unknown[]>>();
-  function discover(key:string|undefined){
-    let request=pending.get(key);
-    if(!request){
-      request=fetchJudgeRows(config,key,fetchImpl,envKey).finally(()=>pending.delete(key));
-      pending.set(key,request);
+  const disabledError=()=>new GatewayError('OmniRoute judgment discovery is disabled','cancelled');
+  const pending=new Map<string|undefined,{rows:Promise<unknown[]>;checks:Set<()=>boolean>;controller:AbortController}>();
+  function authorized(checks:Set<()=>boolean>):boolean {
+    for(const blocked of checks)if(!blocked())return true;
+    return false;
+  }
+  function discover(key:string|undefined,disabled:()=>boolean){
+    const request=pending.get(key);
+    if(request){
+      request.checks.add(disabled);
+      return request.rows;
     }
-    return request;
+    // Only a still-enabled participant can authorize the next shared GET.
+    const checks=new Set([disabled]);
+    const controller=new AbortController();
+    const rows=fetchJudgeRows(config,key,fetchImpl,envKey,controller.signal,()=>{
+      if(!authorized(checks))throw disabledError();
+    }).finally(()=>{
+      if(pending.get(key)?.controller===controller)pending.delete(key);
+    });
+    pending.set(key,{rows,checks,controller});
+    return rows;
   }
 
   // OMP applies base URLs provider-wide. TypeSafe appends /v1/systemone; Decisions appends /decisions.
@@ -79,13 +94,16 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
     [judgmentProviders[1],'decisions','openai-decisions',config.baseUrl],
   ] as const){
     const stateHint=format==='systemone'?' [state: nonempty string or record; wrap arrays in {items}]':'';
+    let generation=0;
     const registration:ProviderConfig={
       api,baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,
       ...(format==='decisions'?{rules:decisionRules}:{}),
       async fetchDynamicModels(key){
         // An empty return would authoritatively evict OMP's last-good roster.
-        if(disabled())throw new GatewayError('OmniRoute judgment discovery is disabled','cancelled');
-        const rows=await discover(key);
+        const started=generation;
+        if(disabled())throw disabledError();
+        const rows=await discover(key,disabled);
+        if(started!==generation || disabled())throw disabledError();
         const seen=new Set<string>();
         const models:(ProviderModelConfig & {supportsTools:false})[]=[];
         for(const candidate of rows){
@@ -107,7 +125,18 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
         return models;
       },
     };
-    const disabled=rememberJudgment(pi,provider,registration.fetchDynamicModels!,format==='decisions'?restore:undefined);
+    // A surviving judge may still need the shared reader. A reattachment
+    // must not revive the retired participant or join an aborted request.
+    const disabled=rememberJudgment(pi,provider,registration.fetchDynamicModels!,()=>{
+      generation++;
+      for(const [key,read] of pending){
+        if(!read.checks.delete(disabled))continue;
+        try {if(authorized(read.checks))continue;}
+        catch { /* Unreadable host settings cannot keep an authenticated read alive. */ }
+        pending.delete(key);
+        read.controller.abort();
+      }
+    },format==='decisions'?restore:undefined);
     pi.registerProvider(provider,registration);
   }
 }

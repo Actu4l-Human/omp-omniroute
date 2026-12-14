@@ -83,6 +83,22 @@ test('paid requests send JSON once to the configured gateway; fal polling only r
   assert.equal(request.headers.get('authorization'),'Bearer fixture-key');
  }
 });
+test('idempotency is restricted to explicit Fal queue requests and never sent to other routes',async()=>{
+ const body={endpoint_id:'fixture/video',transport:'queue',connection_id:'fixture',input:{prompt:'sample'}};
+ const idempotencyKey='omp-5da65bda-d5a8-434a-a941-772c852c341d';
+ const sent:Request[]=[];
+ const send:typeof fetch=async(url,init)=>{sent.push(new Request(url,init));return Response.json({});};
+ await requestGateway(local,'falSubmit','fixture-key',send,{body,idempotencyKey});
+ for(const endpoint of ['search','video','falStatus'] as const){
+  await assert.rejects(requestGateway(local,endpoint,'fixture-key',send,{body,idempotencyKey,jobId:'job'}),{code:'config'});
+ }
+ await assert.rejects(requestGateway(local,'falSubmit','fixture-key',send,{body:{...body,transport:'direct'},idempotencyKey}),{code:'config'});
+ await assert.rejects(requestGateway(local,'falSubmit','fixture-key',send,{body,idempotencyKey:'bad\nvalue'}),{code:'config'});
+ assert.equal(sent.length,1);
+ assert.equal(sent[0].headers.get('Idempotency-Key'),idempotencyKey);
+ assert.equal(sent[0].redirect,'error');
+ assert.deepEqual(await sent[0].json(),body);
+});
 test('usage rejects C0 and DEL in bearer credentials before dispatch',async()=>{
  let sent=false;
  const send:typeof fetch=async()=>{sent=true;return Response.json({});};
@@ -412,6 +428,23 @@ test('already cancelled requests do not send credentials',async()=>{
 });
 test('streamed oversized bodies are bounded without content-length',async()=>{
  await assert.rejects(getGatewayJson(config,'models','secret',(async()=>new Response(new Uint8Array(5*1024*1024+1))) as typeof fetch),/too large/);
+});
+test('[M3] an already cancelled catalog pass never sends credentials',async()=>{
+ let sent=false;
+ await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{sent=true;return Response.json({data:[]});},
+  undefined,AbortSignal.abort()),{code:'cancelled'});
+ assert.equal(sent,false);
+});
+test('[M3] cancellation during page two prevents the next cursor request',async()=>{
+ const superseded=new AbortController();
+ const served:string[]=[];
+ await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+  const id=`provider/chat-${served.length}`;
+  served.push(id);
+  if(served.length===2)superseded.abort();
+  return Response.json({data:[{id}],has_more:true,last_id:id});
+ },undefined,superseded.signal),{code:'cancelled'});
+ assert.deepEqual(served,['provider/chat-0','provider/chat-1']);
 });
 test('external cancellation rejects promptly even if fetch ignores its signal',async()=>{
  const controller=new AbortController();

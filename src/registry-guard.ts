@@ -1,5 +1,6 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
+import {GatewayError} from './gateway.ts';
 import {sharedOwners,type CliHook} from './registration-owners.ts';
 
 type Registry=ExtensionContext['modelRegistry'];
@@ -17,15 +18,30 @@ const settingsSdk=process.versions.bun?await Promise.all([
   if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
 }):undefined;
 
+const none:readonly string[]=[];
+export const settingsWarning='OMP provider settings could not be read. Authenticated discovery was skipped. Check settings and run /omniroute-refresh.';
+
+/** An unavailable SDK has no list; a throwing read must not authorize discovery. */
+export function readDisabledProviders(registry:Registry):readonly string[]|undefined {
+  if(!settingsSdk)return none;
+  const [{cfgDisabledProviders},{settings,isSettingsInitialized}]=settingsSdk;
+  try {
+    if(typeof registry.mirrorInputs!=='function')return none;
+    const scope=registry.mirrorInputs().settings??(isSettingsInitialized()?settings:undefined);
+    return scope?cfgDisabledProviders.get(scope):none;
+  }catch {return undefined;}
+}
+
 export function providerDisabled(registry:Registry,id:string):boolean {
-  if(!settingsSdk)return false;
-  const [{cfgDisabledProviders},{settings}]=settingsSdk;
-  try {return cfgDisabledProviders.get(registry.mirrorInputs().settings??settings).includes(id);}
-  catch {return false;}
+  return readDisabledProviders(registry)?.includes(id)??true;
 }
 
 export const DECISIONS=`${PROVIDER}-decisions`;
 interface JudgeBinding {
+  id:string;
+  source?:string;
+  retired:boolean;
+  retire:()=>void;
   registry?:WeakRef<Registry>;
   decision?:{ref:WeakRef<object>;restore:()=>void};
   registered?:()=>boolean;
@@ -45,29 +61,37 @@ export function rememberDiscovery(fetcher:object,search:object,pi:ExtensionAPI,h
 
 // The dynamic callback gets only a key. Bind it by exact callback identity
 // when OMP supplies the registry, never by provider ID, key or gateway URL.
-export function rememberJudgment(pi:ExtensionAPI,id:string,fetcher:object,restore?:()=>void):()=>boolean {
-  const registered=restore && sources.get(pi);
+export function rememberJudgment(pi:ExtensionAPI,id:string,fetcher:object,retire:()=>void,restore?:()=>void):()=>boolean {
+  const registered=sources.get(pi);
   const decision=restore && {ref:new WeakRef(fetcher),restore};
-  const binding:JudgeBinding={decision,registered,witnessed:!!registered?.()};
+  const binding:JudgeBinding={id,retire,retired:false,decision,registered,witnessed:!!registered?.()};
   judges.set(fetcher,binding);
   if(decision)decisions.add(decision.ref);
   return ()=>{
+    if(binding.retired)return true;
     const registry=binding.registry?.deref();
-    if(registry)return providerDisabled(registry,id);
+    if(registry) {
+      if(!ownsJudgment(registry,id,fetcher))return true;
+      const disabled=readDisabledProviders(registry);
+      if(!disabled)throw new GatewayError(settingsWarning,'cancelled');
+      return disabled.includes(id);
+    }
+    if(binding.registry)return true;
     if(binding.registered?.())binding.witnessed=true;
+    else if(binding.witnessed)return true;
     return false;
   };
 }
 
-function ownsDecisions(registry:Registry,fetcher:object):boolean {
-  if(!registry.getDiscoveryProviderId(DECISIONS))return false;
+function ownsJudgment(registry:Registry,id:string,fetcher:object):boolean {
+  if(!registry.getDiscoveryProviderId(id))return false;
   // A configured provider can share the ID. The mirror snapshot, unlike a
   // queued change notification, already excludes an unregistered callback.
   const {snapshot,unsubscribe}=registry.subscribeMirror(()=>{});
   unsubscribe();
   for(let i=snapshot.changes.length-1;i>=0;i--) {
     const change=snapshot.changes[i];
-    if(change.kind==='register' && change.name===DECISIONS)return change.config.fetchDynamicModels===fetcher;
+    if(change.kind==='register' && change.name===id && change.config.fetchDynamicModels)return change.config.fetchDynamicModels===fetcher;
   }
   return false;
 }
@@ -81,7 +105,7 @@ export function decisionsSurvive(restore:()=>void):boolean {
     const binding=judges.get(fetcher)!;
     if(binding.decision?.restore!==restore || !binding.witnessed)continue;
     const registry=binding.registry?.deref();
-    if(registry && ownsDecisions(registry,fetcher))live=true;
+    if(registry && ownsJudgment(registry,DECISIONS,fetcher))live=true;
     else if(!binding.registry && binding.registered?.())unattached.push(ref);
     else {
       // A collected registry isn't evidence of which registration just left.
@@ -109,6 +133,12 @@ export async function refreshProvider(registry:Registry,id:string):Promise<boole
   }
 }
 
+function removedBy(change:Batch['changes'][number],id:string,source?:string):boolean {
+  return change.kind==='unregister' && change.name===id || !!source && (
+    change.kind==='clearSources' && change.sourceIds.includes(source) ||
+    change.kind==='syncSources' && !change.activeSourceIds.includes(source));
+}
+
 // The native hook is process-wide, but ModelRegistry clears it even when an
 // unrelated registry owns the current hook. Watch the actual source changes,
 // including removals that have no corresponding session_shutdown event.
@@ -118,6 +148,13 @@ export class RegistryGuard {
   #fetcher?:object;
   #registry?:Registry;
   witnessedHook?:object;
+  readonly #judges=new Map<string,JudgeBinding>();
+
+  #retire(judge:JudgeBinding):void {
+    this.#judges.delete(judge.id);
+    judge.retired=true;
+    judge.retire();
+  }
 
   // Unlike the process-wide hook, the web callback belongs to this registry.
   // OMP deletes it synchronously on source clear, before the mirror can run.
@@ -142,6 +179,12 @@ export class RegistryGuard {
     const apply=({changes,discovery}:Batch,initial=false)=>{
       let cleared=false;
       for(const change of changes) {
+        for(const judge of this.#judges.values()){
+          if(removedBy(change,judge.id,judge.source) || change.kind==='register' && change.name===judge.id &&
+            (change.sourceId!==judge.source || change.config.fetchDynamicModels && judges.get(change.config.fetchDynamicModels)!==judge)){
+            this.#retire(judge);
+          }
+        }
         if(change.kind==='register' && change.config.fetchDynamicModels) {
           const fetcher=change.config.fetchDynamicModels;
           const judge=judges.get(fetcher);
@@ -149,8 +192,11 @@ export class RegistryGuard {
             const {decision}=judge;
             // A same-source drain can erase both aliases. Only a current,
             // exact registration (not a queued, retired one) restores ownership.
-            if(decision && (change.name!==DECISIONS || !ownsDecisions(registry,fetcher)))continue;
+            if(change.name!==judge.id || !ownsJudgment(registry,judge.id,fetcher))continue;
+            this.#judges.set(judge.id,judge);
+            judge.source=change.sourceId;
             judge.registry=new WeakRef(registry);
+            judge.retired=false;
             judge.witnessed=true;
             if(decision) {
               decisions.add(decision.ref);
@@ -164,9 +210,7 @@ export class RegistryGuard {
             this.#source=change.sourceId;
             this.#fetcher=fetcher && discoveries.has(fetcher)?fetcher:undefined;
           }
-        } else if(this.#fetcher && (change.kind==='unregister' && change.name===PROVIDER ||
-          change.kind==='clearSources' && this.#source && change.sourceIds.includes(this.#source) ||
-          change.kind==='syncSources' && this.#source && !change.activeSourceIds.includes(this.#source))) {
+        } else if(this.#fetcher && removedBy(change,PROVIDER,this.#source)) {
           this.#source=undefined;
           this.#fetcher=undefined;
           cleared=true;
@@ -185,6 +229,7 @@ export class RegistryGuard {
   stop():void {
     this.witnessedHook=undefined;
     this.#unsubscribe?.();
+    for(const judge of this.#judges.values())this.#retire(judge);
     this.#unsubscribe=undefined;
     this.#registry=undefined;
     this.#fetcher=undefined;

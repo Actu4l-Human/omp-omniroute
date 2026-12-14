@@ -8,6 +8,7 @@ import {speechModelSupportsFormat} from '@oh-my-pi/pi-ai/speech';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {ttsTool} from '@oh-my-pi/pi-coding-agent/tools/tts';
@@ -91,11 +92,12 @@ const data=[
   {id:'restricted-tts',type:'audio',subtype:'speech'},
   ...Object.keys(forcedRoutes).map(id=>({id})),
 ];
-let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry;
+let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry,settings:Settings;
 const requests:{path:string;model:unknown;format?:unknown}[]=[];
 const chatRequests:Record<string,unknown>[]=[];
 const failures:unknown[]=[];
 const handlers=new Map<string,Function>();
+const commands=new Map<string,{handler:(args:string,ctx:unknown)=>Promise<void>}>();
 let catalogGets=0,includeTranscription=false;
 beforeAll(async()=>{
   root=await mkdtemp(join(tmpdir(),'omp-specialty-'));
@@ -152,18 +154,18 @@ beforeAll(async()=>{
     }catch(error){failures.push(error);return new Response('Malformed specialty request',{status:400});}
   }});
   const env={OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/v1`,OMNIROUTE_API_KEY:'fixture-key',
-    OMNIROUTE_TIMEOUT_MS:'2000',OMNIROUTE_OVERRIDES_FILE:join(root,'overrides.json')};
+    OMNIROUTE_VIDEO:'true',OMNIROUTE_TIMEOUT_MS:'2000',OMNIROUTE_OVERRIDES_FILE:join(root,'overrides.json')};
   await Bun.write(env.OMNIROUTE_OVERRIDES_FILE,JSON.stringify({
     ...forcedRoutes,'restricted-tts':{speech_formats:['wav']},
     [pollySpeech]:{speech_formats:['wav','mp3']},[jadeSpeech]:{speech_formats:['wav']},
     [customGoogle]:{speech_formats:['mp3','wav']},[customVertex]:{speech_formats:['mp3','wav','pcm']},
   }));
   auth=await AuthStorage.create(':memory:');
+  settings=Settings.isolated();
   registry=new ModelRegistry(auth,join(root,'models.yml'),{
-    ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
+    ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
-  const commands=new Map<string,unknown>();
   const pi={on:handlers.set.bind(handlers),registerCommand:commands.set.bind(commands),
     registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
       ...config,...(config.apiKey?{apiKey:'fixture-key'}:{}),
@@ -253,6 +255,116 @@ for(const id of ['fixture-image','untyped-image','type-image','api-image']){
     expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
   });
 }
+test('image edits preserve native input encoding, 404 fallback, credential refresh and inline usage',async()=>{
+  const target=model('fixture-image');
+  const calls:{path:string;auth:string|null;body:unknown}[]=[];
+  const result=await generateImage(target,{prompt:'edit',inputImages:[{data:pngBase64,mimeType:'image/png'}]},{
+    signal:AbortSignal.timeout(3000),apiKey:({error})=>error?'refreshed':'initial',
+    fetch:async(input,init)=>{
+      const request=new Request(input,init);
+      expect(request.method).toBe('POST');
+      expect(request.redirect).toBe('error');
+      calls.push({path:request.url,auth:request.headers.get('authorization'),body:await request.json()});
+      if(calls.length===1)return new Response('private challenge',{status:401});
+      if(calls.length===2)return new Response('private error',{status:404});
+      return Response.json({data:[{b64_json:pngBase64,url:'https://unapproved.invalid/ignored'}],usage:{input_tokens:7,output_tokens:3,cost:0.03}});
+    },
+  });
+  expect(calls.map(({path,auth})=>[path,auth])).toEqual([
+    [`${target.baseUrl}/images/edits`,'Bearer initial'],
+    [`${target.baseUrl}/images/edits`,'Bearer refreshed'],
+    [`${target.baseUrl}/images/generations`,'Bearer initial'],
+  ]);
+  for(const call of calls)expect(call.body).toMatchObject({model:target.id,prompt:'edit',response_format:'b64_json',
+    images:[{image_url:`data:image/png;base64,${pngBase64}`}]});
+  expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
+  expect(result.usage).toMatchObject({input:7,output:3,cost:{total:0.03}});
+},5000);
+
+test('image batches reject invalid counts before dispatch and excess inline results before delivery',async()=>{
+  const target=model('fixture-image');
+  const sent:number[]=[];
+  const generate=(count:number|undefined,returned:number)=>generateImage(target,{prompt:'batch',count},{
+    apiKey:'fixture-key',signal:AbortSignal.timeout(2000),fetch:async(_input,init)=>{
+      sent.push(JSON.parse(String(init?.body)).n);
+      return Response.json({data:Array.from({length:returned},()=>({b64_json:pngBase64})),usage:{output_tokens:7}});
+    },
+  });
+  await assert.rejects(generate(undefined,2),/more images|count/i);
+  await assert.rejects(generate(2,3),/more images|count/i);
+  for(const count of [0,1.5,11])await assert.rejects(generate(count,1),/count/i);
+  const batch=await generate(10,10);
+  expect(batch.images).toHaveLength(10);
+  expect(batch.usage.output).toBe(7);
+  expect(sent).toEqual([1,2,10]);
+},5000);
+
+test('image URL-only replies never reach a secondary destination or expose the selected URL',async()=>{
+  const target=model('fixture-image');
+  for(const url of [`${target.baseUrl}/private-result`,'https://unapproved.invalid/private-result','data:image/png;base64,private-result']){
+    const sent:string[]=[];
+    await assert.rejects(generateImage(target,{prompt:'render'},{apiKey:'fixture-key',fetch:async input=>{
+      sent.push(String(input));
+      return Response.json({data:[{url}]});
+    }}),error=>/inline/i.test(String(error)) && !/private-result|fixture-key|unapproved/.test(String(error)));
+    expect(sent).toEqual([`${target.baseUrl}/images/generations`]);
+  }
+});
+
+test('image redirects, advertised oversize and HTTP errors cancel even a stalled body without reflecting it',async()=>{
+  const target=model('fixture-image');
+  for(const status of [307,503,200]){
+    let cancelled=false;
+    const error=await generateImage(target,{prompt:'render'},{apiKey:'fixture-key',signal:AbortSignal.timeout(2000),fetch:async()=>{
+      const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('private body'));},cancel(){cancelled=true;}});
+      return new Response(body,{status,headers:{location:'https://unapproved.invalid/',...(status===200?{'Content-Length':'67108865'}:{})}});
+    }}).then(()=>assert.fail('unsafe response accepted'),err=>err);
+    expect(cancelled).toBe(true);
+    expect(String(error)).toMatch(status===307?/redirect/i:status===503?/503/:/large|limit/i);
+    expect(String(error)).not.toMatch(/unapproved|private|fixture-key/);
+  }
+},5000);
+
+test('image decoding stops on the first excess chunk even when Content-Length claims one byte',async()=>{
+  const chunk=new Uint8Array(1024*1024);
+  let pulls=0,cancelled=false;
+  const request=generateImage(model('fixture-image'),{prompt:'render'},{apiKey:'fixture-key',signal:AbortSignal.timeout(4000),fetch:async()=>
+    new Response(new ReadableStream({
+      pull(controller){if(++pulls>65)controller.close();else controller.enqueue(chunk);},
+      cancel(){cancelled=true;},
+    },{highWaterMark:0}),{headers:{'Content-Length':'1'}})});
+  await assert.rejects(request,/large|limit/i);
+  expect(pulls).toBe(65);
+  expect(cancelled).toBe(true);
+},5000);
+
+for(const stage of ['before','fetch','body'] as const){
+  test(`image cancellation at ${stage} rejects promptly and cleans up a late or stalled body`,async()=>{
+    const abort=new AbortController();
+    const pending=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),cancelled=Promise.withResolvers<void>();
+    let sends=0;
+    if(stage==='before')abort.abort();
+    const request=generateImage(model('fixture-image'),{prompt:'render'},{apiKey:'fixture-key',signal:abort.signal,fetch:async()=>{
+      sends++;
+      if(stage==='fetch'){pending.resolve();await release.promise;}
+      return new Response(new ReadableStream({pull(){pending.resolve();},cancel(){cancelled.resolve();}},{highWaterMark:0}));
+    }});
+    try{
+      if(stage!=='before'){await pending.promise;abort.abort();}
+      await assert.rejects(request,{name:'AbortError'});
+    }finally{release.resolve();}
+    if(stage!=='before')await cancelled.promise;
+    expect(sends).toBe(stage==='before'?0:1);
+  },3000);
+}
+
+test('an image credential resolver failure cannot expose provider details',async()=>{
+  await assert.rejects(generateImage(model('fixture-image'),{prompt:'render'},{
+    apiKey:()=>{throw new Error('private resolver credential');},
+    fetch:async()=>assert.fail('credential failed before dispatch'),
+  }),error=>/image/i.test(String(error)) && !/private resolver/.test(String(error)));
+});
+
 for(const id of ['fixture-tts','type-tts','api-tts']){
   test(`${id} posts JSON to /audio/speech and returns the audio bytes`,async()=>{
     const target=model(id);
@@ -341,6 +453,35 @@ for(const id of ['fixture-rerank','type-rerank','api-rerank']){
     expect(result.results).toEqual([{index:1,relevanceScore:0.9,document:'b'}]);expect(result.model).toBe(id);
   });
 }
+for(const change of ['disabled','replaced'])test(`a provider ${change} during the final paid credential lookup receives no queue submission`,async()=>{
+  const get=registry.getApiKeyForProvider;
+  const source=registry.getProviderWebSearch('omniroute')!;
+  const before=requests.length;
+  let approved=false;
+  registry.getApiKeyForProvider=async function(...args){
+    const key=await get.call(this,...args);
+    if(approved){
+      if(change==='disabled')cfgDisabledProviders.set(settings,['omniroute']);
+      else registry.registerProvider('omniroute',{webSearch:params=>source(params)},root);
+    }
+    return key;
+  };
+  try{
+    const notices:string[]=[];
+    await commands.get('omniroute-video')!.handler('queue fixture/video a square',{
+      modelRegistry:registry,cwd:root,hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},
+      ui:{confirm:async()=>{approved=true;return true;},notify:(message:string)=>notices.push(message)},
+    });
+    expect(approved).toBe(true);
+    expect(requests.slice(before)).toEqual([]);
+    expect(notices.join(' ')).toMatch(/no request sent/i);
+  }finally{
+    registry.getApiKeyForProvider=get;
+    if(change==='replaced')registry.registerProvider('omniroute',{webSearch:source},root);
+    cfgDisabledProviders.set(settings,[]);
+  }
+},5000);
+
 test('primary-only picker refresh moves speech into and out of the warm companion without losing either twin',async()=>{
   const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
     sessionManager:SessionManager.inMemory(root),setInterval,clearTimer:clearInterval,
@@ -379,5 +520,135 @@ test('primary-only picker refresh moves speech into and out of the warm companio
     ]);
     expect(catalogGets-before).toBe(1);
     expect(failures).toEqual([]);
+  }
+},10000);
+
+test('[M2] companion failures preserve primary and cached twins, then clear on recovery or disable',async()=>{
+  const speech='omniroute-speech';
+  const notices:{message:string;type:string}[]=[],statuses:string[]=[];
+  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:true,
+    sessionManager:{getSessionId:()=>'speech-refresh'},setInterval,clearTimer:clearInterval,
+    ui:{notify:(message:string,type:string)=>notices.push({message,type}),setStatus:(_id:string,status:string)=>statuses.push(status)}};
+  const command=async(name:string)=>{
+    notices.length=0;
+    await commands.get(name)!.handler('',ctx);
+    return notices.at(-1)!;
+  };
+  const refresh=registry.refreshDiscoverableProviders,state=registry.getProviderDiscoveryState;
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let mode='ok',projections=0;
+  registry.refreshDiscoverableProviders=async function(ids,strategy){
+    if(ids.includes(speech)){
+      projections++;
+      if(mode==='late'){entered.resolve();await release.promise;throw new Error('late companion failure');}
+      if(mode==='thrown')throw new Error('private companion host detail');
+      if(mode==='stale' || mode==='shadowed')return;
+    }
+    return refresh.call(this,ids,strategy);
+  };
+  registry.getProviderDiscoveryState=function(id){
+    const found=state.call(this,id);
+    // A configured manager can succeed without invoking the extension's projection.
+    if(id===speech && mode==='shadowed')return {provider:speech,status:'ok',stale:false,models:['another-voice']};
+    return id===speech && mode==='stale' && found?{...found,stale:true}:found;
+  };
+  try{
+    await handlers.get('session_start')!({type:'session_start'},ctx);
+    const cached=model(audioTwin,speech);
+    for(const failure of ['shadowed','stale','thrown']){
+      mode=failure;
+      const before=catalogGets;
+      const notice=await command('omniroute-refresh');
+      expect(notice.type).toBe('warning');
+      expect(notice.message).toMatch(/omniroute-speech/);
+      expect(notice.message).toMatch(/Connectivity: reachable.*Catalog freshness: unconfirmed/s);
+      expect(notice.message).not.toMatch(/private companion|gateway unreachable|credentials rejected/);
+      expect(statuses.at(-1)).toMatch(/speech catalog unconfirmed/);
+      expect(model(audioTwin).kind).toBe('stt');
+      expect(model(audioTwin,speech).kind).toBe('tts');
+      expect((await synthesizeSpeech(cached,{text:'hello',format:'mp3'},options(cached))).audio).toEqual(mp3Audio);
+      expect((await command('omniroute-status')).message).toContain(speech);
+      expect(catalogGets-before).toBe(1);
+    }
+    mode='ok';
+    expect((await command('omniroute-refresh')).type).toBe('info');
+    expect(statuses.at(-1)).not.toMatch(/speech catalog unconfirmed/);
+
+    // F5 must publish the changed primary even if the new projection cannot land.
+    for(const [failure,twins] of [['thrown',true],['stale',false]] as const){
+      mode=failure;
+      includeTranscription=twins;
+      const before=catalogGets;
+      await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+      expect(model(changingAudio).kind).toBe(twins?'stt':'tts');
+      expect(model(audioTwin,speech).kind).toBe('tts');
+      expect(registry.find(speech,changingAudio)?.kind).toBe(twins?undefined:'tts');
+      const notice=await command('omniroute-status');
+      expect(notice.type).toBe('warning');
+      expect(notice.message).toMatch(/speech catalog unconfirmed/i);
+      expect(notice.message).not.toMatch(/private companion|refresh failed|catalog freshness: stale/i);
+      expect(catalogGets-before).toBe(1);
+
+      mode='ok';
+      await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+      expect(registry.find(speech,changingAudio)?.kind).toBe(twins?'tts':undefined);
+      expect((await command('omniroute-status')).type).toBe('info');
+      expect(catalogGets-before).toBe(2);
+    }
+
+    // A newer picker generation must not inherit a delayed failure.
+    mode='late';
+    const pending=command('omniroute-refresh');
+    await entered.promise;
+    mode='ok';
+    await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    release.resolve();await pending;
+    expect((await command('omniroute-status')).message).not.toContain(speech);
+
+    mode='stale';
+    expect((await command('omniroute-refresh')).type).toBe('warning');
+    const before=projections;
+    cfgDisabledProviders.set(settings,[speech]);
+    expect((await command('omniroute-refresh')).message).not.toContain(speech);
+    expect(projections).toBe(before);
+  }finally{
+    release.resolve();
+    registry.refreshDiscoverableProviders=refresh;registry.getProviderDiscoveryState=state;
+    includeTranscription=false;
+    cfgDisabledProviders.set(settings,[]);
+    await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
+  }
+  expect(failures).toEqual([]);
+},10000);
+
+test('attached image requests recheck live settings before the initial, refresh and edit fallback POSTs',async()=>{
+  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+    sessionManager:{getSessionId:()=>'image-guard'},setInterval,clearTimer:clearInterval,
+    ui:{notify:(message:string)=>failures.push(message)}};
+  await handlers.get('session_start')!({type:'session_start'},ctx);
+  try{
+    const target=model('fixture-image');
+    for(const status of [0,401,404]){
+      const paths:string[]=[];
+      const request=status===404?{prompt:'edit',inputImages:[{data:pngBase64,mimeType:'image/png'}]}:{prompt:'render'};
+      const result=generateImage(target,request,{
+        signal:AbortSignal.timeout(2000),
+        apiKey:async()=>{
+          if(!status || paths.length)cfgDisabledProviders.set(settings,['omniroute']);
+          return paths.length?'refreshed':'initial';
+        },
+        fetch:async input=>{
+          paths.push(new URL(String(input)).pathname);
+          if(status && paths.length===1)return new Response(null,{status});
+          return Response.json({data:[{b64_json:pngBase64}]});
+        },
+      });
+      await assert.rejects(result,/no longer active|disabled/i);
+      expect(paths).toEqual(status?[status===404?'/v1/images/edits':'/v1/images/generations']:[]);
+      cfgDisabledProviders.set(settings,[]);
+    }
+  }finally{
+    cfgDisabledProviders.set(settings,[]);
+    await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
   }
 },10000);

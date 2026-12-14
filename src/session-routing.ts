@@ -2,10 +2,11 @@ import type {Model,StreamOptions} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import type {RequestInspection} from './history.ts';
-import {cliSession,sharedOwners} from './registration-owners.ts';
-import {RegistryGuard} from './registry-guard.ts';
+import {cliOwner,sharedOwners,type CliOwner} from './registration-owners.ts';
+import {providerDisabled,RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
+export type ImageHook=NonNullable<ProviderConfig['generateImage']>;
 export type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
 export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'promptCacheKey'|'providerSessionState'|'stallSignal'|'initiatorOverride'>;
 type StateMap=NonNullable<StreamOptions['providerSessionState']>;
@@ -71,14 +72,16 @@ export function nativeRow(model:Model|undefined):boolean {
 
 // OMP resolves the snapshot's headers before both simple option mapping and
 // raw dispatch. Check after the async resolver, including for retained rows.
-function guardHeaders(resolve:Resolver,owner:WeakRef<SessionRoutes>):Resolver {
+function guardHeaders(resolve:Resolver,owner:WeakRef<SessionRoutes>,image:boolean):Resolver {
   const previous=guards.get(resolve);
   if(previous?.owner===owner)return resolve;
   resolve=previous?.resolve??resolve;
   const guarded:Resolver=async function(this:unknown,signal) {
     const headers=await resolve.call(this,signal);
     const routes=owner.deref();
-    if(!routes?.guard.registered || !routes.sessions.values().next().value?.ensureNative?.()) {
+    if(image) {
+      if(!routes?.guard.registered)throw new Error('OmniRoute image source is no longer active.');
+    } else if(!routes?.guard.registered || !routes.sessions.values().next().value?.ensureNative?.()) {
       throw new Error('OmniRoute cannot protect native chat; refusing dispatch.');
     }
     return headers;
@@ -112,6 +115,9 @@ export class SessionRoutes {
   readonly #models=new WeakSet<object>();
   readonly #ref=new WeakRef(this);
   #registry?:Registry;
+  readonly baseUrl:string;
+  image?:ImageHook;
+  constructor(baseUrl:string){this.baseUrl=baseUrl;}
 
   get registry():Registry|undefined {return this.#registry;}
   attach(registry:Registry,session:Session):void {
@@ -126,6 +132,7 @@ export class SessionRoutes {
       active.delete(this.#ref);
       this.guard.stop();
       this.#registry=undefined;
+      this.image=undefined;
     }
   }
   hasChat(predicate:(model:Model|undefined)=>boolean):boolean {
@@ -134,7 +141,8 @@ export class SessionRoutes {
     return false;
   }
   remember(model:Model):void {
-    if(nativeRow(model) && model.resolveHeaders)model.resolveHeaders=guardHeaders(model.resolveHeaders,this.#ref);
+    const image=model.provider===PROVIDER && model.kind==='image';
+    if((image || nativeRow(model)) && model.resolveHeaders)model.resolveHeaders=guardHeaders(model.resolveHeaders,this.#ref,image);
     this.#models.add(model).add(model.cost);
     known.add(model).add(model.cost);
     if(model.identity) {
@@ -150,10 +158,10 @@ export class SessionRoutes {
     for(const session of this.sessions)if(sameRow(session.selected?.(),model))return true;
     return false;
   }
-  mirrors(model:Model):boolean {
+  mirrors(model:Model,kind:'chat'|'image'):boolean {
     const row=this.#registry?.find(PROVIDER,model.id);
     return model.provider===PROVIDER && !!row && row.id===model.id && row.api===model.api &&
-      row.baseUrl===model.baseUrl && (row.kind??'chat')==='chat';
+      row.baseUrl===model.baseUrl && (row.kind??'chat')===kind;
   }
   wireId(session:Session):string|undefined {
     const id=session.wireId;
@@ -161,6 +169,34 @@ export class SessionRoutes {
     for(const other of this.sessions)if(other!==session && matches(other,id))return undefined;
     return id;
   }
+}
+
+export interface ImageGateway {
+  readonly baseUrl:string;
+  live():boolean;
+}
+
+function attachedImageGateway(routes:SessionRoutes):ImageGateway {
+  // The registry's own callback changes synchronously on removal or replacement,
+  // even if another registration immediately restores the same endpoint.
+  const registry=routes.registry;
+  const source=registry?.getProviderWebSearch?.(PROVIDER);
+  return {baseUrl:routes.baseUrl,live:()=>!!registry && routes.registry===registry && routes.guard.registered &&
+    registry.getProviderWebSearch?.(PROVIDER)===source && !providerDisabled(registry,PROVIDER)};
+}
+
+// Pin the selected owner, not the latest process-wide hook or just a matching URL.
+export function imageGateway(model:Model,owner:SessionRoutes,source?:CliOwner):ImageGateway {
+  for(const routes of activeRoutes())if(routes.owns(model))return attachedImageGateway(routes);
+  if(!recognized(known,model)) {
+    const mirror=owner.guard.registered && owner.mirrors(model,'image');
+    const cli=cliOwner(model,mirror);
+    if(cli===undefined && mirror)return attachedImageGateway(owner);
+    // A standalone CLI can expose a different cache view from the extension SDK.
+    const selected=cli===undefined && source?.live()?source:cli;
+    if(selected)return {baseUrl:selected.baseUrl,live:()=>selected.active && selected.live()};
+  }
+  throw new Error('OmniRoute cannot verify the image source; refusing dispatch.');
 }
 
 function matches(session:Session,id:string):boolean {
@@ -198,9 +234,9 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
     if(identified || mapped)return refuse();
     // A direct CLI call also arrives without a map and OMP supplies a random
     // inference UUID. Its discovery provenance takes precedence over a clone.
-    const mayMirror=owner.guard.registered && owner.mirrors(model);
-    const cli=cliSession(model,mayMirror);
-    if(cli!==undefined)return cli??refuse();
+    const mayMirror=owner.guard.registered && owner.mirrors(model,'chat');
+    const cli=cliOwner(model,mayMirror);
+    if(cli!==undefined)return cli?.session??refuse();
     // Worker mirrors invoke the captured registration with a cloned row and
     // an OMP-minted session ID, not streamSimple's anonymous inference UUID.
     if(mayMirror && !map && id && primary && uuidV7.test(primary))return id;

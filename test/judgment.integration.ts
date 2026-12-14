@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {setImmediate as nextTurn} from 'node:timers/promises';
 import {AuthStorage,createNativeJudge,type FetchImpl,type Model} from '@oh-my-pi/pi-ai';
 import {resolveJudgmentQuestionsMax} from '@oh-my-pi/pi-catalog/compat/judgment-questions';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
@@ -31,6 +32,8 @@ let runtimeSettings:Settings;
 let httpRequests=0;
 let status:'complete'|'partial'|'unavailable'|'outage'|'malformed'|'empty'|'drex'='complete';
 let failedKey:string|undefined;
+let catalogPage:((url:URL)=>Response)|undefined;
+let judgeFetch:FetchImpl|undefined;
 interface JudgmentHost {
   notices:{message:string;type:string}[];
   start():Promise<void>;
@@ -40,7 +43,9 @@ interface JudgmentHost {
 }
 let restoreDirs:()=>void,host:JudgmentHost;
 const loopbackFetch:FetchImpl=async(input,init)=>{
-  assert.equal(new URL(input instanceof Request?input.url:String(input)).origin,origin);
+  const url=new URL(input instanceof Request?input.url:String(input));
+  assert.equal(url.origin,origin);
+  if(judgeFetch && url.pathname===`${prefix}/systemone/models`)return judgeFetch(input,init);
   return fetch(input,{...init,redirect:'error'});
 };
 
@@ -63,6 +68,7 @@ beforeAll(()=>{
     // Count denied or unauthenticated probes too: disabled providers must not send a GET.
     if(request.method==='GET' && path===`${prefix}/models`)chatDiscoveryKeys.add(key);
     if(request.method==='GET' && path===`${prefix}/systemone/models`)discoveryKeys.add(key);
+    if(request.method==='GET' && catalogPage)return catalogPage(new URL(request.url));
     if(request.method==='GET' && path===`${prefix}/models` && key==='Bearer fixture-chat'){
       return Response.json({object:'list',data:[{id:luna,owned_by:'openai',type:'chat',pricing:{input:3,output:9}}]});
     }
@@ -454,6 +460,131 @@ for(const [mode,refresh] of Object.entries(liveRefreshes)){
     await expectJudgeDiscovery(refresh,[systemone],['Bearer fixture-decisions']);
   },10000);
 }
+
+test('[S-12] unreadable attached settings prevent authenticated discovery without evicting cached models',async()=>{
+  await host.start();
+  const inputs=registry.mirrorInputs;
+  registry.mirrorInputs=()=>{throw new Error('private host settings detail');};
+  try {
+    for(const refresh of Object.values(liveRefreshes)){
+      const before=httpRequests;
+      await refresh();
+      await host.command('omniroute-status');
+      expect(httpRequests).toBe(before);
+      expect(registry.find('omniroute',luna)?.kind).toBe('chat');
+      expect(registry.find(systemone,jev)?.kind).toBe('judge');
+      expect(registry.find(decisions,luna)?.kind).toBe('judge');
+      const status=host.notices.at(-1)!;
+      expect(status.type).toBe('warning');
+      expect(status.message).toMatch(/settings could not be read.*discovery was skipped/i);
+      expect(status.message).not.toMatch(/private host|gateway unreachable|credentials rejected|shadow/i);
+    }
+  } finally {registry.mirrorInputs=inputs;}
+  discoveryKeys.clear();chatDiscoveryKeys.clear();
+  await host.command('omniroute-refresh');
+  expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
+  expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
+  expect(host.notices.at(-1)?.type).toBe('info');
+  expect(host.notices.at(-1)?.message).not.toMatch(/settings could not be read|refresh failed/i);
+},10000);
+
+for(const [provider,original,row] of [
+  ['omniroute',luna,{type:'chat'}],[systemone,jev,first],[decisions,luna,second],
+] as const){
+  test(`${provider} checks live settings before each continuation and before publishing a final page`,async()=>{
+    await host.start();
+    const inputs=registry.mirrorInputs;
+    for(const more of [true,false])for(const unreadable of [false,true]){
+      const cursors:(string|null)[]=[];
+      catalogPage=url=>{
+        const after=url.searchParams.get('after');
+        cursors.push(after);
+        if(after)return Response.json({data:[{...row,id:'openai/unwanted'}]});
+        if(unreadable)registry.mirrorInputs=()=>{throw new Error('private settings detail');};
+        else cfgDisabledProviders.set(runtimeSettings,[provider]);
+        return Response.json({data:[{...row,id:'openai/new'}],has_more:more,last_id:'openai/new'});
+      };
+      try{
+        await registry.refreshDiscoverableProviders([provider],'online');
+      }finally{
+        catalogPage=undefined;
+        registry.mirrorInputs=inputs;
+        cfgDisabledProviders.set(runtimeSettings,[]);
+      }
+      expect(cursors).toEqual([null]);
+      expect(registry.getProviderModels(provider).map(model=>model.id)).toEqual([original]);
+      expect(registry.getProviderDiscoveryState(provider)?.error).not.toContain('private settings detail');
+    }
+    await host.command('omniroute-refresh');
+    expect(host.notices.at(-1)?.type).toBe('info');
+  },10000);
+}
+
+for(const action of ['shutdown','unregister','replace','clear','removal with a disabled peer']){
+  test(`${action} cancels a stalled judge catalog and rejects calls through the retired callback`,async()=>{
+    await host.start();
+    const discover=providers.get(systemone)!.fetchDynamicModels!;
+    const entered=Promise.withResolvers<void>();
+    let cancelled=false,calls=0;
+    judgeFetch=async()=>{
+      if(++calls>1)return Response.json({data:[]});
+      return new Response(new ReadableStream({
+        pull(){entered.resolve();},
+        cancel(){cancelled=true;},
+      },{highWaterMark:0}));
+    };
+    const participants=[discover(keys.get(systemone))];
+    if(action==='removal with a disabled peer')participants.push(providers.get(decisions)!.fetchDynamicModels!(keys.get(systemone)));
+    const pending=Promise.allSettled(participants);
+    try{
+      await Promise.race([entered.promise,pending.then(()=>{throw new Error('Expected stalled judge catalog');})]);
+      if(action==='shutdown')await host.shutdown();
+      if(action==='removal with a disabled peer')cfgDisabledProviders.set(runtimeSettings,[decisions]);
+      if(action==='unregister' || action==='removal with a disabled peer')registry.unregisterProvider(systemone);
+      if(action==='clear')registry.clearSourceRegistrations(root);
+      if(action==='replace')registry.registerProvider(systemone,{...providers.get(systemone),fetchDynamicModels:async()=>[]},root);
+      // Mirror delivery is batched into the next microtask, not the HTTP deadline.
+      await nextTurn();
+      expect(cancelled).toBe(true);
+      for(const result of await pending)expect(result).toMatchObject({status:'rejected',reason:{code:'cancelled'}});
+      await assert.rejects(discover(keys.get(systemone)),{code:'cancelled'});
+      expect(calls).toBe(1);
+    }finally{
+      judgeFetch=undefined;
+      cfgDisabledProviders.set(runtimeSettings,[]);
+    }
+    if(action==='shutdown'){
+      discoveryKeys.clear();
+      await host.start();
+      expect(discoveryKeys.has('Bearer fixture-systemone')).toBe(true);
+      expect(registry.find(systemone,jev)?.kind).toBe('judge');
+    }
+  },10000);
+}
+
+for(const change of ['disabled','removed'])test(`a shared judge read continues only for the survivor when one provider is ${change}`,async()=>{
+  await host.start();
+  const cursors:(string|null)[]=[];
+  catalogPage=url=>{
+    const after=url.searchParams.get('after');
+    cursors.push(after);
+    if(after)return Response.json({data:[second]});
+    if(change==='removed')registry.unregisterProvider(systemone);
+    else cfgDisabledProviders.set(runtimeSettings,[systemone]);
+    return Response.json({data:[first],has_more:true,last_id:jev});
+  };
+  try{
+    const [disabled,enabled]=await Promise.allSettled([systemone,decisions].map(id=>
+      providers.get(id)!.fetchDynamicModels!(keys.get(decisions))));
+    expect(cursors).toEqual([null,jev]);
+    expect(disabled.status).toBe('rejected');
+    assert.equal(enabled.status,'fulfilled');
+    expect(enabled.value.map(model=>model.id)).toEqual([luna]);
+  }finally{
+    catalogPage=undefined;
+    cfgDisabledProviders.set(runtimeSettings,[]);
+  }
+},10000);
 
 test('[PR19] disabling the live runtime chat provider stops primary catalog GETs until re-enabled',async()=>{
   await host.start();

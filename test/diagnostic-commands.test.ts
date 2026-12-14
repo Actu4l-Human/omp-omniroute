@@ -121,6 +121,19 @@ test('session lists reject the whole page when the gateway ignores the requested
   }
 });
 
+test('key spend labels the requested range and warns separately about retention and an unsafe echo',async()=>{
+  const h=commandHost(()=>Response.json({range:'private-range-echo',summary:{requests:3,costUsd:0.25},coverage:{truncatedByRetention:true}}));
+  await h.install();
+  await h.run('spend','30d');
+  assert.deepEqual(h.requests.map(({url})=>url.search),['?range=30d']);
+  const report=JSON.parse(h.notices[0].message);
+  assert.equal(report.range,'30d');
+  assert.deepEqual(report.summary,{requests:3,costUsd:0.25});
+  assert.match(report.notes.join(' '),/retention/i);
+  assert.match(report.notes.join(' '),/different period/i);
+  assert.doesNotMatch(h.notices[0].message,/private-range-echo/);
+});
+
 test('current and scoped spend use the chat attribution tag, not the raw session or the key-wide spend endpoint',async()=>{
   const h=harness(()=>Response.json({sessions:[row],total:1,limit:20,offset:0}));
   await h.run('sessions','current');
