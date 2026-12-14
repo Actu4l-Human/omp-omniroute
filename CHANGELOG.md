@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v2.0.0...v3.0.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* require inline images and harden OmniRoute dispatch and recovery ([#21](https://github.com/Actu4l-Human/omp-omniroute/issues/21))
+
+### Features
+
+* require inline images and harden OmniRoute dispatch and recovery ([#21](https://github.com/Actu4l-Human/omp-omniroute/issues/21)) ([1677812](https://github.com/Actu4l-Human/omp-omniroute/commit/1677812a3d14ca408965e8e7785c3ed8ab5164b6))
+
 ## [2.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v1.8.1...v2.0.0) (2026-12-13)
 
 
