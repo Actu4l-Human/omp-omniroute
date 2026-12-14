@@ -104,9 +104,14 @@ test('minimum-host selects the declared tested floor, not the newest pin or a ra
   }
 });
 
-test('publication requires both versions from the successful dry run',async()=>{
+test('publication requires both versions from the successful dry run',async t=>{
   const check=program('release','publish','npm-version');
-  const node=process.versions.node,npm=execSync('npm --version',{encoding:'utf8'}).trim();
+  // Windows npm.cmd can select a per-user install. Give both jobs fresh profiles.
+  const dryRun=await mkdtemp(join(tmpdir(),'omp-dry-run-'));
+  t.after(()=>rm(dryRun,{recursive:true,force:true,maxRetries:3,retryDelay:100}));
+  const node=process.versions.node,npm=execSync('npm --version',{
+    cwd:dryRun,env:await testEnvironment(dryRun),encoding:'utf8',timeout:5000,
+  }).trim();
   const matched=await run(check,{EXPECTED_NODE:node,EXPECTED_NPM:npm},{});
   assert.equal(matched.code,0,matched.stderr);
   for(const env of [{EXPECTED_NODE:node},{EXPECTED_NPM:npm},{EXPECTED_NODE:node,EXPECTED_NPM:'0.0.0'},
