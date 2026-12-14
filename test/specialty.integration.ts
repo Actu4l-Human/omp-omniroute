@@ -281,6 +281,24 @@ test('image edits preserve native input encoding, 404 fallback, credential refre
   expect(result.usage).toMatchObject({input:7,output:3,cost:{total:0.03}});
 },5000);
 
+test('image batches reject invalid counts before dispatch and excess inline results before delivery',async()=>{
+  const target=model('fixture-image');
+  const sent:number[]=[];
+  const generate=(count:number|undefined,returned:number)=>generateImage(target,{prompt:'batch',count},{
+    apiKey:'fixture-key',signal:AbortSignal.timeout(2000),fetch:async(_input,init)=>{
+      sent.push(JSON.parse(String(init?.body)).n);
+      return Response.json({data:Array.from({length:returned},()=>({b64_json:pngBase64})),usage:{output_tokens:7}});
+    },
+  });
+  await assert.rejects(generate(undefined,2),/more images|count/i);
+  await assert.rejects(generate(2,3),/more images|count/i);
+  for(const count of [0,1.5,11])await assert.rejects(generate(count,1),/count/i);
+  const batch=await generate(10,10);
+  expect(batch.images).toHaveLength(10);
+  expect(batch.usage.output).toBe(7);
+  expect(sent).toEqual([1,2,10]);
+},5000);
+
 test('image URL-only replies never reach a secondary destination or expose the selected URL',async()=>{
   const target=model('fixture-image');
   for(const url of [`${target.baseUrl}/private-result`,'https://unapproved.invalid/private-result','data:image/png;base64,private-result']){
@@ -435,13 +453,17 @@ for(const id of ['fixture-rerank','type-rerank','api-rerank']){
     expect(result.results).toEqual([{index:1,relevanceScore:0.9,document:'b'}]);expect(result.model).toBe(id);
   });
 }
-test('a provider disabled during the final paid credential lookup receives no queue submission',async()=>{
+for(const change of ['disabled','replaced'])test(`a provider ${change} during the final paid credential lookup receives no queue submission`,async()=>{
   const get=registry.getApiKeyForProvider;
+  const source=registry.getProviderWebSearch('omniroute')!;
   const before=requests.length;
   let approved=false;
   registry.getApiKeyForProvider=async function(...args){
     const key=await get.call(this,...args);
-    if(approved)cfgDisabledProviders.set(settings,['omniroute']);
+    if(approved){
+      if(change==='disabled')cfgDisabledProviders.set(settings,['omniroute']);
+      else registry.registerProvider('omniroute',{webSearch:params=>source(params)},root);
+    }
     return key;
   };
   try{
@@ -455,6 +477,7 @@ test('a provider disabled during the final paid credential lookup receives no qu
     expect(notices.join(' ')).toMatch(/no request sent/i);
   }finally{
     registry.getApiKeyForProvider=get;
+    if(change==='replaced')registry.registerProvider('omniroute',{webSearch:source},root);
     cfgDisabledProviders.set(settings,[]);
   }
 },5000);
@@ -519,18 +542,20 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
       projections++;
       if(mode==='late'){entered.resolve();await release.promise;throw new Error('late companion failure');}
       if(mode==='thrown')throw new Error('private companion host detail');
-      if(mode==='stale')return;
+      if(mode==='stale' || mode==='shadowed')return;
     }
     return refresh.call(this,ids,strategy);
   };
   registry.getProviderDiscoveryState=function(id){
     const found=state.call(this,id);
+    // A configured manager can succeed without invoking the extension's projection.
+    if(id===speech && mode==='shadowed')return {provider:speech,status:'ok',stale:false,models:['another-voice']};
     return id===speech && mode==='stale' && found?{...found,stale:true}:found;
   };
   try{
     await handlers.get('session_start')!({type:'session_start'},ctx);
     const cached=model(audioTwin,speech);
-    for(const failure of ['stale','thrown']){
+    for(const failure of ['shadowed','stale','thrown']){
       mode=failure;
       const before=catalogGets;
       const notice=await command('omniroute-refresh');
@@ -594,4 +619,36 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
     await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
   }
   expect(failures).toEqual([]);
+},10000);
+
+test('attached image requests recheck live settings before the initial, refresh and edit fallback POSTs',async()=>{
+  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+    sessionManager:{getSessionId:()=>'image-guard'},setInterval,clearTimer:clearInterval,
+    ui:{notify:(message:string)=>failures.push(message)}};
+  await handlers.get('session_start')!({type:'session_start'},ctx);
+  try{
+    const target=model('fixture-image');
+    for(const status of [0,401,404]){
+      const paths:string[]=[];
+      const request=status===404?{prompt:'edit',inputImages:[{data:pngBase64,mimeType:'image/png'}]}:{prompt:'render'};
+      const result=generateImage(target,request,{
+        signal:AbortSignal.timeout(2000),
+        apiKey:async()=>{
+          if(!status || paths.length)cfgDisabledProviders.set(settings,['omniroute']);
+          return paths.length?'refreshed':'initial';
+        },
+        fetch:async input=>{
+          paths.push(new URL(String(input)).pathname);
+          if(status && paths.length===1)return new Response(null,{status});
+          return Response.json({data:[{b64_json:pngBase64}]});
+        },
+      });
+      await assert.rejects(result,/no longer active|disabled/i);
+      expect(paths).toEqual(status?[status===404?'/v1/images/edits':'/v1/images/generations']:[]);
+      cfgDisabledProviders.set(settings,[]);
+    }
+  }finally{
+    cfgDisabledProviders.set(settings,[]);
+    await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
+  }
 },10000);

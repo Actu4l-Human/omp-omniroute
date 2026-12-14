@@ -3,7 +3,7 @@ import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import type {RequestInspection} from './history.ts';
 import {cliOwner,sharedOwners,type CliOwner} from './registration-owners.ts';
-import {RegistryGuard} from './registry-guard.ts';
+import {providerDisabled,RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
 export type ImageHook=NonNullable<ProviderConfig['generateImage']>;
@@ -181,8 +181,8 @@ function attachedImageGateway(routes:SessionRoutes):ImageGateway {
   // even if another registration immediately restores the same endpoint.
   const registry=routes.registry;
   const source=registry?.getProviderWebSearch?.(PROVIDER);
-  return {baseUrl:routes.baseUrl,live:()=>routes.registry===registry && routes.guard.registered &&
-    registry?.getProviderWebSearch?.(PROVIDER)===source};
+  return {baseUrl:routes.baseUrl,live:()=>!!registry && routes.registry===registry && routes.guard.registered &&
+    registry.getProviderWebSearch?.(PROVIDER)===source && !providerDisabled(registry,PROVIDER)};
 }
 
 // Pin the selected owner, not the latest process-wide hook or just a matching URL.

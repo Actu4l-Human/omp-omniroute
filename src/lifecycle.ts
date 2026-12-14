@@ -5,7 +5,7 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError} from './gateway.ts';
 import {judgmentProviders} from './judgments.ts';
-import {refreshPrimary,type Registration} from './registration.ts';
+import {refreshPrimary,refreshSpeech,type Registration} from './registration.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,settingsWarning} from './registry-guard.ts';
 
 function isChat(model:{kind?:Model['kind']}):boolean {
@@ -250,7 +250,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       // Speech is a separate projection. A stale companion never invalidates the primary.
       const speech=provider.speechProvider;
       if(speech && ctx.modelRegistry.hasProvider?.(speech) && !disabledIds.includes(speech)) {
-        const acceptedSpeech=await refreshProvider(ctx.modelRegistry,speech);
+        const acceptedSpeech=await refreshSpeech(owner,ctx.modelRegistry,speech);
         if(generation!==sessionGeneration || pass.generation!==owner.discoveryGeneration)return;
         owner.speechRefreshFailed=!acceptedSpeech;
       } else owner.speechRefreshFailed=false;

@@ -17,10 +17,9 @@ const {owners,inputs}=sharedOwners('cli',()=>({
   inputs:new WeakMap<object,WeakRef<CliOwner>>(),
 }));
 
-// An ambiguous unregister retires dispatch authority, not the surviving
-// registry's warm rows. Keep only endpoint/API/ID evidence, never a session,
-// hook or credential. Repeated drains of the same cache add no new entries.
-const displaced=sharedOwners('displaced',()=>new WeakMap<object,Map<string,Map<string,Set<string>>>>());
+// A displaced CLI can still serve rows from a private cache we cannot inspect.
+// Retain only the affected endpoint until the overlapping installations clear.
+const displaced=sharedOwners('displacedEndpoints',()=>new WeakMap<object,Set<string>>());
 
 export function clearCliConflicts(table:object):void {
   displaced.delete(table);
@@ -83,17 +82,11 @@ export class CliOwner {
   detach():void {owners.delete(this.#ref);}
   displace():void {
     this.detach();
-    if(!this.hook || !this.#cached.size)return;
+    if(!this.hook)return;
     const {table}=this.hook;
     let endpoints=displaced.get(table);
-    if(!endpoints)displaced.set(table,endpoints=new Map());
-    let apis=endpoints.get(this.baseUrl);
-    if(!apis)endpoints.set(this.baseUrl,apis=new Map());
-    for(const [id,api] of this.#cached) {
-      let ids=apis.get(api);
-      if(!ids)apis.set(api,ids=new Set());
-      ids.add(id);
-    }
+    if(!endpoints)displaced.set(table,endpoints=new Set());
+    endpoints.add(this.baseUrl);
   }
   remember(models:readonly OmniRouteModel[]):void {
     this.#current.clear();
@@ -109,7 +102,7 @@ export class CliOwner {
   }
   ambiguous(model:Model):boolean {
     return this.#sharedCache?.get(model.id)===model.api ||
-      !!this.hook && !!displaced.get(this.hook.table)?.get(this.baseUrl)?.get(model.api)?.has(model.id);
+      !!this.hook && !!displaced.get(this.hook.table)?.has(this.baseUrl);
   }
 }
 
@@ -121,11 +114,13 @@ export function cliOwner(model:Model,mayMirror:boolean):CliOwner|null|undefined 
     const owner=key.deref();
     return owner && owners.has(key) && owner.matches(model) && owner.live()?owner:null;
   }
+  // A missing row in the standard cache cannot rule out a private cache.
+  // Without discovery provenance, establish uniqueness before matching the ID.
   let match:CliOwner|undefined;
   for(const owner of cliOwners()) {
-    if(!owner.matches(model) || !owner.live())continue;
+    if(owner.baseUrl!==model.baseUrl || !owner.live())continue;
     if(mayMirror || match || owner.ambiguous(model))return null;
     match=owner;
   }
-  return match;
+  return match?.matches(model)?match:undefined;
 }

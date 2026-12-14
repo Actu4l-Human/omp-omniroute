@@ -16,6 +16,8 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
   }
   const {signal}=options;
   signal?.throwIfAborted();
+  const count=request.count??1;
+  if(!Number.isInteger(count) || count<1 || count>10)throw new ImagePolicyError('OmniRoute image count must be an integer from 1 to 10.');
   const send=options.fetch??fetch;
   const guarded:FetchImpl=async(input,init)=>{
     signal?.throwIfAborted();
@@ -56,7 +58,10 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
   signal?.addEventListener('abort',abort,{once:true});
   try{
     const work=generateOpenAIImage(model,request,{...options,fetch:guarded});
-    return await (interrupted?Promise.race([work,interrupted.promise]):work);
+    const result=await (interrupted?Promise.race([work,interrupted.promise]):work);
+    // OMP resizes every returned image concurrently and saves each one.
+    if(result.images.length>count)throw new ImagePolicyError('OmniRoute returned more images than requested. Check charges before retrying.');
+    return result;
   }catch(error){
     signal?.throwIfAborted();
     if(error instanceof ImagePolicyError)throw error;

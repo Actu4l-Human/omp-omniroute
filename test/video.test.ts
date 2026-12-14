@@ -42,8 +42,9 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
   const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
   const marks:(string|null)[]=[];
   const notices:{message:string;type?:string}[]=[];
+  const source=async()=>assert.fail('Unexpected web search');
   const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
-    modelRegistry:{getApiKeyForProvider:resolve},
+    modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs};
   registerVideo(pi,settings,async(input,init)=>{
@@ -82,7 +83,7 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.ok(!notice.message.includes(job));
   }
   return {ctx,run,requests,marks,notices,settings,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
-    files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
+    shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
 
 function paidCommand(t:TestContext,args:string) {
@@ -235,6 +236,33 @@ test('rotating the key during the final generation preflight invalidates approva
   assert.match(h.notices[0].message,/no request sent/i);
   await h.assertTransitionsBlocked(false);
 });
+
+for(const entry of ['file','dangling symlink','inaccessible destination','missing directory']){
+  test(`generation refuses a changed output during the final credential lookup: ${entry}`,
+    {skip:entry==='dangling symlink' && process.platform==='win32'},async t=>{
+      const h=paidCommand(t,generate);
+      const path=join(h.cwd,'clip.mp4');
+      h.ctx.ui.confirm=async()=>{
+        h.ctx.modelRegistry.getApiKeyForProvider=async()=>{
+          if(entry==='file')writeFileSync(path,'keep',{flag:'wx'});
+          else if(entry==='dangling symlink')symlinkSync('missing',path);
+          else {
+            rmdirSync(h.cwd);
+            if(entry==='inaccessible destination')writeFileSync(h.cwd,'keep',{flag:'wx'});
+          }
+          return key;
+        };
+        return true;
+      };
+      await h.run(generate);
+      assert.deepEqual(h.requests,[]);
+      if(entry==='dangling symlink')assert.equal(readlinkSync(path),'missing');
+      else if(entry!=='missing directory')assert.equal(readFileSync(entry==='file'?path:h.cwd,'utf8'),'keep');
+      assert.match(h.notices[0].message,/already exists|could not check/i);
+      assert.doesNotMatch(h.notices[0].message,/charged|resubmit|private-prompt|fixture-effective/i);
+      await h.assertTransitionsBlocked(false);
+    });
+}
 
 test('/move during approved generation preflight invalidates consent despite an unchanged command cwd and session ID',async t=>{
   const {h,running}=await approvedGeneration(t);
@@ -1104,6 +1132,55 @@ test('paid commands refuse changed, missing or failed credentials after confirma
     assert.doesNotMatch(JSON.stringify(h.notices),/rotated-key|fixture-effective|private-resolver|private-prompt|vr:/);
     await h.assertTransitionsBlocked(false);
   }
+});
+
+for(const change of ['removed','replaced']){
+  test(`a provider ${change} before a verified wire session invalidates paid video consent`,async t=>{
+    for(const phase of ['initial lookup','confirmation','final lookup'])for(const args of [generate,queue,recoverable]){
+      const h=harness(t,hit,async()=>key,{wireSessionId:()=>undefined});
+      const replace=()=>{
+        const replacement=async()=>assert.fail('Unexpected web search');
+        h.ctx.modelRegistry.getProviderWebSearch=()=>change==='removed'?undefined:replacement;
+      };
+      let approved=false;
+      h.ctx.modelRegistry.getApiKeyForProvider=async()=>{
+        if(phase===(approved?'final lookup':'initial lookup'))replace();
+        return key;
+      };
+      h.ctx.ui.confirm=async()=>{
+        if(phase==='confirmation')replace();
+        approved=true;
+        return true;
+      };
+      await h.run(args);
+      assert.deepEqual(h.requests,[]);
+      assert.deepEqual(h.files(),[]);
+      assert.equal(approved,phase!=='initial lookup');
+      assert.match(h.notices[0].message,/no request sent/i);
+      assert.doesNotMatch(JSON.stringify(h.notices),/fixture-effective|private-prompt|charged|vr:/);
+      await h.assertTransitionsBlocked(false);
+    }
+  });
+}
+
+test('shutdown invalidates a pending approval before the host clears its provider',async t=>{
+  const h=harness(t,hit,async()=>key,{wireSessionId:()=>undefined});
+  h.ctx.ui.confirm=async()=>{await h.shutdown();return true;};
+  await h.run(queue);
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.notices,[]);
+});
+
+test('a same-key replacement cannot inherit an outstanding recovery reference',async t=>{
+  const h=harness(t,lost,async()=>key,{wireSessionId:()=>undefined});
+  await h.run(recoverable);
+  const retry=recoveryCommand(h.notices[0].message);
+  const replacement=async()=>assert.fail('Unexpected web search');
+  h.ctx.modelRegistry.getProviderWebSearch=()=>replacement;
+  h.ctx.ui.confirm=async()=>assert.fail('a different registration cannot offer replay');
+  await h.run(retry);
+  assert.equal(h.requests.length,1);
+  assert.match(h.notices.at(-1)!.message,/unavailable|no request sent/i);
 });
 
 test('a maximum-length recoverable command can repeat its whole prompt behind a longer handle',async t=>{

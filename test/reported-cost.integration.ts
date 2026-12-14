@@ -833,6 +833,36 @@ async function seedImageCache(previous:ModelRegistry,sourceId:string,scoped=fals
   await previous.refreshRuntimeProviders('online');
 }
 
+async function expectAmbiguousImage(target:Model){
+  let lookups=0,posts=0;
+  await expect(generateImage(target,imageRequest,{
+    apiKey:()=>{lookups++;return 'fixture-key';},
+    fetch:async()=>{posts++;return Response.json({data:[{b64_json:imageResult}]});},
+  })).rejects.toThrow(/image source/i);
+  expect(lookups).toBe(0);
+  expect(posts).toBe(0);
+}
+
+test('a private image cache cannot borrow a second live CLI at the same gateway',async()=>{
+  await withNativeRegistry(async(_first,_bind,root,openRegistry)=>{
+    const {registry,bind}=openRegistry(join(root,'private.db'));
+    await seedImageCache(registry,join(root,'seed.ts'));
+    await bind();
+    await registry.refreshRuntimeProviders('offline');
+    const cached=registry.find('omniroute',imageRow.id)!;
+    await withNativeRegistry(async(other,bindOther)=>{
+      const neighbor=await bindOther(undefined,{},imageDiscovery);
+      await expectAmbiguousImage(cached);
+      await other.refreshRuntimeProviders('online');
+      // Fresh provenance still works; just matching an ID and URL is not enough.
+      await checkImageDispatch(other.find('omniroute',imageRow.id)!,cached.baseUrl);
+      await expectAmbiguousImage(cached);
+      other.clearSourceRegistrations(neighbor.sourceId);
+      await checkImageDispatch(cached,cached.baseUrl);
+    },undefined,'once');
+  },undefined,'once');
+},15000);
+
 test('a sessionless image in a private offline cache stays guarded across distinct and same-path clears',async()=>{
   await withNativeRegistry(async(samePath,bindSame,root,openRegistry)=>{
     const {registry,bind}=openRegistry(join(root,'private.db'));
@@ -850,13 +880,9 @@ test('a sessionless image in a private offline cache stays guarded across distin
 
     // Losing the alias makes ownership ambiguous. Refusal is safe, SDK fallback is not.
     const neighbor=await bindSame();
+    await expectAmbiguousImage(cached);
     samePath.clearSourceRegistrations(neighbor.sourceId);
-    const requests:string[]=[];
-    await expect(generateImage(cached,imageRequest,{apiKey:'fixture-key',fetch:async input=>{
-      requests.push(String(input));
-      return Response.json({data:[{url:'https://unapproved.invalid/result'}]});
-    }})).rejects.toThrow();
-    expect(requests).toEqual([]);
+    await expectAmbiguousImage(cached);
     expect(discoveries).toBe(0);
     registry.clearSourceRegistrations(owner.sourceId);
     expect(getProviderHooks('omniroute')).toBeUndefined();
@@ -1342,10 +1368,11 @@ function expectProtected(headers:Headers,id:string){
   expect(headers.get('x-session-id')).toBe(expectedTag(id));
 }
 
-async function privateChatOrRefusal(owner:BoundSession,target:Model,requestId:string,options:SimpleStreamOptions){
+async function privateChatOrRefusal(owner:BoundSession,target:Model,requestId:string,options:SimpleStreamOptions,
+  send:typeof streamSimple|typeof stream=streamSimple){
   const requests:Request[]=[];
   const dispatch=async()=>{
-    const events=streamSimple(target,context,{
+    const events=send(target,context,{
       ...options,apiKey:'fixture-key',signal:AbortSignal.timeout(2500),
       fetch:async(input,init)=>{
         requests.push(new Request(input,init));
@@ -1365,12 +1392,12 @@ async function privateChatOrRefusal(owner:BoundSession,target:Model,requestId:st
     return;
   }
   expect(result.stopReason).toBe('stop');
-  expect(result.usage.cost.total).toBe(0.0123);
   expect(requests).toHaveLength(1);
   const request=requests[0];
+  expectPrivate(request.headers);
   expect(request.redirect).toBe('manual');
   expect(request.headers.get('authorization')).toBe('Bearer fixture-key');
-  expectPrivate(request.headers);
+  expect(result.usage.cost.total).toBe(0.0123);
   expect(await request.json()).toMatchObject({model:target.id});
   const record=(await inspected(owner,'last 10')).find(row=>row.requestId===requestId);
   expect(record).toMatchObject({requestedModel:target.id,observedResponses:1,cost:{source:'reported',usd:0.0123},
@@ -1740,6 +1767,25 @@ async function seedSharedCache(previous:ModelRegistry,sourceId:string){
   await previous.refreshRuntimeProviders('online');
   expect(previous.find('omniroute',sharedCacheRow.id)?.api).toBe('openai-completions');
 }
+
+test('a private offline native chat cache stays protected after a distinct CLI unloads',async()=>{
+  await withNativeRegistry(async(_first,_bind,root,openRegistry)=>{
+    const {registry,bind}=openRegistry(join(root,'private.db'));
+    await seedSharedCache(registry,join(root,'seed.ts'));
+    const cli=await bind(undefined,protectedEnv);
+    await registry.refreshRuntimeProviders('offline');
+    const target=registry.find('omniroute',sharedCacheRow.id)!;
+    expect(target.api).toBe('openai-completions');
+    await withNativeRegistry(async(other,bindOther)=>{
+      const neighbor=await bindOther();
+      other.clearSourceRegistrations(neighbor.sourceId);
+      await privateChatOrRefusal(cli,target,'private-simple',{},streamSimple);
+      await privateChatOrRefusal(cli,target,'private-raw',{},stream);
+    },undefined,'once');
+    await registry.refreshRuntimeProviders('online');
+    expectPrivate(await nativeRequest(registry,'after-private-refresh'));
+  },undefined,'once');
+},15000);
 
 test('two live sessionless registries sharing an extension path cannot trade controls through a warm catalog',async()=>{
   const row=sharedCacheRow;

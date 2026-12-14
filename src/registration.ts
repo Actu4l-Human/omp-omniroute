@@ -41,13 +41,18 @@ interface ProviderState {
   history:RequestHistory;
 }
 
+interface SpeechProjection {
+  fromPicker?:()=>Catalog['models'];
+  rows?:Catalog['models'];
+}
+
 // Registry refreshes can overlap, including during async key resolution. Only
 // the callback in this refresh's async chain can claim its generation.
 const discoveryScope=sharedOwners('discovery',()=>new AsyncLocalStorage<{
   owner:ProviderState;
   generation:number;
   supersede?:()=>void;
-  projectSpeech?:()=>Catalog['models'];
+  speech?:SpeechProjection;
 }>());
 
 // Release the old lifecycle caller on supersession. Its OMP manager still
@@ -58,6 +63,18 @@ export async function refreshPrimary(owner:ProviderState,registry:ExtensionConte
   discoveryScope.run(pass,refreshProvider,registry,PROVIDER).then(resolve,reject);
   const accepted=await promise;
   return {generation:pass.generation,accepted};
+}
+
+// An ok/empty host result can belong to a configured manager with the same ID.
+// Only this refresh's callback can confirm that our projection was accepted.
+export async function refreshSpeech(owner:ProviderState,registry:ExtensionContext['modelRegistry'],id:string,
+  fromPicker?:SpeechProjection['fromPicker']):Promise<boolean> {
+  const generation=owner.discoveryGeneration;
+  const speech:SpeechProjection={fromPicker};
+  const accepted=await discoveryScope.run({owner,generation,speech},refreshProvider,registry,id);
+  if(!accepted || !speech.rows || generation!==owner.discoveryGeneration || !registry.hasProvider(id))return false;
+  owner.speech=speech.rows;
+  return true;
 }
 
 function speechRows({models,speechTwins}:Catalog):Catalog['models'] {
@@ -136,7 +153,7 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
   // our own native installs in this hook table, never on a normal source clear.
   const sources=new Map<string,{alias:string;owner:WeakRef<CliOwner>}>();
   let installs=0,overlapping=false;
-  function installed(stream:NativeHook):void {
+  function installed(stream:NativeHook,native:boolean):void {
     if(!hooks.has(stream) || installedHooks.get(stream)===read)return;
     installedHooks.set(stream,read);
     for(const owner of cliOwners()) {
@@ -144,6 +161,8 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       if(hook?.table!==read || hook.stream!==stream || !hook.registered())continue;
       const source=getCustomApi(hook.alias)?.sourceId;
       if(!source)return;
+      // The installed stream also guards native rows from unseen SDK caches.
+      if(native)owner.hasNative=true;
       // Even an idle installation can clear another's hook. Count distinct
       // drains, not paths or restorations of a previously witnessed stream.
       if(++installs===1)owner.startAlone();
@@ -169,7 +188,7 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
     const current=read(PROVIDER);
     if(current) {
       const stream=(current.generateImage && imageInstalls.get(current.generateImage))??current.stream;
-      if(stream)installed(stream);
+      if(stream)installed(stream,current.stream===stream);
       return;
     }
     if(installs) {
@@ -322,7 +341,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     fetchDynamicModels(key) {
       const owner=discoveryOwner();
       const pass=discoveryScope.getStore();
-      if(!liveDiscovery(owner) || pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.projectSpeech)) {
+      if(!liveDiscovery(owner) || pass && (pass.owner!==owner || pass.generation<owner.discoveryFloor || pass.speech)) {
         return Promise.reject(retired());
       }
       const refusal=discoveryRefusal(owner);
@@ -378,13 +397,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         if(!pass && !payload.lastGood && speechProvider && registry?.hasProvider?.(speechProvider) && !providerDisabled(registry,speechProvider)) {
           const next=speechRows(catalog);
           if(owner.speechRefreshFailed || !isDeepStrictEqual(next,owner.speech)) {
-            let projected=false;
-            const projectSpeech=()=>{remaining();projected=true;return next;};
-            const accepted=await discoveryScope.run({owner,generation,projectSpeech},refreshProvider,registry,speechProvider);
+            const accepted=await refreshSpeech(owner,registry,speechProvider,()=>{remaining();return next;});
             remaining();
             // Keep the primary result even if OMP must restore cached speech.
-            owner.speechRefreshFailed=!accepted || !projected || !registry.hasProvider(speechProvider);
-            if(!owner.speechRefreshFailed)owner.speech=next;
+            owner.speechRefreshFailed=!accepted;
           }
         }
         cli?.remember(primary);
@@ -510,9 +526,12 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       const owner=discoveryOwner(),binding=session;
       // A nested picker projection must not await its own primary callback.
       const pass=discoveryScope.getStore();
-      if(pass?.projectSpeech) {
-        if(pass.owner!==owner || !liveDiscovery(owner))throw retired();
-        return pass.projectSpeech();
+      if(pass?.speech) {
+        if(pass.owner!==owner || pass.generation!==owner.discoveryGeneration || !liveDiscovery(owner))throw retired();
+        if(pass.speech.fromPicker) {
+          pass.speech.rows=pass.speech.fromPicker();
+          return pass.speech.rows;
+        }
       }
       // OMP starts both managers concurrently. Coalesce callbacks in this
       // batch before taking the primary promise, regardless of callback order.
@@ -528,8 +547,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           throw new GatewayError('OmniRoute speech is retaining the last successful catalog','cancelled');
         }
       }
-      owner.speech=speechRows(owner.catalog);
-      return owner.speech;
+      const rows=speechRows(owner.catalog);
+      if(pass?.speech)pass.speech.rows=rows;
+      else owner.speech=rows;
+      return rows;
     },
   });
   pi.registerProvider(PROVIDER,transport==='native'?{...registration,...pair}:registration);
