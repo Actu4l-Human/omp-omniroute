@@ -31,6 +31,7 @@ let runtimeSettings:Settings;
 let httpRequests=0;
 let status:'complete'|'partial'|'unavailable'|'outage'|'malformed'|'empty'|'drex'='complete';
 let failedKey:string|undefined;
+let catalogPage:((url:URL)=>Response)|undefined;
 interface JudgmentHost {
   notices:{message:string;type:string}[];
   start():Promise<void>;
@@ -63,6 +64,7 @@ beforeAll(()=>{
     // Count denied or unauthenticated probes too: disabled providers must not send a GET.
     if(request.method==='GET' && path===`${prefix}/models`)chatDiscoveryKeys.add(key);
     if(request.method==='GET' && path===`${prefix}/systemone/models`)discoveryKeys.add(key);
+    if(request.method==='GET' && catalogPage)return catalogPage(new URL(request.url));
     if(request.method==='GET' && path===`${prefix}/models` && key==='Bearer fixture-chat'){
       return Response.json({object:'list',data:[{id:luna,owned_by:'openai',type:'chat',pricing:{input:3,output:9}}]});
     }
@@ -480,6 +482,61 @@ test('[S-12] unreadable attached settings prevent authenticated discovery withou
   expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
   expect(host.notices.at(-1)?.type).toBe('info');
   expect(host.notices.at(-1)?.message).not.toMatch(/settings could not be read|refresh failed/i);
+},10000);
+
+for(const [provider,original,row] of [
+  ['omniroute',luna,{type:'chat'}],[systemone,jev,first],[decisions,luna,second],
+] as const){
+  test(`${provider} checks live settings before each continuation and before publishing a final page`,async()=>{
+    await host.start();
+    const inputs=registry.mirrorInputs;
+    for(const more of [true,false])for(const unreadable of [false,true]){
+      const cursors:(string|null)[]=[];
+      catalogPage=url=>{
+        const after=url.searchParams.get('after');
+        cursors.push(after);
+        if(after)return Response.json({data:[{...row,id:'openai/unwanted'}]});
+        if(unreadable)registry.mirrorInputs=()=>{throw new Error('private settings detail');};
+        else cfgDisabledProviders.set(runtimeSettings,[provider]);
+        return Response.json({data:[{...row,id:'openai/new'}],has_more:more,last_id:'openai/new'});
+      };
+      try{
+        await registry.refreshDiscoverableProviders([provider],'online');
+      }finally{
+        catalogPage=undefined;
+        registry.mirrorInputs=inputs;
+        cfgDisabledProviders.set(runtimeSettings,[]);
+      }
+      expect(cursors).toEqual([null]);
+      expect(registry.getProviderModels(provider).map(model=>model.id)).toEqual([original]);
+      expect(registry.getProviderDiscoveryState(provider)?.error).not.toContain('private settings detail');
+    }
+    await host.command('omniroute-refresh');
+    expect(host.notices.at(-1)?.type).toBe('info');
+  },10000);
+}
+
+test('a shared judge read continues only for the still-enabled provider',async()=>{
+  await host.start();
+  const cursors:(string|null)[]=[];
+  catalogPage=url=>{
+    const after=url.searchParams.get('after');
+    cursors.push(after);
+    if(after)return Response.json({data:[second]});
+    cfgDisabledProviders.set(runtimeSettings,[systemone]);
+    return Response.json({data:[first],has_more:true,last_id:jev});
+  };
+  try{
+    const [disabled,enabled]=await Promise.allSettled([systemone,decisions].map(id=>
+      providers.get(id)!.fetchDynamicModels!(keys.get(decisions))));
+    expect(cursors).toEqual([null,jev]);
+    expect(disabled.status).toBe('rejected');
+    assert.equal(enabled.status,'fulfilled');
+    expect(enabled.value.map(model=>model.id)).toEqual([luna]);
+  }finally{
+    catalogPage=undefined;
+    cfgDisabledProviders.set(runtimeSettings,[]);
+  }
 },10000);
 
 test('[PR19] disabling the live runtime chat provider stops primary catalog GETs until re-enabled',async()=>{

@@ -21,6 +21,7 @@ import type {SearchResultDetails} from '@oh-my-pi/pi-coding-agent/web/search/typ
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {readConfig} from '../src/catalog.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
+import {webSearchConfig} from '../src/web-search.ts';
 
 const webRole={modelRoles:{web:'omniroute/fixture-chat'},'retry.fallbackChains':{web:[]}};
 let settings:Settings;
@@ -350,6 +351,36 @@ test('[H5] a retained hosted search cannot POST after disabledProviders changes 
   expectDisabledSearch(await search('must stay local'));
 });
 
+for(const change of ['disable','unreadable','remove','replace','none']){
+  test(`search checks the live registration after a credential lookup: ${change}`,async()=>{
+    const search=registry.getProviderWebSearch('omniroute');assert.ok(search);
+    const inputs=registry.mirrorInputs;
+    auth.keys.removeRuntime('omniroute');
+    auth.keys.setConfig('omniroute','fixture-config-key');
+    // OMP checks enablement before resolving a command-backed key.
+    auth.keys.setResolver(async()=>{
+      if(change==='disable')cfgDisabledProviders.set(settings,['omniroute']);
+      if(change==='unreadable')registry.mirrorInputs=()=>{throw new Error('private settings detail');};
+      if(change==='remove')registry.unregisterProvider('omniroute');
+      if(change==='replace'){
+        const config=readConfig({OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_BASE_URL:chat.baseUrl});
+        registry.registerProvider('omniroute',{baseUrl:chat.baseUrl,...webSearchConfig(config,fetch)},root);
+      }
+      return effectiveKey;
+    });
+    try{
+      const result=search({...context(),model:chat,query:'late key',signal:AbortSignal.timeout(3000)});
+      if(change==='none'){
+        expect((await result).sources[0]?.title).toBe('Release');
+        expect(requests.map(r=>r.path)).toEqual(['/proxy/v1/search']);
+      }else{
+        await assert.rejects(result,/no longer active/i);
+        expect(requests).toEqual([]);
+      }
+    }finally{registry.mirrorInputs=inputs;}
+  });
+}
+
 async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
   // Use OMP's real service codecs in a separate realm: an error factory installed only on main
   // cannot restore SearchProviderError identity in the worker running the automatic chain.
@@ -473,6 +504,25 @@ test('[H5] a worker retaining a mirrored hosted model cannot POST after main dis
     await link.call('boot',{registry,settings:Settings.isolated({'models.offline':true}),disableProvider,
       report:(details:SearchResultDetails)=>{results.push(details);}});
     expectDisabledSearch(results[0]);
+  }),15000);
+
+test('a worker search cannot dispatch a key resolved while the main provider was disabled',()=>
+  withSearchWorker(async link=>{
+    const get=registry.getApiKey;
+    const results:SearchResultDetails[]=[];
+    try{
+      await link.call('boot',{registry,settings:Settings.isolated({'models.offline':true}),
+        disableProvider:(control:SearchResultDetails)=>{
+          expect(control.error).toBeUndefined();
+          registry.getApiKey=async function(...args){
+            const key=await get.call(this,...args);
+            cfgDisabledProviders.set(settings,['omniroute']);
+            return key;
+          };
+        },
+        report:(details:SearchResultDetails)=>{results.push(details);}});
+      expectDisabledSearch(results[0]);
+    }finally{registry.getApiKey=get;}
   }),15000);
 
 for(const [query,reason] of expandedCases){

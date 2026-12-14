@@ -396,7 +396,7 @@ async function separateExtension(root:string):Promise<typeof installOmniRoute>{
   return copy.installOmniRoute;
 }
 
-type OpenRegistry=()=>{registry:ModelRegistry;bind:BindFactory};
+type OpenRegistry=(cacheDbPath?:string)=>{registry:ModelRegistry;bind:BindFactory};
 async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,root:string,openRegistry:OpenRegistry)=>Promise<void>,
   seed?:(previous:ModelRegistry,sourceId:string)=>Promise<void>,registrations:'live'|'once'='live',load?:typeof separateExtension){
   const root=await mkdtemp(join(tmpdir(),'omp-native-lifecycle-'));
@@ -409,8 +409,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
     setAgentDir(root);
     auth=await AuthStorage.create(join(root,'auth.db'));
     auth.keys.setResolver(async()=> 'fixture-key');
-    const createRegistry=()=>new ModelRegistry(auth!,undefined,{
-      ignoreLocalModelConfig:true,
+    const createRegistry=(cacheDbPath?:string)=>new ModelRegistry(auth!,undefined,{
+      ignoreLocalModelConfig:true,cacheDbPath,
       fetch:async()=>{throw new Error('Unexpected registry network request');},
     });
     if(seed){
@@ -501,8 +501,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       return binding;
     };
     const registries:ModelRegistry[]=[];
-    const openRegistry:OpenRegistry=()=>{
-      const registry=createRegistry();
+    const openRegistry:OpenRegistry=cacheDbPath=>{
+      const registry=createRegistry(cacheDbPath);
       registries.push(registry);
       return {registry,bind:bindRegistry(registry)};
     };
@@ -832,6 +832,36 @@ async function seedImageCache(previous:ModelRegistry,sourceId:string,scoped=fals
       mapCatalog({data:scoped?[chatRow,imageRow]:[imageRow]},config).models},sourceId);
   await previous.refreshRuntimeProviders('online');
 }
+
+test('a sessionless image in a private offline cache stays guarded across distinct and same-path clears',async()=>{
+  await withNativeRegistry(async(samePath,bindSame,root,openRegistry)=>{
+    const {registry,bind}=openRegistry(join(root,'private.db'));
+    await seedImageCache(registry,join(root,'seed.ts'));
+    let discoveries=0;
+    const owner=await bind(undefined,{},async()=>{discoveries++;return new Response(null,{status:503});});
+    await registry.refreshRuntimeProviders('offline');
+    const cached=registry.find('omniroute',imageRow.id)!;
+    expect(cached.kind).toBe('image');
+    await withNativeRegistry(async(other,bindOther)=>{
+      const neighbor=await bindOther();
+      other.clearSourceRegistrations(neighbor.sourceId);
+      await checkImageDispatch(cached,cached.baseUrl);
+    },undefined,'once');
+
+    // Losing the alias makes ownership ambiguous. Refusal is safe, SDK fallback is not.
+    const neighbor=await bindSame();
+    samePath.clearSourceRegistrations(neighbor.sourceId);
+    const requests:string[]=[];
+    await expect(generateImage(cached,imageRequest,{apiKey:'fixture-key',fetch:async input=>{
+      requests.push(String(input));
+      return Response.json({data:[{url:'https://unapproved.invalid/result'}]});
+    }})).rejects.toThrow();
+    expect(requests).toEqual([]);
+    expect(discoveries).toBe(0);
+    registry.clearSourceRegistrations(owner.sourceId);
+    expect(getProviderHooks('omniroute')).toBeUndefined();
+  },undefined,'once');
+},15000);
 
 for(const [stage,status] of [['initial lookup',0],['credential refresh',401],['edit fallback',404]] as const){
   test(`removing a cached CLI image source during ${stage} blocks the pending POST`,async()=>{

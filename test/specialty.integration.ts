@@ -154,7 +154,7 @@ beforeAll(async()=>{
     }catch(error){failures.push(error);return new Response('Malformed specialty request',{status:400});}
   }});
   const env={OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/v1`,OMNIROUTE_API_KEY:'fixture-key',
-    OMNIROUTE_TIMEOUT_MS:'2000',OMNIROUTE_OVERRIDES_FILE:join(root,'overrides.json')};
+    OMNIROUTE_VIDEO:'true',OMNIROUTE_TIMEOUT_MS:'2000',OMNIROUTE_OVERRIDES_FILE:join(root,'overrides.json')};
   await Bun.write(env.OMNIROUTE_OVERRIDES_FILE,JSON.stringify({
     ...forcedRoutes,'restricted-tts':{speech_formats:['wav']},
     [pollySpeech]:{speech_formats:['wav','mp3']},[jadeSpeech]:{speech_formats:['wav']},
@@ -435,6 +435,30 @@ for(const id of ['fixture-rerank','type-rerank','api-rerank']){
     expect(result.results).toEqual([{index:1,relevanceScore:0.9,document:'b'}]);expect(result.model).toBe(id);
   });
 }
+test('a provider disabled during the final paid credential lookup receives no queue submission',async()=>{
+  const get=registry.getApiKeyForProvider;
+  const before=requests.length;
+  let approved=false;
+  registry.getApiKeyForProvider=async function(...args){
+    const key=await get.call(this,...args);
+    if(approved)cfgDisabledProviders.set(settings,['omniroute']);
+    return key;
+  };
+  try{
+    const notices:string[]=[];
+    await commands.get('omniroute-video')!.handler('queue fixture/video a square',{
+      modelRegistry:registry,cwd:root,hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},
+      ui:{confirm:async()=>{approved=true;return true;},notify:(message:string)=>notices.push(message)},
+    });
+    expect(approved).toBe(true);
+    expect(requests.slice(before)).toEqual([]);
+    expect(notices.join(' ')).toMatch(/no request sent/i);
+  }finally{
+    registry.getApiKeyForProvider=get;
+    cfgDisabledProviders.set(settings,[]);
+  }
+},5000);
+
 test('primary-only picker refresh moves speech into and out of the warm companion without losing either twin',async()=>{
   const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
     sessionManager:SessionManager.inMemory(root),setInterval,clearTimer:clearInterval,
@@ -525,6 +549,28 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
     expect((await command('omniroute-refresh')).type).toBe('info');
     expect(statuses.at(-1)).not.toMatch(/speech catalog unconfirmed/);
 
+    // F5 must publish the changed primary even if the new projection cannot land.
+    for(const [failure,twins] of [['thrown',true],['stale',false]] as const){
+      mode=failure;
+      includeTranscription=twins;
+      const before=catalogGets;
+      await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+      expect(model(changingAudio).kind).toBe(twins?'stt':'tts');
+      expect(model(audioTwin,speech).kind).toBe('tts');
+      expect(registry.find(speech,changingAudio)?.kind).toBe(twins?undefined:'tts');
+      const notice=await command('omniroute-status');
+      expect(notice.type).toBe('warning');
+      expect(notice.message).toMatch(/speech catalog unconfirmed/i);
+      expect(notice.message).not.toMatch(/private companion|refresh failed|catalog freshness: stale/i);
+      expect(catalogGets-before).toBe(1);
+
+      mode='ok';
+      await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+      expect(registry.find(speech,changingAudio)?.kind).toBe(twins?'tts':undefined);
+      expect((await command('omniroute-status')).type).toBe('info');
+      expect(catalogGets-before).toBe(2);
+    }
+
     // A newer picker generation must not inherit a delayed failure.
     mode='late';
     const pending=command('omniroute-refresh');
@@ -543,6 +589,7 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
   }finally{
     release.resolve();
     registry.refreshDiscoverableProviders=refresh;registry.getProviderDiscoveryState=state;
+    includeTranscription=false;
     cfgDisabledProviders.set(settings,[]);
     await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
   }

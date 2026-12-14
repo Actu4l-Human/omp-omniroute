@@ -187,10 +187,10 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   };
   try{return await Promise.race([work(),interrupted]);}
   catch(error){
-    // HTTP 400 can result from malformed upstream JSON after dispatch. A
-    // missing response or an unreadable success body is also inconclusive.
+    // HTTP 400 can result from malformed upstream JSON after dispatch.
+    // A timeout is inconclusive even when the submission cannot be replayed.
     if(options.falSubmit && (falStatus===undefined || (falStatus>=200 && falStatus<300) || falStatus===400 ||
-      falStatus===408 && options.idempotencyKey || falStatus>=500)){
+      falStatus===408 || falStatus>=500)){
       throw new FalSubmissionError(error instanceof GatewayError?error.code:'network',falStatus,falRequestId);
     }
     throw error;

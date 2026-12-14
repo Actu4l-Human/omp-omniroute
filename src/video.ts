@@ -6,6 +6,7 @@ import {PROVIDER,isModelId,type Config} from './catalog.ts';
 import {asRecord,FalSubmissionError,GatewayError,localFalId,requestGateway} from './gateway.ts';
 import {validCredential} from './redaction.ts';
 import {sharedOwners} from './registration-owners.ts';
+import {providerDisabled} from './registry-guard.ts';
 import {preflightVideoOutput,saveVideo,UnsupportedVideoUrl,validateVideoFilename} from './video-output.ts';
 
 // Independent OMP registrations can submit concurrently, even across an extension reload.
@@ -13,6 +14,8 @@ const outputs=sharedOwners('video-output',()=>new Set<string>());
 
 const filenameHint='<filename.mp4|filename.webm>';
 const generationMinutes=10;
+const maxCommandLength=16_384;
+const recoveryPrefixLength='recover vr:'.length+36+1; // UUID and separator before the original prompt
 const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
@@ -40,12 +43,14 @@ type VideoItem=Parameters<typeof saveVideo>[5];
 type Notice=[message:string,type:'info'|'warning'|'error'];
 
 function parseCommand(args:string):Command|{action:'recover';id:string;prompt:string}|undefined {
-  if(args.length>16_384 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(args))return;
+  // A recovery handle can be longer than the original connection and endpoint.
+  if(args.length>maxCommandLength+recoveryPrefixLength || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(args))return;
   const match=/^(generate|queue|queue-recoverable|recover|poll)\s+(\S+)\s+(.+)$/s.exec(args.trim());
   if(!match)return;
   const [,action,id,rest]=match;
-  if(action==='poll')return jobId.test(id) && !/\s/.test(rest)?{action,id,filename:rest}:undefined;
   if(action==='recover')return /^vr:[0-9a-f-]{36}$/.test(id)?{action,id,prompt:rest}:undefined;
+  if(args.length>maxCommandLength)return;
+  if(action==='poll')return jobId.test(id) && !/\s/.test(rest)?{action,id,filename:rest}:undefined;
   if(action==='queue' || action==='queue-recoverable'){
     const pinned=action==='queue-recoverable'?/^(\S+)\s+(.+)$/s.exec(rest):undefined;
     if(action==='queue-recoverable' && (!pinned || !/^[\w-]{1,100}$/.test(id)))return;
@@ -322,21 +327,24 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
           const warning=recovery?'This is not a lookup. The gateway may submit a new job and charge again if the key is ignored or the reservation expired. ':
             submission?'Confirm the operator supports queue Idempotency-Key and the specified Fal connection. Recovery may charge again. ':'';
           if(await ctx.ui.confirm(recovery?'Attempt potentially billable queue recovery?':'Submit a potentially billable video request?',warning+limits)!==true || !current())return;
-          if(submission){
-            let confirmed:string|undefined;
-            try {confirmed=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wireId));}
-            catch { /* A failed recheck cannot authorize a paid request. */ }
-            if(!current())return;
-            if(confirmed!==key || recovery && (Date.now()>=recovery.ticket.expires || receipts.get(recovery.handle)!==recovery.ticket)){
-              return ctx.ui.notify(unavailable,'warning');
-            }
-            // A lookup miss can submit a new job. Consume before dispatch, even if the response is lost.
-            if(recovery)receipts.delete(recovery.handle);
-          }
           approved=true;
           outstanding++;
+          if(command.action==='generate' && (!await readyForOutput(ctx,command,directory,current) || !current()))return;
+
+          // Consent binds the original key. Check live settings after the last await.
+          let confirmed:string|undefined;
+          try {confirmed=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wireId));}
+          catch { /* A failed recheck cannot authorize a paid request. */ }
+          if(!current())return;
+          if(confirmed!==key || providerDisabled(ctx.modelRegistry,PROVIDER)){
+            return ctx.ui.notify(recovery?unavailable:'Could not verify the OmniRoute provider and key after confirmation. No request sent.','warning');
+          }
+          if(recovery){
+            if(Date.now()>=recovery.ticket.expires || receipts.get(recovery.handle)!==recovery.ticket)return ctx.ui.notify(unavailable,'warning');
+            // A lookup miss can submit a new job. Consume before dispatch, even if the response is lost.
+            receipts.delete(recovery.handle);
+          }
         }
-        if(command.action==='generate' && (!await readyForOutput(ctx,command,directory,current) || !current()))return;
         const notice=await runVideo(command,config,key,fetchImpl,directory,current,submission);
         if(notice && (paid || current())){
           if(recovery){

@@ -148,8 +148,8 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
       // drains, not paths or restorations of a previously witnessed stream.
       if(++installs===1)owner.startAlone();
       const previous=sources.get(source);
-      const previousOwner=previous?.owner.deref();
-      if(overlapping || previous && !getCustomApi(previous.alias) && (previousOwner?.hasNative || previousOwner?.hasImages)) {
+      // A live CLI can be serving images from a cache invisible to the factory.
+      if(overlapping || previous && !getCustomApi(previous.alias) && previous.owner.deref()?.active) {
         // After the collision, a clear cannot tell us *which* registry left.
         overlapping=true;
         sources.clear();
@@ -209,7 +209,7 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
         const hook=owner.hook;
         if(hook?.table!==read || installedHooks.get(hook.stream)!==read || !hook.registered())continue;
         if(!owner.hasNative) {
-          if(owner.hasImages)imageOnly??=hook.generateImage;
+          imageOnly??=hook.generateImage;
           continue;
         }
         table.setProviderHooks(PROVIDER,{stream:hook.stream,generateImage:hook.generateImage});
@@ -341,6 +341,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       const previous=registry?.getProviderDiscoveryState?.(PROVIDER);
       const remaining=()=>{
         if(!current())throw retired();
+        const blocked=discoveryRefusal(owner);
+        if(blocked)throw blocked;
         const host=registry?.getProviderDiscoveryState?.(PROVIDER);
         const ms=Math.floor(deadline-performance.now());
         // A superseded manager can time out on its own, earlier deadline.
@@ -355,10 +357,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       const work=(async()=>{
         const overrides=await loadOverrides(owner.config.overridesFile);
         const budget=remaining();
-        const blocked=discoveryRefusal(owner);
-        if(blocked)throw blocked;
         const settings=owner.config;
-        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,env.OMNIROUTE_API_KEY,controller.signal);
+        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,
+          env.OMNIROUTE_API_KEY,controller.signal,remaining);
         remaining();
         // Never publish native rows before the hook is active. A one-shot
         // CLI may queue a late registration without ever draining it.
@@ -369,25 +370,21 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
         }
         remaining();
-        const {speechTwins}=catalog;
         const primary=primaryRows(catalog);
         remaining();
         // F5 restores the other providers from their warm caches. Update a
         // changed projection before that restore, without another catalog GET.
         // Lifecycle refreshes instead project after OMP accepts the primary.
-        if(!pass && !payload.lastGood && speechProvider && (speechTwins || owner.speech?.length!==0) &&
-          registry?.hasProvider?.(speechProvider) && !providerDisabled(registry,speechProvider)) {
+        if(!pass && !payload.lastGood && speechProvider && registry?.hasProvider?.(speechProvider) && !providerDisabled(registry,speechProvider)) {
           const next=speechRows(catalog);
-          if(!isDeepStrictEqual(next,owner.speech)) {
+          if(owner.speechRefreshFailed || !isDeepStrictEqual(next,owner.speech)) {
             let projected=false;
             const projectSpeech=()=>{remaining();projected=true;return next;};
             const accepted=await discoveryScope.run({owner,generation,projectSpeech},refreshProvider,registry,speechProvider);
             remaining();
-            if(!accepted || !projected || !registry.hasProvider(speechProvider)) {
-              throw new GatewayError('OmniRoute speech projection was not accepted','cancelled');
-            }
-            owner.speech=next;
-            owner.speechRefreshFailed=false;
+            // Keep the primary result even if OMP must restore cached speech.
+            owner.speechRefreshFailed=!accepted || !projected || !registry.hasProvider(speechProvider);
+            if(!owner.speechRefreshFailed)owner.speech=next;
           }
         }
         cli?.remember(primary);
@@ -397,7 +394,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         owner.lastError=undefined;owner.lastFailure=undefined;
         return primary;
       })().catch((error:unknown)=>{
-        if(current() && !owner.settingsUnreadable) {
+        if(current() && !(error instanceof GatewayError && error.code==='cancelled')) {
           owner.lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
           owner.lastFailure=classifyGatewayError(error);
         }

@@ -226,6 +226,16 @@ for(const event of transitions){
   });
 }
 
+test('rotating the key during the final generation preflight invalidates approval',async t=>{
+  const {h,running}=await approvedGeneration(t);
+  h.ctx.modelRegistry.getApiKeyForProvider=async()=>'rotated-key';
+  await running;
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),[]);
+  assert.match(h.notices[0].message,/no request sent/i);
+  await h.assertTransitionsBlocked(false);
+});
+
 test('/move during approved generation preflight invalidates consent despite an unchanged command cwd and session ID',async t=>{
   const {h,running}=await approvedGeneration(t);
   const moved=join(h.cwd,'moved');
@@ -513,12 +523,15 @@ test('conflicting Fal 202 IDs retain distinct body and header references without
   assertRequestReference(message,request);
 });
 
-const uncertainStatuses=[400,500,501,502,503,504,599];
+const uncertainStatuses=[400,408,500,501,502,503,504,599];
 for(const status of uncertainStatuses){
   test(`an uncertain Fal ${status} submission preserves the request reference and warns against resubmission`,async t=>{
     const h=harness(t,()=>Response.json({error:{message:privateDetail}},{status,headers:{'X-Request-ID':job}}));
     await h.run(queue);
-    assertRequestReference(h.assertUncertainSubmission(),job);
+    const notice=h.assertUncertainSubmission();
+    assertRequestReference(notice,job);
+    assert.doesNotMatch(notice,/vr:/);
+    assert.deepEqual(h.marks,[null]);
   });
 }
 
@@ -1068,11 +1081,48 @@ const otherJob='9b4b7a9e-6a2f-4f0e-9c47-2d0d3f5b6a11';
 const handlePattern=/\bvr:[0-9a-f-]{36}\b/;
 const hit=()=>Response.json({id:job,status:'IN_QUEUE'},accepted);
 const lost=()=>new Response(privateDetail,{status:502,headers:{'X-Request-ID':job}});
-const recoveryCommand=(message:string)=>{
+const recoveryCommand=(message:string,original=prompt)=>{
   const handle=handlePattern.exec(message)?.[0];
   assert.ok(handle,'a lost recoverable receipt should offer a local reference');
-  return `recover ${handle} ${prompt}`;
+  return `recover ${handle} ${original}`;
 };
+
+test('paid commands refuse changed, missing or failed credentials after confirmation',async t=>{
+  for(const args of [generate,queue,recoverable])for(const replacement of ['rotated-key',undefined,'N/A',new Error('private-resolver')]){
+    const h=harness(t,hit);
+    h.ctx.ui.confirm=async()=>{
+      h.ctx.modelRegistry.getApiKeyForProvider=async()=>{
+        if(replacement instanceof Error)throw replacement;
+        return replacement;
+      };
+      return true;
+    };
+    await h.run(args);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+    assert.match(h.notices[0].message,/no request sent/i);
+    assert.doesNotMatch(JSON.stringify(h.notices),/rotated-key|fixture-effective|private-resolver|private-prompt|vr:/);
+    await h.assertTransitionsBlocked(false);
+  }
+});
+
+test('a maximum-length recoverable command can repeat its whole prompt behind a longer handle',async t=>{
+  const prefix='queue-recoverable c fal/m ';
+  const original='x'.repeat(16_384-prefix.length);
+  const h=harness(t,()=>h.requests.length===1?lost():hit());
+  await h.run(prefix+original+'x');
+  assert.deepEqual(h.requests,[]);
+  await h.run(prefix+original);
+  assert.equal(h.requests.length,1);
+  const retry=recoveryCommand(h.notices.at(-1)!.message,original);
+  await h.run(retry+'x');
+  assert.equal(h.requests.length,1);
+  await h.run(retry);
+  assert.equal(h.requests.length,2);
+  assert.deepEqual(h.requests[1].body,h.requests[0].body);
+  assert.equal(h.marks[1],h.marks[0]);
+  assert.ok(h.notices.at(-1)!.message.includes(`/omniroute-video poll ${job} `));
+});
 
 test('plain queue, generation and polling never carry a reservation key or pinned connection',async t=>{
   for(const args of [generate,queue,poll]){

@@ -502,6 +502,23 @@ test('only the matching primary budget merges in the full report, keeping fail-c
  const partial=await usageReport(false,'secret',{allowed:true},{usage:{cost:{period:'daily',usedUsd:2,limitUsd:null}},limits:[daily]});
  assert.deepEqual(partial.limits.map(l=>[l.id,l.amount.limit,l.status,l.window?.resetsAt]),[['status:daily',10,'exhausted',Date.parse(daily.resetAt)]]);
 });
+for(const [when,now] of [['future','2026-12-08T12:00:00Z'],['past','2026-12-10T12:00:00Z']] as const){
+ test(`different ${when} resets keep the primary budget and spend summary separate`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse(now)});
+  const cost={period:'daily',usedUsd:4,limitUsd:10,resetAt:'2026-12-09T00:00:00Z'};
+  const budget={id:'budget',source:'budget',metric:'usd',window:'daily',used:9,limit:12,exceeded:true,resetAt:'2026-12-09T06:00:00Z'};
+  const self={usage:{cost},limits:[budget]};
+  const full=await usageReport(false,'secret',{allowed:true},self);
+  assert.deepEqual(full.limits.map(l=>[l.amount.used,l.amount.limit,l.status,l.window?.resetsAt,l.scope.tier,l.scope.shared]),[
+   [4,10,'ok',Date.parse(cost.resetAt),'metered',when==='future'],
+   [9,12,'exhausted',Date.parse(budget.resetAt),'metered',when==='future'],
+  ]);
+  const native=await usageReport(true,'secret',{allowed:true},self);
+  assert.deepEqual(native.limits,[]);
+  assert.ok(native.notes!.some(n=>/4 \/ 10 usd.*00:00:00/.test(n)));
+  assert.ok(native.notes!.some(n=>/9 \/ 12 usd.*06:00:00/.test(n)));
+ });
+}
 for(const exceeded of [false,true]){
  test(`[R17] the primary metered budget respects exceeded=${exceeded} at the displayed cap`,async()=>{
   const periodStartAt='2026-12-09T00:00:00Z',resetAt='2026-12-10T00:00:00Z';
@@ -777,7 +794,7 @@ test('self-status limits map the gateway entry shape: units, labels, exceeded fl
   entry('token_limit:t1','token_limit','tokens','daily',0,0,{tokenMetric:'input',scope:{type:'model',value:'vendor/chat'}}),
   entry('unrecognized','constructor','other','unknown',1,2,{scope:{type:'provider',value:'vendor/se\u0000cret'}}),
   entry('key_quota:tpm','key_quota','tokens','minute',999,1000),
-  entry('budget','budget','usd','weekly',2,8),
+  entry('budget','budget','usd','weekly',9,8,{exceeded:true}),
   entry('','key_quota','usd','monthly',1,2),
   entry('x'.repeat(257),'key_quota','usd','monthly',1,2),
   {id:'no-amount',exceeded:true},
@@ -794,16 +811,18 @@ test('self-status limits map the gateway entry shape: units, labels, exceeded fl
  assert.deepEqual(rest.map(l=>[l.label,l.amount.unit,l.status]),[
   ['Spend limit weekly (status)','usd','ok'],['Key quota minute tokens (status)','tokens','ok'],
   ['Key quota minute requests (status)','requests','exhausted'],['Token limit daily input tokens [vendor/chat] (status)','tokens','exhausted'],
-  ['Limit [vendor/[redacted]] (status)','unknown','ok'],
+  ['Limit [vendor/[redacted]] (status)','unknown','ok'],['Budget weekly (status)','usd','exhausted'],
  ]);
+ assert.equal(rest[5].amount.used,9);
+ assert.equal(rest[5].window?.resetsAt,Date.parse('2026-12-08T00:00:00Z'));
  assert.deepEqual(rest[0].amount,{unit:'usd',used:1,limit:100,usedFraction:.01,remaining:99,remainingFraction:.99});
  assert.deepEqual(rest[0].window,{id:rest[0].id,label:'Spend limit weekly',resetsAt:Date.parse('2026-12-08T00:00:00Z')});
- assert.equal(new Set(rest.map(l=>l.id)).size,5);assert.equal(rest[0].scope.windowId,rest[0].id);
+ assert.equal(new Set(rest.map(l=>l.id)).size,6);assert.equal(rest[0].scope.windowId,rest[0].id);
  assert.equal(rest[1].amount.used,10);assert.equal(b.limits.find(l=>l.label===rest[1].label)?.amount.used,999);
  const ids=(r:typeof a)=>Object.fromEntries(r.limits.map(l=>[l.label,l.id]));
  assert.deepEqual(ids(b),ids(a));assert.equal(b.limits.find(l=>l.label==='Spend limit weekly (status)')?.amount.usedFraction,.5);
  const both=await run(limits(1),{weeklySpentUsd:1,weeklyLimitUsd:100});
- assert.deepEqual(both.limits.map(l=>l.label).filter(label=>/weekly/i.test(label)),['Personal weekly','Weekly spend']);
+ assert.deepEqual(both.limits.map(l=>l.label).filter(label=>/weekly/i.test(label)),['Personal weekly','Weekly spend','Budget weekly (status)']);
  assert.match(a.notes!.join(' '),/input: 10, output: 4, list-price: 5/);assert.doesNotMatch(a.notes!.join(' '),/No usable usage data/);
 });
 

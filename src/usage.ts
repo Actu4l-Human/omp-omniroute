@@ -123,12 +123,12 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
    if(l.source==='budget' && l.id==='budget' && window===period)duplicate=spend;
    if(l.source==='usage_limit' && l.id===`usage_limit:${window}`)duplicate=report.limits.find(row=>row.id===`personal:${window}`);
   }
-  // Two dated daily readings are comparable: use the later one whole.
-  // Otherwise keep expired and current measurements separate, including
-  // provider-specific weeks and the primary budget's spend summary.
+  // Take a later daily reading whole. A budget cannot supply counters for
+  // a different summary window, even if neither reset has passed yet.
   const priorReset=duplicate?.window?.resetsAt;
-  const rollover=l.source==='usage_limit' && window==='daily' && priorReset!==undefined && resetsAt!==undefined && priorReset!==resetsAt;
-  if(duplicate && !rollover && expired(resetsAt)!==expired(priorReset))duplicate=undefined;
+  const differentResets=priorReset!==undefined && resetsAt!==undefined && priorReset!==resetsAt;
+  const rollover=l.source==='usage_limit' && window==='daily' && differentResets;
+  if(duplicate && !rollover && (expired(resetsAt)!==expired(priorReset) || duplicate===spend && differentResets))duplicate=undefined;
   if(duplicate){
    const amount=duplicate.amount;
    if(rollover && priorReset>resetsAt)continue;
@@ -267,8 +267,8 @@ function nativeReport(report:UsageReport):UsageReport{
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- // Keep both modes separate and retire reports with stale or sliding reset deadlines.
- return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?20:19,retainLastGoodOnFailure:false,validatesCredentials:false,
+ // Only live reports include self-service budgets.
+ return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?21:19,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

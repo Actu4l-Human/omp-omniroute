@@ -4,6 +4,7 @@ import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-co
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
 import {containsCredential,redactCredentials} from './redaction.ts';
+import {providerDisabled} from './registry-guard.ts';
 
 // OMP types only list built-in engines, but its presenter also displays extension provider IDs.
 const searchProvider=PROVIDER as SearchProviderId;
@@ -125,8 +126,8 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
     // This selects OMP's API-key availability check, not its OpenAI search transport.
     ...(config.webSearch?{rules:{'web-search':'openai'}}:{}),
     // Cached models retain their grounding flag. Without a hook OMP would send them to /responses.
-    async webSearch(params){
-      const {model,signal,timeoutMs,recency}=params;
+    webSearch:async function webSearch(params){
+      const {model,modelRegistry,signal,timeoutMs,recency}=params;
       signal?.throwIfAborted();
       if(!config.webSearch)throw new GatewayError('OmniRoute web search is disabled','config');
       if(model.provider!==PROVIDER || (model.kind && model.kind!=='chat'))throw new GatewayError('OmniRoute search requires an OmniRoute chat model','config');
@@ -146,10 +147,13 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
       }
       const requested=params.numSearchResults??params.limit??5;
       const limit=Number.isFinite(requested)?Math.min(100,Math.max(1,Math.trunc(requested))):5;
-      // A retained hosted model can outlive provider enablement, including on a worker.
-      const key=await params.modelRegistry.getApiKey(model,params.sessionId,{signal}).catch(()=>undefined);
+      const key=await modelRegistry.getApiKey(model,params.sessionId,{signal}).catch(()=>undefined);
       signal?.throwIfAborted();
       if(!key)throw new GatewayError('OmniRoute search credentials unavailable','config');
+      // The key lookup can outlive this registration, including on a worker.
+      if(providerDisabled(modelRegistry,PROVIDER) || modelRegistry.getProviderWebSearch(PROVIDER)!==webSearch){
+        throw new GatewayError('OmniRoute web search is no longer active','cancelled');
+      }
       // Gateway model names would select search combos, not the chat model that chose this hook.
       const body={query,max_results:limit,time_range:recency};
       const remember=checkHostedRetry(params,body);

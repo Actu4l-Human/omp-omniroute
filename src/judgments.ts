@@ -43,9 +43,9 @@ function isJudgeRow(row:Record<string,unknown>):boolean {
     (row.api_format==='systemone' && Array.isArray(row.supported_endpoints) && row.supported_endpoints.includes('decisions'));
 }
 
-async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeof fetch,envKey?:string):Promise<unknown[]> {
+async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeof fetch,envKey:string|undefined,beforeNextPage:()=>void):Promise<unknown[]> {
   // Validate the shared catalog before filtering: a valid empty selection must clear the cached roster.
-  const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'judges',envKey,isJudgeRow);
+  const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'judges',envKey,{usableRow:isJudgeRow,beforeNextPage});
   const status=headers.get('X-OmniRoute-Catalog-Status')?.trim().toLowerCase();
   const marker=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
   // Returning a partial roster would evict authorized last-good rows from OMP's cache.
@@ -63,14 +63,22 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
   const restore=cascade?watchDecisions(cascade):undefined;
   const include=config.include.map(compileGlob),exclude=config.exclude.map(compileGlob);
   // Both providers read the same catalog. Share only overlapping reads for the same resolved key.
-  const pending=new Map<string|undefined,Promise<unknown[]>>();
-  function discover(key:string|undefined){
-    let request=pending.get(key);
-    if(!request){
-      request=fetchJudgeRows(config,key,fetchImpl,envKey).finally(()=>pending.delete(key));
-      pending.set(key,request);
+  const disabledError=()=>new GatewayError('OmniRoute judgment discovery is disabled','cancelled');
+  const pending=new Map<string|undefined,{rows:Promise<unknown[]>;checks:Set<()=>boolean>}>();
+  function discover(key:string|undefined,disabled:()=>boolean){
+    const request=pending.get(key);
+    if(request){
+      request.checks.add(disabled);
+      return request.rows;
     }
-    return request;
+    // Only a still-enabled participant can authorize the next shared GET.
+    const checks=new Set([disabled]);
+    const rows=fetchJudgeRows(config,key,fetchImpl,envKey,()=>{
+      for(const blocked of checks)if(!blocked())return;
+      throw disabledError();
+    }).finally(()=>pending.delete(key));
+    pending.set(key,{rows,checks});
+    return rows;
   }
 
   // OMP applies base URLs provider-wide. TypeSafe appends /v1/systemone; Decisions appends /decisions.
@@ -84,8 +92,9 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
       ...(format==='decisions'?{rules:decisionRules}:{}),
       async fetchDynamicModels(key){
         // An empty return would authoritatively evict OMP's last-good roster.
-        if(disabled())throw new GatewayError('OmniRoute judgment discovery is disabled','cancelled');
-        const rows=await discover(key);
+        if(disabled())throw disabledError();
+        const rows=await discover(key,disabled);
+        if(disabled())throw disabledError();
         const seen=new Set<string>();
         const models:(ProviderModelConfig & {supportsTools:false})[]=[];
         for(const candidate of rows){
