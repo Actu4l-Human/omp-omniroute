@@ -97,6 +97,15 @@ const minuteBucket='sliding minute bucket edge';
 const ruleIdPrefix='status:budget-rule:';
 const poolPrefix='budget_rule:pool:';
 const stripBidi=(text:string)=>text.replace(/\p{Bidi_Control}/gu,'');
+const accountUnconfirmed='Cached reading not confirmed by the latest account snapshot.';
+const accountStale='Cached snapshot is stale.';
+const windowExpired='This window has expired; current allowance is unknown.';
+const weeklyUnconfirmed='Weekly reset not confirmed by self-service; this provider-specific window may differ from key enforcement.';
+const budgetContext='Budget rules show priced spend on metered routes, not enforcement. Shadow mode can report exceeded counters without blocking; fail-closed policy can block metered requests for unpriced usage on a personal allowance even below its cap.';
+const budgetExceeded='Gateway marked the spend counter exceeded.';
+const totalsPrefix='Self-service token and list-price totals: ';
+export const CACHED_QUOTA_CONTEXT='Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance.';
+const missingQuotaContext='No provider quota snapshots were returned. OmniRoute returns them only to keys holding the self:account-quota scope or a management scope.';
 // OmniRoute 3.8.54+ key-scoped spend, token totals and limit entries.
 function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:UsageLabeler,expired:(at:number|undefined)=>boolean):void{
  const usage=asRecord(root.usage);const cost=asRecord(usage?.cost);const tokens=asRecord(usage?.tokens);
@@ -132,7 +141,7 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
    // Exceeded describes a spend counter, not a pricing or routing verdict.
    // Preserve priced headroom instead of forcing it to zero from that flag.
    const reading=allowance(unit,used,limit,l.exceeded===false?false:undefined);
-   if(l.exceeded===true && reading.status!=='exhausted')(reading.notes??=[]).push('Gateway marked the spend counter exceeded.');
+   if(l.exceeded===true && reading.status!=='exhausted')(reading.notes??=[]).push(budgetExceeded);
    if(window==='total')(reading.notes??=[]).push('Lifetime total over recorded spend; no reset.');
    report.limits.push({id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id,shared:false,tier:'metered'},
     window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},...reading});
@@ -193,13 +202,13 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   if(window==='minute')(row.notes??=[]).push('Sliding minute quota: the previous bucket still counts after rollover. The bucket edge is not an unblock deadline.');
   report.limits.push(row);
  }
- if(hasBudgetRules)report.notes.push('Budget rules show priced spend on metered routes, not enforcement. Shadow mode can report exceeded counters without blocking; fail-closed policy can block metered requests for unpriced usage on a personal allowance even below its cap.');
+ if(hasBudgetRules)report.notes.push(budgetContext);
  const parts:string[]=[];
  if(tokens)for(const [key,label] of [['inputTokens','input'],['outputTokens','output'],['cacheReadTokens','cache read'],['cacheCreationTokens','cache write'],['reasoningTokens','reasoning']] as const){const v=numeric(tokens[key]);if(v!==undefined)parts.push(`${label}: ${v}`);}
  const listPriceUsd=numeric(cost?.listPriceUsd),unpriced=numeric(cost?.unpricedRequests);
  if(listPriceUsd!==undefined)parts.push(`list-price: ${listPriceUsd}`);
  if(unpriced)parts.push(`partial list-price: ${unpriced} unpriced request${unpriced===1?'':'s'}`);
- if(parts.length)report.notes.push(`Self-service token and list-price totals: ${parts.join(', ')}`);
+ if(parts.length)report.notes.push(totalsPrefix+parts.join(', '));
 }
 export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string):Promise<UsageReport>{
  async function probe(endpoint:'usage'|'meStatus'):Promise<{data?:Record<string,unknown>;error?:string}>{
@@ -236,37 +245,90 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  const personalCount=report.limits.length;
  for(const {latest,windows} of readings.values()){
   for(const {row,snapshot} of windows.values()){
-   if(snapshot!==latest)row.notes=['Cached reading not confirmed by the latest account snapshot.'];
-   if(snapshot.stale || latest.stale)(row.notes??=[]).push('Cached snapshot is stale.');
+   if(snapshot!==latest)row.notes=[accountUnconfirmed];
+   if(snapshot.stale || latest.stale)(row.notes??=[]).push(accountStale);
    report.limits.push(row);
   }
  }
  const hasReadings=report.limits.length>personalCount;
  const expired=(at:number|undefined)=>at!==undefined && at<=report.fetchedAt;
  if(self?.data)mergeSelfStatus(report,self.data,labelText,expired);
- if(weekly && !weekly.scope.shared)(weekly.notes??=[]).push('Weekly reset not confirmed by self-service; this provider-specific window may differ from key enforcement.');
+ if(weekly && !weekly.scope.shared)(weekly.notes??=[]).push(weeklyUnconfirmed);
  for(const row of report.limits){
   // Neither a sliding bucket edge nor the oldest rolling charge ends a fixed window.
   if(row.window?.resetLabel===minuteBucket || row.window?.resetLabel===oldestSpend || !expired(row.window?.resetsAt))continue;
   row.scope.shared=false;
-  (row.notes??=[]).push('This window has expired; current allowance is unknown.');
+  (row.notes??=[]).push(windowExpired);
  }
  const usable=report.limits.length>0 || report.notes.length>0;
  const statusNote=self?self.error:SELF_STATUS_SKIPPED;
  if(legacy.error && !usable)throw new Error(statusNote && statusNote!==legacy.error?`${legacy.error}; ${statusNote}`:legacy.error);
  if(legacy.error)report.notes.push(legacy.error);
  if(statusNote)report.notes.push(statusNote);
- if(hasReadings)report.notes.push('Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance.');
- else if(legacy.data)report.notes.push('No provider quota snapshots were returned. OmniRoute returns them only to keys holding the self:account-quota scope or a management scope.');
+ if(hasReadings)report.notes.push(CACHED_QUOTA_CONTEXT);
+ else if(legacy.data)report.notes.push(missingQuotaContext);
  if(!usable)report.notes.push('No usable usage data is available; this does not mean zero usage.');
  return report;
 }
+function accountLabel(value:string|undefined,fallback:string):string{
+ // Discard bidi labels rather than joining parts of a credential that bidi
+ // controls kept apart when the snapshot was originally redacted.
+ return value && !/[\p{Cf}\u2028\u2029]/u.test(value)?value.trim()||fallback:fallback;
+}
+
+/** The redacted provider display name from a snapshot row with an account ID. */
+export function accountProvider(row:UsageLimit):string{
+ if(!row.scope.accountId || !row.window)return 'Provider';
+ const suffix=` ${row.window.label} (raw)`;
+ if(!row.label.endsWith(suffix))return 'Provider';
+ const provider=accountLabel(row.label.slice(0,-suffix.length),'Provider');
+ switch(provider.toLowerCase()){
+  case 'claude':return 'Claude';
+  case 'anthropic':return 'Anthropic';
+  case 'codex':return 'Codex';
+  case 'github':return 'GitHub';
+  case 'zai':return 'Z.AI';
+  default:return provider;
+ }
+}
+
+/** Why a row cannot describe a current window as of the snapshot's fetch time. */
+export function usageFreshness(row:UsageLimit):'stale'|'unconfirmed'|'expired'|undefined{
+ if(row.notes?.includes(windowExpired))return 'expired';
+ if(row.notes?.includes(accountStale))return 'stale';
+ if(row.notes?.includes(accountUnconfirmed) || row.notes?.includes(weeklyUnconfirmed))return 'unconfirmed';
+ return undefined;
+}
+
+const counted=(count:number,singular:string,plural=`${singular}s`)=>`${count} ${count===1?singular:plural}`;
+const summaryStates=['exhausted','warning','expired','stale','unconfirmed','unknown','uncapped'] as const;
+type SummaryState=typeof summaryStates[number];
+type Counts=Partial<Record<SummaryState,number>>;
+function countState(counts:Counts,state:SummaryState):void{counts[state]=(counts[state]??0)+1;}
+function readingStates(counts:Counts,accounts=false,examples?:Partial<Record<'exhausted'|'warning',UsageLimit>>):string[]{
+ const parts:string[]=[];
+ for(const state of summaryStates){
+  const count=counts[state];if(!count)continue;
+  const row=state==='exhausted'||state==='warning'?examples?.[state]:undefined;
+  const label=state==='warning'?counted(count,'warning'):state==='exhausted' && accounts?`${count} critical`:`${count} ${state}`;
+  if(!row){parts.push(label);continue;}
+  const example=`${accountProvider(row)} ${accountLabel(row.window?.label,'window')}`;
+  const short=example.length>52?`${example.slice(0,51)}…`:example;
+  const {unit,used,remaining:reported}=row.amount;
+  const left=state==='warning' && unit==='percent'?reported??(used===undefined?undefined:100-used):undefined;
+  const remaining=left===undefined?'':`: ${left>0 && left<.01?'<0.01':Number(left.toFixed(2))}% left`;
+  parts.push(`${label} (${short}${remaining})`);
+ }
+ return parts;
+}
+
 // OMP binds exhausted windows and schedules resets across a report, without
 // separating upstream accounts or provider/model scopes. Keep only key-wide
 // limits actionable and render the other measurements as informational notes.
 function nativeReport(report:UsageReport):UsageReport{
- const notes=report.notes!;
- let scoped=false;
+ const accounts=new Set<string>(),accountStates:Counts={},scopedStates:Counts={};
+ const examples:Partial<Record<'exhausted'|'warning',UsageLimit>>={};
+ let windows=0,budgets=0,scoped=0,flaggedBudgetCounters=0;
  report.limits=report.limits.filter(row=>{
   // OMP schedules by timestamp alone. Later charges can still exhaust the
   // five-hour cap after the oldest expires, just as a minute bucket can carry over.
@@ -277,26 +339,58 @@ function nativeReport(report:UsageReport):UsageReport{
   // OMP infers a fraction from used / limit even if we omit usedFraction.
   const uncertain=row.status==='unknown' && row.amount.used!==undefined && row.amount.limit!==undefined;
   if(row.scope.shared && !metered && !uncapped && !uncertain)return true;
-  if(!scoped)notes.push('Informational only: these readings cannot determine key-wide headroom or resets. See /omniroute-usage for details.');
-  scoped=true;
-  // OMP deduplicates note text. Distinguish equal readings without exposing connection IDs.
-  const deadline=row.window?.resetsAt,ended=deadline!==undefined && deadline<=report.fetchedAt;
-  const rule=row.id.startsWith(ruleIdPrefix);
-  const kind=row.scope.accountId?`Account ${row.scope.accountId.slice(-12)}`:row.scope.modelId?'Model'
-   :rule?`Metered routes (rule ${row.id.slice(-12)})`:metered?'Metered routes':ended?'Past window':!row.scope.shared?'Provider':uncapped?'Uncapped':'Key';
-  const {used,limit,remaining,unit}=row.amount;
-  const measurement=unit==='percent'?(used!==undefined?`${used}% used`:`${remaining}% remaining`)
-   :`${used??'unknown'} / ${limit??'unknown'}${unit==='unknown'?'':` ${unit}`}`;
-  const headroom=rule && !ended && unit==='usd' && remaining!==undefined?`, ${Number(remaining.toFixed(6))} usd priced headroom`:'';
-  const timing=deadline===undefined?'':`, ${ended?'ended':rule?'counter resets':'resets'} ${new Date(deadline).toISOString()}`;
-  notes.push(`${kind}: ${row.label}: ${measurement}${headroom}, ${row.status}${timing}${row.notes?`. ${row.notes.join(' ')}`:''}`);
+  const freshness=usageFreshness(row),state=freshness??row.status??'unknown';
+  const account=row.scope.accountId;
+  if(account){
+   accounts.add(account);windows++;
+   if(state!=='ok')countState(accountStates,state);
+   if(state==='exhausted')examples.exhausted??=row;
+   if(state==='warning'){
+    // Prefer a meaningful percentage example, never a ratio of unknown units.
+    const preceding=examples.warning?.amount;
+    if(!preceding || row.amount.unit==='percent' && (preceding.unit!=='percent' || (row.amount.usedFraction??0)>(preceding.usedFraction??0)))examples.warning=row;
+   }
+  }else{
+   if(metered)budgets++;else scoped++;
+   if(!freshness && uncapped)countState(scopedStates,'uncapped');
+   else if(state!=='ok')countState(scopedStates,state);
+   if(!freshness && row.notes?.includes(budgetExceeded))flaggedBudgetCounters++;
+  }
   return false;
  });
+ const notes:string[]=[];
+ if(windows)notes.push([counted(accounts.size,'upstream account'),counted(windows,'cached window'),...readingStates(accountStates,true,examples)].join(', '));
+ if(budgets||scoped){
+  const parts=readingStates(scopedStates);
+  if(budgets)parts.unshift(counted(budgets,'metered budget counter'));
+  if(scoped)parts.unshift(counted(scoped,'scoped counter'));
+  if(flaggedBudgetCounters)parts.push(`${flaggedBudgetCounters} marked exceeded by the gateway`);
+  notes.push(parts.join(', '));
+ }
+ let totals=false;
+ for(const note of report.notes??[]){
+  if(note===SELF_STATUS_SKIPPED || note===CACHED_QUOTA_CONTEXT)continue;
+  if(note===missingQuotaContext){
+   if(!report.limits.length && !windows && !budgets && !scoped)notes.push('No account quotas returned (may require self:account-quota scope).');
+  }else if(note===budgetContext){
+   notes.push('Budget rules show priced spend, not enforcement: shadow mode can exceed without blocking; fail-closed can block metered requests for unpriced usage below a personal cap.');
+  }else if(note.startsWith(totalsPrefix)){
+   totals=true;
+   const partial=/partial list-price: (.+)$/.exec(note)?.[1];
+   notes.push(partial?`Self-service totals: partial list-price (${partial}).`:'Self-service totals available.');
+  }else notes.push(note);
+ }
+ if(windows||budgets||scoped||totals){
+  // The terminal truncates the joined notes to one line. Keep the shortcut visible.
+  notes.unshift('/omniroute-usage');
+  notes.push(`${windows?'Raw upstream readings':'Informational only'}, not key-wide headroom or resets.`);
+ }
+ report.notes=notes;
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
  // Only live reports include self-service budgets.
- return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?22:19,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?24:23,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

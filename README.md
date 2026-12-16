@@ -121,9 +121,10 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 | `/omniroute-last` | Latest inspected chat request in this OMP session, including available timing, retries and cost savings |
 | `/omniroute-requests [last N\|failed\|current]` | In-memory history shared by sessions using this registry; newest 10 by default, up to 50. Use `current` to restrict it to this conversation |
 | `/omniroute-requests summary [current]` | Cache hits, token counts, provider changes, retries and costs in the retained history. `current` excludes other conversations. No extra gateway requests. |
-| `/omniroute-usage` | Legacy usage and cached quotas (`allowUsageCommand`); adds independently permitted self-service status (`self:usage`) only with live quota refresh enabled |
-| `/omniroute-sessions [id\|current]` | Gateway sessions for this key, or one session's details. See [filters and pagination](docs/configuration.md#gateway-sessions-and-scoped-spend) |
-| `/omniroute-spend [1d\|7d\|30d\|90d]` | Key-wide spend (default `30d`); requires `self:usage` and `QUOTA_SELF_PANEL` |
+| `/omniroute-usage [overview\|accounts\|budgets\|spend\|sessions]` | Open the [usage dashboard](docs/configuration.md#usage-dashboard) at Overview or the named tab |
+| `/omniroute-usage json` | Show the detailed quota snapshot as JSON, including scoped readings and caveats |
+| `/omniroute-sessions [id\|current]` | Open Sessions, or supply an ID, `current` or [filters](docs/configuration.md#gateway-sessions-and-scoped-spend) for JSON |
+| `/omniroute-spend [1d\|7d\|30d\|90d]` | Open Spend (default `30d`), or specify a range for JSON; requires `self:usage` and `QUOTA_SELF_PANEL` |
 | `/omniroute-spend session` or `/omniroute-spend project [name]` | Session-based reports (`self:usage`); no key-wide fallback when the exact scope cannot be established |
 
 Run `/omniroute-controls` while idle to check settings and interception readiness. Changes affect subsequent chat requests across conversations sharing the **same registry**. Reloading restores the launch defaults. Even with all controls off, chat sent through the extension rejects redirects. [Sessionless CLI and worker requests](docs/configuration.md#cache-limitations-and-troubleshooting) can be refused if the extension cannot establish which live registry owns the request.
@@ -134,7 +135,7 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 
 `/omniroute-sessions current`, `/omniroute-spend session` and `/omniroute-spend project` without a name require a **verified primary provider session**. After opening or resuming a session, `/fresh` or `/clear`, wait for OMP to dispatch a foreground OmniRoute chat request with the session's provider state map. A transcript ID, starting a turn or sending a side request is not enough. Without that identity, unscoped commands such as video can use the provider-wide credential rather than a session-pinned key. Check which key you intend to charge.
 
-[Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps, not every rounded counter or reported weekly window. Check `/omniroute-usage` for informational limits and scoped quotas. [Chat estimates](docs/configuration.md#pricing-and-reported-costs) use the effective input rate when no cache rate is supplied; explicit zero is preserved. Neither estimates nor inspection are a settled bill.
+OMP's `/usage` summarizes upstream quotas. Its [native bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps only. For individual windows, run `/omniroute-usage accounts` and press Enter on a row. Without an interactive dashboard, the commands return JSON. [Chat estimates](docs/configuration.md#pricing-and-reported-costs) use the effective input rate when no cache rate is supplied; explicit zero is preserved. Neither estimates nor inspection are a settled bill.
 
 **`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), stock OMP through 19.7.0 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). The live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
 
