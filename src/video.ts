@@ -38,11 +38,11 @@ interface LostReceipt {
 }
 interface Submission {
   idempotencyKey:string;
-  previousId?:string;
+  recovery?:{previousId?:string};
   offer?:(requestId?:string)=>string;
 }
 type VideoItem=Parameters<typeof saveVideo>[5];
-type Notice=[message:string,type:'info'|'warning'|'error'];
+type Notice=[message:string,type:'info'|'warning'|'error',outcome?:'recovery-budget-denied'];
 
 function parseCommand(args:string):Command|{action:'recover';id:string;prompt:string}|undefined {
   // A recovery handle can be longer than the original connection and endpoint.
@@ -111,7 +111,7 @@ function uncertainSubmission({receipt,requestId,status}:{receipt?:string;request
   const body=receipt?` (receipt ID: ${receipt})`:'';
   const header=requestId && requestId!==receipt?` (request reference: ${requestId})`:'';
   let message=`Fal submission outcome unknown${http}${body}${header}. You may have been charged. Do not resubmit; check with the gateway operator.`;
-  const previous=submission?.previousId;
+  const previous=submission?.recovery?.previousId;
   if(previous && previous!==requestId && previous!==receipt)message+=` Original request reference: ${previous}.`;
   if(!receipt && submission?.offer)message+=submission.offer(requestId);
   return [message,'warning'];
@@ -128,6 +128,7 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
     if(error.code==='timeout')return saving?'OmniRoute video download or save timed out.':'OmniRoute video request timed out.';
     if(error.code==='too-large')return 'The OmniRoute video response exceeded the size limit.';
     if(error.code==='http'){
+      if(error.policyCode)return `${error.message}.`;
       if(error.status===401 || error.status===403)return 'OmniRoute denied the video request. Check the session API key and permissions.';
       if(!saving && error.status===404 && action!=='generate')return 'Fal job or route not found. Check the job ID and whether the gateway enables native Fal.';
       return `OmniRoute video request failed (HTTP ${error.status}).`;
@@ -203,7 +204,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         const candidate=localFalId(result?.id,key,command.prompt);
         const receipt=candidate===command.connection || candidate===submission?.idempotencyKey.slice(4)?undefined:candidate;
         if(result?.allowed===false || failed.includes(status) && !receipt)return uncertainSubmission({receipt,requestId});
-        if(!receipt || (requestId && requestId!==receipt) || (submission?.previousId && submission.previousId!==receipt) || result?.error){
+        const previous=submission?.recovery?.previousId;
+        if(!receipt || (requestId && requestId!==receipt) || (previous && previous!==receipt) || result?.error){
           return uncertainSubmission({receipt,requestId},submission);
         }
         id=receipt;
@@ -242,6 +244,17 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
     // malformed success can also follow a charge, even without a receipt.
     const refused=!saving && error instanceof GatewayError && error.code==='http' &&
       error.status!==undefined && [401,403,404,422,429].includes(error.status);
+    if(command.action==='queue'){
+      // Native Fal's recognized budget rejections precede dispatch, but
+      // do not establish the outcome of an earlier request.
+      const budgetDenied=error instanceof GatewayError && !!error.policyCode;
+      if(budgetDenied)message+=` Fal ${submission?.recovery?'recovery':'submission'} was blocked before dispatch.`;
+      if(submission?.recovery && (budgetDenied || refused)){
+        const previous=submission.recovery.previousId;
+        return [`${message} The original Fal submission outcome is still unknown. You may have been charged. Do not resubmit; check with the gateway operator.${previous?` Original request reference: ${previous}.`:''}`,
+          'warning',budgetDenied?'recovery-budget-denied':undefined];
+      }
+    }
     if((dispatched && !refused) || error instanceof UnsupportedVideoUrl)message=failedDelivery(message,reference);
     return [cleanupWarning?`${message} Temporary file cleanup was incomplete.`:message,'error'];
   }
@@ -340,7 +353,7 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
           const binding=createHmac('sha256',key).update(JSON.stringify([idempotencyKey,baseUrl,session,wireId,cwd,connection,endpoint,prompt])).digest();
           if(!source || !session || connection.includes(key) || endpoint.includes(key) ||
             recovery && !timingSafeEqual(binding,recovery.ticket.binding))return ctx.ui.notify(unavailable,'warning');
-          submission=recovery?{idempotencyKey,previousId:recovery.ticket.requestId}:{idempotencyKey,offer(requestId){
+          submission=recovery?{idempotencyKey,recovery:{previousId:recovery.ticket.requestId}}:{idempotencyKey,offer(requestId){
             const handle=`vr:${randomUUID()}`;
             if(receipts.size>=16)receipts.delete(receipts.keys().next().value!);
             receipts.set(handle,{source:new WeakRef(source),endpoint,connection,idempotencyKey,binding,requestId,expires:Date.now()+600_000,busy:false});
@@ -379,14 +392,15 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
         }
         const notice=await runVideo(command,config,key,fetchImpl,directory,current,submission);
         if(notice && (paid || current())){
-          if(recovery){
-            notice[0]=`Recovery may have submitted a new paid job. ${notice[0]}`;
-            if(notice[1]==='info')notice[1]='warning';
+          let [message,type,outcome]=notice;
+          if(recovery && outcome!=='recovery-budget-denied'){
+            message=`Recovery may have submitted a new paid job. ${message}`;
+            if(type==='info')type='warning';
           }
           // If the TUI cannot display the receipt, let OMP report the same
           // sanitized message, never a raw UI error or a generic retry hint.
-          try {ctx.ui.notify(...notice);}
-          catch {throw new Error(notice[0]);}
+          try {ctx.ui.notify(message,type);}
+          catch {throw new Error(message);}
         }
       } finally {
         if(recovery)recovery.ticket.busy=false;

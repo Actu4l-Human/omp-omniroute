@@ -1282,6 +1282,62 @@ test('known receipts, conflicting IDs and refused or unsupported connections nev
   }
 });
 
+test('a Fal HTTP 400 with a budget lookalike still warns about uncertain submission',async t=>{
+  const h=harness(t,()=>Response.json({error:{code:'budget_exceeded',message:`budget_pool_exceeded ${privateDetail}`}},
+    {status:400,headers:{'X-Request-ID':job}}));
+  await h.run(queue);
+  assert.match(h.assertUncertainSubmission(),/HTTP 400/);
+});
+
+test('a fresh Fal budget denial is confirmed pre-dispatch, without a recovery offer or upstream details',async t=>{
+  for(const [status,code] of [[400,'budget_allowance_exceeded'],[400,'budget_pool_exceeded'],
+    [400,'budget_unpriced_usage'],[429,'budget_exceeded']] as const){
+    const h=harness(t,()=>Response.json({error:{code,message:privateDetail}},{status,headers:{'X-Request-ID':job}}));
+    await h.run(recoverable);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.files(),[]);
+    assert.equal(h.notices[0].type,'error');
+    assert.match(h.notices[0].message,/budget/i);
+    assert.match(h.notices[0].message,/before dispatch/i);
+    assert.doesNotMatch(h.notices[0].message,/unknown|charged|do not resubmit|vr:|private-error|fixture-effective|private-prompt|omniroute-video poll/i);
+  }
+});
+
+test('a denied Fal recovery does not resolve the original uncertain submission or permit a second recovery',async t=>{
+  for(const original of [lost,()=>{throw new Error(privateDetail);}] as const){
+    const h=harness(t,()=>h.requests.length===1?original():Response.json({error:{code:'budget_pool_exceeded',message:privateDetail}},
+      {status:400,headers:{'X-Request-ID':otherJob}}));
+    await h.run(recoverable);
+    const retry=recoveryCommand(h.notices[0].message);
+    await h.run(retry);
+    const notice=h.notices[1];
+    assert.equal(notice.type,'warning');
+    assert.match(notice.message,/budget/i);
+    assert.match(notice.message,/original.*(?:unknown|uncertain)/i);
+    assert.match(notice.message,/may have been charged.*do not resubmit/i);
+    if(original===lost)assert.ok(notice.message.includes(job));
+    assert.ok(!notice.message.includes(otherJob));
+    assert.doesNotMatch(notice.message,/may have submitted a new|vr:|private-error|omniroute-video poll/i);
+    await h.run(retry);
+    assert.equal(h.requests.length,2);
+  }
+});
+
+test('a recovery authorization denial preserves both the key diagnostic and the original uncertainty',async t=>{
+  const h=harness(t,()=>h.requests.length===1?lost():new Response(privateDetail,{status:403}));
+  await h.run(recoverable);
+  const retry=recoveryCommand(h.notices[0].message);
+  await h.run(retry);
+  const notice=h.notices[1];
+  assert.equal(notice.type,'warning');
+  assert.match(notice.message,/check the session API key/i);
+  assert.match(notice.message,/original.*unknown.*may have been charged.*do not resubmit/i);
+  assert.ok(notice.message.includes(job));
+  assert.doesNotMatch(notice.message,/private-error|vr:|omniroute-video poll/i);
+  await h.run(retry);
+  assert.equal(h.requests.length,2);
+});
+
 test('ambiguous receipt loss allows one confirmed replay, never an automatic or third submission',async t=>{
   for(const first of [()=>new Response(null,{status:408}),()=>new Response('{',{status:202}),
     ()=>new Response(null,{status:400,headers:{'X-Request-ID':job}})]){

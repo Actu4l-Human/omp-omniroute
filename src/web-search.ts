@@ -1,9 +1,9 @@
-import {createHash} from 'node:crypto';
+import {createHmac,randomBytes} from 'node:crypto';
 import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
-import {containsCredential,redactCredentials} from './redaction.ts';
+import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
 import {providerDisabled} from './registry-guard.ts';
 
 // OMP types only list built-in engines, but its presenter also displays extension provider IDs.
@@ -69,48 +69,54 @@ function searchResponse(payload:unknown,limit:number,secrets:Secrets):SearchResp
 type SearchParams=Parameters<NonNullable<ProviderConfig['webSearch']>>[0];
 type SearchBody={query:string;max_results:number;time_range:SearchParams['recency']};
 type HostedRetry={fingerprint:string;expires:number};
+const maxRetryTickets=256;
+const repeatedSearch=()=>new Error('OmniRoute search skipped: already attempted on this model');
 
 // Stock OMP deduplicates selectors before expanding web/hosted. Its direct
 // chain shares one parsedQuery; webSearchOnMain copies that record and adds
 // a fetch field, but preserves the signal.
-function hostedRetryGuard(){
+function hostedRetryGuard(fingerprintKey:Buffer,defaultTimeoutMs:number){
   const direct=new WeakMap<NonNullable<SearchParams['parsedQuery']>,Set<string>>();
+  const byInvocation=new Map<string,number>();
   const pending=new WeakMap<AbortSignal,HostedRetry[]>();
-  return (params:SearchParams,body:SearchBody)=>{
-    const {parsedQuery,signal,sessionId,model,explicit}=params;
-    if(!parsedQuery || params.fetch || explicit===undefined)return;
-    if(!Object.hasOwn(params,'fetch')){
-      // The query is fixed for this invocation. Model and session select the
-      // credential; neither thinking nor explicitness changes the POST.
-      const route=JSON.stringify([sessionId,model.id,body.max_results,body.time_range]);
-      const attempts=direct.get(parsedQuery);
-      if(attempts?.has(route))throw new Error('OmniRoute search skipped: already attempted on this model');
-      return ()=>{
-        if(attempts)attempts.add(route);
-        else direct.set(parsedQuery,new Set([route]));
-      };
+  return (params:SearchParams,body:SearchBody,scope:string)=>{
+    const {parsedQuery,signal,sessionId,explicit,timeoutMs=defaultTimeoutMs}=params;
+    const invocationId='invocationId' in params && typeof params.invocationId==='string' ? params.invocationId : undefined;
+    if(!invocationId && (!parsedQuery || params.fetch || explicit===undefined))return;
+    const route=createHmac('sha256',fingerprintKey).update(JSON.stringify([invocationId,sessionId,scope,body])).digest('hex');
+    if(invocationId){
+      const now=performance.now();
+      if((byInvocation.get(route)??0)>now)throw repeatedSearch();
+      byInvocation.delete(route);
+      if(byInvocation.size>=maxRetryTickets)byInvocation.delete(byInvocation.keys().next().value!);
+      byInvocation.set(route,now+timeoutMs+1000);
+      return;
     }
-    // An invocation-aware host deduplicates the expanded routes itself.
-    if('invocationId' in params && typeof params.invocationId==='string' && params.invocationId)return;
-    // RPC can share a signal across identical independent calls. Only correlate
-    // an explicit failure with an automatic fallback, never another explicit call.
-    if(!signal || (!explicit && !pending.has(signal)))return;
-    const fingerprint=createHash('sha256').update(JSON.stringify([sessionId,model.id,body])).digest('hex');
+    if(parsedQuery && !Object.hasOwn(params,'fetch')){
+      let attempts=direct.get(parsedQuery);
+      if(!attempts)direct.set(parsedQuery,attempts=new Set());
+      if(attempts.has(route))throw repeatedSearch();
+      attempts.add(route);
+      return;
+    }
+    // A stock worker has no invocation identity. A signal can span independent
+    // calls; correlate only one explicit failure with an automatic fallback.
+    if(!signal)return;
     if(!explicit){
-      const retries=pending.get(signal)!;
-      const index=retries.findIndex(retry=>retry.fingerprint===fingerprint && retry.expires>performance.now());
+      const retries=pending.get(signal);
+      if(!retries)return;
+      const now=performance.now();
+      const index=retries.findIndex(retry=>retry.fingerprint===route && retry.expires>now);
       if(index<0)return;
       retries.splice(index,1);
       if(!retries.length)pending.delete(signal);
-      throw new Error('OmniRoute search skipped: already attempted on this model');
+      throw repeatedSearch();
     }
-    // Keep one ticket per failed attempt, never the query, response or key.
     return ()=>{
       const retries=pending.get(signal)??[];
-      if(retries.length>=256)retries.shift();
-      // The default web/parallel candidate can run before web/hosted.
-      const expires=performance.now()+(params.timeoutMs??0)+1000;
-      retries.push({fingerprint,expires});
+      if(retries.length>=maxRetryTickets)retries.shift();
+      // Another engine such as web/parallel can run before web/hosted.
+      retries.push({fingerprint:route,expires:performance.now()+(params.timeoutMs??0)+1000});
       pending.set(signal,retries);
     };
   };
@@ -118,10 +124,11 @@ function hostedRetryGuard(){
 
 /** `envKey` is the validated launch key: the registry can resolve a different key for a session. */
 export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:string):Pick<ProviderConfig,'rules'|'webSearch'> {
-  // Mirrored calls run here, but RPC loses SearchProviderError identity in the worker.
-  // Mirror OMP's five-minute window within this registration, never across gateways.
-  const rateLimitedUntil=new Map<string,number>();
-  const checkHostedRetry=hostedRetryGuard();
+  // RPC loses SearchProviderError identity. Keep the five-minute window scoped
+  // to this registration, chat model and effective credential, not its session ID.
+  const cooldowns=new Map<string,{until:number;reason:string}>();
+  const fingerprintKey=randomBytes(32);
+  const checkHostedRetry=hostedRetryGuard(fingerprintKey,config.timeoutMs);
   return {
     // This selects OMP's API-key availability check, not its OpenAI search transport.
     ...(config.webSearch?{rules:{'web-search':'openai'}}:{}),
@@ -135,28 +142,29 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
       if(!query || query.length>500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(query)){
         throw new GatewayError('OmniRoute search requires a query of 1 to 500 characters without control codes','config');
       }
-      // OMP also marks configured roles and fallbacks explicit. Only sessionless
-      // explicit calls can be one-shot CLI selectors that bypass the cooldown.
-      if(!params.explicit || params.sessionId!==undefined){
-        const until=rateLimitedUntil.get(model.id);
-        if(until!==undefined){
-          // A local skip is not another HTTP 429: don't restart OMP's cooldown.
-          if(until>Date.now())throw new Error('OmniRoute search skipped: rate-limited (429)');
-          rateLimitedUntil.delete(model.id);
-        }
-      }
       const requested=params.numSearchResults??params.limit??5;
       const limit=Number.isFinite(requested)?Math.min(100,Math.max(1,Math.trunc(requested))):5;
-      const key=await modelRegistry.getApiKey(model,params.sessionId,{signal}).catch(()=>undefined);
+      const key=validCredential(await modelRegistry.getApiKey(model,params.sessionId,{signal}).catch(()=>undefined));
       signal?.throwIfAborted();
       if(!key)throw new GatewayError('OmniRoute search credentials unavailable','config');
       // The key lookup can outlive this registration, including on a worker.
       if(providerDisabled(modelRegistry,PROVIDER) || modelRegistry.getProviderWebSearch(PROVIDER)!==webSearch){
         throw new GatewayError('OmniRoute web search is no longer active','cancelled');
       }
+      const scope=createHmac('sha256',fingerprintKey).update(JSON.stringify([config.baseUrl,model.id,key])).digest('hex');
+      // OMP also marks configured roles and fallbacks explicit. Only sessionless
+      // explicit calls can be one-shot CLI selectors that bypass the cooldown.
+      if(!params.explicit || params.sessionId!==undefined){
+        const cooldown=cooldowns.get(scope);
+        if(cooldown){
+          // This is a local skip, not another gateway response.
+          if(cooldown.until>Date.now())throw new Error(`OmniRoute search skipped: ${cooldown.reason}`);
+          cooldowns.delete(scope);
+        }
+      }
       // Gateway model names would select search combos, not the chat model that chose this hook.
       const body={query,max_results:limit,time_range:recency};
-      const remember=checkHostedRetry(params,body);
+      const remember=checkHostedRetry(params,body,scope);
       try{
         const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
         signal?.throwIfAborted();
@@ -171,14 +179,21 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
         return response;
       }catch(error){
         signal?.throwIfAborted();
-        if(!(error instanceof GatewayError) || error.status!==429)remember?.();
-        if(!(error instanceof GatewayError) || error.code!=='http')throw error;
-        if(error.status===429){
-          rateLimitedUntil.delete(model.id);
-          if(rateLimitedUntil.size>=maxCooldowns)rateLimitedUntil.delete(rateLimitedUntil.keys().next().value!);
-          rateLimitedUntil.set(model.id,Date.now()+cooldownMs);
+        if(!(error instanceof GatewayError) || error.code!=='http'){
+          remember?.();
+          throw error;
         }
-        // OMP checks class identity for cooldowns; its Bun module cannot load at Node adapter startup.
+        if(error.policyCode || error.status===429){
+          cooldowns.delete(scope);
+          if(cooldowns.size>=maxCooldowns)cooldowns.delete(cooldowns.keys().next().value!);
+          cooldowns.set(scope,{until:Date.now()+cooldownMs,reason:error.policyCode?`budget denied (HTTP ${error.status})`:'rate-limited (429)'});
+        }else remember?.();
+        // A typed 429 would trigger OMP's broader model-wide cooldown, even
+        // when the gateway rejected only this credential's legacy budget.
+        if(error.policyCode && error.status===429)throw error;
+        // OMP uses class identity for HTTP status and auth diagnostics. Node
+        // adapters use the sanitized transport error instead of loading Bun's SDK.
+        if(!process.versions.bun)throw error;
         const {SearchProviderError}=await import('@oh-my-pi/pi-coding-agent/web/search/types');
         signal?.throwIfAborted();
         throw new SearchProviderError(searchProvider,error.message,error.status);
