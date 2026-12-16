@@ -6,15 +6,18 @@ import {join} from 'node:path';
 import {AuthStorage,completeSimple,embed,generateImage,synthesizeSpeech,transcribeAudio,rerank,type Model,type Api,type Effort,type FetchImpl} from '@oh-my-pi/pi-ai';
 import {speechModelSupportsFormat} from '@oh-my-pi/pi-ai/speech';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
-import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {createAgentSession,type AgentSession,type ExtensionAPI,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {ttsTool} from '@oh-my-pi/pi-coding-agent/tools/tts';
+import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {installOmniRoute} from '../src/extension.ts';
 
 const pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const omp197OrLater=compareVersions(VERSION,'19.7.0')>=0;
 const forcedRoutes={
   'type-tts':{type:'audio',subtype:'speech'},'api-tts':{api:'openai-speech'},
   'type-stt':{type:'audio',subtype:'transcription'},'api-stt':{api:'openai-transcriptions'},
@@ -50,6 +53,16 @@ const goFlash='opencode-go/deepseek-flash';
 const goFlash41='opencode-go/deepseek-v4.1-flash';
 const fixedClaude='tabitoken/claude-opus-5-thinking-high';
 const literalClaude='cu/claude-opus-5-thinking-high';
+const addedProviders=[
+  ['pipellm','gpt-55'],['matrixorigin','qwen3-32b'],['jiekou','claude-opus-45'],
+  ['tokenfactory','deepseek-v3.2'],['tokenplus','qwen3-coder'],['tokenflux','deepseek-v3.2'],
+  ['merkium','gpt-4.1-mini'],['gonka-broker','Qwen/Qwen3-235B-A22B-Instruct-2507'],
+  ['moark','DeepSeek-V3.2'],['munito','qwen3-32b'],['experiential-labs','gpt-4.1-mini'],
+] as const;
+const offAlias='no-think/cc/claude-opus-5-5',pinnedAlias='cc/claude-opus-5-5-high';
+const fixedRows=[offAlias,pinnedAlias].map(id=>({id,owned_by:'claude',type:'chat',
+  capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high']}}));
+const imageBudgetModel='fixture/vision-chat',retryModel='fixture/primary',soloModel='fixture/no-fallback',fallbackModel='fixture/fallback';
 const data=[
   {id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
   {id:'fixture-tts',type:'audio',subtype:'speech'},{id:'fixture-stt',type:'audio',subtype:'transcription'},{id:'fixture-rerank',type:'rerank'},
@@ -87,6 +100,11 @@ const data=[
   ...[{id:fixedClaude,owned_by:'tabitoken'},{id:literalClaude,owned_by:'cursor'}].map(row=>({
     ...row,type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','medium','high']},
   })),
+  ...addedProviders.map(([owner,root])=>({id:`${owner}/${root}`,root,owned_by:owner,type:'chat',supported_endpoints:['chat'],
+    capabilities:{tool_calling:true,reasoning:true,effort_tiers:['none','low','high']}})),
+  ...fixedRows,
+  {id:imageBudgetModel,type:'chat',input_modalities:['text','image'],capabilities:{tool_calling:true,vision:true}},
+  ...[retryModel,soloModel,fallbackModel].map(id=>({id,type:'chat',context_length:16000,max_output_tokens:2048})),
   {id:'topaz/topaz-enhance',owned_by:'topaz',type:'image',input_modalities:['image'],output_modalities:['image']},
   {id:'untyped-image',supported_endpoints:['images-generations']},
   {id:'restricted-tts',type:'audio',subtype:'speech'},
@@ -99,6 +117,7 @@ const failures:unknown[]=[];
 const handlers=new Map<string,Function>();
 const commands=new Map<string,{handler:(args:string,ctx:unknown)=>Promise<void>}>();
 let catalogGets=0,includeTranscription=false;
+let refuseModelOnce:string|undefined;
 beforeAll(async()=>{
   root=await mkdtemp(join(tmpdir(),'omp-specialty-'));
   server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async request=>{
@@ -123,6 +142,11 @@ beforeAll(async()=>{
       const payload=body as Record<string,unknown>;
       if(path==='/v1/chat/completions'){
         chatRequests.push(payload);
+        if(refuseModelOnce!==undefined&&payload.model===refuseModelOnce){
+          refuseModelOnce=undefined;
+          return Response.json({error:{message:'Temporarily unavailable',type:'server_error',code:'upstream_unavailable'}},
+            {status:503,headers:{'x-should-retry':'false'}});
+        }
         const chunk={id:'fixture-chat',object:'chat.completion.chunk',model:payload.model,
           choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:'stop'}]};
         return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,{headers:{'content-type':'text/event-stream'}});
@@ -157,6 +181,7 @@ beforeAll(async()=>{
     OMNIROUTE_VIDEO:'true',OMNIROUTE_TIMEOUT_MS:'2000',OMNIROUTE_OVERRIDES_FILE:join(root,'overrides.json')};
   await Bun.write(env.OMNIROUTE_OVERRIDES_FILE,JSON.stringify({
     ...forcedRoutes,'restricted-tts':{speech_formats:['wav']},
+    [imageBudgetModel]:{image_count_budget:20},
     [pollySpeech]:{speech_formats:['wav','mp3']},[jadeSpeech]:{speech_formats:['wav']},
     [customGoogle]:{speech_formats:['mp3','wav']},[customVertex]:{speech_formats:['mp3','wav','pcm']},
   }));
@@ -222,6 +247,118 @@ for(const [id,requested,wireEffort,wireThinking] of [
     expect(calls[0]).not.toHaveProperty('output_config.effort');
   },10000);
 }
+test('new OpenAI-compatible lanes keep the entire gateway ID on discovery and Chat dispatch',async()=>{
+  for(const [owner,root] of addedProviders){
+    const id=`${owner}/${root}`;
+    const target=model(id);
+    expect(target).toMatchObject({api:'openai-completions',provider:'omniroute',kind:'chat',supportsTools:true});
+    if(root==='gpt-55'||root==='claude-opus-45'){
+      const isGPT=root==='gpt-55';
+      expect(target.identity).toMatchObject(isGPT?{class:'openai',family:'gpt'}:{class:'anthropic',family:'opus'});
+      // The older SDK interprets the compact suffix as a two-digit major revision.
+      expect(target.identity.revision).toBe(omp197OrLater?(isGPT?'5.5.0':'4.5.0'):(isGPT?'55.0.0':'45.0.0'));
+    }
+    const start=chatRequests.length;
+    const result=await completeSimple(target,{messages:[{role:'user',content:'hello',timestamp:1}]},{...options(target),reasoning:'high'});
+    expect(result).toMatchObject({stopReason:'stop',model:id,content:[{type:'text',text:'ok'}]});
+    expect(chatRequests.slice(start)).toEqual([expect.objectContaining({model:id,reasoning_effort:'high'})]);
+  }
+},10000);
+
+test('no-think, pinned thinking and explicitly disabled reasoning produce distinct gateway requests',async()=>{
+  for(const [id,reasoning,disableReasoning,expectedEffort] of [
+    [offAlias,'high',false,undefined],
+    [pinnedAlias,'low',false,'high'],
+    [pinnedAlias,undefined,true,'high'],
+    ['pipellm/gpt-55',undefined,true,'none'],
+  ] as const){
+    const target=model(id);
+    const start=chatRequests.length;
+    const result=await completeSimple(target,{messages:[{role:'user',content:'hello',timestamp:1}]},
+      {...options(target),reasoning,disableReasoning});
+    expect(result).toMatchObject({stopReason:'stop',model:id});
+    const sent=chatRequests.slice(start);
+    expect(sent).toEqual([expect.objectContaining({model:id})]);
+    expect(sent[0].reasoning_effort).toBe(expectedEffort);
+    expect(sent[0]).not.toHaveProperty('thinking');
+  }
+},10000);
+
+async function withCodingSession(id:string,overrides:Record<string,unknown>,run:(session:AgentSession)=>Promise<void>){
+  const agentDir=await mkdtemp(join(tmpdir(),'omp-specialty-session-'));
+  const restore=__saveDirsForTests();
+  setAgentDir(agentDir);
+  try{
+    const sessionSettings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,
+      'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off',...overrides});
+    const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:agentDir,agentDir,model:model(id),modelRegistry:registry,
+      settings:sessionSettings,sessionManager:SessionManager.inMemory(agentDir),bindProcessState:false,
+      restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,enableIrc:false,skipPythonPreflight:true,
+      skills:[],promptTemplates:[],noContextFiles:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+5000,
+      assertDispatchModel(target){assert.equal(target.baseUrl,`http://127.0.0.1:${server.port}/v1`);},
+    });
+    try{await run(session);}
+    finally {
+      try{await startBackgroundModelDiscovery?.();}
+      finally{await session.dispose();}
+    }
+  }finally{restore();await rm(agentDir,{recursive:true,force:true});}
+}
+
+for(const useFallback of [false,true]){
+  test(`x-should-retry false ${useFallback?'advances to the configured fallback':'ends the turn without replay'} on current OMP`,async()=>{
+    const start=chatRequests.length;
+    const primary=useFallback?retryModel:soloModel;
+    refuseModelOnce=primary;
+    try{
+      await withCodingSession(primary,{'retry.enabled':true,'retry.maxRetries':1,'retry.baseDelayMs':1,
+        'retry.fallbackChains':{'omniroute/*':useFallback?[`omniroute/${fallbackModel}`]:[]}},async session=>{
+        await session.prompt('Please answer.');
+        await session.waitForIdle();
+        const sent=chatRequests.slice(start).map(({model})=>model);
+        const answer=session.messages.findLast(message=>message.role==='assistant');
+        const forwardsHint=compareVersions(VERSION,'19.6.1')>=0;
+        if(useFallback){
+          expect(sent).toEqual([primary,fallbackModel]);
+          expect(answer).toMatchObject({stopReason:'stop',model:fallbackModel});
+        }else if(forwardsHint){
+          expect(sent).toEqual([primary]);
+          expect(answer).toMatchObject({stopReason:'error',errorStatus:503});
+        }else{
+          expect(sent).toEqual([primary,primary]);
+          expect(answer).toMatchObject({stopReason:'stop',model:primary});
+        }
+      });
+    }finally{refuseModelOnce=undefined;}
+  },10000);
+}
+
+for(const exact of omp197OrLater?[false,true]:[false]){
+  test(`OMP retains the newest gateway vision images with ${exact?'exact':'default'} eviction`,async()=>{
+    const start=chatRequests.length;
+    await withCodingSession(imageBudgetModel,exact?{'images.evictionStep':0}:{},async session=>{
+      const history=Array.from({length:21},(_,index)=>({role:'user' as const,timestamp:index+1,content:[
+        {type:'text' as const,text:`Image ${index+1}`},{type:'image' as const,mimeType:'image/png',data:pngBase64},
+      ]}));
+      session.agent.replaceMessages(history);
+      await session.prompt('Describe the attached images.');
+      await session.waitForIdle();
+      expect(session.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',model:imageBudgetModel});
+      const sent=chatRequests.slice(start);
+      expect(sent).toEqual([expect.objectContaining({model:imageBudgetModel})]);
+      const messages=sent[0].messages as {role:string;content:string|{type:string;text?:string;image_url?:{url:string}}[]}[];
+      const imageTurns=messages.filter(({role,content})=>role==='user'&&Array.isArray(content)&&
+        content.some(block=>block.type==='image_url'&&block.image_url?.url.startsWith('data:image/')));
+      const dropped=omp197OrLater&&!exact?5:1;
+      expect(imageTurns.map(({content})=>Array.isArray(content)&&content.find(block=>block.text?.startsWith('Image '))?.text))
+        .toEqual(Array.from({length:21-dropped},(_,index)=>`Image ${index+dropped+1}`));
+      const stored=session.messages.filter(message=>message.role==='user'&&Array.isArray(message.content)&&
+        message.content.some(block=>block.type==='image'));
+      expect(stored).toHaveLength(21);
+    });
+  },10000);
+}
+
 for(const [id,prompt,expected] of [
   ['cache-absent',200_000,0.40],['cache-zero',200_000,0.20],
   ['cache-absent',300_000,1.20],['cache-zero',300_000,0.80],

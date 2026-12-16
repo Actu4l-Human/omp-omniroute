@@ -11,12 +11,14 @@ import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
-import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {resolveJudge} from '@oh-my-pi/pi-coding-agent/judgment';
+import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {installOmniRoute} from '../src/extension.ts';
 
 const prefix='/proxy/v1/tenant/v1';
 const systemone='omniroute-systemone',decisions='omniroute-decisions';
-const jev='typesafe/jev-latest',luna='openai/gpt-6-luna';
+const jev='typesafe/jev-latest',luna='openai/gpt-6-luna',staleDecision='openai/gpt-6-luna-preview';
 const first={id:jev,object:'model',type:'decisions',api_format:'systemone',owned_by:'typesafe',
   capabilities:{tool_calling:false},context_length:16000,max_input_tokens:12000,max_output_tokens:512,
   pricing:{credits:7},headers:{Authorization:'untrusted'},baseUrl:'https://not-the-gateway.invalid'};
@@ -34,6 +36,7 @@ let status:'complete'|'partial'|'unavailable'|'outage'|'malformed'|'empty'|'drex
 let failedKey:string|undefined;
 let catalogPage:((url:URL)=>Response)|undefined;
 let judgeFetch:FetchImpl|undefined;
+let decisionsRejection:string|undefined;
 interface JudgmentHost {
   notices:{message:string;type:string}[];
   start():Promise<void>;
@@ -93,7 +96,7 @@ beforeAll(()=>{
         {id:'typesafe/excluded',api_format:'systemone'},{id:'other/model',api_format:'decisions'},first,
       ]},{headers:{'X-OmniRoute-Catalog-Status':'complete'}});
       if(after===jev)return Response.json({object:'list',has_more:false,data:status==='partial'?
-        [{id:'openai/incomplete',api_format:'decisions'}]:[second,second]},
+        [{id:'openai/incomplete',api_format:'decisions'}]:decisionsRejection?[second,{...second,id:staleDecision}]:[second,second]},
         {headers:{'X-OmniRoute-Catalog-Status':status}});
     }
     if(request.method==='POST' && path===`${prefix}/systemone` && key==='Bearer fixture-systemone'){
@@ -113,6 +116,9 @@ beforeAll(()=>{
       posts.push({path,body});
       if(!isPredicateBatch(body)||!body.questions.length||body.questions.length>400){
         return Response.json({error:{message:'Expected 1 to 400 questions',code:'bad_request'}},{status:400});
+      }
+      if('model' in body&&body.model===staleDecision&&decisionsRejection){
+        return Response.json({error:{message:decisionsRejection,type:'invalid_request_error',code:'bad_request'}},{status:400});
       }
       const answers=body.questions.map(({name})=>({name,type:'predicate',probability:name==='check400'?0.25:0.625}));
       return Response.json({model:luna,answers,usage:{input_tokens:9,output_tokens:answers.length}});
@@ -176,7 +182,7 @@ async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=r
 }
 
 beforeEach(async()=>{
-  posts.length=0;status='complete';failedKey=undefined;
+  posts.length=0;status='complete';failedKey=undefined;decisionsRejection=undefined;
   root=await mkdtemp(join(tmpdir(),'omp-judgment-'));
   restoreDirs=__saveDirsForTests();
   setAgentDir(root);
@@ -245,6 +251,33 @@ test('native System One preserves array items explicitly wrapped in a state reco
     questions:{ready:{type:'noul',instructions:'Ready?'}},
   }}]);
 });
+
+for(const [label,rejection,shouldCoolDown] of [
+  ['standard unknown model',`Unknown model: ${staleDecision}.`,true],
+  ['different model ID',`Unknown model: ${staleDecision}-other.`,false],
+  // 19.7.0 requires "unknown model" to be adjacent; OmniRoute inserts "Decisions".
+  ['gateway Decisions wording',`Unknown Decisions model: ${staleDecision}. POST /v1/decisions serves "${luna}"; `+
+    'System One models (typesafe/…, jev-*, openrouter/…) use POST /v1/systemone.',false],
+] as const){
+  test(`judge falls back after 400 and ${shouldCoolDown?'cools down starting with 19.7.0':'does not cool down'} for ${label}`,async()=>{
+    // Use the live host judge chain rather than createNativeJudge alone: cooldown spans calls.
+    const settings=Settings.isolated({modelRoles:{judge:`${decisions}/${staleDecision}`},
+      'retry.fallbackChains':{judge:[`${systemone}/${jev}`]}});
+    decisionsRejection=rejection;
+    await registry.refreshRuntimeProviders('online');
+    expect(registry.find(decisions,staleDecision)?.kind).toBe('judge');
+    const judge=resolveJudge({settings,registry,purpose:'fixture-judge-cooldown'});
+    for(const sample of [1,2]){
+      const result=await judge.judge({state:{sample},questions:{ready:{type:'noul',instructions:'Ready?'}}},
+        {signal:AbortSignal.timeout(3000)});
+      expect(result).toMatchObject({model:jev,answers:{ready:{type:'noul',noul:0.875}}});
+    }
+    const lead=`${prefix}/decisions`,fallback=`${prefix}/systemone`;
+    expect(posts).toEqual((shouldCoolDown&&compareVersions(VERSION,'19.7.0')>=0
+      ?[lead,fallback,fallback]:[lead,fallback,lead,fallback]).map(path=>({path,
+        body:expect.objectContaining({model:path===lead?staleDecision:jev})})));
+  },10000);
+}
 
 test('native System One surfaces the gateway 400 for raw array state without resubmitting',async()=>{
   const judge=nativeJudge(systemone,jev);
