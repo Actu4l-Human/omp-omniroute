@@ -163,6 +163,7 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
           coverage:'Up to 50 retained inspected requests. Discards are separate; estimates and partial observations are not a bill. The live session.maxCost gate may omit discarded attempts.'});
       }else show(ctx,{requests});
     }});
+  let controlsCommand=0;
   pi.registerCommand('omniroute-controls',{description:'Show or change chat request controls (private toggles no-log and both bypass requests)',
     getArgumentCompletions:prefix=>{
       const choices=Object.keys(controls).flatMap(control=>[`${control} on`,`${control} off`]);
@@ -171,6 +172,7 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
     },handler:async(args,ctx)=>{
       const parts=args.trim().split(/\s+/).filter(Boolean);
       const owner=provider.state;
+      let refreshed=true;
       if(parts.length) {
         if(parts.length!==2 || !Object.hasOwn(controls,parts[0]) || !['on','off'].includes(parts[1])) {show(ctx,'Usage: /omniroute-controls [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts] [on|off]','warning');return;}
         if(!ctx.isIdle()){show(ctx,'Change request controls when the current turn is idle.','warning');return;}
@@ -183,18 +185,25 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
           const next={...owner.config};
           for(const field of fields)next[field]=enabled;
           owner.config=next;
-          if(transport)owner.controlRevision++;
+          if(transport){
+            owner.controlRevision++;
+            controlsCommand++;
+          }
         }
         if(transport){
-          const wireId=provider.wireSessionId(ctx);
-          if(!await lifecycle.refresh(ctx) || wireId!==provider.wireSessionId(ctx))return;
+          const live=lifecycle.commandLive(ctx),command=controlsCommand,revision=owner.controlRevision;
+          refreshed=await lifecycle.refresh(ctx);
+          // A peer can supersede discovery without retiring this command's UI.
+          if(!live() || command!==controlsCommand)return;
+          refreshed&&=revision===owner.controlRevision;
         }
       }
       const {stickySessions,bypassCache,bypassMemory,noLog,inspectRequests,catalogAlerts}=owner.config;
       const interceptionReady=provider.readiness(ctx);
       show(ctx,{private:noLog && bypassMemory && bypassCache,stickySessions,bypassCache,bypassMemory,noLog,inspectRequests,catalogAlerts,interceptionReady,
         scope:'Chat requests sharing this OMP registry only; reload restores environment defaults. Headers request gateway behavior, not guaranteed enforcement.',
-        ...(owner.lastError?{warning:'Discovery failed; retaining the cached catalog. Check interception readiness for the selected model.'}:
+        ...(!refreshed?{warning:'Catalog refresh was superseded. Use /omniroute-status to check the current catalog.'}:
+          owner.lastError?{warning:'Discovery failed; retaining the cached catalog. Check interception readiness for the selected model.'}:
           !interceptionReady?{warning:'Chat interception is not ready for this selection. Check the model and refresh while idle.'}:{}),
       });
     }});

@@ -1,6 +1,6 @@
 /// <reference lib="es2024.promise" />
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {randomUUID} from 'node:crypto';
+import {createHmac,randomBytes,randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import type {getCustomApi as readCustomApi,Model} from '@oh-my-pi/pi-ai';
 import type * as hookSdk from '@oh-my-pi/pi-ai/provider-hooks';
@@ -12,24 +12,42 @@ import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.t
 import {RequestHistory,type RequestInspection} from './history.ts';
 import {loadOverrides} from './overrides.ts';
 import {clearCliConflicts,CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
+import {validCredential} from './redaction.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
 import {activeRoutes,imageGateway,nativeRow,resetWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import {webSearchConfig} from './web-search.ts';
+
+type DiscoveryState=ReturnType<NonNullable<ExtensionContext['modelRegistry']['getProviderDiscoveryState']>>;
+
+interface DiscoveryWork {
+  source:object;
+  scope:string;
+  generation:number;
+  revision:number;
+  rows:Promise<Catalog['models']>;
+  hostResult?:Promise<boolean>;
+  accepted?:boolean;
+  warmAfter?:number;
+  published?:{before:DiscoveryState};
+}
 
 interface ProviderState {
   config:Config;
   controlRevision:number;
   catalog:Catalog;
   discoveryAttempts:number;
+  discoveryStarted:number;
+  discoveryClaimed:number;
   discoveryGeneration:number;
   discoveryFloor:number;
+  discoveryWork?:DiscoveryWork;
   settingsUnreadable?:boolean;
   speechRefreshFailed?:boolean;
   discoveryPending?:{
     rows:Promise<Catalog['models']>;
     supersede?:()=>void;
-    handoff(winner:Promise<Catalog['models']>):void;
+    handoff(winner?:Promise<Catalog['models']>):void;
     controller:AbortController;
   };
   speech?:Catalog['models'];
@@ -46,21 +64,34 @@ interface SpeechProjection {
   rows?:Catalog['models'];
 }
 
-// Registry refreshes can overlap, including during async key resolution. Only
-// the callback in this refresh's async chain can claim its generation.
+export interface DiscoveryIntent { startup:boolean; periodic?:boolean; reused?:true }
+
+// Order lifecycle starts before async key resolution. Only the callback in
+// this refresh's async chain can claim its ticket.
 const discoveryScope=sharedOwners('discovery',()=>new AsyncLocalStorage<{
   owner:ProviderState;
   generation:number;
+  revision?:number;
+  ticket?:number;
   supersede?:()=>void;
   speech?:SpeechProjection;
+  intent?:DiscoveryIntent;
+  hostResult?:Promise<boolean>;
 }>());
+const discoverySecret=sharedOwners('discovery-secret',()=>randomBytes(32));
 
 // Release the old lifecycle caller on supersession. Its OMP manager still
 // needs to land the winner, not the cache it captured before starting.
-export async function refreshPrimary(owner:ProviderState,registry:ExtensionContext['modelRegistry']) {
-  const {promise,resolve,reject}=Promise.withResolvers<boolean>();
-  const pass={owner,generation:owner.discoveryGeneration,supersede:()=>resolve(false)};
-  discoveryScope.run(pass,refreshProvider,registry,PROVIDER).then(resolve,reject);
+export async function refreshPrimary(owner:ProviderState,registry:ExtensionContext['modelRegistry'],intent:DiscoveryIntent) {
+  const {promise,resolve}=Promise.withResolvers<boolean>();
+  const pass={owner,generation:owner.discoveryGeneration,revision:owner.controlRevision,ticket:++owner.discoveryStarted,
+    supersede:()=>{pass.generation=-1;resolve(false);},intent,hostResult:promise};
+  const finish=(accepted:boolean)=>{
+    // A control change can obsolete this pass before any successor claims a generation.
+    if(pass.revision!==owner.controlRevision)pass.supersede();
+    else resolve(accepted);
+  };
+  discoveryScope.run(pass,refreshProvider,registry,PROVIDER).then(finish,()=>finish(false));
   const accepted=await promise;
   return {generation:pass.generation,accepted};
 }
@@ -88,7 +119,6 @@ export interface Registration {
   doctorChecks?:DoctorCheck[];
   attach(ctx:ExtensionContext):void;
   detach(nextRegistry?:ExtensionContext['modelRegistry']):void;
-  invalidateDiscovery():void;
   wireSessionId(ctx:ExtensionContext):string|undefined;
   resetWireSession():void;
   compacting(id?:string):void;
@@ -117,10 +147,11 @@ const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('regist
 // still identifies this installation when another registry clears the table.
 const imageInstalls=sharedOwners('image-installs',()=>new WeakMap<ImageHook,NativeHook>());
 
-function invalidate(owner:ProviderState):void {
+export function invalidateDiscovery(owner:ProviderState):void {
   owner.discoveryFloor=++owner.discoveryGeneration;
   const pending=owner.discoveryPending;
   owner.discoveryPending=undefined;
+  owner.discoveryWork=undefined;
   pending?.controller.abort();
 }
 
@@ -285,7 +316,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   let liveSource=()=>true;
   function initialState():ProviderState {
     return {config,controlRevision:0,catalog:mapCatalog({data:[]},config),discoveryAttempts:0,
-      discoveryGeneration:0,discoveryFloor:0,lastGood:false,
+      discoveryStarted:0,discoveryClaimed:0,discoveryGeneration:0,discoveryFloor:0,lastGood:false,
       routes:new SessionRoutes(config.baseUrl),history:new RequestHistory()};
   }
   let state=initialState();
@@ -305,7 +336,12 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function primaryRows({models,speechTwins}:Catalog) {
     return speechProvider && speechTwins?models.filter(row=>row.kind!=='tts' || !speechTwins.has(row.id)):models;
   }
-  const retired=()=>new GatewayError('OmniRoute discovery is no longer active','cancelled');
+  const retiredMessage='OmniRoute discovery is no longer active';
+  const retired=()=>new GatewayError(retiredMessage,'cancelled');
+  let retiredReceipt:{
+    owner:WeakRef<ProviderState>;floor:number;generation:number;revision:number;
+    before?:WeakRef<NonNullable<DiscoveryState>>;
+  }|undefined;
   function discoveryOwner():ProviderState {
     // Prepared extensions can replace an attached registry's managers before
     // session_start. Only its exact per-registration web callback identifies
@@ -326,7 +362,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     return state;
   }
   function liveDiscovery(owner:ProviderState):boolean {
-    return owner===state && (registry?owner.routes.guard.owns(registration.fetchDynamicModels!):!!session.inspection.binding && liveSource());
+    return owner===state && (registry?
+      owner.routes.guard.owns(registration.fetchDynamicModels!) &&
+        (!registry.getProviderWebSearch || registry.getProviderWebSearch(PROVIDER)===registration.webSearch):
+      !!session.inspection.binding && liveSource());
   }
   function discoveryRefusal(owner:ProviderState):GatewayError|undefined {
     if(!registry)return;
@@ -347,89 +386,278 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       }
       const refusal=discoveryRefusal(owner);
       if(refusal)return Promise.reject(refusal);
-      // The picker can also win while the lifecycle manager is resolving auth.
-      if(pass && pass.generation!==owner.discoveryGeneration) {
-        pass.supersede?.();
-        return owner.discoveryPending?.rows??(owner.lastError?Promise.reject(retired()):Promise.resolve(primaryRows(owner.catalog)));
+      const ticket=pass?.ticket??++owner.discoveryStarted;
+      const settings=owner.config;
+      const source=registration.fetchDynamicModels!;
+      // The discovery manager supplies the actual bearer. Session/request auth
+      // can resolve a different credential; never retain either one here.
+      const hostRegistry=registry;
+      const scoped=!!hostRegistry?.getProviderWebSearch;
+      const revision=pass?.revision??owner.controlRevision;
+      const fingerprint=(candidate:string|undefined,controlRevision:number)=>{
+        const credential=validCredential(candidate);
+        return credential?createHmac('sha256',discoverySecret).update(JSON.stringify([settings.baseUrl,controlRevision,credential])).digest('hex'):undefined;
+      };
+      const scope=scoped?fingerprint(key,revision):undefined;
+      const matches=(work:DiscoveryWork|undefined):work is DiscoveryWork=>
+        !!scope && work?.scope===scope && work.source===source;
+      const floor=owner.discoveryFloor;
+      const currentWinner=()=>{
+        const winner=owner.discoveryWork;
+        if(winner?.source===source && winner.generation===owner.discoveryGeneration &&
+          winner.revision===owner.controlRevision &&
+          floor===owner.discoveryFloor && settings.baseUrl===owner.config.baseUrl && registry===hostRegistry &&
+          liveDiscovery(owner) && !discoveryRefusal(owner))return winner;
+      };
+      const hostState=()=>hostRegistry?.getProviderDiscoveryState?.(PROVIDER);
+      const witnessRetirement=()=>{
+        if(floor!==owner.discoveryFloor || registry!==hostRegistry || !liveDiscovery(owner) || discoveryRefusal(owner))return;
+        const before=hostState();
+        retiredReceipt={owner:new WeakRef(owner),floor,generation:owner.discoveryGeneration,revision:owner.controlRevision,
+          before:before && new WeakRef(before)};
+      };
+      const hostAccepted=(work:DiscoveryWork,host:DiscoveryState)=>!!work.published && !!host &&
+        host!==work.published.before && host.source==='provider' && !host.stale && host.error===undefined &&
+        (host.status==='ok' || host.status==='empty');
+      const inFlight=(work:DiscoveryWork)=>owner.discoveryPending?.rows===work.rows;
+      const fresh=(work:DiscoveryWork)=>{
+        const age=Date.now()-(owner.lastSuccess??Infinity);
+        return !owner.lastGood && !owner.lastError && age>=0 && age<settings.refreshMs && hostAccepted(work,hostState());
+      };
+      async function adopt(initial:DiscoveryWork):Promise<Catalog['models']> {
+        let winner:DiscoveryWork|undefined=initial;
+        while(winner) {
+          if(!matches(winner))return reauthorizeWinner(true);
+          const work:DiscoveryWork=winner;
+          const accepted=!work.hostResult || await work.hostResult;
+          winner=currentWinner();
+          if(winner!==work)continue;
+          // An overlapping callback shares the result, not the warm-cache policy.
+          if(!accepted)throw retired();
+          let rows:Catalog['models'];
+          try {rows=await work.rows;}
+          catch(error) {
+            winner=currentWinner();
+            if(winner===work)throw error;
+            continue;
+          }
+          winner=currentWinner();
+          if(winner===work)return rows;
+        }
+        throw retired();
       }
-      const pending=owner.discoveryPending;
-      const generation=++owner.discoveryGeneration;
-      if(pass)pass.generation=generation;
-      const current=()=>owner.discoveryGeneration===generation && liveDiscovery(owner);
       // OMP's 15s clock includes override I/O and does not cancel the fetcher.
       const deadline=performance.now()+14_500;
-      const previous=registry?.getProviderDiscoveryState?.(PROVIDER);
-      const remaining=()=>{
-        if(!current())throw retired();
-        const blocked=discoveryRefusal(owner);
-        if(blocked)throw blocked;
-        const host=registry?.getProviderDiscoveryState?.(PROVIDER);
-        const ms=Math.floor(deadline-performance.now());
-        // A superseded manager can time out on its own, earlier deadline.
-        if(ms<=0 || !pending && host && host!==previous && (host.stale || host.error || host.status==='unavailable' || host.status==='unauthenticated')) {
-          throw new GatewayError('OmniRoute discovery expired before publication','timeout');
-        }
-        return ms;
-      };
-      owner.discoveryAttempts++;
-      const controller=new AbortController();
-      const {promise,resolve,reject}=Promise.withResolvers<Catalog['models']>();
-      const work=(async()=>{
-        const overrides=await loadOverrides(owner.config.overridesFile);
-        const budget=remaining();
-        const settings=owner.config;
-        const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,
-          env.OMNIROUTE_API_KEY,controller.signal,remaining);
-        remaining();
-        // Never publish native rows before the hook is active. A one-shot
-        // CLI may queue a late registration without ever draining it.
-        const nativeChat=!!pair && (currentTransport()==='native' || resumeNative());
-        const catalog=mapCatalog(payload,owner.config,overrides,nativeChat);
-        if(pair && !nativeChat && !usesChatAdapter(owner.config)) {
-          // Even with observation and controls off, keep the redirect guard.
-          for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
-        }
-        remaining();
-        const primary=primaryRows(catalog);
-        remaining();
-        // F5 restores the other providers from their warm caches. Update a
-        // changed projection before that restore, without another catalog GET.
-        // Lifecycle refreshes instead project after OMP accepts the primary.
-        if(!pass && !payload.lastGood && speechProvider && registry?.hasProvider?.(speechProvider) && !providerDisabled(registry,speechProvider)) {
-          const next=speechRows(catalog);
-          if(owner.speechRefreshFailed || !isDeepStrictEqual(next,owner.speech)) {
-            const accepted=await refreshSpeech(owner,registry,speechProvider,()=>{remaining();return next;});
-            remaining();
-            // Keep the primary result even if OMP must restore cached speech.
-            owner.speechRefreshFailed=!accepted;
+      async function reauthorizeWinner(superseded=false,warm?:DiscoveryWork):Promise<Catalog['models']> {
+        const keys=hostRegistry?.authStorage?.keys;
+        const peek=keys?.peek;
+        if(!scope || typeof peek!=='function')throw retired();
+        const liveWinner=()=>{
+          const winner=performance.now()<deadline && currentWinner();
+          if(!winner)throw retired();
+          return winner;
+        };
+        const initial=liveWinner();
+        const follow=async()=>{
+          let first=!superseded;
+          for(let winner=initial;;winner=liveWinner()) {
+            // A successor started during an await, so its row handoff can
+            // reach us before OMP installs its receipt, even after its GET cleared.
+            const joinedPicker=!winner.hostResult && (!first || inFlight(winner));
+            first=false;
+            if(winner.hostResult) {
+              const accepted=await winner.hostResult;
+              if(liveWinner()!==winner)continue;
+              if(!accepted)throw retired();
+            }
+            let rows:Catalog['models'];
+            try {rows=await winner.rows;}
+            catch(error) {
+              if(liveWinner()!==winner)continue;
+              throw error;
+            }
+            if(liveWinner()!==winner)continue;
+            const host=hostState(),published=winner.published;
+            if(!published || owner.lastError ||
+              !hostAccepted(winner,host) && !(joinedPicker && host===published.before))throw retired();
+            // Confirm the current authority through OMP's non-rotating lookup,
+            // without letting this old manager restore its cache.
+            const freshDemand=winner===warm && winner.revision===revision;
+            // Another startup may claim the same warm work during a proof.
+            const proofClaim=owner.discoveryClaimed;
+            let prepared:Awaited<ReturnType<typeof loadOverrides>>|undefined;
+            let confirmed:string|undefined;
+            try {
+              if(freshDemand) {
+                // Do override I/O before proving a different bearer so it
+                // cannot separate that proof from claiming the new GET.
+                prepared=await loadOverrides(settings.overridesFile);
+                if(liveWinner()!==winner || owner.discoveryClaimed!==proofClaim)continue;
+              }
+              confirmed=fingerprint(await peek.call(keys,PROVIDER),winner.revision);
+            } catch {
+              if(liveWinner()!==winner || freshDemand && owner.discoveryClaimed!==proofClaim)continue;
+              throw retired();
+            }
+            if(liveWinner()!==winner || freshDemand && owner.discoveryClaimed!==proofClaim)continue;
+            const state=hostState();
+            if(owner.lastError || state!==host && !hostAccepted(winner,state))throw retired();
+            if(confirmed===winner.scope)return rows;
+            // The host receipt still matters here; cache age only limits warm
+            // startup reuse, not an independently authenticated fresh demand.
+            if(prepared!==undefined && confirmed===scope && !owner.lastGood && hostAccepted(winner,state)) {
+              clearTimeout(timeout);
+              return startDiscovery(prepared);
+            }
+            throw retired();
           }
+        };
+        const {promise:expired,reject}=Promise.withResolvers<never>();
+        const timeout=setTimeout(()=>reject(retired()),deadline-performance.now());
+        try {return await Promise.race([follow(),expired]);}
+        finally {clearTimeout(timeout);}
+      }
+      // This manager may have started its credential lookup before the controls changed.
+      // Only an independently verified replacement can satisfy it now.
+      if(revision!==owner.controlRevision) {
+        // No GET was issued, but this rejection can still land after the next GET starts.
+        if(scope && pass?.generation===owner.discoveryGeneration && !currentWinner()) {
+          witnessRetirement();
+          return Promise.reject(retired());
         }
-        cli?.remember(primary);
-        owner.catalog=catalog;
-        owner.lastGood=payload.lastGood===true;
-        if(!owner.lastGood)owner.lastSuccess=Date.now();
-        owner.lastError=undefined;owner.lastFailure=undefined;
-        return primary;
-      })().catch((error:unknown)=>{
-        if(current() && !(error instanceof GatewayError && error.code==='cancelled')) {
-          owner.lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
-          owner.lastFailure=classifyGatewayError(error);
+        return reauthorizeWinner(true);
+      }
+      const claimed=owner.discoveryClaimed;
+      const overtaken=!!pass && ticket<claimed;
+      const intent=pass?.intent;
+      const latest=intent && (intent.startup || intent.periodic || overtaken)?currentWinner():undefined;
+      const winner=matches(latest)?latest:undefined;
+      const joinTick=intent?.periodic && winner && inFlight(winner) && winner.accepted!==false;
+      // Only settled startup reuse can leave a fresh demand in this generation
+      // behind the claimed ticket without a newer GET to satisfy that demand.
+      const warm=overtaken && intent && !intent.startup && pass?.generation===owner.discoveryGeneration &&
+        latest?.warmAfter!==undefined && ticket>latest.warmAfter?latest:undefined;
+      // A newer pass can win while this manager resolves auth. A different
+      // bearer is not permission for the obsolete manager to start another GET.
+      if(pass && overtaken && !joinTick && (!warm || warm.scope!==scope)) {
+        if(warm && scope)return reauthorizeWinner(false,warm).finally(()=>{
+          // Only a proven fresh demand can claim a new generation here.
+          if(pass.generation===warm.generation)pass.supersede?.();
+        });
+        pass.supersede?.();
+        if(scoped)return reauthorizeWinner();
+        return owner.discoveryPending?.rows??(owner.lastError?Promise.reject(retired()):Promise.resolve(primaryRows(owner.catalog)));
+      }
+      owner.discoveryClaimed=Math.max(ticket,claimed);
+      if(pass && intent && winner) {
+        const joinStartup=intent.startup && (winner.hostResult?winner.accepted===undefined:inFlight(winner));
+        const warm=intent.startup && !joinStartup && (!winner.hostResult || winner.accepted===true) && fresh(winner);
+        if(joinTick || joinStartup || warm) {
+          if(warm)winner.warmAfter??=claimed;
+          pass.generation=winner.generation;
+          intent.reused=true;
+          return adopt(winner);
         }
-        // Throw rather than return []: OMP retains its last successful catalog.
-        throw error;
-      }).finally(()=>{
-        if(owner.discoveryPending?.rows===promise)owner.discoveryPending=undefined;
-      });
-      // Adopt the next manager's exact result as soon as it takes ownership,
-      // even if this GET hangs, rejects, or completes before the winner.
-      owner.discoveryPending={rows:promise,controller,supersede:pass?.supersede,handoff(winner){
-        resolve(winner);
-        pass?.supersede?.();
-        controller.abort();
-      }};
-      work.then(resolve,reject);
-      pending?.handoff(promise);
-      return promise;
+      }
+      return startDiscovery();
+
+      function startDiscovery(prepared?:Awaited<ReturnType<typeof loadOverrides>>):Promise<Catalog['models']> {
+        if(revision!==owner.controlRevision)return Promise.reject(retired());
+        const pending=owner.discoveryPending,previousWork=owner.discoveryWork;
+        const generation=++owner.discoveryGeneration;
+        if(pass)pass.generation=generation;
+        const current=()=>owner.discoveryGeneration===generation && revision===owner.controlRevision && liveDiscovery(owner);
+        const previous=hostState(),witness=retiredReceipt;
+        retiredReceipt=undefined;
+        const canLandLate=!!scope && witness?.owner.deref()===owner && witness.floor===floor &&
+          witness.generation===generation-1 && witness.revision===revision &&
+          (previous? witness.before?.deref()===previous:witness.before===undefined);
+        let lateReceipt:DiscoveryState;
+        const remaining=()=>{
+          if(!current())throw retired();
+          const blocked=discoveryRefusal(owner);
+          if(blocked)throw blocked;
+          const host=hostState();
+          const ms=Math.floor(deadline-performance.now());
+          if(ms<=0)throw new GatewayError('OmniRoute discovery expired before publication','timeout');
+          // An older manager can install its fallback after its callback
+          // rejected. Attribute only one exact retired receipt, not later errors.
+          if(!pending && host && host!==previous && (host.stale || host.error || host.status==='unavailable' || host.status==='unauthenticated')) {
+            if(canLandLate && host.stale && host.error===retiredMessage &&
+              (host.status==='cached' && host.source==='cache' || host.status==='unavailable' && host.source==='bundled') &&
+              host===(lateReceipt??=host))return ms;
+            throw new GatewayError('OmniRoute discovery expired before publication','timeout');
+          }
+          return ms;
+        };
+        owner.discoveryAttempts++;
+        const controller=new AbortController();
+        const {promise,resolve,reject}=Promise.withResolvers<Catalog['models']>();
+        const entry:DiscoveryWork|undefined=scope?{source,scope,generation,revision,rows:promise,hostResult:pass?.hostResult}:undefined;
+        // Adopt the next manager's exact result as soon as it takes ownership,
+        // even if this GET hangs, rejects, or completes before the winner.
+        owner.discoveryPending={rows:promise,controller,supersede:pass?.supersede,handoff(winner=reauthorizeWinner()){
+          resolve(winner);
+          pass?.supersede?.();
+          controller.abort();
+        }};
+        owner.discoveryWork=entry;
+        if(entry)void entry.hostResult?.then(accepted=>{entry.accepted=accepted;});
+        const work=(async()=>{
+          const overrides=prepared??await loadOverrides(settings.overridesFile);
+          const budget=remaining();
+          const payload=await fetchCatalog(budget<settings.timeoutMs?{...settings,timeoutMs:budget}:settings,key,fetchImpl,
+            env.OMNIROUTE_API_KEY,controller.signal,remaining);
+          remaining();
+          // Never publish native rows before the hook is active. A one-shot
+          // CLI may queue a late registration without ever draining it.
+          const nativeChat=!!pair && (currentTransport()==='native' || resumeNative());
+          const catalog=mapCatalog(payload,owner.config,overrides,nativeChat);
+          if(pair && !nativeChat && !usesChatAdapter(owner.config)) {
+            // Even with observation and controls off, keep the redirect guard.
+            for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
+          }
+          remaining();
+          const primary=primaryRows(catalog);
+          remaining();
+          // F5 restores the other providers from their warm caches. Update a
+          // changed projection before that restore, without another catalog GET.
+          // Lifecycle refreshes instead project after OMP accepts the primary.
+          if(!pass && !payload.lastGood && speechProvider && registry?.hasProvider?.(speechProvider) && !providerDisabled(registry,speechProvider)) {
+            const next=speechRows(catalog);
+            if(owner.speechRefreshFailed || !isDeepStrictEqual(next,owner.speech)) {
+              const accepted=await refreshSpeech(owner,registry,speechProvider,()=>{remaining();return next;});
+              remaining();
+              // Keep the primary result even if OMP must restore cached speech.
+              owner.speechRefreshFailed=!accepted;
+            }
+          }
+          cli?.remember(primary);
+          owner.catalog=catalog;
+          owner.lastGood=payload.lastGood===true;
+          if(!owner.lastGood)owner.lastSuccess=Date.now();
+          owner.lastError=undefined;owner.lastFailure=undefined;
+          if(entry)entry.published={before:hostState()};
+          return primary;
+        })().catch((error:unknown)=>{
+          if(revision!==owner.controlRevision) {
+            if(entry && owner.discoveryWork===entry && !entry.published)witnessRetirement();
+            throw retired();
+          }
+          if(current() && !(error instanceof GatewayError && error.code==='cancelled')) {
+            owner.lastError=error instanceof Error?error.message:'OmniRoute discovery failed';
+            owner.lastFailure=classifyGatewayError(error);
+          }
+          // Throw rather than return []: OMP retains its last successful catalog.
+          throw error;
+        }).finally(()=>{
+          if(owner.discoveryPending?.rows===promise)owner.discoveryPending=undefined;
+        });
+        work.then(resolve,reject);
+        // A different scope must follow under the superseded callback's own guards.
+        pending?.handoff(!scoped || matches(previousWork)?promise:undefined);
+        return promise;
+      }
     },
   };
 
@@ -633,12 +861,14 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const final=routes.sessions.size===1 && routes.sessions.has(session);
     const survivor=!nextRegistry && final && pair && routes.guard.registered?nativeSurvivor(routes):undefined;
     const unregister=survivor && routes.guard.canRestore();
-    if(registry && registry===nextRegistry && routes.sessions.has(session)) {
-      // Retire this transcript's work, but keep the registry manager's
-      // handoff until its GET settles or the next discovery takes over.
+    if(final && registry && registry===nextRegistry) {
+      // A same-registry transition keeps the old manager's handoff.
+      state.discoveryClaimed=++state.discoveryStarted;
       state.discoveryGeneration++;
       state.discoveryPending?.supersede?.();
-    } else if(!registry || routes.sessions.has(session))invalidate(state);
+    } else if(final || !registry)invalidateDiscovery(state);
+    // A sibling may still be resolving the key or awaiting the live source.
+    // The session's lifecycle retires its UI independently of registry work.
     routes.detach(session);
     session.inspection.detach();
     provider.doctorChecks=undefined;
@@ -669,7 +899,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       const attached=state;
       const host=registry;
       attached.routes.guard.start(host,()=>{
-        invalidate(attached);
+        invalidateDiscovery(attached);
         nativeSurvivor(attached.routes)?.ensureNative?.(true);
       },()=>{
         if(pair)for(const row of host.getProviderModels(PROVIDER))attached.routes.remember(row);
@@ -695,7 +925,6 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   }
   const provider:Registration={
     get state(){return state;},get inspection(){return session.inspection;},speechProvider,attach,detach,syncModels,readiness,
-    invalidateDiscovery(){invalidate(state);},
     ownsSource(ctx) {
       // The mirror can lag behind replacement. The registry's web callback is
       // installed even with search off and changes synchronously on removal.

@@ -332,25 +332,30 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
         const {id,output,paths,mask,prompt,format,options}=command;
         const cwd=ctx.cwd,session=ctx.sessionManager.getSessionId(),wire=provider.wireSessionId(ctx),binding=provider.inspection.binding;
         const baseUrl=config.baseUrl;
-        const liveRow=()=>{
+        const matchingRow=(requireFresh:boolean)=>{
           if(signal.aborted || !session || !binding || ctx.mode!=='tui' || ctx.hasUI!==true || config.baseUrl!==baseUrl || ctx.modelRegistry!==registry ||
             ctx.cwd!==cwd || ctx.sessionManager.getCwd()!==cwd || ctx.sessionManager.getSessionId()!==session ||
             provider.inspection.binding!==binding || provider.wireSessionId(ctx)!==wire || !provider.ownsSource(ctx) || providerDisabled(registry,PROVIDER))return;
           const state=provider.state;
           const metadata=state.catalog.metadata.get(id);
-          if(state.lastSuccess===undefined || state.lastGood || state.lastError || metadata?.kind!=='image' || metadata.raw.owned_by!=='openai' || metadata.raw.custom===true)return;
-          const discovery=registry.getProviderDiscoveryState?.(PROVIDER);
-          // OMP can rebuild a fresh online roster from its own cache during
-          // role resolution. That alone must neither authorize nor veto an edit.
-          if(!discovery || (discovery.status!=='ok' && discovery.status!=='cached') ||
-            discovery.stale || discovery.error!==undefined || !discovery.models.includes(id))return;
+          if(metadata?.kind!=='image' || metadata.raw.owned_by!=='openai' || metadata.raw.custom===true)return;
+          if(requireFresh){
+            if(state.lastSuccess===undefined || state.lastGood || state.lastError)return;
+            // OMP's cache can supply rows, but only a separately confirmed
+            // catalog can authorize an upload.
+            const discovery=registry.getProviderDiscoveryState?.(PROVIDER);
+            if(!discovery || (discovery.status!=='ok' && discovery.status!=='cached') ||
+              discovery.stale || discovery.error!==undefined || !discovery.models.includes(id))return;
+          }
           const row=registry.find(PROVIDER,id);
           if(row?.id===id && row.provider===PROVIDER && row.kind==='image' && row.api==='openai-images' && row.baseUrl===baseUrl)return row;
         };
-        const row=liveRow();
+        const row=matchingRow(true);
         const stale='The live OmniRoute model, session, working directory or authorization changed. Check /omniroute-refresh and use an exact OpenAI image model ID.';
         if(!row)throw new EditRefusal(stale);
-        const current=()=>{if(liveRow()!==row)throw new EditRefusal(stale);};
+        const current=()=>{if(matchingRow(true)!==row)throw new EditRefusal(stale);};
+        // After POST, local publication still requires the same authority, not the same catalog snapshot.
+        const deliverable=()=>{if(!matchingRow(false))throw new EditRefusal(stale);};
         const root=workspace(cwd),target=join(root.path,output);
         const reservedPath=process.platform==='win32' || process.platform==='darwin'?target.toLowerCase():target;
         if(active.outputs.has(reservedPath))throw new EditRefusal('Another command reserved this image output.');
@@ -404,7 +409,7 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           submitted=true;
           return fetchImpl(url,init);
         },{body,timeoutMs:requestTimeoutMs,signal});
-        current();
+        deliverable();
         const bytes=decodeResult(payload,format);
         checkFiles(root,target);
         checkStage();
@@ -414,7 +419,7 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           temp={path,stat:await file.stat(stats)};
           await file.writeFile(bytes);
         } finally {await file.close();}
-        current();
+        deliverable();
         checkFiles(root,target);
         checkStage();
         if(!entryExists(temp))throw new EditRefusal('The image staging file changed.');

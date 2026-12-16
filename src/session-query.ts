@@ -78,7 +78,7 @@ export async function scopedSpend(config:Config,key:string,args:string,sessionId
       const query=new URLSearchParams({clientSessionId:currentTag(sessionId),limit:'1'});
       const current=await fetchSessions(config,key,fetchImpl,undefined,query.toString(),budget,envKey,'filter');
       projectName=current.sessions[0]?.projectName;
-      if(!projectName||current.incomplete||current.sessions.length!==1||(current.total!==undefined&&current.total!==1))
+      if(!projectName||current.incomplete||current.sessions.length!==1||current.total!==1||(current.offset??0)!==0)
         throw new Error('Cannot resolve a unique project for the current session. Use /omniroute-spend project <name>.');
     }
     const query=new URLSearchParams({limit:'100',sort:'firstSeen',order:'asc'});

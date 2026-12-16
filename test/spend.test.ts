@@ -72,6 +72,21 @@ test('status codes become actionable messages and invalid shapes are rejected',a
   assert.throws(()=>mapSpend({},'7d'),/invalid shape/);
   await assert.rejects(fetchSpend(config,'secret','7d',(async()=>Response.json({})) as typeof fetch),/invalid shape/);
 });
+type FixtureFetch=(...args:Parameters<typeof fetch>)=>ReturnType<typeof fetch>;
+const fixtureFetch=(request:FixtureFetch)=>request as typeof fetch;
+test('[AUD-004] key spend rejects HTTP 200 failure envelopes, not valid zero totals',async()=>{
+  for(const failure of [{allowed:false},{error:'opaque-gateway-text'}]){
+    await assert.rejects(fetchSpend(config,'secret','7d',fixtureFetch(async()=>Response.json(payload(failure)))),error=>{
+      assert.ok(error instanceof Error);
+      assert.match(error.message,/refus|denied|fail|invalid/i);
+      assert.doesNotMatch(error.message,/opaque-gateway-text/);
+      return true;
+    });
+  }
+  const zero=await fetchSpend(config,'secret','7d',fixtureFetch(async()=>Response.json({range:'7d',summary:{requests:0,costUsd:0},byModel:[],byProvider:[]})));
+  assert.deepEqual([zero.summary.requests,zero.summary.costUsd],[0,0]);
+});
+
 test('an invalid range is rejected before any request',async()=>{
   let calls=0;
   await assert.rejects(fetchSpend(config,'secret','2d' as never,(async()=>{calls++;return Response.json(payload());}) as typeof fetch),/Invalid spend range/);
@@ -134,10 +149,45 @@ test('explicit project can be queried without a session; missing counts and cost
   assert.equal(report.summary.requests,2);assert.equal(report.summary.costUsd,undefined);assert.equal(report.summary.unpricedCount,undefined);
   assert.equal(report.summary.totalTokens,undefined);assert.equal(report.incomplete,true);
 });
+for(const args of ['project','project R&D + C#']){
+  test(`[AUD-004] spend rejects mixed HTTP 200 failure on ${args==='project'?'project attribution':'a project continuation'}`,async()=>{
+    for(const failure of [{allowed:false},{error:{message:'opaque-gateway-text'}}]){
+      const requests:URLSearchParams[]=[];
+      await assert.rejects(scopedSpend(config,'secret',args,sessionId,fixtureFetch(async input=>{
+        const params=new URL(String(input)).searchParams;requests.push(params);
+        const lookup=params.has('clientSessionId'),offset=Number(params.get('offset'));
+        return Response.json({sessions:[{...row,id:`as_${offset}`}],total:lookup?1:3,limit:1,offset,...(lookup||offset>0?failure:{})});
+      })),error=>{
+        assert.ok(error instanceof Error);
+        assert.match(error.message,/refus|denied|fail|invalid/i);
+        assert.doesNotMatch(error.message,/opaque-gateway-text/);
+        return true;
+      });
+      assert.deepEqual(requests.map(params=>[params.get('clientSessionId'),params.get('project'),params.get('offset')]),
+        args==='project'?[[clientSessionId,null,null]]:[[null,'R&D + C#','0'],[null,'R&D + C#','1']]);
+    }
+  });
+}
+
+for(const [description,fields,record] of [
+  ['missing total',{total:undefined},row],['zero total',{total:0},row],['multiple totals',{total:2},row],
+  ['nonzero first offset',{offset:1},row],['missing project name',{}, {...row,projectName:undefined}],
+  ['invalid project name',{}, {...row,projectName:'/private'}],
+  ['missing tag',{}, {...row,clientSessionId:undefined}],['wrong tag',{}, {...row,clientSessionId:'wrong'}],
+] as const){
+  test(`[AUD-005] implicit project spend stops at the lookup with ${description}`,async()=>{
+    const requests:URLSearchParams[]=[];
+    await assert.rejects(scopedSpend(config,'secret','project',sessionId,fixtureFetch(async input=>{
+      requests.push(new URL(String(input)).searchParams);
+      return Response.json({sessions:[record],total:1,offset:0,limit:1,...fields});
+    })),error=>/session|project|filter/i.test(String(error))&&!/private/.test(String(error)));
+    assert.deepEqual(requests.map(params=>[params.get('clientSessionId'),params.get('project')]),[[clientSessionId,null]]);
+  });
+}
+
 test('ignored filters, absent attribution, and missing endpoints never broaden spend scope',async()=>{
   for(const [args,rows] of [
     ['session',[{...row,clientSessionId:'wrong'}]],['session',[]],['project demo',[row]],['project demo',[]],
-    ['project',[{...row,projectName:undefined}]],['project',[{...row,projectName:'/private'}]],['project',[{...row,clientSessionId:undefined}]],
   ] as const){
     let calls=0;
     await assert.rejects(scopedSpend(config,'secret',args,sessionId,(async()=>{calls++;return Response.json({sessions:rows,total:rows.length});}) as typeof fetch),
