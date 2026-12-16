@@ -1,0 +1,442 @@
+/// <reference lib="es2024.promise" />
+import {randomUUID} from 'node:crypto';
+import {accessSync,constants,linkSync,lstatSync,mkdtempSync,realpathSync,rmdirSync,unlinkSync,type BigIntStats} from 'node:fs';
+import {open} from 'node:fs/promises';
+import {homedir} from 'node:os';
+import {dirname,join,resolve} from 'node:path';
+import {crc32} from 'node:zlib';
+import type {Model} from '@oh-my-pi/pi-ai';
+import type {ExtensionAPI,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
+import {PROVIDER,type Config} from './catalog.ts';
+import {asRecord,GatewayError,requestGateway} from './gateway.ts';
+import {containsCredential,validCredential} from './redaction.ts';
+import type {Registration} from './registration.ts';
+import {sharedOwners} from './registration-owners.ts';
+import {providerDisabled} from './registry-guard.ts';
+
+// Exact catalog IDs emitted for the built-in OpenAI edit route. Bare names
+// can resolve to combos or other providers, even when a GPT Image alias exists.
+const models:Readonly<Record<string,true>>={
+  'openai/gpt-image-2':true,'openai/gpt-image-1.5':true,'openai/gpt-image-1-mini':true,
+  'openai/gpt-image-2.6-flare':true,'openai/gpt-image-2.6-sunburst':true,
+};
+const mib=1024*1024;
+const requestTimeoutMs=5*60_000;
+const usage='Usage: /omniroute-image-edit <openai/gpt-image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
+const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each); a PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
+const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
+class EditRefusal extends Error {}
+type Format='png'|'jpeg'|'webp';
+type Command={id:string;output:string;paths:string[];mask?:string;prompt:string;format:Format;options:Record<string,string|number>};
+const extensions:Readonly<Record<string,Format>>={png:'png',jpg:'jpeg',jpeg:'jpeg',webp:'webp'};
+const choices:Readonly<Record<string,readonly string[]>>={quality:['auto','low','medium','high'],background:['auto','opaque','transparent'],'input-fidelity':['low','high']};
+const portable=/^[A-Za-z0-9_ -][A-Za-z0-9_. -]*$/;
+const reserved=/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]) *(?:\.|$)/i;
+const pngMagic=Buffer.from([137,80,78,71,13,10,26,10]);
+const pngDepths:Readonly<Record<number,readonly number[]>>={0:[1,2,4,8,16],2:[8,16],3:[1,2,4,8],4:[8,16],6:[8,16]};
+
+function pathFormat(path:string,output=false):Format|undefined {
+  if(path.length>512)return;
+  const parts=path.split('/');
+  if(output && parts.length!==1 || parts.some(part=>part.length>255 || !portable.test(part) || part.trim()!==part || part.endsWith('.') || reserved.test(part)))return;
+  const suffix=parts.at(-1)!.match(/\.(png|jpe?g|webp)$/i)?.[1];
+  if(suffix)return extensions[suffix.toLowerCase()];
+}
+
+function validSize(size:string,advanced:boolean):boolean {
+  if(['auto','1024x1024','1024x1536','1536x1024'].includes(size))return true;
+  const match=advanced && /^([1-9]\d{0,3})x([1-9]\d{0,3})$/.exec(size);
+  if(!match)return false;
+  const [width,height]=[Number(match[1]),Number(match[2])];
+  const edge=Math.max(width,height),short=Math.min(width,height);
+  return edge<=3840 && edge<=short*3 && width%16===0 && height%16===0 && width*height>=655_360 && width*height<=8_294_400;
+}
+
+function parseCommand(args:string):Command|undefined {
+  if(args.length>16_384)return;
+  const words:string[]=[];
+  const lexer=/\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"']+))(?=\s|$)/y;
+  let prompt='';
+  for(let token;(token=lexer.exec(args));){
+    if(token[3]==='--'){
+      prompt=args.slice(lexer.lastIndex).trim();
+      break;
+    }
+    words.push(token[1]??token[2]??token[3]);
+  }
+  const [id,output]=words;
+  if(!id || !output || !prompt || !Object.hasOwn(models,id))return;
+  const format=pathFormat(output,true);
+  if(!format)return;
+  const paths:string[]=[],options:Command['options']={};
+  const seen=new Set<string>();
+  let mask:string|undefined;
+  for(let i=2;i<words.length;i+=2){
+    const flag=words[i],value=words[i+1];
+    if(!value || !flag.startsWith('--') || flag!=='--image' && seen.has(flag))return;
+    seen.add(flag);
+    switch(flag){
+      case '--image':if(paths.length>=16 || !pathFormat(value))return; paths.push(value);break;
+      case '--mask':if(pathFormat(value)!=='png')return; mask=value;break;
+      case '--format':if(value!==format)return;break;
+      case '--compression':if(format==='png' || !/^(?:100|[1-9]?\d)$/.test(value))return; options.output_compression=Number(value);break;
+      case '--size':if(!validSize(value,id.startsWith('openai/gpt-image-2')))return; options.size=value;break;
+      case '--background':if(value==='transparent' && format==='jpeg')return;
+        // falls through: enum validation is shared with the other text flags
+      case '--quality':
+      case '--input-fidelity': {
+        const name=flag.slice(2);
+        if(!choices[name].includes(value) || name==='input-fidelity' && (
+          id.startsWith('openai/gpt-image-2') || value==='high' && id.endsWith('-mini')))return;
+        options[name.replace('-','_')]=value;
+        break;
+      }
+      default:return;
+    }
+  }
+  if(paths.length)return {id,output,paths,mask,prompt,format,options};
+}
+
+interface Dimensions {width:number;height:number;alpha?:boolean}
+function pngDimensions(bytes:Buffer):Dimensions|undefined {
+  if(bytes.length<45 || !bytes.subarray(0,8).equals(pngMagic) || bytes.readUInt32BE(8)!==13 || bytes.toString('ascii',12,16)!=='IHDR')return;
+  const width=bytes.readUInt32BE(16),height=bytes.readUInt32BE(20);
+  if(!pngDepths[bytes[25]]?.includes(bytes[24]) || bytes[26] || bytes[27] || bytes[28]>1)return;
+  let data=false,afterData=false,palette=false;
+  for(let i=8,chunks=0;i+12<=bytes.length && chunks<8192;chunks++){
+    const size=bytes.readUInt32BE(i),end=i+8+size;
+    if(end+4>bytes.length || crc32(bytes.subarray(i+4,end))!==bytes.readUInt32BE(end))return;
+    const kind=bytes.toString('latin1',i+4,i+8);
+    switch(kind){
+      case 'IHDR':if(i!==8)return;break;
+      case 'PLTE':if(data || palette || !size || size>768 || size%3)return;palette=true;break;
+      case 'IDAT':if(afterData || bytes[25]===3 && !palette)return;data ||= size>0;break;
+      case 'IEND':return data && size===0 && end+4===bytes.length?{width,height,alpha:bytes[25]===4 || bytes[25]===6}:undefined;
+      default:if(!/^[a-z][A-Za-z][A-Z][A-Za-z]$/.test(kind) || kind==='acTL' || kind==='fcTL' || kind==='fdAT')return;
+    }
+    if(data && kind!=='IDAT')afterData=true;
+    i=end+4;
+  }
+}
+
+function jpegDimensions(bytes:Buffer):Dimensions|undefined {
+  if(bytes.length<16 || bytes.readUInt16BE(0)!==0xffd8)return;
+  let result:Dimensions|undefined,scanned=false;
+  for(let i=2;i<bytes.length;){
+    if(bytes[i++]!==0xff)return;
+    while(bytes[i]===0xff)i++;
+    const kind=bytes[i++];
+    if(kind===0xd9)return scanned && i===bytes.length?result:undefined;
+    if(i+2>bytes.length)return;
+    const size=bytes.readUInt16BE(i);
+    if(size<2 || i+size>bytes.length)return;
+    if(kind>=0xc0 && kind<=0xcf && kind!==0xc4 && kind!==0xc8 && kind!==0xcc){
+      if(size<11 || result)return;
+      result={width:bytes.readUInt16BE(i+5),height:bytes.readUInt16BE(i+3)};
+    }
+    i+=size;
+    if(kind===0xda){
+      if(!result || size<8)return;
+      const start=i;
+      for(;i+1<bytes.length;i++){
+        if(bytes[i]!==0xff)continue;
+        const next=bytes[i+1];
+        if(next===0 || next>=0xd0 && next<=0xd7){i++;continue;}
+        break;
+      }
+      if(i===start)return;
+      scanned=true;
+    }
+  }
+}
+
+function webpDimensions(bytes:Buffer):Dimensions|undefined {
+  if(bytes.length<26 || bytes.toString('latin1',0,4)!=='RIFF' || bytes.toString('latin1',8,12)!=='WEBP' || bytes.readUInt32LE(4)!==bytes.length-8)return;
+  let result:Dimensions|undefined,canvas:Dimensions|undefined,i=12;
+  while(i+8<=bytes.length){
+    const kind=bytes.toString('latin1',i,i+4),size=bytes.readUInt32LE(i+4),data=i+8,next=data+size+(size%2);
+    if(next>bytes.length || size%2 && bytes[next-1]!==0 || kind==='ANIM' || kind==='ANMF')return;
+    if(kind==='VP8X'){
+      if(i!==12 || size!==10 || bytes[data]&2)return;
+      canvas={width:1+bytes.readUIntLE(data+4,3),height:1+bytes.readUIntLE(data+7,3)};
+    }else if(kind==='VP8 '){
+      if(result || size<11 || bytes[data]&1 || bytes.readUIntBE(data+3,3)!==0x9d012a)return;
+      result={width:bytes.readUInt16LE(data+6)&0x3fff,height:bytes.readUInt16LE(data+8)&0x3fff};
+    }else if(kind==='VP8L'){
+      if(result || size<6 || bytes[data]!==0x2f)return;
+      const info=bytes.readUInt32LE(data+1);
+      if(info>>>29)return;
+      result={width:1+(info&0x3fff),height:1+((info>>>14)&0x3fff)};
+    }
+    i=next;
+  }
+  if(i===bytes.length && result && (!canvas || result.width===canvas.width && result.height===canvas.height))return result;
+}
+
+// Check bounded container structure without decoding attacker-controlled pixels.
+function imageDimensions(bytes:Buffer,format:Format):Dimensions|undefined {
+  const info=format==='png'?pngDimensions(bytes):format==='jpeg'?jpegDimensions(bytes):webpDimensions(bytes);
+  if(info && info.width>0 && info.height>0 && info.width*info.height<=16_777_216)return info;
+}
+
+function decodeResult(payload:unknown,format:Format):Buffer {
+  const data=asRecord(payload)?.data;
+  const item=Array.isArray(data) && data.length===1?asRecord(data[0]):undefined;
+  const encoded=item?.b64_json;
+  const invalid='The gateway did not return exactly one valid inline image in the requested format.';
+  if(!item || Object.hasOwn(item,'url') || typeof encoded!=='string' || !encoded.length || encoded.length%4 || encoded.length>4*Math.ceil(32*mib/3))throw new EditRefusal(invalid);
+  const pad=encoded.endsWith('==')?2:encoded.endsWith('=')?1:0;
+  const end=encoded.length-pad,invalidChar=/[^A-Za-z0-9+/]/.exec(encoded);
+  if(encoded.length/4*3-pad>32*mib || invalidChar && invalidChar.index!==end ||
+    pad===2 && !'AQgw'.includes(encoded[end-1]) || pad===1 && !'AEIMQUYcgkosw048'.includes(encoded[end-1]))throw new EditRefusal(invalid);
+  const bytes=Buffer.from(encoded,'base64');
+  if(!imageDimensions(bytes,format))throw new EditRefusal(invalid);
+  return bytes;
+}
+
+const stats={bigint:true} as const;
+interface Entry {path:string;stat:BigIntStats}
+interface Workspace extends Entry {parents:Entry[]}
+const uid=process.geteuid?.();
+function sameEntry(a:BigIntStats,b:BigIntStats|undefined):boolean {
+  return !!b && a.dev===b.dev && a.ino===b.ino && a.mode===b.mode;
+}
+function sameInput(a:BigIntStats,b:BigIntStats|undefined):boolean {
+  return !!b && sameEntry(a,b) && b.nlink===1n && a.size===b.size &&
+    (a.mtimeNs??a.mtimeMs)===(b.mtimeNs??b.mtimeMs) && (a.ctimeNs??a.ctimeMs)===(b.ctimeNs??b.ctimeMs);
+}
+function entryExists({path,stat}:Entry):boolean {return sameEntry(stat,lstatSync(path,{bigint:true,throwIfNoEntry:false}));}
+
+// Reject writable ancestors that could let someone replace a child with a
+// symlink between checks. A sticky directory protects an owned child, not
+// arbitrary names within it, so the workspace and nested input dirs are stricter.
+function trustedDirectory(path:string,allowSticky:boolean):Entry {
+  const stat=lstatSync(path,stats);
+  if(!stat.isDirectory() || process.platform!=='win32' && (uid===undefined || stat.uid!==BigInt(uid) && stat.uid!==0n ||
+    (stat.mode&0o022n)!==0n && !(allowSticky && (stat.mode&0o1000n)!==0n)))throw new EditRefusal('Use a trusted working directory and ordinary local image files.');
+  return {path,stat};
+}
+function workspace(cwd:string):Workspace {
+  const path=realpathSync(cwd);
+  if(resolve(cwd)!==path)throw new EditRefusal('Open the canonical working directory, not a symlink.');
+  const parents:Entry[]=[];
+  for(let parent=dirname(path),previous=path;parent!==previous;previous=parent,parent=dirname(parent))parents.push(trustedDirectory(parent,true));
+  return {...trustedDirectory(path,false),parents};
+}
+function unchanged(root:Workspace):boolean {return root.parents.every(entryExists) && entryExists(root);}
+
+interface LocalImage {reference:{image_url:string};entry:Entry;parents:Entry[];info:Dimensions}
+async function readImage(root:Workspace,name:string,limit:number):Promise<LocalImage> {
+  const format=pathFormat(name)!;
+  const parts=name.split('/'),parents:Entry[]=[];
+  let directory=root.path;
+  for(const part of parts.slice(0,-1)){
+    directory=join(directory,part);
+    parents.push(trustedDirectory(directory,false));
+  }
+  const path=join(directory,parts.at(-1)!);
+  const stat=lstatSync(path,stats);
+  if(!stat.isFile() || stat.nlink!==1n || stat.size<=0n || stat.size>BigInt(limit) || realpathSync(path)!==path ||
+    process.platform!=='win32' && (uid===undefined || stat.uid!==BigInt(uid) && stat.uid!==0n || (stat.mode&0o022n)!==0n)){
+    throw new EditRefusal('An input must be a regular local image within the size limits (no symlinks or hard links).');
+  }
+  const file=await open(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+  let bytes:Buffer;
+  try {
+    if(!sameInput(stat,await file.stat(stats)) || !unchanged(root) || !parents.every(entryExists))throw new EditRefusal('An input changed before it could be read.');
+    bytes=Buffer.allocUnsafe(Number(stat.size));
+    let read=0;
+    while(read<bytes.length){
+      const {bytesRead}=await file.read(bytes,read,bytes.length-read,read);
+      if(!bytesRead)break;
+      read+=bytesRead;
+    }
+    if(read!==bytes.length || !sameInput(stat,await file.stat(stats)))throw new EditRefusal('An input changed while being read.');
+  } finally {await file.close();}
+  const info=imageDimensions(bytes,format);
+  if(!info)throw new EditRefusal('Use valid still PNG, JPEG or WebP images of at most 16 megapixels, with matching file extensions.');
+  return {reference:{image_url:`data:image/${format};base64,${bytes.toString('base64')}`},entry:{path,stat},parents,info};
+}
+
+function checkFiles(root:Workspace,target:string,images?:LocalImage[]):void {
+  if(!unchanged(root))throw new EditRefusal('The working directory changed.');
+  if(lstatSync(target,{throwIfNoEntry:false}))throw new EditRefusal('The image output already exists; choose a new filename.');
+  for(const {entry,parents} of images??[]){
+    if(!parents.every(entryExists) || !sameInput(entry.stat,lstatSync(entry.path,{bigint:true,throwIfNoEntry:false})))throw new EditRefusal('An input changed after it was read.');
+  }
+}
+
+// Windows mode bits cannot establish workspace ACL ownership. Keep generated
+// bytes and probe cleanup in profile staging on the same volume. The exclusive
+// final link still validates destination ACLs and refuses an occupied path.
+function stagingWorkspace(root:Workspace):Workspace {
+  if(process.platform!=='win32')return root;
+  const profile=workspace(realpathSync(homedir()));
+  if(profile.stat.dev!==root.stat.dev)throw new EditRefusal('Safe image output on Windows requires a working directory on the profile volume.');
+  return profile;
+}
+
+async function preflight(root:Workspace,staging:Workspace,stage:Entry):Promise<void> {
+  accessSync(root.path,constants.W_OK|constants.X_OK);
+  const source=join(stage.path,'probe');
+  const target=process.platform==='win32'?join(stage.path,'probe-link'):join(root.path,`.omniroute-${randomUUID()}`);
+  const file=await open(source,'wx',0o600);
+  let stat:BigIntStats|undefined;
+  try {
+    stat=await file.stat(stats);
+    if(!unchanged(root) || !unchanged(staging) || !entryExists(stage) || !entryExists({path:source,stat}))throw new EditRefusal('Could not verify safe image output in the working directory.');
+    linkSync(source,target);
+    if(!entryExists({path:target,stat}))throw new EditRefusal('Could not verify safe image output in the working directory.');
+    unlinkSync(target);
+  } finally {
+    await file.close();
+    if(stat && unchanged(staging) && entryExists(stage) && entryExists({path:source,stat}))unlinkSync(source);
+  }
+}
+
+async function editCredential(registry:ModelRegistry,row:Model,session:string|undefined,timeoutMs:number,signal:AbortSignal):Promise<string|undefined> {
+  const deadline=AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]);
+  if(deadline.aborted)return;
+  const {promise:interrupted,resolve}=Promise.withResolvers<undefined>();
+  const abort=()=>resolve(undefined);
+  deadline.addEventListener('abort',abort,{once:true});
+  try {
+    const key=await Promise.race([registry.getApiKey(row,session,{signal:deadline}),interrupted]);
+    if(!deadline.aborted)return validCredential(key);
+  } finally {deadline.removeEventListener('abort',abort);}
+}
+
+export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,provider:Registration):void {
+  let running:AbortController|undefined;
+  const invalidate=()=>{running?.abort();};
+  pi.on('session_before_shutdown',invalidate);
+  pi.on('session_shutdown',invalidate);
+  pi.on('session_clear',invalidate);
+  pi.on('session_before_switch',invalidate);
+  pi.on('session_before_branch',invalidate);
+  pi.on('session_before_tree',invalidate);
+  pi.registerCommand('omniroute-image-edit',{description:'Edit local images with a live OpenAI GPT Image model (TUI only; --help for options)',
+    handler:async(args,ctx)=>{
+      if(typeof ctx.ui?.notify!=='function')return;
+      if(!args.trim() || args.trim()==='--help' || args.trim()==='help')return ctx.ui.notify(help,'info');
+      if(ctx.mode!=='tui' || ctx.hasUI!==true || typeof ctx.ui.confirm!=='function')return ctx.ui.notify('Image editing requires interactive confirmation in the TUI. No request sent.','warning');
+      const command=parseCommand(args);
+      if(!command)return ctx.ui.notify(`Invalid image edit arguments. No request sent.\n${help}`,'warning');
+      const registry=ctx.modelRegistry;
+      if(running || active.registries.has(registry))return ctx.ui.notify('An image edit is already in progress. No request sent.','warning');
+      const controller=new AbortController(),{signal}=controller;
+      running=controller;
+      active.registries.add(registry);
+      let outputReservation:string|undefined,staging:Workspace|undefined,stage:Entry|undefined,temp:Entry|undefined,submitted=false,saved=false;
+      try {
+        const {id,output,paths,mask,prompt,format,options}=command;
+        const cwd=ctx.cwd,session=ctx.sessionManager.getSessionId(),wire=provider.wireSessionId(ctx),binding=provider.inspection.binding;
+        const baseUrl=config.baseUrl;
+        const liveRow=()=>{
+          if(signal.aborted || !session || !binding || ctx.mode!=='tui' || ctx.hasUI!==true || config.baseUrl!==baseUrl || ctx.modelRegistry!==registry ||
+            ctx.cwd!==cwd || ctx.sessionManager.getCwd()!==cwd || ctx.sessionManager.getSessionId()!==session ||
+            provider.inspection.binding!==binding || provider.wireSessionId(ctx)!==wire || !provider.ownsSource(ctx) || providerDisabled(registry,PROVIDER))return;
+          const state=provider.state;
+          const metadata=state.catalog.metadata.get(id);
+          if(state.lastSuccess===undefined || state.lastGood || state.lastError || metadata?.kind!=='image' || metadata.raw.owned_by!=='openai' || metadata.raw.custom===true)return;
+          const discovery=registry.getProviderDiscoveryState?.(PROVIDER);
+          if(discovery && (discovery.status!=='ok' || discovery.stale || discovery.error))return;
+          const row=registry.find(PROVIDER,id);
+          if(row?.id===id && row.provider===PROVIDER && row.kind==='image' && row.api==='openai-images' && row.baseUrl===baseUrl)return row;
+        };
+        const row=liveRow();
+        const stale='The live OmniRoute model, session, working directory or authorization changed. Check /omniroute-refresh and use an exact OpenAI image model ID.';
+        if(!row)throw new EditRefusal(stale);
+        const current=()=>{if(liveRow()!==row)throw new EditRefusal(stale);};
+        const root=workspace(cwd),target=join(root.path,output);
+        const reservedPath=process.platform==='win32' || process.platform==='darwin'?target.toLowerCase():target;
+        if(active.outputs.has(reservedPath))throw new EditRefusal('Another command reserved this image output.');
+        outputReservation=reservedPath;
+        active.outputs.add(reservedPath);
+        const inputs:LocalImage[]=[];
+        checkFiles(root,target);
+        let remaining=32*mib;
+        for(const name of paths){
+          const input=await readImage(root,name,Math.min(20*mib,remaining));
+          current();
+          remaining-=Number(input.entry.stat.size);
+          inputs.push(input);
+        }
+        const maskInput=mask?await readImage(root,mask,Math.min(4*mib,remaining)):undefined;
+        if(maskInput){
+          if(pathFormat(paths[0])!=='png' || !maskInput.info.alpha || maskInput.info.width!==inputs[0].info.width || maskInput.info.height!==inputs[0].info.height){
+            throw new EditRefusal('Use a PNG mask with an alpha channel and the same dimensions as the first PNG reference.');
+          }
+        }
+        current();
+        const checked=maskInput?[...inputs,maskInput]:inputs;
+        checkFiles(root,target,checked);
+        const stagingRoot=staging=stagingWorkspace(root);
+        const workStage=stage=trustedDirectory(mkdtempSync(join(stagingRoot.path,'.omniroute-image-edit-')),false);
+        const checkStage=()=>{
+          if(!unchanged(stagingRoot) || !entryExists(workStage))throw new EditRefusal('The image staging directory changed.');
+        };
+        await preflight(root,stagingRoot,workStage);
+        current();
+        const key=await editCredential(registry,row,wire,config.timeoutMs,signal);
+        current();
+        if(!key)throw new EditRefusal('Could not resolve a live OmniRoute API key for this image model.');
+        if([id,prompt,output,...paths,...(mask?[mask]:[])].some(value=>containsCredential(value,[key])))throw new EditRefusal('Remove the API credential from the command arguments.');
+        checkFiles(root,target,checked);
+        const detail=['The gateway and its provider receive the references, mask and prompt; the gateway may log the prompt.',`Model: ${id}`,'Upload local references:',...paths.map(name=>`  ${name}`),
+          `Mask: ${mask??'(none)'}`,`Save to: ${output} (current working directory)`,'You may be charged even if no image is saved.'].join('\n');
+        // The native inline card has room for multiline details; older hosts
+        // can ignore the presentation hint without changing the action.
+        const dialog={initialIndex:1,inline:true,signal};
+        if(await ctx.ui.confirm('Upload images for a potentially billable edit?',detail,dialog)!==true)return;
+        current();
+        const confirmed=await editCredential(registry,row,wire,config.timeoutMs,signal);
+        current();
+        if(confirmed!==key)throw new EditRefusal('The live OmniRoute API key changed after confirmation.');
+        const body={model:id,prompt,n:1,images:inputs.map(input=>input.reference),...(maskInput?{mask:maskInput.reference.image_url}:{}),output_format:format,...options};
+        const {payload}=await requestGateway(config,'imageEdit',key,(url,init)=>{
+          current();
+          checkFiles(root,target,checked);
+          checkStage();
+          submitted=true;
+          return fetchImpl(url,init);
+        },{body,timeoutMs:requestTimeoutMs,signal});
+        current();
+        const bytes=decodeResult(payload,format);
+        checkFiles(root,target);
+        checkStage();
+        const path=join(workStage.path,'output');
+        const file=await open(path,'wx',0o600);
+        try {
+          temp={path,stat:await file.stat(stats)};
+          await file.writeFile(bytes);
+        } finally {await file.close();}
+        current();
+        checkFiles(root,target);
+        checkStage();
+        if(!entryExists(temp))throw new EditRefusal('The image staging file changed.');
+        linkSync(path,target); // no yield after revalidation; never overwrite, including dangling symlinks
+        saved=true;
+        ctx.ui.notify(`Image saved to ${output}.`,'info');
+      } catch(error){
+        if(saved)throw new Error('Image saved, but the receipt could not be displayed. Do not resubmit.');
+        const message=error instanceof EditRefusal?error.message:submitted?
+          error instanceof GatewayError && error.status!==undefined?`OmniRoute rejected the image edit (HTTP ${error.status}).`:
+          error instanceof GatewayError && error.code==='timeout'?'Timed out waiting for the image edit.':'Could not complete or save the image edit.':
+          'Could not verify image inputs, destination or authorization.';
+        const notice=submitted?`${message} You may have been charged. Do not resubmit; check with the gateway operator.`:`${message} No request sent.`;
+        try {ctx.ui.notify(notice,submitted?'error':'warning');} catch {throw new Error(notice);}
+      } finally {
+        if(outputReservation)active.outputs.delete(outputReservation);
+        active.registries.delete(registry);
+        running=undefined;
+        try {
+          if(staging && stage && unchanged(staging) && entryExists(stage)){
+            if(temp && entryExists(temp))unlinkSync(temp.path);
+            rmdirSync(stage.path);
+          }
+        } catch {try {ctx.ui.notify('Could not remove private image staging files.','warning');} catch { /* Preserve the request outcome. */ }}
+      }
+    },
+  });
+}

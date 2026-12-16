@@ -1,0 +1,257 @@
+import test,{type TestContext} from 'node:test';
+import assert from 'node:assert/strict';
+import {linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,symlinkSync,truncateSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
+import {readConfig} from '../src/catalog.ts';
+import {registerImageEdit} from '../src/image-edit.ts';
+import type {Registration} from '../src/registration.ts';
+
+const root='http://127.0.0.1:7890/proxy';
+const key='fixture-live-image-key';
+const model='openai/gpt-image-1.5';
+const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGM4EZDHAAAE8QGHteX2zwAAAABJRU5ErkJggg==';
+const webp='UklGRjYAAABXRUJQVlA4ICoAAABwAQCdASoBAAEAAUAmJaACdAFAAAD+3FFB8XL/+oM//1Bn/+oM/TwAAAA=';
+const jpeg='/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==';
+const wrongMask='iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGM8EZDHwMDAwAAACxYBiPJF1uoAAAAASUVORK5CYII=';
+const available={id:model,provider:'omniroute',kind:'image',api:'openai-images',baseUrl:`${root}/v1`};
+const prompt='keep the fixture color, then crop';
+const command=`${model} result.png --image input.png -- ${prompt}`;
+const result=()=>Response.json({data:[{b64_json:png}]});
+
+function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Response>=result) {
+  const cwd=mkdtempSync(join(realpathSync(tmpdir()),'omp-image-edit-'));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  const file=(name:string)=>join(cwd,name);
+  const put=(name:string,bytes=png)=>writeFileSync(file(name),Buffer.from(bytes,'base64'));
+  put('input.png');
+  type Command=Parameters<ExtensionAPI['registerCommand']>[1];
+  const commands=new Map<string,Command>();
+  const events=new Map<string,()=>void>();
+  const pi={registerCommand:(name:string,value:Command)=>commands.set(name,value),on:(name:string,fn:()=>void)=>events.set(name,fn)};
+  const marks:string[]=[];
+  const settings={row:{...available},session:'fixture-session',wire:'fixture-wire',binding:Symbol() as symbol|undefined,
+    owns:true,disabled:false,stale:false,catalogOwner:'openai',cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
+  const confirms:{title:string;detail:string;initial?:number}[]=[];
+  const notices:string[]=[];
+  const calls:{url:string;method?:string;redirect?:string;key:string|null;body:unknown}[]=[];
+  const ctx={mode:'tui',hasUI:true,cwd,modelRegistry:{
+    find:(provider:string,id:string)=>provider==='omniroute' && id===settings.row.id && !settings.disabled?settings.row:undefined,
+    getProviderDiscoveryState:()=>({provider:'omniroute',optional:false,status:'ok',stale:settings.stale,models:[settings.row.id]}),
+    getApiKey:(row:typeof available,id:string)=>{
+      assert.equal(row,settings.row);assert.equal(id,settings.wire);
+      marks.push('key');return settings.key();
+    },
+  },sessionManager:{getCwd:()=>settings.cwd,getSessionId:()=>settings.session},ui:{
+    notify:(message:string)=>notices.push(message),confirm:(title:string,detail:string,options?:{initialIndex?:number})=>{
+      marks.push('confirm');confirms.push({title,detail,initial:options?.initialIndex});return settings.confirm();
+    },
+  }} as unknown as ExtensionCommandContext;
+  const config=readConfig({OMNIROUTE_BASE_URL:root});
+  const provider={ownsSource:(context:ExtensionCommandContext)=>settings.owns && context.modelRegistry===ctx.modelRegistry,
+    get inspection(){return {binding:settings.binding};},wireSessionId:()=>settings.wire,
+    get state(){return {lastSuccess:1,catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])}};},
+  } as unknown as Registration;
+  registerImageEdit(pi as unknown as ExtensionAPI,config,async(input,init)=>{
+    const headers=new Headers(init?.headers);
+    marks.push('post');calls.push({url:String(input),method:init?.method,redirect:init?.redirect,key:headers.get('authorization'),body:JSON.parse(String(init?.body))});
+    return serve(init);
+  },provider);
+  const run=(args=command)=>commands.get('omniroute-image-edit')!.handler(args,ctx);
+  return {cwd,file,put,notices,ctx,calls,run,settings,confirms,marks,events,files:()=>readdirSync(cwd).sort()};
+}
+
+test('submits exact model, ordered inline references, PNG mask and edit options only after explicit consent and fresh auth',async t=>{
+  const h=harness(t,()=>Response.json({data:[{b64_json:webp}]}));
+  mkdirSync(h.file('refs'));
+  h.put('refs/second image.webp',webp);
+  h.put('third.jpg',jpeg);
+  h.put('mask.png');
+  await h.run(`${model} final.webp --image input.png --image "refs/second image.webp" --image third.jpg --mask mask.png --format webp --compression 0 --quality high --background transparent --size 1536x1024 --input-fidelity high -- ${prompt}`);
+  assert.deepEqual(h.marks,['key','confirm','key','post']);
+  assert.deepEqual(h.calls,[{url:`${root}/v1/images/edits`,method:'POST',redirect:'error',key:`Bearer ${key}`,body:{
+    model,prompt,n:1,images:[{image_url:`data:image/png;base64,${png}`},{image_url:`data:image/webp;base64,${webp}`},{image_url:`data:image/jpeg;base64,${jpeg}`}],
+    mask:`data:image/png;base64,${png}`,output_format:'webp',output_compression:0,quality:'high',background:'transparent',size:'1536x1024',input_fidelity:'high',
+  }}]);
+  assert.match(h.confirms[0].detail,/openai\/gpt-image-1\.5[\s\S]*input\.png[\s\S]*refs\/second image\.webp[\s\S]*mask\.png[\s\S]*final\.webp[\s\S]*charg/i);
+  assert.equal(h.confirms[0].initial,1);
+  assert.equal(readFileSync(h.file('final.webp')).toString('base64'),webp);
+  assert.deepEqual(h.files(),['final.webp','input.png','mask.png','refs','third.jpg']);
+});
+
+test('allows 16 references in their original order and supports a GPT Image 2 custom resolution',async t=>{
+  const h=harness(t);
+  const id='openai/gpt-image-2';
+  h.settings.row.id=id;
+  await h.run(`${id} result.png --image input.png --input-fidelity high -- ${prompt}`);
+  assert.deepEqual(h.confirms,[]);
+  const args=Array.from({length:16},(_,i)=>{
+    const name=`ref-${i}.png`;
+    h.put(name,i===15?wrongMask:png);
+    return `--image ${name}`;
+  }).join(' ');
+  await h.run(`${id} result.png ${args} --size 1536x864 -- ${prompt}`);
+  assert.equal(h.calls.length,1);
+  assert.deepEqual(h.calls[0].body,{model:id,prompt,n:1,output_format:'png',size:'1536x864',images:[
+    ...Array.from({length:15},()=>({image_url:`data:image/png;base64,${png}`})),{image_url:`data:image/png;base64,${wrongMask}`},
+  ]});
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+});
+
+test('help, non-TUI and declined consent never upload',async t=>{
+  const h=harness(t);
+  await h.run('--help');
+  assert.match(h.notices.at(-1)!,/--image.*-- <prompt>/s);
+  for(const mode of ['rpc','acp','print'] as const){h.ctx.mode=mode;await h.run();}
+  assert.deepEqual(h.marks,[]);
+  h.ctx.mode='tui';
+  h.settings.confirm=async()=>false;
+  await h.run();
+  assert.deepEqual(h.marks,['key','confirm']);
+  assert.deepEqual(h.files(),['input.png']);
+});
+
+test('refuses wrong routes, unavailable models, stale ownership and incompatible edit options before consent',async t=>{
+  const h=harness(t);
+  await h.run(command.replace(model,'codex/gpt-image-1.5'));
+  await h.run(command.replace(model,'gpt-image-1.5'));
+  await h.run(command.replace(model,'openai/gpt-image-2'));
+  await h.run(command.replace('result.png','result.jpg').replace('-- ', '--background transparent -- '));
+  await h.run(command.replace('-- ','--compression 90 -- '));
+  await h.run(command.replace('-- ',`${'--image input.png '.repeat(16)}-- `));
+  h.settings.row.kind='chat';await h.run();h.settings.row.kind='image';
+  h.settings.stale=true;await h.run();h.settings.stale=false;
+  h.settings.catalogOwner='codex';await h.run();h.settings.catalogOwner='openai';
+  h.settings.owns=false;await h.run();
+  assert.deepEqual(h.marks,[]);
+  assert.deepEqual(h.files(),['input.png']);
+});
+
+test('rejects unsafe or invalid local input and an occupied destination before authorizing upload',async t=>{
+  const h=harness(t);
+  writeFileSync(h.file('malformed.png'),Buffer.from(png,'base64').subarray(0,20));
+  h.put('wrong.png',webp);
+  h.put('oversized.png');truncateSync(h.file('oversized.png'),21*1024*1024);
+  mkdirSync(h.file('directory.png'));
+  h.put('original.png');linkSync(h.file('original.png'),h.file('hardlink.png'));
+  const inputs=['../input.png',h.file('input.png'),'https://invalid.example/input.png','input.png:alternate.png','malformed.png','directory.png','wrong.png','oversized.png','hardlink.png'];
+  if(process.platform!=='win32'){
+    symlinkSync('input.png',h.file('linked.png'));
+    symlinkSync(h.cwd,h.file('linked-dir'));
+    inputs.push('linked.png','linked-dir/input.png');
+  }
+  for(const input of inputs)await h.run(command.replace('input.png',`"${input}"`));
+  await h.run(command.replace('-- ','--mask wrong.png -- '));
+  h.put('wrong-size.png',wrongMask);
+  await h.run(command.replace('-- ','--mask wrong-size.png -- '));
+  if(process.platform!=='win32')symlinkSync('missing-target',h.file('result.png'));
+  else writeFileSync(h.file('result.png'),'keep');
+  await h.run();
+  assert.deepEqual(h.marks,[]);
+});
+
+test('consent is invalidated when the source, model, session, cwd, credential, input or destination changes',async t=>{
+  for(const mutation of ['owner','row','disable','stale','session','binding','cwd','wire','credential','input','output','shutdown','switch','branch','clear'] as const){
+    await t.test(mutation,async t=>{
+      const h=harness(t);
+      h.settings.confirm=async()=>{
+        switch(mutation){
+          case 'owner':h.settings.owns=false;break;
+          case 'row':h.settings.row={...h.settings.row};break;
+          case 'disable':h.settings.disabled=true;break;
+          case 'stale':h.settings.stale=true;break;
+          case 'session':h.settings.session='next-session';break;
+          case 'binding':h.settings.binding=Symbol();break;
+          case 'cwd':h.settings.cwd=h.file('other-workspace');break;
+          case 'wire':h.settings.wire='next-wire';break;
+          case 'credential':h.settings.key=async()=> 'different-key';break;
+          case 'input':renameSync(h.file('input.png'),h.file('previous.png'));h.put('input.png');break;
+          case 'output':writeFileSync(h.file('result.png'),'already here');break;
+          case 'shutdown':h.events.get('session_shutdown')!();break;
+          case 'switch':h.events.get('session_before_switch')!();break;
+          case 'branch':h.events.get('session_before_branch')!();break;
+          case 'clear':h.events.get('session_clear')!();break;
+        }
+        return true;
+      };
+      await h.run();
+      assert.deepEqual(h.calls,[]);
+      if(mutation==='output')assert.equal(readFileSync(h.file('result.png'),'utf8'),'already here');
+      else assert.ok(!h.files().includes('result.png'));
+      assert.ok(!h.files().some(name=>name.startsWith('.omniroute-')));
+    });
+  }
+});
+
+test('lifecycle change during refreshed auth or a posted request cannot authorize publication',async t=>{
+  const release=Promise.withResolvers<Response>();
+  const posted=Promise.withResolvers<AbortSignal>();
+  const h=harness(t,init=>{posted.resolve(init!.signal!);return release.promise;});
+  let lookups=0;
+  h.settings.key=async()=>{if(++lookups===2)h.settings.owns=false;return key;};
+  await h.run();
+  assert.deepEqual(h.calls,[]);
+  h.settings.owns=true;
+  const work=h.run();
+  const signal=await posted.promise;
+  h.events.get('session_shutdown')!();
+  release.resolve(result());
+  await work;
+  assert.equal(signal.aborted,true);
+  assert.deepEqual(h.files(),['input.png']);
+  assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
+});
+
+test('an unresolved post-consent credential lookup is released by session cancellation',async t=>{
+  const h=harness(t);
+  const pending=Promise.withResolvers<string>();
+  const lookup=Promise.withResolvers<void>();
+  h.settings.confirm=async()=>{
+    h.settings.key=()=>{lookup.resolve();return pending.promise;};
+    return true;
+  };
+  const work=h.run();
+  await lookup.promise;
+  h.events.get('session_before_shutdown')!();
+  await work;
+  pending.resolve(key);
+  assert.deepEqual(h.calls,[]);
+  assert.deepEqual(h.files(),['input.png']);
+});
+
+test('rejects a competing command and never replaces a destination created after submission',async t=>{
+  const release=Promise.withResolvers<Response>();
+  const posted=Promise.withResolvers<void>();
+  const h=harness(t,()=>{posted.resolve();return release.promise;});
+  const work=h.run();
+  await posted.promise;
+  await h.run(command.replace('result.png','second.png'));
+  writeFileSync(h.file('result.png'),'another writer');
+  release.resolve(result());
+  await work;
+  assert.equal(h.calls.length,1);
+  assert.equal(readFileSync(h.file('result.png'),'utf8'),'another writer');
+  assert.deepEqual(h.files(),['input.png','result.png']);
+  assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
+});
+
+test('invalid, remote, wrong-format or ambiguous results and gateway errors never download, save, retry or leak the response',async t=>{
+  for(const response of [
+    ()=>Response.json({data:[{url:'https://invalid.example/private-image-url'}]}),
+    ()=>Response.json({data:[{b64_json:png,url:'https://invalid.example/private-image-url'}]}),
+    ()=>Response.json({data:[{b64_json:png},{b64_json:png}]}),
+    ()=>Response.json({data:[{b64_json:webp}]}),
+    ()=>Response.json({data:[{b64_json:png.replace('ggg==','ggh==')}]}),
+    ()=>Response.json({data:[{b64_json:Buffer.from(png,'base64').subarray(0,20).toString('base64')}]}),
+    ()=>Response.json({error:prompt,key,url:'https://invalid.example/private-error'},{status:500}),
+    ()=>{throw new Error(`${key} ${prompt} https://invalid.example/private-error`);},
+  ])await t.test(async t=>{
+    const h=harness(t,response);
+    await h.run();
+    assert.equal(h.calls.length,1);
+    assert.deepEqual(h.files(),['input.png']);
+    assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
+    assert.doesNotMatch(h.notices.join(' '),/https:|fixture-live-image-key|keep the fixture color|private-error/);
+  });
+});
