@@ -620,6 +620,35 @@ test('registers usage and doctor commands without making background management r
   await h.commands.get('omniroute-doctor').handler('',h.ctx);assert.match(h.notices.at(-1)!,/Inference was not tested/);
   assert.ok(paths.every(p=>p==='/v1/models'||p==='/v1/models/health'||p==='/api/usage/om-usage'||p==='/v1/me/status'||p==='/v1/me/sessions'||p==='/v1/me/usage'));
 });
+test('usage shortcuts keep detailed JSON for explicit output, headless and non-rendering RPC hosts',async()=>{
+  let requests=0;
+  const h=harness(async()=>{
+    requests++;
+    return Response.json({allowed:true,providers:[{provider:'claude',connectionId:'private-id',quotas:{weekly:{usedPercentage:89}}}]});
+  });
+  await h.install();
+  const usage=h.commands.get('omniroute-usage');
+  let dialogs=0;
+  h.ctx.ui.custom=async()=>{dialogs++;}; // RPC exposes custom() but never calls its factory.
+  await usage.handler('json',h.ctx);
+  assert.equal(dialogs,0);
+  await usage.handler('accounts',h.ctx);
+  assert.equal(dialogs,1);
+  h.ctx.hasUI=false;
+  await usage.handler('budgets',h.ctx);
+  await usage.handler('',h.ctx);
+  assert.equal(dialogs,1);
+  assert.equal(requests,4);
+  assert.equal(h.notices.length,4);
+  for(const notice of h.notices){
+    assert.equal(JSON.parse(notice).limits[0].amount.used,89);
+    assert.doesNotMatch(notice,/private-id/);
+  }
+  await usage.handler('accounts extra',h.ctx);
+  assert.match(h.notices.at(-1)!,/Usage: .*accounts.*budgets.*json/);
+  assert.equal(requests,4);
+  assert.deepEqual(usage.getArgumentCompletions('bu'),[{label:'budgets',value:'budgets'}]);
+});
 const diagnosticCases=[
   {name:'usage',args:'',paths:['/api/usage/om-usage','/v1/me/status']},
   {name:'sessions',args:'',paths:['/v1/me/sessions']},

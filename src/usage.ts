@@ -104,7 +104,7 @@ const weeklyUnconfirmed='Weekly reset not confirmed by self-service; this provid
 const budgetContext='Budget rules show priced spend on metered routes, not enforcement. Shadow mode can report exceeded counters without blocking; fail-closed policy can block metered requests for unpriced usage on a personal allowance even below its cap.';
 const budgetExceeded='Gateway marked the spend counter exceeded.';
 const totalsPrefix='Self-service token and list-price totals: ';
-const cachedQuotaContext='Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance.';
+export const CACHED_QUOTA_CONTEXT='Provider quotas are raw cached upstream snapshots, not cutoff-adjusted usable allowance.';
 const missingQuotaContext='No provider quota snapshots were returned. OmniRoute returns them only to keys holding the self:account-quota scope or a management scope.';
 // OmniRoute 3.8.54+ key-scoped spend, token totals and limit entries.
 function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:UsageLabeler,expired:(at:number|undefined)=>boolean):void{
@@ -265,7 +265,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  if(legacy.error && !usable)throw new Error(statusNote && statusNote!==legacy.error?`${legacy.error}; ${statusNote}`:legacy.error);
  if(legacy.error)report.notes.push(legacy.error);
  if(statusNote)report.notes.push(statusNote);
- if(hasReadings)report.notes.push(cachedQuotaContext);
+ if(hasReadings)report.notes.push(CACHED_QUOTA_CONTEXT);
  else if(legacy.data)report.notes.push(missingQuotaContext);
  if(!usable)report.notes.push('No usable usage data is available; this does not mean zero usage.');
  return report;
@@ -273,7 +273,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
 function accountLabel(value:string|undefined,fallback:string):string{
  // Discard bidi labels rather than joining parts of a credential that bidi
  // controls kept apart when the snapshot was originally redacted.
- return value && stripBidi(value)===value?value.trim()||fallback:fallback;
+ return value && !/[\p{Cf}\u2028\u2029]/u.test(value)?value.trim()||fallback:fallback;
 }
 
 /** The redacted provider display name from a snapshot row with an account ID. */
@@ -339,7 +339,7 @@ function nativeReport(report:UsageReport):UsageReport{
   // OMP infers a fraction from used / limit even if we omit usedFraction.
   const uncertain=row.status==='unknown' && row.amount.used!==undefined && row.amount.limit!==undefined;
   if(row.scope.shared && !metered && !uncapped && !uncertain)return true;
-  const freshness=usageFreshness(row),state=freshness??row.status;
+  const freshness=usageFreshness(row),state=freshness??row.status??'unknown';
   const account=row.scope.accountId;
   if(account){
    accounts.add(account);windows++;
@@ -369,7 +369,7 @@ function nativeReport(report:UsageReport):UsageReport{
  }
  let totals=false;
  for(const note of report.notes??[]){
-  if(note===SELF_STATUS_SKIPPED || note===cachedQuotaContext)continue;
+  if(note===SELF_STATUS_SKIPPED || note===CACHED_QUOTA_CONTEXT)continue;
   if(note===missingQuotaContext){
    if(!report.limits.length && !windows && !budgets && !scoped)notes.push('No account quotas returned (may require self:account-quota scope).');
   }else if(note===budgetContext){
@@ -380,7 +380,11 @@ function nativeReport(report:UsageReport):UsageReport{
    notes.push(partial?`Self-service totals: partial list-price (${partial}).`:'Self-service totals available.');
   }else notes.push(note);
  }
- if(windows||budgets||scoped||totals)notes.push(`${windows?'Raw upstream readings can differ from usable quota; these are':'Informational only,'} not key-wide headroom or reset times. See /omniroute-usage for details.`);
+ if(windows||budgets||scoped||totals){
+  // The terminal truncates the joined notes to one line. Keep the shortcut visible.
+  notes.unshift('/omniroute-usage');
+  notes.push(`${windows?'Raw upstream readings':'Informational only'}, not key-wide headroom or resets.`);
+ }
  report.notes=notes;
  return report;
 }

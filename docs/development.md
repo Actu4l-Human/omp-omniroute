@@ -39,6 +39,8 @@ src/
   spend.ts                  Key-scoped usage/cost totals (OmniRoute release/v3.8.55 line)
   telemetry.ts              Request-control headers and sanitized request metadata
   usage.ts                  Optional key-scoped usage fetching and normalization
+  usage-view.ts             Account, limit, spend and session presentation
+  usage-dashboard.ts        Interactive usage overlay and per-dialog reads
   video.ts                  Video command, confirmation, Fal jobs and receipts
   video-output.ts           Gateway media downloads, staging and exclusive publication
   video-container.ts        Bounded MP4 and WebM track and media checks
@@ -52,6 +54,7 @@ test/
   native-replay.integration.ts       Interrupted streams, cancellation and discarded charges
   profile-trust.integration.ts       Disposable project, profile and launcher environments
   role-doctor.integration.ts         Scoped settings and effective role diagnostics
+  usage-dashboard.integration.ts     Interactive report navigation on OMP's terminal renderer
   sdk-metadata.ts            Trusted release-metadata update for grouped SDK PRs
   judgment.integration.ts            Native judge loopback cases
   search.integration.ts              Web role, worker RPC and per-model cooldown
@@ -189,7 +192,7 @@ In a disposable interactive terminal, compare the display with the fixture's req
 - Exercise `/omniroute-image-edit` with synthetic references and a disposable PNG mask. Declining must send nothing. For an approved loopback edit, check the exact prefix, model, input order, output file signature and single POST.
 
 - After an unmarked successful catalog GET, `/omniroute-status` should show `Catalog freshness: unconfirmed` and the last successful GET without a reported fallback. A repeated response can be stale while the gateway refreshes it. Keep the explicit `last-good` warning distinct. Status itself must not make a request.
-- Run `/omniroute-usage` with live quota refresh off, then with a trusted `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in a new fixture launch. Expect the skipped self-status notice and no `/v1/me/status` GET by default, then a GET with consent. Check that minute and rolling five-hour edges stay out of native reset scheduling while detailed readings and independent fixed resets remain available.
+- Run `/usage` and `/omniroute-usage` on a multi-account fixture. Expect a short summary in the first and a navigable table in the second. Switching among Overview, Accounts and Budgets should not issue additional GETs. Check `/omniroute-usage json` for the skipped self-status notice and no `/v1/me/status` GET by default, then a GET with a trusted `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in a new fixture launch. Check that minute and rolling five-hour edges stay out of native reset scheduling while detailed readings and independent fixed resets remain available.
 - In a private writable workspace, enter `/omniroute-video generate <fixture-model> clip.mp4 <synthetic-prompt>`. Check the external-URL warning and limits, then cancel at the billable confirmation. Require zero generation POSTs. On POSIX repeat in a group-writable, nonsticky directory: expect refusal **before** confirmation or submission.
 - For [queue recovery](configuration.md#queue-receipt-recovery), simulate a lost receipt and an existing reservation on loopback. Decline recovery first: no second POST. Confirm only against the fixture and require the same connection and idempotency key, then poll the returned job once. Never log the key, prompt or authorization header.
 

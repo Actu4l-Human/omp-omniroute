@@ -1,4 +1,5 @@
 import {test} from 'node:test'; import assert from 'node:assert/strict';
+import {usageView} from '../src/usage-view.ts';
 import {readConfig} from '../src/catalog.ts'; import {accountProvider,fetchUsageSnapshot,createUsageProvider,usageFreshness} from '../src/usage.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
 const liveConfig=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
@@ -769,7 +770,8 @@ test('native overview bounds details while counting all account windows and flag
  assert.match(notes,/25 warnings.*Z\.AI weekly: 8% left/i);
  assert.match(notes,/1 critical.*Codex session/i);
  for(const state of ['stale','expired','unknown'])assert.match(notes,new RegExp(`1 ${state}`,'i'));
- assert.match(notes,/not key-wide.*\/omniroute-usage/i);
+ assert.match(notes,/not key-wide/i);
+ assert.match(notes.slice(0,72),/\/omniroute-usage/);
  assert.doesNotMatch(notes,/request-window|private-|14%|[12]% left|OMNIROUTE_LIVE_QUOTA_REFRESH|not cutoff-adjusted/i);
  assert.ok(notes.length<350,'native overview must not grow a note for every upstream window');
  const full=await usageReport(false,'secret',legacy);
@@ -790,7 +792,20 @@ test('account provider names use the complete sanitized prefix, not the first wo
  ]);
 });
 
- test('native warning examples are bounded and do not turn raw counts into percentages',async()=>{
+test('returning to a cached dashboard distinguishes a passed fixed reset from a rolling charge expiry',async t=>{
+ const now=Date.parse('2026-12-07T12:00:00Z'),resetAt=new Date(now+60_000).toISOString();
+ t.mock.timers.enable({apis:['Date'],now});
+ const report=await usageReport(false,'secret',{allowed:true,
+  personal:{fiveHourSpentUsd:3,fiveHourLimitUsd:5,fiveHourResetAtIso:resetAt},
+  provider:{provider:'upstream',quotas:{daily:{usedPercentage:100,resetAt}}}});
+ assert.deepEqual(usageView(report,'overview').rows.map(row=>row.fraction),[1]);
+ t.mock.timers.tick(60_000);
+ const account=usageView(report,'accounts').rows[0];
+ assert.ok(account.cells.includes('Expired'));
+ assert.equal(account.fraction,undefined);
+ assert.ok(usageView(report,'budgets').rows[0].cells.includes('$2 left'));
+});
+test('native warning examples are bounded and do not turn raw counts into percentages',async()=>{
  const provider='Custom upstream '+ 'a'.repeat(100),window='window-'+ 'b'.repeat(100);
  const legacy={allowed:true,provider:{provider,connectionId:'private-id',quotas:{[window]:{used:19,total:20}}}};
  const full=await usageReport(false,'secret',legacy);
