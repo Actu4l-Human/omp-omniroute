@@ -8,10 +8,18 @@ import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
 import {SELF_STATUS_SKIPPED} from './usage.ts';
+import {describeRoles,displayModelId,retiredClaudeWebId,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
 
 export interface DoctorCheck {id:string;status:'ok'|'warning'|'error'|'unavailable';message?:string}
 type ReportCheck=DoctorCheck & {message:string};
-export interface DoctorReport {checks:ReportCheck[];version?:string;modelCount?:number;overrides?:OverrideDiagnostics;health?:{total:number;states:Record<string,number>;coverage:{catalog:number;matched:number;unobserved:number;healthOnly:number}}}
+interface DoctorOverrides extends OverrideDiagnostics {
+ unmatched:(OverrideDiagnostics['unmatched'][number]&{reason?:'retired-claude-web'})[];
+ omittedUnmatched?:number;
+}
+export interface DoctorReport {
+ checks:ReportCheck[];version?:string;modelCount?:number;overrides?:DoctorOverrides;roles?:RoleDiagnostics;gateway:GatewayEvidence;
+ health?:{total:number;states:Record<string,number>;coverage:{catalog:number;matched:number;unobserved:number;healthOnly:number}};
+}
 
 const healthStates:Record<string,true>={ok:true,cooling:true,disabled:true,unavailable:true,unknown:true,blocked:true};
 function healthState(value:unknown):string|undefined {
@@ -123,11 +131,89 @@ function isLegacyUsage(root:Record<string,unknown>):boolean {
 
 const endpoints={health:'health',sessions:'sessions','self-usage':'meUsage',usage:'usage','self-status':'meStatus'} as const;
 type ProbeId=keyof typeof endpoints;
+type Evidence='not-tested'|'observed'|'denied'|'rejected'|'not-found'|'unknown';
+interface GatewayEvidence {
+ inference:'not-tested';deploymentVersion?:string;catalog?:CatalogEvidence;
+ bearer:'unconfirmed'|'confirmed'|'rejected'|'mixed';permissions:Record<ProbeId|'models',Evidence>;
+}
+const transports={chat:'chat-completions','chat-completions':'chat-completions',responses:'responses','ws:/responses':'responses-websocket',
+ messages:'messages','anthropic-messages':'messages',embeddings:'embeddings',rerank:'rerank',images:'images-generations',
+ 'images-generations':'images-generations','image-edits':'image-edits','images-edits':'image-edits',
+ 'audio-speech':'audio-speech','audio-transcriptions':'audio-transcriptions','audio-translations':'audio-translations',
+ 'audio-generation':'audio-generation',audio:'audio',search:'search','web-fetch':'web-fetch',video:'videos',videos:'videos',music:'music',ocr:'ocr',
+ decisions:'decisions',systemone:'systemone'} as const;
+type Transport=(typeof transports)[keyof typeof transports];
+type Counts={yes:number;no:number;unknown:number};
+interface CatalogEvidence {
+ rows:number;uniqueIds:number;unusableRows:number;schema?:string;
+ completeness:'complete'|'partial'|'unavailable'|'unconfirmed';freshness:'last-good'|'stale'|'build-timeout'|'unconfirmed';
+ declaredTransports:Partial<Record<Transport,number>>;undeclaredRows:number;inferredChatRows:number;
+ declarations:{tools:Counts;vision:Counts;reasoning:Counts};
+}
+function summarizeCatalog(rows:unknown[],ids:Set<string>,headers:Headers,secrets:readonly (string|undefined)[]):CatalogEvidence {
+ const freshness=headers.get('x-omniroute-catalog')?.trim().toLowerCase();
+ const completeness=headers.get('x-omniroute-catalog-status')?.trim().toLowerCase();
+ const schema=headers.get('x-model-catalog-version');
+ const counts=()=>({yes:0,no:0,unknown:0});
+ const catalog:CatalogEvidence={rows:rows.length,uniqueIds:ids.size,unusableRows:0,undeclaredRows:0,inferredChatRows:0,
+  freshness:freshness==='stale'||freshness==='last-good'||freshness==='build-timeout'?freshness:'unconfirmed',
+  completeness:completeness==='complete'||completeness==='partial'||completeness==='unavailable'?completeness:'unconfirmed',
+  declaredTransports:{},declarations:{tools:counts(),vision:counts(),reasoning:counts()}};
+ // Gateway schema identifiers are static or suffixed with the metadata sync's ISO time.
+ if(schema && /^model-metadata-v\d{1,4}:(?:static|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z)$/.test(schema) && displayModelId(schema,secrets))catalog.schema=schema;
+ const transportIds=new Map<Transport,Set<string>>();
+ for(const item of rows){
+  const row=asRecord(item);
+  if(!row || !isModelId(row.id)){catalog.unusableRows++;continue;}
+  const id=row.id;
+  let declared=false;
+  function observe(value:unknown){
+   if(typeof value!=='string' || !Object.hasOwn(transports,value))return;
+   const name=transports[value as keyof typeof transports];
+   let seen=transportIds.get(name);
+   if(!seen)transportIds.set(name,seen=new Set());
+   seen.add(id);declared=true;
+  }
+  observe(row.api_format);
+  if(Array.isArray(row.supported_endpoints))for(const endpoint of row.supported_endpoints)observe(endpoint);
+  if(!declared){
+   catalog.undeclaredRows++;
+   // Modern catalogs omit the default chat endpoint; bare legacy rows stay unknown.
+   if(row.type==='chat' && row.api_format===undefined && row.supported_endpoints===undefined)catalog.inferredChatRows++;
+  }
+  const caps=asRecord(row.capabilities);
+  const {tools,vision,reasoning}=catalog.declarations;
+  const thinking=typeof caps?.reasoning==='boolean'?caps.reasoning:typeof caps?.thinking==='boolean'?caps.thinking:caps?.supportsThinking;
+  tools[caps?.tool_calling===true?'yes':caps?.tool_calling===false?'no':'unknown']++;
+  vision[caps?.vision===true?'yes':caps?.vision===false?'no':'unknown']++;
+  reasoning[thinking===true?'yes':thinking===false?'no':'unknown']++;
+ }
+ for(const [transport,seen] of transportIds)catalog.declaredTransports[transport]=seen.size;
+ return catalog;
+}
 
-export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string):Promise<DoctorReport>{
- const report:DoctorReport={checks:[]};
+export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string,roleContext?:RoleContext):Promise<DoctorReport>{
+ const permissions:GatewayEvidence['permissions']={models:'not-tested',health:'not-tested',sessions:'not-tested',
+  'self-usage':'not-tested',usage:'not-tested','self-status':'not-tested'};
+ const report:DoctorReport={checks:[],gateway:{inference:'not-tested',bearer:'unconfirmed',permissions}};
  const secrets=[key,envKey];
  const catalogIds=new Set<string>();
+ let roleCatalog:RoleCatalog|undefined;
+ async function finish(){
+  if(!roleContext)return report;
+  try{
+   const roles=await describeRoles(roleContext,config,secrets,roleCatalog);
+   report.roles=roles;
+   const issues=!!roles.current?.issues.length || roles.preset?.state==='missing' ||
+    roles.assignments.some(row=>row.selectors.some(selector=>selector.issues.length) || row.presetOverride==='shadowed');
+   report.checks.push({id:'roles',status:issues?'warning':roles.settings==='unavailable'?'unavailable':'ok',message:
+    (roles.settings==='unavailable'?'Effective OMP role settings are unavailable in this host. ':'')+
+    'OmniRoute selections only. Catalog absence means not visible to this key, not proven global removal. A resolved model is a local candidate, not proof of inference. No selections were changed.'});
+  }catch{
+   report.checks.push({id:'roles',status:'unavailable',message:'Could not read current OMP role diagnostics.'});
+  }
+  return report;
+ }
  let endpointValid=true;
  try {
   const endpoint=new URL(gatewayUrl(config,'models'));endpoint.pathname=endpoint.pathname.slice(0,-7);
@@ -147,39 +233,51 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  if(!key){
   report.checks.push({id:'models',status:'error',message:'Catalog check skipped; no valid API key. Inference was not tested.'});
   report.checks.push({id:'authentication',status:'error',message:'OMP could not resolve a valid OmniRoute API key for this session. Check provider authentication.'});
-  return report;
+  return finish();
  }
- if(!endpointValid)return report;
+ if(!endpointValid)return finish();
+ permissions.models='unknown';
  try {
   const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey);
-  let malformed=0;
-  for(const row of payload.data){const id=asRecord(row)?.id;if(isModelId(id))catalogIds.add(id);else malformed++;}
+  for(const row of payload.data){const id=asRecord(row)?.id;if(isModelId(id))catalogIds.add(id);}
   if(payload.data.length && !catalogIds.size)throw new GatewayError('OmniRoute catalog has no usable model IDs','invalid-shape');
   report.modelCount=payload.data.length;
-  const freshness=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
-  const stale=freshness==='stale' || freshness==='last-good';
-  report.checks.push({id:'models',status:malformed || stale?'warning':'ok',message:`Catalog GET succeeded with a bearer token sent (${report.modelCount} models${malformed?`; ${malformed} row(s) lack a usable model ID and are skipped by discovery`:''}).${stale?` Gateway served a ${freshness} catalog; data may be out of date.`:''} Inference was not tested.`});
+  const catalog=report.gateway.catalog=summarizeCatalog(payload.data,catalogIds,headers,secrets);
+  const {freshness,completeness,unusableRows:malformed}=catalog;
+  const uncertain=freshness!=='unconfirmed'||completeness==='partial'||completeness==='unavailable';
+  if(roleContext)roleCatalog={payload,ids:catalogIds,overrides,absenceUsable:!uncertain && !malformed};
+  permissions.models='observed';
+  report.checks.push({id:'models',status:malformed || uncertain?'warning':'ok',message:`Catalog GET succeeded with a bearer token sent (${report.modelCount} models${malformed?`; ${malformed} row(s) lack a usable model ID and are skipped by discovery`:''}).${freshness!=='unconfirmed'?` Gateway served a ${freshness} catalog; data may be out of date.`:''}${completeness==='partial'||completeness==='unavailable'?` Gateway marked the catalog ${completeness}.`:''} Inference was not tested.`});
   const version=headers.get('x-omniroute-version');
   if(version===null)report.checks.push({id:'version',status:'ok',message:'Catalog does not advertise a deployment version; inference was not tested.'});
-  else if(version && /^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) && version.length<80){
-   report.version=redactText(redactCredentials(version,secrets));
+  else if(version && version.length<80 && /^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) && displayModelId(version,secrets)){
+   report.version=version;
+   report.gateway.deploymentVersion=report.version;
    report.checks.push({id:'version',status:'ok',message:`Deployment reports version ${report.version}.`});
   }else report.checks.push({id:'version',status:'warning',message:'Deployment version header is unrecognized.'});
  }catch(error){
   const failure=error instanceof GatewayError?error:undefined;
   const denied=failure?.status===401 || failure?.status===403;
+  if(failure?.status===401){permissions.models='rejected';report.gateway.bearer='rejected';}
+  else if(failure?.status===403)permissions.models='denied';
+  else if(failure?.status===404)permissions.models='not-found';
   report.checks.push({id:'models',status:'error',message:`${failure?.message??'Catalog check failed'}. Inference was not tested.`});
   report.checks.push({id:'authentication',status:denied || failure?.code==='config'?'error':'warning',message:denied?`Catalog access denied (HTTP ${failure.status}); check your API key and permissions.`:'Credentials could not be validated.'});
-  return report;
+  return finish();
  }
  if(overrides){
-  report.overrides=auditOverrides(overrides,catalogIds);
-  for(const item of report.overrides.unmatched){
-   item.id=redactCredentials(item.id,secrets);
-   if(item.suggestedId)item.suggestedId=redactCredentials(item.suggestedId,secrets);
+  const audit=auditOverrides(overrides,catalogIds);
+  const unmatched:DoctorOverrides['unmatched']=[];
+  for(const {id,suggestedId} of audit.unmatched){
+   if(unmatched.length===24)break;
+   if(!displayModelId(id,secrets))continue;
+   const rawId=id.startsWith('omniroute/')?id.slice('omniroute/'.length):id;
+   unmatched.push({id,...(displayModelId(suggestedId,secrets)?{suggestedId}:{}),
+    ...(retiredClaudeWebId(rawId)?{reason:'retired-claude-web'}:{})});
   }
-  const unmatched=report.overrides.unmatched.length;
-  report.checks.push({id:'overrides-match',status:unmatched?'warning':'ok',message:`${report.overrides.matched} override key(s) matched raw catalog IDs; ${unmatched} unmatched.${unmatched?' Correct OMNIROUTE_OVERRIDES_FILE using exact raw catalog IDs; see overrides.unmatched for IDs and suggestedId hints. Keys are not automatically rewritten.':''}`});
+  const total=audit.unmatched.length;
+  report.overrides={matched:audit.matched,unmatched,...(total>unmatched.length?{omittedUnmatched:total-unmatched.length}:{})};
+  report.checks.push({id:'overrides-match',status:total?'warning':'ok',message:`${audit.matched} override key(s) matched raw catalog IDs; ${total} unmatched.${total?' Check OMNIROUTE_OVERRIDES_FILE for exact raw catalog IDs; see overrides.unmatched for IDs and suggestedId hints. Keys are not automatically rewritten.':''}`});
  }
  const attribution=!usesChatAdapter(config)?'Chat requests use the native transport because every wrapper feature is off, so they carry no X-OmniRoute-Session-Id.'
   :ready?'Chat requests carry X-OmniRoute-Session-Id when a session can be identified.'
@@ -188,16 +286,21 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  let validated=false,rejected=false;
  async function probe(id:ProbeId):Promise<ReportCheck>{
   if(id==='self-status' && config.liveQuotaRefresh!==true)return {id,status:'unavailable',message:SELF_STATUS_SKIPPED};
+  permissions[id]='unknown';
   const permission=id==='usage'?'allowUsageCommand permission':id==='health'?'model access':'self:usage scope';
   const warning=(message:string):ReportCheck=>({id,status:'warning',message:id==='sessions'?`${message} ${attribution}`:message});
   try{
    const {payload}=await getGatewayJson(config,endpoints[id],key,fetchImpl,undefined,'',id==='self-usage'?'?range=1d':undefined);
    const root=asRecord(payload);
-   if(root?.allowed===false)return warning(`Optional ${id} access refused; check the key and ${permission}.`);
+   if(root?.allowed===false){permissions[id]='denied';return warning(`Optional ${id} access refused; check the key and ${permission}.`);}
    if(!root || root.error)return warning(`Invalid ${id} response.`);
    let message:string;
    switch(id){
-    case 'health':return summarizeHealth(root.data,catalogIds,report);
+    case 'health':{
+     const health=summarizeHealth(root.data,catalogIds,report);
+     permissions.health='observed';
+     return health;
+    }
     case 'sessions':{
      const page=mapSessions(root,undefined,secrets);
      // Display can tolerate omitted pagination; authentication needs the entire first page.
@@ -221,14 +324,17 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
      break;
    }
    validated=true;
+   permissions[id]='observed';
    return {id,status:'ok',message};
   }catch(error){
    const status=error instanceof GatewayError?error.status:undefined;
    if(status===401){
     rejected=true;
+    permissions[id]='rejected';
     return warning(`Optional ${id} request rejected (HTTP 401).`);
    }
-   if(status===403)return warning(`Optional ${id} access refused (HTTP 403); check the key's ${permission}.`);
+   if(status===403){permissions[id]='denied';return warning(`Optional ${id} access refused (HTTP 403); check the key's ${permission}.`);}
+   if(status===404)permissions[id]='not-found';
    if(status===404 && id==='self-usage')return {id,status:'unavailable',message:'Range-based spend unavailable (HTTP 404); check gateway support and the QUOTA_SELF_PANEL feature flag. Session and project spend use /me/sessions independently.'};
    if(status===404 && id==='sessions')return warning('Agent-session endpoint not found (HTTP 404); check proxy routing and OmniRoute 3.8.54+ support.');
    if(id==='health' && (status===404 || status===405 || status===501))return warning('Optional model health endpoint is unsupported; the basic catalog GET succeeded.');
@@ -237,6 +343,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  }
  const checks=await Promise.all([probe('health'),probe('sessions'),probe('self-usage'),probe('usage'),probe('self-status')]);
  const authentication=validated?'A protected endpoint validated the bearer token.':'The catalog may be public; no protected endpoint confirmed the bearer token.';
+ report.gateway.bearer=validated?(rejected?'mixed':'confirmed'):rejected?'rejected':'unconfirmed';
  report.checks.push({id:'authentication',status:validated && !rejected?'ok':'warning',message:authentication+(rejected?' An optional endpoint rejected the bearer (HTTP 401). Check the key; self-service endpoints can reject an environment-only key.':'')},...checks);
- return report;
+ return finish();
 }
