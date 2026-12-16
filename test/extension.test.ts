@@ -621,7 +621,14 @@ test('diagnostics use the current OMP session credential for every GET and redac
       assert.equal(request.method,'GET');assert.equal(request.authorization,`Bearer ${key}`);
     }
     assert.deepEqual(requests.splice(0).map(request=>request.path).sort(),paths.toSorted());
-    assert.match(h.notices[index],/echo-\[redacted\]-\[redacted\]/);
+    if(name==='doctor'){
+      // A credential-bearing version is not a deployment identifier, even after redaction.
+      const report=JSON.parse(h.notices[index]);
+      assert.equal(report.version,undefined);
+      assert.equal(report.gateway.deploymentVersion,undefined);
+      assert.equal(report.checks.find((check:any)=>check.id==='version').status,'warning');
+      assert.doesNotMatch(h.notices[index],/echo-/);
+    }else assert.match(h.notices[index],/echo-\[redacted\]-\[redacted\]/);
   }
   assert.doesNotMatch(h.notices.join('\n'),/omp-override-|test-key/);
 });
@@ -796,6 +803,148 @@ test('model inspection explains skipped IDs, fallback limits, and qualified sele
   await h.commands.get('omniroute-status').handler('',h.ctx);
   assert.match(h.notices.at(-1)!,/tools-required: 1/);assert.match(h.notices.at(-1)!,/chat: 1 context, 1 output/);
   await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+test('the model browser pages locally, combines filters, and only fetches health for the chosen ID',async t=>{
+  const requests:string[]=[];
+  let changed=false;
+  const h=harness(async url=>{
+    const path=new URL(String(url)).pathname;
+    requests.push(path);
+    if(path.endsWith('/health'))return Response.json({data:[{id:'vendor/alpha',state:'ok',none_honored:false}]});
+    return Response.json({data:[
+      ...Array.from({length:75},(_,i)=>({id:`many/${i}`})),
+      {id:'vendor/alpha',name:'Alpha',owned_by:'vendor',context_length:changed?160000:80000,
+        capabilities:{vision:true,tool_calling:true,reasoning:true,effort_tiers:['none','low','high']},pricing:{input:1,output:4}},
+      {id:'vendor/locked',capabilities:{tool_calling:false}},
+      ...(changed?[{id:'vendor/embed',type:'embedding'}]:[]),
+    ]});
+  });
+  await h.install();t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  changed=true;await h.timers[0]();
+  const inspect=h.commands.get('omniroute-model');
+  h.ctx.ui.searchSelect=async(_title:string,source:any)=>{
+    const search=(q:string,cursor?:string)=>source.search(q,cursor,new AbortController().signal);
+    const first=await search('many/');
+    assert.ok(first.next);
+    const second=await search('many/',first.next);
+    assert.ok(second.items.length>0);
+    assert.ok(!second.items.some((r:any)=>first.items.some((s:any)=>s.label===r.label)));
+    const rejected=await search('provider:vendor status:rejected');
+    assert.deepEqual(rejected.items.map((r:any)=>r.label),['omniroute/vendor/locked']);
+    assert.match(rejected.items[0].description,/tool/i);
+    assert.deepEqual((await search('change:added kind:embedding')).items.map((r:any)=>r.label),['omniroute/vendor/embed']);
+    const match=await search('family:alpha provider:vendor kind:chat tools:yes vision:yes reasoning:high context:128k price:known change:changed');
+    assert.deepEqual(match.items.map((r:any)=>r.label),['omniroute/vendor/alpha']);
+    assert.deepEqual((await search('omniroute/vendor/alpha')).items,match.items);
+    assert.deepEqual((await search('context:200k')).items,[]);
+    assert.deepEqual(requests,['/v1/models','/v1/models']);
+    return match.items[0].value;
+  };
+  await inspect.handler('',h.ctx);
+  assert.equal(requests.at(-1),'/v1/models/health');
+  assert.equal(requests.length,3);
+  const report=JSON.parse(h.notices.at(-1)!);
+  assert.equal(report.id,'vendor/alpha');assert.equal(report.health.none_honored,false);
+  assert.deepEqual(report.reasoning.advertisedEfforts,['none','low','high']);
+  assert.deepEqual(report.reasoning.selectableEfforts,['low','high']);
+  assert.equal(report.reasoning.off,'none-effort');
+  assert.deepEqual(h.selections,[]);
+});
+test('model inspection resolves an independent speech selector and never substitutes the transcription twin',async t=>{
+  let speech=true;
+  const h=harness(async url=>new URL(String(url)).pathname.endsWith('/health')?Response.json({data:[]}):
+    Response.json({data:[
+      {id:'vendor/duplex',type:'audio',subtype:'transcription'},
+      ...(speech?[{id:'vendor/duplex',type:'audio',subtype:'speech',speech_formats:['mp3']}]:[]),
+    ]}));
+  await h.install();t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  const cmd=h.commands.get('omniroute-model');
+  const selector='omniroute-speech/vendor/duplex';
+  assert.deepEqual(cmd.getArgumentCompletions('omniroute-speech/')?.map((choice:any)=>choice.value),[selector]);
+  await cmd.handler(selector,h.ctx);
+  const tts=JSON.parse(h.notices.at(-1)!);
+  assert.deepEqual([tts.id,tts.kind,tts.selector,tts.speechFormats],['vendor/duplex','tts',selector,['mp3']]);
+  h.ctx.ui.searchSelect=async(_title:string,source:any)=>{
+    const page=await source.search(selector,undefined,new AbortController().signal);
+    assert.deepEqual(page.items.map((row:any)=>row.label),[selector]);
+    return page.items[0].value;
+  };
+  await cmd.handler('',h.ctx);
+  assert.equal(JSON.parse(h.notices.at(-1)!).kind,'tts');
+  for(const name of ['vendor/duplex','omniroute/vendor/duplex']){
+    await cmd.handler(name,h.ctx);
+    assert.equal(JSON.parse(h.notices.at(-1)!).kind,'stt');
+  }
+  speech=false;await h.timers[0]();
+  await cmd.handler(selector,h.ctx);
+  assert.equal(h.noticeTypes.at(-1),'warning');assert.doesNotMatch(h.notices.at(-1)!,/transcription/);
+});
+test('legacy model picker supports paging, filtering, cancellation and invalidated session bindings',async t=>{
+  let health=0;
+  const h=harness(async url=>{
+    if(new URL(String(url)).pathname.endsWith('/health')){health++;return Response.json({data:[]});}
+    return Response.json({data:Array.from({length:80},(_,i)=>({id:`vendor/m${i}`,type:i===79?'rerank':'chat'}))});
+  });
+  await h.install();t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  const cmd=h.commands.get('omniroute-model');
+  let page=0;
+  h.ctx.ui.input=async()=> 'kind:rerank';
+  h.ctx.ui.select=async(_title:string,choices:string[])=>{
+    if(++page===1)return choices.find(label=>label.startsWith('Next'));
+    if(page===2)return choices.find(label=>label.startsWith('Search'));
+    return choices.find(label=>label.includes('vendor/m79'));
+  };
+  await cmd.handler('',h.ctx);
+  assert.equal(page,3);assert.equal(JSON.parse(h.notices.at(-1)!).id,'vendor/m79');
+  h.ctx.ui.select=async()=>undefined;
+  await cmd.handler('',h.ctx);
+  h.ctx.ui.searchSelect=async(_title:string,source:any)=>{
+    const choice=(await source.search('m79',undefined,new AbortController().signal)).items[0];
+    await h.handlers.get('session_branch')!({},h.ctx);
+    return choice.value;
+  };
+  await cmd.handler('',h.ctx);
+  assert.equal(health,1,'cancelled or obsolete choices must not trigger a lookup');
+  assert.deepEqual(h.selections,[]);
+});
+test('reasoning inspection separates advertised tiers from locked aliases and gateway policy',async t=>{
+  const capabilities={reasoning:true,effort_tiers:['low','medium','high']};
+  const h=harness(async url=>new URL(String(url)).pathname.endsWith('/health')?Response.json({data:[]}):Response.json({data:[
+    {id:'cc/claude-opus-5-high',owned_by:'claude',capabilities},
+    {id:'no-think/cc/claude-sonnet-4-6',capabilities},
+    {id:'minimax/MiniMax-M3.1-Flash',owned_by:'minimax',capabilities},
+    {id:'model/always',capabilities:{...capabilities,alwaysReasons:true}},
+  ]}));
+  await h.install();t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  const inspect=async(id:string)=>{
+    await h.commands.get('omniroute-model').handler(id,h.ctx);
+    return JSON.parse(h.notices.at(-1)!).reasoning;
+  };
+  const tier=await inspect('cc/claude-opus-5-high');
+  assert.equal(tier.fixedEffort,'high');assert.deepEqual(tier.selectableEfforts,[]);
+  assert.equal((await inspect('no-think/cc/claude-sonnet-4-6')).fixedEffort,'none');
+  const mini=await inspect('minimax/MiniMax-M3.1-Flash');
+  assert.match(mini.policy,/MINIMAX_M31_FORCE_ADAPTIVE_THINKING/);
+  assert.match(mini.policy,/unknown|unconfirmed/);
+  assert.equal((await inspect('model/always')).alwaysReasons,true);
+});
+test('a retired Claude Web selection is reported missing, never silently redirected to a new ID',async t=>{
+  let initial=true;
+  const h=harness(async()=>Response.json({data:[{id:initial?'cw/claude-opus-5':'cw/claude-sonnet-5-5',owned_by:'claude-web',capabilities:{tool_calling:false}}]}),
+    async()=>true,{OMNIROUTE_REQUIRE_TOOLS:'false'});
+  await h.install();t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  const old=h.ctx.model=h.registry[0];initial=false;
+  await h.commands.get('omniroute-refresh').handler('',h.ctx);
+  assert.match(h.notices.at(-1)!,/missing|absent/);
+  assert.equal(h.ctx.model,old);assert.deepEqual(h.selections,[]);
+  await h.commands.get('omniroute-changes').handler('',h.ctx);
+  const diff=JSON.parse(h.notices.at(-1)!).changes;
+  assert.equal(diff.removed[0].id,'cw/claude-opus-5');assert.equal(diff.added[0].id,'cw/claude-sonnet-5-5');
 });
 test('catalog success and changes survive rejected or thrown selected-model updates, including deferred updates',async()=>{
   for(const failure of ['rejected','failed'])for(const deferred of [false,true]) {

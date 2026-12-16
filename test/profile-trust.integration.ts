@@ -17,7 +17,7 @@ const scenarios={
 };
 type Scenario=keyof typeof scenarios;
 
-const launchPolicies=['OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO'] as const;
+const launchPolicies=['OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO','OMNIROUTE_IMAGE_EDIT'] as const;
 type LaunchPolicy=typeof launchPolicies[number];
 // Still loopback, but not one of readConfig's automatic HTTP exceptions.
 const restrictedUrl='http://127.0.0.2:20128/v1';
@@ -156,6 +156,7 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
       const model=registry.find('omniroute','fixture-chat');
       if(policy){
         const video=handlers.has('omniroute-video'),search=registry.getProviderWebSearch('omniroute');
+        assert.equal(handlers.has('omniroute-image-edit'),trusted && policy==='OMNIROUTE_IMAGE_EDIT');
         const judges=['omniroute-systemone','omniroute-decisions'].map(id=>registry.hasProvider(id));
         if(!trusted && phase!=='clean'){
           const startupNotice=notice;

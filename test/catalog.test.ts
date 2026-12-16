@@ -33,8 +33,12 @@ test('judgments, web search and video require independent opt-ins', () => {
   assert.deepEqual(settings({ OMNIROUTE_VIDEO: 'true' }), { judgments: false, webSearch: false, video: true });
 });
 
+test('advanced image uploads are independent of native image generation and the video opt-in',()=>{
+  assert.equal(readConfig({...env,OMNIROUTE_VIDEO:'true'}).imageEdit,false);
+  assert.equal(readConfig({...env,OMNIROUTE_IMAGE_EDIT:'true'}).imageEdit,true);
+});
 test('configuration rejects invalid tool opt-ins before activation', () => {
-  for (const name of ['OMNIROUTE_JUDGMENTS', 'OMNIROUTE_WEB_SEARCH', 'OMNIROUTE_VIDEO']) {
+  for (const name of ['OMNIROUTE_JUDGMENTS', 'OMNIROUTE_WEB_SEARCH', 'OMNIROUTE_VIDEO', 'OMNIROUTE_IMAGE_EDIT']) {
     assert.throws(() => readConfig({ OMNIROUTE_BASE_URL: 'http://localhost:20128', [name]: 'yes' }), new RegExp(name));
   }
 });

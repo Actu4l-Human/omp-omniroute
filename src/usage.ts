@@ -15,7 +15,7 @@ function status(amount:UsageAmount):UsageLimit['status']{
  if(ratio!==undefined)return ratio>=1?'exhausted':ratio>=.8?'warning':'ok';
  return amount.used!==undefined && amount.limit===0?'exhausted':'unknown';
 }
-type UsageLabeler=(value:unknown,fallback:string)=>string;
+type UsageLabeler=(value:unknown,fallback:string,privateId?:string)=>string;
 type Report=UsageReport & {notes:string[]};
 function allowance(unit:UsageAmount['unit'],used:number|undefined,limit:number|undefined,exceeded:unknown,reason?:string):Pick<UsageLimit,'amount'|'status'|'notes'>{
  const amount:UsageAmount={unit,...(used!==undefined?{used}:{}),...(limit!==undefined?{limit}:{})};
@@ -94,6 +94,9 @@ function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:Usag
 }
 const limitSourceLabels:Readonly<Record<string,string>>={usage_limit:'Spend limit',budget:'Budget',token_limit:'Token limit',key_quota:'Key quota'};
 const minuteBucket='sliding minute bucket edge';
+const ruleIdPrefix='status:budget-rule:';
+const poolPrefix='budget_rule:pool:';
+const stripBidi=(text:string)=>text.replace(/\p{Bidi_Control}/gu,'');
 // OmniRoute 3.8.54+ key-scoped spend, token totals and limit entries.
 function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:UsageLabeler,expired:(at:number|undefined)=>boolean):void{
  const usage=asRecord(root.usage);const cost=asRecord(usage?.cost);const tokens=asRecord(usage?.tokens);
@@ -108,14 +111,35 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   report.limits.push(spend);
  }
  const seen=new Set<string>();
+ let hasBudgetRules=false;
  for(const entry of Array.isArray(root.limits)?root.limits:[]){
   const l=asRecord(entry);if(!l||typeof l.id!=='string'||!l.id.length||l.id.length>256||seen.has(l.id))continue;
-  const used=numeric(l.used),limit=numeric(l.limit),resetsAt=reset(l.resetAt);
-  const window=l.window==='minute'||l.window==='daily'||l.window==='weekly'||l.window==='monthly'?l.window:undefined;
+  const budgetRule=l.source==='budget_rule',used=numeric(l.used),limit=numeric(l.limit);
+  const window=l.window==='daily'||l.window==='weekly'||l.window==='monthly'||(budgetRule && l.window==='total')||(!budgetRule && l.window==='minute')?l.window:undefined;
+  const resetsAt=budgetRule && (!window || window==='total')?undefined:reset(l.resetAt);
   const unit=l.metric==='usd'||l.metric==='tokens'||l.metric==='requests'?l.metric:'unknown';
   if(used===undefined && limit===undefined && !(l.exceeded===true && window && unit!=='unknown'))continue;
   seen.add(l.id);
-  const scope=asRecord(l.scope),global=l.scope===undefined || scope?.type==='global';
+  if(budgetRule){
+   hasBudgetRules=true;
+   const pool=l.id.startsWith(poolPrefix),end=l.id.lastIndexOf(':');
+   const group=pool?l.id.slice(poolPrefix.length,end<poolPrefix.length?undefined:end):undefined;
+   const name=labelText(typeof l.label==='string'?stripBidi(l.label):l.label,'',group && stripBidi(group)).trim();
+   const kind=pool?'Budget rule shared pool':l.id.startsWith('budget_rule:allowance:')?'Budget rule personal allowance':'Budget rule';
+   const period=window==='total'?'lifetime total':window;
+   const label=`${kind}${period?` ${period}`:''}${name?` [${name}]`:''}`;
+   const id=ruleIdPrefix+opaqueId('quota','budget_rule',l.id);
+   // Exceeded describes a spend counter, not a pricing or routing verdict.
+   // Preserve priced headroom instead of forcing it to zero from that flag.
+   const reading=allowance(unit,used,limit,l.exceeded===false?false:undefined);
+   if(l.exceeded===true && reading.status!=='exhausted')(reading.notes??=[]).push('Gateway marked the spend counter exceeded.');
+   if(window==='total')(reading.notes??=[]).push('Lifetime total over recorded spend; no reset.');
+   report.limits.push({id,label:`${label} (status)`,scope:{provider:PROVIDER,windowId:id,shared:false,tier:'metered'},
+    window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},...reading});
+   continue;
+  }
+  const sourceLabel=typeof l.source==='string'&&Object.hasOwn(limitSourceLabels,l.source)?limitSourceLabels[l.source]:undefined;
+  const scope=asRecord(l.scope),global=sourceLabel!==undefined && (l.scope===undefined || scope?.type==='global' && (scope.value===null || scope.value===undefined));
   // Only the primary "budget" aliases usage.cost. "budget:monthly" etc.
   // enforce separate periods and must keep their own counters and reset times.
   let duplicate:UsageLimit|undefined;
@@ -158,7 +182,7 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
    }
    continue;
   }
-  const parts=[typeof l.source==='string'&&Object.hasOwn(limitSourceLabels,l.source)?limitSourceLabels[l.source]:'Limit'];
+  const parts=[sourceLabel??'Limit'];
   if(window)parts.push(window);
   if(unit==='tokens'||unit==='requests')parts.push(l.tokenMetric==='input'||l.tokenMetric==='output'?`${l.tokenMetric} ${unit}`:unit);
   const value=scope?.type==='provider'||scope?.type==='model'?labelText(scope.value,''):'';
@@ -169,6 +193,7 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
   if(window==='minute')(row.notes??=[]).push('Sliding minute quota: the previous bucket still counts after rollover. The bucket edge is not an unblock deadline.');
   report.limits.push(row);
  }
+ if(hasBudgetRules)report.notes.push('Budget rules show priced spend on metered routes, not enforcement. Shadow mode can report exceeded counters without blocking; fail-closed policy can block metered requests for unpriced usage on a personal allowance even below its cap.');
  const parts:string[]=[];
  if(tokens)for(const [key,label] of [['inputTokens','input'],['outputTokens','output'],['cacheReadTokens','cache read'],['cacheCreationTokens','cache write'],['reasoningTokens','reasoning']] as const){const v=numeric(tokens[key]);if(v!==undefined)parts.push(`${label}: ${v}`);}
  const listPriceUsd=numeric(cost?.listPriceUsd),unpriced=numeric(cost?.unpricedRequests);
@@ -198,7 +223,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
  const report:Report={provider:PROVIDER,fetchedAt:Date.now(),limits:[],notes:[]};
  const secrets=[key,envKey],readings:AccountReadings=new Map();
- const labelText:UsageLabeler=(value,fallback)=>safeLabel(typeof value==='string'?redactCredentials(value,secrets):value,fallback);
+ const labelText:UsageLabeler=(value,fallback,privateId)=>safeLabel(typeof value==='string'?redactCredentials(value,privateId?[...secrets,privateId]:secrets):value,fallback);
  const personal=asRecord(legacy.data?.personal);
  if(personal)mapPersonal(report,personal);
  const weekly=report.limits.find(row=>row.id==='personal:weekly');
@@ -256,19 +281,22 @@ function nativeReport(report:UsageReport):UsageReport{
   scoped=true;
   // OMP deduplicates note text. Distinguish equal readings without exposing connection IDs.
   const deadline=row.window?.resetsAt,ended=deadline!==undefined && deadline<=report.fetchedAt;
+  const rule=row.id.startsWith(ruleIdPrefix);
   const kind=row.scope.accountId?`Account ${row.scope.accountId.slice(-12)}`:row.scope.modelId?'Model'
-   :metered?'Metered routes':ended?'Past window':!row.scope.shared?'Provider':uncapped?'Uncapped':'Key';
+   :rule?`Metered routes (rule ${row.id.slice(-12)})`:metered?'Metered routes':ended?'Past window':!row.scope.shared?'Provider':uncapped?'Uncapped':'Key';
   const {used,limit,remaining,unit}=row.amount;
   const measurement=unit==='percent'?(used!==undefined?`${used}% used`:`${remaining}% remaining`)
    :`${used??'unknown'} / ${limit??'unknown'}${unit==='unknown'?'':` ${unit}`}`;
-  notes.push(`${kind}: ${row.label}: ${measurement}, ${row.status}${deadline===undefined?'':`, ${ended?'ended':'resets'} ${new Date(deadline).toISOString()}`}${row.notes?`. ${row.notes.join(' ')}`:''}`);
+  const headroom=rule && !ended && unit==='usd' && remaining!==undefined?`, ${Number(remaining.toFixed(6))} usd priced headroom`:'';
+  const timing=deadline===undefined?'':`, ${ended?'ended':rule?'counter resets':'resets'} ${new Date(deadline).toISOString()}`;
+  notes.push(`${kind}: ${row.label}: ${measurement}${headroom}, ${row.status}${timing}${row.notes?`. ${row.notes.join(' ')}`:''}`);
   return false;
  });
  return report;
 }
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
  // Only live reports include self-service budgets.
- return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?21:19,retainLastGoodOnFailure:false,validatesCredentials:false,
+ return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?22:19,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
  fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
 }

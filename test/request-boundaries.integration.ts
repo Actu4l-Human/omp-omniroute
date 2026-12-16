@@ -3,7 +3,10 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthStorage,shouldSendServiceTier,streamSimple,type Context,type Effort,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
+import {Agent} from '@oh-my-pi/pi-agent-core';
+import {AuthStorage,isBillingCapUsageLimit,shouldSendServiceTier,streamSimple,type Context,type Effort,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
+import {status as errorStatus} from '@oh-my-pi/pi-ai/error';
+import {type} from '@oh-my-pi/omptype';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
@@ -13,7 +16,8 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type {SessionHeader} from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {installOmniRoute} from '../src/extension.ts';
 import {registerOmniRouteProvider,type Registration} from '../src/registration.ts';
@@ -27,6 +31,8 @@ const priced={id:'fixture-chat',pricing:{input:1,output:2}};
 const [chat,responses]=mapCatalog({data:[priced,{id:'codex/gpt-6.1-sol',api_format:'responses'}]},config,{},true)
   .models.map(row=>buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl}));
 const frame=(value:unknown)=>`data: ${JSON.stringify(value)}\n\n`;
+const responsesEvents=(events:readonly {type:string}[])=>new Response(
+  events.map(event=>`event: ${event.type}\n${frame(event)}`).join(''),{headers:{'content-type':'text/event-stream'}});
 
 function chatReply(id:string,content:string,usage:Record<string,number>,model=priced.id){
   const chunk={id,object:'chat.completion.chunk',model};
@@ -278,6 +284,183 @@ async function exchange(target:Model,options:SimpleStreamOptions,reply:()=>Respo
   const {headers,url}=request;
   return {headers,body,path:new URL(url).pathname,wire:JSON.stringify({url,headers:[...headers],body})};
 }
+
+test('translated Responses refusal deltas arrive as one answer without replacing or duplicating the text',async()=>{
+  await withRegistry(async(registry,bind)=>{
+    const id='openai/gpt-55';
+    await bind(async()=>Response.json({data:[{id,owned_by:'openai',api_format:'responses'}]}));
+    await registry.refreshRuntimeProviders('online');
+    const model=registry.find('omniroute',id)!;
+    const refusal='I cannot help with that.';
+    const response={id:'resp_refusal',object:'response',created_at:1,model:id,error:null};
+    const item={id:'msg_resp_refusal_0',type:'message',role:'assistant'};
+    const identity={item_id:item.id,output_index:0,content_index:0};
+    const part={type:'refusal',refusal};
+    const completed={...item,status:'completed',content:[part]};
+    const frames=[
+      {type:'response.created',response:{...response,status:'in_progress',output:[]}},
+      {type:'response.output_item.added',output_index:0,item:{...item,status:'in_progress',content:[]}},
+      {type:'response.content_part.added',...identity,part:{type:'refusal',refusal:''}},
+      {type:'response.refusal.delta',...identity,delta:'I cannot '},
+      {type:'response.refusal.delta',...identity,delta:'help with that.'},
+      {type:'response.refusal.done',...identity,refusal},
+      {type:'response.content_part.done',...identity,part},
+      {type:'response.output_item.done',output_index:0,item:completed},
+      {type:'response.completed',response:{...response,status:'completed',output:[completed],
+        usage:{input_tokens:8,output_tokens:6,total_tokens:14}}},
+    ];
+    const events=streamSimple(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(2500),
+      fetch:async(input,init)=>{
+        const request=new Request(input,init);
+        expect(new URL(request.url).pathname).toBe('/v1/responses');
+        expect(await request.json()).toMatchObject({model:id,stream:true});
+        return responsesEvents(frames);
+      }});
+    const deltas:string[]=[];
+    for await(const event of events)if(event.type==='text_delta')deltas.push(event.delta);
+    expect(deltas).toEqual(['I cannot ','help with that.']);
+    expect(await events.result()).toMatchObject({stopReason:'stop',model:id,
+      content:[{type:'text',text:refusal}],usage:{input:8,output:6,totalTokens:14}});
+  });
+},10000);
+
+for(const failOnAbort of [false,true]){
+  test(`translated Responses abort ${failOnAbort?'reports failure':'retains legacy completion'} and keeps usage`,async()=>{
+    await withRegistry(async(registry,bind)=>{
+      const id='gemini/gemini-2.5-pro';
+      const registration=await bind(async()=>Response.json({data:[{...priced,id,owned_by:'gemini',api_format:'responses'}]}));
+      await registry.refreshRuntimeProviders('online');
+      const model=registry.find('omniroute',id)!;
+      const response={id:'resp_partial',object:'response',created_at:1,model:id};
+      const part={type:'output_text',text:'First observation.',annotations:[],logprobs:[]};
+      const item={type:'message',id:'msg_partial',role:'assistant',status:'completed',content:[part]};
+      const identity={item_id:item.id,output_index:0,content_index:0};
+      const frames=[
+        {type:'response.created',response:{...response,status:'in_progress',error:null,output:[]}},
+        {type:'response.output_item.added',output_index:0,item:{...item,status:'in_progress',content:[]}},
+        {type:'response.content_part.added',...identity,part:{...part,text:''}},
+        {type:'response.output_text.delta',...identity,delta:part.text,logprobs:[]},
+        {type:'response.output_item.done',output_index:0,item},
+        {type:failOnAbort?'response.failed':'response.completed',response:{...response,
+          status:failOnAbort?'failed':'completed',output:[item],usage:{input_tokens:50,output_tokens:10,total_tokens:60},
+          error:failOnAbort?{code:'502',type:'server_error',message:'Upstream ended the turn early (finish_reason: abort)'}:null}},
+      ];
+      let requests=0;
+      const events=streamSimple(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(2500),
+        fetch:async input=>{
+          expect(new URL(input instanceof Request?input.url:String(input)).pathname).toBe('/v1/responses');
+          expect(++requests).toBe(1);
+          return responsesEvents(frames);
+        }});
+      const outcomes:string[]=[];
+      const deltas:string[]=[];
+      for await(const event of events){
+        if(event.type==='text_delta')deltas.push(event.delta);
+        if(event.type==='done'||event.type==='error')outcomes.push(event.type);
+      }
+      expect(outcomes).toEqual([failOnAbort?'error':'done']);
+      expect(deltas).toEqual(['First observation.']);
+      const outcome=failOnAbort?'error':'stop';
+      expect(await events.result()).toMatchObject({stopReason:outcome,usage:{input:50,output:10,totalTokens:60}});
+      expect(registration.inspection.lastRequest).toMatchObject({outcome,observedResponses:1,
+        tokens:{input:50,output:10,total:60},cost:{source:'estimated'}});
+      expect(registration.inspection.lastRequest?.cost.usd).toBeCloseTo(0.00007,12);
+      expect(JSON.stringify(registration.inspection.lastRequest)).not.toMatch(/First observation|Upstream ended the turn early/);
+    });
+  },10000);
+}
+
+test('a translated custom tool call executes once and returns its exact argument and call ID in the Chat loop',async()=>{
+  await withRegistry(async(registry,bind)=>{
+    const id='codex/gpt-55';
+    await bind(async()=>Response.json({data:[{id,owned_by:'codex',supported_endpoints:['chat','responses']}]}));
+    await registry.refreshRuntimeProviders('online');
+    const model=registry.find('omniroute',id)!;
+    const executionInput='line one: "quoted"\nline two: λ \\ path';
+    const callId='call_ct1',toolName='inspect_text';
+    const execution:{id:string;input:string}[]=[];
+    const calls:Record<string,unknown>[]=[];
+    const agent=new Agent({initialState:{model,tools:[{name:toolName,label:'Inspect text',
+      description:'Measure the supplied text',parameters:type({input:'string'}),intent:'omit',
+      execute:async(id,args)=>{
+        execution.push({id,input:args.input});
+        return {content:[{type:'text',text:`Measured ${args.input.split('\n').length} lines`}],details:{}};
+      }}]},getApiKey:async()=>'fixture-key',streamFn:(target,input,options)=>streamSimple(target,input,{
+      ...options,signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+        const request=new Request(input,init);
+        expect(new URL(request.url).pathname).toBe('/v1/chat/completions');
+        expect(request.headers.get('authorization')).toBe('Bearer fixture-key');
+        const payload=await request.json() as Record<string,unknown>;
+        expect(payload.model).toBe(id);
+        calls.push(payload);
+        if(calls.length===1){
+          const chunk={id:'chatcmpl_custom',object:'chat.completion.chunk',model:id};
+          const choice=(delta:object,finish_reason:string|null=null)=>frame({...chunk,choices:[{index:0,delta,finish_reason}]});
+          return new Response(choice({role:'assistant',tool_calls:[{index:0,id:callId,type:'function',function:{name:toolName,arguments:''}}]})+
+            choice({tool_calls:[{index:0,function:{arguments:JSON.stringify({input:executionInput})}}]})+
+            choice({},'tool_calls')+frame({...chunk,choices:[],usage:{prompt_tokens:10,completion_tokens:8,total_tokens:18}})+'data: [DONE]\n\n',
+          {headers:{'content-type':'text/event-stream'}});
+        }
+        expect(calls.length).toBe(2);
+        return chatReply('chatcmpl_tool_result','Tool result received.',{prompt_tokens:19,completion_tokens:4,total_tokens:23},id);
+      },
+    })});
+    await agent.prompt('Measure this text using inspect_text.');
+    expect(execution).toEqual([{id:callId,input:executionInput}]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].tools).toEqual([expect.objectContaining({type:'function',function:expect.objectContaining({name:toolName})})]);
+    const messages=calls[1].messages as Record<string,unknown>[];
+    const toolCalls=messages.flatMap(message=>(message.tool_calls??[]) as {id:string;function:{name:string;arguments:string}}[]);
+    expect(toolCalls).toHaveLength(1);
+    expect(toolCalls[0]).toMatchObject({id:callId,function:{name:toolName}});
+    expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({input:executionInput});
+    expect(messages.filter(message=>message.role==='tool')).toEqual([
+      expect.objectContaining({tool_call_id:callId,content:'Measured 2 lines'}),
+    ]);
+    expect(agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:'Tool result received.'}]});
+  });
+},10000);
+
+for(const [failure,wording] of [
+  ['exhausted credit','Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.'],
+  ['invalid request','messages: required field is missing'],
+] as const)test(`native Messages distinguishes Anthropic ${failure} from ordinary 400 errors before rotating keys`,async()=>{
+  await withRegistry(async(registry,bind)=>{
+    await bind(async()=>Response.json({data:[messagesRow]}));
+    await registry.refreshRuntimeProviders('online');
+    const model=registry.find('omniroute',messagesRow.id)!;
+    const sent:string[]=[];
+    const resolution:{status:number|undefined;rotate:boolean;billing:boolean}[]=[];
+    const events=streamSimple(model,context,{signal:AbortSignal.timeout(2500),
+      apiKey:({error,lastChance})=>{
+        if(!error)return 'fixture-credit-empty';
+        const status=errorStatus(error);
+        resolution.push({status,rotate:lastChance,billing:isBillingCapUsageLimit(status,String(error))});
+        return 'fixture-credit-full';
+      },
+      fetch:async(input,init)=>{
+        const request=new Request(input,init);
+        expect(new URL(request.url).pathname).toBe('/v1/messages');
+        expect(await request.json()).toMatchObject({model:messagesRow.id});
+        const auth=request.headers.get('x-api-key')??request.headers.get('authorization')?.replace(/^Bearer /,'');
+        sent.push(auth??'');
+        if(auth==='fixture-credit-full')return messagesReply();
+        return Response.json({type:'error',error:{type:'invalid_request_error',message:wording}},{status:400});
+      },
+    });
+    for await(const _ of events){}
+    const result=await events.result();
+    if(failure==='exhausted credit'&&compareVersions(VERSION,'19.7.0')>=0){
+      expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
+      expect(sent).toEqual(['fixture-credit-empty','fixture-credit-full']);
+      expect(resolution).toEqual([{status:400,rotate:true,billing:true}]);
+    }else{
+      expect(result).toMatchObject({stopReason:'error',errorStatus:400});
+      expect(sent).toEqual(['fixture-credit-empty']);
+      expect(resolution).toEqual([]);
+    }
+  });
+},10000);
 
 function messagesReply(){
   const event=(type:string,data:object)=>`event: ${type}\n${frame({type,...data})}`;

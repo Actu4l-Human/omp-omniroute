@@ -62,6 +62,7 @@ test('paid requests send JSON once to the configured gateway; fal polling only r
  for(const [endpoint,path,body] of [
   ['search','search',{query:'test'}],
   ['video','videos/generations',{model:'video/test',prompt:'fixture'}],
+  ['imageEdit','images/edits',{model:'image/test',prompt:'fixture',image:'data:image/png;base64,AAAA'}],
   ['falSubmit','fal/run',{endpoint_id:'fal/test',input:{prompt:'fixture'},transport:'queue'}],
  ] as const){
   const result=await requestGateway(local,endpoint,'fixture-key',send,{body});
@@ -74,10 +75,10 @@ test('paid requests send JSON once to the configured gateway; fal polling only r
   assert.equal(result.headers.get('x-request-id'),'request-42');
  }
  await requestGateway(local,'falStatus','fixture-key',send,{jobId:'job-42'});
- assert.equal(requests.length,4);
- assert.equal(requests[3].url,'http://127.0.0.1:8888/prefix/v1/fal/jobs/job-42?result=true');
- assert.equal(requests[3].method,'GET');
- assert.equal(requests[3].body,null);
+ assert.equal(requests.length,5);
+ assert.equal(requests[4].url,'http://127.0.0.1:8888/prefix/v1/fal/jobs/job-42?result=true');
+ assert.equal(requests[4].method,'GET');
+ assert.equal(requests[4].body,null);
  for(const request of requests){
   assert.equal(request.redirect,'error');
   assert.equal(request.headers.get('authorization'),'Bearer fixture-key');
@@ -126,22 +127,80 @@ test('invalid job IDs, credentials, cancellation and unserializable bodies never
  await assert.rejects(requestGateway(local,'falSubmit','fixture-key',send,{body}),e=>e instanceof GatewayError && !e.message.includes('private'));
  assert.equal(sent,false);
 });
-test('paid request failures never retry, reflect private data or follow redirects',async()=>{
- for(const [response,code,status] of [
-  [new Response('private',{status:401}),'http',401],
-  [Response.redirect('http://127.0.0.1:8889/private',307),'http',307],
-  [new Response('private',{status:503}),'http',503],
-  [new Response('private'),'invalid-json',undefined],
-  [new Response('['.repeat(65)+']'.repeat(65)),'too-deep',undefined],
-  [new Error('private'),'network',undefined],
+test('paid video and image edit failures never retry, reflect private data or follow redirects',async()=>{
+ for(const endpoint of ['video','imageEdit'] as const)for(const [reply,code,status] of [
+  [()=>new Response('private',{status:401}),'http',401],
+  [()=>Response.redirect('http://127.0.0.1:8889/private',307),'http',307],
+  [()=>new Response('private',{status:503}),'http',503],
+  [()=>new Response('private'),'invalid-json',undefined],
+  [()=>new Response('['.repeat(65)+']'.repeat(65)),'too-deep',undefined],
+  [()=>{throw new Error('private');},'network',undefined],
  ] as const){
   let calls=0;
-  await assert.rejects(requestGateway(local,'video','private-key',async()=>{
+  await assert.rejects(requestGateway(local,endpoint,'private-key',async()=>{
    calls++;
-   if(response instanceof Error)throw response;
-   return response;
+   return reply();
   },{body:{prompt:'private'}}),e=>e instanceof GatewayError && e.code===code && e.status===status && !e.message.includes('private'));
   assert.equal(calls,1);
+ }
+});
+test('structured budget denials surface only fixed diagnostics at their documented HTTP statuses',async()=>{
+ for(const [status,policyCode,hint] of [
+  [400,'budget_allowance_exceeded',/allowance/i],
+  [400,'budget_pool_exceeded',/pool/i],
+  [400,'budget_unpriced_usage',/pricing/i],
+  [429,'budget_exceeded',/budget/i],
+ ] as const){
+  await assert.rejects(requestGateway(local,'search','fixture-key',async()=>Response.json({
+   error:{code:policyCode,message:'private-error',reset_at:'private-reset',upstream_details:{secret:'fixture-key'}},
+  },{status}),{body:{query:'fixture'}}),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.status,status);
+   assert.equal(e.policyCode,policyCode);
+   assert.match(e.message,hint);
+   assert.doesNotMatch(JSON.stringify(e)+String(e),/private-|fixture-key/);
+   return true;
+  });
+ }
+});
+test('lookalike or oversized policy bodies preserve the generic HTTP diagnostic',async()=>{
+ const denied={error:{code:'budget_allowance_exceeded',message:'private-error'}};
+ let cancelled=false;
+ const input=new TextEncoder().encode(JSON.stringify(denied)+' '.repeat(64*1024));
+ for(const response of [
+  Response.json({code:'budget_allowance_exceeded',error:{message:'private-error'}},{status:400}),
+  Response.json({error:{code:'private-code',message:'budget_allowance_exceeded'}},{status:400}),
+  Response.json({error:{code:'budget_exceeded'}},{status:400}),
+  Response.json({error:{code:'__proto__'}},{status:400}),
+  Response.json(denied,{status:429}),
+  new Response(JSON.stringify(denied),{status:400}),
+  new Response(JSON.stringify(denied).slice(0,-1),{status:400,headers:{'content-type':'application/json'}}),
+  new Response(new ReadableStream({start(stream){stream.enqueue(input);},cancel(){cancelled=true;}}),
+   {status:400,headers:{'content-type':'application/json'}}),
+ ]){
+  await assert.rejects(requestGateway(local,'search','fixture-key',async()=>response,{body:{query:'fixture'}}),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.message,`OmniRoute request failed (HTTP ${response.status})`);
+   assert.equal(e.policyCode,undefined);
+   return true;
+  });
+ }
+ assert.equal(cancelled,true);
+});
+test('reading a stalled gateway error cannot escape request cancellation or the deadline',{timeout:1000},async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const code of ['cancelled','timeout']){
+  let cancelled=false;
+  const abort=new AbortController();
+  const pending=requestGateway(local,'search','fixture-key',async()=>new Response(new ReadableStream({
+   cancel(){cancelled=true;},
+  }),{status:400,headers:{'content-type':'application/json'}}),{body:{query:'fixture'},signal:abort.signal,timeoutMs:150});
+  const rejected=assert.rejects(pending,{code});
+  await nextTurn();
+  if(code==='cancelled')abort.abort('private-abort-reason');
+  else t.mock.timers.tick(150);
+  await rejected;
+  assert.equal(cancelled,true);
  }
 });
 test('streamed search results preserve split UTF-8 text and hide reader failures',async()=>{
@@ -162,7 +221,7 @@ test('search keeps the small response limit while media results remain bounded',
  const body={prompt:'fixture'};
  const send:typeof fetch=async()=>new Response(' '.repeat(5*1024*1024)+'{}');
  await assert.rejects(requestGateway(local,'search','fixture-key',send,{body}),{code:'too-large'});
- for(const endpoint of ['video','falSubmit','falStatus'] as const){
+ for(const endpoint of ['video','imageEdit','falSubmit','falStatus'] as const){
   const options=endpoint==='falStatus'?{jobId:'job-42'}:{body};
   const result=await requestGateway(local,endpoint,'fixture-key',send,options);
   assert.deepEqual(result.payload,{});

@@ -12,7 +12,10 @@ function signature(catalog:Catalog,model:OmniRouteModel):Record<ChangeCategory,u
   const meta=speech??catalog.metadata.get(model.id);
   return {
     rates:[model.cost,meta?.pricingStatus,meta?.creditMetered,sorted(meta?.missingPriceFields)],
-    capabilities:[model.reasoning,model.supportsTools,meta?.tools,sorted(model.input),sorted(model.speechFormats),model.thinking?.mode,sorted(model.thinking?.efforts),model.compat && 'supportsReasoningEffort' in model.compat ? model.compat.supportsReasoningEffort : undefined,model.compat && 'reasoningDisableMode' in model.compat ? model.compat.reasoningDisableMode : undefined],
+    capabilities:[model.reasoning,meta?.fixedEffort,meta?.alwaysReasons,model.supportsTools,meta?.tools,sorted(model.input),
+      sorted(model.speechFormats),model.thinking?.mode,sorted(model.thinking?.efforts),
+      model.compat && 'supportsReasoningEffort' in model.compat ? model.compat.supportsReasoningEffort : undefined,
+      model.compat && 'reasoningDisableMode' in model.compat ? model.compat.reasoningDisableMode : undefined],
     limits:[model.contextWindow,model.maxTokens,model.imageCountBudget,meta?.limits?.contextLength,meta?.limits?.maxInputTokens,meta?.limits?.maxOutputTokens],
     transport:[model.kind,model.api==='omniroute-chat'?'openai-completions':model.api],
   };

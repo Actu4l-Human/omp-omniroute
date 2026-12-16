@@ -7,6 +7,14 @@ import { redactCredentials } from './redaction.ts';
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
 /** Anthropic `speed` literals; OMP sends `fast` for a `priority` selection and the stream may echo either. */
 const CLAUDE_SPEEDS=['fast','standard'] as const;
+// OMP's sticky provider-session serialization changes on our native transports.
+const PROVIDER_LATCHES=['strict-tools','cache-control','cache-control-options','image-cap','thinking-prefix-drop',
+  'encrypted-reasoning','native-history','thinking-replay','unsigned-thinking-replay','fast-mode','additional-tools'] as const;
+const REASONING_MODES=['adaptive','enabled','disabled','pro','off','none'] as const;
+const REASONING_EFFORTS=['off','none','minimal','low','medium','high','xhigh','max'] as const;
+const MAX_REASONING_BODY_CHARS=32*1024;
+type ProviderLatchName=typeof PROVIDER_LATCHES[number];
+type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REASONING_EFFORTS[number];};
 /** Responses API events whose `response` envelope reports the served tier and usage. */
 const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.failed','response.done'] as const;
 const RATE_LIMIT=/^anthropic-ratelimit-(?:requests|(?:input-|output-)?tokens)-(?:limit|remaining|reset)$/;
@@ -24,15 +32,24 @@ export interface RequestRecord {
   startedAt:string; finishedAt:string; elapsedMs:number; ttftMs?:number; outcome:string;
   /** Provider waits, including unbilled HTTP retries. Delay is scheduled, not measured. */
   retries?:{count:number;reasons:Record<string,number>;delayMs:number};
+  /** Observed failed or interrupted attempts; excludes successful empty completions and does not count retry notices as attempts. */
+  failedAttempts?:number;
+  /** Allowlisted sticky OMP serialization changes, including flips during a replay. */
+  providerLatches?:Partial<Record<ProviderLatchName,number>>;
   tokens?:{input?:number;output?:number;cacheRead?:number;cacheWrite?:number;total?:number};
   cost:{source:'reported'|'estimated'|'unknown';usd?:number};
   /** Catalog estimate before any accounting override, explicit incremental bill, and final OMP total. */
   estimatedUsd?:number; reportedUsd?:number; reportedCostSource?:UsageCost['source']|'cache-hit'; ompTotalUsd?:number;
   gatewayCostHeaderUsd?:number; cacheHit?:boolean; costSavedUsd?:number; providerCredits?:number;
   rateLimits?:Record<string,string>;
-  discardedAttempts?:{count:number;reasons:Record<string,number>;tokens:number;reportedUsd?:number};
+  /** Unpriced attempts lack reported USD; unpriced is explicit when mixed with reported amounts. */
+  discardedAttempts?:{count:number;reasons:Record<string,number>;tokens:number;reportedUsd?:number;unpriced?:number};
   /** Tier sent on the wire: an OpenAI `service_tier` or Claude `speed` literal. Absent until a request payload was observed. */
   requestedTier?:RequestedTier;
+  /** Known options on the last readable, bounded outgoing payload, not reasoning applied by the server. */
+  requestedReasoning?:RequestedReasoning;
+  /** Known settings from OMP's prepared payload when that dispatch's wire body was unavailable. */
+  preparedReasoning?:RequestedReasoning;
   /** Tier the response itself reported, never inferred from the request or the host message. This is what the response said, not confirmed service. `unknown` means no recognized tier was observed in this response. */
   servedTier?:ServedTier;
 }
@@ -44,6 +61,21 @@ function headerUsd(value:unknown):number|undefined {
   return usd===0&&/[1-9]/.test(value)?undefined:nonnegative(usd);
 }
 const literal=<T extends string>(v:unknown,allow:readonly T[]):v is T=>typeof v==='string'&&(allow as readonly string[]).includes(v);
+function readRequestedReasoning(payload:unknown):RequestedReasoning|undefined {
+  const body=obj(payload);
+  const reasoning=obj(body.reasoning),thinking=obj(body.thinking),template=obj(body.chat_template_kwargs);
+  const enabled=reasoning.enabled??body.enable_thinking??template.enable_thinking??template.thinking;
+  const mode=reasoning.mode??thinking.type??(typeof enabled==='boolean'?(enabled?'enabled':'disabled'):undefined);
+  const effort=body.reasoning_effort??reasoning.effort??thinking.effort??obj(body.output_config).effort??template.reasoning_effort;
+  const recognizedMode=literal(mode,REASONING_MODES),recognizedEffort=literal(effort,REASONING_EFFORTS);
+  if(recognizedMode||recognizedEffort)return {...(recognizedMode?{mode}:{}),...(recognizedEffort?{effort}:{})};
+}
+function readWireReasoning(body:string):RequestedReasoning|null|undefined {
+  // OMP can mutate Responses efforts after onPayload or reuse a payload on
+  // retry. Don't reparse large prompts or claim that an earlier effort was sent.
+  if(body.length>MAX_REASONING_BODY_CHARS)return;
+  try{return readRequestedReasoning(JSON.parse(body))??null;}catch{/* No readable JSON observation. */}
+}
 const httpStatus=(value:unknown):value is number=>typeof value==='number'&&Number.isInteger(value)&&value>=100&&value<=599;
 function retryReason(status:unknown,reason:unknown):string {
   if(httpStatus(status)&&status>=400)return `http-${status}`;
@@ -83,8 +115,9 @@ export interface AttemptObserver {
   readonly reportedCost:number|undefined;
   readonly discardReason:DiscardedAttemptReason;
   discarded(message:unknown,reason:DiscardedAttemptReason):void;
-  payload():void;
+  payload(payload?:unknown,serializedBody?:string):void;
   failedResponse(status:number):void;
+  failedTransport():void;
 }
 export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[],inspect=true) {
   let info:Partial<RequestRecord>={};let attempts=0;
@@ -104,21 +137,33 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     info.reportedCostSource=amount.source;
   };
   // Not reset by response(): discarded attempts precede the delivered one.
-  let discardedCount=0,discardedTokens=0,discardedUsd:number|undefined;const discardedReasons:Record<string,number>={};
+  let discardedCount=0,discardedUnpriced=0,discardedTokens=0,discardedUsd:number|undefined;
+  const discardedReasons:Record<string,number>={};
+  let dispatched=false,failed=false,priorFailures=0;
+  let providerLatches:RequestRecord['providerLatches'];
   // A retry may reuse prepared parameters without calling onPayload again.
   // Stage only the allowlisted selection, never the body or an unrecognized value.
   let prepared:RequestedTier|undefined,requested:RequestedTier|undefined;
+  let stagedReasoning:RequestedReasoning|undefined;
+  let requestedReasoning:RequestedReasoning|null|undefined;
+  let preparedReasoning:RequestedReasoning|undefined;
   const prepare=(payload:unknown)=>{
+    stagedReasoning=undefined;
     if(!payload||typeof payload!=='object'||Array.isArray(payload))return;
     const body=payload as Record<string,unknown>;
     const speed=body.service_tier===undefined;
     const sent=speed?body.speed:body.service_tier;
     prepared=sent===undefined?'not-requested':literal(sent,speed?CLAUDE_SPEEDS:OPENAI_TIERS)?sent:'other';
+    stagedReasoning=readRequestedReasoning(body);
   };
   let served:Tier|undefined;
   let retries:RequestRecord['retries'];
   let emptyRetry=false;
   const resetAttempt=()=>{info={};served=undefined;emptyRetry=false;};
+  const retireFailure=()=>{
+    if(failed)priorFailures++;
+    dispatched=failed=false;
+  };
   const noteServed=<T extends Tier>(v:unknown,allow:readonly T[])=>{if(literal(v,allow))served=v;};
   const text=(v:unknown)=>typeof v==='string'&&v.length>0?redactText(v,secrets):undefined;
   return {
@@ -134,7 +179,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         info.reportedCostSource='cache-hit';
       }
       if(!inspect)return;
-      if(httpStatus(response.status))info.status=response.status;
+      if(httpStatus(response.status)){
+        dispatched=true;
+        info.status=response.status;
+        if(response.status>=400)failed=true;
+      }
       info.requestId=text(h['x-omniroute-request-id'])??text(response.requestId);
       info.upstreamProvider=text(h['x-omniroute-provider']);
       info.servedModel=text(h['x-omniroute-model']);
@@ -148,14 +197,33 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     prepare,
     /** Actual dispatch, with either a fresh payload or the last staged selection. */
-    payload(payload?:unknown) {
+    payload(payload?:unknown,serializedBody?:string) {
       resetAttempt();
+      if(!inspect)return;
+      retireFailure();
+      dispatched=true;
       if(payload!==undefined)prepare(payload);
       requested=prepared;
+      requestedReasoning=serializedBody!==undefined?readWireReasoning(serializedBody)
+        :payload!==undefined?stagedReasoning??null:undefined;
+      preparedReasoning=requestedReasoning===undefined?stagedReasoning:undefined;
+      stagedReasoning=undefined;
     },
     /** Non-2xx responses can bypass OMP's response hook. Don't count them as hook observations. */
     failedResponse(status:number) {
-      if(inspect&&httpStatus(status))info.status=status;
+      if(!inspect||!httpStatus(status))return;
+      info.status=status;
+      if(status>=300)failed=true;
+    },
+    failedTransport() {
+      if(inspect)failed=true;
+    },
+    latch(value:unknown):void {
+      if(!inspect)return;
+      const {name}=obj(value);
+      if(!literal(name,PROVIDER_LATCHES))return;
+      providerLatches??={};
+      providerLatches[name]=(providerLatches[name]??0)+1;
     },
     /** One SSE frame; `event` is the frame's `event:` name when the transport supplies one. */
     sse(data:string,event?:string|null,observe?:ObserveUsage) {
@@ -173,6 +241,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         if(envelope!==frame.usage)noteUsage(envelope,type,observe);
         noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
+        if(type==='response.failed'||type==='error'||frame.error)failed=true;
         // Chat chunks name the model at the top level; Responses and Messages name it inside their envelope.
         const envelopeModel=type==='message_start'?obj(frame.message).model:response.model;
         info.responseModel??=text(frame.model)??text(envelopeModel);info.upstreamProvider??=text(frame.provider);info.requestId??=text(frame.id);
@@ -189,10 +258,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     retry(value:unknown):void {
       if(!value||typeof value!=='object'||Array.isArray(value))return;
       // OMP reports the wait BEFORE the billing hook. Leave the old cost intact until discard or replay.
-      emptyRetry=obj(value).reason==='empty completion';
-      if(!inspect)return;
       const {status,reason,delayMs}=obj(value);
+      emptyRetry=reason==='empty completion';
+      if(!inspect)return;
       const bucket=retryReason(status,reason);
+      if(dispatched&&!emptyRetry&&bucket!=='empty-completion')failed=true;
       retries??={count:0,reasons:{},delayMs:0};
       retries.count++;
       retries.reasons[bucket]=(retries.reasons[bucket]??0)+1;
@@ -206,7 +276,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const bucket=reason==='empty-completion'||reason==='provider-error'?reason:'other';
       discardedReasons[bucket]=(discardedReasons[bucket]??0)+1;
       discardedTokens+=nonnegative(obj(obj(message).usage).totalTokens)??0;
-      if(info.reportedUsd!==undefined)discardedUsd=(discardedUsd??0)+info.reportedUsd;
+      if(info.reportedUsd===undefined)discardedUnpriced++;
+      else discardedUsd=(discardedUsd??0)+info.reportedUsd;
+      if(reason==='provider-error')failed=true;
+      retireFailure();
       resetAttempt();
     },
     get reportedCost(){return info.reportedUsd;},
@@ -218,16 +291,23 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const estimatedUsd=pricingStatus==='estimated'?nonnegative(originalTotal===undefined?ompTotalUsd:originalTotal):undefined;
       const source=info.reportedUsd!==undefined?'reported':estimatedUsd!==undefined?'estimated':'unknown';
       const ttftMs=info.ttftMs??nonnegative(m.ttft);
+      const interrupted=dispatched&&!emptyRetry&&(m.stopReason==='error'||m.stopReason==='aborted');
+      const failedAttempts=priorFailures+(failed||interrupted?1:0);
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
         ...(info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
         ...(ttftMs!==undefined?{ttftMs}:{}),
         ...(retries?{retries:{...retries,reasons:{...retries.reasons}}}:{}),
+        ...(failedAttempts?{failedAttempts}:{}),
+        ...(providerLatches?{providerLatches:{...providerLatches}}:{}),
+        ...(requestedReasoning?{requestedReasoning:{...requestedReasoning}}:{}),
+        ...(preparedReasoning?{preparedReasoning:{...preparedReasoning}}:{}),
         ...(requested!==undefined?{requestedTier:requested}:{}),servedTier:served??'unknown',
         startedAt:new Date(started).toISOString(),finishedAt:new Date(ended).toISOString(),elapsedMs:Math.max(0,ended-started),
         outcome:text(m.stopReason)??'error',
         tokens:originalTotal===null?undefined:{input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens)},
         ompTotalUsd,estimatedUsd,
-        ...(discardedCount>0?{discardedAttempts:{count:discardedCount,reasons:{...discardedReasons},tokens:discardedTokens,...(discardedUsd!==undefined?{reportedUsd:discardedUsd}:{})}}:{}),
+        ...(discardedCount>0?{discardedAttempts:{count:discardedCount,reasons:{...discardedReasons},tokens:discardedTokens,
+          ...(discardedUsd!==undefined?{reportedUsd:discardedUsd,...(discardedUnpriced?{unpriced:discardedUnpriced}:{})}:{})}}:{}),
         cost:{source,...(source!=='unknown'?{usd:info.reportedUsd??estimatedUsd}:{})},
       };
     },

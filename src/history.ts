@@ -1,5 +1,73 @@
 import {sessionTag,type RequestRecord} from './telemetry.ts';
 
+function isFailed(record:RequestRecord):boolean {
+  return record.outcome==='error'||record.outcome==='aborted'||(record.status??0)>=400;
+}
+
+type CostBreakdown={reported:{count:number;usd?:number};estimated:{count:number;usd?:number};unknown:number};
+const addCounts=(target:Record<string,number>,source:Record<string,number|undefined>)=>{
+  for(const [name,count] of Object.entries(source))if(count!==undefined)target[name]=(target[name]??0)+count;
+};
+
+/** Roll up only caller-selected local records; never treat retry notifications, estimates, or savings as extra charges. */
+export function summarizeRequests(rows:readonly RequestRecord[]) {
+  const cache:{hits:number;misses:number;unknown:number;readTokens:number;readObservations:number;
+    writeTokens:number;writeObservations:number;savedUsd?:number;savingsObservations:number}=
+    {hits:0,misses:0,unknown:0,readTokens:0,readObservations:0,writeTokens:0,writeObservations:0,savingsObservations:0};
+  const providerLatches:Record<string,number>={};
+  const retries={count:0,requests:0,delayMs:0,reasons:{} as Record<string,number>};
+  const delivered:CostBreakdown={reported:{count:0},estimated:{count:0},unknown:0};
+  const failedFinal:CostBreakdown={reported:{count:0},estimated:{count:0},unknown:0};
+  const discarded:{count:number;reasons:Record<string,number>;tokens:number;reportedCount:number;reportedUsd?:number;unpriced:number}=
+    {count:0,reasons:{},tokens:0,reportedCount:0,unpriced:0};
+  let failedRequests=0,failedAttempts=0;
+  for(const row of rows){
+    const failed=isFailed(row);
+    if(failed)failedRequests++;
+    failedAttempts+=row.failedAttempts??0;
+    const final=failed?failedFinal:delivered;
+    const {source,usd}=row.cost;
+    if(source==='unknown'||usd===undefined)final.unknown++;
+    else {
+      const bucket=final[source];
+      bucket.count++;
+      bucket.usd=(bucket.usd??0)+usd;
+    }
+    if(row.cacheHit===true)cache.hits++;
+    else if(row.cacheHit===false)cache.misses++;
+    else cache.unknown++;
+    // Semantic cache hits replay prior token counters; do not count them as
+    // fresh upstream prompt-cache reads/writes. Unknown gateway status can
+    // still have observed prompt-cache counters on the final attempt.
+    if(row.cacheHit!==true){
+      const {cacheRead,cacheWrite}=row.tokens??{};
+      if(cacheRead!==undefined){cache.readObservations++;cache.readTokens+=cacheRead;}
+      if(cacheWrite!==undefined){cache.writeObservations++;cache.writeTokens+=cacheWrite;}
+    }
+    if(row.costSavedUsd!==undefined){
+      cache.savingsObservations++;
+      cache.savedUsd=(cache.savedUsd??0)+row.costSavedUsd;
+    }
+    if(row.providerLatches)addCounts(providerLatches,row.providerLatches);
+    if(row.retries){
+      retries.requests++;
+      retries.count+=row.retries.count;
+      retries.delayMs+=row.retries.delayMs;
+      addCounts(retries.reasons,row.retries.reasons);
+    }
+    if(row.discardedAttempts){
+      const {count,reasons,tokens,reportedUsd,unpriced=reportedUsd===undefined?count:0}=row.discardedAttempts;
+      discarded.count+=count;
+      discarded.tokens+=tokens;
+      discarded.unpriced+=unpriced;
+      discarded.reportedCount+=count-unpriced;
+      if(reportedUsd!==undefined)discarded.reportedUsd=(discarded.reportedUsd??0)+reportedUsd;
+      addCounts(discarded.reasons,reasons);
+    }
+  }
+  return {requests:rows.length,failedRequests,failedAttempts,cache,providerLatches,retries,delivered,failedFinal,discarded};
+}
+
 const capacity=50;
 type AgentKind='main'|'sub';
 type HistoryEntry=Omit<RequestRecord,'rateLimits'> & {sessionTag:string;agent:AgentKind};
@@ -18,11 +86,11 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
   const {requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,gatewayVersion,
     status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,reportedUsd,
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
-    retries,requestedTier,servedTier}=record;
+    retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
     gatewayVersion,status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,
-    discardedAttempts,retries,requestedTier,servedTier};
+    discardedAttempts,retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning};
 }
 
 export class RequestHistory {
@@ -57,7 +125,7 @@ export class RequestHistory {
         for(const entry of this.#entries) {
           const {request}=entry;
           if(input==='current' && entry.owner!==owner)continue;
-          if(input==='failed' && request.outcome!=='error' && request.outcome!=='aborted' && (request.status??0)<400)continue;
+          if(input==='failed' && !isFailed(request))continue;
           requests.push(request);
           if(requests.length===limit)break;
         }

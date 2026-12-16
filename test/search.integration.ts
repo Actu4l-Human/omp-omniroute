@@ -29,7 +29,7 @@ let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegi
 let restoreDirs:()=>void,discoveryRequests=0,cooldownId:string;
 const requests:{path:string;method:string;authorization:string|null;body:unknown;override:string|null}[]=[];
 const invalidSources=[null,{url:'javascript:alert(1)'},{url:'file:///tmp/data'},{url:'https://user:password@example.test/'},{url:'not a URL'}];
-const effectiveKey='fixture-session',launchKey='fixture-discovery';
+const effectiveKey='fixture-session',launchKey='fixture-discovery',alternateKey='fixture-rotated';
 // The date and snippet limits cut through the key if clipping happens before redaction.
 const reflected={provider:launchKey,usage:{queries_used:2,llm_tokens:17},results:[
   {url:`https://docs.example.test/${effectiveKey}`,title:'Effective key in a destination'},
@@ -58,8 +58,11 @@ beforeAll(()=>{
     }
     const body=await request.json() as {query:string};
     requests.push({path,method:request.method,authorization,body,override:request.headers.get('x-fixture')});
-    if(path!=='/proxy/v1/search' || authorization!=='Bearer fixture-session')return new Response('wrong route',{status:401});
-    if(body.query==='unavailable')return Response.json({error:{message:'private-upstream-error'}},{status:503});
+     if(path!=='/proxy/v1/search' || ![`Bearer ${effectiveKey}`,`Bearer ${alternateKey}`].includes(authorization??''))return new Response('wrong route',{status:401});
+     if(body.query==='unavailable')return Response.json({error:{message:'private-upstream-error'}},{status:503});
+     if(body.query==='budget denied')return Response.json({error:{code:'budget_pool_exceeded',message:'private-budget'}},{status:400});
+     if(body.query==='legacy budget denied')return Response.json({error:{code:'budget_exceeded',message:'private-budget'}},{status:429});
+     if(body.query==='unknown policy')return Response.json({error:{code:'private-code',message:'budget_pool_exceeded'}},{status:400});
     if(body.query==='rate limited')return Response.json({error:{message:'private-upstream-error'}},{status:429});
     if(body.query==='reflected')return Response.json({id:'search-fixture',query:body.query,...reflected,errors:[]});
     if(body.query==='reflected only')return Response.json({results:reflected.results.slice(0,3)});
@@ -297,6 +300,43 @@ test('an HTTP 429 cools down the automatic hosted search candidate without sendi
   expect(JSON.stringify([first,second])).not.toMatch(/private-|fixture-session/);
 });
 
+for(const [query,status] of [['budget denied',400],['legacy budget denied',429]] as const){
+  test(`an HTTP ${status} budget denial cools only the matching model and credential`,async()=>{
+    const search=(query:string)=>runSearchQuery({query},context());
+    const first=await search(query);
+    const repeated=await search('must skip');
+    expect(first.details.error).toMatch(new RegExp(`budget.*${status}`,'i'));
+    expect(repeated.details.error).toMatch(/skipped.*budget/i);
+    expect(requests.map(r=>r.authorization)).toEqual([`Bearer ${effectiveKey}`]);
+
+    const hook=registry.getProviderWebSearch('omniroute')!;
+    const lookup=registry.getApiKey;
+    try {
+      registry.getApiKey=async()=>undefined;
+      await expect(hook({...context(),model:chat,query:'missing credentials',systemPrompt:''})).rejects.toThrow(/credentials unavailable/i);
+      expect(requests).toHaveLength(1);
+    }finally{registry.getApiKey=lookup;}
+
+    const other=registry.find('omniroute',cooldownId)!;
+    expect((await hook({...context(),model:other,query:'other model',systemPrompt:''})).sources[0].title).toBe('Release');
+    auth.keys.setRuntime('omniroute',alternateKey);
+    expect((await search('different credential')).details.response.sources[0].title).toBe('Release');
+    auth.keys.setRuntime('omniroute',effectiveKey);
+    expect((await search('previous credential')).details.error).toMatch(/skipped.*budget/i);
+    expect(requests.map(r=>r.authorization)).toEqual([`Bearer ${effectiveKey}`,`Bearer ${effectiveKey}`,`Bearer ${alternateKey}`]);
+    expect(JSON.stringify([first,repeated])).not.toMatch(/private-|fixture-session/);
+  });
+}
+
+test('an unknown HTTP 400 error does not cool down a search model',async()=>{
+  const denied=await runSearchQuery({query:'unknown policy'},context());
+  const next=await runSearchQuery({query:'still available'},context());
+  expect(denied.details.error).toMatch(/HTTP 400/);
+  expect(denied.details.error).not.toMatch(/budget|private-code/);
+  expect(next.details.response.sources[0].title).toBe('Release');
+  expect(requests).toHaveLength(2);
+});
+
 test('[G6] the 429 cooldown evicts the oldest model, respects refreshes and expires independently',async()=>{
   // Exercise the hook directly, before the host's separate cooldown can intercept the request.
   const search=registry.getProviderWebSearch('omniroute');assert.ok(search);
@@ -406,7 +446,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
       },{name:'search-worker',sync:{port,counter:new Int32Array(counter)},syncTimeoutMs:3000});
       settingsThreadService.installWorker(link);
       authService.installWorker(link);
-      const run=async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch,reflect})=>{
+      const run=async({registry,settings,otherSettings,cooldownId,report,disableProvider,repeatQuery,batch,reflect,rejectionQuery='rate limited'})=>{
         if(disableProvider){
           const sessionModel=registry.find('omniroute','fixture-chat');
           if(!sessionModel)throw new Error('Missing mirrored session model');
@@ -450,7 +490,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
             return;
           }
           const search=async(target,query)=>(await target.execute(query,{query},AbortSignal.timeout(3000))).details;
-          await report(await search(primary,'rate limited'),await search(primary,'must skip'),
+          await report(await search(primary,rejectionQuery),await search(primary,'must skip'),
             await search(tool(otherSettings),'other model'));
           return;
         }
@@ -461,7 +501,7 @@ async function withSearchWorker(run:(link:MainThreadLink)=>Promise<void>){
             authStorage:registry.authStorage,signal:AbortSignal.timeout(3000)});
           return details;
         };
-        await report(await search(cooldownId,'rate limited'),await search(cooldownId,'must skip'),
+        await report(await search(cooldownId,rejectionQuery),await search(cooldownId,'must skip'),
           await search('fixture-chat','other model'));
       };
       // The mirror opens its own models.db. Release it before the single boot RPC settles.
@@ -613,6 +653,19 @@ test('a mirrored automatic search respects a 429 across worker RPC without block
 test('a session-bound worker tool respects a configured web role’s 429 without blocking another model',
   ()=>mirroredSearch(true),15000);
 
+ test('a mirrored session-bound budget denial cools the matching model without affecting fallback models',()=>
+  withSearchWorker(async link=>{
+    const results:SearchResultDetails[]=[];
+    await link.call('boot',{registry,cooldownId,
+      settings:Settings.isolated({'models.offline':true,modelRoles:{web:`omniroute/${cooldownId}`},'retry.fallbackChains':{web:[]}}),
+      otherSettings:settings,rejectionQuery:'budget denied',report:(...details:SearchResultDetails[])=>{results.push(...details);}});
+    expect(requests.map(r=>r.body)).toEqual([{query:'budget denied',max_results:5},{query:'other model',max_results:5}]);
+    expect(results[0].error).toMatch(/budget.*400/i);
+    expect(results[1].error).toMatch(/skipped.*budget/i);
+    expect(results[2].response.sources[0].title).toBe('Release');
+    expect(JSON.stringify(results)).not.toMatch(/private-budget|fixture-session/);
+  }),15000);
+
 test('independent worker searches with host invocation IDs do not suppress each other',async()=>{
   const search=registry.getProviderWebSearch('omniroute')!;
   const query='unavailable',signal=AbortSignal.timeout(3000);
@@ -623,6 +676,21 @@ test('independent worker searches with host invocation IDs do not suppress each 
   }
   expect(requests.map(r=>r.body)).toEqual([{query,max_results:5},{query,max_results:5}]);
 });
+
+for(const invocationId of [undefined,'fixture-invocation']){
+  test(`a mirrored retry with ${invocationId?'an invocation ID':'a stock signal'} cannot suppress a rotated credential`,async()=>{
+    const search=registry.getProviderWebSearch('omniroute')!;
+    const query='unavailable',signal=AbortSignal.timeout(3000);
+    const params=()=>({...context(),model:chat,query,systemPrompt:'',parsedQuery:parseSearchQuery(query),fetch:undefined,
+      signal:invocationId?AbortSignal.timeout(3000):signal,invocationId});
+    await expect(search({...params(),explicit:true})).rejects.toThrow(/503/);
+    auth.keys.setRuntime('omniroute',alternateKey);
+    await expect(search({...params(),explicit:false})).rejects.toThrow(/503/);
+    auth.keys.setRuntime('omniroute',effectiveKey);
+    await expect(search({...params(),explicit:!!invocationId})).rejects.toThrow(/already attempted/i);
+    expect(requests.map(r=>r.authorization)).toEqual([`Bearer ${effectiveKey}`,`Bearer ${alternateKey}`]);
+  });
+}
 
 test('a cancelled search or invalid query never submits a gateway request',async()=>{
   const before=requests.length;

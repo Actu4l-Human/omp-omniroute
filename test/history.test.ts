@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {RequestHistory} from '../src/history.ts';
+import {RequestHistory,summarizeRequests} from '../src/history.ts';
 import {buildRequestHeaders,createRequestObserver} from '../src/telemetry.ts';
 
 function request(id:string,outcome='stop',status=200) {
@@ -50,7 +50,9 @@ test('history uses the wire attribution tag but never keeps raw sessions, payloa
   const fallback='private/fallback';const wire='private/side-session';const secret='synthetic-api-key';
   const session=new RequestHistory().bind(fallback,'main');
   const observer=createRequestObserver('vendor/model',undefined,0,[fallback,wire,secret]);
-  observer.payload({messages:['prompt-private'],service_tier:'priority'});
+  observer.payload({messages:['prompt-private'],service_tier:'priority',reasoning:{mode:'pro',effort:'max',summary:'private'}});
+  observer.latch({name:'native-history',modelId:'private'});
+  observer.latch({name:'private'});
   observer.response({status:200,headers:{'x-omniroute-decision':`${wire} ${fallback} ${secret}`,'set-cookie':'cookie-private','anthropic-ratelimit-tokens-remaining':'42'}});
   observer.sse(JSON.stringify({id:'wire-request',choices:[{delta:{content:'reply-private'}}],usage:{cost:0}}));
   const record=observer.finish({stopReason:'stop',usage:{totalTokens:15}},10);
@@ -61,5 +63,59 @@ test('history uses the wire attribution tag but never keeps raw sessions, payloa
   assert.equal(entry.requestId,'wire-request');assert.equal(entry.cost.usd,0);assert.equal(entry.tokens?.total,15);
   assert.equal(entry.requestedTier,'priority');assert.equal(session.lastRequest?.rateLimits?.['anthropic-ratelimit-tokens-remaining'],'42');
   assert.ok(!('rateLimits' in entry));
+  assert.deepEqual(entry.requestedReasoning,{mode:'pro',effort:'max'});
+  assert.deepEqual(entry.providerLatches,{'native-history':1});
+  assert.deepEqual(session.lastRequest?.providerLatches,{'native-history':1});
   assert.doesNotMatch(JSON.stringify([entry,session.lastRequest]),/private|synthetic-api-key/);
+});
+
+test('bounded summaries distinguish delivered, failed and discarded amounts without adding savings or estimates to charges',()=>{
+  const registry=new RequestHistory();
+  const parent=registry.bind('private/parent','main');
+  const child=registry.bind('private/child','sub');
+  const replay=createRequestObserver('m','estimated',0);
+  replay.payload({});
+  replay.response({status:200,headers:{}});
+  replay.sse('{"usage":{"cost":0.125}}');
+  replay.retry({reason:'empty completion',delayMs:5});
+  replay.discarded({usage:{totalTokens:4}},'empty-completion');
+  replay.payload({});
+  replay.failedResponse(429);
+  replay.retry({status:429,delayMs:7});
+  replay.payload({});
+  replay.response({status:200,headers:{}});
+  replay.discarded({usage:{totalTokens:6}},'provider-error');
+  replay.payload({});
+  replay.latch({name:'cache-control'});
+  replay.response({status:200,headers:{'x-omniroute-cache':'HIT','x-omniroute-response-cost':'0','x-omniroute-cost-saved':'1.25'}});
+  parent.record(replay.finish({stopReason:'stop',usage:{cacheRead:20,cacheWrite:0,cost:{total:2}}},10), 'private/side');
+  const estimate=createRequestObserver('m','estimated',0);
+  estimate.payload({});
+  estimate.latch({name:'cache-control'});
+  estimate.response({status:200,headers:{'x-omniroute-cache':'MISS'}});
+  parent.record(estimate.finish({stopReason:'toolUse',usage:{cacheRead:12,cacheWrite:4,cost:{total:0.5}}},10));
+  parent.record(request('unknown'));
+  const failed=createRequestObserver('m','estimated',0);
+  failed.payload({});
+  failed.response({status:200,headers:{}});
+  failed.sse('{"usage":{"cost":0.25}}');
+  child.record(failed.finish({stopReason:'aborted',usage:{cacheRead:0,cost:{total:1}}},10));
+  const all=summarizeRequests(parent.select('last 50')!);
+  assert.deepEqual(all,{
+    requests:4,failedRequests:1,failedAttempts:3,
+    cache:{hits:1,misses:1,unknown:2,readTokens:12,readObservations:2,writeTokens:4,writeObservations:1,savedUsd:1.25,savingsObservations:1},
+    providerLatches:{'cache-control':2},
+    retries:{count:2,requests:1,delayMs:12,reasons:{'empty-completion':1,'http-429':1}},
+    delivered:{reported:{count:1,usd:0},estimated:{count:1,usd:0.5},unknown:1},
+    failedFinal:{reported:{count:1,usd:0.25},estimated:{count:0},unknown:0},
+    discarded:{count:2,reasons:{'empty-completion':1,'provider-error':1},tokens:10,reportedCount:1,reportedUsd:0.125,unpriced:1},
+  });
+  const current=summarizeRequests(parent.select('current')!);
+  assert.equal(current.requests,3);
+  assert.equal(current.failedRequests,0);
+  assert.equal(current.failedAttempts,2);
+  assert.deepEqual(current.failedFinal,{reported:{count:0},estimated:{count:0},unknown:0});
+  assert.deepEqual(current.discarded,all.discarded);
+  assert.equal(summarizeRequests(child.select('current')!).requests,1);
+  assert.doesNotMatch(JSON.stringify(current),/private/);
 });

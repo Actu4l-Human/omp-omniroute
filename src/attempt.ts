@@ -20,6 +20,12 @@ function translatedTtl(frame:Record<string,unknown>,details:Record<string,unknow
   return {...(ephemeral5m?{ephemeral5m}:{}),...(ephemeral1h?{ephemeral1h}:{})};
 }
 
+export interface AttemptDispatch {
+  begin(serializedBody?:string):void;
+  failedResponse(status:number):void;
+  failedTransport():void;
+}
+
 /** OMP journals its own replay-safe discards, but not provider-internal retries or
  * zero-token completions. Never retain the prompt, response body or raw error. */
 export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
@@ -122,7 +128,7 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     observer.discarded(result,reason);
     try{onDiscardedAttempt?.(result,reason);}catch{/* Like OMP, don't fail inference on journal errors. */}
   }
-  function begin() {
+  const begin:AttemptDispatch['begin']=(serializedBody)=>{
     // A host discard already consumed both its usage and its observed cost. A
     // cancelled backoff never reaches this point, so it keeps the original bill.
     if((observer.reportedCost??0)>0||(observed?.usage.totalTokens??0)>0){
@@ -132,7 +138,7 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
       discarded(prior,reason);
     }else reset();
     timestamp=Date.now();
-    observer.payload();
-  }
-  return {account,usage,discarded,begin,failedResponse:observer.failedResponse};
+    observer.payload(undefined,serializedBody);
+  };
+  return {account,usage,discarded,begin,failedResponse:observer.failedResponse,failedTransport:observer.failedTransport};
 }

@@ -12,6 +12,12 @@ async function usageReport(native:boolean,key:string,payload:unknown,self?:unkno
  const report=native?await createUsageProvider(settings,fetchImpl,envKey).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(settings,key,fetchImpl,undefined,envKey);
  assert.ok(report);return report;
 }
+function budgetRule(id:string,window:'daily'|'weekly'|'monthly'|'total',label:string,used:number,limit:number,resetAt:string|null,exceeded=used>=limit){
+ return {id:`budget_rule:${id}`,source:'budget_rule',metric:'usd',window,label,used,limit,exceeded,resetAt,
+  scope:{type:'global',value:null},periodStartAt:window==='total'?null:'2026-12-01T00:00:00Z',
+  remaining:Math.max(0,limit-used),utilization:Math.min(1,used/limit)};
+}
+
 function coldQuotaGateway(legacyAllowed:boolean){
  const requests:string[]=[],inference:string[]=[];
  // A cold shared Anthropic account learns its quota from a downstream messages response.
@@ -878,6 +884,97 @@ test('[M1] a past sliding edge or oldest charge expiry is not a fixed-window res
  const native=await usageReport(true,'secret',legacy,self);
  assert.deepEqual(native.limits.map(l=>[l.amount.used,l.status,l.window?.resetsAt]),
   [[6,'exhausted',undefined],[900,'warning',undefined]]);
+});
+
+test('budget rule counters retain priced headroom and historical deadlines without binding key resets',async t=>{
+ const now='2026-12-10T00:00:00Z',day='2026-12-11T00:00:00Z',week='2026-12-14T00:00:00Z',month='2027-01-01T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse(now)});
+ const rules=[
+  budgetRule('allowance:daily','daily','Personal override',1.125,4,day),
+  budgetRule('pool:private-week:weekly','weekly','Shared space',5,4,week),
+  budgetRule('pool:private-old:daily','daily','Expired space',1,2,now),
+  budgetRule('allowance:monthly','monthly','Rounded',.000001,.000001,month,false),
+  budgetRule('allowance:total','total','All time',10.5,20,month), // Even a spurious timestamp must not reset a lifetime allowance.
+ ];
+ const legacy={allowed:true,personal:{dailySpentUsd:8,dailyLimitUsd:8,dailyExceeded:true,dailyResetAtIso:day}};
+ const keyQuota={id:'key_quota:monthly',source:'key_quota',metric:'usd',window:'monthly',scope:{type:'global',value:null},used:5,limit:12,resetAt:month};
+ const self={limits:[...rules,keyQuota]};
+ const full=await usageReport(false,'secret',legacy,self);
+ const [daily,weekly,expired,rounded,lifetime]=full.limits.slice(1,-1);
+ assert.match(daily.label,/allowance.*daily.*Personal override/i);
+ assert.match(weekly.label,/pool.*weekly.*Shared space/i);
+ assert.match(lifetime.label,/allowance.*lifetime.*All time/i);
+ assert.deepEqual([daily,weekly,expired,rounded,lifetime].map(row=>[row.scope.tier,row.scope.shared,row.window?.resetsAt,row.status]),[
+  ['metered',false,Date.parse(day),'ok'],['metered',false,Date.parse(week),'exhausted'],
+  ['metered',false,Date.parse(now),'ok'],['metered',false,Date.parse(month),'unknown'],['metered',false,undefined,'ok'],
+ ]);
+ assert.deepEqual(daily.amount,{unit:'usd',used:1.125,limit:4,usedFraction:.28125,remaining:2.875,remainingFraction:.71875});
+ assert.deepEqual(weekly.amount,{unit:'usd',used:5,limit:4,usedFraction:1,remaining:0,remainingFraction:0});
+ assert.equal(rounded.amount.remaining,undefined);
+ assert.match(expired.notes?.join(' ')??'',/expired.*unknown/i);
+ assert.doesNotMatch(JSON.stringify(full),/private-week|private-old/);
+ const native=await usageReport(true,'secret',legacy,self);
+ assert.deepEqual(native.limits.map(row=>[row.amount.unit,row.status,row.window?.resetsAt]),[
+  ['usd','exhausted',Date.parse(day)],['usd','ok',Date.parse(month)],
+ ]);
+ const notes=native.notes?.join('\n')??'';
+ assert.match(notes,/Personal override.*2\.875.*headroom/i);
+ assert.match(notes,/Shared space.*(?:exhausted|exceeded)/i);
+ assert.match(notes,/Expired space.*ended.*expired/i);
+ assert.match(notes,/All time.*no reset/i);
+ assert.doesNotMatch(notes,/Expired space.*headroom/i);
+ assert.match(notes,/shadow.*without blocking/i);
+ assert.match(notes,/fail.closed.*unpriced.*allowance.*below/i);
+});
+
+test('same-label budget pools stay distinguishable without exposing group ids or credential text',async()=>{
+ const key='session-key',envKey='environment-key';
+ const pool=(group:string)=>({...budgetRule(`pool:${group}:total`,'total',`Team\x1b ${group} sess\x00ion-key environ\u202ement-key`,3,4,null),
+  scope:{type:'model',value:'private-internal-model'}});
+ const limits=[pool('pool-private-a'),pool('pool-private-b')];
+ const full=await usageReport(false,key,{allowed:true},{limits},envKey);
+ const reversed=await usageReport(false,key,{allowed:true},{limits:[limits[1],limits[0]]},envKey);
+ assert.deepEqual(full.limits.map(row=>row.id),reversed.limits.map(row=>row.id).reverse());
+ assert.notEqual(full.limits[0].window?.id,full.limits[1].window?.id);
+ const native=await usageReport(true,key,{allowed:true},{limits},envKey);
+ assert.deepEqual(native.limits,[]);
+ const notes=native.notes?.filter(note=>note.includes('Team'))??[];
+ assert.equal(new Set(notes).size,2);
+ for(const row of full.limits)assert.match(row.label,/Team \[redacted\] \[redacted\] \[redacted\]/);
+ assert.doesNotMatch(JSON.stringify([full,native]),/pool-private|private-internal-model|session-key|environment-key|\\u001b|\\u202e|\u202e/i);
+});
+
+test('self-status defaults only known legacy limit sources to a key-wide scope',async t=>{
+ const resetAt='2026-12-14T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-10T00:00:00Z')});
+ const row={metric:'tokens',window:'weekly',used:12,limit:12,exceeded:true,resetAt};
+ const self={limits:[
+  {...row,id:'future:1',source:'future_limit'},
+  {...row,id:'future:2',source:'constructor',scope:{type:'global',value:null}},
+  {...row,id:'future:3',scope:{type:'global',value:null}},
+  {...row,id:'token_limit:unknown-scope',source:'token_limit',scope:{type:'future_scope',value:'private-scope'}},
+  {...row,id:'token_limit:null-scope',source:'token_limit',scope:null},
+  {...row,id:'token_limit:invalid-global',source:'token_limit',scope:{type:'global',value:'private-scope'}},
+  {...row,id:'token_limit:weekly',source:'token_limit'},
+ ]};
+ const full=await usageReport(false,'secret',{allowed:true},self);
+ assert.deepEqual(full.limits.map(row=>row.scope.shared),[false,false,false,false,false,false,true]);
+ const native=await usageReport(true,'secret',{allowed:true},self);
+ assert.deepEqual(native.limits.map(row=>[row.id,row.status,row.window?.resetsAt]),[[full.limits[6].id,'exhausted',Date.parse(resetAt)]]);
+ assert.doesNotMatch(JSON.stringify([full,native]),/future_scope|private-scope|future_limit/);
+});
+
+test('budget rule details require live quota consent and the self-status route',async()=>{
+ const self={limits:[budgetRule('allowance:total','total','Rule consent',1,2,null)]};
+ let liveCalls=0;
+ const fetchImpl=endpoints(()=>Response.json({allowed:true,...self}),()=>{liveCalls++;return Response.json(self);});
+ const stored=await fetchUsageSnapshot(config,'secret',fetchImpl);
+ assert.equal(liveCalls,0);assert.deepEqual(stored.limits,[]);
+ assert.match(stored.notes?.join(' ')??'',/live quota refresh.*billable/i);
+ const live=await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
+ assert.equal(liveCalls,1);
+ assert.deepEqual(live.limits.map(row=>row.amount.remaining),[1]);
+ assert.match(live.limits[0].label,/Rule consent/);
 });
 
 test('[M1] stored and live quota caches cannot reuse either pre-expiry projection',()=>{

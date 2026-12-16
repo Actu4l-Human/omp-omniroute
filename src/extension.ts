@@ -2,6 +2,9 @@ import {randomUUID} from 'node:crypto';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,readConfig,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
 import {registerDiagnosticCommands} from './commands.ts';
+import {summarizeRequests} from './history.ts';
+import {registerImageEdit} from './image-edit.ts';
+import {chooseModel,inspectedModel,resolveModelTarget} from './model-inspector.ts';
 import {registerJudgments} from './judgments.ts';
 import {registerLifecycle,type Show} from './lifecycle.ts';
 import {redactCredentials,validCredential} from './redaction.ts';
@@ -40,7 +43,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
   const launchControls=[
     'OMNIROUTE_NO_LOG','OMNIROUTE_INSPECT_REQUESTS','OMNIROUTE_STICKY_SESSIONS',
     'OMNIROUTE_BYPASS_CACHE','OMNIROUTE_BYPASS_MEMORY','OMNIROUTE_LIVE_QUOTA_REFRESH',
-    'OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO',
+    'OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO','OMNIROUTE_IMAGE_EDIT',
   ];
   let filtered:Record<string,string>,projectLoaded:boolean;
   try {
@@ -66,7 +69,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
   if(projectLoaded || filtered.OMNIROUTE_BASE_URL!==url || filtered.OMNIROUTE_API_KEY!==key ||
     launchControls.some(name=>filtered[name]!==process.env[name])) {
     process.env[refused]='1';
-    throw new Error(`Project dotenv cannot supply or shadow the OmniRoute gateway URL, key, insecure HTTP policy, chat privacy controls, live quota setting, web search, judgments or video settings. ${recovery}`);
+    throw new Error(`Project dotenv cannot supply or shadow the OmniRoute gateway URL, key, insecure HTTP policy, chat privacy controls, live quota setting, web search, judgments, video or image-edit settings. ${recovery}`);
   }
   const config=readConfig(filtered);
   // Keep only parsed settings and the original pair. The registry resolves
@@ -80,7 +83,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
 
 // Bound both indentation and escaped text before pretty-printing. The raw
 // gateway row must not consume the space for mapped limits, prices or health.
-function displayMetadata({raw,...mapped}:ModelMetadata) {
+function displayMetadata({raw,fixedEffort:_fixed,alwaysReasons:_always,...mapped}:ModelMetadata) {
   let entries=256,characters=4096,omitted=false;
   function project(value:unknown,depth:number):unknown {
     if(typeof value==='string'){
@@ -142,18 +145,23 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
   const provider=await registerOmniRouteProvider(pi,config,fetchImpl,env,adapter);
   if(config.judgments)await registerJudgments(pi,config,fetchImpl,env.OMNIROUTE_API_KEY);
   if(config.video)await registerVideo(pi,config,fetchImpl,ctx=>provider.wireSessionId(ctx));
-  const refresh=registerLifecycle(pi,provider,show);
+  if(config.imageEdit)registerImageEdit(pi,config,fetchImpl,provider);
+  const lifecycle=registerLifecycle(pi,provider,show);
   const modelHealth=registerDiagnosticCommands(pi,config,fetchImpl,env,show,report=>{
     provider.doctorChecks=report.checks.map(({id,status})=>({id,status}));
   },()=>provider.inspection.binding,provider);
   pi.registerCommand('omniroute-last',{description:'Show the latest inspected chat request in this session, without prompts or secrets',handler:async(_args,ctx)=>{
     show(ctx,provider.inspection.lastRequest??'No inspected chat request in this session yet. Inspection is enabled by default; use /omniroute-controls inspect on if disabled.');
   }});
-  pi.registerCommand('omniroute-requests',{description:'Show inspected requests in this registry (newest first): /omniroute-requests [last N|failed|current]',
+  pi.registerCommand('omniroute-requests',{description:'Inspect requests or summarize observed cost and caching: /omniroute-requests [last N|failed|current|summary [current]]',
     handler:async(args,ctx)=>{
-      const requests=provider.inspection.select(args);
-      if(!requests){show(ctx,'Usage: /omniroute-requests [last N|failed|current] (N: 1–50, default: 10)','warning');return;}
-      show(ctx,{requests});
+      const summary=/^summary(?:\s+(current))?$/.exec(args.trim());
+      const requests=provider.inspection.select(summary?summary[1]??'last 50':args);
+      if(!requests){show(ctx,'Usage: /omniroute-requests [last N|failed|current|summary [current]] (N: 1–50, default: 10)','warning');return;}
+      if(summary){
+        show(ctx,{scope:summary[1]?'current':'registry',summary:summarizeRequests(requests),
+          coverage:'Up to 50 retained inspected requests. Discards are separate; estimates and partial observations are not a bill. The live session.maxCost gate may omit discarded attempts.'});
+      }else show(ctx,{requests});
     }});
   pi.registerCommand('omniroute-controls',{description:'Show or change chat request controls (private toggles no-log and both bypass requests)',
     getArgumentCompletions:prefix=>{
@@ -179,7 +187,7 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
         }
         if(transport){
           const wireId=provider.wireSessionId(ctx);
-          if(!await refresh(ctx) || wireId!==provider.wireSessionId(ctx))return;
+          if(!await lifecycle.refresh(ctx) || wireId!==provider.wireSessionId(ctx))return;
         }
       }
       const {stickySessions,bypassCache,bypassMemory,noLog,inspectRequests,catalogAlerts}=owner.config;
@@ -190,7 +198,7 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
           !interceptionReady?{warning:'Chat interception is not ready for this selection. Check the model and refresh while idle.'}:{}),
       });
     }});
-  pi.registerCommand('omniroute-model',{description:'Inspect accepted or skipped metadata: /omniroute-model <model id or provider/id>',
+  pi.registerCommand('omniroute-model',{description:'Browse the cached catalog or inspect one mapping: /omniroute-model [model id or provider/id]',
     getArgumentCompletions:prefix=>{
       const {catalog}=provider.state;
       const query=prefix.trimStart();
@@ -200,19 +208,29 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
         if(value!==id && ids.has(value))return [];
         return value.startsWith(query)?[{value,label:value,description:catalog.metadata.has(id)?'Accepted model':`Skipped: ${catalog.rejections.get(id)!.map(reason=>skipDescriptions[reason]).join('; ')}`}]:[];
       });
+      for(const id of catalog.speechTwins?.keys()??[]){
+        const value=`omniroute-speech/${id}`;
+        if(value.startsWith(query) && !ids.has(value))matches.push({value,label:value,description:'Speech companion'});
+      }
       return matches.length?matches:null;
     },handler:async(args,ctx)=>{
       const {catalog}=provider.state;
       const input=args.trim();
-      // Exact gateway IDs win when an ID itself begins with "omniroute/".
-      const id=catalog.metadata.has(input) || catalog.rejections.has(input)?input:input.startsWith(`${PROVIDER}/`)?input.slice(PROVIDER.length+1):input;
-      const missing='No metadata for that ID in the last successful discovery. Use /omniroute-refresh, then pass the exact gateway model ID or omniroute/<gateway ID>.';
-      if(!catalog.metadata.has(id) && !catalog.rejections.has(id)){show(ctx,missing,'warning');return;}
+      if(!input && (!ctx.hasUI || !ctx.ui.searchSelect && !ctx.ui.select)){
+        show(ctx,'Usage: /omniroute-model <gateway ID or provider/ID>. Open the interactive picker with no arguments in the TUI.','warning');return;
+      }
+      const binding=provider.inspection.binding;
+      const target=input?resolveModelTarget(catalog,input):await chooseModel(ctx,catalog,lifecycle.changes,()=>binding===provider.inspection.binding);
+      if(!target || binding!==provider.inspection.binding)return;
+      const {id,speech}=target;
+      const missing='No metadata for that selector in the last successful discovery. Use /omniroute-refresh, then pass the exact gateway model ID or its provider/ID.';
+      const current=provider.state.catalog;
+      if(speech?!current.speechTwins?.has(id):!current.metadata.has(id) && !current.rejections.has(id)){show(ctx,missing,'warning');return;}
       await modelHealth(ctx,id,(health,key)=>{
-        const latest=provider.state.catalog;
-        const details=latest.metadata.get(id),reasons=latest.rejections.get(id);
-        if(!details && !reasons){show(ctx,missing,'warning');return;}
-        show(ctx,{id,accepted:!!details,...(details?displayMetadata(details):{}),health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
+        const entry=inspectedModel(provider.state.catalog,target);
+        if(!entry){show(ctx,missing,'warning');return;}
+        const {selector,details,mapping,reasons}=entry;
+        show(ctx,{id,selector,accepted:!!details,...(details?displayMetadata(details):{}),...mapping,health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
           ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute-refresh.'}:{})},details?'info':'warning',key);
       });
     }});

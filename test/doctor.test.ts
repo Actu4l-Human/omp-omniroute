@@ -119,6 +119,48 @@ test('catalog schema identity is not a deployment version or an unhealthy gatewa
  const r=await runDoctor(liveConfig,'secret',async url=>String(url).endsWith('?limit=500')?Response.json({data:[{id:'a'}]},{headers:{'X-Model-Catalog-Version':'model-metadata-v1:static'}}):fixture(String(url).slice(origin.length)));
  assert.ok(r.checks.every(c=>c.status==='ok'));assert.equal(r.version,undefined);assert.equal(r.modelCount,1);assert.deepEqual(r.health,{total:1,states:{ok:1},coverage:{catalog:1,matched:1,unobserved:0,healthOnly:0}});
  assert.match(r.checks.find(c=>c.id==='version')!.message,/inference was not tested/i);
+ assert.equal(r.gateway.catalog?.schema,'model-metadata-v1:static');
+ assert.equal(r.gateway.inference,'not-tested');
+});
+test('gateway evidence distinguishes model declarations, read permissions and unknown live inference',async()=>{
+ const r=await runDoctor(config,'secret',async url=>{
+  const path=String(url).slice(origin.length);
+  if(path===paths[0])return Response.json({data:[
+   {id:'respond',api_format:'responses',supported_endpoints:['responses','responses','ws:/responses'],capabilities:{tool_calling:true,vision:false}},
+   {id:'respond',supported_endpoints:['responses']},
+   {id:'talk',type:'audio',subtype:'speech',supported_endpoints:['audio-speech'],capabilities:{tool_calling:false}},
+   {id:'talk',type:'audio',subtype:'transcription',supported_endpoints:['audio-transcriptions','private-endpoint']},
+   {id:'bare',capabilities:{tool_calling:'true',reasoning:true}},
+  ]},{headers:{'X-Model-Catalog-Version':'model-metadata-v1:private-header','X-OmniRoute-Version':'3.8.56','X-OmniRoute-Catalog-Status':'partial'}});
+  if(path===paths[2])return new Response('private-response',{status:403});
+  if(path===paths[3])return new Response(null,{status:404});
+  return fixture(path);
+ });
+ assert.partialDeepStrictEqual(r.gateway,{inference:'not-tested',bearer:'confirmed',deploymentVersion:'3.8.56',catalog:{rows:5,uniqueIds:3,completeness:'partial',freshness:'unconfirmed',
+  declaredTransports:{responses:1,'responses-websocket':1,'audio-speech':1,'audio-transcriptions':1},undeclaredRows:1,
+  declarations:{tools:{yes:1,no:1,unknown:3},vision:{yes:0,no:1,unknown:4},reasoning:{yes:1,no:0,unknown:4}}},
+  permissions:{models:'observed',health:'observed',sessions:'denied','self-usage':'not-found',usage:'observed','self-status':'not-tested'}});
+ assert.equal(r.checks.find(c=>c.id==='models')?.status,'warning');
+ assert.doesNotMatch(JSON.stringify(r),/private-(?:header|endpoint|response)|secret/);
+});
+test('override diagnostics report retired Claude Web IDs only and bound displayed mismatches',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'omp-doctor-'));
+ try{
+  const file=join(dir,'overrides.json');
+  await writeFile(file,JSON.stringify(Object.fromEntries([
+   'cw/claude-fable-5-1','omniroute/claude-web/claude-opus-4-8','cc/claude-opus-4-8','claude-web/claude-current',
+   'cw/secret',...Array.from({length:100},(_,i)=>`unused-${i}`),
+  ].map(id=>[id,{}]))));
+  const r=await runDoctor({...config,overridesFile:file},'secret',async url=>fixture(String(url).slice(origin.length)));
+  const missing=r.overrides?.unmatched??[];
+  assert.deepEqual(missing.slice(0,4),[
+   {id:'cw/claude-fable-5-1',reason:'retired-claude-web'},{id:'omniroute/claude-web/claude-opus-4-8',reason:'retired-claude-web'},
+   {id:'cc/claude-opus-4-8'},{id:'claude-web/claude-current'},
+  ]);
+  assert.ok(missing.length<30);
+  assert.match(r.checks.find(c=>c.id==='overrides-match')!.message,/105 unmatched/);
+  assert.doesNotMatch(JSON.stringify(r),/secret/);
+ }finally{await rm(dir,{recursive:true,force:true});}
 });
 test('present malformed and empty deployment versions warn without leaking the value',async()=>{
  for(const version of ['private-invalid-version','']){

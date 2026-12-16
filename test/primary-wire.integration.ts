@@ -9,26 +9,28 @@ import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {RequestTrace} from '@oh-my-pi/pi-coding-agent/session/request-trace';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {installOmniRoute} from '../src/extension.ts';
 
 const primary='01965a7d-0800-7000-8000-000000000001';
 const fresh='01965a7d-0800-7000-8000-000000000002';
 const child='01965a7d-0800-7000-8000-000000000005';
+const capture='01965a7d-0800-7000-8000-000000000006';
+const forwardsParentMap=compareVersions(VERSION,'19.6.1')>=0;
 const lineage='lineage';
 const keyFor=(id?:string)=>id===primary?'fixture-primary':id===fresh?'fixture-fresh':id===child?'fixture-child':
   id===lineage?'fixture-lineage':'fixture-auxiliary';
 const tagFor=(id:string)=>'omp-'+createHash('sha256').update('omp-omniroute/session/'+id).digest('hex').slice(0,32);
 type ProviderState=NonNullable<SimpleStreamOptions['providerSessionState']>;
-type DispatchOptions=Pick<SimpleStreamOptions,'providerSessionState'|'parentSessionId'|'promptCacheKey'|'metadata'|'initiatorOverride'>;
+type DispatchOptions=Pick<SimpleStreamOptions,'providerSessionState'|'parentProviderSessionState'|'parentSessionId'|'promptCacheKey'|'metadata'|'initiatorOverride'>;
 type PrimarySession={
   state:ProviderState;
   freshSession:()=>void;
   reload:()=>Promise<void>;
   compacting:(id:string)=>Promise<void>;
   compacted:()=>Promise<void>;
-  refuseHandoff:(id:string,owner:string)=>Promise<void>;
-  refuse:(id:string,options:DispatchOptions)=>Promise<void>;
+  refuse:(id:string,options:DispatchOptions,credentialId?:string)=>Promise<void>;
   refuseLoop:(id:string,map:ProviderState,promptCacheKey?:string)=>Promise<void>;
   beforeTurn:()=>Promise<void>;
   beginTurn:()=>Promise<void>;
@@ -42,7 +44,7 @@ type PrimarySession={
 };
 type Scenario=(session:PrimarySession,retainAnother:(kind?:'main'|'sub')=>Promise<PrimarySession>)=>Promise<void>;
 
-async function withTranscript(run:Scenario,noLog=false){
+async function withTranscript(run:Scenario,noLog=false,sticky=false){
   const root=await mkdtemp(join(tmpdir(),'omp-primary-wire-'));
   const restoreDirs=__saveDirsForTests();
   const sourceId=join(root,'index.ts');
@@ -78,6 +80,7 @@ async function withTranscript(run:Scenario,noLog=false){
       await installOmniRoute(pi as unknown as ExtensionAPI,{
         OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-catalog',
         OMNIROUTE_INSPECT_REQUESTS:'true',OMNIROUTE_TIMEOUT_MS:'1000',OMNIROUTE_NO_LOG:String(noLog),
+        OMNIROUTE_STICKY_SESSIONS:String(sticky),
       },async(input,init)=>{
         const request=new Request(input,init),url=new URL(request.url);
         if(url.pathname==='/v1/models')return Response.json({data:[{id:'fixture-native'}]});
@@ -88,8 +91,10 @@ async function withTranscript(run:Scenario,noLog=false){
       });
       await registry.refreshRuntimeProviders('offline');
       await handlers.get('session_start')!({},ctx);
-      selected=registry.find('omniroute','fixture-native');
-      expect(selected?.api).toBe('openai-completions');
+      const row=registry.find('omniroute','fixture-native');
+      expect(row?.api).toBe('openai-completions');
+      // Make the cache affinity observable in the native Chat Completions payload.
+      selected=sticky && row?{...row,compat:{...row.compat,supportsPromptCacheKey:true}}:row;
       const state:ProviderState=new Map();
       const freshSession=()=>{
         // AgentSession.freshSession closes provider state in place without emitting session_clear.
@@ -119,13 +124,14 @@ async function withTranscript(run:Scenario,noLog=false){
         await startAgent();
       };
       const exchange=(sessionId:string,options:DispatchOptions,credentialId:string)=>{
-        const calls:{path:string;tag:string|null;authorization:string|null;noLog:string|null}[]=[];
+        const calls:{path:string;tag:string|null;authorization:string|null;noLog:string|null;nativeTag?:string|null;cacheKey?:string}[]=[];
         const response=completeSimple(selected!,{messages:[{role:'user',content:'Hello',timestamp:1}]},{
-          ...options,sessionId,apiKey:registry.resolver(selected!,credentialId),signal:AbortSignal.timeout(2500),
+          ...options,sessionId,apiKey:registry.resolver(selected!,credentialId),signal:AbortSignal.timeout(2500),cacheRetention:'short',
           fetch:async(input,init)=>{
             const request=new Request(input,init);
             calls.push({path:new URL(request.url).pathname,tag:request.headers.get('x-omniroute-session-id'),
-              authorization:request.headers.get('authorization'),noLog:request.headers.get('x-omniroute-no-log')});
+              authorization:request.headers.get('authorization'),noLog:request.headers.get('x-omniroute-no-log'),
+              ...(sticky?{nativeTag:request.headers.get('x-session-id'),cacheKey:(await request.json()).prompt_cache_key}:{})});
             const chunk={id:'r',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],
               usage:{prompt_tokens:8,completion_tokens:2,total_tokens:10}};
             return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,{headers:{'content-type':'text/event-stream'}});
@@ -137,7 +143,7 @@ async function withTranscript(run:Scenario,noLog=false){
         const {calls,response}=exchange(sessionId,options,credentialId);
         expect((await response).stopReason).toBe('stop');
         expect(calls).toEqual([{path:'/v1/chat/completions',tag:tagFor(sessionId),authorization:`Bearer ${keyFor(credentialId)}`,
-          noLog:noLog?'true':null}]);
+          noLog:noLog?'true':null,...(sticky?{nativeTag:tagFor(sessionId),cacheKey:tagFor(options.promptCacheKey??sessionId)}:{})}]);
         credentialIds.length=0;
       };
       const refuse=async(id:string,options:DispatchOptions,credentialId=id)=>{
@@ -147,7 +153,6 @@ async function withTranscript(run:Scenario,noLog=false){
         expect(error).toMatch(/OmniRoute.*(?:identify|ambiguous|refus)/i);
         credentialIds.length=0;
       };
-      const refuseHandoff=(id:string,owner:string)=>refuse(id,{promptCacheKey:owner,initiatorOverride:'agent'},owner);
       // sdk.ts instruments main-loop requests (including a tan's loop), not advisor or judge calls.
       const traced=(send:typeof refuse)=>async(id:string,map:ProviderState,promptCacheKey?:string)=>{
         const trace=RequestTrace.forModel(selected!);
@@ -192,7 +197,7 @@ async function withTranscript(run:Scenario,noLog=false){
         await commands.get('omniroute-requests')!(filter,ctx);
         return JSON.parse(notice).requests;
       };
-      return {state,freshSession,reload,compacting,compacted,refuseHandoff,refuse,refuseLoop,beforeTurn,beginTurn,startAgent,
+      return {state,freshSession,reload,compacting,compacted,refuse,refuseLoop,beforeTurn,beginTurn,startAgent,
         dispatch,dispatchLoop,dispatchPrimary,checkCurrent,checkSpend,history};
     };
     try {
@@ -297,7 +302,7 @@ for(const side of ['handoff','btw'] as const){
       freshSession();
       if(side==='handoff'){
         await compacting(fresh);
-        await dispatch(`${fresh}:side:731842596014382080`,{promptCacheKey:fresh},fresh);
+        await dispatch(`${fresh}:side:731842596014382080`,{promptCacheKey:fresh,initiatorOverride:'agent'},fresh);
       } else {
         await dispatch(`${fresh}:side:conversation:topic`,{promptCacheKey:fresh,parentSessionId:fresh,providerSessionState:state},fresh);
       }
@@ -456,31 +461,152 @@ test('[PR19] a traced /tan cannot choose between two reset main sessions sharing
   });
 },10000);
 
-test('[R9] only the active compaction routes a mapless /handoff after /fresh with a retained task child',async()=>{
+for(const current of [true,false]){
+  test(`/handoff after /fresh uses ${current?'the main map':'only active compaction'} with a retained task child`,async()=>{
+    await withPrimary(async(parent,retainChild)=>{
+      const task=await retainChild();
+      await task.beginTurn();
+      await task.dispatchPrimary(child);
+      const handoff=(owner:string,state=parent.state):DispatchOptions=>({promptCacheKey:owner,initiatorOverride:'agent',
+        ...(current?{parentSessionId:owner,providerSessionState:state}:{})});
+      const before=`${primary}:side:731842596014382080`;
+      await parent.dispatch(before,handoff(primary),primary);
+      await parent.checkCurrent(primary);
+      if(current){
+        await parent.refuse(before,handoff(primary,task.state),primary);
+        await parent.refuse(before,handoff(child),primary);
+      }
+      parent.freshSession();
+      await parent.checkCurrent();
+      // The old transcript ID does not become a live wire ID again on reset.
+      await parent.refuse(before,handoff(primary),primary);
+      if(!current){
+        await parent.refuse(`${fresh}:side:731842596014382080`,handoff(fresh),fresh);
+        await parent.compacting(fresh);
+      }
+      const side=`${fresh}:side:731842596014382081`;
+      await parent.dispatch(side,handoff(fresh),fresh);
+      await parent.checkCurrent();
+      if(!current){
+        await parent.compacted();
+        await parent.refuse(`${fresh}:side:731842596014382082`,handoff(fresh),fresh);
+      }
+      await task.checkCurrent(child);
+      expect(await parent.history()).toMatchObject([
+        {agent:'main',sessionTag:tagFor(side)},
+        {agent:'main',sessionTag:tagFor(before)},
+        {agent:'main',sessionTag:tagFor(primary)},
+      ]);
+      expect(await task.history()).toMatchObject([{agent:'sub',sessionTag:tagFor(child)}]);
+      await parent.beginTurn();
+      await parent.dispatchPrimary(fresh);
+      await task.checkCurrent(child);
+    });
+  },10000);
+}
+
+test(`detached auto-learn ${forwardsParentMap?'uses child history and sticky affinity':'fails closed when the SDK cannot forward ownership'}`,async()=>{
+  await withTranscript(async parent=>{
+    await parent.beginTurn();
+    await parent.dispatchPrimary(lineage);
+    // As in OMP, the cloned agent has its own UUID/map but uses the source agent's key resolver.
+    const state:ProviderState=new Map();
+    try {
+      await withTranscript(async neighbor=>{
+        const options={providerSessionState:state,parentProviderSessionState:parent.state,parentSessionId:lineage,promptCacheKey:lineage};
+        // 19.5.1 drops parentProviderSessionState in mapOptionsForApi.
+        if(forwardsParentMap)await parent.dispatch(capture,options,lineage);
+        else await parent.refuse(capture,options,lineage);
+        await parent.checkCurrent(lineage);
+        await parent.checkSpend(lineage);
+        expect(await neighbor.history('')).toEqual([]);
+        expect(await parent.history()).toMatchObject([{agent:'main',sessionTag:tagFor(lineage)}]);
+        expect(await parent.history('')).toMatchObject([
+          ...(forwardsParentMap?[{agent:'sub',sessionTag:tagFor(capture)}]:[]),
+          {agent:'main',sessionTag:tagFor(lineage)},
+        ]);
+      });
+    } finally {
+      for(const entry of state.values())entry.close();
+      state.clear();
+    }
+    await parent.checkCurrent(lineage);
+  },true,true);
+},10000);
+
+test('capture cannot run before a primary wire binding, with or without the newer parent fields',async()=>{
+  await withTranscript(async parent=>{
+    const options={providerSessionState:new Map(),promptCacheKey:primary};
+    await parent.refuse(capture,options,primary);
+    await parent.refuse(capture,{...options,parentSessionId:primary},primary);
+    await parent.refuse(capture,{...options,parentSessionId:primary,parentProviderSessionState:parent.state},primary);
+    await parent.checkCurrent();
+    expect(await parent.history('')).toEqual([]);
+    await parent.beginTurn();
+    await parent.dispatchPrimary(primary);
+  });
+},10000);
+
+test('detached capture refuses unproven ownership without changing either foreground binding',async()=>{
   await withPrimary(async(parent,retainChild)=>{
     const task=await retainChild();
     await task.beginTurn();
     await task.dispatchPrimary(child);
-    parent.freshSession();
-    await parent.checkCurrent();
-    await parent.refuseHandoff(`${fresh}:side:731842596014382080`,fresh);
-    await parent.compacting(fresh);
-    await parent.checkCurrent();
-    const side=`${fresh}:side:731842596014382081`;
-    await parent.dispatch(side,{promptCacheKey:fresh,initiatorOverride:'agent'},fresh);
-    await parent.checkCurrent();
-    await parent.compacted();
-    await parent.refuseHandoff(`${fresh}:side:731842596014382082`,fresh);
-    await parent.checkCurrent();
+    const state:ProviderState=new Map();
+    const match={providerSessionState:state,parentProviderSessionState:parent.state,parentSessionId:primary,promptCacheKey:primary};
+    for(const options of [
+      {providerSessionState:state,promptCacheKey:primary}, // Old hosts supply no parent evidence.
+      {...match,parentProviderSessionState:undefined},
+      {...match,parentProviderSessionState:new Map()},
+      {...match,parentProviderSessionState:task.state},
+      // Without the separate parent map these are legitimate mapless or
+      // same-map side calls, not a malformed detached capture.
+      ...(forwardsParentMap?[{...match,providerSessionState:undefined},{...match,providerSessionState:parent.state}]:[]),
+      {...match,providerSessionState:task.state},
+      {...match,parentSessionId:fresh},
+    ]) await parent.refuse(capture,options,primary);
+    await parent.refuse(primary,match,primary);
+    await parent.refuse(child,match,primary);
+    await parent.refuse('not-a-detached-capture-id',match,primary);
+    await parent.checkCurrent(primary);
     await task.checkCurrent(child);
-    expect(await parent.history()).toMatchObject([
-      {agent:'main',sessionTag:tagFor(side)},
-      {agent:'main',sessionTag:tagFor(primary)},
-    ]);
-    expect(await task.history()).toMatchObject([{agent:'sub',sessionTag:tagFor(child)}]);
+    parent.freshSession();
+    await parent.refuse(capture,match,primary);
+    await parent.refuse(capture,{...match,parentSessionId:fresh},fresh);
+    await parent.checkCurrent();
     await parent.beginTurn();
     await parent.dispatchPrimary(fresh);
+    await parent.refuse(capture,match,primary);
+    await withTranscript(async neighbor=>{
+      await neighbor.refuse(capture,{...match,parentSessionId:fresh,promptCacheKey:fresh},fresh);
+      expect(await neighbor.history('')).toEqual([]);
+    });
+    await parent.checkCurrent(fresh);
     await task.checkCurrent(child);
+  });
+},10000);
+
+test('a reset child map cannot be reused by a detached capture',async()=>{
+  await withPrimary(async(parent,retainChild)=>{
+    const task=await retainChild();
+    await task.beginTurn();
+    await task.dispatchPrimary(child);
+    task.freshSession();
+    await parent.refuse(capture,{providerSessionState:task.state,parentProviderSessionState:parent.state,
+      parentSessionId:primary,promptCacheKey:primary},primary);
+    await task.checkCurrent();
+    await parent.checkCurrent(primary);
+  });
+},10000);
+
+test('a detached capture cannot choose a parent whose wire ID collides with a retained transcript',async()=>{
+  await withTranscript(async(parent,retainChild)=>{
+    await parent.beginTurn();
+    await parent.dispatchPrimary(child);
+    const task=await retainChild();
+    await parent.refuse(capture,{providerSessionState:new Map(),parentProviderSessionState:parent.state,
+      parentSessionId:child,promptCacheKey:child},child);
+    await task.checkCurrent();
   });
 },10000);
 

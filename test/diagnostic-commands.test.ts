@@ -4,6 +4,7 @@ import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import type {Model} from '@oh-my-pi/pi-ai';
 import {readConfig} from '../src/catalog.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
 import type {DoctorReport} from '../src/doctor.ts';
@@ -73,6 +74,63 @@ test('[H7] manual usage and doctor keep stored data and report unknown self-stat
   const summary=h.notices.at(-1)!.message;
   assert.match(summary,/authentication: ok/);
   assert.match(summary,/self-status: (?:unavailable|unknown)/);
+});
+
+test('doctor diagnoses local OmniRoute assignments without exposing other role candidates or requesting inference',async()=>{
+  const audio={id:'audio/twin',type:'audio'};
+  const h=commandHost(url=>url.pathname==='/v1/models'?Response.json({data:[
+    {id:'case/Exact:high',capabilities:{tool_calling:false}},
+    {id:'case/Exact',capabilities:{reasoning:true,effort_tiers:['low']}},
+    {...audio,subtype:'speech'},{...audio,subtype:'transcription'},
+    {id:'media/img',type:'image'},{id:'blocked/excluded'},
+  ]}):new Response(null,{status:404}));
+  const roles={default:'omniroute/case/Exact:high',slow:'omniroute/case/Exact:xhigh',speech:'omniroute-speech/audio/twin',
+    advisor:'omniroute/cw/claude-fable-5,other/private-fallback',hidden:'other/private-model',task:'omniroute/media/img',
+    tiny:'omniroute/blocked/excluded',widget:'omniroute/case/exact',plan:`omniroute/echo-${effectiveKey}`,commit:'claude-web/claude-opus-5'};
+  const cached=[{provider:'omniroute',id:'cw/claude-fable-5',kind:'chat'}];
+  h.ctx.models.current=()=>cached[0] as Model;
+  Object.assign(h.ctx.modelRegistry,{mirrorInputs:()=>({settings:{getModelRoles:()=>roles}}),
+    getProviderModels:(provider:string)=>cached.filter(model=>model.provider===provider)});
+  await h.install({...env,OMNIROUTE_REQUIRE_TOOLS:'false',OMNIROUTE_EXCLUDE:'blocked/*'});
+  await h.run('doctor');
+  const notice=h.notices.at(-1)!;
+  const report:DoctorReport=JSON.parse(notice.message);
+  const selections=Object.fromEntries(report.roles!.assignments.map(assignment=>[assignment.role,assignment.selectors[0]]));
+  assert.partialDeepStrictEqual(report.roles?.current,{id:'cw/claude-fable-5',issues:['retired-claude-web','cached-not-listed']});
+  assert.partialDeepStrictEqual(selections,{
+    default:{id:'case/Exact:high',issues:['tools-unsupported']},slow:{id:'case/Exact',effort:'xhigh',issues:['effort-unsupported']},
+    speech:{id:'audio/twin',kind:'tts',issues:['audio-companion-missing']},
+    advisor:{id:'cw/claude-fable-5',issues:['retired-claude-web','cached-not-listed']},
+    task:{id:'media/img',kind:'image',issues:['incompatible-kind']},tiny:{id:'blocked/excluded',issues:['discovery-rejected'],rejections:['exclude']},
+    widget:{id:'case/exact',issues:['not-in-catalog']},commit:{id:'claude-web/claude-opus-5',issues:['retired-claude-web','not-in-catalog']},
+  });
+  assert.equal(notice.type,'warning');
+  assert.doesNotMatch(notice.message,/private-fallback|private-model|fixture-effective|fixture-environment/);
+  assert.deepEqual(h.requests.map(({url})=>url.pathname),['/v1/models','/v1/models/health','/v1/me/sessions','/v1/me/usage','/api/usage/om-usage']);
+});
+
+test('cached-only role diagnostics do not claim removal when the gateway has no trustworthy roster',async()=>{
+  const h=commandHost(()=>{throw new Error('Unexpected request without credentials');},async()=>undefined);
+  Object.assign(h.ctx.modelRegistry,{mirrorInputs:()=>({settings:{getModelRoles:()=>({default:'omniroute/old'})}}),
+    getProviderModels:()=>[{provider:'omniroute',id:'old',kind:'chat'}]});
+  await h.install();
+  await h.run('doctor');
+  const report:DoctorReport=JSON.parse(h.notices.at(-1)!.message);
+  assert.partialDeepStrictEqual(report.roles?.assignments[0].selectors[0],{id:'old',issues:['catalog-absence-unconfirmed']});
+  assert.equal(report.gateway.permissions.models,'not-tested');
+  assert.equal(h.requests.length,0);
+});
+
+test('a stale or partial catalog cannot confirm exact omissions',async()=>{
+  for(const headers of [{'X-OmniRoute-Catalog':'last-good'},{'X-OmniRoute-Catalog-Status':'partial'}] as Record<string,string>[]){
+    const h=commandHost(url=>url.pathname==='/v1/models'?Response.json({data:[{id:'other'}]},{headers}):new Response(null,{status:404}));
+    Object.assign(h.ctx.modelRegistry,{mirrorInputs:()=>({settings:{getModelRoles:()=>({slow:'omniroute/stale'})}}),
+      getProviderModels:()=>[{provider:'omniroute',id:'stale',kind:'chat'}]});
+    await h.install();
+    await h.run('doctor');
+    const report:DoctorReport=JSON.parse(h.notices.at(-1)!.message);
+    assert.deepEqual(report.roles?.assignments[0].selectors[0].issues,['catalog-absence-unconfirmed']);
+  }
 });
 
 for(const live of [false,true]){

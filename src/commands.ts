@@ -96,7 +96,7 @@ export function registerDiagnosticCommands(
     },
   });
   let doctorGeneration=0;
-  pi.registerCommand('omniroute-doctor',{description:`Check local overrides, catalog, version, health and permissions. ${quotaWarning}`,
+  pi.registerCommand('omniroute-doctor',{description:`Check OMP roles, local overrides, catalog evidence, version, health and permissions. ${quotaWarning}`,
     handler:async(args,ctx)=>{
       if(args.trim()){show(ctx,'Usage: /omniroute-doctor','warning');return;}
       // A newer local credential failure must supersede even an in-flight successful probe.
@@ -105,7 +105,7 @@ export function registerDiagnosticCommands(
       const key=await credentials(ctx,sessionId);
       if(generation!==doctorGeneration || !current())return;
       const ready=key && provider?!!ctx.models && provider.readiness(ctx):undefined;
-      const report=await runDoctor(settings(),key,fetchImpl,ready,env.OMNIROUTE_API_KEY);
+      const report=await runDoctor(settings(),key,fetchImpl,ready,env.OMNIROUTE_API_KEY,{ctx,provider});
       if(generation!==doctorGeneration || !current())return;
       try {onDoctor(report);}
       catch {show(ctx,'Unable to record the OmniRoute diagnostic report.','warning',key);return;}

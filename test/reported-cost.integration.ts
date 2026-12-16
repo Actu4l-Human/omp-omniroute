@@ -734,6 +734,18 @@ test('request history shows the latest ten, current session and failed retries w
     expect(current.find(record=>record.requestId==='side-result')).toMatchObject({agent:'main',sessionTag:side.get('x-omniroute-session-id')});
     expect(await history('current',childSession)).toEqual([recent[1]]);
     expect(await history('failed')).toEqual([recent[0]]);
+    const all=JSON.parse(await session.command('omniroute-requests','summary'));
+    const own=JSON.parse(await session.command('omniroute-requests','summary current'));
+    const childSummary=JSON.parse(await childSession.command('omniroute-requests','summary current'));
+    expect(own.scope).toBe('current');
+    expect(own.summary.requests).toBe(current.length);
+    expect(own.summary.failedRequests).toBe(1);
+    expect(own.summary.discarded.reportedUsd).toBeCloseTo(0.001,10);
+    expect(childSummary.summary.requests).toBe(1);
+    expect(childSummary.summary.discarded.count).toBe(0);
+    expect(all.scope).toBe('registry');
+    expect(all.summary.requests).toBe(current.length+1);
+    expect(JSON.stringify(all)).not.toMatch(/child-result|success-8|PRIVATE|fixture-key/);
   });
 },10000);
 test('sessionless CLI discovery protects native requests and applies reported cost, including cached rows',async()=>{

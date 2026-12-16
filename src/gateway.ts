@@ -1,12 +1,23 @@
 import type { Config } from './catalog.ts';
 import { validCredential } from './redaction.ts';
 export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'meStatus' | 'meUsage';
-type RequestEndpoint = 'search' | 'video' | 'falSubmit' | 'falStatus';
+type RequestEndpoint = 'search' | 'video' | 'imageEdit' | 'falSubmit' | 'falStatus';
 export type GatewayErrorCode = 'config' | 'cancelled' | 'timeout' | 'network' | 'http' | 'too-large' | 'too-deep' | 'invalid-json' | 'invalid-shape';
+const policyErrors={
+  budget_allowance_exceeded:[400,'OmniRoute budget allowance exhausted'],
+  budget_pool_exceeded:[400,'OmniRoute shared budget pool exhausted'],
+  budget_unpriced_usage:[400,'OmniRoute budget blocked usage because pricing is missing'],
+  budget_exceeded:[429,'OmniRoute budget exhausted'],
+} as const;
+type GatewayPolicyCode=keyof typeof policyErrors;
 export class GatewayError extends Error {
   readonly code: GatewayErrorCode;
   readonly status?: number;
-  constructor(message: string, code: GatewayErrorCode, status?: number) {super(message); this.name='GatewayError';this.code=code;this.status=status;}
+  readonly policyCode?: GatewayPolicyCode;
+  constructor(message:string,code:GatewayErrorCode,status?:number,policyCode?:GatewayPolicyCode){
+    super(message);this.name='GatewayError';this.code=code;this.status=status;
+    this.policyCode=policyCode;
+  }
 }
 /** Fal job receipts and gateway request references use local randomUUIDs, not upstream IDs. */
 export function localFalId(value:unknown,key:string,input:string):string|undefined {
@@ -33,6 +44,7 @@ export function classifyGatewayError(error: unknown): GatewayFailure | undefined
 }
 const MAX_JSON_DEPTH=64;
 const MAX_JSON_BYTES=5*1024*1024;
+const MAX_ERROR_BYTES=8*1024;
 export const MAX_MEDIA_BYTES=64*1024*1024;
 function jsonDepthExceeded(root:unknown):boolean {
   const stack:[unknown,number][]=[[root,1]];
@@ -90,6 +102,7 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
   }
   if(endpoint==='search')base.pathname=path+'/search';
   else if(endpoint==='video')base.pathname=path+'/videos/generations';
+  else if(endpoint==='imageEdit')base.pathname=path+'/images/edits';
   else if(endpoint==='falSubmit')base.pathname=path+'/fal/run';
   else if(endpoint==='falStatus'){
     if(typeof jobId!=='string' || !/^[A-Za-z0-9_-]{1,128}$/.test(jobId))throw new GatewayError('Invalid OmniRoute fal job ID','config');
@@ -112,6 +125,61 @@ function encodeBody(value:unknown,maxBytes:number):string {
   if(encoded===undefined)throw new GatewayError('Invalid OmniRoute request body','config');
   if(Buffer.byteLength(encoded)>maxBytes)throw new GatewayError('OmniRoute request is too large','too-large');
   return encoded;
+}
+
+function discardBody(response:Response):void {
+  void response.body?.cancel().catch(()=>{});
+}
+
+async function readResponseJson(response:Response,max:number,signal:AbortSignal,expiresAt:number,strictUtf8=false){
+  if(Number(response.headers.get('content-length'))>max){discardBody(response);throw new GatewayError('OmniRoute response is too large','too-large');}
+  if(!response.body || response.body.locked)throw new GatewayError('OmniRoute response could not be read','network');
+  const reader=response.body.getReader();
+  const cancelReader=()=>{void reader.cancel().catch(()=>{});};
+  signal.addEventListener('abort',cancelReader,{once:true});
+  const decoder=new TextDecoder('utf-8',{fatal:strictUtf8});
+  let text='',bytes=0;
+  try{
+    for(;;){
+      if(signal.aborted || performance.now()>=expiresAt)throw timeoutError();
+      let chunk:ReadableStreamReadResult<Uint8Array>;
+      try{chunk=await reader.read();}catch{throw new GatewayError('OmniRoute response could not be read','network');}
+      if(chunk.done)break;
+      bytes+=chunk.value.byteLength;
+      if(bytes>max)throw new GatewayError('OmniRoute response is too large','too-large');
+      try{text+=decoder.decode(chunk.value,{stream:true});}
+      catch{throw new GatewayError('OmniRoute response is not valid JSON','invalid-json');}
+    }
+  }catch(error){cancelReader();throw error;}
+  finally{signal.removeEventListener('abort',cancelReader);reader.releaseLock();}
+  if(signal.aborted || performance.now()>=expiresAt)throw timeoutError();
+  let payload:unknown;
+  try{payload=JSON.parse(text+decoder.decode());}catch{throw new GatewayError('OmniRoute response is not valid JSON','invalid-json');}
+  if(jsonDepthExceeded(payload))throw new GatewayError('OmniRoute response is nested too deeply','too-deep');
+  // Parsing and immediately settled reads can delay the deadline callback.
+  if(performance.now()>=expiresAt)throw timeoutError();
+  return {payload,bytes};
+}
+
+async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number):Promise<GatewayError>{
+  const {status}=response;
+  // Only the gateway's documented OpenAI error envelope and status/code pairs
+  // are policy evidence. Never retain its message, details, labels or reset data.
+  if((status===400 || status===429) && /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'')){
+    try{
+      const {payload}=await readResponseJson(response,Math.min(max,MAX_ERROR_BYTES),signal,expiresAt,true);
+      const code=asRecord(asRecord(payload)?.error)?.code;
+      if(typeof code==='string' && Object.hasOwn(policyErrors,code)){
+        const policyCode=code as GatewayPolicyCode;
+        const [expected,message]=policyErrors[policyCode];
+        if(status===expected)return new GatewayError(`${message} (HTTP ${status})`,'http',status,policyCode);
+      }
+    }catch(error){
+      if(signal.aborted || performance.now()>=expiresAt || error instanceof GatewayError && error.code==='timeout')throw timeoutError();
+      // Missing, malformed and excessively large envelopes aren't evidence.
+    }
+  }else discardBody(response);
+  return new GatewayError(`OmniRoute request failed (HTTP ${status})`,'http',status);
 }
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
@@ -152,45 +220,19 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
       falRequestId=localFalId(response.headers.get('X-Request-ID'),credential,body);
       if(falRequestId===options.idempotencyKey?.slice(4))falRequestId=undefined;
     }
-    const cancel=()=>{void response.body?.cancel().catch(()=>{});};
-    if(!response.ok){
-      cancel();
-      throw new GatewayError(`OmniRoute request failed (HTTP ${response.status})`,'http',response.status);
-    }
-    if(controller.signal.aborted){cancel();throw new GatewayError('OmniRoute request failed (timeout or cancelled)','timeout');}
+    if(controller.signal.aborted || performance.now()>=expiresAt){discardBody(response);throw timeoutError();}
     const max=Math.min(maxBytes,budget?.remainingBytes??Infinity);
-    if(Number(response.headers.get('content-length'))>max){cancel();throw new GatewayError('OmniRoute response is too large','too-large');}
-    if(!response.body || response.body.locked)throw new GatewayError('OmniRoute response could not be read','network');
-    const reader=response.body.getReader();
-    const cancelReader=()=>{void reader.cancel().catch(()=>{});}; controller.signal.addEventListener('abort',cancelReader,{once:true});
-    const decoder=new TextDecoder();
-    let text='',total=0;
-    try {
-      for(;;){
-        if(controller.signal.aborted)throw timeoutError();
-        if(performance.now()>=expiresAt){cancelReader();throw timeoutError();}
-        let chunk:ReadableStreamReadResult<Uint8Array>;
-        try{chunk=await reader.read();}catch{throw new GatewayError('OmniRoute response could not be read','network');}
-        if(chunk.done)break;
-        total+=chunk.value.byteLength;
-        if(total>max){cancelReader();throw new GatewayError('OmniRoute response is too large','too-large');}
-        text+=decoder.decode(chunk.value,{stream:true});
-      }
-    }finally{controller.signal.removeEventListener('abort',cancelReader);reader.releaseLock();}
-    if(controller.signal.aborted)throw new GatewayError('OmniRoute request failed (timeout or cancelled)','timeout');
-    let payload:unknown;try{payload=JSON.parse(text+decoder.decode());}catch{throw new GatewayError('OmniRoute response is not valid JSON','invalid-json');}
-    if(jsonDepthExceeded(payload))throw new GatewayError('OmniRoute response is nested too deeply','too-deep');
-    // Parsing and immediately settled reads can delay the deadline callback.
-    if(performance.now()>=expiresAt)throw timeoutError();
-    if(budget)budget.remainingBytes-=total;
+    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max);
+    const {payload,bytes}=await readResponseJson(response,max,controller.signal,expiresAt);
+    if(budget)budget.remainingBytes-=bytes;
     return {payload,headers:response.headers,...(falRequestId?{falRequestId}:{})};
   };
   try{return await Promise.race([work(),interrupted]);}
   catch(error){
     // HTTP 400 can result from malformed upstream JSON after dispatch.
     // A timeout is inconclusive even when the submission cannot be replayed.
-    if(options.falSubmit && (falStatus===undefined || (falStatus>=200 && falStatus<300) || falStatus===400 ||
-      falStatus===408 || falStatus>=500)){
+    if(options.falSubmit && !(error instanceof GatewayError && error.policyCode) &&
+      (falStatus===undefined || (falStatus>=200 && falStatus<300) || falStatus===400 || falStatus===408 || falStatus>=500)){
       throw new FalSubmissionError(error instanceof GatewayError?error.code:'network',falStatus,falRequestId);
     }
     throw error;

@@ -1,7 +1,7 @@
-import {createAssistantMessageEventStream,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions} from '@oh-my-pi/pi-ai';
+import {createAssistantMessageEventStream,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch} from '@oh-my-pi/pi-ai';
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
-import {attemptAccounting} from './attempt.ts';
+import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import {buildRequestHeaders,createRequestObserver,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
 export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;}
@@ -18,12 +18,14 @@ type NativeChatStreams=Pick<typeof builtins,'streamOpenAICompletions'|'streamOpe
 type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
 const STEP_SUMMARY_SUFFIX='-step-summary';
 /** Refuse to follow redirects on chat requests: the API key must only reach the configured gateway origin. */
-export function rejectRedirects(base:FetchImpl,attempts?:{begin():void;failedResponse(status:number):void}):FetchImpl {
+export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch):FetchImpl {
   const guarded:FetchImpl=async(input,init)=>{
-    const post=attempts&&(init?.method??(input instanceof Request?input.method:'GET')).toUpperCase()==='POST';
-    if(post)attempts.begin();
-    const response=await base(input,{...init,redirect:'manual'});
-    if(post&&!response.ok)attempts.failedResponse(response.status);
+    const post=attempts&&(init?.method??(input instanceof Request?input.method:'GET')).toUpperCase()==='POST'?attempts:undefined;
+    post?.begin(typeof init?.body==='string'?init.body:undefined);
+    let response:Response;
+    try{response=await base(input,{...init,redirect:'manual'});}
+    catch(error){post?.failedTransport();throw error;}
+    if(post&&!response.ok)post.failedResponse(response.status);
     if((response.status>=300&&response.status<400)||response.type==='opaqueredirect'){
       void response.body?.cancel().catch(()=>{});
       throw new Error('OmniRoute chat request was redirected; refusing to follow redirects');
@@ -47,13 +49,16 @@ function withoutAuthorization<T extends {headers?:Record<string,string>}>(source
 function withoutCopilotTier<T extends SimpleStreamOptions|StreamOptions>(model:Model<Api>,options:T):T {
   return 'serviceTier' in options&&options.serviceTier&&/^(?:claude\/)?(?:gh|github|ghe-copilot)\//.test(model.id)?{...options,serviceTier:undefined}:options;
 }
-function chatDispatchModel(model:Model<Api>):Model<'openai-completions'> {
+function chatDispatchModel(model:Model<Api>,options:Pick<SimpleStreamOptions,'disableReasoning'|'forceReasoningOff'>):Model<'openai-completions'> {
   const chat=model as Model<'openai-completions'>;
   const {compat}=chat;
-  // OMP applies registry-inferred extraBody after suppressing reasoning params.
-  // Fixed gateway aliases must own thinking even on the unobserved Chat path.
-  if(compat?.supportsReasoningParams===false&&compat.omitReasoningEffort===true&&
-    compat.reasoningDisableMode==='omit'&&compat.extraBody?.thinking!==undefined){
+  // OMP overlays registry-inferred extraBody after applying the caller's effort.
+  // Do not let an inherited enable switch contradict Off or a fixed alias.
+  const fixed=compat?.supportsReasoningParams===false && compat.omitReasoningEffort===true && compat.reasoningDisableMode==='omit';
+  const off=compat?.reasoningDisableMode==='none-effort' && (options.disableReasoning || options.forceReasoningOff);
+  const thinking=compat?.extraBody?.thinking;
+  const enabled=thinking && typeof thinking==='object' && 'type' in thinking && thinking.type==='enabled';
+  if(compat?.extraBody && thinking!==undefined && (fixed || off && enabled)){
     const {thinking:_thinking,...extraBody}=compat.extraBody;
     return {...chat,api:'openai-completions',compat:{...compat,extraBody}};
   }
@@ -119,6 +124,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const pricing=settings.inspectRequests?deps.getPricingStatus?.(model.id)??snapshotPricing(model):undefined;
     const observer=createRequestObserver(model.id,pricing,Date.now(),secrets,settings.inspectRequests);
     const attempts=attemptAccounting(model,observer,settings.reportedCost,options.onDiscardedAttempt);
+    const onProviderLatch=options.onProviderLatch;
     let recorded=false;
     const finish=(message:AssistantMessage|{stopReason:string})=>{
       if(recorded)return;recorded=true;
@@ -142,6 +148,10 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
             observer.retry(retry);
             options.onProviderRetry?.(retry,wireModel);
           },
+          ...(settings.inspectRequests?{onProviderLatch:(latch:ProviderLatch)=>{
+            try{observer.latch(latch);}catch{/* Inspection must not break the callback chain. */}
+            onProviderLatch?.(latch);
+          }}:{}),
           onResponse:async(response,wireModel,signal)=>{observer.response(response);await options?.onResponse?.(response,wireModel,signal);},
           onDiscardedAttempt:attempts.discarded,
           onSseEvent:(event,wireModel)=>{observer.sse(event.data,event.event,attempts.usage);options?.onSseEvent?.(event,wireModel);},
@@ -168,7 +178,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const guarded=options.waitForTerminalDrain===undefined?options:{
       ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
     };
-    const chat=chatDispatchModel(model);
+    const chat=chatDispatchModel(model,guarded);
     return stream(chat,guarded,opts=>send(chat,context,opts));
   };
   const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>{
@@ -217,7 +227,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,context,opts));
       }
       case 'openai-completions': {
-        const chat=chatDispatchModel(model);
+        const chat=chatDispatchModel(model,tierOptions);
         const completionOptions:OpenAICompletionsOptions=tierOptions;
         return stream(chat,completionOptions,opts=>nativeStreams.streamOpenAICompletions(chat,context,opts));
       }

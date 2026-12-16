@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.6.0**. We test 19.5.1 and 19.6.0 with isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
+**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.7.0**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
@@ -29,7 +29,7 @@ Place this source folder at a permanent location, such as `$HOME/omp-extensions/
 
 **Set `OMNIROUTE_BASE_URL` and `OMNIROUTE_API_KEY` together in a trusted launcher** on the machine running OMP. Use the reachable HTTPS API root, optionally ending in `/v1`, and an inference API key rather than a dashboard password. Discovery can send the bearer before you run any command.
 
-OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes the URL, key, chat privacy controls, live quota setting or [switches for insecure HTTP, web search, judgments or video](docs/configuration.md#environment). A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
+OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes the URL, key, chat privacy controls, live quota setting or [switches for insecure HTTP, web search, judgments, video or image editing](docs/configuration.md#environment). A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
 
 **After a project conflict, remove project overrides, quit OMP and relaunch from a clean trusted shell. Do not use `/restart`.** It inherits the merged environment and the refusal, even after the project file disappears. Reloading the extension or switching branches does not reset the decision.
 
@@ -89,19 +89,20 @@ In the session:
 
 Refresh updates a selection only for the **same provider and exact ID**. It defers metadata changes for non-default roles and active fallbacks to preserve retry routing. If a model disappears or OMP resolves a variant to a different ID, review the warning and reselect explicitly. Enabled judge providers refresh separately; a judge failure does not mean chat discovery failed. Cached rows can survive discovery errors, so filters are not access controls.
 
-Use `/omniroute-model <gateway-id>` for mapping, retry timing and observations about whether the route honored thinking off. For audio twins this shows the primary transcription row. Large raw metadata may be omitted; missing observations are not failures. Tab completes model IDs and request controls.
+Run `/omniroute-model` in the TUI to [search the cached catalog](docs/configuration.md#inspecting-catalog-rows), including skipped rows. Try `kind:chat vision:yes tools:yes context:128k`. Selecting a result inspects it without switching models. Use `/omniroute-model <gateway-id>` for a direct lookup, or `omniroute-speech/<gateway-id>` to inspect the speech side of a shared audio ID. Large raw metadata may be omitted; missing observations are not failures.
 
 Upgrading from 1.8.1? OMP's standard profile cache can use legacy Chat Completions during a discovery outage. For [mixed selections or custom caches](docs/configuration.md#cache-limitations-and-troubleshooting), refresh online and reselect a current model before relying on native controls.
 
-### Optional judgments, web search and video
+### Optional judgments, web search, video and advanced image editing
 
-All three are **off by default**. Set only the environment variables you need before starting OMP. Use `/model` → **Roles** for the first two:
+These features are **off by default**. Set only the environment variables you need before starting OMP. Use `/model` → **Roles** for the first two:
 
 | Enable | Use |
 | --- | --- |
 | `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays; OMP splits batches above 400 questions). Review fallback judges before sharing inputs. |
-| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. After a 429, session-bound searches skip that model for five minutes. Only explicit calls without a session ID bypass the local cooldown. |
+| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. After a 429 or recognized budget denial, session-bound searches skip that model and credential for five minutes. |
 | `OMNIROUTE_VIDEO=true` | Run `/omniroute-video` for limits **before paying**. Generation, Fal submission and optional [queue receipt recovery](docs/configuration.md#queue-receipt-recovery) require confirmation in the interactive OMP TUI. Recovery can submit a new paid job. Keep any receipt. |
+| `OMNIROUTE_IMAGE_EDIT=true` | Run [`/omniroute-image-edit`](docs/configuration.md#advanced-image-editing) for multiple local references, optional PNG masks and output options. Review the upload and cost warning before confirming. Native image generation does not require this switch. |
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Chat controls do not cover these operations. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
@@ -119,6 +120,7 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 | --- | --- |
 | `/omniroute-last` | Latest inspected chat request in this OMP session, including available timing, retries and cost savings |
 | `/omniroute-requests [last N\|failed\|current]` | In-memory history shared by sessions using this registry; newest 10 by default, up to 50. Use `current` to restrict it to this conversation |
+| `/omniroute-requests summary [current]` | Cache hits, token counts, provider changes, retries and costs in the retained history. `current` excludes other conversations. No extra gateway requests. |
 | `/omniroute-usage` | Legacy usage and cached quotas (`allowUsageCommand`); adds independently permitted self-service status (`self:usage`) only with live quota refresh enabled |
 | `/omniroute-sessions [id\|current]` | Gateway sessions for this key, or one session's details. See [filters and pagination](docs/configuration.md#gateway-sessions-and-scoped-spend) |
 | `/omniroute-spend [1d\|7d\|30d\|90d]` | Key-wide spend (default `30d`); requires `self:usage` and `QUOTA_SELF_PANEL` |
@@ -134,7 +136,7 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 
 [Native usage bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps, not every rounded counter or reported weekly window. Check `/omniroute-usage` for informational limits and scoped quotas. [Chat estimates](docs/configuration.md#pricing-and-reported-costs) use the effective input rate when no cache rate is supplied; explicit zero is preserved. Neither estimates nor inspection are a settled bill.
 
-**`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), OMP 19.5.1 and 19.6.0 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). The live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
+**`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), stock OMP through 19.7.0 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). The live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
 
 ## Self-hosted gateway requirements
 
@@ -152,7 +154,7 @@ Run `/omniroute-controls` while idle to check settings and interception readines
 - [Compatibility findings, immutable sources, and observed verification](docs/compatibility.md)
 - [Development layout and test commands](docs/development.md)
 
-The CLI and SDK checks use isolated fixtures. A separate [OMP 19.4.4 live check](docs/compatibility.md#omp-1944-and-omniroute-3855-development-compatibility-2026-12-05) included chat and a `read` tool round trip. It does not verify live gateway or provider behavior on **19.5.1 or 19.6.0**. Live specialty inference, settled billing, and native usage UI rendering remain unverified.
+The CLI and SDK checks use isolated fixtures. A separate [OMP 19.4.4 live check](docs/compatibility.md#omp-1944-and-omniroute-3855-development-compatibility-2026-12-05) included chat and a `read` tool round trip. It does not verify live gateway or provider behavior on newer hosts. Live specialty inference, settled billing, and native usage UI rendering remain unverified.
 
 ## License and contributions
 
