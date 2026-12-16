@@ -469,7 +469,10 @@ try {
   const rpc=new RpcClient({args:chatArgs,model:`omniroute/${codexId}`,command:cliCommand,cwd:root,env:cliEnvironment(true)});
   try {
     await rpc.start();
-    assert.ok(!(await rpc.getAvailableCommands()).some(command=>command.name==='omniroute-video'),'Video command must be opt-in');
+    const available=await rpc.getAvailableCommands();
+    for(const name of ['omniroute-video','omniroute-image-edit']){
+      assert.ok(!available.some(command=>command.name===name),`${name} must be opt-in`);
+    }
     assert.deepEqual(await rpc.setFastMode(true),{enabled:true,active:true});
     const fast=await rpc.promptAndWait('Run on the fast tier.',undefined,5000);
     assert.ok(JSON.stringify(fast).includes('0.0123'),'Reported cost missing on Fast turn');
@@ -545,7 +548,7 @@ try {
 
   // A fresh profile keeps the default catalog and persisted overrides out of opt-in discovery.
   const optRoot=join(root,'opt-in');
-  const optEnv={...await testEnvironment(optRoot),OMNIROUTE_JUDGMENTS:'true',OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_VIDEO:'true'};
+  const optEnv={...await testEnvironment(optRoot),OMNIROUTE_JUDGMENTS:'true',OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_VIDEO:'true',OMNIROUTE_IMAGE_EDIT:'true'};
   await cp(extensionDir,join(optRoot,'agent','extensions','omniroute'),{recursive:true});
   const judges=records(record(JSON.parse(await run(judgeArgs,false,optEnv))).models);
   assert.deepEqual(judges.map(({provider,id,kind,selector})=>({provider,id,kind,selector})),[
@@ -560,7 +563,10 @@ try {
     model:'omniroute/fixture-chat',command:cliCommand,cwd:optRoot,env:cliEnvironment(false,optEnv)});
   try {
     await optRpc.start();
-    assert.ok((await optRpc.getAvailableCommands()).some(command=>command.name==='omniroute-video' && command.source==='extension'));
+    const available=await optRpc.getAvailableCommands();
+    for(const name of ['omniroute-video','omniroute-image-edit']){
+      assert.ok(available.some(command=>command.name===name && command.source==='extension'),`Missing ${name}`);
+    }
     toolScenario={name:'web_search',requests:0,followUp:false};
     const search=await optRpc.promptAndWait('Search for the loopback fixture.',undefined,10000);
     assert.equal(toolScenario.failure,undefined);assert.equal(toolScenario.requests,2);assert.equal(toolScenario.followUp,true);
@@ -568,5 +574,5 @@ try {
     assert.ok(JSON.stringify(search).includes('Search results verified.'));
   } finally {toolScenario=undefined;await optRpc.stop();}
   assertIsolated();
-  console.log('CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search and video command.');
+  console.log('CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search, video and image-edit commands.');
 } finally {denyProxy.stop(true);server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}

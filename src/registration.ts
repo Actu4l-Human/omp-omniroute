@@ -96,6 +96,7 @@ export interface Registration {
   /** True when replacing the registration cleared OMP's in-memory roster. */
   syncModels(ctx:ExtensionContext,beforeTurn?:boolean):boolean;
   readiness(ctx:ExtensionContext):boolean;
+  ownsSource(ctx:ExtensionContext):boolean;
 }
 
 // Task children bind fresh extension instances, replacing both the discovery
@@ -695,6 +696,13 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   const provider:Registration={
     get state(){return state;},get inspection(){return session.inspection;},speechProvider,attach,detach,syncModels,readiness,
     invalidateDiscovery(){invalidate(state);},
+    ownsSource(ctx) {
+      // The mirror can lag behind replacement. The registry's web callback is
+      // installed even with search off and changes synchronously on removal.
+      return !!registry && registry===ctx.modelRegistry && state.routes.sessions.has(session) &&
+        !!registration.webSearch && registry.getProviderWebSearch?.(PROVIDER)===registration.webSearch &&
+        state.routes.guard.owns(registration.fetchDynamicModels!) && !providerDisabled(registry,PROVIDER);
+    },
     wireSessionId(ctx) {
       if(!registry)return ctx.sessionManager?.getSessionId?.();
       return registry===ctx.modelRegistry?state.routes.wireId(session):undefined;

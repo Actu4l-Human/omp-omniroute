@@ -3,6 +3,8 @@ import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {AssistantMessage,Context,Model,StreamOptions} from '@oh-my-pi/pi-ai';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
+import {VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {CostCapError,CostGate,guardStreamFn} from '@oh-my-pi/pi-coding-agent/session/cost-gate';
 import {journalCompletion} from '@oh-my-pi/pi-coding-agent/session/model-usage-journal';
@@ -125,6 +127,7 @@ for(const inspectRequests of [true,false]){
     const providerSessionState:NonNullable<StreamOptions['providerSessionState']>=new Map();
     const records:RequestRecord[]=[];
     const latches:{name:string;modelId:string}[]=[];
+    const emitsLatches=compareVersions(VERSION,'19.7.0')>=0;
     const sent:{strict?:boolean;effort?:string}[]=[];
     const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests}),
       onRequest:record=>{records.push(record);}},builtins);
@@ -144,14 +147,16 @@ for(const inspectRequests of [true,false]){
     try{
       const failed=await adapter.native!(strictModel,ctx,options).result();
       expect(failed.errorStatus).toBe(400);
-      expect(latches).toMatchObject([{name:'strict-tools',modelId:pricedChat.id}]);
+      if(emitsLatches)expect(latches).toMatchObject([{name:'strict-tools',modelId:pricedChat.id}]);
+      else expect(latches).toEqual([]);
       const success=await adapter.native!(strictModel,ctx,options).result();
       expect(success.stopReason).toBe('stop');
       expect(sent).toEqual([{strict:true,effort:'low'},{strict:undefined,effort:'none'},{strict:undefined,effort:'none'}]);
-      expect(latches).toHaveLength(1);
+      expect(latches).toHaveLength(emitsLatches?1:0);
       if(inspectRequests){
         expect(records).toHaveLength(2);
-        expect(records[0]).toMatchObject({providerLatches:{'strict-tools':1},requestedReasoning:{effort:'none'},failedAttempts:2});
+        expect(records[0]).toMatchObject({requestedReasoning:{effort:'none'},failedAttempts:2});
+        expect(records[0].providerLatches).toEqual(emitsLatches?{'strict-tools':1}:undefined);
         expect(records[1]?.providerLatches).toBeUndefined();
         expect(records[1]?.failedAttempts).toBeUndefined();
         expect(JSON.stringify(records)).not.toContain('PRIVATE');

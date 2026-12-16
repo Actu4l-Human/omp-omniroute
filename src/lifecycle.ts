@@ -337,7 +337,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     stop(ctx);
     const previous=provider.state;
     provider.attach(ctx);
-    if(previous!==provider.state){skippedAt=undefined;failedJudgments=[];}
+    if(previous!==provider.state){skippedAt=undefined;failedJudgments=[];alertBaseline=undefined;lastChanges=undefined;}
     const needsRefresh=provider.syncModels(ctx);
     const generation=sessionGeneration;
     const timer=ctx.setInterval(()=>{if(generation===sessionGeneration)return refresh(ctx);},provider.state.config.refreshMs);
@@ -389,5 +389,5 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.registerCommand('omniroute-changes',{description:'Show the latest meaningful catalog change',handler:async(_args,ctx)=>{
     show(ctx,lastChanges??'No catalog changes observed after the initial successful discovery.');
   }});
-  return refresh;
+  return {refresh,get changes(){return lastChanges?.changes;}};
 }

@@ -227,7 +227,10 @@ for(const [id,requested,wireEffort,wireThinking] of [
   [fixedClaude,'low',undefined],[literalClaude,'low','low'],
   [`${deepseek}-none`,'high',undefined],[`${deepseek}-max`,'off',undefined],
   [deepseek,'high','high'],[deepseek,'off','none'],
-  [deepseek41,'high','high',{type:'enabled'}],[`${deepseek41}-none`,'high',undefined],
+  // Earlier registries enrich the bare Flash alias with an extra enable
+  // switch. It must never contradict a request for reasoning_effort: none.
+  [deepseek41,'high','high',omp197OrLater?undefined:{type:'enabled'}],[deepseek41,'off','none'],
+  [`${deepseek41}-none`,'high',undefined],
   [`${goFlash}-high`,'low',undefined],[`${goFlash41}-max`,'low',undefined],
 ] as const){
   test(`${id} with thinking ${requested} ${wireEffort?`sends effort ${wireEffort}`:'leaves effort to the gateway alias'}`,async()=>{

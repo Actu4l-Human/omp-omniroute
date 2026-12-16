@@ -47,6 +47,10 @@ test('credit metering is distinct from unknown pricing but ignores changes to un
   const after=catalog([row('a',{owned_by:'kiro',pricing:{input:4,output:8,long_context:{threshold:10,input:6}}})]);
   assert.equal(diffCatalog(before,after),undefined);
 });
+test('changing an always-on thinking policy is a capability change even when tiers do not change',()=>{
+  const variants=[false,true].map(always_reasons=>catalog([row('m',{capabilities:{always_reasons,effort_tiers:['medium']}})]));
+  assert.deepEqual(diffCatalog(variants[0],variants[1])?.changed[0]?.categories,['capabilities']);
+});
 test('ignores ordering of semantic sets and reports meaningful capability changes',()=>{
   const a=catalog([row('a',{capabilities:{reasoning:true,effort_tiers:['low','high']}})]);
   const b=structuredClone(a);

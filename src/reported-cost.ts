@@ -49,13 +49,16 @@ function withoutAuthorization<T extends {headers?:Record<string,string>}>(source
 function withoutCopilotTier<T extends SimpleStreamOptions|StreamOptions>(model:Model<Api>,options:T):T {
   return 'serviceTier' in options&&options.serviceTier&&/^(?:claude\/)?(?:gh|github|ghe-copilot)\//.test(model.id)?{...options,serviceTier:undefined}:options;
 }
-function chatDispatchModel(model:Model<Api>):Model<'openai-completions'> {
+function chatDispatchModel(model:Model<Api>,options:Pick<SimpleStreamOptions,'disableReasoning'|'forceReasoningOff'>):Model<'openai-completions'> {
   const chat=model as Model<'openai-completions'>;
   const {compat}=chat;
-  // OMP applies registry-inferred extraBody after suppressing reasoning params.
-  // Fixed gateway aliases must own thinking even on the unobserved Chat path.
-  if(compat?.supportsReasoningParams===false&&compat.omitReasoningEffort===true&&
-    compat.reasoningDisableMode==='omit'&&compat.extraBody?.thinking!==undefined){
+  // OMP overlays registry-inferred extraBody after applying the caller's effort.
+  // Do not let an inherited enable switch contradict Off or a fixed alias.
+  const fixed=compat?.supportsReasoningParams===false && compat.omitReasoningEffort===true && compat.reasoningDisableMode==='omit';
+  const off=compat?.reasoningDisableMode==='none-effort' && (options.disableReasoning || options.forceReasoningOff);
+  const thinking=compat?.extraBody?.thinking;
+  const enabled=thinking && typeof thinking==='object' && 'type' in thinking && thinking.type==='enabled';
+  if(compat?.extraBody && thinking!==undefined && (fixed || off && enabled)){
     const {thinking:_thinking,...extraBody}=compat.extraBody;
     return {...chat,api:'openai-completions',compat:{...compat,extraBody}};
   }
@@ -175,7 +178,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const guarded=options.waitForTerminalDrain===undefined?options:{
       ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
     };
-    const chat=chatDispatchModel(model);
+    const chat=chatDispatchModel(model,guarded);
     return stream(chat,guarded,opts=>send(chat,context,opts));
   };
   const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>{
@@ -224,7 +227,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,context,opts));
       }
       case 'openai-completions': {
-        const chat=chatDispatchModel(model);
+        const chat=chatDispatchModel(model,tierOptions);
         const completionOptions:OpenAICompletionsOptions=tierOptions;
         return stream(chat,completionOptions,opts=>nativeStreams.streamOpenAICompletions(chat,context,opts));
       }

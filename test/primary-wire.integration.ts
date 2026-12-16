@@ -9,13 +9,15 @@ import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {RequestTrace} from '@oh-my-pi/pi-coding-agent/session/request-trace';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {installOmniRoute} from '../src/extension.ts';
 
 const primary='01965a7d-0800-7000-8000-000000000001';
 const fresh='01965a7d-0800-7000-8000-000000000002';
 const child='01965a7d-0800-7000-8000-000000000005';
 const capture='01965a7d-0800-7000-8000-000000000006';
+const forwardsParentMap=compareVersions(VERSION,'19.6.1')>=0;
 const lineage='lineage';
 const keyFor=(id?:string)=>id===primary?'fixture-primary':id===fresh?'fixture-fresh':id===child?'fixture-child':
   id===lineage?'fixture-lineage':'fixture-auxiliary';
@@ -503,7 +505,7 @@ for(const current of [true,false]){
   },10000);
 }
 
-test('detached auto-learn uses its own history and tag with the parent credential and sticky cache affinity',async()=>{
+test(`detached auto-learn ${forwardsParentMap?'uses child history and sticky affinity':'fails closed when the SDK cannot forward ownership'}`,async()=>{
   await withTranscript(async parent=>{
     await parent.beginTurn();
     await parent.dispatchPrimary(lineage);
@@ -511,14 +513,16 @@ test('detached auto-learn uses its own history and tag with the parent credentia
     const state:ProviderState=new Map();
     try {
       await withTranscript(async neighbor=>{
-        await parent.dispatch(capture,{providerSessionState:state,parentProviderSessionState:parent.state,
-          parentSessionId:lineage,promptCacheKey:lineage},lineage);
+        const options={providerSessionState:state,parentProviderSessionState:parent.state,parentSessionId:lineage,promptCacheKey:lineage};
+        // 19.5.1 drops parentProviderSessionState in mapOptionsForApi.
+        if(forwardsParentMap)await parent.dispatch(capture,options,lineage);
+        else await parent.refuse(capture,options,lineage);
         await parent.checkCurrent(lineage);
         await parent.checkSpend(lineage);
         expect(await neighbor.history('')).toEqual([]);
         expect(await parent.history()).toMatchObject([{agent:'main',sessionTag:tagFor(lineage)}]);
         expect(await parent.history('')).toMatchObject([
-          {agent:'sub',sessionTag:tagFor(capture)},
+          ...(forwardsParentMap?[{agent:'sub',sessionTag:tagFor(capture)}]:[]),
           {agent:'main',sessionTag:tagFor(lineage)},
         ]);
       });
@@ -555,8 +559,9 @@ test('detached capture refuses unproven ownership without changing either foregr
       {...match,parentProviderSessionState:undefined},
       {...match,parentProviderSessionState:new Map()},
       {...match,parentProviderSessionState:task.state},
-      {...match,providerSessionState:undefined},
-      {...match,providerSessionState:parent.state},
+      // Without the separate parent map these are legitimate mapless or
+      // same-map side calls, not a malformed detached capture.
+      ...(forwardsParentMap?[{...match,providerSessionState:undefined},{...match,providerSessionState:parent.state}]:[]),
       {...match,providerSessionState:task.state},
       {...match,parentSessionId:fresh},
     ]) await parent.refuse(capture,options,primary);

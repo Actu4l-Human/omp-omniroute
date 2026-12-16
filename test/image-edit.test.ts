@@ -24,7 +24,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const cwd=mkdtempSync(join(realpathSync(tmpdir()),'omp-image-edit-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   const file=(name:string)=>join(cwd,name);
-  const put=(name:string,bytes=png)=>writeFileSync(file(name),Buffer.from(bytes,'base64'));
+  const put=(name:string,bytes=png)=>writeFileSync(file(name),Buffer.from(bytes,'base64'),{mode:0o600});
   put('input.png');
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
   const commands=new Map<string,Command>();
@@ -32,13 +32,14 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const pi={registerCommand:(name:string,value:Command)=>commands.set(name,value),on:(name:string,fn:()=>void)=>events.set(name,fn)};
   const marks:string[]=[];
   const settings={row:{...available},session:'fixture-session',wire:'fixture-wire',binding:Symbol() as symbol|undefined,
-    owns:true,disabled:false,stale:false,catalogOwner:'openai',cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
+    owns:true,disabled:false,stale:false,discovery:'ok',listed:true,lastSuccess:1 as number|undefined,
+    catalogOwner:'openai',cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
   const confirms:{title:string;detail:string;initial?:number}[]=[];
   const notices:string[]=[];
   const calls:{url:string;method?:string;redirect?:string;key:string|null;body:unknown}[]=[];
   const ctx={mode:'tui',hasUI:true,cwd,modelRegistry:{
     find:(provider:string,id:string)=>provider==='omniroute' && id===settings.row.id && !settings.disabled?settings.row:undefined,
-    getProviderDiscoveryState:()=>({provider:'omniroute',optional:false,status:'ok',stale:settings.stale,models:[settings.row.id]}),
+    getProviderDiscoveryState:()=>({provider:'omniroute',optional:false,status:settings.discovery,stale:settings.stale,models:settings.listed?[settings.row.id]:[]}),
     getApiKey:(row:typeof available,id:string)=>{
       assert.equal(row,settings.row);assert.equal(id,settings.wire);
       marks.push('key');return settings.key();
@@ -51,7 +52,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const config=readConfig({OMNIROUTE_BASE_URL:root});
   const provider={ownsSource:(context:ExtensionCommandContext)=>settings.owns && context.modelRegistry===ctx.modelRegistry,
     get inspection(){return {binding:settings.binding};},wireSessionId:()=>settings.wire,
-    get state(){return {lastSuccess:1,catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])}};},
+    get state(){return {lastSuccess:settings.lastSuccess,catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])}};},
   } as unknown as Registration;
   registerImageEdit(pi as unknown as ExtensionAPI,config,async(input,init)=>{
     const headers=new Headers(init?.headers);
@@ -64,7 +65,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
 
 test('submits exact model, ordered inline references, PNG mask and edit options only after explicit consent and fresh auth',async t=>{
   const h=harness(t,()=>Response.json({data:[{b64_json:webp}]}));
-  mkdirSync(h.file('refs'));
+  mkdirSync(h.file('refs'),{mode:0o700});
   h.put('refs/second image.webp',webp);
   h.put('third.jpg',jpeg);
   h.put('mask.png');
@@ -128,10 +129,25 @@ test('refuses wrong routes, unavailable models, stale ownership and incompatible
   assert.deepEqual(h.files(),['input.png']);
 });
 
+test('a fresh SDK cache projection needs independent successful discovery and exact image membership',async t=>{
+  const h=harness(t);
+  h.settings.discovery='cached';
+  h.settings.lastSuccess=undefined;await h.run();
+  h.settings.lastSuccess=1;h.settings.stale=true;await h.run();
+  h.settings.stale=false;h.settings.listed=false;await h.run();
+  assert.deepEqual(h.marks,[]);
+  h.settings.listed=true;await h.run();
+  assert.deepEqual(h.marks,['key','confirm','key','post']);
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+});
+
 test('rejects unsafe or invalid local input and an occupied destination before authorizing upload',async t=>{
   const h=harness(t);
   writeFileSync(h.file('malformed.png'),Buffer.from(png,'base64').subarray(0,20));
   h.put('wrong.png',webp);
+  h.put('motion.jpg',Buffer.concat([Buffer.from(jpeg,'base64'),Buffer.from('trailing-media')]).toString('base64'));
+  await h.run(command.replace('input.png','motion.jpg'));
+  assert.match(h.notices.at(-1)!,/single still|trailing/i);
   h.put('oversized.png');truncateSync(h.file('oversized.png'),21*1024*1024);
   mkdirSync(h.file('directory.png'));
   h.put('original.png');linkSync(h.file('original.png'),h.file('hardlink.png'));
@@ -194,7 +210,7 @@ test('lifecycle change during refreshed auth or a posted request cannot authoriz
   assert.deepEqual(h.calls,[]);
   h.settings.owns=true;
   const work=h.run();
-  const signal=await posted.promise;
+  const signal=await Promise.race([posted.promise,work.then(()=>assert.fail('Edit ended before dispatch'))]);
   h.events.get('session_shutdown')!();
   release.resolve(result());
   await work;
@@ -212,7 +228,7 @@ test('an unresolved post-consent credential lookup is released by session cancel
     return true;
   };
   const work=h.run();
-  await lookup.promise;
+  await Promise.race([lookup.promise,work.then(()=>assert.fail('Edit ended before credential refresh'))]);
   h.events.get('session_before_shutdown')!();
   await work;
   pending.resolve(key);
@@ -225,7 +241,7 @@ test('rejects a competing command and never replaces a destination created after
   const posted=Promise.withResolvers<void>();
   const h=harness(t,()=>{posted.resolve();return release.promise;});
   const work=h.run();
-  await posted.promise;
+  await Promise.race([posted.promise,work.then(()=>assert.fail('Edit ended before dispatch'))]);
   await h.run(command.replace('result.png','second.png'));
   writeFileSync(h.file('result.png'),'another writer');
   release.resolve(result());

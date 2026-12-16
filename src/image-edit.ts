@@ -254,7 +254,7 @@ async function readImage(root:Workspace,name:string,limit:number):Promise<LocalI
     if(read!==bytes.length || !sameInput(stat,await file.stat(stats)))throw new EditRefusal('An input changed while being read.');
   } finally {await file.close();}
   const info=imageDimensions(bytes,format);
-  if(!info)throw new EditRefusal('Use valid still PNG, JPEG or WebP images of at most 16 megapixels, with matching file extensions.');
+  if(!info)throw new EditRefusal('Use a single still PNG, JPEG or WebP of at most 16 megapixels with a matching extension. Export motion or multi-picture photos without trailing media.');
   return {reference:{image_url:`data:image/${format};base64,${bytes.toString('base64')}`},entry:{path,stat},parents,info};
 }
 
@@ -340,7 +340,10 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           const metadata=state.catalog.metadata.get(id);
           if(state.lastSuccess===undefined || state.lastGood || state.lastError || metadata?.kind!=='image' || metadata.raw.owned_by!=='openai' || metadata.raw.custom===true)return;
           const discovery=registry.getProviderDiscoveryState?.(PROVIDER);
-          if(discovery && (discovery.status!=='ok' || discovery.stale || discovery.error))return;
+          // OMP can rebuild a fresh online roster from its own cache during
+          // role resolution. That alone must neither authorize nor veto an edit.
+          if(!discovery || (discovery.status!=='ok' && discovery.status!=='cached') ||
+            discovery.stale || discovery.error!==undefined || !discovery.models.includes(id))return;
           const row=registry.find(PROVIDER,id);
           if(row?.id===id && row.provider===PROVIDER && row.kind==='image' && row.api==='openai-images' && row.baseUrl===baseUrl)return row;
         };

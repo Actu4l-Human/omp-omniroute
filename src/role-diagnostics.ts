@@ -196,7 +196,8 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   if(!safeRole(role))continue;
   const value=Object.hasOwn(effective,role)?effective[role]:undefined;
   const edit=edited && Object.hasOwn(edited,role)?edited[role]:undefined;
-  const implicit=value===undefined && edit===undefined && role!=='default' && builtInRoles.includes(role);
+  // A preset tombstone clears the explicit value, not the host's built-in fallbacks.
+  const implicit=value===undefined && role!=='default' && builtInRoles.includes(role);
   const selectors=patterns(implicit?`@${role}`:value);
   const routeTargets=parseTargets(selectors);
   const previous=edit===null?(savedRoles && Object.hasOwn(savedRoles,role)?savedRoles[role]:

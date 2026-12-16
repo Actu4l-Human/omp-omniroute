@@ -18,6 +18,7 @@ export interface Config {
   judgments: boolean;
   webSearch: boolean;
   video: boolean;
+  imageEdit: boolean;
   inspectRequests: boolean;
   catalogAlerts: boolean;
   stickySessions: boolean;
@@ -32,6 +33,8 @@ export interface ModelMetadata {
   raw: Record<string, unknown>;
   appliedOverrides?: ModelOverride;
   tools: boolean | null;
+  fixedEffort?: string;
+  alwaysReasons?: boolean;
   pricingStatus: 'estimated' | 'unknown' | 'variable';
   creditMetered?: true;
   cost: ModelCost;
@@ -102,6 +105,7 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     judgments: booleanSetting('OMNIROUTE_JUDGMENTS', env.OMNIROUTE_JUDGMENTS, false),
     webSearch: booleanSetting('OMNIROUTE_WEB_SEARCH', env.OMNIROUTE_WEB_SEARCH, false),
     video: booleanSetting('OMNIROUTE_VIDEO', env.OMNIROUTE_VIDEO, false),
+    imageEdit: booleanSetting('OMNIROUTE_IMAGE_EDIT', env.OMNIROUTE_IMAGE_EDIT, false),
     inspectRequests: booleanSetting('OMNIROUTE_INSPECT_REQUESTS', env.OMNIROUTE_INSPECT_REQUESTS, true),
     catalogAlerts: booleanSetting('OMNIROUTE_CATALOG_ALERTS', env.OMNIROUTE_CATALOG_ALERTS, true),
     stickySessions: booleanSetting('OMNIROUTE_STICKY_SESSIONS', env.OMNIROUTE_STICKY_SESSIONS, false),
@@ -400,7 +404,10 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
         trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),
       ...(api==='openai-responses'?{preferWebsockets:false}:{}),
     });
+    const locked=kind!=='chat'?undefined:id.startsWith('no-think/')?'none':fixedEffort?id.slice(id.lastIndexOf('-')+1).toLowerCase():undefined;
+    const always=kind==='chat'?[caps.always_reasons,caps.alwaysReasons,row.always_reasons,row.alwaysReasons].find(flag=>typeof flag==='boolean'):undefined;
     const details: ModelMetadata = {kind,raw:structuredClone(original),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,
+      ...(locked?{fixedEffort:locked}:{}),...(typeof always==='boolean'?{alwaysReasons:always}:{}),
       ...(tracked?{limits:{contextLength,maxInputTokens,maxOutputTokens,contextWindow,maxTokens}}:{}),
       ...(creditMetered?{creditMetered:true}:{}),cost,missingPriceFields,defaultsUsed};
     if (existing) {
