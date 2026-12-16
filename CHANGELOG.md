@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.1.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.1.0...v3.1.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* keep shared discovery and session updates consistent ([#26](https://github.com/Actu4l-Human/omp-omniroute/issues/26)) ([b62b9d2](https://github.com/Actu4l-Human/omp-omniroute/commit/b62b9d210ba3bdcff0e536e11d86f448ac42d2d7))
+
 ## [3.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.0.0...v3.1.0) (2026-12-16)
 
 
