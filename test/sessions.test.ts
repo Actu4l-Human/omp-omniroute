@@ -21,6 +21,25 @@ test('invalid session rows are skipped and shape failures throw',async()=>{
   assert.equal(hostile.sessions.length,1);
   await assert.rejects(fetchSessions(config,'secret',response({})),/invalid shape/);
 });
+for(const [reason,failure] of [['refusal',{allowed:false}],['error',{allowed:true,error:{message:'opaque-gateway-text'}}]] as const){
+  test(`[AUD-004] session list and detail reject HTTP 200 ${reason} before displaying data`,async()=>{
+    const sanitized=(error:unknown)=>{
+      assert.ok(error instanceof Error);
+      assert.match(error.message,/refus|denied|fail|invalid/i);
+      assert.doesNotMatch(error.message,/opaque-gateway-text/);
+      return true;
+    };
+    await assert.rejects(fetchSessions(config,'secret',response({sessions:[session],total:1,limit:20,offset:0,...failure})),sanitized);
+    const detail={session,recentRequests:[{status:200,tokens:{input:33}}],...failure};
+    await assert.rejects(fetchSessionDetail(config,'secret',session.id,response(detail)),sanitized);
+  });
+}
+test('[AUD-004] successful session reports preserve empty lists and measured zeros',async()=>{
+  const empty=await fetchSessions(config,'secret',response({sessions:[],total:0,limit:20,offset:0}));
+  assert.deepEqual([empty.total,empty.sessions],[0,[]]);
+  const detail=await fetchSessionDetail(config,'secret',session.id,response({session:{...session,requestCount:0,costUsd:0}}));
+  assert.deepEqual([detail.session.requestCount,detail.session.costUsd],[0,0]);
+});
 test('friendly errors for auth, scope and pre-3.8.54 deployments',async()=>{
   const status=(code:number)=>((async()=>new Response('',{status:code})) as unknown as typeof fetch);
   await assert.rejects(fetchSessions(config,'secret',status(403)),/self:usage/);

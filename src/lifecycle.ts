@@ -5,7 +5,8 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError} from './gateway.ts';
 import {judgmentProviders} from './judgments.ts';
-import {refreshPrimary,refreshSpeech,type Registration} from './registration.ts';
+import {invalidateDiscovery,refreshPrimary,refreshSpeech,type DiscoveryIntent,type Registration} from './registration.ts';
+import {sharedOwners} from './registration-owners.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,settingsWarning} from './registry-guard.ts';
 
 function isChat(model:{kind?:Model['kind']}):boolean {
@@ -45,6 +46,9 @@ function preserveSelection(ctx:ExtensionContext):boolean {
 }
 
 type ModelUpdateState=keyof typeof modelUpdateMessages;
+type ModelUpdate={id:string;state:ModelUpdateState};
+type QueuedRebind={update:ModelUpdate;revision:number;floor:number;deadline?:number};
+const discoveryWaitMs=15_000;
 export type Show=(ctx:ExtensionContext,data:unknown,type?:'info'|'warning'|'error',effectiveKey?:string)=>void;
 
 const permissionChecks=['authentication','usage','self-status','sessions','self-usage'];
@@ -75,17 +79,69 @@ function discoverySummary(state:Registration['state'],shadowed:boolean):string {
   return `Connectivity: ${connectivity}. Credentials: ${credentials}.\nCatalog freshness: ${freshness}.${retained}${warning}`;
 }
 
+type Owner=Registration['state'];
+type Observation={generation:number;skippedAt?:number;failedJudgments?:readonly string[]};
+type Observe=()=>Promise<Observation|undefined>;
+type ShareObservation=(observe:Observe)=>ReturnType<Observe>;
+interface PeriodicBinding {
+  arm(tick:()=>Promise<void>):()=>void;
+  refresh(share:ShareObservation):ReturnType<Observe>;
+}
+interface PeriodicGroup {members:Set<PeriodicBinding>;cancel?:()=>void}
+const periodicGroups=sharedOwners('discovery-periodic',()=>new WeakMap<Owner,PeriodicGroup>());
+
+const unknownDiscoverySource=Symbol();
+function discoverySource(registry:ExtensionContext['modelRegistry']) {
+  return typeof registry.getProviderWebSearch==='function'?registry.getProviderWebSearch(PROVIDER):unknownDiscoverySource;
+}
+
+function armPeriodic(owner:Owner,registry:ExtensionContext['modelRegistry'],group:PeriodicGroup):void {
+  const {members}=group;
+  const leader=members.values().next().value;
+  group.cancel=leader?.arm(async()=>{
+    if(members.values().next().value!==leader)return;
+    const source=discoverySource(registry),revision=owner.controlRevision;
+    const live=()=>source===discoverySource(registry) && revision===owner.controlRevision;
+    let observation:ReturnType<Observe>|undefined;
+    // The registry resolves one current discovery credential for the tick;
+    // selection, alerts and status are applied by each participating session.
+    const bindings=[...members];
+    const applied=await Promise.all(bindings.map(member=>member.refresh(observe=>
+      live()?(observation??=observe()):Promise.resolve(undefined))));
+    const shared=await observation?.catch(()=>undefined);
+    if(!live())return;
+    // A represented refresh can be superseded before applying any effects.
+    // If everyone was represented, use their accepted result without more I/O.
+    const accepted=shared?.generation===owner.discoveryGeneration?shared:applied.find(result=>result?.generation===owner.discoveryGeneration);
+    if(!accepted)return;
+    await Promise.all(bindings.map((member,index)=>members.has(member) && applied[index]?.generation!==accepted.generation
+      ?member.refresh(()=>Promise.resolve(live()?accepted:undefined)):undefined));
+  });
+}
+
+function attachPeriodic(owner:Owner,registry:ExtensionContext['modelRegistry'],binding:PeriodicBinding):()=>void {
+  let group=periodicGroups.get(owner);
+  if(!group){group={members:new Set()};periodicGroups.set(owner,group);}
+  const {members}=group;
+  members.add(binding);
+  if(members.size===1)armPeriodic(owner,registry,group);
+  return ()=>{
+    const leader=members.values().next().value===binding;
+    members.delete(binding);
+    if(leader){group.cancel?.();armPeriodic(owner,registry,group);}
+  };
+}
+
 export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Show) {
   let alertBaseline:Catalog|undefined;
   let lastChanges:{at:string;changes:CatalogDiff}|undefined;
-  let pending:Promise<void>|undefined;
-  let pendingGeneration=0;let sessionGeneration=0;
-  let pendingControlRevision=0;
+  let pending:{work:ReturnType<Observe>;generation:number;revision:number;source:ReturnType<typeof discoverySource>;intent:DiscoveryIntent}|undefined;
+  let sessionGeneration=0;
   let failedJudgments:readonly string[]=[];
   let idleRebind:Promise<void>|undefined;
   let cancelIdleRebind:(()=>void)|undefined;
   let cancelInterval:(()=>void)|undefined;
-  let modelUpdate:{id:string;state:ModelUpdateState}|undefined;
+  let modelUpdate:ModelUpdate|undefined;
   let skippedAt:number|undefined;
   const discoverySkipped=()=>skippedAt===provider.state.discoveryAttempts;
 
@@ -175,69 +231,180 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     const primary=failedJudgments.length?`${status}; refresh failed: ${failedJudgments.join(', ')}`:status;
     ctx.ui.setStatus('omniroute',provider.state.speechRefreshFailed?`${primary}; speech catalog unconfirmed`:primary);
   }
-  function setModelUpdate(ctx:ExtensionContext,id:string,state:ModelUpdateState):void {
+  function setModelUpdate(ctx:ExtensionContext,id:string,state:ModelUpdateState):ModelUpdate {
     const previous=modelUpdate;
-    modelUpdate={id,state};
+    const update=modelUpdate={id,state};
     updateStatus(ctx);
     if(state!=='pending' && (previous?.id!==id || previous.state!==state))show(ctx,modelUpdateMessages[state],'warning');
+    return update;
   }
   function clearIdleRebind():void {
     cancelIdleRebind?.();
     cancelIdleRebind=undefined;
   }
+  function scheduleIdleRebind(ctx:ExtensionContext,run:()=>Promise<void>):void {
+    clearIdleRebind();
+    const timer=ctx.setTimeout(async()=>{
+      if(cancelIdleRebind!==cancel)return;
+      cancelIdleRebind=undefined;
+      const work=run();
+      idleRebind=work;
+      try {await work;} finally {if(idleRebind===work)idleRebind=undefined;}
+    },100);
+    const cancel=()=>ctx.clearTimer(timer);
+    cancelIdleRebind=cancel;
+  }
   // A cached custom row can first appear on a failed online pass. Rehydrate
   // from OMP's cache after removing the hook without a second gateway request.
-  async function rehydrate(ctx:ExtensionContext):Promise<void> {
-    const generation=sessionGeneration;
+  async function rehydrate(ctx:ExtensionContext,live:()=>boolean):Promise<void> {
     await ctx.modelRegistry.refreshDiscoverableProviders([PROVIDER],'offline');
-    if(generation===sessionGeneration)provider.syncModels(ctx);
+    if(live())provider.syncModels(ctx);
   }
-  async function rebindSelected(ctx:ExtensionContext,id:string,generation:number):Promise<void> {
-    if(generation!==sessionGeneration || provider.state.lastError || discoverySkipped())return;
+  function selectionReceipt(ctx:ExtensionContext,id:string,revision:number,floor:number):'waiting'|'accepted'|'invalid' {
+    const owner=provider.state,registry=ctx.modelRegistry;
+    if(floor!==owner.discoveryFloor)return 'invalid';
+    const work=owner.discoveryWork;
+    const current=work?.generation===owner.discoveryGeneration && work.revision===owner.controlRevision?work:undefined;
+    const scoped=typeof registry.getProviderWebSearch==='function';
+    const host=registry.getProviderDiscoveryState?.(PROVIDER);
+    // A peer's callback can publish before OMP accepts and installs its rows;
+    // before credential resolution, there may not even be a current work yet.
+    if(current?.accepted!==false && (owner.discoveryPending ||
+      current?.hostResult && current.accepted===undefined ||
+      current?.published && typeof registry.getProviderDiscoveryState==='function' && host===current.published.before) ||
+      scoped && !current && revision!==owner.controlRevision)return 'waiting';
+    const healthy=!!host && !host.stale && host.error===undefined;
+    const online=healthy && host.source==='provider' && (host.status==='ok' || host.status==='empty');
+    if(!scoped)return revision===owner.controlRevision &&
+      (typeof registry.getProviderDiscoveryState!=='function' || online)?'accepted':'invalid';
+    if(!current?.published || current.accepted===false)return 'invalid';
+    if(online)return 'accepted';
+    if(!healthy || host.source!=='cache' || host.status!=='cached' || owner.lastGood ||
+      !host.models.includes(id))return 'invalid';
+    if(current.hostResult && current.accepted!==true)return 'invalid';
+    // Another manager can re-project the published rows with a newer timestamp.
+    // Match the installed row only for this selection; a cache is not discovery authority.
+    const {fetchedAt}=host,{lastSuccess}=owner;
+    if(host.provider!==PROVIDER || owner.lastError!==undefined || fetchedAt===undefined || lastSuccess===undefined ||
+      !Number.isFinite(fetchedAt) || !(fetchedAt>=lastSuccess && fetchedAt<=Date.now()))return 'invalid';
+    const discovered=owner.catalog.models.find(model=>model.id===id),row=registry.find(PROVIDER,id);
+    if(!discovered || !row || row.provider!==PROVIDER || row.id!==id || !isChat(row) || !isChat(discovered) ||
+      !isDeepStrictEqual(discovered.compat,row.compatConfig))return 'invalid';
+    for(const key in discovered) {
+      if(key==='compat' || key==='name')continue; // OMP can normalize display names independently of identity.
+      const field=key as keyof typeof discovered & keyof Model;
+      if(!isDeepStrictEqual(discovered[field],row[field]))return 'invalid';
+    }
+    return 'accepted';
+  }
+  function selectionTarget(ctx:ExtensionContext,selected:Model):Model|undefined {
+    const row=chatRow(ctx,selected);
+    if(row==='unknown' || typeof row!=='string' && sameModelMetadata(row,selected)) {
+      modelUpdate=undefined;
+      updateStatus(ctx);
+    } else if(typeof row==='string')setModelUpdate(ctx,selected.id,row);
+    else return row;
+  }
+  async function writeSelection(ctx:ExtensionContext,row:Model,writeLive:()=>boolean):Promise<'obsolete-success'|'obsolete-failure'|undefined> {
+    let state:'rejected'|'failed'|undefined;
+    try {if(!await pi.setModel(row))state='rejected';}
+    catch {state='failed';}
+    if(!writeLive())return state?'obsolete-failure':'obsolete-success';
     if(providerDisabled(ctx.modelRegistry,PROVIDER)){updateStatus(ctx);return;}
+    const latest=ctx.models.current();
+    if(latest?.provider!==PROVIDER || latest.id!==row.id){updateStatus(ctx);return;}
+    if(state)setModelUpdate(ctx,row.id,state);
+    else {
+      modelUpdate=undefined;
+      if(provider.syncModels(ctx))await rehydrate(ctx,writeLive);
+      if(writeLive())updateStatus(ctx);
+    }
+  }
+  async function rebindSelected(ctx:ExtensionContext,id:string,live:()=>boolean,selectionLive:()=>boolean,queued?:QueuedRebind):Promise<void> {
+    const bindingLive=live();
+    if(!bindingLive || !selectionLive()) {
+      if(queued?.update.state==='pending' && modelUpdate===queued.update) {
+        modelUpdate=undefined;
+        if(bindingLive)updateStatus(ctx);
+      }
+      return;
+    }
+    const owner=provider.state,registry=ctx.modelRegistry;
+    if(owner.lastError || discoverySkipped() || providerDisabled(registry,PROVIDER)){updateStatus(ctx);return;}
     // Command contexts snapshot ctx.model; the query facade reads the live selection.
     const selected=ctx.models.current();
     if(selected?.provider!==PROVIDER || selected.id!==id){updateStatus(ctx);return;}
-    const current=chatRow(ctx,selected);
-    if(current==='unknown'){modelUpdate=undefined;updateStatus(ctx);return;}
-    if(typeof current==='string'){setModelUpdate(ctx,id,current);return;}
-    if(sameModelMetadata(current,selected)){modelUpdate=undefined;updateStatus(ctx);return;}
+    if(queued) {
+      const receipt=selectionReceipt(ctx,id,queued.revision,queued.floor);
+      if(receipt!=='accepted') {
+        if(modelUpdate===queued.update) {
+          modelUpdate=undefined;
+          updateStatus(ctx);
+        }
+        if(receipt==='waiting') {
+          const now=performance.now();
+          if(now<(queued.deadline??=now+discoveryWaitMs))scheduleIdleRebind(ctx,()=>rebindSelected(ctx,id,live,selectionLive,queued));
+        }
+        return;
+      }
+    }
+    const current=selectionTarget(ctx,selected);
+    if(!current)return;
     if(!ctx.isIdle()) {
-      setModelUpdate(ctx,id,'pending');
+      const next={update:setModelUpdate(ctx,id,'pending'),revision:owner.controlRevision,floor:owner.discoveryFloor};
       // agent_end can precede the host becoming idle. A managed timer also covers
       // discovery completing during that unwind, without another catalog request.
-      const idleTimer=ctx.setTimeout(async()=>{
-        if(cancelIdleRebind!==cancel)return;
-        cancelIdleRebind=undefined;
-        idleRebind=rebindSelected(ctx,id,generation);
-        try {await idleRebind;} finally {idleRebind=undefined;}
-      },100);
-      const cancel=()=>ctx.clearTimer(idleTimer);
-      cancelIdleRebind=cancel;
+      scheduleIdleRebind(ctx,()=>rebindSelected(ctx,id,live,selectionLive,next));
       return;
     }
     if(preserveSelection(ctx)){setModelUpdate(ctx,id,'deferred');return;}
-    let state:'rejected'|'failed'|undefined;
-    try {if(!await pi.setModel(current))state='rejected';}
-    catch {state='failed';}
-    if(generation!==sessionGeneration)return;
-    if(providerDisabled(ctx.modelRegistry,PROVIDER)){updateStatus(ctx);return;}
+    // Waiting for idle can outlive a picker refresh; the write cannot.
+    const {discoveryGeneration,discoveryFloor,controlRevision}=owner;
+    const active=()=>live() && selectionLive();
+    const result=await writeSelection(ctx,current,()=>active() && discoveryGeneration===owner.discoveryGeneration &&
+      controlRevision===owner.controlRevision);
+    if(!result || !queued)return;
+    const retired=queued.update.state==='pending' && modelUpdate===queued.update;
+    if(retired)modelUpdate=undefined;
+    if(!active())return;
+    if(retired)updateStatus(ctx);
     const latest=ctx.models.current();
-    if(latest?.provider!==PROVIDER || latest.id!==id){updateStatus(ctx);return;}
-    if(state)setModelUpdate(ctx,id,state);
-    else {
-      modelUpdate=undefined;
-      if(provider.syncModels(ctx))await rehydrate(ctx);
-      if(generation===sessionGeneration)updateStatus(ctx);
-    }
+    // An obsolete success can leave this selection on old metadata. Repair
+    // it once; obsolete failures and intervening selections are not retries.
+    if(result!=='obsolete-success' || discoveryFloor!==owner.discoveryFloor ||
+      latest?.provider!==PROVIDER || latest.id!==id || !sameModelMetadata(current,latest))return;
+    const deadline=performance.now()+discoveryWaitMs;
+    const selectionEntryId=()=>{
+      const branch=ctx.sessionManager?.getBranch?.();
+      if(!branch)return;
+      for(let i=branch.length-1;i>=0;i--) {
+        const entry=branch[i];
+        if(entry.type==='model_change')return entry.id;
+      }
+    };
+    const entryId=selectionEntryId();
+    const reconcile=async()=>{
+      if(!active() || performance.now()>=deadline || !ctx.isIdle() || preserveSelection(ctx) ||
+        selectionEntryId()!==entryId || owner.lastError || discoverySkipped() || providerDisabled(registry,PROVIDER))return;
+      const selected=ctx.models.current();
+      if(!selected || !sameModelMetadata(latest,selected))return;
+      const receipt=selectionReceipt(ctx,id,controlRevision,discoveryFloor);
+      if(receipt==='waiting')scheduleIdleRebind(ctx,reconcile);
+      if(receipt!=='accepted')return;
+      const row=selectionTarget(ctx,selected);
+      if(!row)return;
+      const generation=owner.discoveryGeneration,revision=owner.controlRevision;
+      await writeSelection(ctx,row,()=>active() && generation===owner.discoveryGeneration && revision===owner.controlRevision);
+    };
+    await reconcile();
   }
-  async function discoverCatalog(ctx:ExtensionContext,generation:number):Promise<number|undefined> {
-    const owner=provider.state;
+  async function discoverCatalog(ctx:ExtensionContext,owner:Owner,intent:DiscoveryIntent,sourceLive:()=>boolean):Promise<Observation|undefined> {
     const {discoveryAttempts,catalog,lastGood,lastSuccess,lastError,lastFailure}=owner;
-    const pass=await refreshPrimary(owner,ctx.modelRegistry);
+    const pass=await refreshPrimary(owner,ctx.modelRegistry,intent);
     const {accepted}=pass;
     // A superseded manager follows the winner without rebinding or projecting twice.
-    if(generation!==sessionGeneration || pass.generation!==owner.discoveryGeneration)return;
+    if(!sourceLive() || pass.generation!==owner.discoveryGeneration)return;
+    if(intent.reused)return accepted?{generation:pass.generation}:undefined;
     // A configured manager can shadow the extension. An advanced attempt
     // counter alone is not success: OMP's timeout doesn't cancel the callback.
     const invoked=owner.discoveryAttempts!==discoveryAttempts;
@@ -245,19 +412,19 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     const disabledIds=readDisabledProviders(ctx.modelRegistry);
     if(!disabledIds)owner.settingsUnreadable=true;
     const disabled=!disabledIds || disabledIds.includes(PROVIDER);
-    skippedAt=!disabled && !owner.settingsUnreadable && accepted && !invoked?discoveryAttempts:undefined;
+    const skipped=!disabled && !owner.settingsUnreadable && accepted && !invoked?discoveryAttempts:undefined;
     if(!disabled && accepted && invoked && owner.catalog!==catalog && !owner.lastError) {
       // Speech is a separate projection. A stale companion never invalidates the primary.
       const speech=provider.speechProvider;
       if(speech && ctx.modelRegistry.hasProvider?.(speech) && !disabledIds.includes(speech)) {
         const acceptedSpeech=await refreshSpeech(owner,ctx.modelRegistry,speech);
-        if(generation!==sessionGeneration || pass.generation!==owner.discoveryGeneration)return;
+        if(!sourceLive() || pass.generation!==owner.discoveryGeneration)return;
         owner.speechRefreshFailed=!acceptedSpeech;
       } else owner.speechRefreshFailed=false;
-      return pass.generation;
+      return {generation:pass.generation};
     }
-    provider.invalidateDiscovery();
-    if(discoverySkipped())return owner.discoveryGeneration;
+    invalidateDiscovery(owner);
+    if(skipped!==undefined)return {generation:owner.discoveryGeneration,skippedAt:skipped};
     // The callback may have published just before the host rejected its result.
     owner.catalog=catalog;owner.lastGood=lastGood;owner.lastSuccess=lastSuccess;
     if(disabled || owner.settingsUnreadable) {
@@ -266,55 +433,87 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       owner.lastError='OMP did not accept the OmniRoute discovery result';
       owner.lastFailure=undefined;
     }
-    return owner.discoveryGeneration;
+    return {generation:owner.discoveryGeneration};
   }
   // A stale caller must neither schedule a trailing pass nor notify the new session.
-  async function refresh(ctx:ExtensionContext):Promise<boolean> {
+  async function refresh(ctx:ExtensionContext,startup=false,share?:ShareObservation):ReturnType<Observe> {
     const generation=sessionGeneration;
     const owner=provider.state;
+    const registry=ctx.modelRegistry,source=discoverySource(registry);
+    const sourceLive=()=>source===discoverySource(registry);
+    const live=()=>generation===sessionGeneration && sourceLive();
+    const revision=owner.controlRevision;
     if(pending) {
-      const represented=pendingGeneration===generation && pendingControlRevision===owner.controlRevision;
-      await pending;
-      if(!represented && generation===sessionGeneration)return refresh(ctx);
-      return generation===sessionGeneration;
+      const current=pending;
+      const represented=current.generation===generation && current.revision===revision && current.source===source;
+      const activeGeneration=share && owner.discoveryPending?owner.discoveryGeneration:undefined;
+      const attempts=owner.discoveryAttempts;
+      const observed=await current.work;
+      // Startup can reuse a settled warm roster. A tick covered by real I/O,
+      // including an active GET joined by another tick, needs no trailing pass.
+      const warm=current.intent.reused && !current.intent.periodic &&
+        (!share || observed?.generation!==activeGeneration && attempts===owner.discoveryAttempts);
+      if((!represented || !startup && warm) && live())return refresh(ctx,startup,share);
+      return live() && observed?.generation===owner.discoveryGeneration?observed:undefined;
     }
-    pendingGeneration=generation;
-    pendingControlRevision=owner.controlRevision;
-    pending=(async()=>{
+    const intent:DiscoveryIntent={startup,periodic:!!share};
+    const work=(async()=>{
+      let observed:Observation|undefined;
+      const current=()=>live() && (!observed || observed.generation===owner.discoveryGeneration);
+      const signal=provider.inspection.diagnosticSignal;
+      let wireId:string|undefined;
+      const selectionLive=()=>{
+        if(signal?.aborted)return false;
+        const wire=provider.wireSessionId(ctx);
+        // A first turn can assign its wire while a metadata update is queued.
+        return (wireId??=wire)===wire;
+      };
       try {
         if(typeof ctx.modelRegistry.refreshDiscoverableProviders!=='function')throw new Error('This extension requires OMP 19.5.1 or later');
+        const canceledUpdate=cancelIdleRebind && modelUpdate?.state==='pending'?modelUpdate:undefined;
         clearIdleRebind();
+        if(canceledUpdate && modelUpdate===canceledUpdate) {
+          modelUpdate=undefined;
+          if(live() && revision===owner.controlRevision && selectionLive())updateStatus(ctx);
+        }
         // Once fired, the timer's setModel can still be awaiting authentication.
         // Let that write land before comparing the next roster to the selection.
         if(idleRebind)await idleRebind;
-        if(generation!==sessionGeneration)return;
+        if(!live())return;
         const disabledIds=readDisabledProviders(ctx.modelRegistry);
         owner.settingsUnreadable=disabledIds===undefined;
         if(!disabledIds) {
           skippedAt=undefined;modelUpdate=undefined;
           updateStatus(ctx);
-          return;
+          return {generation:owner.discoveryGeneration};
         }
         const disabled=disabledIds.includes(PROVIDER);
-        const discovery=disabled?owner.discoveryGeneration:discoverCatalog(ctx,generation);
-        if(owner.config.judgments) {
+        const observe:Observe=async()=>{
+          const discovery=disabled?{generation:owner.discoveryGeneration}:discoverCatalog(ctx,owner,intent,sourceLive);
+          if(!owner.config.judgments)return discovery;
           const enabled=judgmentProviders.filter(id=>!disabledIds.includes(id));
-          const [attempt,results]=await Promise.all([discovery,Promise.all(enabled.map(id=>refreshProvider(ctx.modelRegistry,id)))]);
-          if(generation!==sessionGeneration || attempt!==owner.discoveryGeneration)return;
-          failedJudgments=enabled.filter((_,index)=>!results[index]);
-        } else if(await discovery!==owner.discoveryGeneration || generation!==sessionGeneration)return;
-        if(disabled || owner.settingsUnreadable || providerDisabled(ctx.modelRegistry,PROVIDER)){updateStatus(ctx);return;}
-        if(provider.syncModels(ctx))await rehydrate(ctx);
-        if(generation!==sessionGeneration)return;
+          const [result,results]=await Promise.all([discovery,Promise.all(enabled.map(id=>refreshProvider(ctx.modelRegistry,id)))]);
+          return result && {...result,failedJudgments:enabled.filter((_,index)=>!results[index])};
+        };
+        const result=await (share?share(observe):observe());
+        if(!live() || !result || result.generation!==owner.discoveryGeneration)return;
+        observed=result;
+        if(!disabled)skippedAt=result.skippedAt;
+        if(result.failedJudgments)failedJudgments=result.failedJudgments;
+        if(disabled || owner.settingsUnreadable || providerDisabled(ctx.modelRegistry,PROVIDER)){
+          updateStatus(ctx);return observed;
+        }
+        if(provider.syncModels(ctx))await rehydrate(ctx,current);
+        if(!current())return;
         const selected=ctx.models.current();
-        if(!owner.lastError && selected?.provider===PROVIDER)await rebindSelected(ctx,selected.id,generation);
+        if(revision===owner.controlRevision && !owner.lastError && selected?.provider===PROVIDER)await rebindSelected(ctx,selected.id,live,selectionLive);
       } catch(error) {
-        if(generation!==sessionGeneration)return;
+        if(!current())return;
         skippedAt=undefined;
         owner.lastError=error instanceof Error?error.message:'OmniRoute refresh failed';
         owner.lastFailure=classifyGatewayError(error);
       }
-      if(generation!==sessionGeneration)return;
+      if(!current())return;
       if(owner.lastError || discoverySkipped()){clearIdleRebind();modelUpdate=undefined;}
       else {
         const changes=diffCatalog(alertBaseline,owner.catalog);alertBaseline=owner.catalog;
@@ -324,9 +523,11 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
         }
       }
       updateStatus(ctx);
+      return observed??{generation:owner.discoveryGeneration};
     })();
-    try {await pending;} finally {pending=undefined;}
-    return generation===sessionGeneration;
+    pending={work,generation,revision,source,intent};
+    try {const observed=await work;return live() && observed?.generation===owner.discoveryGeneration?observed:undefined;}
+    finally {pending=undefined;}
   }
   function stop(next?:ExtensionContext):void {
     sessionGeneration++;clearIdleRebind();modelUpdate=undefined;
@@ -339,16 +540,20 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     provider.attach(ctx);
     if(previous!==provider.state){skippedAt=undefined;failedJudgments=[];alertBaseline=undefined;lastChanges=undefined;}
     const needsRefresh=provider.syncModels(ctx);
-    const generation=sessionGeneration;
-    const timer=ctx.setInterval(()=>{if(generation===sessionGeneration)return refresh(ctx);},provider.state.config.refreshMs);
-    cancelInterval=()=>ctx.clearTimer(timer);
+    const owner=provider.state;
+    cancelInterval=attachPeriodic(owner,ctx.modelRegistry,{
+      arm(tick){
+        const timer=ctx.setInterval(tick,owner.config.refreshMs);
+        return ()=>ctx.clearTimer(timer);
+      },
+      refresh:share=>refresh(ctx,false,share),
+    });
     return needsRefresh;
   }
   pi.on('session_start',async(_event,ctx)=>{
     start(ctx);
-    // OMP may reuse a two-hour-old roster; force one scoped initial refresh.
-    // Selection warnings are already emitted once by setModelUpdate.
-    if(await refresh(ctx) && hasWarning())show(ctx,summary(ctx),'warning');
+    // Only an accepted recent GET with the actual discovery authority is reusable.
+    if(await refresh(ctx,true) && hasWarning())show(ctx,summary(ctx),'warning');
   });
   async function transition(_event:unknown,ctx:ExtensionContext):Promise<void> {
     if(start(ctx))await refresh(ctx);
@@ -357,7 +562,14 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.on('session_switch',transition);
   pi.on('session_branch',transition);
   // /clear rotates the provider session without changing the transcript binding.
-  pi.on('session_clear',()=>provider.resetWireSession());
+  pi.on('session_clear',(_event,ctx)=>{
+    provider.resetWireSession();
+    clearIdleRebind();
+    if(modelUpdate?.state==='pending') {
+      modelUpdate=undefined;
+      if(ctx)updateStatus(ctx);
+    }
+  });
   // session.compacting carries the wire ID. The earlier session_before_compact
   // veto hook carries none and subscribing to it disables background compaction.
   pi.on('session.compacting',event=>provider.compacting(event.sessionId));
@@ -369,7 +581,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     const generation=sessionGeneration;
     // A picker can replace a cached selection, or a different registry can
     // clear the provider-wide hook without changing this session's roster.
-    if(provider.syncModels(ctx,true))await rehydrate(ctx);
+    if(provider.syncModels(ctx,true))await rehydrate(ctx,()=>generation===sessionGeneration);
     if(generation!==sessionGeneration)return;
     const selected=ctx.models.current();
     provider.foreground(!selected || selected.provider===PROVIDER);
@@ -380,8 +592,23 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.on('before_agent_start',prepareTurn);
   // Bare resume and manual retry can bypass before_agent_start.
   pi.on('agent_start',prepareTurn);
+  function commandLive(ctx:ExtensionContext):()=>boolean {
+    const generation=sessionGeneration;
+    const registry=ctx.modelRegistry,source=discoverySource(registry);
+    let wireId=provider.wireSessionId(ctx);
+    const signal=provider.inspection.diagnosticSignal;
+    return ()=>{
+      if(signal?.aborted!==false || generation!==sessionGeneration || source!==discoverySource(registry))return false;
+      const wire=provider.wireSessionId(ctx);
+      return (wireId??=wire)===wire;
+    };
+  }
   pi.registerCommand('omniroute-refresh',{description:'Refresh only the OmniRoute model catalog now',handler:async(_args,ctx)=>{
-    if(await refresh(ctx))show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
+    const live=commandLive(ctx);
+    const refreshed=await refresh(ctx);
+    if(!live())return;
+    if(refreshed)show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
+    else show(ctx,'OmniRoute catalog refresh was superseded. Use /omniroute-status to check the current catalog.','warning');
   }});
   pi.registerCommand('omniroute-status',{description:'Show discovery, selected model, chat interception and last doctor checks without network requests',handler:async(_args,ctx)=>{
     updateStatus(ctx);show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
@@ -389,5 +616,5 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.registerCommand('omniroute-changes',{description:'Show the latest meaningful catalog change',handler:async(_args,ctx)=>{
     show(ctx,lastChanges??'No catalog changes observed after the initial successful discovery.');
   }});
-  return {refresh,get changes(){return lastChanges?.changes;}};
+  return {refresh:async(ctx:ExtensionContext)=>!!await refresh(ctx),commandLive,get changes(){return lastChanges?.changes;}};
 }

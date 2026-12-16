@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {setImmediate} from 'node:timers/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
@@ -26,26 +27,30 @@ const row={id:'as_abc',clientSessionId:tag,projectName:'example',client:'omp',re
   lastSeenAt:'2026-01-01T12:00:00.000Z',
   tokens:{input:10,output:2,cacheRead:0,cacheCreation:0,uncachedInput:10,total:12,reasoning:0},costUsd:0.25,unpricedCount:0};
 
-function commandHost(serve:(url:URL)=>Response,resolve:(provider:string,id?:string)=>Promise<string|undefined>=async()=>effectiveKey) {
+function commandHost(serve:(url:URL)=>Response|Promise<Response>,resolve:(provider:string,id?:string)=>Promise<string|undefined>=async()=>effectiveKey) {
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
   const commands=new Map<string,Command>();
+  const handlers=new Map<string,(event:object,ctx:ExtensionCommandContext)=>unknown>();
   let provider:ProviderConfig;
-  const pi={on:()=>{},registerCommand:(name:string,command:Command)=>commands.set(name,command),
+  const pi={on:(name:string,handler:(event:object,ctx:ExtensionCommandContext)=>unknown)=>handlers.set(name,handler),
+    registerCommand:(name:string,command:Command)=>commands.set(name,command),
     registerProvider:(_name:string,value:ProviderConfig)=>{provider=value;}} as unknown as ExtensionAPI;
-  const requests:{url:URL;authorization:string|null}[]=[];
+  const requests:{url:URL;authorization:string|null;signal?:AbortSignal|null}[]=[];
   const notices:{message:string;type:string}[]=[];
   const ctx={sessionManager:{getSessionId:()=>session},modelRegistry:{getApiKeyForProvider:resolve},models:{current:()=>undefined},
     ui:{notify:(message:string,type:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   const fetchImpl:typeof fetch=async(input,init)=>{
     const url=new URL(String(input));
-    requests.push({url,authorization:new Headers(init?.headers).get('authorization')});
+    requests.push({url,authorization:new Headers(init?.headers).get('authorization'),signal:init?.signal});
     return serve(url);
   };
   const command=(name:string)=>commands.get(`omniroute-${name}`)!;
   const run=(name:string,args='')=>command(name).handler(args,ctx);
   const install=(environment:Record<string,string|undefined>=env)=>installOmniRoute(pi,environment,fetchImpl,noInference);
+  const emitSession=(type:string)=>handlers.get(type)!({type},ctx);
+  const shutdown=()=>emitSession('session_shutdown');
   const discover=(key=effectiveKey)=>provider.fetchDynamicModels!(key);
-  return {pi,ctx,fetchImpl,command,run,requests,notices,install,discover};
+  return {pi,ctx,fetchImpl,command,run,requests,notices,install,discover,emitSession,shutdown};
 }
 
 function harness(...args:Parameters<typeof commandHost>) {
@@ -54,7 +59,7 @@ function harness(...args:Parameters<typeof commandHost>) {
   const owner={binding:Symbol()};
   const health=registerDiagnosticCommands(pi,config,fetchImpl,env,(_ctx,data,type)=>events.push({data,type}),
     report=>events.push({data:report,type:'recorded'}),()=>owner.binding);
-  return {command,run,requests,events,owner,health:(id:string)=>health(ctx,id)};
+  return {command,run,ctx,requests,events,owner,health:(id:string)=>health(ctx,id)};
 }
 
 test('[H7] manual usage and doctor keep stored data and report unknown self-status by default',async()=>{
@@ -410,15 +415,170 @@ test('doctor without a session key rechecks local overrides and replaces success
   }
 });
 
-test('a session switch while doctor is running cannot record or display the old report in the next session',async()=>{
-  const h=harness(()=>{
-    h.owner.binding=Symbol();
-    return Response.json({data:[{id:'m',state:'ok'}]});
+for(const change of ['binding','wire ID'] as const){
+  test(`[AUD-003] doctor does not continue a catalog after a ${change} change`,{timeout:5000},async t=>{
+    const entered=Promise.withResolvers<void>(),reply=Promise.withResolvers<void>();
+    const h=harness(async url=>{
+      if(url.pathname!=='/v1/models'||url.searchParams.has('after'))return Response.json({data:[{id:'next'}]});
+      entered.resolve();await reply.promise;
+      return Response.json({data:[{id:'m'}],has_more:true,last_id:'m'});
+    });
+    const pending=h.run('doctor');
+    t.after(async()=>{reply.resolve();await Promise.allSettled([pending]);});
+    await entered.promise;
+    if(change==='binding')h.owner.binding=Symbol();
+    else h.ctx.sessionManager.getSessionId=()=> 'rotated-test-session';
+    reply.resolve();await pending;
+    assert.deepEqual(h.events,[]);
+    assert.deepEqual(h.requests.map(({url})=>url.pathname+url.search),['/v1/models?limit=500']);
   });
-  await h.run('doctor');
-  assert.equal(h.requests[0].url.pathname,'/v1/models');
-  assert.deepEqual(h.events,[]);
+}
+
+test('[AUD-003] shutdown aborts pending doctor and spend requests without later probes',{timeout:5000},async t=>{
+  const entered=Promise.withResolvers<void>(),reply=Promise.withResolvers<void>();
+  const h=commandHost(async url=>{
+    if(url.pathname!=='/v1/models'&&url.search!=='?range=7d')return new Response(null,{status:404});
+    if(h.requests.length===2)entered.resolve();
+    await reply.promise;
+    return url.pathname==='/v1/models'?Response.json({data:[{id:'m'}]}):Response.json({range:'7d',summary:{requests:1}});
+  });
+  await h.install({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
+  const pending=[h.run('doctor'),h.run('spend','7d')];
+  t.after(async()=>{reply.resolve();await Promise.allSettled(pending);});
+  await entered.promise;
+  await h.shutdown();
+  assert.deepEqual(h.requests.map(({signal})=>signal?.aborted),[true,true]);
+  reply.resolve();await Promise.all(pending);
+  assert.equal(h.notices.length,0);
+  await h.run('status');
+  assert.match(h.notices.at(-1)!.message,/permissions: unknown/i);
+  assert.deepEqual(h.requests.map(({url})=>url.pathname+url.search).sort(),[
+    '/v1/me/usage?range=7d','/v1/models?limit=500',
+  ]);
 });
+
+for(const stage of ['credentials','catalog GET'] as const){
+  test(`[AUD-003] clear without a primary wire ID retires doctor during ${stage}`,{timeout:5000},async t=>{
+    const entered=Promise.withResolvers<void>(),reply=Promise.withResolvers<void>();
+    const resolvedIds:(string|undefined)[]=[];
+    let cleared=false;
+    const h=commandHost(async url=>{
+      if(url.pathname==='/v1/models'){
+        if(stage==='catalog GET'){entered.resolve();await reply.promise;}
+        return Response.json({data:[{id:'m'}]});
+      }
+      if(url.pathname==='/v1/me/usage'&&url.search==='?range=7d')return Response.json({range:'7d',summary:{requests:2}});
+      return new Response(null,{status:404});
+    },async(_provider,id)=>{
+      resolvedIds.push(id);
+      if(!cleared&&stage==='credentials'){entered.resolve();await reply.promise;}
+      return effectiveKey;
+    });
+    Object.assign(h.ctx,{setInterval:()=>1,clearTimer:()=>{}});
+    await h.install({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
+    // A switch attaches the real provider without starting an online discovery pass.
+    await h.emitSession('session_switch');
+    const pending=h.run('doctor');
+    t.after(async()=>{reply.resolve();await Promise.allSettled([pending]);await h.shutdown();});
+    await entered.promise;
+    assert.deepEqual(resolvedIds,[undefined]);
+    const catalog=h.requests.find(({url})=>url.pathname==='/v1/models');
+    await h.emitSession('session_clear');
+    cleared=true;
+    const abortedBeforeReply=catalog?.signal?.aborted;
+    reply.resolve();await pending;
+    const paths=()=>h.requests.map(({url})=>url.pathname+url.search);
+    const before=stage==='catalog GET'?['/v1/models?limit=500']:[];
+    assert.equal(h.notices.length,0);
+    assert.deepEqual(paths(),before);
+    if(stage==='catalog GET')assert.equal(abortedBeforeReply,true);
+    await h.run('spend','7d');
+    assert.deepEqual(paths(),[...before,'/v1/me/usage?range=7d']);
+    assert.deepEqual(h.notices.map(({type})=>type),['info']);
+    assert.partialDeepStrictEqual(JSON.parse(h.notices[0].message),{summary:{requests:2}});
+  });
+}
+
+test('[AUD-003] a newer doctor with failed credentials retires the old doctor but not project spend',{timeout:5000},async t=>{
+  const entered=Promise.withResolvers<void>(),reply=Promise.withResolvers<void>();
+  const work:unknown[]=[];
+  let noKey=false;
+  const h=commandHost(async url=>{
+    if(url.pathname==='/v1/models'){
+      await reply.promise;
+      return Response.json({data:[{id:'m'}]});
+    }
+    if(url.pathname==='/v1/me/sessions'&&url.searchParams.get('project')==='example'){
+      const offset=Number(url.searchParams.get('offset'));
+      if(!offset){entered.resolve();await reply.promise;}
+      return Response.json({sessions:[{...row,id:`as_${offset}`}],total:2,limit:1,offset});
+    }
+    return new Response(null,{status:404});
+  },async()=>{
+    if(noKey)throw new Error('private resolver failure');
+    return effectiveKey;
+  });
+  await h.install({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
+  t.after(async()=>{reply.resolve();await Promise.allSettled(work);await h.shutdown();});
+  const previous=h.run('doctor'),spend=h.run('spend','project example');
+  work.push(previous,spend);
+  await entered.promise;
+  const catalog=h.requests.find(({url})=>url.pathname==='/v1/models');
+  assert.ok(catalog);
+  noKey=true;
+  await h.run('doctor');
+  const abortedBeforeReply=catalog.signal?.aborted;
+  assert.deepEqual(h.notices.map(({type})=>type),['error']);
+  const failed:DoctorReport=JSON.parse(h.notices[0].message);
+  assert.equal(failed.gateway.permissions.models,'not-tested');
+  reply.resolve();await Promise.all(work);
+  assert.deepEqual(h.notices.map(({type})=>type),['error','info']);
+  assert.partialDeepStrictEqual(JSON.parse(h.notices[1].message),{sessionCount:2,summary:{costUsd:0.5}});
+  await h.run('status');
+  assert.match(h.notices.at(-1)!.message,/authentication: error/i);
+  assert.deepEqual(h.requests.map(({url})=>[url.pathname,url.searchParams.get('offset')]),[
+    ['/v1/models',null],['/v1/me/sessions','0'],['/v1/me/sessions','1'],
+  ]);
+  assert.equal(abortedBeforeReply,true,'the superseded catalog GET must be aborted before its response');
+});
+
+test('[AUD-003] a current doctor still starts all default optional requests in parallel',{timeout:5000},async t=>{
+  const entered=Promise.withResolvers<void>(),reply=Promise.withResolvers<void>();
+  const h=harness(async url=>{
+    if(url.pathname==='/v1/models')return Response.json({data:[{id:'m'}]});
+    entered.resolve();await reply.promise;
+    return new Response(null,{status:404});
+  });
+  const pending=h.run('doctor');
+  t.after(async()=>{reply.resolve();await Promise.allSettled([pending]);});
+  await entered.promise;await setImmediate();
+  assert.deepEqual(h.requests.map(({url})=>url.pathname).sort(),[
+    '/api/usage/om-usage','/v1/me/sessions','/v1/me/usage','/v1/models','/v1/models/health',
+  ]);
+  reply.resolve();await pending;
+  assert.partialDeepStrictEqual(h.events[0],{type:'recorded',data:{modelCount:1}});
+});
+
+for(const args of ['project','project example']){
+  test(`[AUD-003] retired ${args==='project'?'project attribution':'project pagination'} never sends another GET`,{timeout:5000},async t=>{
+    const entered=Promise.withResolvers<void>(),reply=Promise.withResolvers<void>();
+    const h=harness(async url=>{
+      const offset=Number(url.searchParams.get('offset'));
+      if(!offset){entered.resolve();await reply.promise;}
+      const lookup=url.searchParams.has('clientSessionId');
+      return Response.json({sessions:[{...row,id:`as_${offset}`}],total:lookup?1:2,limit:1,offset});
+    });
+    const pending=h.run('spend',args);
+    t.after(async()=>{reply.resolve();await Promise.allSettled([pending]);});
+    await entered.promise;
+    h.ctx.sessionManager.getSessionId=()=> 'rotated-test-session';
+    reply.resolve();await pending;
+    assert.deepEqual(h.events,[]);
+    assert.deepEqual(h.requests.map(({url})=>[url.pathname,url.searchParams.get('clientSessionId'),url.searchParams.get('project')]),[
+      ['/v1/me/sessions',args==='project'?tag:null,args==='project'?null:'example'],
+    ]);
+  });
+}
 
 test('optional health fails silently, never retries with the environment key, and never relays error bodies',async()=>{
   for(const resolve of [async()=>undefined,async()=>{throw new Error('private resolver detail');},async()=>'N/A']){

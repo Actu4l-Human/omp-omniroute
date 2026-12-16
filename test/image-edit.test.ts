@@ -33,6 +33,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const marks:string[]=[];
   const settings={row:{...available},session:'fixture-session',wire:'fixture-wire',binding:Symbol() as symbol|undefined,
     owns:true,disabled:false,stale:false,discovery:'ok',listed:true,lastSuccess:1 as number|undefined,
+    lastGood:false,lastError:undefined as string|undefined,
     catalogOwner:'openai',cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
   const confirms:{title:string;detail:string;initial?:number}[]=[];
   const notices:string[]=[];
@@ -52,7 +53,9 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const config=readConfig({OMNIROUTE_BASE_URL:root});
   const provider={ownsSource:(context:ExtensionCommandContext)=>settings.owns && context.modelRegistry===ctx.modelRegistry,
     get inspection(){return {binding:settings.binding};},wireSessionId:()=>settings.wire,
-    get state(){return {lastSuccess:settings.lastSuccess,catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])}};},
+    get state(){return {lastSuccess:settings.lastSuccess,lastGood:settings.lastGood,lastError:settings.lastError,
+      catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])},
+    };},
   } as unknown as Registration;
   registerImageEdit(pi as unknown as ExtensionAPI,config,async(input,init)=>{
     const headers=new Headers(init?.headers);
@@ -250,6 +253,71 @@ test('rejects a competing command and never replaces a destination created after
   assert.equal(readFileSync(h.file('result.png'),'utf8'),'another writer');
   assert.deepEqual(h.files(),['input.png','result.png']);
   assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
+});
+
+type PostedEditChange=(h:ReturnType<typeof harness>)=>void;
+
+async function finishPostedEdit(t:TestContext,change:PostedEditChange){
+  const posted=Promise.withResolvers<void>();
+  const response=Promise.withResolvers<Response>();
+  const h=harness(t,()=>{posted.resolve();return response.promise;});
+  const deadline=setTimeout(()=>h.events.get('session_shutdown')!(),2000);
+  const work=h.run();
+  try{
+    await Promise.race([posted.promise,work.then(()=>assert.fail(h.notices.at(-1)??'Edit ended before POST'))]);
+    change(h);
+  }finally{
+    response.resolve(result());
+    try{await work;}finally{clearTimeout(deadline);}
+  }
+  assert.deepEqual(h.calls.map(call=>call.method),['POST']);
+  return h;
+}
+
+const renewals:Record<string,PostedEditChange>={
+  'an equivalent model row replacing the original':h=>{h.settings.row={...h.settings.row};},
+  'a refresh failure':h=>{h.settings.lastError='fixture refresh failure';},
+  'a last-good catalog':h=>{h.settings.lastGood=true;},
+};
+for(const [reason,renew] of Object.entries(renewals)){
+  test(`[AUD-002] saves one paid result despite ${reason}`,{timeout:5000},async t=>{
+    const h=await finishPostedEdit(t,renew);
+    assert.deepEqual(h.files(),['input.png','result.png']);
+    assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+    assert.equal(h.notices.length,1);
+    assert.match(h.notices[0],/image saved.*result\.png/i);
+  });
+}
+
+test('[AUD-002] refuses delivery after a real change to the approved route, source or session',{timeout:5000},async t=>{
+  const changes:Record<string,PostedEditChange>={
+    'model ID':h=>{h.settings.row.id='openai/gpt-image-2';},
+    'model API':h=>{h.settings.row.api='openai-completions';},
+    'model endpoint':h=>{h.settings.row.baseUrl=`${root}/different/v1`;},
+    'catalog owner':h=>{h.settings.catalogOwner='codex';},
+    'source owner':h=>{h.settings.owns=false;},
+    'source binding':h=>{h.settings.binding=Symbol();},
+    'session':h=>{h.settings.session='next-session';},
+    'wire session':h=>{h.settings.wire='next-wire';},
+    'model removed by disablement':h=>{h.settings.disabled=true;},
+  };
+  for(const [reason,change] of Object.entries(changes)){
+    await t.test(reason,async t=>{
+      const h=await finishPostedEdit(t,change);
+      assert.deepEqual(h.files(),['input.png']);
+      assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
+    });
+  }
+});
+
+test('[AUD-002] preserves a destination created during a paid edit despite catalog turnover',{timeout:5000},async t=>{
+  const h=await finishPostedEdit(t,h=>{
+    h.settings.row={...h.settings.row};
+    writeFileSync(h.file('result.png'),'another writer',{flag:'wx',mode:0o600});
+  });
+  assert.deepEqual(h.files(),['input.png','result.png']);
+  assert.equal(readFileSync(h.file('result.png'),'utf8'),'another writer');
+  assert.match(h.notices.at(-1)!,/output already exists.*may have been charged.*do not resubmit/i);
 });
 
 test('invalid, remote, wrong-format or ambiguous results and gateway errors never download, save, retry or leak the response',async t=>{

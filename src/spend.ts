@@ -30,7 +30,9 @@ function totals(r:Record<string,unknown>):SpendTotals {
 
 export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (string|undefined)[]=[]):SpendReport {
   const str=(value:unknown,max?:number)=>reportLabel(value,max,secrets);
-  const root=asRecord(payload);const summary=asRecord(root?.summary);
+  const root=asRecord(payload);
+  if(root?.allowed===false||root?.error)throw new Error('OmniRoute self-service usage request was refused or failed; check the key and self:usage scope');
+  const summary=asRecord(root?.summary);
   const summaryTotals=summary&&totals(summary);
   if(!root || !summary || !summaryTotals || !Object.keys(summaryTotals).length
     || (root.coverage!==undefined&&!asRecord(root.coverage)) || (root.byProvider!==undefined&&!Array.isArray(root.byProvider))

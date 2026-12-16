@@ -74,7 +74,9 @@ type HistoryEntry=Omit<RequestRecord,'rateLimits'> & {sessionTag:string;agent:Ag
 
 export interface RequestInspection {
   readonly binding:symbol|undefined;
+  readonly diagnosticSignal:AbortSignal|undefined;
   readonly lastRequest:RequestRecord|undefined;
+  cancelDiagnostics():void;
   detach():void;
   record(record:RequestRecord,wireSessionId?:string):void;
   select(args:string):HistoryEntry[]|undefined;
@@ -100,11 +102,22 @@ export class RequestHistory {
   bind(sessionId:string,agent:AgentKind):RequestInspection {
     const owner=sessionTag(sessionId);
     let binding:symbol|undefined=Symbol();
+    let diagnostics:AbortController|undefined;
     let lastRequest:RequestRecord|undefined;
+    function cancelDiagnostics():void {
+      const pending=diagnostics;
+      diagnostics=undefined;
+      pending?.abort();
+    }
     return {
       get binding(){return binding;},
+      get diagnosticSignal(){return binding?(diagnostics??=new AbortController()).signal:undefined;},
       get lastRequest(){return lastRequest;},
-      detach(){binding=undefined;lastRequest=undefined;},
+      cancelDiagnostics,
+      detach(){
+        binding=undefined;lastRequest=undefined;
+        cancelDiagnostics();
+      },
       record:(record:RequestRecord,wireSessionId?:string)=>{
         if(!binding)return;
         const tag=wireSessionId && wireSessionId!==sessionId?sessionTag(wireSessionId):owner;

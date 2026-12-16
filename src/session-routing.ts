@@ -48,6 +48,7 @@ export function resetWireSession(session:Session):void {
   session.wireId=undefined;
   session.compactingId=undefined;
   session.foreground=false;
+  session.inspection.cancelDiagnostics();
 }
 
 // /fresh closes the provider state in place, without switching transcripts.

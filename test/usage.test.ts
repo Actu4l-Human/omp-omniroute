@@ -186,6 +186,31 @@ test('usable data survives a failed sibling; no denied payload or missing amount
  }
  await assert.rejects(fetchUsageSnapshot(liveConfig,'secret',endpoints(()=>new Response('private',{status:403}),()=>Response.json({limits:[],usage:{cost:{usedUsd:null}}}))),/allowUsageCommand/);
 });
+for(const native of [false,true]){
+ test(`[AUD-004] ${native?'native':'manual'} usage ignores figures and limits from an HTTP 200 failed sibling`,async()=>{
+  const legacy={allowed:true,personal:{dailySpentUsd:0,dailyLimitUsd:5}};
+  const self={usage:{tokens:{inputTokens:0}},limits:[
+   {id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},used:0,limit:8},
+  ]};
+  const badLegacy={allowed:true,error:{message:'opaque-gateway-text'},personal:{dailySpentUsd:973,dailyLimitUsd:974}};
+  await assert.rejects(usageReport(native,'secret',badLegacy),error=>{
+   assert.ok(error instanceof Error);
+   assert.match(error.message,/refus|denied|fail|invalid/i);
+   assert.doesNotMatch(error.message,/opaque-gateway-text|973|974/);
+   return true;
+  });
+  const statusOnly=await usageReport(native,'secret',badLegacy,self);
+  assert.deepEqual(statusOnly.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.limit]),[['requests',0,8]]);
+  assert.match(statusOnly.notes!.join(' '),/input: 0/);
+  assert.doesNotMatch(JSON.stringify(statusOnly),/opaque-gateway-text|\b(?:973|974)\b/);
+
+  const badSelf={allowed:false,error:'opaque-gateway-text',usage:{tokens:{inputTokens:976}},limits:[{...self.limits[0],used:975}]};
+  const legacyOnly=await usageReport(native,'secret',legacy,badSelf);
+  assert.deepEqual(legacyOnly.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.limit]),[['usd',0,5]]);
+  assert.doesNotMatch(JSON.stringify(legacyOnly),/opaque-gateway-text|\b(?:975|976)\b/);
+ });
+}
+
 test('cancelling a probe never returns a partial report or discloses the abort reason',async()=>{
  const controller=new AbortController();
  const fetchImpl=endpoints(()=>Response.json({allowed:true,personal:{dailySpentUsd:3}}),()=>{

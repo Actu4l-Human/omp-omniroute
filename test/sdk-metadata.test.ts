@@ -14,16 +14,17 @@ const template={
     lock:{packages:{'':{devDependencies:pins('19.7.0')},[`node_modules/${ai}`]:{version:'19.7.0'},[`node_modules/${agent}`]:{version:'19.7.0'}}},
     latest:'19.7.0',
 };
-async function exercise(data:typeof template,conflict=false){
+async function exercise(data:typeof template,conflict=false,
+  pullPage:(page:number)=>Response=()=>Response.json([data.pr])){
   const writes:Record<string,any>[]=[];
   const fetchImpl=async(input:string|URL|Request,init?:RequestInit)=>{
     const request=new Request(input,init),url=new URL(request.url);
     assert.equal(request.redirect,'error');
-    if(url.hostname==='registry.npmjs.org'){
+    if(url.origin==='https://registry.npmjs.org'){
       assert.equal(request.headers.has('authorization'),false);
       return Response.json({version:data.latest});
     }
-    assert.equal(url.hostname,'api.github.com');
+    assert.equal(url.origin,'https://api.github.com');
     assert.equal(request.headers.get('authorization'),'Bearer fixture-automation');
     if(request.method==='POST'){
       assert.equal(url.pathname,'/graphql');
@@ -31,7 +32,14 @@ async function exercise(data:typeof template,conflict=false){
       return Response.json(conflict?{errors:[{message:'sensitive upstream error'}]}:{data:{createCommitOnBranch:{commit:{oid:'e'.repeat(40)}}}});
     }
     const prefix=`/repos/${repo}/`;
-    if(url.pathname===prefix+'pulls')return Response.json([data.pr]);
+    if(url.pathname===prefix+'pulls'){
+      assert.equal(url.searchParams.get('state'),'open');
+      assert.equal(url.searchParams.get('base'),'main');
+      assert.equal(url.searchParams.get('per_page'),'100');
+      const page=Number(url.searchParams.get('page')??'1');
+      assert.ok(Number.isSafeInteger(page) && page>=1);
+      return pullPage(page);
+    }
     if(url.pathname===prefix+'commits/'+head)return Response.json(data.commit);
     const index=data.commit.files.findIndex(f=>url.pathname===prefix+'git/blobs/'+f.sha);
     assert.ok(index>=0,`unexpected manifest lookup ${url.pathname}`);
@@ -67,4 +75,54 @@ test('SDK automation skips forks, human changes, unverified heads, unrelated fil
 });
 test('a head race fails without force pushing or exposing GitHub error content',async()=>{
   await assert.rejects(exercise(structuredClone(template),true),{message:'SDK metadata commit failed. Check the PR head and workflow permissions.'});
+});
+
+const nonmatches=(pr:typeof template.pr)=>Array.from({length:100},(_,i)=>({...pr,number:1000+i,draft:true}));
+const misleadingLink=`<https://api.github.com/repos/${repo}/pulls?page=99&hint=private-pagination-marker>; rel="next"`;
+
+test('[AUD-008] proposes at the reviewed head on page two after 100 nonmatches',{timeout:5000},async()=>{
+  const data=structuredClone(template);
+  const pages:number[]=[];
+  const writes=await exercise(data,false,page=>{
+    pages.push(page);
+    if(page===1)return Response.json(nonmatches(data.pr),{headers:{link:misleadingLink}});
+    assert.equal(page,2,'construct the next page from the trusted repository and page number');
+    return Response.json([data.pr]);
+  });
+  assert.deepEqual(writes.map(write=>({branch:write.branch,head:write.expectedHeadOid})),[
+    {branch:{repositoryNameWithOwner:repo,branchName:data.pr.head.ref},head},
+  ]);
+  assert.deepEqual(pages,[1,2]);
+});
+
+test('[AUD-008] proposes once when an eligible head appears on consecutive pages',{timeout:5000},async()=>{
+  const data=structuredClone(template);
+  const first=nonmatches(data.pr);
+  first[0]=data.pr;
+  const pages:number[]=[];
+  const writes=await exercise(data,false,page=>{
+    pages.push(page);
+    if(page===1)return Response.json(first,{headers:{link:misleadingLink}});
+    assert.equal(page,2);
+    return Response.json([data.pr]);
+  });
+  assert.deepEqual(pages,[1,2]);
+  assert.deepEqual(writes.map(write=>write.expectedHeadOid),[head]);
+});
+
+test('[AUD-008] reports a sanitized incomplete scan when every page is full',{timeout:5000},async()=>{
+  const data=structuredClone(template);
+  const full=nonmatches(data.pr);
+  let scanned=0;
+  await assert.rejects(exercise(data,false,page=>{
+    assert.equal(page,++scanned);
+    assert.ok(page<=100,'SDK metadata scan exceeded a safe number of requests');
+    return Response.json(full,{headers:{link:misleadingLink}});
+  }),(error:unknown)=>{
+    if(!(error instanceof Error))return false;
+    assert.match(error.message,/\bincomplete\b/i);
+    assert.doesNotMatch(error.message,/private-pagination-marker|fixture-automation|https?:\/\//i);
+    return true;
+  });
+  assert.ok(scanned>1);
 });

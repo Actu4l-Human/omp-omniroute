@@ -104,7 +104,9 @@ Tab completion supplies control names with `on`/`off`, and known accepted or rej
 
 Switching or branching starts a new session binding: the previous session's last request, doctor results, pending model update and late responses do not carry over. [Registry history](#inspector-alerts-and-request-controls) remains shared.
 
-Startup, periodic and manual refreshes use OMP's provider-scoped discovery. The extension coalesces its own refreshes. When a newer discovery in the same registry, such as picker **F5**, supersedes an older one, the older pass follows the new result and stops fetching obsolete catalog pages. OMP's 15-second discovery limit includes reading overrides, not just the gateway GET. A failed or timed-out refresh retains the last accepted catalog; a late result is not a fresh success. Shutdown stops refreshes.
+Startup, periodic and manual refreshes use OMP's provider-scoped discovery. Sessions sharing a registry share one periodic refresh timer. A new session can reuse a recent successful catalog within `OMNIROUTE_REFRESH_MS` only when the discovery source, gateway, resolved credential and request controls still match. `/omniroute-refresh` requests a fresh check. Closing one session leaves the others' refreshes active; closing the last one stops the timer.
+
+When a newer discovery in the same registry, such as picker **F5**, supersedes an older one, obsolete catalog requests stop. Only a matching source and credential can share the new result. OMP's 15-second discovery limit includes reading overrides, not just the gateway GET. A failed or timed-out refresh retains the last accepted catalog; a late result is not a fresh success.
 
 **Disabled providers:** once the session attaches to a registry whose live `disabledProviders` settings OMP exposes, discovery checks each provider before requesting another page and before accepting the result, including on **F5**. Removing a judge stops its discovery. A shared read continues only for another active, enabled judge using the same key. A deliberate skip is not a failed probe. If reading those settings fails, the extension warns and skips the affected authenticated discovery rather than assuming the provider is enabled. Fix the settings or re-enable the provider, then run `/omniroute-refresh`.
 
@@ -124,7 +126,7 @@ OMP recreates request-time header resolver functions during discovery. Their obj
 
 Catalog freshness and selected-model updates are separate. A rejected or failed model update warns without marking a successfully fetched catalog stale or suppressing catalog change reporting. Status distinguishes metadata waiting for idle (`pending`), unavailable model authentication (`rejected`), update errors (`failed`), and a selected model absent from the latest discovered catalog (`missing`). Resolve authentication or retry `/omniroute-refresh` while idle as directed.
 
-When the selected model disappears or is filtered out, the extension warns but does not switch it automatically. Repeated unchanged refreshes do not repeat that warning. Select an available model or correct filters/overrides. Status clears the warning when the model returns (including via F5), selection changes, or a new discovery failure makes the catalog stale.
+When the selected model disappears or is filtered out, the extension warns but does not switch it automatically. Repeated unchanged refreshes do not repeat that warning. Check the gateway's catalog settings as well as local filters: [OmniRoute 3.8.55](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.55) can hide aliases and effort-suffix IDs with `leanCatalog`, or hide models after failed scheduled health checks. A missing row alone does not prove retirement. Status clears the warning when the model returns (including via F5), selection changes, or a new discovery failure makes the catalog stale.
 
 ### Request attribution and rate-limit visibility (OmniRoute 3.8.54+)
 
@@ -395,11 +397,13 @@ Use the raw `openai/` ID, an unused output filename in the working directory, on
 
 Use the canonical working directory, not a symlink. Inputs must be ordinary files, not symlinks or hard links. On POSIX, use directories and files that are not group- or world-writable. Paths use ASCII letters, digits, spaces, `_`, `-` and internal dots. The output must not exist. Publication uses a hard link; Windows needs staging on the same volume as the profile. The command checks image container structure and dimensions, not decoded pixel validity. Export motion photos or multi-picture JPEGs as one still image; trailing media is rejected so it is not uploaded unintentionally.
 
-Check the files, target and cost warning before confirming. The editor requires a successful in-process catalog read and an exact, non-stale OMP listing. An offline cache alone does not authorize an upload. A model, session, credential, input or destination change can invalidate consent. References and mask share a 32 MiB input limit. Each image is bounded to 16 megapixels. The command makes a single authenticated `POST /v1/images/edits` with a five-minute deadline. It accepts one inline image, up to 32 MiB decoded. There is no secondary download, redirect, automatic retry or fallback to generation. A timeout or failed local save may follow an upstream charge: **do not resubmit without checking**. The chat privacy and reported-cost switches do not cover this upload.
+Check the files, target and cost warning before confirming. The editor requires a successful in-process catalog read and an exact, non-stale OMP listing. An offline cache alone does not authorize an upload. A model, session, credential, input or destination change can invalidate consent. After upload, a refresh failure, last-good catalog or equivalent replacement row alone does not prevent saving the result. The model route, active provider, session, working directory and safe destination must still match.
+
+References and mask share a 32 MiB input limit. Each image is bounded to 16 megapixels. The command makes a single authenticated `POST /v1/images/edits` with a five-minute deadline. It accepts one inline image, up to 32 MiB decoded. There is no secondary download, redirect, automatic retry or fallback to generation. A timeout or failed local save may follow an upstream charge: **do not resubmit without checking**. The chat privacy and reported-cost switches do not cover this upload.
 
 ### Inspecting catalog rows
 
-Run `/omniroute-model` with no argument in the TUI. OMP 19.7.0 supports a live searchable list; older hosts and clients without that control use paged selection and a search dialog. Browsing uses a snapshot of the last successful discovery. Search and pagination make **no gateway requests**. Choosing a row inspects it without changing the active model. Health uses the original gateway ID and the mapping is rechecked after the lookup. Outside an interactive client, supply the ID directly.
+Run `/omniroute-model` with no argument in the TUI. Since OMP 19.6.1, clients that expose `searchSelect` offer a live searchable list. Earlier hosts and clients without that control use paged selection and a search dialog. Browsing uses a snapshot of the last successful discovery. Search and pagination make **no gateway requests**. Choosing a row inspects it without changing the active model. Health uses the original gateway ID and the mapping is rechecked after the lookup. Outside an interactive client, supply the ID directly.
 
 Search is case-insensitive. Combine words and filters with spaces; all must match. A word matches the model name, ID or full selector. Examples:
 
@@ -595,7 +599,7 @@ After `/fresh`, a mapless `/handoff` can use the current provider ID from the ac
 
 **Tagged coverage only:** even a complete `/omniroute-spend session` result covers requests tagged for that provider session, not necessarily the full transcript. Requests made with all interception features off lack the extension's tag. Turning interception back on does not recover them.
 
-`/omniroute-spend project` infers a project from that exact session, not your working directory. A project name echoing a known key is not reused in a query URL. To select a project explicitly, supply its non-sensitive name.
+`/omniroute-spend project` infers a project from that exact session, not your working directory. The gateway must return one matching row, report `total: 1` and not report a nonzero offset. If it omits the total or the match is ambiguous, supply the project's non-sensitive name explicitly. A project name echoing a known key is not reused in a query URL.
 
 **No exact scope, no totals.** If ownership is ambiguous across agents or registries, attribution is unavailable, the gateway ignores the scope filter or there is no exact match, current-session commands do not guess a session, reuse a previous ID or substitute a key-wide total or zero spend.
 
@@ -604,6 +608,8 @@ Scoped spend uses gateway session counters and request-time costs, not a `30d` r
 ## Doctor and health
 
 `/omniroute-doctor` validates the configured endpoint and any local override file. Override-file errors do not suppress the network checks. Doctor sends GETs to the gateway, not a test prompt or management request. With [live quota refresh](#usage-permission-and-reverse-proxies) enabled, the gateway can nevertheless run billable upstream inference.
+
+Starting a new doctor check cancels its predecessor, not independent usage or spend commands. A retired session's checks do not start further pages or optional probes. Cancellation cannot undo a request the gateway has already received.
 
 `gateway` separates the reported deployment version from the catalog schema, freshness and completeness. `declaredTransports` counts distinct IDs for each recognized endpoint or API declaration; an ID can support several. Capability counts distinguish explicit yes, explicit no and unknown per usable row. `inferredChatRows` is separate from a declared protocol. `permissions` records the result of each read, not a list of grants. `bearer: mixed` means a protected read succeeded and another probe rejected the key. No inference route is verified by these checks.
 

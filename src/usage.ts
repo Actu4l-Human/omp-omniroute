@@ -208,7 +208,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
   try{
    const data=asRecord((await getGatewayJson(config,endpoint,key,fetchImpl,signal)).payload);
    if(data?.allowed===false)return {error:`${name} request was refused; check the key and ${permission}`};
-   if(!data || (legacy?data.allowed!==true:!!data.error))return {error:`${name} response has an invalid shape`};
+   if(!data || data.error || (legacy && data.allowed!==true))return {error:`${name} response has an invalid shape`};
    return {data};
   }catch(error){
    if(!(error instanceof GatewayError) || error.code==='cancelled' || error.code==='config')throw error;

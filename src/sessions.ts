@@ -51,8 +51,14 @@ function tokenCounts(t:Record<string,unknown>):SessionTokens {
     uncachedInput:counter(t.uncachedInput),reasoning:counter(t.reasoning)};
 }
 
-export function mapSessions(payload:unknown,filters?:URLSearchParams,secrets:Secrets=[],projectUse:ProjectUse='display'):AgentSessionsReport {
+function sessionEnvelope(payload:unknown) {
   const root=asRecord(payload);
+  if(root?.allowed===false||root?.error)throw new Error('OmniRoute sessions request was refused or failed; check the key and self:usage scope');
+  return root;
+}
+
+export function mapSessions(payload:unknown,filters?:URLSearchParams,secrets:Secrets=[],projectUse:ProjectUse='display'):AgentSessionsReport {
+  const root=sessionEnvelope(payload);
   if(!root || !Array.isArray(root.sessions) || root.sessions.length>100)throw invalidShape();
   const total=count(root.total),limit=count(root.limit),offset=count(root.offset);
   if(total!==root.total || limit!==root.limit || offset!==root.offset || (limit!==undefined&&(limit<1||limit>100)))throw invalidShape();
@@ -102,7 +108,7 @@ export async function fetchSessions(config:Config,key:string|undefined,fetchImpl
 export async function fetchSessionDetail(config:Config,key:string|undefined,id:string,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string):Promise<AgentSessionDetail> {
   const secrets=[key,envKey];
   if(!sessionIdPattern.test(id)||containsCredential(id,secrets))throw new Error('Invalid session id');
-  const root=asRecord(await sessionPayload(config,key,fetchImpl,signal,'/'+encodeURIComponent(id)));
+  const root=sessionEnvelope(await sessionPayload(config,key,fetchImpl,signal,'/'+encodeURIComponent(id)));
   if(!root || asRecord(root.session)?.id!==id || (root.recentRequests!==undefined&&!Array.isArray(root.recentRequests)))
     throw new Error('OmniRoute session detail response has an invalid shape');
   const mapped=mapSessions({sessions:[root.session]},undefined,secrets);

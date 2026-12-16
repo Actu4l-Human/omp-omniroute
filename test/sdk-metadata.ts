@@ -30,11 +30,25 @@ export async function syncSdkMetadata(repo:string,base:string,manifest:Manifest,
     if(bytes.length!==data.size)return;
     try{return JSON.parse(bytes.toString('utf8'));}catch{return;}
   }
-  const prs=await json(`${api}pulls?state=open&base=main&sort=updated&direction=desc&per_page=100`);
-  for(const pr of prs){
+  // Complete the bounded scan before proposing commits, since a write changes
+  // the update order. Keep the origin, repo and filters fixed across pages.
+  const pageSize=100,maxPages=5;
+  const candidates=new Map<string,{number:number;head:{ref:string;sha:string}}>();
+  for(let page=1;page<=maxPages;page++){
+    const prs=await json(`${api}pulls?state=open&base=main&sort=updated&direction=desc&per_page=${pageSize}&page=${page}`);
+    if(!Array.isArray(prs) || prs.length>pageSize)throw new Error('Invalid SDK metadata pull request page.');
+    for(const pr of prs){
+      const head=pr?.head;
+      if(!pr || pr.draft || pr.user?.login!=='dependabot[bot]' || pr.base?.ref!=='main' || pr.base.sha!==base ||
+        head?.repo?.full_name!==repo || typeof head.ref!=='string' || !/^dependabot\/npm_and_yarn\/[\w.-]+$/.test(head.ref) ||
+        typeof head.sha!=='string' || !oid.test(head.sha))continue;
+      if(!candidates.has(head.sha))candidates.set(head.sha,{number:pr.number,head});
+    }
+    if(prs.length<pageSize)break;
+    if(page===maxPages)throw new Error('SDK metadata scan incomplete: reached the pull request page limit. No proposals made.');
+  }
+  for(const pr of candidates.values()){
     const {head}=pr;
-    if(pr.draft || pr.user?.login!=='dependabot[bot]' || pr.base?.ref!=='main' || pr.base.sha!==base ||
-      head?.repo?.full_name!==repo || !/^dependabot\/npm_and_yarn\/[\w.-]+$/.test(head.ref) || !oid.test(head.sha))continue;
     const commit=await json(`${api}commits/${head.sha}`);
     if(commit.author?.login!=='dependabot[bot]' || commit.commit?.verification?.verified!==true ||
       commit.parents?.length!==1 || commit.parents[0].sha!==base || commit.files?.length!==2)continue;

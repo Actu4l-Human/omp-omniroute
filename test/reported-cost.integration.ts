@@ -373,18 +373,25 @@ type BoundSession={
   readonly selected:Model|undefined;
   readonly nativeHook:ProviderConfig['stream'];
   readonly noticeType:string|undefined;
+  readonly uiWrites:number;
+  readonly notifications:number;
+  readonly intervalActive:boolean;
   periodic:()=>Promise<unknown>;
+  runTimeouts:()=>Promise<void>;
   command:(name:string,args?:string)=>Promise<string>;
   beginTurn:()=>Promise<void>;
   completeTurn:(requestId:string,wireId:string)=>Promise<Headers>;
   fresh:()=>void;
   clear:()=>Promise<void>;
   branch:(nextId:string)=>Promise<void>;
+  start:()=>Promise<void>;
   shutdown:()=>Promise<void>;
 };
 type SelectionHost={sessionManager:SessionManager;current:()=>Model|undefined;setModel:(next:Model)=>Promise<boolean>};
-type BindFactory=(sessionId?:string,settings?:Record<string,string>,discover?:typeof fetch,
-  kind?:ExtensionContext['agent']['kind'],restore?:string|SelectionHost)=>Promise<BoundSession>;
+type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean};
+type DiscoveryFetch=(...args:Parameters<typeof fetch>)=>ReturnType<typeof fetch>;
+type BindFactory=(sessionId?:string,settings?:Record<string,string>,discover?:DiscoveryFetch,
+  kind?:ExtensionContext['agent']['kind'],restore?:string|SelectionHost,options?:BindingOptions)=>Promise<BoundSession>;
 
 async function separateExtension(root:string):Promise<typeof installOmniRoute>{
   const repo=fileURLToPath(new URL('../',import.meta.url));
@@ -419,19 +426,26 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       finally {previous.clearSourceRegistrations(sourceId);}
     }
     const install=load?await load(root):installOmniRoute;
-    const bindRegistry=(registry:ModelRegistry):BindFactory=>async(sessionId,settings={},discover=nativeCatalog,kind='main',restore)=>{
+    const bindRegistry=(registry:ModelRegistry):BindFactory=>async(sessionId,settings={},discover=nativeCatalog,kind='main',restore,options={})=>{
       const selection=typeof restore==='object'?restore:undefined;
       const handlers=new Map<string,Function>();const commands=new Map<string,any>();
       const pending:{name:string;config:ProviderConfig}[]=[];
       let notice='';let noticeType:string|undefined;let selected:Model|undefined;
-      let interval:()=>Promise<unknown>;
+      let uiWrites=0,notifications=0,nextTimerId=0;
+      const intervals=new Map<number,()=>Promise<unknown>>();
+      const timeouts=new Map<number,()=>Promise<unknown>>();
       const agent:ExtensionContext['agent']=kind==='sub'
         ?{kind,id:'0-Explore',name:'explore',parentId:'Main',depth:1}
         :{kind,id:'Main',name:'main',depth:0};
-      const ctx={modelRegistry:registry,models:{current:selection?.current??(()=>selected)},isIdle:()=>true,hasUI:false,
+      const ctx={modelRegistry:registry,models:{current:selection?.current??(()=>selected)},isIdle:options.isIdle??(()=>true),hasUI:options.ui??false,
         agent,sessionManager:selection?.sessionManager??{getSessionId:()=>sessionId},
-        ui:{notify:(message:string,type?:string)=>{notice=message;noticeType=type;}},
-        setInterval:(callback:()=>Promise<unknown>)=>{interval=callback;return 1;},clearTimer:()=>{}};
+        ui:{notify:(message:string,type?:string)=>{uiWrites++;notifications++;notice=message;noticeType=type;},setStatus:()=>{uiWrites++;}},
+        setTimeout:(callback:()=>Promise<unknown>)=>{
+          timeouts.set(++nextTimerId,callback);return nextTimerId;
+        },
+        setInterval:(callback:()=>Promise<unknown>)=>{
+          intervals.set(++nextTimerId,callback);return nextTimerId;
+        },clearTimer:(id:number)=>{intervals.delete(id);timeouts.delete(id);}};
       const pi={
         on:(name:string,handler:Function)=>handlers.set(name,handler),
         registerCommand:(name:string,command:any)=>commands.set(name,command),
@@ -441,15 +455,18 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       await install(pi as unknown as ExtensionAPI,{
         OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-key',
         OMNIROUTE_REPORTED_COST:'true',OMNIROUTE_INSPECT_REQUESTS:'true',OMNIROUTE_TIMEOUT_MS:'1000',...settings,
-      },discover);
-      // OMP drains factory registrations before it discovers models or starts a session.
-      registry.syncExtensionSources([sourceId]);registry.clearSourceRegistrations(sourceId);
+      },discover as typeof fetch);
       let nativeHook:ProviderConfig['stream'];
       const register=(name:string,config:ProviderConfig)=>{
         registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:'fixture-key'}:{})},sourceId);
         if(name==='omniroute' && config.stream)nativeHook=config.stream;
       };
-      for(const {name,config} of pending)register(name,config);
+      // Default: reproduce a drain. Equivalent attachments instead keep the existing
+      // discovery manager and its exact callback, not merely the same provider/path.
+      if(!options.reuseSource){
+        registry.syncExtensionSources([sourceId]);registry.clearSourceRegistrations(sourceId);
+        for(const {name,config} of pending)register(name,config);
+      }
       pending.length=0;
       // The SDK binds subsequent calls to the registry; the models CLI never drains again.
       if(registrations==='live')pi.registerProvider=register;
@@ -460,7 +477,12 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       };
       const binding:BoundSession={
         sourceId,get nativeHook(){return nativeHook;},get selected(){return ctx.models.current();},
-        get noticeType(){return noticeType;},periodic:()=>interval(),
+        get noticeType(){return noticeType;},get uiWrites(){return uiWrites;},get notifications(){return notifications;},
+        get intervalActive(){return intervals.size>0;},
+        periodic:async()=>{await Promise.all([...intervals.values()].map(callback=>callback()));},
+        runTimeouts:async()=>{
+          for(const [id,callback] of [...timeouts])if(timeouts.delete(id))await callback();
+        },
         command:async(name,args='')=>{notice='';noticeType=undefined;await commands.get(name).handler(args,ctx);return notice;},
         beginTurn:async()=>{
           await handlers.get('before_agent_start')?.({type:'before_agent_start',reason:'prompt',prompt:'Hello',systemPrompt:[]},ctx);
@@ -487,17 +509,18 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
           sessionId=nextId;
           await handlers.get('session_branch')?.({type:'session_branch',reason:'branch',previousSessionFile:undefined},ctx);
         },
+        start:async()=>{
+          active.add(binding);
+          if(!options.reuseSource)await registry.refreshRuntimeProviders('offline');
+          if(typeof restore==='string'){
+            selected=registry.find('omniroute',restore);
+            expect(selected).toBeDefined();
+          }
+          await handlers.get('session_start')!({},ctx);
+        },
         shutdown:async()=>{if(active.delete(binding))await handlers.get('session_shutdown')?.({},ctx);},
       };
-      if(sessionId){
-        active.add(binding);
-        await registry.refreshRuntimeProviders('offline');
-        if(typeof restore==='string'){
-          selected=registry.find('omniroute',restore);
-          expect(selected).toBeDefined();
-        }
-        await handlers.get('session_start')!({},ctx);
-      }
+      if(sessionId && !options.deferStart)await binding.start();
       return binding;
     };
     const registries:ModelRegistry[]=[];
@@ -1243,6 +1266,1093 @@ test('online discovery finishing after shutdown cannot reinstall the removed pro
       await refresh;
     }
     expectRemoved();
+  });
+},10000);
+
+async function waitForDiscovery(entered:Promise<void>,work:Promise<unknown>){
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try{
+    await Promise.race([entered,work.then(()=>{throw new Error('Discovery finished before reaching the gate');}),
+      new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Discovery did not reach the gate')),2000);})]);
+  }finally{clearTimeout(timer);}
+}
+
+function observeDiscoveryRow(registry:ModelRegistry,window:number){
+  let publications=0;
+  const {unsubscribe}=registry.subscribeMirror(({discovery})=>{
+    const rows=discovery && ('catalog' in discovery?discovery.catalog.models:discovery.models?.added);
+    if(rows?.some(row=>row.provider==='omniroute' && row.id===chatRow.id && row.contextWindow===window))publications++;
+  });
+  return {get publications(){return publications;},unsubscribe};
+}
+
+for(const survivorKind of ['main','sub'] as const){
+  for(const pause of ['GET','credentials'] as const){
+    test(`[AUD-006] ${survivorKind} keeps discovery when its sibling shuts down during ${pause}`,async()=>{
+      await withNativeRegistry(async(registry,bind)=>{
+        const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+        let refreshing=false,aborts=0;
+        const authorized:string[]=[];
+        const retired=await bind('retire-sibling',{},nativeCatalog,survivorKind==='main'?'sub':'main',undefined,{ui:true});
+        const survivor=await bind('keep-sibling',{},async(_url,init)=>{
+          if(!refreshing)return nativeCatalog();
+          authorized.push(new Headers(init?.headers).get('authorization')??'');
+          const abort=()=>{aborts++;};
+          init?.signal?.addEventListener('abort',abort,{once:true});
+          try{
+            if(pause==='GET'){entered.resolve();await release.promise;}
+            return Response.json({data:[{...chatRow,context_length:16384}]});
+          }finally{init?.signal?.removeEventListener('abort',abort);}
+        },survivorKind,undefined,{ui:true});
+        const callback=registry.getProviderWebSearch('omniroute');
+        const observer=observeDiscoveryRow(registry,16384);
+        registry.authStorage.keys.setResolver(async config=>{
+          if(config!=='fixture-key')return config;
+          if(pause==='credentials'){entered.resolve();await release.promise;}
+          return 'fixture-resolved';
+        });
+        refreshing=true;
+        const retiredWrites=retired.uiWrites;
+        const work=survivor.command('omniroute-refresh');
+        try{
+          await waitForDiscovery(entered.promise,work);
+          await retired.shutdown();
+        }finally{
+          release.resolve();
+          try {await work;} finally {observer.unsubscribe();}
+        }
+        expect(registry.getProviderWebSearch('omniroute')).toBe(callback);
+        expect({authorized,aborts,publications:observer.publications,retiredWrites:retired.uiWrites-retiredWrites})
+          .toEqual({authorized:['Bearer fixture-resolved'],aborts:0,publications:1,retiredWrites:0});
+        expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(16384);
+        expect(await work).toMatch(/catalog freshness: unconfirmed/i);
+      });
+    },10000);
+  }
+}
+
+for(const removal of ['final shutdown','source clear'] as const){
+  test(`[AUD-006] ${removal} cancels discovery without publishing obsolete rows or UI`,async()=>{
+    await withNativeRegistry(async(registry,bind)=>{
+      const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+      let refreshing=false,aborts=0;
+      const session=await bind('retiring-owner',{},async(_url,init)=>{
+        if(!refreshing)return nativeCatalog();
+        const abort=()=>{aborts++;};
+        init?.signal?.addEventListener('abort',abort,{once:true});
+        try{
+          entered.resolve();await release.promise;
+          return Response.json({data:[{...chatRow,context_length:16384}]});
+        }finally{init?.signal?.removeEventListener('abort',abort);}
+      },'main',undefined,{ui:true});
+      const observer=observeDiscoveryRow(registry,16384);
+      refreshing=true;
+      const uiWrites=session.uiWrites;
+      const work=session.command('omniroute-refresh');
+      try{
+        await waitForDiscovery(entered.promise,work);
+        if(removal==='final shutdown')await session.shutdown();
+        else registry.clearSourceRegistrations(session.sourceId);
+        // Deliver source removal while the GET is still pending.
+        await Promise.resolve();
+      }finally{
+        release.resolve();
+        try {await work;} finally {observer.unsubscribe();}
+      }
+      expect({aborts,publications:observer.publications,uiWrites:session.uiWrites-uiWrites,notice:await work})
+        .toEqual({aborts:1,publications:0,uiWrites:0,notice:''});
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).not.toBe(16384);
+      if(removal==='source clear'){
+        expect(registry.getProviderWebSearch('omniroute')).toBeUndefined();
+        expect(discoveryCallback(registry)).toBeUndefined();
+      }
+    });
+  },10000);
+}
+
+function discoveryCallback(registry:ModelRegistry){
+  const {snapshot,unsubscribe}=registry.subscribeMirror(()=>{});
+  unsubscribe();
+  for(const change of [...snapshot.changes].reverse()){
+    if(change.kind==='register' && change.name==='omniroute' && change.config.fetchDynamicModels)return change.config.fetchDynamicModels;
+  }
+}
+
+function trackDiscoveryManagers(registry:ModelRegistry){
+  const refresh=registry.refreshDiscoverableProviders,managers:Promise<void>[]=[];
+  registry.refreshDiscoverableProviders=(ids,strategy)=>{
+    const manager=refresh.call(registry,ids,strategy);
+    managers.push(manager);
+    return manager;
+  };
+  return {managers,async settle(...operations:(Promise<unknown>|undefined)[]){
+    try{
+      const lifecycle=await Promise.allSettled(operations);
+      const host=await Promise.allSettled(managers);
+      for(const result of [...lifecycle,...host])if(result.status==='rejected')throw result.reason;
+    }finally{registry.refreshDiscoverableProviders=refresh;}
+  }};
+}
+
+function settledCatalogSnapshot(window:number,lastGood:boolean){
+  const snapshot=freshSnapshot(window);
+  if(lastGood)snapshot.status=expect.stringMatching(/catalog freshness: last-good/i);
+  return snapshot;
+}
+
+for(const route of ['manual','picker','warm startup'] as const){
+for(const live of route==='warm startup'?['confirmed'] as const:
+  ['confirmed','last-good','rotated again','unreadable','in flight',
+    ...(route==='manual'?['warm during confirmation','same-key refresh during confirmation'] as const:[])] as const){
+test(`[AUD-007] an older credential lookup cannot dispatch or falsely publish a newer ${route} catalog (${live})`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const getEntered=Promise.withResolvers<void>(),getRelease=Promise.withResolvers<void>();
+    const confirmationEntered=Promise.withResolvers<void>(),confirmationRelease=Promise.withResolvers<void>();
+    const calls:string[]=[];
+    const warm=route==='warm startup',lastGood=live==='last-good',inFlight=live==='in flight';
+    const warmDuringConfirmation=live==='warm during confirmation';
+    const refreshedDuringConfirmation=live==='same-key refresh during confirmation';
+    const window=warm?8192:32768;
+    let measuring=false;
+    const original=await bind('slow-auth-parent',{},async(url,init)=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      if(!measuring)return Response.json({data:[{...chatRow,context_length:8192}]});
+      const bearer=new Headers(init?.headers).get('authorization')??'';
+      calls.push(bearer);
+      if(inFlight){getEntered.resolve();await getRelease.promise;}
+      const context_length=bearer==='Bearer fixture-new'?(refreshedDuringConfirmation && calls.length>1?65536:32768):16384;
+      return Response.json({data:[{...chatRow,context_length}]},
+        lastGood?{headers:{'X-OmniRoute-Catalog':'last-good'}}:undefined);
+    });
+    const newer=await bind('new-auth-child',{},undefined,'sub',undefined,{reuseSource:true,deferStart:warm});
+    const follower=warmDuringConfirmation?
+      await bind('warm-auth-child',{},undefined,'sub',undefined,{reuseSource:true,deferStart:true}):undefined;
+    const source=discoveryCallback(registry);
+    let key=warm?'fixture-intermediate':'fixture-old';
+    let unreadable=false,holdConfirmation=false;
+    const rawAuthError='private resolver failure fixture';
+    registry.authStorage.keys.setResolver(async config=>{
+      if(config!=='fixture-key')return config;
+      if(unreadable)throw new Error(rawAuthError);
+      if(holdConfirmation){
+        holdConfirmation=false;
+        confirmationEntered.resolve();
+        await confirmationRelease.promise;
+      }
+      const resolved=key;
+      if(resolved==='fixture-old'||resolved==='fixture-intermediate'){entered.resolve();await release.promise;}
+      return resolved;
+    });
+    measuring=true;
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    const old=original.command('omniroute-refresh');
+    let current:Promise<unknown>|undefined;
+    let takeover:Promise<string>|undefined;
+    let attached:Promise<void>|undefined;
+    try{
+      await waitForDiscovery(entered.promise,old);
+      key=warm?'fixture-key':'fixture-new';
+      const next=managers.length;
+      current=route==='picker'?registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true}):
+        warm?newer.start():newer.command('omniroute-refresh');
+      if(inFlight){
+        await waitForDiscovery(getEntered.promise,current);
+        release.resolve();
+        await old;
+        await new Promise<void>(resolve=>setImmediate(resolve));
+        getRelease.resolve();
+      }
+      await current;
+      if(route!=='picker')await managers[next];
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(window);
+      expect(registry.getProviderDiscoveryState('omniroute')).toMatchObject({status:'ok',stale:false,source:'provider'});
+      if(follower || refreshedDuringConfirmation){
+        const olderManager=managers[0];
+        if(!olderManager)throw new Error('Older discovery did not reach the host manager');
+        holdConfirmation=true;
+        release.resolve();
+        await waitForDiscovery(confirmationEntered.promise,olderManager);
+        const next=managers.length;
+        if(follower){
+          attached=follower.start().then(()=>{
+            const manager=managers[next];
+            if(!manager)throw new Error('Warm discovery did not reach the host manager');
+            return manager;
+          });
+          await waitForDiscovery(attached,olderManager);
+        }else{
+          takeover=newer.command('omniroute-refresh');
+          await takeover;
+          await managers[next];
+          expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(65536);
+        }
+      }
+      if(live==='rotated again')key='fixture-third';
+      if(live==='unreadable')unreadable=true;
+    }finally{
+      release.resolve();getRelease.resolve();confirmationRelease.resolve();
+      await settle(old,current,attached,takeover);
+    }
+    expect(calls).toEqual(warm?[]:refreshedDuringConfirmation?['Bearer fixture-new','Bearer fixture-new']:['Bearer fixture-new']);
+    if(refreshedDuringConfirmation){
+      expect(await pickerSnapshot(registry,original)).toMatchObject(freshSnapshot(65536));
+    }else if(live==='confirmed' || warmDuringConfirmation || lastGood || inFlight){
+      expect(await pickerSnapshot(registry,original)).toMatchObject(settledCatalogSnapshot(window,lastGood));
+    }else{
+      const state=registry.getProviderDiscoveryState('omniroute');
+      expect(state).not.toMatchObject({status:'ok',stale:false});
+      expect(`${await old} ${JSON.stringify(state)}`).not.toContain(rawAuthError);
+    }
+    expect(discoveryCallback(registry)).toBe(source);
+  });
+},10000);
+}
+}
+
+for(const winner of ['manual refresh','second F5'] as const){
+test(`[REV-06] an older manager following a held F5 lands the newer same-key ${winner}`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const lookup=Promise.withResolvers<void>(),releaseKey=Promise.withResolvers<void>();
+    const get=Promise.withResolvers<void>(),releaseGet=Promise.withResolvers<void>();
+    const calls:string[]=[];
+    let measuring=false,holdKey=true;
+    const parent=await bind('picker-handoff-parent',{},async(url,init)=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      if(!measuring)return Response.json({data:[{...chatRow,context_length:8192}]});
+      calls.push(new Headers(init?.headers).get('authorization')??'');
+      const first=calls.length===1;
+      if(first){get.resolve();await releaseGet.promise;}
+      return Response.json({data:[{...chatRow,context_length:first?16384:65536}]});
+    });
+    registry.authStorage.keys.setResolver(async config=>{
+      if(config==='fixture-key' && holdKey){
+        holdKey=false;lookup.resolve();await releaseKey.promise;
+        return 'fixture-old';
+      }
+      return config;
+    });
+    const {settle}=trackDiscoveryManagers(registry);
+    const f5=()=>registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    measuring=true;
+    const old=parent.command('omniroute-refresh');
+    let firstPicker:Promise<void>|undefined,takeover:Promise<unknown>|undefined;
+    try{
+      await waitForDiscovery(lookup.promise,old);
+      firstPicker=f5();
+      await waitForDiscovery(get.promise,firstPicker);
+      releaseKey.resolve();
+      await old;
+      // Let the superseded host callback reach the held picker's rows.
+      await new Promise<void>(resolve=>setImmediate(resolve));
+      takeover=winner==='second F5'?f5():parent.command('omniroute-refresh');
+      await takeover;
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(65536);
+    }finally{
+      releaseKey.resolve();releaseGet.resolve();
+      await settle(old,firstPicker,takeover);
+    }
+    expect(calls).toEqual(['Bearer fixture-key','Bearer fixture-key']);
+    expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(65536));
+  });
+},10000);
+}
+
+for(const action of ['no-log off','no-log on','private on'] as const){
+test(`[REV-10] a late manager preserves the latest catalog after ${action} during independent confirmation`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const lookup=Promise.withResolvers<void>(),releaseLookup=Promise.withResolvers<void>();
+    const confirming=Promise.withResolvers<void>(),releaseConfirmation=Promise.withResolvers<void>();
+    let measuring=false,gets=0,holdLookup=true,holdConfirmation=false;
+    const parent=await bind('revision-parent',{},async url=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      const context_length=measuring?(++gets===1?32768:65536):8192;
+      return Response.json({data:[{...chatRow,context_length}]});
+    });
+    registry.authStorage.keys.setResolver(async config=>{
+      if(config!=='fixture-key')return config;
+      if(holdLookup){holdLookup=false;lookup.resolve();await releaseLookup.promise;}
+      else if(holdConfirmation){holdConfirmation=false;confirming.resolve();await releaseConfirmation.promise;}
+      return config;
+    });
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    measuring=true;
+    const late=parent.periodic();
+    try{
+      await waitForDiscovery(lookup.promise,late);
+      const manager=managers[0];
+      if(!manager)throw new Error('Periodic refresh did not reach the host manager');
+      await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
+      holdConfirmation=true;
+      releaseLookup.resolve();
+      await waitForDiscovery(confirming.promise,manager);
+      await late;
+      const report=await parent.command('omniroute-controls',action);
+      expect(JSON.parse(report)).toMatchObject({noLog:action!=='no-log off',private:action==='private on'});
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(65536);
+    }finally{
+      releaseLookup.resolve();releaseConfirmation.resolve();
+      await settle(late);
+    }
+    expect(gets).toBe(2);
+    expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(65536));
+  });
+},10000);
+}
+
+for(const [failing,landing] of [[false,undefined],[true,undefined],[false,'retired'],[true,'retired'],[false,'timeout']] as const){
+test(landing?`[REV-10-R2] a ${landing} fallback lands during the newer controls GET (prior GET ${failing?'fails':'succeeds'})`:
+  `[REV-10-R1] an issued ${failing?'failing':'successful'} GET settles while peer controls resolve credentials`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const key=Promise.withResolvers<void>(),permit=Promise.withResolvers<void>();
+    const nextGet=Promise.withResolvers<void>(),nextReply=Promise.withResolvers<void>();
+    const settings={OMNIROUTE_CATALOG_ALERTS:'false'};
+    let measuring=false,holdKey=false,gets=0;
+    const a=await bind('issued-refresh',settings,async(url,init)=>{
+      const path=new URL(String(url)).pathname;
+      if(path==='/v1/models/health')return Response.json({data:[]});
+      if(path!=='/v1/models' || init?.method!=='GET')throw new Error('Unexpected discovery request');
+      const attempt=measuring?++gets:0;
+      if(attempt===1){
+        entered.resolve();await release.promise;
+        if(failing)throw new Error('Fixture obsolete GET failed');
+      }
+      if(attempt===2 && landing){nextGet.resolve();await nextReply.promise;}
+      return Response.json({data:[{...chatRow,context_length:attempt===1?16384:attempt?32768:8192}]});
+    },'main',undefined,{ui:true});
+    const b=await bind('pending-controls',settings,undefined,'main',undefined,{ui:true,reuseSource:true});
+    registry.authStorage.keys.setResolver(async value=>{
+      if(value==='fixture-key' && holdKey){holdKey=false;key.resolve();await permit.promise;}
+      return value;
+    });
+    const read=registry.getProviderDiscoveryState;
+    const before=read.call(registry,'omniroute');
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    let change:Promise<string>|undefined;
+    measuring=true;const old=a.command('omniroute-refresh');
+    const bogusError=/OMP did not accept|refresh failed|discovery failed|catalog freshness: stale/i;
+    try{
+      await waitForDiscovery(entered.promise,old);
+      holdKey=true;change=b.command('omniroute-controls','no-log on');
+      await waitForDiscovery(key.promise,change);
+      release.resolve();await old;
+      expect(gets).toBe(1);
+      if(!failing)expect(await a.command('omniroute-status')).not.toMatch(bogusError);
+      if(landing){
+        // The lifecycle caller can finish before the SDK manager lands its fallback.
+        await managers[0]!;
+        expect(before).toMatchObject({status:'ok',stale:false,source:'provider'});
+        const fallback=read.call(registry,'omniroute');
+        if(!fallback)throw new Error('Missing old manager fallback');
+        expect([fallback.status,fallback.stale,fallback.source,fallback.models]).toEqual(['cached',true,'cache',[chatRow.id]]);
+        expect(typeof fallback.error).toBe('string');
+        // Delay only the observation of the real receipt until the newer GET is on the wire.
+        registry.getProviderDiscoveryState=id=>id==='omniroute'?before:read.call(registry,id);
+        permit.resolve();
+        await waitForDiscovery(nextGet.promise,change);
+        registry.getProviderDiscoveryState=read;
+        if(landing==='timeout'){
+          const expired={...fallback,error:'model discovery timed out after 15000ms'};
+          registry.getProviderDiscoveryState=id=>{
+            const state=read.call(registry,id);
+            return id==='omniroute' && state===fallback?expired:state;
+          };
+        }
+        nextReply.resolve();
+      }
+      permit.resolve();
+      const report=JSON.parse(await change);
+      expect(report).toMatchObject({noLog:true});
+      if(landing==='timeout')expect(report.warning).toMatch(/failed|superseded/i);
+      else expect(report.warning??'').not.toMatch(/failed|superseded/i);
+    }finally{
+      registry.getProviderDiscoveryState=read;
+      release.resolve();permit.resolve();nextReply.resolve();await settle(old,change);
+    }
+    expect(gets).toBe(2);
+    const snapshot=await pickerSnapshot(registry,b);
+    if(landing==='timeout'){
+      expect(snapshot).toMatchObject({picker:8192,raw:8192,mapped:8192,discovery:{stale:true}});
+    }else{
+      expect(snapshot.status).not.toMatch(bogusError);
+      expect(snapshot).toMatchObject(freshSnapshot(32768));
+    }
+  });
+},10000);
+}
+
+for(const winner of ['manual','picker','tick'] as const){
+test(`[REV-06/08] ${winner} replaces an authorized GET after credential rotation without publishing its fallback`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const prior=Array.from({length:420},(_,i)=>({
+      ...chatRow,id:i?`fixture-extra-${i}`:chatRow.id,context_length:8192,
+    }));
+    const calls:string[]=[];
+    let measuring=false,key='fixture-original',aborts=0;
+    const parent=await bind('rotating-get-parent',{},async(url,init)=>{
+      const path=new URL(String(url)).pathname;
+      if(path==='/v1/models/health')return Response.json({data:[]});
+      if(path!=='/v1/models' || init?.method!=='GET')throw new Error('Unexpected discovery request');
+      if(!measuring)return Response.json({data:prior});
+      const bearer=new Headers(init.headers).get('authorization')??'';
+      calls.push(bearer);
+      if(bearer==='Bearer fixture-original'){
+        const abort=()=>{aborts++;};
+        init.signal?.addEventListener('abort',abort,{once:true});
+        try{entered.resolve();await release.promise;}
+        finally{init.signal?.removeEventListener('abort',abort);}
+        return Response.json({data:[{...chatRow,context_length:16384}]});
+      }
+      if(bearer!=='Bearer fixture-current')return new Response(null,{status:401});
+      return Response.json({data:[{...chatRow,context_length:32768}]});
+    });
+    const child=await bind('rotating-get-child',{},undefined,'sub',undefined,{reuseSource:true});
+    expect(registry.getProviderModels('omniroute')).toHaveLength(420);
+    registry.authStorage.keys.setResolver(async config=>config==='fixture-key'?key:config);
+    const invalidPublications:unknown[]=[];
+    const observe=()=>{
+      const state=registry.getProviderDiscoveryState('omniroute');
+      const window=registry.find('omniroute',chatRow.id)?.contextWindow;
+      const count=registry.getProviderModels('omniroute').length;
+      if(!state || state.stale || state.error || !(window===8192 && count===420 || window===32768 && count===1)){
+        invalidPublications.push({status:state?.status,stale:state?.stale,error:state?.error,window,count});
+      }
+    };
+    // Observe actual publications, even when a later manager would cover up a fallback.
+    const {unsubscribe}=registry.subscribeMirror(({discovery})=>{if(discovery)observe();});
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    measuring=true;
+    const old=parent.command('omniroute-refresh');
+    let takeover:Promise<unknown>|undefined;
+    try{
+      await Promise.race([entered.promise,old.then(()=>{throw new Error('Original GET did not reach the gate');})]);
+      const oldManager=managers[0];
+      if(!oldManager)throw new Error('Original GET did not reach the host manager');
+      void oldManager.then(observe,()=>{});
+      key='fixture-current';
+      takeover=winner==='picker'?registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true}):
+        winner==='tick'?parent.periodic():child.command('omniroute-refresh');
+      await takeover;
+    }finally{
+      release.resolve();
+      try{await settle(old,takeover);}finally{unsubscribe();}
+    }
+    expect(calls).toEqual(['Bearer fixture-original','Bearer fixture-current']);
+    expect(aborts).toBe(1);
+    expect(invalidPublications).toEqual([]);
+    expect(registry.getProviderModels('omniroute').map(row=>row.id)).toEqual([chatRow.id]);
+    const snapshot=await pickerSnapshot(registry,parent);
+    expect(snapshot).toMatchObject(freshSnapshot(32768));
+    expect(snapshot.discovery?.error).toBeUndefined();
+  });
+},10000);
+}
+
+for(const kind of ['manual','periodic'] as const){
+test(`[REV-07] a warm child does not satisfy a pending same-key ${kind} refresh`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    let measuring=false,holdKey=true,gets=0;
+    const parent=await bind('warm-refresh-parent',{},async url=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      if(measuring)gets++;
+      return Response.json({data:[{...chatRow,context_length:measuring?32768:8192}]});
+    });
+    const child=await bind('warm-refresh-child',{},undefined,'sub',undefined,{reuseSource:true,deferStart:true});
+    registry.authStorage.keys.setResolver(async config=>{
+      if(config==='fixture-key' && holdKey){holdKey=false;entered.resolve();await release.promise;}
+      return config;
+    });
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    measuring=true;
+    const pending=kind==='manual'?parent.command('omniroute-refresh'):parent.periodic();
+    let attached:Promise<void>|undefined;
+    try{
+      await waitForDiscovery(entered.promise,pending);
+      const next=managers.length;
+      attached=child.start();
+      await attached;
+      await managers[next];
+      expect(gets).toBe(0);
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(8192);
+    }finally{
+      release.resolve();
+      await settle(pending,attached);
+    }
+    expect(gets).toBe(1);
+    expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(32768));
+  });
+},10000);
+}
+
+for(const [kind,authority,age,secondWarm] of [
+  ['manual','current',undefined],['manual','previous',undefined],
+  ['manual','third',undefined],['manual','unreadable',undefined],
+  ['manual','current',29999],['manual','current',30000],['manual','third',30000],
+  ['periodic','current',29999],['periodic','current',30000],['periodic','third',30000],
+  ['manual','current',30000,true],
+] as const){
+test(age===undefined?`[REV-07] a warm startup leaves a pending changed-key manual refresh subject to ${authority} authority`:
+  `[REV-12] pending ${kind} refresh honors ${authority} authority at ${age}ms${secondWarm?' after a second warm claim':''}`,async()=>{
+  const realNow=Date.now;
+  let now=realNow();
+  const run:Parameters<typeof withNativeRegistry>[0]=async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const proof=secondWarm?{entered:Promise.withResolvers<void>(),release:Promise.withResolvers<void>()}:undefined;
+    const calls:boolean[]=[];
+    let measuring=false,holdKey=true,holdProof=false;
+    let currentKey:string|undefined='fixture-key';
+    const settings:Record<string,string>=age===undefined?{}:{OMNIROUTE_REFRESH_MS:'30000'};
+    const parent=await bind('warm-rotation-parent',settings,async(url,init)=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      const changed=new Headers(init?.headers).get('authorization')==='Bearer fixture-current';
+      if(measuring)calls.push(changed);
+      return Response.json({data:[{...chatRow,context_length:changed?32768:8192}]});
+    });
+    const child=await bind('warm-rotation-child',settings,undefined,'sub',undefined,{reuseSource:true,deferStart:true});
+    const follower=proof?await bind('warm-rotation-follower',settings,undefined,'sub',undefined,{reuseSource:true,deferStart:true}):undefined;
+    registry.authStorage.keys.setResolver(async config=>{
+      if(config!=='fixture-key')return config;
+      if(holdKey){holdKey=false;entered.resolve();await release.promise;return 'fixture-current';}
+      if(holdProof && proof){holdProof=false;proof.entered.resolve();await proof.release.promise;}
+      if(!currentKey)throw new Error('Fixture auth unavailable');
+      return currentKey;
+    });
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    if(age!==undefined)now+=29995;
+    measuring=true;
+    const pending=kind==='manual'?parent.command('omniroute-refresh'):parent.periodic();
+    let attached:Promise<void>|undefined;
+    const startWarm=async(session:BoundSession)=>{
+      const next=managers.length;
+      await session.start();
+      const warmManager=managers[next];
+      if(!warmManager)throw new Error('Warm startup did not reach the host manager');
+      await warmManager;
+      expect(calls).toEqual([]);
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(8192);
+    };
+    try{
+      await waitForDiscovery(entered.promise,pending);
+      attached=startWarm(child);
+      await attached;
+      if(follower && proof){
+        const original=managers[0];
+        if(!original)throw new Error('Pending refresh did not reach the host manager');
+        holdProof=true;release.resolve();
+        await waitForDiscovery(proof.entered.promise,original);
+        attached=startWarm(follower);
+        await attached;
+      }
+      if(age!==undefined)now+=age-29995;
+      currentKey=authority==='current'?'fixture-current':authority==='previous'?'fixture-key':
+        authority==='third'?'fixture-third':undefined;
+    }finally{
+      release.resolve();
+      proof?.release.resolve();
+      await settle(pending,attached);
+    }
+    expect(calls).toEqual(authority==='current'?[true]:[]);
+    if(authority==='current' || authority==='previous'){
+      expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(authority==='current'?32768:8192));
+    }else{
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(8192);
+      expect(registry.getProviderDiscoveryState('omniroute')).toMatchObject({stale:true});
+    }
+  };
+  try{
+    if(age!==undefined)Date.now=()=>now;
+    await withNativeRegistry(run);
+  }finally{Date.now=realNow;}
+},10000);
+}
+
+for(const order of ['older first','newer first'] as const){
+test(`[AUD-007] overlapping refreshes preserve the newer credential (${order})`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=[Promise.withResolvers<void>(),Promise.withResolvers<void>()];
+    const release=[Promise.withResolvers<void>(),Promise.withResolvers<void>()];
+    const calls:string[]=[];
+    let measuring=false,lookup=0,key='fixture-old';
+    const parent=await bind('overlap-auth-parent',{},async(url,init)=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      let context_length=8192;
+      if(measuring){
+        const bearer=new Headers(init?.headers).get('authorization')??'';
+        calls.push(bearer);
+        context_length=bearer==='Bearer fixture-new'?32768:16384;
+      }
+      return Response.json({data:[{...chatRow,context_length}]});
+    });
+    const child=await bind('overlap-auth-child',{},undefined,'sub',undefined,{reuseSource:true});
+    registry.authStorage.keys.setResolver(async config=>{
+      if(config!=='fixture-key')return config;
+      const resolved=key,index=lookup++;
+      if(index<2){entered[index]!.resolve();await release[index]!.promise;}
+      return resolved;
+    });
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    measuring=true;
+    const older=parent.command('omniroute-refresh');
+    let newer:Promise<string>|undefined;
+    try{
+      await waitForDiscovery(entered[0]!.promise,older);
+      key='fixture-new';
+      newer=child.command('omniroute-refresh');
+      await waitForDiscovery(entered[1]!.promise,newer);
+      const first=order==='older first'?0:1;
+      release[first]!.resolve();
+      await Promise.all([first===0?older:newer,managers[first]]);
+    }finally{
+      for(const gate of release)gate.resolve();
+      await settle(older,newer);
+    }
+    expect(calls).toEqual(order==='older first'?['Bearer fixture-old','Bearer fixture-new']:['Bearer fixture-new']);
+    expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(32768));
+  });
+},10000);
+}
+
+test('[AUD-007] an explicit refresh reaches the replacement source while the old source is pending',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    let hold=false,replacementGets=0;
+    const parent=await bind('replace-source-parent',{},async()=>{
+      if(!hold)return nativeCatalog();
+      entered.resolve();await release.promise;
+      return Response.json({data:[{...chatRow,context_length:16384}]});
+    });
+    const oldSource=discoveryCallback(registry);
+    hold=true;
+    const old=parent.command('omniroute-refresh');
+    let replacement:Promise<string>|undefined;
+    try{
+      await waitForDiscovery(entered.promise,old);
+      await bind('replacement-source',{},async()=>{
+        replacementGets++;
+        return Response.json({data:[{...chatRow,context_length:32768}]});
+      },'sub',undefined,{deferStart:true});
+      expect(discoveryCallback(registry)).not.toBe(oldSource);
+      replacement=parent.command('omniroute-refresh');
+    }finally{
+      release.resolve();
+      await Promise.all([old,replacement]);
+    }
+    expect(replacementGets).toBe(1);
+    expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
+  });
+},10000);
+
+for(const [winner,lastGood] of [['picker',false],['periodic',true],['picker',true]] as const){
+test(`[AUD-007] a startup follower shares the ${winner} ${lastGood?'last-good':'fresh'} result`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const lookedUp=Promise.withResolvers<void>();
+    const settings={OMNIROUTE_TIMEOUT_MS:'3000'};
+    let measuring=false,retrying=false,requests=0;
+    const parent=await bind('handoff-parent',settings,async(url)=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      if(!measuring)return Response.json({data:[{...chatRow,context_length:8192}]});
+      const request=++requests;
+      if(request===1){entered.resolve();await release.promise;}
+      const context_length=retrying?65536:winner==='picker' && request===1?16384:32768;
+      return Response.json({data:[{...chatRow,context_length}]},lastGood && !retrying
+        ?{headers:{'X-OmniRoute-Catalog':winner==='picker'?'last-good':'stale'}}:undefined);
+    });
+    const child=await bind('handoff-child',settings,undefined,'sub',undefined,{reuseSource:true,deferStart:true});
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    let observed:ReturnType<ModelRegistry['getProviderDiscoveryState']>|undefined;
+    measuring=true;
+    const automatic=parent.periodic();
+    let follower:Promise<void>|undefined;
+    try{
+      await waitForDiscovery(entered.promise,automatic);
+      const next=managers.length;
+      registry.authStorage.keys.setResolver(async config=>{
+        if(config==='fixture-key')lookedUp.resolve();
+        return config;
+      });
+      follower=child.start();
+      await waitForDiscovery(lookedUp.promise,follower);
+      let followerSettled=false;
+      const joined=managers[next];
+      expect(joined).toBeDefined();
+      void joined!.then(()=>{
+        followerSettled=true;
+        observed=registry.getProviderDiscoveryState('omniroute');
+      },()=>{followerSettled=true;});
+      // Drain the resolver continuations; the actual follower manager must
+      // still be waiting, with no GET of its own before the held GET settles.
+      await new Promise<void>(resolve=>setImmediate(resolve));
+      expect(followerSettled).toBe(false);
+      expect(requests).toBe(1);
+      if(winner==='picker')await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    }finally{
+      release.resolve();
+      await settle(automatic,follower);
+    }
+    const joinedGets=winner==='picker'?2:1;
+    expect(requests).toBe(joinedGets);
+    expect(observed).toMatchObject({status:'ok',stale:false});
+    expect(await pickerSnapshot(registry,parent)).toMatchObject(settledCatalogSnapshot(32768,lastGood));
+    if(lastGood){
+      retrying=true;
+      const retry=await bind('handoff-after-fallback',settings,undefined,'sub',undefined,{reuseSource:true,deferStart:true});
+      await trackDiscoveryManagers(registry).settle(retry.start());
+      expect(requests).toBe(joinedGets+1);
+      expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(65536));
+    }
+  });
+},10000);
+}
+
+test('[AUD-007] a surviving child takes over periodic discovery after its parent detaches',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    let requests=0,window=8192;
+    const parent=await bind('timer-parent',{},async()=>{
+      requests++;
+      return Response.json({data:[{...chatRow,context_length:window}]});
+    });
+    const child=await bind('timer-child',{},undefined,'sub',undefined,{reuseSource:true});
+    const source=discoveryCallback(registry);
+    const before=requests;
+    await parent.shutdown();
+    expect([parent.intervalActive,child.intervalActive]).toEqual([false,true]);
+    window=32768;
+    await child.periodic();
+    expect(requests-before).toBe(1);
+    expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
+    expect(discoveryCallback(registry)).toBe(source);
+    await child.shutdown();
+    expect(child.intervalActive).toBe(false);
+  });
+},10000);
+
+for(const scenario of ['no-log off','no-log on','offline host restore','picker then offline','warm child then offline','active child then offline','pending peer GET','selection auth succeeds','selection auth rejects'] as const){
+test(`[REV-11] queued metadata rebind: ${scenario}`,async()=>{
+  await withNativeRegistry(async(registry,bind,root)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const selecting=scenario==='selection auth succeeds'||scenario==='selection auth rejects';
+    const warm=scenario==='warm child then offline',active=scenario==='active child then offline';
+    const offline=warm||active||scenario==='picker then offline'||scenario==='offline host restore';
+    let context_length=8192,gets=0,idle=true;
+    const writes:Model['contextWindow'][]=[];
+    const discover:DiscoveryFetch=async url=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      gets++;
+      const requested=context_length;
+      if((active||scenario==='pending peer GET') && requested===32768){entered.resolve();await release.promise;}
+      return Response.json({data:[{...chatRow,context_length:requested}]});
+    };
+    const a=await bind('controls-peer',{},discover,'main',undefined,{ui:true});
+    const manager=SessionManager.inMemory(root);
+    let selected:Model|undefined;
+    const b=await bind(manager.getSessionId(),{},discover,'main',{
+      sessionManager:manager,current:()=>selected,
+      setModel:async row=>{
+        writes.push(row.contextWindow);
+        if(selecting && writes.length===1){
+          entered.resolve();await release.promise;
+          if(scenario==='selection auth rejects')return false;
+        }
+        selected=row;return true;
+      },
+    },{reuseSource:true,ui:true,isIdle:()=>idle});
+    selected=registry.find('omniroute',chatRow.id);
+    expect(selected?.contextWindow).toBe(8192);
+    const startup=active?await bind('active-child',{},undefined,'sub',undefined,
+      {reuseSource:true,deferStart:true}):undefined;
+    const before=gets,{managers,settle}=trackDiscoveryManagers(registry);
+    let tick:Promise<unknown>|undefined,change:Promise<unknown>|undefined;
+    let poll:Promise<void>|undefined,follower:Promise<void>|undefined;
+    const realNow=Date.now;let now=realNow();
+    try{
+      if(warm)Date.now=()=>now;
+      // Give the two managers distinct host receipts even in the same real millisecond.
+      else if(active)Date.now=()=>++now;
+      idle=false;
+      context_length=16384;
+      tick=(b.intervalActive?b:a).periodic();
+      await tick;
+      await Promise.all(managers);
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(16384);
+      const first=registry.getProviderDiscoveryState('omniroute');
+      expect(await b.command('omniroute-status')).toMatch(/waiting for the session to become idle/i);
+      if(selecting){
+        idle=true;poll=b.runTimeouts();
+        await waitForDiscovery(entered.promise,poll);
+      }
+      const expectedWindow=warm?16384:32768;
+      context_length=32768;
+      if(startup){
+        change=a.command('omniroute-refresh');
+        await waitForDiscovery(entered.promise,change);
+        const next=managers.length,lookedUp=Promise.withResolvers<void>();
+        registry.authStorage.keys.setResolver(async config=>{
+          if(config==='fixture-key')lookedUp.resolve();
+          return config;
+        });
+        follower=startup.start();
+        await waitForDiscovery(lookedUp.promise,follower);
+        const joined=managers[next];
+        if(!joined)throw new Error('Startup did not reach the host manager');
+        expect(await Promise.race([joined.then(()=>true),
+          new Promise<false>(resolve=>setImmediate(()=>resolve(false)))])).toBe(false);
+        expect(gets-before).toBe(2);
+        release.resolve();
+      }else if(warm){
+        now+=100;
+        change=bind('warm-child',{},undefined,'sub',undefined,{reuseSource:true});
+      }else if(scenario==='picker then offline')change=registry.refreshDiscoverableProviders(['omniroute'],'online');
+      else change=a.command('omniroute-controls',scenario==='no-log off'?'no-log off':'no-log on');
+      if(scenario==='pending peer GET'){
+        await waitForDiscovery(entered.promise,change);
+        idle=true;poll=b.runTimeouts();
+        await new Promise<void>(resolve=>setImmediate(resolve));
+        expect(writes).toEqual([]);
+        release.resolve();
+      }
+      await change;
+      await follower;
+      await Promise.all(managers);
+      expect(await pickerSnapshot(registry,a)).toMatchObject(freshSnapshot(expectedWindow));
+      if(offline){
+        const fetchedAt=registry.getProviderDiscoveryState('omniroute')?.fetchedAt;
+        expect(fetchedAt).toEqual(expect.any(Number));
+        if(warm){expect(first?.fetchedAt).toEqual(expect.any(Number));expect(fetchedAt).not.toBe(first?.fetchedAt);}
+        await registry.refreshDiscoverableProviders(['omniroute'],'offline');
+        expect(registry.getProviderDiscoveryState('omniroute')).toMatchObject({source:'cache',status:'cached',stale:false,fetchedAt});
+        expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(expectedWindow);
+        expect(writes).toEqual([]);
+        expect(b.selected?.contextWindow).toBe(8192);
+      }
+      release.resolve();
+      await poll;
+      idle=true;
+      await b.runTimeouts();
+      if(scenario==='selection auth rejects'){
+        expect(writes).toEqual([16384]);
+        expect(b.selected?.contextWindow).toBe(8192);
+      }else{
+        expect(writes).toEqual(selecting?[16384,32768]:[expectedWindow]);
+        expect(b.selected).toEqual(registry.find('omniroute',chatRow.id));
+      }
+      expect(gets-before).toBe(warm?1:2);
+      expect(await b.command('omniroute-status')).not.toMatch(/waiting for the session to become idle/i);
+    }finally{
+      release.resolve();
+      try{await settle(tick,change,follower,poll);}finally{if(warm||active)Date.now=realNow;}
+    }
+  });
+},10000);
+}
+
+for(const action of ['sticky off','sticky on'] as const){
+test(`[REV-13] each live UI receives one accurate controls report when the peer runs ${action}`,async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    let measuring=false,gets=0;
+    const settings={OMNIROUTE_CATALOG_ALERTS:'false'};
+    const a=await bind('first-controls-ui',settings,async url=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      if(measuring && ++gets===1){entered.resolve();await release.promise;}
+      return Response.json({data:[{...chatRow,context_length:measuring?32768:8192}]});
+    },'main',undefined,{ui:true});
+    const b=await bind('second-controls-ui',settings,undefined,'main',undefined,{reuseSource:true,ui:true});
+    const beforeA=a.notifications,beforeB=b.notifications,{settle}=trackDiscoveryManagers(registry);
+    measuring=true;
+    const first=a.command('omniroute-controls','no-log on');
+    let peer:Promise<string>|undefined;
+    try{
+      await waitForDiscovery(entered.promise,first);
+      peer=b.command('omniroute-controls',action);
+      await peer;
+    }finally{
+      release.resolve();
+      await settle(first,peer);
+    }
+    const changed=action==='sticky on',expected={noLog:true,stickySessions:changed};
+    expect([a.notifications-beforeA,b.notifications-beforeB]).toEqual([1,1]);
+    const own=JSON.parse(await first);
+    expect(own).toMatchObject(expected);
+    if(changed)expect(own.warning).toMatch(/superseded/i);
+    expect(JSON.parse((await peer)??'')).toMatchObject(expected);
+    expect(gets).toBe(2);
+    expect(await pickerSnapshot(registry,a)).toMatchObject(freshSnapshot(32768));
+  });
+},10000);
+}
+
+for(const phase of ['GET','credentials'] as const){
+test(`[REV-08] a shared tick updates both bindings with one catalog GET while manual ${phase} is pending`,async()=>{
+  await withNativeRegistry(async(registry,bind,root)=>{
+    const get=Promise.withResolvers<void>(),releaseGet=Promise.withResolvers<void>();
+    const lookup=Promise.withResolvers<void>(),releaseKey=Promise.withResolvers<void>();
+    const tickLookup=Promise.withResolvers<void>();
+    let measuring=false,gets=0,aborts=0,keyReads=0;
+    const discover:DiscoveryFetch=async(url,init)=>{
+      if(new URL(String(url)).pathname==='/v1/models/health')return Response.json({data:[]});
+      if(!measuring)return Response.json({data:[{...chatRow,context_length:8192}]});
+      if(++gets===1){
+        const signal=init?.signal,abort=()=>{aborts++;};
+        signal?.addEventListener('abort',abort,{once:true});
+        try{get.resolve();await releaseGet.promise;}
+        finally{signal?.removeEventListener('abort',abort);}
+      }
+      return Response.json({data:[{...chatRow,context_length:32768}]});
+    };
+    const parentManager=SessionManager.inMemory(root),writes:Model['contextWindow'][]=[];
+    let selected:Model|undefined;
+    const parent=await bind(parentManager.getSessionId(),{},discover,'main',{
+      sessionManager:parentManager,current:()=>selected,
+      setModel:async next=>{writes.push(next.contextWindow);selected=next;return true;},
+    },{ui:true});
+    const source=discoveryCallback(registry);
+    expect(source).toBeDefined();
+    const initial=selected=registry.find('omniroute',chatRow.id);
+    expect(initial?.contextWindow).toBe(8192);
+    const childManager=SessionManager.inMemory(root);
+    childManager.appendModelChange(`omniroute/${chatRow.id}`,'subagent:0-Explore');
+    let childSelection=initial;
+    const child=await bind(childManager.getSessionId(),{},undefined,'sub',{
+      sessionManager:childManager,current:()=>childSelection,
+      setModel:async next=>{childSelection=next;return true;},
+    },{reuseSource:true,ui:true});
+    registry.authStorage.keys.setResolver(async config=>{
+      if(config!=='fixture-key')return config;
+      const read=++keyReads;
+      if(read===1 && phase==='credentials'){lookup.resolve();await releaseKey.promise;}
+      if(read===2)tickLookup.resolve();
+      return config;
+    });
+    const {managers,settle}=trackDiscoveryManagers(registry);
+    measuring=true;
+    const manual=parent.command('omniroute-refresh');
+    let tick:Promise<unknown>|undefined;
+    try{
+      await waitForDiscovery(phase==='GET'?get.promise:lookup.promise,manual);
+      const next=managers.length;
+      tick=parent.periodic();
+      await waitForDiscovery(tickLookup.promise,tick);
+      if(phase==='credentials'){
+        await waitForDiscovery(get.promise,tick);
+        releaseGet.resolve();
+        const manager=managers[next];
+        if(!manager)throw new Error('Shared tick did not reach the host manager');
+        await waitForDiscovery(manager,manual);
+      }else{
+        // Drain the tick's post-credential continuation with the manual GET held.
+        await new Promise<void>(resolve=>setImmediate(resolve));
+      }
+    }finally{
+      releaseGet.resolve();releaseKey.resolve();
+      await settle(manual,tick);
+    }
+    expect(await manual).toMatch(phase==='GET'?/catalog freshness: unconfirmed/i:/refresh was superseded/i);
+    expect(gets).toBe(1);
+    expect(aborts).toBe(0);
+    expect(writes).toEqual([32768]);
+    expect(parent.selected?.contextWindow).toBe(32768);
+    expect(await pickerSnapshot(registry,parent)).toMatchObject(freshSnapshot(32768));
+    expect(child.selected).toBe(initial);
+    expect(await child.command('omniroute-status')).toMatch(/deferred to preserve the current role/i);
+    expect(discoveryCallback(registry)).toBe(source);
+
+    // A real registration drain still replaces the callback and permits fresh discovery.
+    await bind(undefined,{},discover,'sub');
+    await registry.refreshRuntimeProviders('offline');
+    const replacement=discoveryCallback(registry);
+    expect(replacement).toBeDefined();
+    expect(replacement).not.toBe(source);
+    await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
+    expect(gets).toBe(2);
+  });
+},10000);
+}
+
+test('[AUD-007] one unchanged discovery source serves a parent and eight children',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const realNow=Date.now;
+    let now=realNow(),key='fixture-authority-a',contextWindow=8192,stale=false;
+    let aborts=0;
+    const authority:string[]=[];
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    let hold=true;
+    const discover:DiscoveryFetch=async(url,init)=>{
+      if(init?.method!=='GET' || new URL(String(url)).pathname!=='/v1/models')throw new Error('Unexpected fixture request');
+      authority.push(new Headers(init.headers).get('authorization')??'');
+      const signal=init.signal,abort=()=>{aborts++;};
+      signal?.addEventListener('abort',abort,{once:true});
+      try{
+        if(hold){entered.resolve();await release.promise;}
+        return Response.json({data:[{...chatRow,context_length:contextWindow}]},{headers:{'X-OmniRoute-Catalog':stale?'stale':'fresh'}});
+      }finally{signal?.removeEventListener('abort',abort);}
+    };
+    const settings={OMNIROUTE_REFRESH_MS:'30000',OMNIROUTE_TIMEOUT_MS:'3000'};
+    const prepare=(id:string,kind:'main'|'sub',reuseSource=false,fetcher:DiscoveryFetch=discover)=>
+      bind(id,settings,fetcher,kind,undefined,{reuseSource,deferStart:true});
+    const bindings:BoundSession[]=[];
+    const pending:Promise<unknown>[]=[];
+    const start=(session:BoundSession)=>{const work=session.start();pending.push(work);return work;};
+    const timers=()=>bindings.filter(session=>session.intervalActive).length;
+    Date.now=()=>now;
+    try{
+      const parent=await prepare('discovery-parent','main');bindings.push(parent);
+      registry.authStorage.keys.setResolver(async config=>config==='fixture-key'?key:config);
+      // Request/session auth is deliberately stable; the OMP discovery callback sees the rotating key.
+      registry.getApiKeyForProvider=async()=> 'fixture-request-key';
+      const callback=discoveryCallback(registry);
+      const children:BoundSession[]=[];
+      for(let i=0;i<8;i++)children.push(await prepare(`discovery-child-${i}`,'sub',true));
+      bindings.push(...children);
+
+      const cold=start(parent);
+      await waitForDiscovery(entered.promise,cold);
+      expect(authority).toEqual(['Bearer fixture-authority-a']);
+      const overlap=children.slice(0,4).map(start);
+      await new Promise<void>(resolve=>setImmediate(resolve));
+      hold=false;release.resolve();
+      await Promise.all([cold,...overlap]);
+      expect(authority).toHaveLength(1);
+      for(const child of children.slice(4,7))await start(child);
+      expect(authority).toHaveLength(1);
+
+      key='fixture-authority-b';contextWindow=16384;
+      await start(children[7]!);
+      expect(authority.slice(1)).toEqual(['Bearer fixture-authority-b']);
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(16384);
+      expect(callback).toBeDefined();
+      expect(discoveryCallback(registry)).toBe(callback);
+      expect(timers()).toBe(1);
+
+      now+=30_001;stale=true;
+      await Promise.all(bindings.map(session=>session.periodic()));
+      expect(authority.slice(2)).toEqual(['Bearer fixture-authority-b']);
+      expect(await parent.command('omniroute-status')).toContain('Catalog freshness: last-good');
+
+      stale=false;contextWindow=32768;
+      await parent.command('omniroute-refresh');
+      expect(authority.slice(3)).toEqual(['Bearer fixture-authority-b']);
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(32768);
+      await children[7]!.shutdown();
+      // A drain is a different authority even when it uses the same path, URL and key.
+      const replacement=await prepare('discovery-child-7','sub',false,(url,init)=>discover(url,init));bindings.push(replacement);
+      expect(discoveryCallback(registry)).not.toBe(callback);
+      contextWindow=65536;
+      await start(replacement);
+      expect(authority.slice(4)).toEqual(['Bearer fixture-authority-b']);
+      expect(registry.find('omniroute',chatRow.id)?.contextWindow).toBe(65536);
+
+      for(const session of bindings)await session.shutdown();
+      expect(timers()).toBe(0);
+      expect(aborts).toBe(0);
+    }finally{
+      hold=false;release.resolve();Date.now=realNow;
+      await Promise.allSettled(pending);
+    }
   });
 },10000);
 
