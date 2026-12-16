@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.0.0...v3.1.0) (2026-12-16)
+
+
+### Features
+
+* support OMP 19.7.0 and add OmniRoute diagnostics and image editing ([#24](https://github.com/Actu4l-Human/omp-omniroute/issues/24)) ([9ec08b1](https://github.com/Actu4l-Human/omp-omniroute/commit/9ec08b1697f03c8bd1e839de75b51330c458b026))
+
 ## [3.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v2.0.0...v3.0.0) (2026-12-14)
 
 
