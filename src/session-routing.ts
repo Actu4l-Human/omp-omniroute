@@ -8,7 +8,7 @@ import {providerDisabled,RegistryGuard} from './registry-guard.ts';
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
 export type ImageHook=NonNullable<ProviderConfig['generateImage']>;
 export type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
-export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'promptCacheKey'|'providerSessionState'|'stallSignal'|'initiatorOverride'>;
+export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'promptCacheKey'|'providerSessionState'|'parentProviderSessionState'|'stallSignal'|'initiatorOverride'>;
 type StateMap=NonNullable<StreamOptions['providerSessionState']>;
 export interface Session {
   id:string;
@@ -206,10 +206,34 @@ function refuse():never {
   throw new Error('OmniRoute cannot safely identify the request session; refusing dispatch.');
 }
 
+// OMP >=19.6.1 gives detached auto-learn its own UUID and state map, plus
+// the primary's live map for read-only effort controls. Affinity and the
+// UUID alone cannot prove ownership on earlier hosts.
+function routeDetached(model:Model,id:string|undefined,parent:string|undefined,map:StateMap|undefined,parentMap:StateMap):Session {
+  if(!id || !uuidV7.test(id) || !parent || id===parent || !map || mapOwners.has(map))return refuse();
+  const source=mapOwners.get(parentMap)?.deref();
+  const binding=source?.wireState;
+  if(!source?.child || source.agent!=='main' || source.wireId!==parent || !binding ||
+    binding.map!==parentMap || parentMap.get(binding.key)!==binding)return refuse();
+  let proven=false;
+  for(const routes of activeRoutes()) {
+    for(const session of routes.sessions) {
+      if(matches(session,id))return refuse();
+      if(!matches(session,parent))continue;
+      if(proven || session!==source || !routes.owns(model))return refuse();
+      proven=true;
+    }
+  }
+  // Leave both provider state and credentials with OMP; only the inspection
+  // binding changes. A capture never becomes a primary or claims its map.
+  return proven?source.child(id):refuse();
+}
+
 // A string denotes a worker-only child: its inspection lives for one request.
 export function routeSession(model:Model,options:RouteOptions|undefined,owner:SessionRoutes):Session|string {
   const id=options?.sessionId,parent=options?.parentSessionId;
-  const map=options?.providerSessionState;
+  const map=options?.providerSessionState,parentMap=options?.parentProviderSessionState;
+  if(parentMap!==undefined)return routeDetached(model,id,parent,map,parentMap);
   // Only OMP's main loop adds RequestTrace's stall signal. Advisors share
   // the provider map and judges can carry the same ID and metadata.
   const loop=!!(map && !parent && options?.stallSignal);
@@ -244,6 +268,10 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   }
   const direct=primary?candidates.filter(session=>matches(session,primary)):[];
   if(identified && !direct.length)return refuse(); // Registry and session disagree.
+  // On old hosts the capture's only clue was a different cache key. An
+  // untraced detached UUID must not borrow an attached session through it.
+  if(map && !mapped && !loop && !direct.length && id && uuidV7.test(id) &&
+    (parent || options?.promptCacheKey && options.promptCacheKey!==id))return refuse();
   // /tan inherits the parent's cache affinity, but uses a new provider map
   // without a Task session_start. Never adopt that map or the current hook's owner.
   if(map && tan && !direct.length) {
@@ -264,15 +292,15 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
     return source.child(tan[0]);
   }
   let targets=direct;
-  if(!targets.length && parent)targets=candidates.filter(session=>matches(session,parent));
-  // A mapless handoff after /fresh can use the host's temporary compaction
-  // evidence. It must never establish a credential pin or displace a map.
-  if(!targets.length && marker>=0) {
-    if(!map && !parent && options?.initiatorOverride==='agent' && /:side:\d+$/.test(id!)) {
-      targets=candidates.filter(session=>session.compactingId===primary);
-    }
-    if(!targets.length)targets=candidates;
+  if(!map && !parent && marker>=0 && options?.initiatorOverride==='agent' && /:side:\d+$/.test(id!)) {
+    // Legacy handoff has no map. A reset transcript's old ID isn't evidence
+    // of its current wire ID; use the active compaction, not a fallback owner.
+    targets=candidates.filter(session=>session.wireId===primary || !session.wireId &&
+      (session.compactingId===primary || !session.stateful && !session.compactingId && session.id===primary));
+    if(!targets.length)return refuse();
   }
+  if(!targets.length && parent)targets=candidates.filter(session=>matches(session,parent));
+  if(!targets.length && marker>=0)targets=candidates;
   if(!targets.length) {
     if(parent)return refuse();
     targets=candidates;
@@ -283,7 +311,8 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   if(targets.length!==1)return refuse();
   const target=targets[0];
   if(map && target.stateful && !mapped)return refuse();
-  if(marker>=0 && target.wireId && target.wireId!==primary)return refuse();
+  if(marker>=0 && (target.wireId && target.wireId!==primary ||
+    !target.wireId && target.stateful && target.id===primary))return refuse();
   if(id && loop && map && target.foreground && !target.wireId) {
     const selected=target.selected?.();
     if(!selected || selected.provider===PROVIDER && selected.id===model.id)trackPrimary(target,id,map);
