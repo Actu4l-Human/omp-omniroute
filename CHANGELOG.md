@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.1.1...v3.2.0) (2026-12-16)
+
+
+### Features
+
+* **usage:** add an interactive OmniRoute dashboard and compact native summaries ([#28](https://github.com/Actu4l-Human/omp-omniroute/issues/28)) ([04a3beb](https://github.com/Actu4l-Human/omp-omniroute/commit/04a3bebfafae02a625eef7fbed79cae8d406f502))
+
 ## [3.1.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.1.0...v3.1.1) (2026-12-16)
 
 
