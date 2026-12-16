@@ -201,7 +201,7 @@ test('discarded attempts accumulate across response resets and bucket unknown re
   o.response({status:200,headers:{}});
   o.discarded({usage:{totalTokens:7}},'provider-error');
   o.response({status:200,headers:{}});
-  assert.deepEqual(o.finish({stopReason:'stop'},10).discardedAttempts,{count:2,reasons:{'empty-completion':1,'provider-error':1},tokens:12,reportedUsd:0.001});
+  assert.deepEqual(o.finish({stopReason:'stop'},10).discardedAttempts,{count:2,reasons:{'empty-completion':1,'provider-error':1},tokens:12,reportedUsd:0.001,unpriced:1});
   const p=createRequestObserver('m','unknown',0);p.discarded({},'something-new');
   assert.deepEqual(p.finish({},10).discardedAttempts,{count:1,reasons:{other:1},tokens:0});
   assert.equal(createRequestObserver('m','unknown',0).finish({},10).discardedAttempts,undefined);
@@ -436,4 +436,81 @@ test('hostile tier and cost values neither replace valid observations nor retain
   const r=h.finish({stopReason:'stop'},10);
   assert.equal(r.requestedTier,'other');assert.equal(r.servedTier,'unknown');
   assert.ok(!JSON.stringify(r).includes('PRIVATE')&&!JSON.stringify(r).includes('sk-'));
+});
+
+test('request reasoning uses only known scalar selections from the dispatched payload',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  for(const [payload,expected] of [
+    [{reasoning_effort:'none'},{effort:'none'}],
+    [{reasoning:{mode:'pro',effort:'xhigh',summary:'PRIVATE'}},{mode:'pro',effort:'xhigh'}],
+    [{thinking:{type:'adaptive',budget_tokens:4000},output_config:{effort:'max'}},{mode:'adaptive',effort:'max'}],
+    [{thinking:{type:'disabled'}},{mode:'disabled'}],
+    [{thinking:{type:'enabled',effort:'low'}},{mode:'enabled',effort:'low'}],
+    [{chat_template_kwargs:{enable_thinking:false}},{mode:'disabled'}],
+    [{enable_thinking:true,chat_template_kwargs:{reasoning_effort:'medium'}},{mode:'enabled',effort:'medium'}],
+    [{reasoning:{enabled:false,effort:'off'}},{mode:'disabled',effort:'off'}],
+  ] as const){
+    o.payload(payload);
+    o.response({status:200,headers:{}});
+    const record=o.finish({},10);
+    assert.deepEqual(record.requestedReasoning,expected);
+    assert.doesNotMatch(JSON.stringify(record),/PRIVATE|budget_tokens|servedReasoning/);
+  }
+  o.prepare({reasoning_effort:'low'});
+  o.payload(undefined,'{"reasoning":{"effort":"PRIVATE","mode":["pro"]},"thinking":{"type":{"text":"PRIVATE"}},"messages":[{"reasoning_effort":"high"}]}');
+  o.sse('{"response":{"reasoning":{"effort":"medium"}},"reasoning_effort":"high"}');
+  const hostile=o.finish({reasoning:'max'},10);
+  assert.equal(hostile.requestedReasoning,undefined);
+  assert.equal(hostile.preparedReasoning,undefined);
+  o.payload(undefined,'{"reasoning_effort":"high"}');
+  assert.deepEqual(o.finish({},10).requestedReasoning,{effort:'high'});
+  o.payload(undefined,'{"messages":[]}');
+  assert.equal(o.finish({},10).requestedReasoning,undefined);
+  o.prepare({reasoning_effort:'low'});
+  o.payload(undefined,JSON.stringify({reasoning_effort:'medium',messages:['p'.repeat(65536)]}));
+  assert.equal(o.finish({},10).requestedReasoning,undefined);
+  assert.deepEqual(o.finish({},10).preparedReasoning,{effort:'low'});
+  o.payload();
+  assert.equal(o.finish({},10).preparedReasoning,undefined);
+  o.payload(undefined,'{"reas\\u006fning_effort":"low"}');
+  assert.deepEqual(o.finish({},10).requestedReasoning,{effort:'low'});
+});
+
+test('latch flips survive a replay without carrying unknown names or host event fields into diagnostics',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({});
+  for(const name of ['strict-tools','cache-control','cache-control-options','image-cap','thinking-prefix-drop','encrypted-reasoning',
+    'native-history','thinking-replay','unsigned-thinking-replay','fast-mode','additional-tools','thinking-prefix-drop',
+    'PRIVATE','__proto__','constructor',['strict-tools']])o.latch({name,api:'PRIVATE',provider:'PRIVATE',modelId:'PRIVATE'});
+  o.failedResponse(400);
+  o.payload({});
+  o.response({status:200,headers:{}});
+  const record=o.finish({stopReason:'stop'},10);
+  assert.deepEqual(record.providerLatches,{'strict-tools':1,'cache-control':1,'cache-control-options':1,'image-cap':1,
+    'thinking-prefix-drop':2,'encrypted-reasoning':1,'native-history':1,'thinking-replay':1,
+    'unsigned-thinking-replay':1,'fast-mode':1,'additional-tools':1});
+  assert.equal(record.failedAttempts,1);
+  assert.doesNotMatch(JSON.stringify(record),/PRIVATE|__proto__|constructor/);
+  assert.equal(createRequestObserver('m','unknown',0).finish({},10).providerLatches,undefined);
+});
+
+test('failed-attempt evidence is not counted again on discard, retry notification or final error',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({});
+  o.failedResponse(429);
+  o.retry({status:429});
+  o.retry({status:429});
+  o.discarded({},'provider-error');
+  o.payload({});
+  o.response({status:200,headers:{}});
+  o.sse('{"type":"response.failed","response":{"error":{"message":"PRIVATE"}}}');
+  o.payload({});
+  o.response({status:200,headers:{}});
+  o.retry({reason:'empty completion'});
+  o.discarded({},'empty-completion');
+  o.payload({});
+  o.failedResponse(400);
+  assert.equal(o.finish({stopReason:'error',errorStatus:400},10).failedAttempts,3);
+  const neverDispatched=createRequestObserver('m','unknown',0);
+  assert.equal(neverDispatched.finish({stopReason:'aborted'},10).failedAttempts,undefined);
 });

@@ -9,6 +9,7 @@ import {journalCompletion} from '@oh-my-pi/pi-coding-agent/session/model-usage-j
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {createSettingsAwareStreamFn} from '@oh-my-pi/pi-coding-agent/session/settings-stream-fn';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {summarizeRequests} from '../src/history.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import type {RequestRecord} from '../src/telemetry.ts';
 
@@ -118,6 +119,69 @@ function completedResponses(usage:Record<string,unknown>){
     frame({type:'response.output_item.done',output_index:0,item:message})+
     frame({type:'response.completed',response:{...response,status:'completed',output:[message],usage}}));
 }
+
+for(const inspectRequests of [true,false]){
+  test(`native strict-tool latch reaches the original callback even when the replay fails (inspection=${inspectRequests})`,async()=>{
+    const providerSessionState:NonNullable<StreamOptions['providerSessionState']>=new Map();
+    const records:RequestRecord[]=[];
+    const latches:{name:string;modelId:string}[]=[];
+    const sent:{strict?:boolean;effort?:string}[]=[];
+    const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests}),
+      onRequest:record=>{records.push(record);}},builtins);
+    const strictModel={...pricedChat,compat:{...pricedChat.compat,supportsStrictMode:true,toolStrictMode:'all_strict'}} as Model;
+    const ctx:Context={...context,tools:[{name:'fixture',description:'Fixture tool',parameters:{type:'object',properties:{name:{type:'string'}},required:['name'],additionalProperties:false}}]};
+    const options:StreamOptions={apiKey:'fixture-key',providerSessionState,signal:AbortSignal.timeout(3500),
+      onProviderLatch:latch=>{latches.push(latch);throw new Error('PRIVATE CALLBACK');},
+      onPayload:payload=>({...payload as object,reasoning_effort:sent.length===0?'low':'none'}),
+      fetch:async(_input,init)=>{
+        const body=JSON.parse(String(init?.body));
+        sent.push({strict:body.tools?.[0]?.function?.strict,effort:body.reasoning_effort});
+        if(sent.length===1)return Response.json({error:{type:'invalid_request_error',message:'strict tools unsupported'}},{status:400});
+        if(sent.length===2)return Response.json({error:{type:'invalid_request_error',message:'PRIVATE UPSTREAM'}},{status:400});
+        return chatReply(pricedChat,'next','ok',{prompt_tokens:4,completion_tokens:1});
+      },
+    };
+    try{
+      const failed=await adapter.native!(strictModel,ctx,options).result();
+      expect(failed.errorStatus).toBe(400);
+      expect(latches).toMatchObject([{name:'strict-tools',modelId:pricedChat.id}]);
+      const success=await adapter.native!(strictModel,ctx,options).result();
+      expect(success.stopReason).toBe('stop');
+      expect(sent).toEqual([{strict:true,effort:'low'},{strict:undefined,effort:'none'},{strict:undefined,effort:'none'}]);
+      expect(latches).toHaveLength(1);
+      if(inspectRequests){
+        expect(records).toHaveLength(2);
+        expect(records[0]).toMatchObject({providerLatches:{'strict-tools':1},requestedReasoning:{effort:'none'},failedAttempts:2});
+        expect(records[1]?.providerLatches).toBeUndefined();
+        expect(records[1]?.failedAttempts).toBeUndefined();
+        expect(JSON.stringify(records)).not.toContain('PRIVATE');
+      }else expect(records).toEqual([]);
+    }finally{
+      for(const state of providerSessionState.values())state.close();
+    }
+  },5000);
+}
+
+test('requested reasoning reflects a Responses effort fallback even when OMP does not reinvoke onPayload',async()=>{
+  const records:RequestRecord[]=[];
+  const sent:string[]=[];
+  let payloadCalls=0;
+  const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
+    onRequest:record=>{records.push(record);}},builtins);
+  const result=await adapter.native!(pricedResponses,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
+    onPayload:payload=>{payloadCalls++;return {...payload as object,reasoning:{effort:'high'}};},
+    fetch:async(_input,init)=>{
+      sent.push(JSON.parse(String(init?.body)).reasoning?.effort);
+      if(sent.length===1)return Response.json({error:{type:'invalid_request_error',param:'reasoning.effort',
+        message:'Unsupported reasoning effort "high", supported values are: "low", "medium"'}},{status:400});
+      return completedResponses({input_tokens:4,output_tokens:1,total_tokens:5});
+    },
+  }).result();
+  expect(result.stopReason).toBe('stop');
+  expect(payloadCalls).toBe(1);
+  expect(sent).toEqual(['high','medium']);
+  expect(records).toMatchObject([{requestedReasoning:{effort:'medium'},failedAttempts:1}]);
+},5000);
 
 test('[R14] inclusive Responses keeps reads, writes and uncached input distinct without changing the native bill',async()=>{
   const {result,record}=await exchange(pricedResponses,true,[completedResponses(inclusiveUsage)]);
@@ -269,7 +333,9 @@ test('[R16] OMP journals both attempts but the live cost gate meters only the re
     const settings=Settings.isolated({'session.maxCost':0.003});
     const gate=new CostGate(settings,ledger.getUsageStatistics().cost,()=>{});
     let currentGate=gate;
-    const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:false})},builtins);
+    const records:RequestRecord[]=[];
+    const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
+      onRequest:record=>{records.push(record);}},builtins);
     const replies=[emptyCredits(),replacement()];
     const stream=createSettingsAwareStreamFn(settings,(target,ctx,options)=>adapter.native!(target,ctx,{
       ...options,apiKey:'fixture-key',
@@ -299,6 +365,10 @@ test('[R16] OMP journals both attempts but the live cost gate meters only the re
     expect(currentGate.spent).toBe(0);
     expect(gate.spent).toBe(0.001);
     expect(gate.check()).toBeUndefined();
+    const summary=summarizeRequests(records);
+    expect(summary.delivered.reported).toEqual({count:1,usd:0.001});
+    expect(summary.discarded).toEqual({count:1,reasons:{'empty-completion':1},tokens:0,reportedCount:1,reportedUsd:0.004,unpriced:0});
+    expect(summary.failedAttempts).toBe(0);
     currentGate=new CostGate(settings,recorded,()=>{});
     expect(currentGate.check()?.cap).toBe(0.003);
     await expect(Promise.resolve(send(credits,context))).rejects.toBeInstanceOf(CostCapError);
@@ -436,6 +506,7 @@ for(const inspect of [true,false]){
     if(inspect){
       expect(record.cost).toEqual({source:'reported',usd:0.004});
       expect(record.discardedAttempts).toBeUndefined();
+      expect(record.failedAttempts).toBeUndefined();
     }
   },5000);
 }
