@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.2.0...v3.3.0) (2026-12-17)
+
+
+### Features
+
+* **omniroute:** add native sign-in, agent tools and session recovery ([#30](https://github.com/Actu4l-Human/omp-omniroute/issues/30)) ([7ed882a](https://github.com/Actu4l-Human/omp-omniroute/commit/7ed882a8d7599e5cc3e12b78daa9cfbe5595bead))
+
 ## [3.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.1.1...v3.2.0) (2026-12-16)
 
 
