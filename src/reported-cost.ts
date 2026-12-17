@@ -1,35 +1,50 @@
-import {createAssistantMessageEventStream,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch} from '@oh-my-pi/pi-ai';
+import {createAssistantMessageEventStream,resolveCacheRetention,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch} from '@oh-my-pi/pi-ai';
+import {guardRemoteCompactionReplay} from './compaction.ts';
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
-import {buildRequestHeaders,createRequestObserver,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
+import {buildRequestHeaders,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
-export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;}
+export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;compression?:'off'|'default';}
 export interface AdapterDependencies {
   getSettings():AdapterSettings;
   getPricingStatus?(modelId:string):string|undefined;
   getSessionId?():string|undefined;
+  ownerTag?:string;
   getInheritedPromptCacheKey?():string|undefined;
   getSecrets?():string[];
+  /** Wrap the final authenticated chat fetch, inside both native and scoped dispatch. */
+  wrapFetch?:(fetchImpl:FetchImpl,modelId:string,sessionId:string|undefined)=>FetchImpl;
   /** Session IDs route the observation locally; they are not part of the record. */
   onRequest?(record:RequestRecord,sessionId?:string,parentSessionId?:string):void;
+  /** Per-dispatch accounting sink. The wire authority never enters a request record. */
+  accounting?(model:Model,options:Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'|'parentProviderSessionState'|'stallSignal'>,
+    retention:StreamOptions['cacheRetention']):(record:RequestRecord,key?:string,wire?:string)=>void;
 }
 type NativeChatStreams=Pick<typeof builtins,'streamOpenAICompletions'|'streamOpenAIResponses'|'streamAnthropic'>;
 type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
 const STEP_SUMMARY_SUFFIX='-step-summary';
+type ChatFetchObserver={
+  dispatch(input:Parameters<FetchImpl>[0],init?:RequestInit):void;
+  response(response:Response,input:Parameters<FetchImpl>[0],init?:RequestInit):void;
+};
 /** Refuse to follow redirects on chat requests: the API key must only reach the configured gateway origin. */
-export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch):FetchImpl {
+export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe?:ChatFetchObserver):FetchImpl {
   const guarded:FetchImpl=async(input,init)=>{
-    const post=attempts&&(init?.method??(input instanceof Request?input.method:'GET')).toUpperCase()==='POST'?attempts:undefined;
-    post?.begin(typeof init?.body==='string'?init.body:undefined);
+    const post=(attempts||observe)&&(init?.method??(input instanceof Request?input.method:'GET')).toUpperCase()==='POST';
+    if(post){
+      attempts?.begin(typeof init?.body==='string'?init.body:undefined);
+      observe?.dispatch(input,init);
+    }
     let response:Response;
     try{response=await base(input,{...init,redirect:'manual'});}
-    catch(error){post?.failedTransport();throw error;}
-    if(post&&!response.ok)post.failedResponse(response.status);
+    catch(error){if(post)attempts?.failedTransport();throw error;}
+    if(post&&!response.ok)attempts?.failedResponse(response.status);
     if((response.status>=300&&response.status<400)||response.type==='opaqueredirect'){
       void response.body?.cancel().catch(()=>{});
-      throw new Error('OmniRoute chat request was redirected; refusing to follow redirects');
+      throw new Error('omniroute chat request was redirected; refusing to follow redirects');
     }
+    if(post)observe?.response(response,input,init);
     return response;
   };
   if(base.preconnect)guarded.preconnect=base.preconnect;
@@ -78,10 +93,10 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
   // re-enters the host dispatcher to translate its simple options.
   const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream):AssistantMessageEventStream=>{
     const settings=deps.getSettings();
-    if(!usesChatAdapter(settings))return delegate({...options,fetch:rejectRedirects(options.fetch??fetch)});
-    const sessionId=options.sessionId??deps.getSessionId?.();
+    const controls=usesChatAdapter(settings);
+    const sessionId=options.sessionId??(controls||deps.wrapFetch?deps.getSessionId?.():undefined);
     const parentSessionId=options.parentSessionId;
-    const headers=buildRequestHeaders(settings,sessionId,options.headers);
+    const headers=controls?buildRequestHeaders(settings,sessionId,options.headers,settings.compression):options.headers;
     const nativeOptions={...options,headers};
     const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;
     const suffix=sessionId?.search(/:(?:side|tan):\d+$/)??-1;
@@ -106,37 +121,87 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         if(owner)nativeOptions.metadata={...options.metadata,user_id:JSON.stringify({session_id:sessionTag(owner)})};
       }
     }
-    if(!settings.reportedCost&&!settings.inspectRequests) return delegate({...nativeOptions,fetch:rejectRedirects(options.fetch??fetch)});
+    const observe=settings.reportedCost||settings.inspectRequests;
     // Positive cache reads let Chat finish before its trailing charge frame.
     // Complete OMP's bounded drain before a discard can advance this observer.
-    if(model.api==='openai-completions')nativeOptions.waitForTerminalDrain=true;
+    if(observe&&model.api==='openai-completions')nativeOptions.waitForTerminalDrain=true;
     const output=createAssistantMessageEventStream();
-    const secrets:string[]=[];
-    if(settings.inspectRequests){
-      secrets.push(...(deps.getSecrets?.()??[]));
-      if(typeof options.apiKey==='string')secrets.push(options.apiKey);
-      if(sessionId)secrets.push(sessionId);
-      if(sideOwner)secrets.push(sideOwner);
-      if(summaryOwner)secrets.push(summaryOwner);
-      if(parentSessionId)secrets.push(parentSessionId);
-      if(inheritedKey)secrets.push(inheritedKey);
-    }
+    let secrets:string[]|undefined;
+    const getSecrets=()=>secrets??=[...(deps.getSecrets?.()??[]),
+      ...[options.apiKey,sessionId,sideOwner,summaryOwner,parentSessionId,inheritedKey].filter((key):key is string=>typeof key==='string'&&key.length>0)];
     const pricing=settings.inspectRequests?deps.getPricingStatus?.(model.id)??snapshotPricing(model):undefined;
-    const observer=createRequestObserver(model.id,pricing,Date.now(),secrets,settings.inspectRequests);
-    const attempts=attemptAccounting(model,observer,settings.reportedCost,options.onDiscardedAttempt);
+    const observer=observe?createRequestObserver(model.id,pricing,Date.now(),settings.inspectRequests?getSecrets():[],settings.inspectRequests,model.contextWindow??undefined):undefined;
+    const attempts=observer&&attemptAccounting(model,observer,settings.reportedCost,options.onDiscardedAttempt);
+    let upstreamModel:string|undefined,upstreamProvider:string|undefined;
+    const account=settings.inspectRequests?deps.accounting?.(model,options,
+      model.promptCache?resolveCacheRetention(options.cacheRetention,'short'):undefined):undefined;
+    let authority:string|undefined,mixedAuthority=false;
+    const origin=URL.parse(model.baseUrl)?.origin;
+    function noteAuth(headers:Headers):void {
+      const bearer=headers.get('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1];
+      const apiKey=headers.get('x-api-key');
+      const leaseOwner=headers.get('x-omniroute-lease-owner');
+      const known=getSecrets();
+      if(bearer&&!known.includes(bearer))known.push(bearer);
+      if(apiKey&&!known.includes(apiKey))known.push(apiKey);
+      if(leaseOwner&&!known.includes(leaseOwner))known.push(leaseOwner);
+    }
+    const guarded=rejectRedirects(options.fetch??fetch,attempts,{
+      dispatch(input,init){
+        upstreamModel=upstreamProvider=undefined;
+        if(settings.inspectRequests){
+          const actual=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
+          noteAuth(actual);
+          if(account){
+            const url=input instanceof Request?input.url:input;
+            const bearer=actual.get('authorization')?.match(/^Bearer ([^\s,]+)$/i)?.[1];
+            const candidate=actual.get('x-api-key') || bearer;
+            if(!candidate || !origin || URL.parse(url)?.origin!==origin || bearer && bearer!==candidate || authority && authority!==candidate)mixedAuthority=true;
+            else authority=candidate;
+          }
+          if(actual.get('x-omniroute-no-cache')?.toLowerCase()==='true'||actual.get('cache-control')?.toLowerCase().includes('no-cache'))observer?.cacheBypassed();
+        }
+      },
+      response(response,input,init){
+        const requestUrl=input instanceof Request?input.url:input;
+        if(!origin||URL.parse(requestUrl)?.origin!==origin||response.redirected||(response.url&&URL.parse(response.url)?.origin!==origin))return;
+        if(!response.ok){
+          observer?.failedRouting(response.headers);
+          return;
+        }
+        const rawModel=response.headers.get('x-omniroute-model'),rawProvider=response.headers.get('x-omniroute-provider');
+        if(!rawModel&&!rawProvider)return;
+        if(!settings.inspectRequests)noteAuth(new Headers(init?.headers??(input instanceof Request?input.headers:undefined)));
+        const privateValues=getSecrets();
+        upstreamModel=routeLabel(rawModel,privateValues);
+        upstreamProvider=rawProvider&&/^[a-z\d][a-z\d._-]{0,159}$/i.test(rawProvider)?routeLabel(rawProvider,privateValues):undefined;
+      },
+    });
+    const wireFetch=deps.wrapFetch?.(guarded,model.id,sessionId)??guarded;
     const onProviderLatch=options.onProviderLatch;
     let recorded=false;
     const finish=(message:AssistantMessage|{stopReason:string})=>{
       if(recorded)return;recorded=true;
-      const billing='usage' in message?attempts.account(message,pricing==='estimated'):undefined;
-      if(!settings.inspectRequests)return;
-      try{deps.onRequest?.(observer.finish(message,Date.now(),billing?.estimate,billing?.usage),sessionId,parentSessionId);}catch{/* Observability must not break inference. */}
+      const billing='usage' in message?attempts?.account(message,pricing==='estimated'):undefined;
+      if(!observer||!settings.inspectRequests)return;
+      try{
+        const record=observer.finish(message,Date.now(),billing?.estimate,billing?.usage);
+        try{account?.(record,mixedAuthority?undefined:authority,sessionId);}catch{/* Keep inspection independent of accounting. */}
+        deps.onRequest?.(record,sessionId,parentSessionId);
+      }catch{/* Observability must not break inference. */}
     };
+    function attribute(message:AssistantMessage):AssistantMessage {
+      if(message.stopReason==='error'||message.stopReason==='aborted'||options.signal?.aborted)return message;
+      const served=message.upstreamModel===undefined&&message.model===model.id&&upstreamModel!==message.model?upstreamModel:undefined;
+      const provider=message.upstreamProvider===undefined?upstreamProvider:undefined;
+      // Preserve the native transport's replay identity and any signed model evidence.
+      return served||provider?{...message,...(served?{upstreamModel:served}:{}),...(provider?{upstreamProvider:provider}:{})}:message;
+    }
     void(async()=>{
       try {
-        const inner=delegate({
+        const inner=delegate(observer&&attempts?{
           ...nativeOptions,
-          fetch:rejectRedirects(options.fetch??fetch,attempts),
+          fetch:wireFetch,
           onPayload:async(payload,wireModel,signal)=>{
             const replacement=await options.onPayload?.(payload,wireModel,signal);
             if(settings.inspectRequests){
@@ -155,17 +220,19 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
           onResponse:async(response,wireModel,signal)=>{observer.response(response);await options?.onResponse?.(response,wireModel,signal);},
           onDiscardedAttempt:attempts.discarded,
           onSseEvent:(event,wireModel)=>{observer.sse(event.data,event.event,attempts.usage);options?.onSseEvent?.(event,wireModel);},
-        });
+        }:{...nativeOptions,fetch:wireFetch});
         for await(const event of inner) {
-          if(settings.inspectRequests&&(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta'))observer.delta(event.delta);
-          if(event.type==='done'||event.type==='error') {
-            const message=event.type==='done'?event.message:event.error;
-            finish(message);
+          if(settings.inspectRequests&&(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta'))observer?.delta(event.delta);
+          if(event.type==='done'){
+            const message=attribute(event.message);
+            finish(message);output.push(message===event.message?event:{...event,message});
+          }else{
+            if(event.type==='error')finish(event.error);
+            output.push(event);
           }
-          output.push(event);
         }
         if(!output.done) {
-          const result=await inner.result();
+          const result=attribute(await inner.result());
           finish(result);output.end(result);
         }
       }catch(error){finish({stopReason:options?.signal?.aborted?'aborted':'error'});output.fail(error);}
@@ -179,7 +246,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
     };
     const chat=chatDispatchModel(model,guarded);
-    return stream(chat,guarded,opts=>send(chat,context,opts));
+    return stream(chat,guarded,opts=>send(chat,guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
   };
   const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>{
     if(typeof options.apiKey==='string'){
@@ -214,7 +281,8 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       case 'openai-responses': {
         const chat=model as Model<'openai-responses'>;
         const responseOptions:OpenAIResponsesOptions={...tierOptions,statefulResponses:false,storeResponses:false,preferWebsockets:false};
-        return stream(chat,responseOptions,opts=>nativeStreams.streamOpenAIResponses(chat,context,opts));
+        return stream(chat,responseOptions,opts=>nativeStreams.streamOpenAIResponses(chat,
+          guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
       }
       case 'anthropic-messages': {
         const chat=model as Model<'anthropic-messages'>;
@@ -224,14 +292,16 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
           headers.Authorization=`Bearer ${options.apiKey}`;
         }
         const messagesOptions:AnthropicOptions={...options,headers,isOAuth:false,omitClaudeCodeAppHeaders:true,statefulResponses:false};
-        return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,context,opts));
+        return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,
+          guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
       }
       case 'openai-completions': {
         const chat=chatDispatchModel(model,tierOptions);
         const completionOptions:OpenAICompletionsOptions=tierOptions;
-        return stream(chat,completionOptions,opts=>nativeStreams.streamOpenAICompletions(chat,context,opts));
+        return stream(chat,completionOptions,opts=>nativeStreams.streamOpenAICompletions(chat,
+          guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
       }
-      default: throw new Error('Unsupported OmniRoute chat API');
+      default: throw new Error('Unsupported omniroute chat API');
     }
   });
   return Object.assign(legacy,{native});

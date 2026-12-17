@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type {ContextMeasurement} from './context-metrics.ts';
 import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
 import { redactCredentials } from './redaction.ts';
@@ -12,9 +13,13 @@ const PROVIDER_LATCHES=['strict-tools','cache-control','cache-control-options','
   'encrypted-reasoning','native-history','thinking-replay','unsigned-thinking-replay','fast-mode','additional-tools'] as const;
 const REASONING_MODES=['adaptive','enabled','disabled','pro','off','none'] as const;
 const REASONING_EFFORTS=['off','none','minimal','low','medium','high','xhigh','max'] as const;
+const REASONING_SUMMARIES=['auto','concise','detailed'] as const;
+const ACCOUNT_FALLBACK_REASONS=['capacity','stream_early_eof','stream_readiness','empty_content_sibling','pre_response_timeout','upstream_error'] as const;
+const COMPRESSION_MODES=['off','lite','standard','aggressive','ultra','rtk','codex-responses','omniglyph','stacked'] as const;
+const COMPRESSION_SOURCES=['request-header','api-key','routing-override','active-profile','auto-trigger','default','off'] as const;
 const MAX_REASONING_BODY_CHARS=32*1024;
 type ProviderLatchName=typeof PROVIDER_LATCHES[number];
-type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REASONING_EFFORTS[number];};
+type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REASONING_EFFORTS[number];summary?:typeof REASONING_SUMMARIES[number];};
 /** Responses API events whose `response` envelope reports the served tier and usage. */
 const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.failed','response.done'] as const;
 const RATE_LIMIT=/^anthropic-ratelimit-(?:requests|(?:input-|output-)?tokens)-(?:limit|remaining|reset)$/;
@@ -31,6 +36,13 @@ export interface RequestRecord {
   routingDecision?:string; gatewayVersion?:string; status?:number; observedResponses:number;
   /** Additional gateway routing attempts reported for the final response. Omission is not proof of zero. */
   fallbackAttempts?:number;
+  accountFallbacks?:number; accountFallbackReasons?:Record<string,number>; sameAccountRetries?:number; routingWaitMs?:number;
+  emergencyFallback?:{from:string;to:string};
+  contextWindow?:number; contextWindowBelowRequested?:true;
+  measurement?:ContextMeasurement;
+  cacheWriteTier?:'short'|'long';
+  gatewayLatencyMs?:number;
+  compression?:{mode:typeof COMPRESSION_MODES[number];source:typeof COMPRESSION_SOURCES[number];beforeTokens?:number;afterTokens?:number};
   startedAt:string; finishedAt:string; elapsedMs:number; ttftMs?:number; outcome:string;
   /** Provider waits, including unbilled HTTP retries. Delay is scheduled, not measured. */
   retries?:{count:number;reasons:Record<string,number>;delayMs:number};
@@ -43,6 +55,9 @@ export interface RequestRecord {
   /** Catalog estimate before any accounting override, explicit incremental bill, and final OMP total. */
   estimatedUsd?:number; reportedUsd?:number; reportedCostSource?:UsageCost['source']|'cache-hit'; ompTotalUsd?:number;
   gatewayCostHeaderUsd?:number; cacheHit?:boolean; costSavedUsd?:number; providerCredits?:number;
+  /** A generic false HIT flag alone does not report a cache lookup. */
+  cacheStatus?:'hit'|'miss'|'bypass'|'ineligible'|'unknown';
+  cacheSimilarity?:number; cacheSavedTokens?:number; cacheSyntheticLatency?:true;
   rateLimits?:Record<string,string>;
   /** Unpriced attempts lack reported USD; unpriced is explicit when mixed with reported amounts. */
   discardedAttempts?:{count:number;reasons:Record<string,number>;tokens:number;reportedUsd?:number;unpriced?:number};
@@ -52,31 +67,72 @@ export interface RequestRecord {
   requestedReasoning?:RequestedReasoning;
   /** Known settings from OMP's prepared payload when that dispatch's wire body was unavailable. */
   preparedReasoning?:RequestedReasoning;
+  reasoningSummaryObserved?:true;
   /** Tier the response itself reported, never inferred from the request or the host message. This is what the response said, not confirmed service. `unknown` means no recognized tier was observed in this response. */
   servedTier?:ServedTier;
 }
 const obj=(v:unknown):Record<string,unknown> => v && typeof v==='object' && !Array.isArray(v)?v as Record<string,unknown>:{};
 function headerUsd(value:unknown):number|undefined {
-  if(typeof value!=='string'||!/^\d+(?:\.\d+)?$/.test(value))return undefined;
+  if(typeof value!=='string'||value.length>64||!/^\d+(?:\.\d+)?$/.test(value))return undefined;
   const usd=Number(value);
   // A positive decimal that underflowed is not an explicit zero-cost cache hit.
   return usd===0&&/[1-9]/.test(value)?undefined:nonnegative(usd);
 }
 const literal=<T extends string>(v:unknown,allow:readonly T[]):v is T=>typeof v==='string'&&(allow as readonly string[]).includes(v);
+function headerInteger(value:unknown,min=0,max=Number.MAX_SAFE_INTEGER):number|undefined {
+  if(typeof value==='string'&&/^\d{1,16}$/.test(value)){
+    const n=Number(value);
+    if(n>=min&&n<=max)return n;
+  }
+}
+
+/** A route label safe to display or persist as an OMP assistant identity. Never rewrite an unsafe ID. */
+export function routeLabel(value:unknown,secrets:string[]=[]):string|undefined {
+  if(typeof value==='string'&&/^[a-z\d][a-z\d._@:+/()\-]{0,159}$/i.test(value)&&
+    !/:\/\/|\/\/|(?:^|\/)\.\.?(?:\/|$)|^[a-z]:\/|^(?:home|users|var|tmp|etc|root|opt|mnt|private)\/|omp-[\da-f]{32}|(?:^|\/)\bsk-[a-z\d_-]{8,}/i.test(value)&&
+    redactCredentials(value,secrets)===value)return value;
+}
+
+function readAccountReasons(value:unknown):Record<string,number>|undefined {
+  if(typeof value!=='string'||value.length>256)return;
+  let reasons:Record<string,number>|undefined;
+  for(const entry of value.split(',',8)){
+    const reason=entry.trim();
+    if(!literal(reason,ACCOUNT_FALLBACK_REASONS)&&!/^http_[1-5]\d{2}$/.test(reason))continue;
+    reasons??={};reasons[reason]=(reasons[reason]??0)+1;
+  }
+  return reasons;
+}
+
+function readCompression(value:unknown):RequestRecord['compression'] {
+  if(typeof value!=='string'||value.length>1024)return;
+  // Only parse the prefix; rule names and counters are operator-controlled.
+  const [mode,origin,tokens]=value.split(/;\s*/,3);
+  const source=origin?.startsWith('source=')?origin.slice(7):undefined;
+  if(!literal(mode,COMPRESSION_MODES)||!literal(source,COMPRESSION_SOURCES))return;
+  const pair=tokens?.match(/^tokens=(\d{1,16})->(\d{1,16})$/);
+  const beforeTokens=headerInteger(pair?.[1]),afterTokens=headerInteger(pair?.[2]);
+  return {mode,source,...(beforeTokens!==undefined&&afterTokens!==undefined?{beforeTokens,afterTokens}:{})};
+}
 function readRequestedReasoning(payload:unknown):RequestedReasoning|undefined {
   const body=obj(payload);
   const reasoning=obj(body.reasoning),thinking=obj(body.thinking),template=obj(body.chat_template_kwargs);
   const enabled=reasoning.enabled??body.enable_thinking??template.enable_thinking??template.thinking;
   const mode=reasoning.mode??thinking.type??(typeof enabled==='boolean'?(enabled?'enabled':'disabled'):undefined);
   const effort=body.reasoning_effort??reasoning.effort??thinking.effort??obj(body.output_config).effort??template.reasoning_effort;
-  const recognizedMode=literal(mode,REASONING_MODES),recognizedEffort=literal(effort,REASONING_EFFORTS);
-  if(recognizedMode||recognizedEffort)return {...(recognizedMode?{mode}:{}),...(recognizedEffort?{effort}:{})};
+  const summary=reasoning.summary;
+  const recognizedMode=literal(mode,REASONING_MODES),recognizedEffort=literal(effort,REASONING_EFFORTS),recognizedSummary=literal(summary,REASONING_SUMMARIES);
+  if(recognizedMode||recognizedEffort||recognizedSummary)return {
+    ...(recognizedMode?{mode}:{}),...(recognizedEffort?{effort}:{}),...(recognizedSummary?{summary}:{}),
+  };
 }
-function readWireReasoning(body:string):RequestedReasoning|null|undefined {
-  // OMP can mutate Responses efforts after onPayload or reuse a payload on
-  // retry. Don't reparse large prompts or claim that an earlier effort was sent.
+function readWirePayload(body:string):Record<string,unknown>|undefined {
+  // Don't reparse large prompts or claim prepared fields describe the wire.
   if(body.length>MAX_REASONING_BODY_CHARS)return;
-  try{return readRequestedReasoning(JSON.parse(body))??null;}catch{/* No readable JSON observation. */}
+  try{
+    const value:unknown=JSON.parse(body);
+    if(value&&typeof value==='object'&&!Array.isArray(value))return obj(value);
+  }catch{/* No readable JSON observation. */}
 }
 const httpStatus=(value:unknown):value is number=>typeof value==='number'&&Number.isInteger(value)&&value>=100&&value<=599;
 function retryReason(status:unknown,reason:unknown):string {
@@ -93,12 +149,12 @@ function retryReason(status:unknown,reason:unknown):string {
 }
 export function redactText(s:string,secrets:string[]=[]):string {
   return redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]').replace(/\bsk-[A-Za-z0-9_-]{8,}/g,'[redacted]')
-    .replace(/[\x00-\x1f\x7f-\x9f]/g,' ').slice(0,300);
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,' ').slice(0,300);
 }
 export function sessionTag(sessionId:string):string {
   return 'omp-'+createHash('sha256').update('omp-omniroute/session/'+sessionId).digest('hex').slice(0,32);
 }
-export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={}):Record<string,string> {
+export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={},compression?:'off'|'default'):Record<string,string> {
   const result={...headers};
   const set=(name:string,value:string)=>{for(const old of Object.keys(result))if(old.toLowerCase()===name.toLowerCase())delete result[old];result[name]=value;};
   if(sessionId) {
@@ -111,6 +167,7 @@ export function buildRequestHeaders(controls:RequestControls,sessionId?:string,h
   if(controls.bypassCache)set('X-OmniRoute-No-Cache','true');
   if(controls.bypassMemory)set('x-omniroute-no-memory','true');
   if(controls.noLog)set('x-omniroute-no-log','true');
+  if(compression!==undefined)set('x-omniroute-compression',compression);
   return result;
 }
 export interface AttemptObserver {
@@ -121,7 +178,7 @@ export interface AttemptObserver {
   failedResponse(status:number):void;
   failedTransport():void;
 }
-export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[],inspect=true) {
+export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[],inspect=true,requestedContextWindow?:number) {
   let info:Partial<RequestRecord>={};let attempts=0,reasoningTokens:number|undefined;
   type ObserveUsage=(usage:Record<string,unknown>,event:string)=>void;
   const noteUsage=(usage:unknown,event:string,observe?:ObserveUsage)=>{
@@ -166,6 +223,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     stagedReasoning=readRequestedReasoning(body);
   };
   let served:Tier|undefined;
+  let cacheEligibility:'eligible'|'ineligible'|'bypass'|undefined;
   let retries:RequestRecord['retries'];
   let emptyRetry=false;
   const resetAttempt=()=>{info={};served=reasoningTokens=undefined;emptyRetry=false;};
@@ -175,30 +233,69 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   };
   const noteServed=<T extends Tier>(v:unknown,allow:readonly T[])=>{if(literal(v,allow))served=v;};
   const text=(v:unknown)=>typeof v==='string'&&v.length>0?redactText(v,secrets):undefined;
+  // Local inspection may show redaction markers. They must never become a
+  // native served-model identity, nor allow a path or arbitrary reply text.
+  const responseLabel=(value:unknown)=>{
+    if(typeof value!=='string' || value.length>512)return;
+    const redacted=redactCredentials(value,secrets);
+    if(redacted===value)return routeLabel(value);
+    return redacted.length<=160 && routeLabel(redacted.replaceAll('[redacted]','masked'))?redacted:undefined;
+  };
+  function accountRouting(h:(name:string)=>unknown):void {
+    info.accountFallbacks=headerInteger(h('x-omniroute-account-fallbacks'),1,1_000_000);
+    info.accountFallbackReasons=readAccountReasons(h('x-omniroute-account-fallback-reasons'));
+    info.sameAccountRetries=headerInteger(h('x-omniroute-same-account-retries'),1,1_000_000);
+    info.routingWaitMs=headerInteger(h('x-omniroute-routing-wait-ms'),1,1_000_000);
+  }
   return {
     response(response:ProviderResponseMetadata) {
       resetAttempt();attempts++;
       const h=Object.fromEntries(Object.entries(obj(response.headers)).map(([k,v])=>[k.toLowerCase(),v]));
-      info.gatewayCostHeaderUsd=headerUsd(h['x-omniroute-response-cost']);
-      const hit=h['x-omniroute-cache-hit'];if(hit==='true'||hit==='false')info.cacheHit=hit==='true';
-      else if(h['x-omniroute-cache']==='HIT'||h['x-omniroute-cache']==='MISS')info.cacheHit=h['x-omniroute-cache']==='HIT';
-      // An ordinary zero response-cost header can mean unpriced, not free.
-      if(info.cacheHit&&info.gatewayCostHeaderUsd===0){
+      const cache=h['x-omniroute-cache'],hit=h['x-omniroute-cache-hit'];
+      // Keep the explicit HIT accounting contract independent of local eligibility.
+      const confirmedHit=hit==='true'||hit!=='false'&&cache==='HIT';
+      const headerCost=headerUsd(h['x-omniroute-response-cost']);
+      if(confirmedHit&&headerCost===0){
         info.reportedUsd=0;
         info.reportedCostSource='cache-hit';
       }
       if(!inspect)return;
+      const stream=typeof h['content-type']==='string'&&/^text\/event-stream(?:\s*;|$)/i.test(h['content-type']);
+      const placeholder=stream&&!confirmedHit;
+      info.gatewayCostHeaderUsd=placeholder&&headerCost===0?undefined:headerCost;
+      const latency=headerInteger(h['x-omniroute-latency-ms']);
+      info.gatewayLatencyMs=placeholder&&latency===0?undefined:latency;
+      info.cacheStatus=confirmedHit?'hit':cache==='BYPASS'||cacheEligibility==='bypass'?'bypass':
+        cache==='INELIGIBLE'||cacheEligibility==='ineligible'?'ineligible':cache==='MISS'&&cacheEligibility==='eligible'?'miss':'unknown';
+      info.cacheHit=confirmedHit?true:info.cacheStatus==='miss'?false:undefined;
+      if(confirmedHit){
+        const similarity=headerUsd(h['x-omniroute-cache-similarity']);
+        if(similarity!==undefined&&similarity<=1)info.cacheSimilarity=similarity;
+        info.cacheSavedTokens=headerInteger(h['x-omniroute-savings-tokens']);
+        if(h['x-omniroute-cache-latency']==='synthetic')info.cacheSyntheticLatency=true;
+      }
       if(httpStatus(response.status)){
         dispatched=true;
         info.status=response.status;
         if(response.status>=400)failed=true;
       }
       info.requestId=text(h['x-omniroute-request-id'])??text(response.requestId);
-      info.upstreamProvider=text(h['x-omniroute-provider']);
-      info.servedModel=text(h['x-omniroute-model']);
-      info.routingDecision=text(h['x-omniroute-decision']);
+      info.upstreamProvider=routeLabel(h['x-omniroute-provider'],secrets);
+      info.servedModel=routeLabel(h['x-omniroute-model'],secrets);
+      const decision=text(h['x-omniroute-decision']);
+      info.routingDecision=placeholder?decision?.replace(/(?:^|;\s*)latency_ms=0(?=;|$)/,'').replace(/^;\s*/,'')||undefined:decision;
       const fallback=h['x-omniroute-fallback-attempts'];
-      if(typeof fallback==='string'&&/^[1-9]\d{0,15}$/.test(fallback)&&Number.isSafeInteger(Number(fallback)))info.fallbackAttempts=Number(fallback);
+      if(typeof fallback==='string'&&fallback[0]!=='0')info.fallbackAttempts=headerInteger(fallback,1);
+      accountRouting(name=>h[name]);
+      const emergency=h['x-omniroute-emergency-fallback'];
+      if(typeof emergency==='string'&&emergency.length<=330){
+        const pair=emergency.match(/^from=([^;]+); to=([^;]+)$/);
+        const from=routeLabel(pair?.[1],secrets),to=routeLabel(pair?.[2],secrets);
+        if(from&&to)info.emergencyFallback={from,to};
+      }
+      info.contextWindow=headerInteger(h['x-omniroute-context-window'],1);
+      if(info.contextWindow!==undefined&&requestedContextWindow!==undefined&&info.contextWindow<requestedContextWindow)info.contextWindowBelowRequested=true;
+      info.compression=readCompression(h['x-omniroute-compression']);
       info.gatewayVersion=text(h['x-omniroute-version']);
       info.costSavedUsd=headerUsd(h['x-omniroute-cost-saved']);
       // Per-key policy may forward upstream anthropic-ratelimit-* headers (OmniRoute 3.8.54).
@@ -208,17 +305,22 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     prepare,
     /** Actual dispatch, with either a fresh payload or the last staged selection. */
-    payload(payload?:unknown,serializedBody?:string) {
+    payload(payload?:unknown,serializedBody?:string,bypassCache=false) {
       resetAttempt();
       if(!inspect)return;
       retireFailure();
       dispatched=true;
       if(payload!==undefined)prepare(payload);
       requested=prepared;
-      requestedReasoning=serializedBody!==undefined?readWireReasoning(serializedBody)
-        :payload!==undefined?stagedReasoning??null:undefined;
+      const body=serializedBody!==undefined?readWirePayload(serializedBody):
+        payload&&typeof payload==='object'&&!Array.isArray(payload)?obj(payload):undefined;
+      requestedReasoning=body?readRequestedReasoning(body)??null:undefined;
       preparedReasoning=requestedReasoning===undefined?stagedReasoning:undefined;
       stagedReasoning=undefined;
+      cacheEligibility=bypassCache?'bypass':body?body.temperature===0?'eligible':'ineligible':undefined;
+    },
+    cacheBypassed() {
+      cacheEligibility='bypass';
     },
     /** Non-2xx responses can bypass OMP's response hook. Don't count them as hook observations. */
     failedResponse(status:number) {
@@ -228,6 +330,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     failedTransport() {
       if(inspect)failed=true;
+    },
+    failedRouting(headers:Headers) {
+      // OMP may reject an HTTP response before its onResponse hook. Keep only
+      // aggregate account routing evidence without changing the hook count.
+      if(inspect)accountRouting(name=>headers.get(name));
     },
     latch(value:unknown):void {
       if(!inspect)return;
@@ -253,9 +360,16 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
         if(type==='response.failed'||type==='error'||frame.error)failed=true;
+        if((type==='response.reasoning_summary_text.delta'&&typeof frame.delta==='string'&&frame.delta.length)||
+          (type==='response.reasoning_summary_text.done'&&typeof frame.text==='string'&&frame.text.length)||
+          (type==='response.reasoning_summary_part.done'&&obj(frame.part).type==='summary_text'&&typeof obj(frame.part).text==='string'&&obj(frame.part).text)){
+          info.reasoningSummaryObserved=true;
+        }
         // Chat chunks name the model at the top level; Responses and Messages name it inside their envelope.
         const envelopeModel=type==='message_start'?obj(frame.message).model:response.model;
-        info.responseModel??=text(frame.model)??text(envelopeModel);info.upstreamProvider??=text(frame.provider);info.requestId??=text(frame.id);
+        info.responseModel??=responseLabel(frame.model)??responseLabel(envelopeModel);
+        info.upstreamProvider??=routeLabel(frame.provider,secrets);
+        info.requestId??=text(frame.id);
         // Latest recognized wire tier wins; never infer it from the request.
         if(terminal)noteServed(response.service_tier,OPENAI_TIERS);
         else if(type==='message_start'||type==='message_delta')noteServed(obj(envelope).speed,CLAUDE_SPEEDS);
@@ -297,6 +411,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     get discardReason():DiscardedAttemptReason{return emptyRetry?'empty-completion':'provider-error';},
     finish(message:unknown,ended=Date.now(),originalTotal?:number|null,observedUsage?:unknown):RequestRecord {
       const m=obj(message);const usage=obj(observedUsage??m.usage);
+      const observedSummary=info.reasoningSummaryObserved||(Array.isArray(m.content)&&m.content.some(block=>{
+        const {type,summary,thinking}=obj(block);
+        return type==='thinking'&&summary===true&&typeof thinking==='string'&&thinking.length>0;
+      }));
       const ompTotalUsd=nonnegative(obj(obj(m.usage).cost).total);
       // null means an interrupted attempt supplied no counters, not an explicit zero.
       const estimatedUsd=pricingStatus==='estimated'?nonnegative(originalTotal===undefined?ompTotalUsd:originalTotal):undefined;
@@ -304,14 +422,17 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const ttftMs=info.ttftMs??nonnegative(m.ttft);
       const interrupted=dispatched&&!emptyRetry&&(m.stopReason==='error'||m.stopReason==='aborted');
       const failedAttempts=priorFailures+(failed||interrupted?1:0);
+      const ttl=obj(usage.cttl),short=(nonnegative(ttl.ephemeral5m)??0)>0,long=(nonnegative(ttl.ephemeral1h)??0)>0;
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
         ...(info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
         ...(ttftMs!==undefined?{ttftMs}:{}),
+        ...(originalTotal!==null && short!==long?{cacheWriteTier:long?'long':'short'}:{}),
         ...(retries?{retries:{...retries,reasons:{...retries.reasons}}}:{}),
         ...(failedAttempts?{failedAttempts}:{}),
         ...(providerLatches?{providerLatches:{...providerLatches}}:{}),
         ...(requestedReasoning?{requestedReasoning:{...requestedReasoning}}:{}),
         ...(preparedReasoning?{preparedReasoning:{...preparedReasoning}}:{}),
+        ...(observedSummary?{reasoningSummaryObserved:true}:{}),
         ...(requested!==undefined?{requestedTier:requested}:{}),servedTier:served??'unknown',
         startedAt:new Date(started).toISOString(),finishedAt:new Date(ended).toISOString(),elapsedMs:Math.max(0,ended-started),
         outcome:text(m.stopReason)??'error',

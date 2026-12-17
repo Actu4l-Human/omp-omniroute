@@ -3,10 +3,14 @@ import {PROVIDER} from './catalog.ts';
 import {summarizeRequests,type RequestInspection} from './history.ts';
 import {redactCredentials,validCredential} from './redaction.ts';
 import type {Registration} from './registration.ts';
-import {redactText,type RequestRecord} from './telemetry.ts';
+import {redactText,routeLabel,type RequestRecord} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
+import type {Activity} from './activity.ts';
+import type {WidgetSnapshot} from './native-ui.ts';
+import {cacheLifetime} from './context-metrics.ts';
+import {currentAuthority} from './session-access.ts';
 
-export async function openRequestInspector(ctx:ExtensionContext,inspection:RequestInspection):Promise<boolean> {
+export async function openRequestInspector(ctx:ExtensionContext,inspection:RequestInspection,initial?:'cache'):Promise<boolean> {
   if(!ctx.hasUI || typeof ctx.ui?.custom!=='function' || ctx.mode && ctx.mode!=='tui')return false;
   const signal=inspection.diagnosticSignal;
   let mounted=false;
@@ -15,7 +19,7 @@ export async function openRequestInspector(ctx:ExtensionContext,inspection:Reque
       // The terminal's Bun SDK is not loadable by the plain Node extension host.
       const {requestDashboard}=await import('./request-dashboard.ts');
       if(signal?.aborted){done();return;}
-      const view=requestDashboard(inspection,()=>ui.size(),done);
+      const view=requestDashboard(inspection,()=>ui.size(),done,initial);
       mounted=true;
       return view;
     },{overlay:true,signal});
@@ -32,11 +36,6 @@ export function measurement(value:number):string {
 }
 export const usd=(value:number):string=>`$${measurement(value)}`;
 
-/** Render only redacted model and provider identifiers, not paths or arbitrary response text. */
-export function routeLabel(value?:string):string|undefined {
-  return value && /^[a-z\d][a-z\d._@:+/()\-]{0,159}$/i.test(value) &&
-    !/:\/\/|(?:^|\/)\.\.(?:\/|$)|^[a-z]:\/|^(?:home|users|var|tmp)\/|omp-[\da-f]{32}/i.test(value)?value:undefined;
-}
 export function tierLabel(tier:RequestRecord['requestedTier']):string {
   return tier===undefined?'Not observed':tier==='not-requested'?'Not requested':tier==='other'?'Unrecognized value':tier;
 }
@@ -68,7 +67,7 @@ function observedCost(inspection:RequestInspection,after:RequestRecord|undefined
   const rows=inspection.select('current');
   if(!rows?.length)return;
   // History returns the same retained row objects in reverse completion order.
-  const end=after?rows.indexOf(after):-1;
+  const end=after?rows.findIndex(row=>row===after):-1;
   const {delivered,failedFinal,discarded}=summarizeRequests(end<0?rows:rows.slice(0,end));
   const parts:string[]=[];
   const reported=delivered.reported.usd,failed=failedFinal.reported.usd,discardedUsd=discarded.reportedUsd;
@@ -76,10 +75,10 @@ function observedCost(inspection:RequestInspection,after:RequestRecord|undefined
   const estimated=delivered.estimated.usd,failedEstimate=failedFinal.estimated.usd;
   if(estimated!==undefined || failedEstimate!==undefined)parts.push(`${usd((estimated??0)+(failedEstimate??0))} estimated separately`);
   if(delivered.unknown || failedFinal.unknown || discarded.unpriced)parts.push('some costs unknown');
-  if(parts.length)return `Observed session costs · ${parts.join(' · ')}`;
+  if(parts.length)return `Retained session costs · last 50 registry requests · ${parts.join(' · ')}`;
 }
 
-type QuotaSummary={readonly text:string;readonly expiresAt:number};
+type QuotaSummary={readonly text:string;readonly expiresAt:number;meters?:WidgetSnapshot['meters']};
 interface ActiveView {
   ctx:ExtensionContext;
   inspection:RequestInspection;
@@ -94,13 +93,17 @@ interface ActiveView {
   lastCostRecord?:RequestRecord;
   costLine?:string;
   quota?:QuotaSummary;
-  warnings?:Map<string,number>;
   timer?:{stop:()=>void};
   rendered?:{
     connectivity:string;
     request:RequestRecord|undefined;
+    lifetime?:string;
     cost:string|undefined;
     quota:QuotaSummary|undefined;
+    model:string;
+    context?:number;
+    mode:WidgetSnapshot['mode'];
+    fallback?:string;
   };
 }
 
@@ -110,13 +113,20 @@ const selectedOmniRoute=(ctx:ExtensionContext,baseUrl:string)=>{
   const model=ctx.models?.current();
   return model?.provider===PROVIDER && model.baseUrl===baseUrl?model.id:undefined;
 };
-const quotaText=(value:string,key:string)=>redactText(redactCredentials(value,[key])).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,' ').trim();
+const quotaText=(value:string,key:string)=>redactText(redactCredentials(value,[key])).trim();
 
-export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insights:UsageInsights):void {
+export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insights:UsageInsights,activity?:Activity):void {
+  let mode=provider.state.config.widgetMode;
+  let widget:typeof import('./native-ui.ts').composerWidget|undefined,loading=false;
   let enabledOverride:boolean|undefined;
   let active:ActiveView|undefined;
   let unsubscribe:(()=>void)|undefined;
   let mainVisible=true,focusRevision=0;
+  if(activity)activity.onLayout=(layout,ctx)=>{
+    enabledOverride=layout===undefined?undefined:layout!=='off';
+    mode=layout && layout!=='off'?layout:provider.state.config.widgetMode;
+    if(ctx)update(ctx);
+  };
   const enabled=()=>enabledOverride??provider.state.config.statusWidget;
   const inspect=()=>provider.state.config.inspectRequests;
 
@@ -148,7 +158,6 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
       view.beforeLatest=inspection.lastRequest;
       view.beforeCosts=inspection.select('current')?.[0];
       view.lastCostRecord=undefined;view.costLine=undefined;
-      view.warnings=undefined;
     }
     if(reset || wireId!==view.wireId)view.quota=undefined;
     view.generation=generation;view.diagnostic=diagnostic;view.wireId=wireId;
@@ -173,19 +182,52 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
     const status=connectivity(provider.state);
     const request=last && last!==view.beforeLatest && last.requestedModel===view.selected?last:undefined;
     const {costLine:cost,quota,rendered}=view;
-    if(rendered?.connectivity===status && rendered.request===request && rendered.cost===cost && rendered.quota===quota)return;
-    const lines=[`OmniRoute · ${status}`];
+    const usage=view.ctx.getContextUsage?.();
+    const context=usage && usage.contextWindow>0?usage.tokens/usage.contextWindow:undefined;
+    const fallback=activity?.overview(view.inspection).fallback;
+    const lifetime=mode==='expanded'?cacheLifetime(request?.measurement):undefined;
+    if(rendered?.connectivity===status && rendered.request===request && rendered.lifetime===lifetime && rendered.cost===cost && rendered.quota===quota &&
+      rendered.context===context && rendered.model===view.selected && rendered.mode===mode && rendered.fallback===fallback)return;
+    const modelName=routeLabel(view.selected)??'Current model';
+    const lines=[`omniroute · ${status} · ${modelName}`];
+    const data:WidgetSnapshot={mode,model:modelName,connection:status,cost:cost?.replace('Retained session costs · last 50 registry requests · ','Recent · '),
+      context,meters:quota?.meters??[],fallback};
     if(request){
       const upstream=routeLabel(request.upstreamProvider),model=routeLabel(request.servedModel)??routeLabel(request.responseModel);
-      if(upstream||model)lines.push(`Latest upstream · ${[upstream,model].filter(Boolean).join(' / ')}`);
+      if(upstream||model){
+        data.route=[upstream,model].filter(Boolean).join(' / ');
+        lines.push(`Latest upstream · ${data.route}`);
+      }
+      data.latency=`${measurement(request.elapsedMs)} ms${request.ttftMs===undefined?'':` · TTFT ${measurement(request.ttftMs)} ms`}`;
+      if(!request.cacheHit && request.tokens?.cacheRead!==undefined)data.cache=`Cache read · ${measurement(request.tokens.cacheRead)} tokens`;
+      if(request.cacheHit)data.cache='Gateway response cache hit';
+      else if(lifetime)data.cache=[data.cache,lifetime].filter(Boolean).join(' · ');
+      if(request.fallbackAttempts!==undefined)data.fallback=`Gateway fallbacks: ${request.fallbackAttempts}${fallback?` · OMP: ${fallback}`:''}`;
       if(request.requestedTier!==undefined || request.servedTier && request.servedTier!=='unknown'){
-        lines.push(`Tier · requested ${tierLabel(request.requestedTier).toLowerCase()} · reported ${reportedTier(request.servedTier).toLowerCase()}`);
+        const requested=request.requestedTier==='not-requested'?'not requested':`requested ${tierLabel(request.requestedTier).toLowerCase()}`;
+        const served=request.servedTier && request.servedTier!=='unknown'?`reported ${reportedTier(request.servedTier).toLowerCase()}`:'not reported';
+        data.tier=`Tier · ${requested} · ${served}`;
+        lines.push(data.tier);
       }
     }
     if(cost)lines.push(cost);
-    if(quota)lines.push(`Cached quota · ${quota.text}`);
-    view.rendered={connectivity:status,request,cost,quota};
-    view.ctx.ui.setWidget(WIDGET,lines,{placement:'aboveEditor'});
+    if(data.latency)lines.push(data.latency);
+    if(context!==undefined)lines.push(`Context · ${Math.round(100*context)}% used`);
+    if(quota?.text)lines.push(`Cached quota · ${quota.text}`);
+    if(mode==='expanded'){
+      if(data.cache)lines.push(data.cache);
+      if(data.fallback)lines.push(data.fallback);
+    }
+    view.rendered={connectivity:status,request,lifetime,cost,quota,model:view.selected,context,mode,fallback};
+    if(!widget && !loading && process.versions.bun && view.ctx.ui.composer){
+      loading=true;
+      void import('./native-ui.ts').then(module=>{
+        widget=module.composerWidget;
+        if(active){active.rendered=undefined;paint(active);}
+      }).catch(()=>{/* Retain the line widget on hosts without a native renderer. */});
+    }
+    const render=widget;
+    view.ctx.ui.setWidget(WIDGET,render?ui=>render(data,()=>ui.size()):mode==='compact'?[lines[0]]:lines,{placement:'aboveEditor'});
   }
   function schedule(view:ActiveView):void {
     if(!mainVisible || !enabled() || !inspect()){
@@ -201,11 +243,13 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
   }
   async function observe(key?:string,warning?:string):Promise<void> {
     const view=active;
-    if(!view || !mainVisible || !fresh(view))return;
+    if(!view || !fresh(view))return;
     readWitnesses(view);
-    if(!(enabled() && inspect() && view.selected!==undefined || warning && provider.state.config.quotaAlerts))return;
+    if(!(mainVisible && enabled() && inspect() && view.selected!==undefined || warning && provider.state.config.quotaAlerts))return;
     const {ctx,diagnostic,wireId,generation}=view;
-    const revision=focusRevision,sessionId=wireId??ctx.sessionManager?.getSessionId?.();
+    // Until a primary dispatch, unscoped diagnostics use provider-wide auth.
+    // An old transcript ID must never substitute for the current wire identity.
+    const revision=focusRevision,sessionId=wireId;
     // OmniRoute registers API-key login only. Never refresh OAuth or change
     // OMP's sticky credential selection just to display passive observations.
     const {authStorage}=ctx.modelRegistry;
@@ -213,25 +257,23 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
     const options={signal:diagnostic,recordAffinity:false};
     const effective=validCredential(await (authStorage?.keys?.get
       ?authStorage.keys.get(PROVIDER,sessionId,options):ctx.modelRegistry.getApiKeyForProvider(PROVIDER,sessionId,options)));
-    if(!effective || key!==undefined && key!==effective || diagnostic?.aborted || revision!==focusRevision || !mainVisible || !fresh(view) ||
+    if(!effective || key!==undefined && key!==effective || diagnostic?.aborted || !fresh(view) ||
       generation!==credentialsGeneration(ctx) || wireId!==provider.wireSessionId(ctx))return;
-    if(enabled() && inspect()){
+    // Focus controls the main composer's visibility, not quota notifications.
+    if(mainVisible && revision===focusRevision && enabled() && inspect()){
       const cached=insights.cachedSummary(effective);
       const text=cached && quotaText(cached.text,effective);
-      view.quota=cached && text && cached.expiresAt>Date.now()?{text,expiresAt:cached.expiresAt}:undefined;
+      const signals=insights.signals?.(effective);
+      const meters=(cached?.meters??[]).map(item=>({name:quotaText(item.name,effective),used:item.used}));
+      if(signals?.dailyUsd!==undefined && signals.dailyLimit && signals.dailyLimit>0)
+        meters.unshift({name:'Personal daily',used:signals.dailyUsd/signals.dailyLimit});
+      const expiresAt=Math.min(cached?.expiresAt??Infinity,signals?.dailyReset??Infinity,signals?signals.at+300000:Infinity);
+      view.quota=(text || meters.length) && expiresAt>Date.now()?{text:text??'',expiresAt,meters}:undefined;
       paint(view);
     }
     if(key!==undefined && warning && provider.state.config.quotaAlerts){
-      const text=quotaText(warning,key),now=Date.now();
-      if(!text)return;
-      const warnings=view.warnings??=new Map();
-      const last=warnings.get(text);
-      if(last!==undefined && now-last<300_000)return;
-      if(last!==undefined)warnings.delete(text);
-      const oldest=warnings.keys().next().value;
-      if(warnings.size>=16 && oldest!==undefined)warnings.delete(oldest);
-      warnings.set(text,now);
-      ctx.ui.notify(`OmniRoute quota · ${text}`,'warning');
+      const text=quotaText(warning,key);
+      if(text)ctx.ui.notify(`omniroute quota · ${text}`,'warning');
     }
   }
   function update(ctx:ExtensionContext,transition?:Transition):void {
@@ -274,23 +316,30 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
     if(mainVisible)restoreCachedQuota();
   });
   pi.registerCommand('omniroute-widget',{
-    description:'Show or change the optional OmniRoute widget for this OMP session: /omniroute-widget [on|off]',
+    description:'Show or change the optional omniroute widget for this OMP session: /omniroute-widget [on|off|compact|standard|expanded]',
     getArgumentCompletions:prefix=>{
-      const matches=['on','off'].filter(value=>value.startsWith(prefix.trim())).map(value=>({value,label:value}));
+      const matches=['on','off','compact','standard','expanded'].filter(value=>value.startsWith(prefix.trim())).map(value=>({value,label:value}));
       return matches.length?matches:null;
     },
     handler:async(args,ctx)=>{
       const choice=args.trim();
-      if(choice && choice!=='on' && choice!=='off'){
-        ctx.ui.notify('Usage: /omniroute-widget [on|off]','warning');return;
+      const layout=choice==='compact' || choice==='standard' || choice==='expanded';
+      if(choice && !layout && choice!=='on' && choice!=='off'){
+        ctx.ui.notify('Usage: /omniroute-widget [on|off|compact|standard|expanded]','warning');return;
       }
       if(!widgetContext(ctx) || !provider.ownsSource(ctx)){
-        ctx.ui.notify('The OmniRoute widget is available in the active main terminal session.','info');return;
+        ctx.ui.notify('The omniroute widget is available in the active main terminal session.','info');return;
       }
-      if(choice)enabledOverride=choice==='on';
+      if(layout)mode=choice;
+      if(choice)enabledOverride=choice!=='off';
       update(ctx);
-      if(choice==='on')restoreCachedQuota();
-      ctx.ui.notify(`OmniRoute widget ${enabled()?'on':'off'}.${!enabled()?'':!inspect()?' Request inspection is off.':' Shown above the editor when an OmniRoute model is selected.'}`,'info');
+      if(choice && enabled())restoreCachedQuota();
+      if(choice && activity && provider.state.config.sessionRecovery){
+        const layout=enabled()?mode:'off';
+        const authority=await currentAuthority(ctx,{provider}).catch(()=>undefined);
+        if(authority?.current() && layout===(enabled()?mode:'off'))activity.saveLayout(authority.key,layout);
+      }
+      ctx.ui.notify(`omniroute widget ${enabled()?'on':'off'}.${!enabled()?'':!inspect()?' Request inspection is off.':' Shown above the editor when an omniroute model is selected.'}`,'info');
     },
   });
 }

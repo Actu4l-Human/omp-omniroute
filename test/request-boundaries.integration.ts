@@ -42,6 +42,22 @@ function chatReply(id:string,content:string,usage:Record<string,number>,model=pr
   return new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-request-id':id}});
 }
 
+test('only the credential on the authenticated POST scopes accounting; inspection-off omits it and the public record stays secret-free',async()=>{
+  for(const inspectRequests of [true,false]){
+    let wire:string|undefined,observations=0;const records:unknown[]=[];
+    const adapter=createOmniRouteStream({getSettings:()=>({...config,inspectRequests}),
+      accounting:()=> (row,key)=>{observations++;wire=key;records.push(row);},
+      onRequest:(...args)=>{records.push(args);},
+    },builtins);
+    const request=adapter.native!(chat!,context,{apiKey:'effective-private-fixture',signal:AbortSignal.timeout(2500),
+      fetch:async()=>chatReply('fixture-1','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10,cost:.25})});
+    for await(const _ of request){}
+    expect((await request.result()).stopReason).toBe('stop');
+    expect(observations).toBe(Number(inspectRequests));expect(wire).toBe(inspectRequests?'effective-private-fixture':undefined);
+    expect(JSON.stringify(records)).not.toContain('effective-private-fixture');
+  }
+});
+
 for(const native of [false,true]){
   for(const [id,owned_by,fixed] of [
     ['ds/deepseek-flash-none','deepseek',true],

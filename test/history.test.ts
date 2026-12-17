@@ -100,7 +100,7 @@ test('bounded summaries distinguish delivered, failed and discarded amounts with
   replay.response({status:200,headers:{'x-omniroute-cache':'HIT','x-omniroute-response-cost':'0','x-omniroute-cost-saved':'1.25'}});
   parent.record(replay.finish({stopReason:'stop',usage:{cacheRead:20,cacheWrite:0,cost:{total:2}}},10), 'private/side');
   const estimate=createRequestObserver('m','estimated',0);
-  estimate.payload({});
+  estimate.payload({temperature:0});
   estimate.latch({name:'cache-control'});
   estimate.response({status:200,headers:{'x-omniroute-cache':'MISS'}});
   parent.record(estimate.finish({stopReason:'toolUse',usage:{cacheRead:12,cacheWrite:4,cost:{total:0.5}}},10));
@@ -113,7 +113,7 @@ test('bounded summaries distinguish delivered, failed and discarded amounts with
   const all=summarizeRequests(parent.select('last 50')!);
   assert.deepEqual(all,{
     requests:4,failedRequests:1,failedAttempts:3,
-    cache:{hits:1,misses:1,unknown:2,readTokens:12,readObservations:2,writeTokens:4,writeObservations:1,savedUsd:1.25,savingsObservations:1},
+    cache:{hits:1,misses:1,bypassed:0,ineligible:1,unknown:1,readTokens:12,readObservations:2,writeTokens:4,writeObservations:1,savedUsd:1.25,savingsObservations:1},
     providerLatches:{'cache-control':2},
     retries:{count:2,requests:1,delayMs:12,reasons:{'empty-completion':1,'http-429':1}},
     delivered:{reported:{count:1,usd:0},estimated:{count:1,usd:0.5},unknown:1},
@@ -128,4 +128,26 @@ test('bounded summaries distinguish delivered, failed and discarded amounts with
   assert.deepEqual(current.discarded,all.discarded);
   assert.equal(summarizeRequests(child.select('current')!).requests,1);
   assert.doesNotMatch(JSON.stringify(current),/private/);
+});
+
+test('retained summaries do not count excluded lookups as misses or synthetic latency as upstream latency',()=>{
+  const history=new RequestHistory().bind('fixture','main');
+  for(const [payload,bypass,headers] of [
+    [{temperature:0},true,{'x-omniroute-cache':'MISS'}],
+    [{temperature:0.8},false,{'x-omniroute-cache':'MISS'}],
+    [{temperature:0},false,{'x-omniroute-cache':'MISS'}],
+    [{temperature:0},false,{'x-omniroute-cache':'HIT','x-omniroute-cache-latency':'synthetic','x-omniroute-savings-tokens':'12'}],
+  ] as const){
+    const observer=createRequestObserver('m',undefined,0);
+    observer.payload(payload,undefined,bypass);
+    observer.response({status:200,headers:{...headers,'x-omniroute-response-cost':'0','x-omniroute-latency-ms':'8'}});
+    history.record(observer.finish({stopReason:'stop'},20));
+  }
+  const rows=history.select('current')!;
+  assert.equal(rows[0].cacheSyntheticLatency,true);
+  const {cache}=summarizeRequests(rows);
+  assert.deepEqual({hit:cache.hits,miss:cache.misses,bypass:cache.bypassed,ineligible:cache.ineligible,unknown:cache.unknown},
+    {hit:1,miss:1,bypass:1,ineligible:1,unknown:0});
+  assert.equal(cache.savedTokens,12);
+  assert.equal(cache.syntheticLatency,1);
 });

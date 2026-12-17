@@ -62,6 +62,46 @@ function harness(...args:Parameters<typeof commandHost>) {
   return {command,run,ctx,requests,events,owner,health:(id:string)=>health(ctx,id)};
 }
 
+test('replacing the provider during credential resolution retires usage, spend, sessions, doctor and health before dispatch',async()=>{
+  for(const command of ['usage','spend','sessions','doctor','model']){
+    let owning=true,reads=0;
+    const h=commandHost(()=>Response.json({allowed:true}),async()=>{
+      reads++;owning=false;return 'foreign-credential';
+    });
+    await h.install();
+    const original=h.ctx.modelRegistry;
+    // An injected host has no SDK source table until it binds the replacement.
+    const resolve=original.getApiKeyForProvider;
+    original.getApiKeyForProvider=async(...args)=>{
+      const answer=await resolve(...args);
+      if(!owning)Object.assign(original,{getProviderWebSearch:()=>()=>{}});
+      return answer;
+    };
+    if(command==='model'){
+      const fixture=commandHost(()=>Response.json({data:[{id:'fixture'}]}),original.getApiKeyForProvider);
+      await fixture.install();await fixture.discover();
+      Object.assign(fixture.ctx,{modelRegistry:original});
+      const before=fixture.requests.length;await fixture.run('model','fixture');
+      assert.equal(fixture.requests.length,before);
+    }else await h.run(command);
+    assert.equal(reads,1,command);assert.equal(h.requests.length,0,command);
+  }
+});
+
+test('candidate exploration never joins a new credential to the previous key’s private catalog',async()=>{
+  let key='first-key';
+  const h=commandHost(url=>url.pathname.endsWith('/models')?Response.json({data:[{id:'internal-route',owned_by:'combo',type:'chat'}]}):
+    Response.json({object:'list',data:[{name:'internal-route',strategy:'priority',models:[]}]}),async()=>key);
+  await h.install();await h.discover(key);
+  key='second-key';await h.run('combos','internal-route');
+  assert.equal(h.requests.length,1);
+  const alert=h.notices.at(-1)?.message??'';
+  assert.match(alert,/refresh|credential/i);assert.doesNotMatch(alert,/internal-route|first-key|second-key/);
+  await h.discover(key);await h.run('combos','internal-route');
+  assert.equal(h.requests.at(-1)?.url.pathname.endsWith('/combos'),true);
+  assert.match(h.notices.at(-1)!.message,/internal-route/);
+});
+
 test('[H7] manual usage and doctor keep stored data and report unknown self-status by default',async()=>{
   const h=commandHost(url=>{
     if(url.pathname==='/v1/models')return Response.json({data:[{id:'m'}]});

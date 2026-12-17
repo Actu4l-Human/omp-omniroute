@@ -4,6 +4,7 @@ import {readConfig} from '../src/catalog.ts';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {registerDiagnosticCommands} from '../src/commands.ts';
 import type {LocalStore} from '../src/local-store.ts';
+import type {Registration} from '../src/registration.ts';
 import {fetchUsageSnapshot,createUsageProvider} from '../src/usage.ts';
 import {UsageInsights} from '../src/usage-insights.ts';
 import {usageView} from '../src/usage-view.ts';
@@ -98,14 +99,60 @@ test('genuine quota threshold crossings notify once and stale or expired pressur
  await observe(100,'stale');await observe(87); // Inactive records must not rearm a previous alert.
  assert.equal(alerts.length,1);assert.match(alerts[0],/65%/);
  await observe(64);await observe(72);
- assert.equal(alerts.length,2);
+ assert.equal(alerts.length,1);
  const cached=insights.cachedSummary(key);
  assert.match(cached?.text??'',/28% left/);
  assert.equal(insights.cachedSummary('other-credential'),undefined);
  t.mock.timers.tick(301_000);
  assert.equal(insights.cachedSummary(key),undefined);
- unsubscribe();
  await observe(35);await observe(91);
+ assert.equal(alerts.length,2);
+ unsubscribe();
+ t.mock.timers.tick(301_000);
+ await observe(35);await observe(91);
+ assert.equal(alerts.length,2);
+});
+
+test('two windows may each warn in five minutes, without repeating a flapping window',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const insights=new UsageInsights(config),alerts:string[]=[];
+ insights.subscribe((_key,_summary,warning)=>{if(warning)alerts.push(warning);});
+ async function read(weekly:number,daily:number){
+  t.mock.timers.tick(60_000);
+  const reply=fixture(weekly,Date.now());
+  Object.assign(reply.provider.quotas,{daily:{usedPercentage:daily}});
+  insights.observe(key,await fetchUsageSnapshot(config,key,fetchFixture(reply)));
+ }
+ await read(60,50);await read(80,60);
+ assert.equal(alerts.length,1);
+ await read(40,90);
+ assert.equal(alerts.length,2);
+ await read(90,90);
+ assert.equal(alerts.length,2);
+ assert.ok(alerts.every(text=>/1 window reached 65%/.test(text)));
+});
+
+test('personal and primary budget warnings use distinct thresholds and per-window cooldowns',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const insights=new UsageInsights(config),alerts:string[]=[];
+ insights.subscribe((_key,_summary,warning)=>{if(warning)alerts.push(warning);});
+ const resetAt='2026-12-18T00:00:00Z',periodStartAt='2026-12-17T00:00:00Z';
+ async function observe(personal:number,budget:number,secondary:number,pricingFailure=false){
+  const report=await fetchUsageSnapshot(config,key,async url=>Response.json(String(url).endsWith('/me/status')?{
+   usage:{cost:{period:'daily',periodStartAt,resetAt,usedUsd:budget,limitUsd:10,warningThreshold:.45}},
+   limits:[{id:'budget:weekly',source:'budget',window:'weekly',metric:'usd',limit:10,used:secondary,resetAt}],
+  }:{allowed:true,personal:{dailySpentUsd:personal,dailyLimitUsd:10,dailyWindowStartIso:periodStartAt,dailyResetAtIso:resetAt,
+   dailyExceeded:pricingFailure,dailyPricingFailure:pricingFailure}}),undefined,undefined,'live');
+  insights.observe(key,report);t.mock.timers.tick(1000);
+ }
+ await observe(6,4,1);await observe(6,4,9,true);
+ assert.deepEqual(alerts,[]); // Neither a pricing failure nor a secondary meter proves a spend crossing.
+ await observe(7,5,9);
+ assert.equal(alerts.length,1);assert.match(alerts[0],/Personal daily.*65%/i);assert.match(alerts[0],/budget.*45%/i);
+ await observe(6,4,1);await observe(7,5,9);
+ assert.equal(alerts.length,1);
+ t.mock.timers.tick(5*60_000);
+ await observe(6,4,1);await observe(7,5,9);
  assert.equal(alerts.length,2);
 });
 
@@ -132,7 +179,7 @@ test('native polling feeds insights before actionable filtering and observer fai
  const insights=new UsageInsights(config);
  insights.subscribe(()=>{throw new Error('simulated UI');});
  const raw=await snapshot(87,start),fetchImpl=fetchFixture(fixture(87,start));
- const native=await createUsageProvider(config,fetchImpl,undefined,insights).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
+ const native=await createUsageProvider(config,fetchImpl,undefined,insights).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:` ${key} `}},{fetch:fetchImpl});
  assert.deepEqual(native?.limits,[]);
  assert.match(insights.cachedSummary(key)?.text??'',/13% left/);
  assert.match(native?.notes?.join(' ')??'',/1 upstream account/);
@@ -172,7 +219,8 @@ test('alias command chooses an opaque account locally and never uses the indepen
   paths.push(new URL(String(input)).pathname);
   return Response.json(payload);
  };
- registerDiagnosticCommands(pi as ExtensionAPI,settings,fetchImpl,{},(_ctx,msg)=>notices.push(msg),()=>{},undefined,undefined,insights);
+ const provider={state:{config:settings},wireSessionId:()=> 'test-session',ownsSource:()=>true} as unknown as Registration;
+ registerDiagnosticCommands(pi as ExtensionAPI,settings,fetchImpl,{},(_ctx,msg)=>notices.push(msg),()=>{},undefined,provider,insights);
  let operation='Set alias';
  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=> 'test-session'},modelRegistry:{getApiKeyForProvider:async()=>key},ui:{
   select:async(title:string,options:string[])=>{

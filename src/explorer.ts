@@ -136,7 +136,7 @@ async function inspectCombos(op:Operation,args:string):Promise<void> {
     combos.set(item.name,{name:item.name,chat:visible,strategy:literal(item.strategy,strategies)??unknown,
       members:Array.isArray(item.models)?item.models:[],capabilities:asRecord(item.capabilities)});
   }
-  if(!name && op.ctx.hasUI && combos.size>0 && combos.size<=50){
+  if(!name && op.ctx.hasUI && op.ctx.mode==='tui' && combos.size>0 && combos.size<=50){
     const all='Show all visible combos';
     const choices=new Map<string,string>();
     for(const combo of combos.values())choices.set(`Inspect ${combo.name}`,combo.name);

@@ -1,4 +1,7 @@
 import { constants, open } from 'node:fs/promises';
+import {isAbsolute} from 'node:path';
+import type {ModelPromptCache,ModelTokenizer} from '@oh-my-pi/pi-ai';
+import {cacheTiers,exactMetadataId,maxCacheSeconds,modelTokenizers} from './model-metadata.ts';
 
 export const SPEECH_FORMATS = ['mp3','wav','pcm','opus','aac','flac'] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
@@ -21,6 +24,14 @@ export interface ModelOverride {
   context_length?: number;
   max_input_tokens?: number;
   max_output_tokens?: number;
+  max_context_window?: number;
+  context_promotion_target?: string;
+  compaction_model?: string;
+  remote_compaction?: 'v1' | 'v2';
+  tokenizer?: ModelTokenizer;
+  prompt_cache?: ModelPromptCache;
+  verified_audio_input?: boolean;
+  verified_video_read?: boolean;
   speech_formats?: SpeechFormat[];
   image_count_budget?: number;
   capabilities?: { reasoning?: boolean; thinking?: boolean; supportsThinking?: boolean; vision?: boolean; tool_calling?: boolean; effort_tiers?: string[] };
@@ -44,6 +55,8 @@ const MAX_BYTES=256*1024;
 const forbidden=new Set(['__proto__','prototype','constructor']);
 const fields:Record<keyof ModelOverride,true>={
   name:true,type:true,subtype:true,api:true,context_length:true,max_input_tokens:true,max_output_tokens:true,
+  max_context_window:true,context_promotion_target:true,compaction_model:true,verified_audio_input:true,verified_video_read:true,
+  remote_compaction:true,tokenizer:true,prompt_cache:true,
   speech_formats:true,image_count_budget:true,capabilities:true,input_modalities:true,pricing:true,pricingStatus:true,
 };
 class OverrideError extends Error {}
@@ -71,8 +84,17 @@ function validate(value:unknown):ModelOverrides {
       if(key==='api'&&(typeof v!=='string'||!Object.hasOwn(apis,v))) fail();
       if(key==='speech_formats') strings(v,SPEECH_FORMATS,1);
       if(key==='pricingStatus') choices(v,['estimated','unknown','variable']);
-      if(['context_length','max_input_tokens','max_output_tokens'].includes(key)&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<=0)) fail();
+      if(['context_length','max_input_tokens','max_output_tokens','max_context_window'].includes(key)&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<=0)) fail();
+      if((key==='verified_audio_input'||key==='verified_video_read') && typeof v!=='boolean')fail();
+      if((key==='context_promotion_target'||key==='compaction_model') && (typeof v!=='string' || v.length>320 ||
+        !/^omniroute\/[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$/.test(v)))fail();
       if(key==='image_count_budget'&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<1||v>2000)) fail();
+      if(key==='tokenizer') choices(v,modelTokenizers);
+      if(key==='remote_compaction') choices(v,['v1','v2']);
+      if(key==='prompt_cache') for(const [tier,seconds] of Object.entries(record(v))) {
+        choices(tier,cacheTiers);
+        if(typeof seconds!=='number' || !Number.isSafeInteger(seconds) || seconds<0 || seconds>maxCacheSeconds)fail();
+      }
       if(key==='input_modalities') strings(v,['text','image']);
       if(key==='capabilities') for(const [cap,c] of Object.entries(record(v))) {
         if(cap==='effort_tiers') strings(c,['none','minimal','low','medium','high','xhigh','max']);
@@ -90,6 +112,11 @@ function validate(value:unknown):ModelOverrides {
     if(type==='audio' ? !subtype : subtype!==undefined) fail();
     // A formats-only override can restrict an existing speech row without reclassifying it.
     if(row.speech_formats && type && subtype!=='speech') fail();
+    if(row.tokenizer!==undefined || row.prompt_cache!==undefined || row.remote_compaction!==undefined){
+      if(!exactMetadataId.test(id) || /^omniroute(?:-speech)?\//i.test(id) || type!==undefined && type!=='chat')fail();
+      if(row.prompt_cache!==undefined && row.api!==undefined && row.api!=='anthropic-messages')fail();
+      if(row.remote_compaction!==undefined && row.api!==undefined && row.api!=='openai-responses')fail();
+    }
   }
   return structuredClone(all) as ModelOverrides;
 }
@@ -110,7 +137,12 @@ export async function loadOverrides(path?:string):Promise<ModelOverrides> {
       if(total>MAX_BYTES) throw new OverrideError('Model overrides file exceeds 256 KiB; reduce the file configured by OMNIROUTE_OVERRIDES_FILE.');
       let parsed:unknown;
       try {parsed=JSON.parse(bytes.subarray(0,total).toString('utf8').replace(/^\uFEFF/,''));} catch {throw new OverrideError('Model overrides file is not valid JSON; correct the JSON in OMNIROUTE_OVERRIDES_FILE.');}
-      return validate(parsed);
+      const entries=validate(parsed);
+      if(!isAbsolute(path) && Object.values(entries).some(row=>row.max_context_window || row.context_promotion_target ||
+        row.compaction_model || row.verified_audio_input || row.verified_video_read || row.remote_compaction!==undefined ||
+        row.tokenizer!==undefined || row.prompt_cache!==undefined))
+        throw new OverrideError('Native model metadata, context policy and verified attachment overrides require an absolute trusted OMNIROUTE_OVERRIDES_FILE path.');
+      return entries;
     } finally {await handle.close();}
   } catch(error) {
     if(error instanceof OverrideError) throw error;

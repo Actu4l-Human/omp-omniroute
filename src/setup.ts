@@ -46,12 +46,12 @@ function configuredDiscovery(provider:Record<string,unknown>):boolean {
     (typeof field(provider,'api')==='string' || typeof field(provider,'type')==='string' || type==='proxy');
 }
 
-async function configInspection(profile:GatewayProfile,approved?:string,explicit?:ConfigName):Promise<ConfigInspection> {
+function configInspection(profile:GatewayProfile,approved?:string,explicit?:ConfigName,mode:'inspect'|'migrate'='inspect'):ConfigInspection {
   try {
     const location=locateSetupFile(profile.agentDir,explicit);
     if(!location)return {conflict:false,message:'No active model configuration file in this OMP profile.'};
-    const file=readSetupFile(location);
-    const parsed=await parseSetupFile(location.name,file.text);
+    const file=readSetupFile(location,mode);
+    const parsed=parseSetupFile(location.name,file.text);
     if(!setupFileCurrent(profile.agentDir,explicit,file))throw new SetupRefusal('The active model configuration changed while it was being inspected. Run /omniroute-setup check again.');
     const root=mapping(parsed);
     if(!root && parsed!==undefined && parsed!==null)throw new Error();
@@ -78,7 +78,7 @@ export async function inspectSetup(profile:GatewayProfile,approvedBaseUrl?:strin
     try{approved=await readGateway(profile.agentDir);}
     catch {return {conflict:true,message:'The omniroute profile gateway binding could not be read. Check the binding or use a separate OMP profile.'};}
   }
-  const {conflict,message}=await configInspection(profile,approved);
+  const {conflict,message}=configInspection(profile,approved);
   return {conflict,message};
 }
 
@@ -94,12 +94,12 @@ function hostConfig(registry:Registry,agentDir:string):{name?:ConfigName;refusal
   return {name:explicit || name==='models.json' || name==='models.jsonc'?name:undefined};
 }
 
-function credentialSource(registry:Registry,state:SetupState,configured:boolean):string {
+function credentialSource(registry:Registry,state:SetupState,configured:boolean,owned:boolean):string {
   const kind=registry.authStorage?.keys?.source?.(providerId)?.kind;
   switch(kind){
     case 'api_key':return 'OMP stored API key';
     case 'oauth':return 'OMP sign-in';
-    case 'config':return 'model configuration';
+    case 'config':return owned && state.environment && !configured?'trusted launch environment (configured key reference)':'configured key reference';
     case 'runtime':return state.environment && state.launched?'runtime registration (trusted launch environment available)':'runtime registration';
     case 'env':return 'environment';
     default:return state.environment?'trusted launch environment (host precedence unavailable)':configured?
@@ -177,13 +177,13 @@ export function registerSetup(pi:ExtensionAPI,profile:GatewayProfile,state:()=>S
         const pinned=await readGateway(profile.agentDir).catch(()=>{bindingInvalid=true;return undefined;});
         const approved=pinned??normalizedRoot(initial.baseUrl);
         const ownership=initial.owns?.(ctx)??false;
-        const inspected:ConfigInspection=refusal?{conflict:false,message:refusal}:await configInspection(profile,approved,name);
+        const inspected:ConfigInspection=refusal?{conflict:false,message:refusal}:configInspection(profile,approved,name,action==='migrate'?'migrate':'inspect');
         if(action==='check'){
           const warnings=runtimeNotices(ctx,approved,ownership,inspected.conflict);
           if(bindingInvalid)warnings.push('The omniroute profile gateway binding could not be read. Check the binding or use a separate OMP profile.');
           if(pinned && initial.baseUrl && pinned!==normalizedRoot(initial.baseUrl))warnings.push(`Profile binding: ${compareRoot(initial.baseUrl,pinned)}`);
           if(profile.broker && !initial.environment)warnings.push('This profile uses a shared authentication broker; use a separate local-auth profile for omniroute sign-in.');
-          const lines=[inspected.message,`Credential source: ${credentialSource(registry,initial,inspected.conflict)}.`,...warnings];
+          const lines=[inspected.message,`Credential source: ${credentialSource(registry,initial,inspected.conflict,ownership)}.`,...warnings];
           const attention=!!refusal||inspected.conflict||warnings.length>0;
           lines.push(attention?restart:initial.launched?'omniroute extension is active.':'After resolving any launch settings, connect using /login omniroute.');
           notify(lines.join('\n'),attention);return;
@@ -200,13 +200,13 @@ export function registerSetup(pi:ExtensionAPI,profile:GatewayProfile,state:()=>S
         const signal=controller!.signal;
         if(signal.aborted)return;
         let next:string;
-        try{next=await removeGeneratedFields(file,root,provider,keys);}
+        try{next=removeGeneratedFields(file,root,provider,keys);}
         catch(error){
           if(!(error instanceof SetupRefusal))throw error;
           notify(`${details}\n${error.message} ${manual} ${restart}`,true);return;
         }
         if(signal.aborted)return;
-        if(process.getuid===undefined){
+        if(process.platform==='win32' || process.getuid===undefined){
           // The public host APIs cannot verify private backup ACLs or preserve
           // an existing Windows file's DACL across a same-volume rename.
           notify(`${details}\nAutomatic migration cannot verify owner-only file permissions on this host. ${manual} ${restart}`,true);return;
@@ -230,7 +230,7 @@ export function registerSetup(pi:ExtensionAPI,profile:GatewayProfile,state:()=>S
         const final=locateSetupFile(profile.agentDir,name);
         if(!final || final.path!==file.location.path)throw new Error();
         const result=readSetupFile(final);
-        if(result.text!==next || !mapping(await parseSetupFile(final.name,result.text)))throw new Error();
+        if(result.text!==next || !mapping(parseSetupFile(final.name,result.text)))throw new Error();
         notify(`Migrated ${fileName}. ${restart} To undo, quit OMP and restore ${fileName} from the private ${backup} backup in this profile.`);
       }catch(error){
         if(backup)notify(`Could not verify the final model configuration. Quit OMP, review it, and use the private ${backup} backup to recover if needed.`,true);

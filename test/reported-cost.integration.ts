@@ -6,7 +6,7 @@ import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
 import type { Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {AuthStorage,generateImage} from '@oh-my-pi/pi-ai';
+import {AuthStorage,generateImage,getOAuthProviders} from '@oh-my-pi/pi-ai';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Agent} from '@oh-my-pi/pi-agent-core';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
@@ -388,7 +388,7 @@ type BoundSession={
   shutdown:()=>Promise<void>;
 };
 type SelectionHost={sessionManager:SessionManager;current:()=>Model|undefined;setModel:(next:Model)=>Promise<boolean>};
-type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean};
+type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean;confirm?:()=>Promise<boolean>};
 type DiscoveryFetch=(...args:Parameters<typeof fetch>)=>ReturnType<typeof fetch>;
 type BindFactory=(sessionId?:string,settings?:Record<string,string>,discover?:DiscoveryFetch,
   kind?:ExtensionContext['agent']['kind'],restore?:string|SelectionHost,options?:BindingOptions)=>Promise<BoundSession>;
@@ -438,8 +438,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         ?{kind,id:'0-Explore',name:'explore',parentId:'Main',depth:1}
         :{kind,id:'Main',name:'main',depth:0};
       const ctx={modelRegistry:registry,models:{current:selection?.current??(()=>selected)},isIdle:options.isIdle??(()=>true),hasUI:options.ui??false,
-        agent,sessionManager:selection?.sessionManager??{getSessionId:()=>sessionId},
-        ui:{notify:(message:string,type?:string)=>{uiWrites++;notifications++;notice=message;noticeType=type;},setStatus:()=>{uiWrites++;}},
+        agent,sessionManager:selection?.sessionManager??{getSessionId:()=>sessionId},mode:options.confirm?'tui':'print',
+        ui:{confirm:options.confirm,notify:(message:string,type?:string)=>{uiWrites++;notifications++;notice=message;noticeType=type;},setStatus:()=>{uiWrites++;}},
         setTimeout:(callback:()=>Promise<unknown>)=>{
           timeouts.set(++nextTimerId,callback);return nextTimerId;
         },
@@ -587,6 +587,35 @@ async function nativeExchange(target:Model,requestId:string,options:SimpleStream
   expect(calls[0].redirect).toBe('manual');expect(calls[0].body.model).toBe(target.id);
   return calls[0];
 }
+
+test('a confirmed lease fences only this native chat wire, even without request inspection, and /clear retires it',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const id='lease-transcript';
+    let owner:string|null=null;
+    const main=await bind(id,{OMNIROUTE_LEASES:'true',OMNIROUTE_INSPECT_REQUESTS:'false'},async(input,init)=>{
+      const wire=new Request(input,init);
+      if(new URL(wire.url).pathname==='/v1/session-leases'){
+        expect(wire.headers.get('authorization')).toBe('Bearer fixture-key');
+        expect(await wire.json()).toEqual({action:'acquire',model:chatRow.id});
+        owner=wire.headers.get('X-OmniRoute-Lease-Owner');
+        return Response.json({state:'ACTIVE',generation:23,expiresAt:new Date(Date.now()+120000).toISOString()});
+      }
+      return nativeCatalog();
+    },'main',{sessionManager:{getSessionId:()=>id} as SessionManager,current:()=>registry.find('omniroute',chatRow.id),setModel:async()=>true},
+    {ui:true,confirm:async()=>true});
+    const result=await main.command('omniroute-lease','acquire');
+    expect(result).toMatch(/exclusive lease.*expires/i);
+    expect(owner).toMatch(/^vlo_/);
+    await main.beginTurn();
+    const leased=await main.completeTurn('with-lease',id);
+    expect(leased.get('X-OmniRoute-Lease-Owner')).toBe(owner);
+    expect(leased.get('X-OmniRoute-Lease-Generation')).toBe('23');
+    await main.clear();await main.beginTurn();
+    const next=await main.completeTurn('after-clear',id);
+    expect(next.has('X-OmniRoute-Lease-Owner')).toBe(false);
+    expect(next.has('X-OmniRoute-Lease-Generation')).toBe(false);
+  });
+},10000);
 
 async function nativeRequest(registry:ModelRegistry,requestId:string,sessionId?:string,parentSessionId?:string,messages=false){
   const target=registry.find('omniroute',messages?messagesRow.id:chatRow.id);
@@ -1002,6 +1031,31 @@ async function seedLegacyChat(previous:ModelRegistry,sourceId:string){
   await previous.refreshRuntimeProviders('online');
   expect(previous.find('omniroute',legacyRow.id)?.api).toBe('omniroute-chat');
 }
+
+test('restoring a legacy-only roster retains native login and the saved credential over the launch key',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const select=()=>getOAuthProviders().find(p=>p.id==='omniroute' && p.available);
+    const loginKey='fixture-saved-login';
+    registry.authStorage.keys.setResolver(async value=>value);
+    const session=await bind('legacy-profile',privateEnv,async(input,init)=>{
+      if(new Headers(init?.headers).get('authorization')!==`Bearer ${loginKey}`)return new Response(null,{status:503});
+      if(String(input).includes('/me/sessions'))return Response.json({sessions:[],offset:0,limit:1,total:0});
+      if(String(input).includes('limit=1'))return Response.json({data:[chatRow]});
+      return new Response(null,{status:503});
+    },'main',legacyRow.id,{deferStart:true});
+    expect(select()?.name).toBe('omniroute');
+    const answers=['yes',loginKey];
+    await registry.authStorage.oauth.login('omniroute',{
+      onAuth(){throw new Error('Unexpected browser redirect');},onPrompt:async()=>answers.shift()??'',signal:new AbortController().signal,
+    });
+    await session.start();
+    expect(session.selected?.api).toBe('omniroute-chat');
+    expect(getProviderHooks('omniroute')?.stream).toBeUndefined();
+    expect(select()?.name).toBe('omniroute');
+    expect(await registry.getApiKeyForProvider('omniroute')).toBe(loginKey);
+  },seedLegacyChat,'live',async root=>(pi,env,fetchImpl,adapter)=>installOmniRoute(pi,env,fetchImpl,adapter,
+    {agentDir:root,profilesDir:join(root,'profiles'),name:'test',broker:false}));
+},10000);
 
 for(const [entry,send] of [['streamSimple',streamSimple],['stream',stream]] as const){
   test(`sessionless ${entry} protects the first offline 1.8.1 cached chat and recovers native dispatch`,async()=>{

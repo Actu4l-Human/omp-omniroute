@@ -1,11 +1,13 @@
 import {createHash} from 'node:crypto';
-import {realizesPriorityServiceTier,serviceTierFamily,type Model} from '@oh-my-pi/pi-ai/types';
+import {realizesPriorityServiceTier,serviceTierFamily,type Model,type ServiceTier} from '@oh-my-pi/pi-ai';
 import {signal,type JSXNode,type KeyEvent,type TextEdit} from '@oh-my-pi/pi-tui';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import {button,node,text} from './dashboard-ui.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
+import {inspectedHostModel,manualCompaction,modelDiagnostics,type ModelTierInspection} from './model-diagnostics.ts';
 import {modelFilters,modelProviders,reasoningEvidence,visionEvidence,type ModelChoice} from './model-inspector.ts';
+import {gatewayTierRoute,modelSwitchCapabilities,sameModel,switchAdvancedOnBranch,type BrowserEffort,type BrowserTier,type ModelControlHost} from './model-switch.ts';
 import {redactText} from './telemetry.ts';
 
 interface BrowserOptions {
@@ -17,6 +19,9 @@ interface BrowserOptions {
   registered:()=>Model[];
   idle:()=>boolean;
   select:(model:Model)=>Promise<boolean>;
+  controls:ModelControlHost;
+  latestInspection?:()=>ModelTierInspection|undefined;
+  configure?:(id:string)=>void;
   health:(id:string,signal?:AbortSignal)=>Promise<unknown>;
   close:()=>void;
   store?:LocalStore;
@@ -27,15 +32,22 @@ const maxQuery=512;
 const stale='Catalog or session changed. Close and reopen.';
 const kinds={chat:'Chat',embedding:'Embedding',image:'Image',tts:'Speech',stt:'Transcription',rerank:'Rerank'};
 const flags=['yes','no','unknown'];
-const nonRepeatingKeys={enter:true,s:true,c:true,f:true,b:true,g:true,v:true,h:true,escape:true};
+const nonRepeatingKeys={enter:true,s:true,c:true,f:true,b:true,g:true,v:true,h:true,p:true,e:true,t:true,escape:true};
+const tierNames:Record<ServiceTier|BrowserTier,string>={auto:'Auto',default:'Default',flex:'Flex',scale:'Scale',
+  priority:'Priority',ultrafast:'Ultrafast',clear:'Clear override'};
 const healthStates=['ok','cooling','disabled','unavailable','unknown','blocked'];
 const number=new Intl.NumberFormat('en-US');
 type View='list'|'filters'|'detail'|'compare'|'confirm';
 type Fact=readonly [label:string,value:string];
+interface SwitchReview {
+  index:number;revision:number;model:Model;active:Model|undefined;leaf:string|null|undefined;
+  efforts:BrowserEffort[];effort?:BrowserEffort;currentEffort?:BrowserEffort|'inherit';
+  tiers:BrowserTier[];tier?:BrowserTier;currentTier?:ServiceTier;
+}
 
 // Terminal text has no use for escape or bidi controls. Keep the routing ID unchanged.
 function safe(value:string):string {
-  return redactText(value.replace(/\p{Cf}/gu,'').replace(/(?:https?|file):\/\/\S+/gi,'[redacted]'));
+  return redactText(value.replace(/[\p{Cf}\u2028\u2029]/gu,' ').replace(/(?:https?|file):\/\/\S+/gi,'[redacted]'));
 }
 
 function healthLabel(value:unknown,id:string):string {
@@ -64,8 +76,7 @@ function fastLabel(choice:ModelChoice,model:Model|undefined):string {
   if(/^(?:claude\/)?(?:gh|github|ghe-copilot)\//.test(choice.id))return 'Unavailable · gateway adapter strips the tier';
   if(!model)return 'Unconfirmed · no current selectable mapping';
   if(!serviceTierFamily(model) || !realizesPriorityServiceTier('priority',model))return 'Unavailable on this OMP mapping';
-  return /^(?:cx|codex)\//.test(choice.id)?'Eligible to request Priority · serving not confirmed':
-    'OMP can request Priority · gateway support unconfirmed';
+  return gatewayTierRoute(choice,model)?'Eligible to request Priority · serving not confirmed':'Unavailable · gateway tier support is unverified';
 }
 
 function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog['rejections']):Fact[] {
@@ -90,6 +101,19 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
     if(evidence.advertisedEfforts?.length)rows.push(['Reported efforts',evidence.advertisedEfforts.join(', ')]);
     if(evidence.policy)rows.push(['Gateway policy',evidence.policy]);
     if(model.imageCountBudget!==undefined)rows.push(['Image budget',String(model.imageCountBudget)]);
+    if(model.maxContextWindow)rows.push(['Extended context',`${number.format(model.maxContextWindow)} tokens`]);
+    if(model.contextPromotionTarget)rows.push(['Promote to',safe(model.contextPromotionTarget)]);
+    if(model.compactionModel)rows.push(['Compact with',safe(model.compactionModel)]);
+    const diagnostics=modelDiagnostics(registered);
+    const manual=manualCompaction(details);
+    if(manual)rows.push(['Manual compaction',manual]);
+    if(diagnostics.tokenizer)rows.push(['Tokenizer',diagnostics.tokenizer]);
+    const lifetime=diagnostics.promptCache;
+    if(lifetime)rows.push(['Prompt cache lifetime',[lifetime.shortSeconds!==undefined?`short ${number.format(lifetime.shortSeconds)}s`:undefined,
+      lifetime.longSeconds!==undefined?`long ${number.format(lifetime.longSeconds)}s`:undefined].filter(Boolean).join(' · ')]);
+    if(diagnostics.remoteCompaction)rows.push(['Native remote compaction',diagnostics.remoteCompaction]);
+    if(model.input.includes('audio'))rows.push(['Audio input','Verified direct Responses']);
+    if(model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead)rows.push(['Video','Native video_read · frame and audio extraction']);
   }
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);
@@ -114,12 +138,12 @@ function filterFields(choices:ModelChoice[]) {
 }
 
 export function modelBrowser(options:BrowserOptions) {
-  const revision=signal(0),{choices,size,current,signal:scope,store}=options;
+  const revision=signal(0),{choices,size,current,signal:scope,store,controls}=options;
   const fields=filterFields(choices),values=fields.map(()=>0),favourites=new Set<string>(),hashes:string[]=[];
   const pinned:number[]=[];
   let shown=choices.map((_choice,i)=>i),listIndex=0,factPage=0,fieldIndex=0,view:View='list';
   let query='',cursor=0,editing=false,onlyFavourites=false,notice='';
-  let saving=false,loading=!!store,switching=false,confirm: {index:number;action:string}|undefined,confirmCount=0;
+  let saving=false,loading=!!store,switching=false,confirm:SwitchReview|undefined,confirmCount=0;
   let probe:AbortController|undefined,health='Not checked';
   const update=()=>revision.update(n=>n+1);
   const pageLimit=()=>Math.min(12,Math.max(1,size().rows-10));
@@ -143,7 +167,7 @@ export function modelBrowser(options:BrowserOptions) {
     update();
   }
   function setQuery(value:string,at:number) {
-    const clean=value.replace(/\p{Cf}/gu,'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ')
+    const clean=value.replace(/[\p{Cf}\p{Cc}\u2028\u2029]/gu,' ')
       .replace(/(?:https?|file):\/\/\S+|\bBearer\s+[^\s;,]+|\bsk-[A-Za-z0-9_-]{8,}/gi,'[redacted]').slice(0,maxQuery);
     cursor=Math.max(0,Math.min(clean.length,at));
     if(query===clean){update();return;}
@@ -171,13 +195,18 @@ export function modelBrowser(options:BrowserOptions) {
     values[fieldIndex]=(values[fieldIndex]+direction+items.length)%items.length;
     refresh();
   }
+  function storedFavourites(data:unknown) {
+    const entries=new Set<string>();
+    if(Array.isArray(data))for(const entry of data.slice(0,maxFavourites)){
+      if(typeof entry==='string' && /^[a-f0-9]{64}$/.test(entry))entries.add(entry);
+    }
+    return entries;
+  }
   async function loadFavourites(storage:LocalStore) {
     try {
       const data=await storage.read('favourites');
       if(!current())return;
-      if(Array.isArray(data))for(const entry of data.slice(0,maxFavourites)){
-        if(typeof entry==='string' && /^[a-f0-9]{64}$/.test(entry))favourites.add(entry);
-      }
+      for(const entry of storedFavourites(data))favourites.add(entry);
       refresh(false);
     }catch {if(current())screen('Could not read saved favourites.');}
     finally {loading=false;if(current())update();}
@@ -188,7 +217,16 @@ export function modelBrowser(options:BrowserOptions) {
     if(!remove && favourites.size>=maxFavourites){screen('Favourites are full. Remove one before adding another.');return;}
     if(store){
       saving=true;update();
-      try{await store.write('favourites',remove?[...favourites].filter(value=>value!==digest):[...favourites,digest]);}
+      try{
+        if(store.update)await store.update('favourites',data=>{
+          if(!current())return data;
+          const saved=storedFavourites(data);
+          if(remove)saved.delete(digest);else saved.add(digest);
+          if(saved.size>maxFavourites)throw new Error('Favourites are full.');
+          return [...saved];
+        });
+        else await store.write('favourites',remove?[...favourites].filter(value=>value!==digest):[...favourites,digest]);
+      }
       catch{if(current())screen('Could not save favourites. No change made.');return;}
       finally{saving=false;if(current())update();}
       if(!current())return;
@@ -221,27 +259,105 @@ export function modelBrowser(options:BrowserOptions) {
       screen('The selector cannot be displayed unambiguously. No switch made.');return;
     }
     if(!options.idle()){screen('Switch models only while the session is idle.');return;}
-    if(!exactModel(row,options.registered(),current)){screen('This model is not selectable in the current OmniRoute catalog.');return;}
+    const model=exactModel(row,options.registered(),current);
+    if(!model){screen('This model is not selectable in the current OmniRoute catalog.');return;}
+    if(!controls.canSwitch(model)){screen('Catalog or credentials changed. No switch made.');return;}
+    const capabilities=modelSwitchCapabilities(row,model,controls);
+    confirm={index:shown[listIndex],revision:++confirmCount,model,active:controls.model(),leaf:controls.branch?.getLeafId(),...capabilities,
+      currentEffort:controls.thinking?.get(),currentTier:controls.tiers?.get().openai};
     stopProbe();changeView('confirm');
-    confirm={index:shown[listIndex],action:`confirm-${++confirmCount}`};
+  }
+  function cycleReview(kind:'effort'|'tier') {
+    if(!confirm)return;
+    if(kind==='effort'){
+      if(!confirm.efforts.length)return;
+      const index=confirm.effort===undefined?-1:confirm.efforts.indexOf(confirm.effort);
+      confirm.effort=confirm.efforts[index+1];
+    }else{
+      if(!confirm.tiers.length)return;
+      const index=confirm.tier===undefined?-1:confirm.tiers.indexOf(confirm.tier);
+      confirm.tier=confirm.tiers[index+1];
+    }
+    confirm.revision=++confirmCount;update();
   }
   async function confirmSwitch() {
     if(view!=='confirm' || !confirm || switching)return;
-    const {index}=confirm;
+    const review=confirm,{index,active,leaf,effort,tier}=review,row=choices[index];
     confirm=undefined;changeView('detail');
     if(!current()){screen(stale);return;}
-    // The authenticated list may have changed independently of this dialog's snapshot.
-    const row=choices[index];
     const model=exactModel(row,options.registered(),current);
-    if(!model){screen('This model is not selectable in the current OmniRoute catalog.');return;}
+    if(!model || !sameModel(model,review.model)){screen('This model is not selectable in the current OmniRoute catalog.');return;}
     if(!options.idle()){screen('Switch models only while the session is idle.');return;}
-    if(!current(model)){screen(stale);return;}
-    switching=true;screen('Waiting for OMP to switch models…');
+    if(!controls.canSwitch(model)){screen('Catalog or credentials changed. No switch made.');return;}
+    if(!sameModel(controls.model(),active) || controls.branch?.getLeafId()!==leaf ||
+      (effort!==undefined && controls.thinking?.get()!==review.currentEffort) || (tier!==undefined && controls.tiers?.get().openai!==review.currentTier)){
+      screen('The current model, session branch or controls changed. Review the switch again.');return;
+    }
+    const capabilities=modelSwitchCapabilities(row,model,controls);
+    if((effort!==undefined && !capabilities.efforts.includes(effort)) || (tier!==undefined && !capabilities.tiers.includes(tier))){
+      screen('The requested controls are no longer selectable. Review the switch again.');return;
+    }
+    const hasOptions=effort!==undefined || tier!==undefined;
+    const keep=hasOptions && sameModel(active,model);
+    switching=true;screen(keep?'Applying session controls…':'Waiting for OMP to switch models…');
+    const changed=keep?`Active: ${safe(row.selector)}.`:`Switched to ${safe(row.selector)}.`;
+    let accepted=false,applied='';
     try {
-      const accepted=await options.select(model);
-      if(current())screen(accepted?`Switched to ${safe(row.selector)}.`:'OMP did not switch models. Check provider authentication or model availability.');
-    }catch{if(current())screen('OMP could not switch models. Check provider authentication or model availability.');}
-    finally{switching=false;if(current())update();}
+      // Native setModel reassigns the default role and abandons a retry walk.
+      // Adjusting only effort/tier on the active model must not do either.
+      accepted=keep || await options.select(model);
+      if(!current())return;
+      if(!accepted){screen('OMP did not switch models. Check provider authentication or model availability.');return;}
+      const selected=controls.model();
+      if(!hasOptions){
+        screen(!controls.canSwitch(model) || !options.idle()?'OMP accepted the switch, but session state changed before verification.':
+          selected && !sameModel(selected,model)?'OMP accepted the switch, but this model is no longer selected.':changed);
+        return;
+      }
+      const registered=exactModel(row,options.registered(),current);
+      if(!controls.branch || leaf===undefined || !controls.canSwitch(model) || !options.idle() || !sameModel(selected,model) ||
+        !sameModel(registered,model) || (keep?controls.branch.getLeafId()!==leaf:!switchAdvancedOnBranch(controls.branch,leaf,row.selector)) ||
+        (tier!==undefined && controls.tiers?.get().openai!==review.currentTier)){
+        screen('OMP accepted the switch, but ownership or session state changed. Options were not applied.');return;
+      }
+      const available=modelSwitchCapabilities(row,selected,controls);
+      if((effort!==undefined && !available.efforts.includes(effort)) || (tier!==undefined && !available.tiers.includes(tier))){
+        screen(`${changed} Model capabilities changed; options were not applied.`);return;
+      }
+      const appliedLeaf=controls.branch.getLeafId();
+      if(effort!==undefined && controls.thinking){
+        controls.thinking.set(effort);
+        if(!current())return;
+        const actual=controls.thinking.get();
+        if(actual!==effort){screen(`${changed} OMP kept thinking at ${safe(actual??'no concrete effort')}.${tier?' Tier not applied.':''}`);return;}
+        applied=` Thinking: ${effort}.`;
+      }
+      if(tier!==undefined && controls.tiers){
+        const nextLeaf=controls.branch.getLeafId();
+        const entry=nextLeaf!==null && nextLeaf!==appliedLeaf && controls.branch.getEntry(nextLeaf);
+        const sameBranch=nextLeaf===appliedLeaf || effort!==undefined && entry && entry.type==='thinking_level_change' &&
+          entry.parentId===appliedLeaf && entry.thinkingLevel===effort;
+        if(!sameBranch || !controls.canSwitch(model) || !options.idle() || !sameModel(controls.model(),model) ||
+          controls.tiers.get().openai!==review.currentTier){
+          if(current())screen(`${changed}${applied} Session state changed; tier not applied.`);
+          return;
+        }
+        controls.tiers.set(tier);
+        if(!current())return;
+        if(controls.tiers.get().openai!==(tier==='clear'?undefined:tier)){
+          screen(`${changed}${applied} OMP did not apply the requested tier.`);
+          return;
+        }
+        applied+=tier==='clear'?' OpenAI tier override cleared.':` Tier preference: ${tierNames[tier]} · serving not confirmed.`;
+      }
+      if(current())screen(`${changed}${applied}`);
+    }catch {
+      if(!current())return;
+      if(accepted)screen(`${changed}${applied} OMP could not verify all requested options.`);
+      else if(sameModel(controls.model(),model))screen('OMP reported an error, but the proposed model is currently selected.'+
+        (hasOptions?' Options were not applied.':''));
+      else screen('OMP could not verify the switch. Check model selection, provider credentials or availability.');
+    }finally{switching=false;if(current())update();}
   }
   function back() {
     if(editing){editing=false;update();}
@@ -258,7 +374,11 @@ export function modelBrowser(options:BrowserOptions) {
       return true;
     }
     if(!current()){if(view==='confirm'){confirm=undefined;changeView('detail');}screen(stale);return true;}
-    if(view==='confirm')return true;
+    if(view==='confirm'){
+      if(id==='e')cycleReview('effort');
+      if(id==='t')cycleReview('tier');
+      return true;
+    }
     if(switching)return true;
     if(view==='filters'){
       switch(id){
@@ -282,6 +402,12 @@ export function modelBrowser(options:BrowserOptions) {
         case 'f':case 'favourite':if(view==='detail' && choice()?.model)void favourite(index);break;
         case 'h':case 'health':if(view==='detail')void checkHealth();break;
         case 's':case 'switch':if(view==='detail')switchModel();break;
+        case 'p':case 'policy':{
+          const row=choice();
+          if(!options.configure || view!=='detail' || !row || !exactModel(row,options.registered(),current))break;
+          if(!options.idle()){screen('Edit context policy only while idle.');break;}
+          stopProbe();options.configure(row.id);break;
+        }
         default:return false;
       }
       return true;
@@ -336,10 +462,11 @@ export function modelBrowser(options:BrowserOptions) {
     return action(event.id);
   }
   function details(indices:number[],limit:number,narrow:boolean):JSXNode {
-    const models=options.registered();
+    const models=options.registered(),active=controls.model();
     const columns=indices.map(index=>{
       const row=choices[index];
-      return facts(row,exactModel(row,models,current),options.rejections);
+      const selected=inspectedHostModel(active,row.id,row.speech,row.model?.api);
+      return facts(row,selected && current(selected)?selected:exactModel(row,models,current),options.rejections);
     });
     const labels=[...new Set(columns.flatMap(items=>items.map(([label])=>label)))];
     const comparable=columns.length>1;
@@ -348,7 +475,7 @@ export function modelBrowser(options:BrowserOptions) {
     // A resize can change the page count. Clamp state before the next navigation.
     factPage=Math.min(factPage,pages-1);
     const start=factPage*page;
-    const lines=labels.slice(start,start+page).flatMap(label=>{
+    const lines=labels.slice(start,start+page).flatMap<JSXNode>(label=>{
       const values=columns.map(items=>items.find(([name])=>name===label)?.[1]??'—');
       if(!comparable){
         const line=`${label}: ${values[0]}`;
@@ -391,9 +518,19 @@ export function modelBrowser(options:BrowserOptions) {
         onSelect:id=>action('row',id),onActivate:id=>action('row',id),children:shown.slice(start,start+limit).map(at=>{
           const row=choices[at],selector=safe(row.selector);
           const star=favourites.size>0 && favourites.has(hash(at)),pin=pinned.indexOf(at);
-          const label=`${star?'★ ':''}${pin>=0?`${pin?'B':'A'} `:''}${safe(row.model?.name??row.selector)}`;
+          const name=safe(row.model?.name??row.selector);
+          const label=`${star?'★ ':''}${pin>=0?`${pin?'B':'A'} `:''}${name}`;
+          const limits=row.details?.limits;
+          const detail=!narrow && row.model?[
+            !name.includes(row.id) && selector,
+            (limits?.contextLength || limits?.maxInputTokens) && `${number.format(limits.contextWindow)} ctx`,
+            row.details?.tools===true && 'Tools',row.model.input.includes('image') && 'Vision',
+            row.model.input.includes('audio') && 'Audio',row.model.compat && 'supportsVideoRead' in row.model.compat && row.model.compat.supportsVideoRead && 'Video',
+            row.model.maxContextWindow && 'Extended',row.model.contextPromotionTarget && 'Promote',row.model.voice && 'Saved voice',
+            row.model.reasoning && 'Reasoning',row.details?.pricingStatus==='estimated' && 'Estimated price',
+          ].filter(Boolean).join(' · '):undefined;
           return node('item',{key:String(at),role:'omp.model.choice',aria:`Inspect ${selector}`,title:selector,label,
-            detail:!narrow && row.model?selector:undefined,value:row.details?kinds[row.details.kind]:'Rejected'});
+            detail,value:row.details?kinds[row.details.kind]:'Rejected'});
         })}),
       text(narrow?'↑↓ Move · PgUp/Dn · Enter inspect':'↑↓ Move · PgUp/Dn Page · Enter Inspect · Tab Search'),
       node('row',{gap:'xs',children:[button('filters','G Filters'),button('favourite','F Star',!choice()?.model || saving || loading),
@@ -409,24 +546,46 @@ export function modelBrowser(options:BrowserOptions) {
     let body:JSXNode;
     if(view==='filters')body=filterView();
     else if(view==='compare')body=details(pinned,factLimit,narrow);
-    else if(view==='confirm' && confirm)body=[text('Switch the current OMP model?','strong'),
-      node('text',{spans:[{t:choices[confirm.index].selector,s:'accent'}],wrap:'char'}),
-      text('Enter: switch active chat model · Esc: cancel'),button(confirm.action,'Confirm model switch')];
+    else if(view==='confirm' && confirm){
+      const review=confirm,row=choices[review.index],active=review.active;
+      const inspection=options.latestInspection?.();
+      const currentLabel=active?safe(`${active.provider}/${active.id}`):'No active model';
+      const tier=review.currentTier && Object.hasOwn(tierNames,review.currentTier)?tierNames[review.currentTier]:'No override';
+      const requested=inspection?.requestedTier,reported=inspection?.servedTier;
+      body=[text('Review OMP model switch','strong'),
+        node('text',{spans:[{t:`Current: ${currentLabel}`,s:'muted'}],wrap:'char',lines:2}),
+        node('text',{spans:[{t:`Proposed: ${row.selector}`,s:'accent'}],wrap:'char'}),
+        review.efforts.length>0 && text(`Thinking: ${safe(review.currentEffort??'No concrete effort')} → ${review.effort??'Let OMP choose'}`),
+        review.efforts.length>0 && button(`effort-${review.revision}`,'E Change thinking effort'),
+        review.tiers.length>0 && text(`Tier: ${tier} → ${review.tier?tierNames[review.tier]:'Unchanged'}`),
+        review.tiers.length>0 && node('text',{spans:[{t:'OpenAI family · session scope · serving not guaranteed'+
+          (review.tier==='priority'?' · may cost more':''),s:'muted'}],wrap:'word',lines:2}),
+        review.tiers.length>0 && button(`tier-${review.revision}`,'T Change tier'),
+        inspection?.requestedModel===row.id && node('text',{spans:[{t:`Last request · Requested: ${safe(requested==='not-requested'?'none':requested??'unobserved')} · `+
+          `Reported: ${safe(!reported || reported==='unknown'?'not reported':reported)}`,s:'muted'}],wrap:'word',lines:2}),
+        text('Enter to apply · Esc to cancel'),button(`confirm-${review.revision}`,'Confirm model switch')];
+    }
     else if(view==='detail' && choice())body=[details([shown[listIndex]],factLimit,narrow),
       node('row',{gap:'xs',children:[button('health','H Health',!choice()?.model || !!probe),button('favourite','F Star',!choice()?.model || saving || loading),
-        button('switch',narrow?'S Switch':'S Switch model',choice()?.details?.kind!=='chat' || switching)]})];
+        button('switch',narrow?'S Switch':'S Switch model',choice()?.details?.kind!=='chat' || switching)]}),
+      options.configure && choice()?.details?.kind==='chat' && button('policy','P Context policy',switching)];
     else body=listView(pageLimit(),narrow);
-    return [body,notice && node('text',{spans:[{t:notice,s:switching?'muted':'accent'}],wrap:'word',lines:2}),
+    return [body,notice && node('text',{spans:[{t:notice,s:switching?'muted':'accent'}],wrap:'word',lines:narrow?4:2}),
       (view==='compare' || view==='detail') && node('row',{gap:'xs',children:[button('up','↑ Facts'),button('down','↓ Facts'),button('escape','Esc Back')]}),
       (view==='confirm'||view==='filters') && button('escape',view==='confirm'?'Cancel':'Esc Back')];
   }
   if(store)void loadFavourites(store);
-  return node('overlay',{key:'omniroute-model-browser',role:'omp.overlay.models',head:'OmniRoute · Model browser',anchor:'center',size:'lg',modal:true,
+  return node('overlay',{key:'omniroute-model-browser',role:'omp.overlay.models',head:`${PROVIDER} · Model browser`,anchor:'center',size:'lg',modal:true,
     term:{width:'full'},
     onKey:key,onPaste:paste=>{if(!editing || view!=='list' || !current())return false;
       setQuery(query.slice(0,cursor)+paste.text.slice(0,maxQuery)+query.slice(cursor),cursor+paste.text.length);return true;},
     onAction:(act,event)=>{
-      if(view==='confirm' && confirm && act===confirm.action && event.key.split('/').at(-1)===act)void confirmSwitch();
-      else if(act!=='row')action(act);
+      if(view==='confirm' && confirm){
+        if(act==='escape' || act==='close'){action(act);return;}
+        if(event.key.slice(event.key.lastIndexOf('/')+1)!==act)return;
+        if(act===`confirm-${confirm.revision}`)void confirmSwitch();
+        else if(act===`effort-${confirm.revision}`)action('e');
+        else if(act===`tier-${confirm.revision}`)action('t');
+      }else if(act!=='row')action(act);
     },children:render});
 }

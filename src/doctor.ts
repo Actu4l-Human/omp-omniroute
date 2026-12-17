@@ -1,4 +1,5 @@
-import {isModelId,usesChatAdapter,type Config} from './catalog.ts';
+import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
+import {isModelId,mapCatalog,PROVIDER,usesChatAdapter,type Config} from './catalog.ts';
 import {getCatalogPages} from './catalog-pages.ts';
 import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,gatewayUrl} from './gateway.ts';
@@ -8,7 +9,7 @@ import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
 import {SELF_STATUS_SKIPPED} from './usage.ts';
-import {describeRoles,displayModelId,retiredClaudeWebId,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
+import {describeRoles,displayModelId,retiredClaudeWebId,kimiReplacement,roleSettings,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
 
 export interface DoctorCheck {id:string;status:'ok'|'warning'|'error'|'unavailable';message?:string}
 type ReportCheck=DoctorCheck & {message:string};
@@ -17,6 +18,7 @@ interface DoctorOverrides extends OverrideDiagnostics {
  omittedUnmatched?:number;
 }
 export interface DoctorReport {
+ native?:Awaited<ReturnType<typeof nativeDiagnostics>>;
  checks:ReportCheck[];version?:string;modelCount?:number;overrides?:DoctorOverrides;roles?:RoleDiagnostics;gateway:GatewayEvidence;
  health?:{total:number;states:Record<string,number>;coverage:{catalog:number;matched:number;unobserved:number;healthOnly:number}};
 }
@@ -119,7 +121,7 @@ function isSnapshot(value:unknown):boolean {
  return false;
 }
 
-function isLegacyUsage(root:Record<string,unknown>):boolean {
+export function isLegacyUsage(root:Record<string,unknown>):boolean {
  if(root.allowed!==true)return false;
  if(root.personal!=null && !hasMeasurements(root.personal,['dailySpentUsd','dailyLimitUsd','weeklySpentUsd','weeklyLimitUsd','fiveHourSpentUsd','fiveHourLimitUsd']))return false;
  if(root.provider!=null && !isSnapshot(root.provider))return false;
@@ -192,7 +194,44 @@ function summarizeCatalog(rows:unknown[],ids:Set<string>,headers:Headers,secrets
  return catalog;
 }
 
-export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string,roleContext?:RoleContext):Promise<DoctorReport>{
+type Runtime=RoleContext & {tools?:Pick<ExtensionAPI,'getActiveTools'|'getAllTools'>};
+const nativeNames=new Set(['models','route','preflight','translate','sound','music','ocr','upscale','fetch','map','moderate',
+  'classify','image_edit','video','embed','rerank','semantic_search','compare_models','health'].map(id=>`omniroute_${id}`));
+async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:DoctorReport,catalog?:RoleCatalog){
+ const {settings}=await roleSettings(ctx);
+ const gates=settings && process.versions.bun?await import('@oh-my-pi/pi-coding-agent/tools/settings').catch(()=>undefined):undefined;
+ const registered=tools?.getAllTools?.().map(tool=>tool.name),active=tools?.getActiveTools?.();
+ const models=catalog && mapCatalog(catalog.payload,config,catalog.overrides,true).models;
+ const current=ctx.models?.current?.()??ctx.model;
+ const selected=current?.provider===PROVIDER && current.baseUrl===config.baseUrl?current:undefined;
+ const audio=!!selected?.input?.includes('audio');
+ const video=!!selected?.compat && 'supportsVideoRead' in selected.compat && selected.compat.supportsVideoRead===true;
+ const feature=(name:string,setting:string,enabled:boolean|undefined,kind:string,role:string)=>{
+   const assignment=report.roles?.assignments.find(row=>row.role===role);
+   const discovered=models?.filter(row=>row.kind===kind).length;
+   return {setting,enabled,discovered,role,assigned:assignment?!!assignment.selectors.length:false,
+     resolved:assignment?.resolved?.provider===PROVIDER || assignment?.resolved?.provider==='omniroute-speech',
+     registered:registered?.includes(name),active:active?.includes(name),
+     guidance:enabled===false?`Enable ${setting} in OMP to use ${name}.`:discovered===0?'No matching model in this catalog.':
+       registered && !registered.includes(name)?'Not registered for this host/session.':
+       active && !active.includes(name)?'Not active in this session; check the selected tool set.':undefined};
+ };
+ return {credentials:report.gateway.bearer,usageScope:config.usageScope,
+   tools:{
+     tts:feature('tts','speechgen.enabled',settings && gates?.cfgSpeechgenEnabled?.get(settings),'tts','speech'),
+     generate_image:feature('generate_image','generate_image.enabled',settings && gates?.cfgGenerateImageEnabled?.get(settings),'image','image'),
+     video_read:{registered:registered?.includes('video_read'),active:active?.includes('video_read'),supported:video},
+   },
+   agentTools:{mode:config.nativeTools,registered:registered?.filter(name=>nativeNames.has(name)),active:active?.filter(name=>nativeNames.has(name))},
+   attachments:{audio,videoRead:video,images:!!selected?.input?.includes('image'),
+     guidance:!selected?'Select an omniroute chat model to inspect attachment capabilities.':
+       !config.multimodal?'Audio and video inputs require OMNIROUTE_MULTIMODAL and a verified Responses route.':
+       !audio || !video?'Check OMP 19.7+, the exact model’s Responses endpoint, advertised inputs and verified overrides. Video also needs image and audio inputs, tool support and video_read.':
+       'Configured for native media. This check does not upload or test playback.'},
+ };
+}
+
+export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string,roleContext?:Runtime):Promise<DoctorReport>{
  const permissions:GatewayEvidence['permissions']={models:'not-tested',health:'not-tested',sessions:'not-tested',
   'self-usage':'not-tested',usage:'not-tested','self-status':'not-tested'};
  const report:DoctorReport={checks:[],gateway:{inference:'not-tested',bearer:'unconfirmed',permissions}};
@@ -211,6 +250,13 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
     'OmniRoute selections only. Catalog absence means not visible to this key, not proven global removal. A resolved model is a local candidate, not proof of inference. No selections were changed.'});
   }catch{
    report.checks.push({id:'roles',status:'unavailable',message:'Could not read current OMP role diagnostics.'});
+  }
+  try{
+   report.native=await nativeDiagnostics(roleContext,config,report,roleCatalog);
+   report.checks.push({id:'native-tools',status:report.native.agentTools.active?'ok':'unavailable',
+    message:'See native for configured gates, discovered model counts and active tools. A local registration is not proof of inference access.'});
+  }catch{
+   report.checks.push({id:'native-tools',status:'unavailable',message:'This OMP session could not report native tool availability.'});
   }
   return report;
  }
@@ -245,7 +291,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   const catalog=report.gateway.catalog=summarizeCatalog(payload.data,catalogIds,headers,secrets);
   const {freshness,completeness,unusableRows:malformed}=catalog;
   const uncertain=freshness!=='unconfirmed'||completeness==='partial'||completeness==='unavailable';
-  if(roleContext)roleCatalog={payload,ids:catalogIds,overrides,absenceUsable:!uncertain && !malformed};
+  if(roleContext || overrides)roleCatalog={payload,ids:catalogIds,overrides,absenceUsable:!uncertain && !malformed};
   permissions.models='observed';
   report.checks.push({id:'models',status:malformed || uncertain?'warning':'ok',message:`Catalog GET succeeded with a bearer token sent (${report.modelCount} models${malformed?`; ${malformed} row(s) lack a usable model ID and are skipped by discovery`:''}).${freshness!=='unconfirmed'?` Gateway served a ${freshness} catalog; data may be out of date.`:''}${completeness==='partial'||completeness==='unavailable'?` Gateway marked the catalog ${completeness}.`:''} Inference was not tested.`});
   const version=headers.get('x-omniroute-version');
@@ -272,7 +318,8 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
    if(unmatched.length===24)break;
    if(!displayModelId(id,secrets))continue;
    const rawId=id.startsWith('omniroute/')?id.slice('omniroute/'.length):id;
-   unmatched.push({id,...(displayModelId(suggestedId,secrets)?{suggestedId}:{}),
+   const suggestion=suggestedId??(roleCatalog?.absenceUsable?kimiReplacement(rawId,catalogIds):undefined);
+   unmatched.push({id,...(displayModelId(suggestion,secrets)?{suggestedId:suggestion}:{}),
     ...(retiredClaudeWebId(rawId)?{reason:'retired-claude-web'}:{})});
   }
   const total=audit.unmatched.length;
@@ -286,6 +333,8 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
  let validated=false,rejected=false;
  async function probe(id:ProbeId):Promise<ReportCheck>{
   if(id==='self-status' && config.liveQuotaRefresh!==true)return {id,status:'unavailable',message:SELF_STATUS_SKIPPED};
+  const blocked=id==='self-status' && key && roleContext?.provider?.activity?.restriction(key);
+  if(blocked)return {id,status:'unavailable',message:blocked};
   permissions[id]='unknown';
   const permission=id==='usage'?'allowUsageCommand permission':id==='health'?'model access':'self:usage scope';
   const warning=(message:string):ReportCheck=>({id,status:'warning',message:id==='sessions'?`${message} ${attribution}`:message});

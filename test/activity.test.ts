@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {Activity,activityCommands,registerActivity} from '../src/activity.ts';
+import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {RequestHistory} from '../src/history.ts';
+import type {Operation,OperationReport} from '../src/operations.ts';
+import type {Registration} from '../src/registration.ts';
+import {sessionTag,type RequestRecord} from '../src/telemetry.ts';
+import type {UsageInsights} from '../src/usage-insights.ts';
+
+const session='fixture-session',key='account-alpha-fixture',other='account-beta-fixture',baseUrl='https://localhost/v1';
+function fixture(){
+  const config=readConfig({OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_SESSION_SUMMARY:'true',OMNIROUTE_CACHE_WARMING:'economical',
+    OMNIROUTE_SESSION_BUDGET_USD:'0.1',OMNIROUTE_DAILY_BUDGET_USD:'1',OMNIROUTE_BUDGET_GUARD:'block'});
+  const catalog=mapCatalog({data:['slow','fast'].map(id=>({id,context_length:32000,pricing:{input:1,output:2},capabilities:{tool_calling:true}}))},config);
+  const inspection=new RequestHistory().bind(session,'main'),notices:string[]=[];
+  let evidence:ReturnType<UsageInsights['signals']>;
+  const model={...catalog.models[0],provider:'omniroute',baseUrl};
+  const ctx={sessionManager:{getSessionId:()=>session},model,models:{current:()=>model},hasUI:true,mode:'tui',agent:{kind:'main'},
+    ui:{notify:(message:string)=>notices.push(message)}} as unknown as ExtensionContext;
+  const provider={inspection,state:{config,catalog},ownsSource:()=>true,ownsDiagnostics:()=>true,
+    ownsCatalog:(value:string)=>value===key,wireSessionId:()=>session} as unknown as Registration;
+  const activity=new Activity(provider,{signals:(value:string)=>value===key?evidence:undefined} as UsageInsights);
+  const handlers=new Map<string,(event:unknown,ctx:ExtensionContext)=>unknown>();
+  registerActivity({on:handlers.set.bind(handlers)} as unknown as ExtensionAPI,provider,activity);
+  const emit=(name:string,event:Record<string,unknown>={})=>handlers.get(name)!({type:name,...event},ctx);
+  async function report(name:string,extra:Partial<Operation>={}){
+    let value:OperationReport|undefined;
+    const op={ctx,config,catalog,activity,activityScope:activity.scope(key),sessionTag:sessionTag(session),catalogCurrent:()=>true,
+      hasSecret:()=>false,current:()=>true,report:async(report:OperationReport)=>{value=report;},...extra} as Operation;
+    await activityCommands.find(row=>row.name===`omniroute-${name}`)!.run(op,'');assert.ok(value);return value;
+  }
+  return {activity,ctx,notices,inspection,emit,report,config,setEvidence:(value:typeof evidence)=>{evidence=value;}};
+}
+const sample=(extra:Partial<RequestRecord>={}):RequestRecord=>({requestedModel:'slow',elapsedMs:1000,ttftMs:200,
+  tokens:{output:80,cacheRead:120},cost:{source:'unknown'},outcome:'stop',observedResponses:1,
+  startedAt:'2026-01-01T00:00:00.000Z',finishedAt:'2026-01-01T00:00:01.000Z',...extra});
+
+test('model statistics use measured completions and compare only available, compatible alternatives',async()=>{
+  const f=fixture(),i=f.inspection;
+  for(let n=0;n<3;n++){
+    f.activity.observe(i,sample({elapsedMs:1800+n}),key,session);
+    f.activity.observe(i,sample({requestedModel:'fast',elapsedMs:400+n}),key,session);
+  }
+  f.activity.observe(i,sample({outcome:'aborted'}),key,session);
+  f.activity.observe(i,sample({elapsedMs:99000}),other,session);
+  const stats=f.activity.models(i,f.activity.scope(key)).get('slow');
+  assert.equal(stats?.samples,3);assert.equal(stats.latencyMs,1801);assert.equal(stats.ttftMs,200);
+  assert.match(JSON.stringify((await f.report('performance')).notes),/fast.*lower median latency/);
+  for(const context of [{catalogCurrent:()=>false},{spendSignals:{at:Date.now(),blockedModels:new Set(['fast'])}}]){
+    assert.doesNotMatch(JSON.stringify((await f.report('performance',context)).notes),/lower median latency/);
+  }
+});
+
+test('a reported-cost guard never turns estimates, another credential, expired windows or unknown use into billed amounts',async()=>{
+  const f=fixture(),i=f.inspection;
+  f.activity.observe(i,sample({cost:{source:'estimated',usd:50}}),key,session);
+  f.activity.observe(i,sample({reportedUsd:50}),other,session);
+  f.activity.observe(i,sample({reportedUsd:50}),undefined,session);
+  assert.equal(f.activity.guard(f.ctx,key),undefined);assert.match(f.activity.guard(f.ctx,other)??'',/session budget/i);
+  f.setEvidence({dailyUsd:9,dailyReset:Date.now()-1,at:Date.now(),blockedModels:new Set()});
+  assert.equal(f.activity.guard(f.ctx,key),undefined);
+  f.setEvidence({dailyUsd:1.01,at:Date.now(),blockedModels:new Set()});
+  assert.match(f.activity.guard(f.ctx,key)??'',/daily budget/i);
+  f.setEvidence(undefined);
+  const row=sample({reportedUsd:.08,discardedAttempts:{count:2,reasons:{},tokens:10,reportedUsd:.03,unpriced:1}});
+  f.activity.observe(i,row,key,session);f.activity.observe(i,row,key,session);
+  assert.match(f.activity.guard(f.ctx,key)??'',/session budget/i);
+  assert.match(JSON.stringify(await f.report('budget')),/0\.11/);
+  f.inspection.cancelDiagnostics();assert.match(f.activity.guard(f.ctx,key)??'',/session budget/i);
+});
+
+test('unknown spend warnings are scoped and do not repeat when inspection has never recorded a charge',()=>{
+  const f=fixture();
+  f.config.inspectRequests=false;
+  for(let i=0;i<3;i++)assert.equal(f.activity.guard(f.ctx,key),undefined);
+  assert.equal(f.notices.filter(value=>value.includes('session spend')).length,1);
+  assert.equal(f.notices.filter(value=>value.includes('daily spend')).length,1);
+  f.activity.guard(f.ctx,other);
+  assert.equal(f.notices.filter(value=>value.includes('session spend')).length,2);
+});
+test('event timeline excludes raw data and duplicated host outcomes; clearing the session retires the timeline',async()=>{
+  const f=fixture(),secret='fixture-private-in-events';
+  f.emit('retry_fallback_applied',{from:'omniroute/slow',to:`other/${secret}`,reason:secret,role:secret});
+  f.emit('retry_fallback_succeeded',{model:`other/${secret}`,role:secret});
+  f.emit('auto_retry_start',{attempt:1,maxAttempts:2,delayMs:100,errorMessage:secret});
+  f.emit('auto_retry_end',{attempt:1,success:true,finalError:secret});
+  f.emit('after_provider_response',{status:503,headers:{authorization:secret},requestId:secret});
+  f.emit('credential_disabled',{provider:'omniroute',email:secret,disabledCause:secret});
+  f.emit('tool_execution_start',{toolCallId:secret,toolName:'read',args:{path:secret}});
+  f.emit('tool_execution_end',{toolCallId:secret,toolName:'read',isError:false,result:{content:secret}});
+  f.emit('mode_changed',{previous:{},state:{goal:{status:'active',objective:secret},plan:{status:'inactive',planFilePath:secret}}});
+  for(let i=0;i<2;i++)f.emit('session_stop',{session_id:session,turn_id:0,stop_hook_active:true,signal:new AbortController().signal,messages:[secret]});
+  const rendered=JSON.stringify(await f.report('timeline'));
+  assert.doesNotMatch(rendered+f.notices.join(),new RegExp(secret));
+  assert.match(rendered,/503/);assert.match(rendered,/goal/);assert.match(rendered,/read.*ms/);assert.match(rendered,/retry_fallback_succeeded/);
+  assert.equal(f.notices.filter(text=>text.includes('Session summary')).length,1);
+  f.inspection.cancelDiagnostics();assert.doesNotMatch(JSON.stringify(await f.report('timeline')),/credential_disabled/);
+});
+
+test('only the fallback destination that actually runs gets a receipt marker, never advisor arrivals or subsequent primary turns',()=>{
+  const f=fixture(),flags:boolean[]=[];
+  f.activity.onChat=(_row,_key,_wire,_revision,fallback)=>flags.push(!!fallback);
+  const observe=(id:string)=>f.activity.observe(f.inspection,sample({requestedModel:id}),key,session,()=>undefined);
+  const applied={from:'omniroute/slow',to:'omniroute/fast:high',role:'default'};
+  f.emit('retry_fallback_applied',applied);observe('fast');
+  f.emit('retry_fallback_succeeded',{model:'omniroute/fast:high',role:'default'});
+  observe('slow');observe('fast');
+  f.emit('retry_fallback_applied',{...applied,role:'advisor'});observe('fast');
+  assert.deepEqual(flags,[true,false,false,false]);
+});
+test('manual reconciliation compares only the current wire and credential, never an unscoped amount',async()=>{
+  const f=fixture(),i=f.inspection;
+  f.activity.observe(i,sample({reportedUsd:.2}),key,session);
+  f.activity.observe(i,sample({reportedUsd:.6}),key,'different-wire');
+  f.activity.observe(i,sample({reportedUsd:.7}),other,session);
+  f.activity.observe(i,sample({reportedUsd:.8}),undefined,session);
+  const result=JSON.stringify(await f.report('reconcile',{reconcileSession:async()=>({requests:3,reportedUsd:.35,unpriced:1,incomplete:true})}));
+  assert.match(result,/0\.2.*0\.35/);assert.match(result,/partial/i);assert.doesNotMatch(result,/0\.[678]/);
+});
+
+test('cache warming only vetoes costly or uncertain refreshes; inspection-off suppresses event capture',async()=>{
+  const known={method:'prewarm',warmCost:.001,missCost:.1,spentCost:.001,continuationProbability:.5,action:'warm'};
+  const f=fixture();assert.equal(f.emit('cache_warming_decision',known),undefined);
+  assert.deepEqual(f.emit('cache_warming_decision',{...known,spentCost:.051}),{action:'stop'});
+  f.config.inspectRequests=false;
+  assert.deepEqual(f.emit('cache_warming_decision',{...known,warmCost:0}),{action:'stop'});
+  f.emit('after_provider_response',{status:429,headers:{}});
+  f.activity.observe(f.inspection,sample({reportedUsd:.1}),key,session);
+  assert.doesNotMatch(JSON.stringify(await f.report('timeline')),/429/);
+  assert.equal(f.activity.overview(f.inspection,f.activity.scope(key)).reportedUsd,undefined);
+});

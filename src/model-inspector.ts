@@ -4,6 +4,9 @@ import {PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './ca
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
+import {inspectedHostModel,manualCompaction,modelDiagnostics,type ModelTierInspection} from './model-diagnostics.ts';
+import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
+import type {ModelControlHost} from './model-switch.ts';
 
 const speechPrefix='omniroute-speech/';
 const primaryPrefix=`${PROVIDER}/`;
@@ -26,17 +29,21 @@ export function resolveModelTarget(catalog:Catalog,input:string):Target {
   return {id:input.startsWith(primaryPrefix)?input.slice(primaryPrefix.length):input,speech:false};
 }
 
-export function inspectedModel(catalog:Catalog,{id,speech}:Target) {
+export function inspectedModel(catalog:Catalog,{id,speech}:Target,registered?:Model) {
   const details=speech?catalog.speechTwins?.get(id):catalog.metadata.get(id);
   const reasons=speech?undefined:catalog.rejections.get(id);
   if(!details && !reasons)return;
   const model=details && catalog.models.find(row=>row.id===id && row.kind===details.kind);
   const selector=(speech?speechPrefix:primaryPrefix)+id;
   if(!model || !details)return {selector,reasons};
-  const {api,input,speechFormats,imageCountBudget}=model;
-  const mapping={api,input,speechFormats,imageCountBudget};
+  const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel}=model;
+  const mapping={api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,
+    ...modelDiagnostics(inspectedHostModel(registered,id,speech,api)),
+    ...(input.includes('audio')?{audioInput:true}:{}),
+    ...(model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead?{videoRead:true}:{})};
   if(details.kind!=='chat')return {selector,details,reasons,mapping};
-  return {selector,details,reasons,mapping:{...mapping,reasoning:reasoningEvidence(id,details,model)}};
+  const manual=manualCompaction(details);
+  return {selector,details,reasons,mapping:{...mapping,reasoning:reasoningEvidence(id,details,model),...(manual?{manualCompaction:manual}:{})}};
 }
 
 function reportedReasoning(caps:Record<string,unknown>|undefined): boolean|null {
@@ -193,26 +200,46 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
   }
 }
 
+export interface ModelBrowserOptions {
+  /** Return only the current owner's latest observation; it is displayed only against its exact requested ID. */
+  latestInspection?:()=>ModelTierInspection|undefined;
+  /** Recheck credential generation, discovery authority and ownership before each native change. */
+  canSwitch?:(model?:Model)=>boolean;
+}
+
 /** RPC can expose custom UI yet decline to mount its factory. Do not load pi-tui in that case. */
 export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,catalog:Catalog,diff:CatalogDiff|undefined,
-  current:(model?:Model)=>boolean,health:(id:string,signal?:AbortSignal)=>Promise<unknown>,store?:LocalStore,signal?:AbortSignal):Promise<boolean> {
+  current:(model?:Model)=>boolean,health:(id:string,signal?:AbortSignal)=>Promise<unknown>,store?:LocalStore,signal?:AbortSignal,policy?:ModelPolicyHost,
+  options?:ModelBrowserOptions):Promise<boolean> {
   if(!ctx.hasUI || typeof ctx.ui?.custom!=='function' || ctx.mode && ctx.mode!=='tui')return false;
   if(signal?.aborted || !current())return true;
-  const owner=ctx.sessionManager?.getSessionId?.(),registry=ctx.modelRegistry;
+  const manager=ctx.sessionManager,owner=manager?.getSessionId?.(),registry=ctx.modelRegistry;
+  const credentialGeneration=registry?.authStorage?.credentials?.generation;
   const dialog=new AbortController();
   const active=signal?AbortSignal.any([signal,dialog.signal]):dialog.signal;
-  const live=(model?:Model)=>!active.aborted && ctx.modelRegistry===registry && owner===ctx.sessionManager?.getSessionId?.() && current(model);
-  let mounted=false;
+  const live=(model?:Model)=>!active.aborted && ctx.modelRegistry===registry && ctx.sessionManager===manager && owner===manager?.getSessionId?.() && current(model);
+  const canSwitch=(model?:Model)=>live(model) && registry?.authStorage?.credentials?.generation===credentialGeneration &&
+    options?.canSwitch?.(model)!==false;
+  let mounted=false,policyId:string|undefined;
   try {
     await ctx.ui.custom<void>(async(ui,_theme,_keys,done)=>{
       // pi-tui is supplied by OMP's Bun host; plain Node and RPC must never load it.
       const {modelBrowser}=await import('./model-browser.ts');
       mounted=true;
       if(!live()){done();return;}
+      const controls:ModelControlHost={canSwitch,model:()=>ctx.models?.current?.()??ctx.model,
+        branch:typeof manager?.getLeafId==='function' && typeof manager.getEntry==='function'?manager:undefined,
+        thinking:typeof pi.getThinkingLevel==='function' && typeof pi.setThinkingLevel==='function'?
+          {get:()=>pi.getThinkingLevel(),set:value=>pi.setThinkingLevel(value)}:undefined,
+        tiers:typeof pi.getServiceTiers==='function' && typeof pi.setServiceTier==='function'?
+          {get:()=>pi.getServiceTiers(),set:value=>pi.setServiceTier('openai',value==='clear'?undefined:value)}:undefined};
       return modelBrowser({choices:modelChoices(catalog,diff),rejections:catalog.rejections,size:()=>ui.size(),signal:active,current:live,store,health,
-        registered:()=>ctx.models?.list()??[],idle:()=>!!owner && !!registry && ctx.isIdle?.()===true,
+        controls,latestInspection:options?.latestInspection,
+        registered:()=>ctx.models?.list()??[],idle:()=>!!owner && !!registry && ctx.isIdle?.()===true && !ctx.hasPendingMessages?.(),
+        configure:store?.update && policy?id=>{policyId=id;done();}:undefined,
         select:model=>pi.setModel(model),close:done});
     },{overlay:true,signal:active});
+    if(policyId && policy && store && live())await editModelPolicy(ctx,policyId,catalog,store,policy,active);
   }catch {
     if(!active.aborted && live())ctx.ui.notify('Could not open the omniroute model browser.','warning');
   }finally{dialog.abort();}

@@ -1,16 +1,18 @@
 import {createHmac} from 'node:crypto';
 import type {UsageReport} from '@oh-my-pi/pi-ai';
+import {evidenceFor,type KeySignals} from './usage-evidence.ts';
+import type {SpendReport} from './spend.ts';
 import type {Config} from './catalog.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {containsCredential} from './redaction.ts';
-import {accountProvider,aliasAccountId,matchesPrivateAccountId,upstreamSampleTimes,usageFreshness} from './usage.ts';
+import {accountProvider,aliasAccountId,matchesPrivateAccountId,spendPressure,upstreamSampleTimes,usageFreshness} from './usage.ts';
 
 export interface QuotaPoint {readonly at:number;readonly fraction:number;readonly cached?:true}
 export type QuotaHistory=ReadonlyMap<string,readonly QuotaPoint[]>;
 type HistoryFile=Record<string,QuotaPoint[]>;
 type Listener=(key:string,summary:string,warning?:string)=>void;
-type QuotaSummary=Readonly<{text:string;expiresAt:number}>;
+type QuotaSummary=Readonly<{text:string;expiresAt:number;meters:{name:string;used:number}[]}>;
 const retainedMs=30*24*60*60_000,summaryMs=5*60_000,maxSeries=128,maxPoints=32,maxAliases=128;
 const digestPattern=/^[0-9a-f]{64}$/;
 const aliasPattern=/^[\p{L}\p{N}][\p{L}\p{N} -]{0,31}$/u;
@@ -58,7 +60,8 @@ function mergeHistory(file:HistoryFile,additions:HistoryFile,now:number):History
 export class UsageInsights {
  readonly #listeners=new Set<Listener>();
  readonly #summaries=new Map<string,QuotaSummary>();
- readonly #pressure=new Map<string,{at:number;high:boolean;reset?:number;cached:boolean}>();
+ readonly #evidence=new Map<string,NonNullable<ReturnType<typeof evidenceFor>>>();
+ readonly #pressure=new Map<string,{at:number;high:boolean;reset?:number;cached:boolean;warnedAt?:number}>();
  #samples:HistoryFile={};
  #pending:HistoryFile={};
  #flush:Promise<void>|undefined;
@@ -89,18 +92,86 @@ export class UsageInsights {
   if(reading && reading.expiresAt>Date.now())return reading;
   this.#summaries.delete(id);
  }
+ #crossed(selector:string,observed:number,reset:number|undefined,high:boolean,cached:boolean,now:number):boolean {
+  const previous=this.#pressure.get(selector);
+  const sameSource=previous?.cached===cached,sameWindow=previous?.reset===reset;
+  // Switching evidence sources establishes a baseline; never replace a dated reading with an undated repeat.
+  if(previous && !(sameSource?observed>previous.at && (!cached || !sameWindow || high!==previous.high):!cached || !sameWindow))return false;
+  let warnedAt=sameWindow?previous?.warnedAt:undefined;
+  const crossed=!!previous && sameSource && sameWindow && !previous.high && high && (warnedAt===undefined || now-warnedAt>=summaryMs);
+  if(crossed)warnedAt=now;
+  this.#pressure.delete(selector);
+  this.#pressure.set(selector,{at:observed,high,reset,cached,warnedAt});
+  if(this.#pressure.size>maxSeries)this.#pressure.delete(this.#pressure.keys().next().value!);
+  return crossed;
+ }
+ #remember(key:string,category:'quota'|'spend',report:UsageReport|SpendReport){
+  const current=evidenceFor(report,key,this.#config.baseUrl);
+  if(!current)return false;
+  const id=this.#selector(key,category);
+  const last=this.#evidence.get(id);
+  if(last && last.signals.at>current.signals.at)return false;
+  this.#evidence.delete(id);this.#evidence.set(id,current);
+  if(this.#evidence.size>32)this.#evidence.delete(this.#evidence.keys().next().value!);
+  return true;
+ }
+ #reading(key:string,category:'quota'|'spend'){
+  const id=this.#selector(key,category),proof=this.#evidence.get(id);
+  if(proof && proof.expires>Date.now())return proof;
+  this.#evidence.delete(id);
+ }
+ signals(key:string):KeySignals|undefined{
+  const quota=this.#reading(key,'quota')?.signals;
+  if(quota?.dailyUsd!==undefined)return quota;
+  const spend=this.#reading(key,'spend')?.signals;
+  if(spend?.dailyUsd===undefined)return quota;
+  return quota?{...quota,dailyUsd:spend.dailyUsd,dailyReset:spend.dailyReset,at:Math.min(quota.at,spend.at)}:spend;
+ }
+ modelShares(key:string){
+  return this.#reading(key,'spend')?.shares??[];
+ }
+ observeSpend(key:string,report:SpendReport):void{
+  if(!this.#remember(key,'spend',report))return;
+  const summary=this.cachedSummary(key)?.text??'';
+  for(const callback of this.#listeners){
+   try{callback(key,summary);}catch{/* A display cannot fail a spend query. */}
+  }
+ }
  observe(key:string,report:UsageReport):void {
+  this.#remember(key,'quota',report);
   const history=this.#config.usageHistory,alerts=this.#config.quotaAlerts;
   const summary=this.#config.statusWidget || this.#listeners.size>0;
   if(!history && !alerts && !summary)return;
   const now=Date.now(),threshold=this.#config.quotaWarningPercent/100;
-  let newlyHigh=0;
+  let newlyHigh=0,keyWarnings=0;
+  const spendWarnings:string[]=[];
   const leading=summary?new Map<string,{fraction:number;expiresAt:number}>():undefined;
   const additions:HistoryFile={};
+  const seenSpend=new Set<string>();
   for(const row of report.limits){
    const id=row.scope.accountId,fraction=row.amount.usedFraction;
-   if(!id || fraction===undefined || !(fraction>=0 && fraction<=1) || usageFreshness(row,now))continue;
-   const at=upstreamSampleTimes.get(row),reset=row.window?.resetsAt;
+   if(fraction===undefined || !(fraction>=0 && fraction<=1) || usageFreshness(row,now))continue;
+   const reset=row.window?.resetsAt;
+   if(!id){
+    const measurement=alerts?spendPressure(row):undefined;
+    const {used,limit}=row.amount;
+    if(measurement && !seenSpend.has(measurement.id) && used!==undefined && limit!==undefined && limit>0 && measurement.at>now-summaryMs && measurement.at<=now){
+     seenSpend.add(measurement.id);
+     const warnAt=measurement.threshold??threshold;
+     // The rolling expiry changes as spend ages out; it is not a new fixed window.
+     const edge=row.window?.resetLabel?undefined:reset;
+     // An unpriced or failed lookup can mark a limit exhausted without recording that spend.
+     if(this.#crossed(this.#selector(key,'spend-pressure',measurement.id),measurement.at,edge,used>=limit*warnAt,false,now)){
+      keyWarnings++;
+      if(spendWarnings.length<3){
+       const label=row.scope.tier==='metered'?'Primary metered budget':row.label.replace(/ \(status\)$/,'');
+       spendWarnings.push(`${label} reached ${Number((warnAt*100).toFixed(2))}% used`);
+      }
+     }
+    }
+    continue;
+   }
+   const at=upstreamSampleTimes.get(row);
    const observed=at??report.fetchedAt;
    const stable=aliasAccountId(id);
    if(history && stable && at!==undefined && observed>=now-retainedMs && observed<=now){
@@ -111,17 +182,7 @@ export class UsageInsights {
    const cached=at===null;
    if(alerts && stable && at!==undefined && observed>now-summaryMs && observed<=now &&
     (!cached || (reset!==undefined && reset>now))){
-    const selector=this.#selector(key,'pressure',row.id),previous=this.#pressure.get(selector);
-    const high=fraction>=threshold;
-    const sameSource=previous?.cached===cached,sameWindow=previous?.reset===reset;
-    // When switching evidence sources, establish a new baseline rather than
-    // infer ordering. Do not replace a dated reading with an undated repeat.
-    if(!previous || (sameSource?observed>previous.at && (!cached || !sameWindow || high!==previous.high):!cached || !sameWindow)){
-     this.#pressure.delete(selector);
-     this.#pressure.set(selector,{at:observed,high,reset,cached});
-     if(this.#pressure.size>maxSeries)this.#pressure.delete(this.#pressure.keys().next().value!);
-     if(previous && sameSource && sameWindow && !previous.high && high)newlyHigh++;
-    }
+    if(this.#crossed(this.#selector(key,'pressure',row.id),observed,reset,fraction>=threshold,cached,now))newlyHigh++;
    }
    const expiresAt=Math.min(observed+summaryMs,reset??Infinity);
    if(!leading || at===undefined || observed>now || expiresAt<=now)continue;
@@ -145,10 +206,15 @@ export class UsageInsights {
   }).join(' · ');
   this.#summaries.delete(selector);
   if(text){
-   this.#summaries.set(selector,Object.freeze({text,expiresAt:Math.min(...readings.map(([,r])=>r.expiresAt))}));
+    this.#summaries.set(selector,Object.freeze({text,expiresAt:Math.min(...readings.map(([,r])=>r.expiresAt)),
+      meters:readings.map(([name,row])=>({name:`${name} · raw`,used:row.fraction}))}));
    if(this.#summaries.size>16)this.#summaries.delete(this.#summaries.keys().next().value!);
   }
-  const warning=newlyHigh?`Cached upstream quota: ${newlyHigh} ${newlyHigh===1?'window reached':'windows reached'} ${this.#config.quotaWarningPercent}% used. See /omniroute-usage.`:undefined;
+  const warningParts:string[]=[];
+  if(newlyHigh)warningParts.push(`Cached upstream quota: ${newlyHigh} ${newlyHigh===1?'window reached':'windows reached'} ${this.#config.quotaWarningPercent}% used`);
+  if(spendWarnings.length)warningParts.push(...spendWarnings);
+  if(keyWarnings>spendWarnings.length)warningParts.push(`${keyWarnings-spendWarnings.length} other spend windows reached their warning thresholds`);
+  const warning=warningParts.length?`${warningParts.join('. ')}. See /omniroute-usage.`:undefined;
   for(const callback of this.#listeners){
    try {callback(key,text,warning);} catch { /* Notification/rendering cannot fail usage polling. */ }
   }

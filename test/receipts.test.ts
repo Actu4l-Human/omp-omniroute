@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {test} from 'node:test';
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {Operation,OperationReport} from '../src/operations.ts';
+import type {RequestRecord} from '../src/telemetry.ts';
+import {createReceipts,receiptArtifact} from '../src/receipts.ts';
+
+function fixture(cwd:string){
+  const events=new Map<string,(...args:unknown[])=>void>();
+  const pi={on:(name:string,fn:(...args:unknown[])=>void)=>events.set(name,fn)} as unknown as ExtensionAPI;
+  const receipts=createReceipts(pi), lifetime=new AbortController(), owner='authority-a';
+  const reports:OperationReport[]=[],pasted:string[]=[];
+  let draft='',live=true,approve=async()=>true;
+  const ctx={cwd,hasUI:true,mode:'tui',isIdle:()=>true,ui:{supportsEditor:true,getEditorText:()=>draft,
+    pasteToEditor:(value:string)=>pasted.push(value),select:async(_title:string,choices:string[])=>choices[0],
+    confirm:()=>approve()}} as unknown as ExtensionContext;
+  const op={ctx,receiptLifetime:lifetime.signal,activityScope:owner,signal:lifetime.signal,current:()=>live,
+    hasSecret:(value:string)=>value.includes('private-owner'),
+    report:async(report:OperationReport)=>reports.push(report),notify:()=>{}} as unknown as Operation & {receiptLifetime:AbortSignal};
+  const scope={authority:owner,lifetime:lifetime.signal,current:op.current,isPrivate:op.hasSecret};
+  return {receipts,lifetime,events,op,scope,reports,pasted,changeDraft:(value:string)=>{draft=value;},
+    approve:(fn:()=>Promise<boolean>)=>{approve=fn;},retire:()=>{live=false;}};
+}
+
+test('only reported costs and safe bounded route facts survive into scoped receipts',async()=>{
+  const h=fixture(tmpdir());
+  h.receipts.recordChat(h.scope,{requestedModel:'cx/gpt',servedModel:'cx/private-owner',responseModel:'https://host/secret',
+    cost:{source:'estimated',usd:1234},fallbackAttempts:2,accountFallbacks:1,outcome:'stop',requestId:'raw-private-request'} as RequestRecord);
+  h.receipts.record(h.op,{operation:'video',reportedUsd:0,route:{transport:'fal',ompFallback:true}});
+  await h.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
+  const rows=JSON.stringify(h.reports);
+  assert.match(rows,/unknown/i);assert.match(rows,/reported.*\$0/i);assert.match(rows,/Gateway fallback attempts: 2/);
+  assert.match(rows,/OMP fallback/);assert.match(rows,/cx\/gpt/);
+  assert.doesNotMatch(rows,/1234|private-owner|https|raw-private-request/);
+  h.reports.length=0;
+  await h.receipts.command.run({...h.op,activityScope:'authority-b',ctx:{...h.op.ctx,hasUI:false}},'');
+  const otherController=fixture(tmpdir());
+  await otherController.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
+  assert.deepEqual(h.reports.map(report=>report.rows),[[],[]]);
+  const rotated={...h.op,ctx:{...h.op.ctx,hasUI:false,modelRegistry:{authStorage:{credentials:{generation:2}}} as unknown as ExtensionContext['modelRegistry']}};
+  await h.receipts.command.run(rotated,'');
+  assert.deepEqual(h.reports.at(-1)?.rows,[]);
+  h.lifetime.abort();h.reports.length=0;
+  await h.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
+  assert.ok(!JSON.stringify(h.reports).includes('cx/gpt'));
+});
+
+test('approved inert text insertion fails closed on cancel, focus changes, draft edits and changed bytes',async()=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omniroute-receipt-'));
+  try {
+    const file=join(cwd,'result.txt'),original='A generated opening paragraph.';
+    await writeFile(file,original);
+    const h=fixture(cwd);
+    h.receipts.record(h.op,{operation:'ocr',artifact:receiptArtifact('result.txt',original)});
+    h.approve(async()=>false);
+    await h.receipts.command.run(h.op,'');
+    h.approve(async()=>{h.events.get('agent_view_changed')?.({agentId:'child'});h.events.get('agent_view_changed')?.({});return true;});
+    await h.receipts.command.run(h.op,'');
+    h.approve(async()=>{h.changeDraft('new draft');return true;});
+    await h.receipts.command.run(h.op,'');
+    h.changeDraft('');
+    h.approve(async()=>{await writeFile(file,'replacement');return true;});
+    await h.receipts.command.run(h.op,'');
+    assert.deepEqual(h.pasted,[]);
+    await writeFile(file,original);
+    h.approve(async()=>true);
+    await h.receipts.command.run(h.op,'');
+    assert.deepEqual(h.pasted,[`Generated artifact text (review before sending):\n${original}`]);
+  } finally {await rm(cwd,{force:true,recursive:true});}
+});
+
+test('secret-like or active text is never previewed or inserted',async()=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omniroute-private-receipt-'));
+  try {
+    const h=fixture(cwd);
+    for(const text of ['! echo terminal escape','A note with @/etc/passwd','Private owner private-owner','https://example.invalid/payload','\u202ehidden']){
+      await writeFile(join(cwd,'result.txt'),text);
+      h.receipts.record(h.op,{operation:'ocr',artifact:receiptArtifact('result.txt',text)});
+      await h.receipts.command.run(h.op,'');
+    }
+    assert.deepEqual(h.pasted,[]);
+    assert.doesNotMatch(JSON.stringify(h.reports),/hidden|invalid\/payload|private-owner|passwd|terminal escape/);
+    assert.equal(receiptArtifact('../secret.txt','text'),undefined);
+  } finally {await rm(cwd,{force:true,recursive:true});}
+});

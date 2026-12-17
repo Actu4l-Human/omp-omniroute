@@ -57,9 +57,23 @@ function fixtures(options:{content?:string; request?:Request; approve?:boolean|(
       }
     },
   } as unknown as Operation;
-  return {run:(args:string)=>batchCommands[0].run(op,args),calls,approvals,reports,notices,saves,reads,existing,
+  return {op,run:(args:string)=>batchCommands[0].run(op,args),calls,approvals,reports,notices,saves,reads,existing,
     receipts:()=>receipts,changeOwner:()=>{owner='second-credential';},invalidate:()=>{current=false;}};
 }
+
+test('watch checks the owner, reports batch counts, and never retrieves output files',async()=>{
+  const f=fixtures({request:async path=>path==='files'?upload:path==='batches'?state():state({status:'completed',output_file_id:output,
+    request_counts:{total:4,completed:3,failed:1},metadata:{name:'private batch name'}})});
+  let job:Function|undefined;
+  Object.assign(f.op,{config:{...config,backgroundJobs:true},resume:async(_s:AbortSignal,work:Function)=>work(f.op),
+    ctx:{startAsyncJob(_label:string,body:Function){job=body;return 'batch-monitor';}}});
+  await f.run('submit test.jsonl');
+  await f.run(`watch ${batch}`);assert.ok(job);
+  const result=await job({signal:f.op.signal,reportProgress:async()=>{},isShutdown:()=>false});
+  assert.match(result,/3 completed.*1 failed/);assert.doesNotMatch(result,/private batch name|file-/);
+  job=undefined;f.changeOwner();await f.run(`watch ${batch}`);assert.equal(job,undefined);
+  assert.deepEqual(f.calls.map(([path])=>path),['files','batches',`batches/${batch}`]);
+});
 
 test('batch preflight rejects unsupported routes, mismatched models, duplicate IDs and invalid windows before approval',async()=>{
   for(const [args,content] of [

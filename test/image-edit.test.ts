@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerImageEdit} from '../src/image-edit.ts';
+import {credentialDigest,type Operation} from '../src/operations.ts';
 import type {Registration} from '../src/registration.ts';
 
 const root='http://127.0.0.1:7890/proxy';
@@ -57,14 +58,61 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
       catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])},
     };},
   } as unknown as Registration;
-  registerImageEdit(pi as unknown as ExtensionAPI,config,async(input,init)=>{
+  const action=registerImageEdit(pi as unknown as ExtensionAPI,config,async(input,init)=>{
     const headers=new Headers(init?.headers);
     marks.push('post');calls.push({url:String(input),method:init?.method,redirect:init?.redirect,key:headers.get('authorization'),body:JSON.parse(String(init?.body))});
     return serve(init);
   },provider);
   const run=(args=command)=>commands.get('omniroute-image-edit')!.handler(args,ctx);
-  return {cwd,file,put,notices,ctx,calls,run,settings,confirms,marks,events,files:()=>readdirSync(cwd).sort()};
+  return {cwd,file,put,notices,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
 }
+
+const editInput={model,output:'result.png',images:['input.png'],prompt};
+test('image form rejects timed-out defaults, then asks separately before sending the chosen references',async t=>{
+  const h=harness(t);
+  const data={...editInput,images:'input.png'};
+  Object.assign(h.ctx.ui,{formDialog:async()=>({data,timedOut:true})});
+  await h.run('form');assert.deepEqual(h.calls,[]);assert.deepEqual(h.confirms,[]);
+  Object.assign(h.ctx.ui,{formDialog:async()=>({data})});
+  await h.run('form');assert.equal(h.confirms.length,1);assert.equal(h.calls.length,1);
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+});
+
+test('an agent-proposed image edit needs independent local read and paid upload approval even during an active turn',async t=>{
+  for(const state of ['success','cancel','abort','queued-cancel']){
+    const h=harness(t);rmSync(h.file('input.png'));h.ctx.isIdle=()=>false;
+    const controller=new AbortController();
+    let approvals=0,skipped:(()=>void)|undefined;
+    const op={ctx:h.ctx,config:h.config,signal:controller.signal,fromTool:true,background:state==='queued-cancel',
+      current:()=>!controller.signal.aborted,hash:(value:string)=>credentialDigest(key,h.config.baseUrl,value),
+      notify:(text:string)=>h.notices.push(text),confirm:async(_title:string,details:string)=>{
+        assert.match(details,/input\.png/);
+        if(++approvals===1){h.put('input.png');return true;}
+        if(state==='abort')controller.abort();
+        return state!=='cancel';
+      },perform:async(_label:string,work:()=>Promise<void>,onSkipped:()=>void)=>{
+        if(state==='queued-cancel')skipped=onSkipped;
+        else await work();
+      }} as unknown as Operation;
+    await h.action.run(op,editInput);assert.equal(approvals,2);
+    assert.equal(h.calls.length,state==='success'?1:0);
+    if(state==='success')assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+    if(state==='queued-cancel'){assert.ok(skipped);skipped();h.ctx.isIdle=()=>true;await h.run();assert.equal(h.calls.length,1);}
+  }
+});
+
+test('a global credential generation change revalidates the exact image key before publishing a paid result',async t=>{
+  for(const rotated of [false,true]){
+    const credentials={generation:1};
+    const h=harness(t,()=>{credentials.generation++;return result();});
+    Object.assign(h.ctx.modelRegistry,{authStorage:{credentials}});
+    h.settings.key=async()=>rotated && credentials.generation>1?'replacement':key;
+    await h.run();
+    assert.equal(h.calls.length,1);
+    assert.equal(h.files().includes('result.png'),!rotated);
+    if(rotated)assert.match(h.notices.at(-1)!,/charged/);
+  }
+});
 
 test('submits exact model, ordered inline references, PNG mask and edit options only after explicit consent and fresh auth',async t=>{
   const h=harness(t,()=>Response.json({data:[{b64_json:webp}]}));

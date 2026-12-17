@@ -105,7 +105,7 @@ function comparison(row:Assignment,baseline:Target|undefined,before:Candidate|un
   const {model,details,efforts,speeds}=item;
   const price=details.pricingStatus==='estimated'?`estimated · $${model.cost.input} in / $${model.cost.output} out`+
    (model.cost.longContext?' · long-context tiers apply':''):details.creditMetered?'unknown (credit-metered)':details.pricingStatus;
-  const limit=(value:number,field:string,fallback:number)=>details.limits?`${value}`+
+  const limit=(value:number|null,field:string,fallback:number)=>details.limits && value!==null?`${value}`+
    (value===fallback && details.defaultsUsed.some(defaultValue=>defaultValue.startsWith(`${field}=`))?' (mapping default)':''):'—';
   return [`${model.provider}/${model.id}`,`${model.kind??'chat'}`,
    limit(model.contextWindow,'context_length',8192),limit(model.maxTokens,'max_output_tokens',2048),price,

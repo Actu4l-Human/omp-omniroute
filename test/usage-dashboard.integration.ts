@@ -10,9 +10,33 @@ import {registerDiagnosticCommands} from '../src/commands.ts';
 import {UsageInsights} from '../src/usage-insights.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
+import {usageDashboard} from '../src/usage-dashboard.ts';
+import {createUsageProvider} from '../src/usage.ts';
+import {quotaFromReports} from '@oh-my-pi/pi-coding-agent/modes/interactive/status-quota';
+import {VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 
 const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'env-secret'};
 const usage='/api/usage/om-usage?format=json';
+
+test('native status line recognizes the rolling five hours without scheduling an unblock, and a confirmed seven-day window',async()=>{
+  const now=Date.now(),iso=(hours:number)=>new Date(now+hours*3600000).toISOString();
+  const paths:string[]=[];
+  const provider=createUsageProvider(readConfig({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'}),async request=>{
+    const {pathname}=new URL(String(request));paths.push(pathname);
+    if(pathname==='/v1/me/status')return Response.json({limits:[
+      {id:'usage_limit:weekly',source:'usage_limit',metric:'usd',window:'weekly',used:3,limit:12,periodStartAt:iso(-144),resetAt:iso(24)},
+    ]});
+    return Response.json({allowed:true,personal:{fiveHourLimitUsd:8,fiveHourSpentUsd:4,fiveHourResetAtIso:iso(1),weeklyLimitUsd:12,weeklySpentUsd:3,weeklyResetAtIso:iso(24)}});
+  });
+  const live=compareVersions(VERSION,'19.6.0')>=0;
+  expect(provider.onDemandOnly===true).toBe(live);
+  const report=await provider.fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'fixture-key'}},{fetch});
+  const view=quotaFromReports([report],{provider:'omniroute'},{limitMatchesActiveAccount:()=>true},now);
+  expect(view?.fiveHour).toEqual({percent:50});
+  expect(view?.sevenDay).toEqual(live?{percent:25,resetHours:24}:undefined);
+  expect(paths.includes('/v1/me/status')).toBe(live);
+});
 const snapshot={allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8},providers:[
   {provider:'zai',connectionId:'private-a',quotas:{weekly:{usedPercentage:92},session:{usedPercentage:1}}},
   {provider:'zai',connectionId:'private-b',quotas:{weekly:{remainingPercentage:90}}},
@@ -21,7 +45,8 @@ const snapshot={allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8},provider
 
 async function display(command:string,args:string,respond:(url:URL,signal:AbortSignal)=>Response|Promise<Response>,
   exercise:(term:TestTerminal,screen:()=>string,paths:string[],resize:(width:number,height:number)=>void)=>Promise<void>,
-  options:{resolveKey?:()=>Promise<string|undefined>;warning?:RegExp;live?:boolean;history?:boolean;requests?:RequestHistory;confirm?:()=>Promise<boolean>}={}){
+  options:{resolveKey?:()=>Promise<string|undefined>;credentials?:{generation:number};onClose?:()=>void;
+    warning?:RegExp;live?:boolean;history?:boolean;requests?:RequestHistory;confirm?:()=>Promise<boolean>}={}){
   type Command=Parameters<ExtensionAPI['registerCommand']>[1]['handler'];
   const commands=new Map<string,Command>(),paths:string[]=[],notices:unknown[]=[];
   const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,options)=>{commands.set(name,options.handler);}};
@@ -31,16 +56,17 @@ async function display(command:string,args:string,respond:(url:URL,signal:AbortS
     return respond(url,init.signal!);
   };
   const config=readConfig({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:String(!!options.live),OMNIROUTE_USAGE_HISTORY:String(!!options.history)});
-  const inspection=options.requests?.bind('test-session','main');
-  const provider=inspection?{state:{config},inspection,wireSessionId:()=> 'test-session'} as unknown as Registration:undefined;
+  const inspection=(options.requests??new RequestHistory()).bind('test-session','main');
+  const provider={state:{config},inspection,wireSessionId:()=> 'test-session',ownsSource:()=>true} as unknown as Registration;
   registerDiagnosticCommands(pi as ExtensionAPI,config,fetchImpl as typeof fetch,env,(_ctx,msg)=>notices.push(msg),()=>{},undefined,provider,new UsageInsights(config));
   const size=signal({columns:108,rows:32});
   let opened=false;
-  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=> 'test-session'},modelRegistry:{getApiKeyForProvider:options.resolveKey??(async()=> 'effective-secret')},ui:{
+  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=> 'test-session'},
+    modelRegistry:{authStorage:{credentials:options.credentials},getApiKeyForProvider:options.resolveKey??(async()=> 'effective-secret')},ui:{
     confirm:options.confirm,
     custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{
       const {promise,resolve}=Promise.withResolvers<void>();
-      const root:UiNode=await factory({size},undefined,undefined,resolve);
+      const root:UiNode=await factory({size},undefined,undefined,()=>{options.onClose?.();resolve();});
       const term=createTestTerminal(()=>({layer:root}),size());
       opened=true;
       try{
@@ -65,7 +91,7 @@ async function display(command:string,args:string,respond:(url:URL,signal:AbortS
 test('quota views share a snapshot, keep distinct accounts and refresh only on request',async()=>{
   let calls=0;
   await display('usage','',()=>Response.json(++calls===1?snapshot:{allowed:true,providers:[{provider:'claude',quotas:{weekly:{usedPercentage:20}}}]}),async(term,screen,paths,resize)=>{
-    expect(screen()).toContain('OmniRoute');
+    expect(screen()).toContain('omniroute');
     expect(screen()).toMatch(/Z\.AI.*8% left/);
     expect(screen()).not.toContain('private-');
     resize(48,18);
@@ -125,6 +151,22 @@ test('account details retain stale and unknown states and never expose credentia
   });
 });
 
+test('Pools is a separate action and opening the dashboard never loads a pool report',async()=>{
+  let opened=0;
+  const sources:string[]=[];
+  const size={columns:108,rows:32};
+  const root=usageDashboard({tab:'overview',size:()=>size,signal:new AbortController().signal,close:()=>{},
+    openPools:()=>{opened++;},load:async source=>{sources.push(source);return {report:{provider:'omniroute',fetchedAt:Date.now(),limits:[]},context:{}};}});
+  const term=createTestTerminal(()=>({layer:root}),size);
+  try{
+    term.focus(root);await setImmediate();term.render();
+    expect(term.screen().join('\n')).toContain('Pools');
+    expect(sources).toEqual(['usage']);expect(opened).toBe(0);
+    term.press('p');
+    expect(opened).toBe(1);expect(sources).toEqual(['usage']);
+  }finally{term.dispose();}
+});
+
 test('budgets shortcut does not turn a disabled live probe into a live read',async()=>{
   await display('usage','budgets',()=>Response.json(snapshot),async(_term,screen,paths)=>{
     expect(paths).toEqual([usage]);
@@ -166,7 +208,26 @@ test('spend model breakdown keeps gateway and bounded local cache observations d
     expect(screen()).toMatch(/45 read.*9 write/i);
     expect(screen()).toMatch(/reported.*\$0\.25.*not.*bill/i);
     expect(screen()).not.toMatch(/9,999|\$123/);
+    term.press('escape');
   },{requests});
+});
+
+test('daily and per-model views use the selected range without refetching or filling missing UTC dates',async()=>{
+  await display('spend','',url=>Response.json({range:url.searchParams.get('range'),summary:{requests:3,successfulRequests:2,successRatePct:66.67},
+    byModel:[{model:'first-route',requests:3}],daily:[{date:'2026-12-15',requests:1,totalTokens:60,costUsd:0,listPriceUsd:0.5},
+      {date:'2026-12-17',requests:2,totalTokens:80,costUsd:1.5,listPriceUsd:2}],
+    dailyByModel:[{date:'2026-12-17',model:'first-route',totalTokens:72,costUsd:1.5,listPriceUsd:2}]}),async(term,screen,paths)=>{
+    term.press('d');
+    expect(screen()).toMatch(/2026-12-15.*60.*\$0/);
+    expect(screen()).not.toContain('2026-12-16');
+    term.press('g');
+    expect(screen()).toMatch(/Daily.*UTC.*Billed/);
+    term.press('m');
+    expect(screen()).toMatch(/2026-12-17.*first-route.*72/);
+    expect(paths).toEqual(['/v1/me/usage?range=30d']);
+    term.press('1');await setImmediate();
+    expect(paths.at(-1)).toBe('/v1/me/usage?range=1d');
+  });
 });
 
 test('history chart uses recorded provider snapshots and does not fetch when switching quota tabs',async()=>{
@@ -190,12 +251,17 @@ test('history chart uses recorded provider snapshots and does not fetch when swi
 test('current sessions use only the scoped attribution tag and switching back preserves the recent list',async()=>{
   await display('usage','sessions',url=>{
     const tag=url.searchParams.get('clientSessionId');
-    return Response.json({sessions:[{id:'one',projectName:tag?'Current project':'Recent project',clientSessionId:tag}]});
+    return Response.json({sessions:[{id:'one',projectName:tag?'Current project':'Recent project',clientSessionId:tag,
+      tokens:{total:120,input:90,output:30,cacheRead:40,cacheCreation:12,reasoning:8,uncachedInput:38}}]});
   },async(term,screen,paths)=>{
     expect(screen()).toContain('Recent project');
     term.press('c');await setImmediate();
     expect(screen()).toContain('Current project');
     expect(paths[1]).toMatch(/^\/v1\/me\/sessions\?clientSessionId=omp-[a-f0-9]{32}$/);
+    term.press('enter');
+    expect(screen()).toMatch(/40 read.*12 write/i);
+    expect(screen()).toMatch(/38 uncached.*8 reasoning/i);
+    term.press('escape');
     term.press('c');
     expect(screen()).toContain('Recent project');
     expect(paths).toHaveLength(2);
@@ -217,6 +283,22 @@ test('reloading cannot send a request after losing the resolved credential or ch
       },
       warning:denied?/could not resolve/i:/credentials changed/i,
     });
+  }
+});
+
+test('a credential update during a pending read either completes the same account or closes the old dialog without retrying',async()=>{
+  for(const rotated of [false,true]){
+    const credentials={generation:1};let closed=false;
+    await display('usage','accounts',()=>{
+      credentials.generation++;
+      return Response.json(snapshot);
+    },async(_term,screen,paths)=>{
+      expect(paths).toEqual([usage]);
+      expect(closed).toBe(rotated);
+      if(rotated)expect(screen()).not.toContain('GitHub');
+      else expect(screen()).toContain('GitHub');
+    },{credentials,onClose:()=>{closed=true;},warning:rotated?/credentials changed/i:undefined,
+      resolveKey:async()=>rotated && credentials.generation>1?'replacement-key':'effective-secret'});
   }
 });
 

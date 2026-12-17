@@ -12,6 +12,25 @@ const payload=(extra:Record<string,unknown>={})=>({
 test('spend endpoint preserves the proxy prefix and range query',()=>{
   assert.equal(gatewayUrl(config,'meUsage','','?range=7d'),'http://127.0.0.1:20128/prefix/v1/me/usage?range=7d');
 });
+test('daily usage keeps UTC dates and distinct cross-provider model totals instead of inventing missing days',()=>{
+  const r=mapSpend(payload({daily:[{date:'2026-11-28',requests:1,totalTokens:10,costUsd:0},
+    {date:'2026-11-26',requests:2,totalTokens:5,costUsd:1.5},{date:'2026-11-31',requests:9}],
+    dailyByModel:[{date:'2026-11-28',model:'m',totalTokens:6,costUsd:0,listPriceUsd:1},
+      {date:'2026-11-26',model:'m',totalTokens:5,costUsd:1.5,listPriceUsd:3},
+      {date:'2026-11-28',model:'other',totalTokens:4,costUsd:0},{date:'2026-11-28',model:'C:\\private\\path'}]}),'7d');
+  assert.deepEqual(r.daily?.map(d=>[d.date,d.requests,d.costUsd]),[['2026-11-26',2,1.5],['2026-11-28',1,0]]);
+  assert.deepEqual(r.dailyByModel?.map(d=>[d.date,d.model,d.totalTokens]),[['2026-11-26','m',5],['2026-11-28','m',6],['2026-11-28','other',4]]);
+});
+
+test('a rolling one-day range can cover two UTC dates, never a date outside the reported window',()=>{
+  const r=mapSpend(payload({range:'1d',generatedAt:'2026-11-29T02:00:00+02:00',
+    coverage:{from:'2026-11-28T02:00:00+01:00',to:'2026-11-29T02:00:00+01:00',retentionDays:10},
+    daily:[{date:'2026-11-27',requests:10},{date:'2026-11-28',requests:3},{date:'2026-11-29',requests:5}]}),'1d');
+  assert.equal(r.generatedAt,'2026-11-29T00:00:00.000Z');
+  assert.deepEqual(r.daily?.map(row=>row.date),['2026-11-28','2026-11-29']);
+  assert.equal(r.coverage?.from,'2026-11-28T01:00:00.000Z');
+});
+
 test('schema-shaped usage maps billed and list-price totals without inventing absent fields',()=>{
   const r=mapSpend(payload(),'7d');
   assert.equal(r.range,'7d');assert.equal(r.summary.costUsd,1.5);assert.equal(r.summary.listPriceUsd,4);assert.equal(r.summary.firstRequest,undefined);
@@ -20,9 +39,9 @@ test('schema-shaped usage maps billed and list-price totals without inventing ab
   assert.equal(r.notes.length,1);assert.match(r.notes[0],/billed cost/);
 });
 test('the requested range wins over the echoed one and model rows are bounded',()=>{
-  const rows=Array.from({length:12},(_,i)=>({model:`m${i}`,requests:12-i}));
+  const rows=Array.from({length:52},(_,i)=>({model:`m${i}`,requests:52-i}));
   const r=mapSpend(payload({range:'1d',byModel:rows}),'90d');
-  assert.equal(r.range,'90d');assert.equal(r.byModel.length,10);assert.equal(r.byModelTruncated,true);assert.equal(r.byModel[0].model,'m0');
+  assert.equal(r.range,'90d');assert.equal(r.byModel.length,50);assert.equal(r.byModelTruncated,true);assert.equal(r.byModel[49].model,'m49');
   assert.equal(mapSpend(payload({byModelTruncated:true}),'7d').byModelTruncated,true);
 });
 test('spend warns on contradictory ranges without reflecting the gateway value or changing totals',()=>{

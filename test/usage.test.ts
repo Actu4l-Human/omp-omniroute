@@ -2,6 +2,8 @@ import {test} from 'node:test'; import assert from 'node:assert/strict';
 import {usageView} from '../src/usage-view.ts';
 import {readConfig} from '../src/catalog.ts'; import {accountProvider,fetchUsageSnapshot,createUsageProvider,usageFreshness} from '../src/usage.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
+import {RequestHistory} from '../src/history.ts';
+import type {Registration} from '../src/registration.ts';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
 const liveConfig=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
@@ -12,7 +14,7 @@ function endpoints(legacy:()=>Response,self:()=>Response):typeof fetch{
 async function usageReport(native:boolean,key:string,payload:unknown,self?:unknown,envKey?:string){
  const settings=self===undefined?config:liveConfig;
  const fetchImpl=endpoints(()=>Response.json(payload),()=>self instanceof Response?self:Response.json(self));
- const report=native?await createUsageProvider(settings,fetchImpl,envKey).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(settings,key,fetchImpl,undefined,envKey);
+ const report=native?await createUsageProvider(settings,fetchImpl,envKey,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(settings,key,fetchImpl,undefined,envKey);
  assert.ok(report);return report;
 }
 function budgetRule(id:string,window:'daily'|'weekly'|'monthly'|'total',label:string,used:number,limit:number,resetAt:string|null,exceeded=used>=limit){
@@ -42,9 +44,9 @@ function coldQuotaGateway(legacyAllowed:boolean){
    limits:[{id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},used:3,limit:10}],
   });
  };
- const poll=(live?:string)=>createUsageProvider(readConfig({
+ const poll=(live?:string,version='19.7.0')=>createUsageProvider(readConfig({
   OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_LIVE_QUOTA_REFRESH:live,
- })).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'fixture-key'}},{fetch:fetchImpl});
+ }),undefined,undefined,undefined,version).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'fixture-key'}},{fetch:fetchImpl});
  return {poll,requests,inference};
 }
 for(const live of [undefined,'false','']){
@@ -62,6 +64,17 @@ test('[H7] native polling cannot fall back to live quota refresh after legacy de
  assert.deepEqual(gateway.inference,[]);
  assert.deepEqual(gateway.requests,['/api/usage/om-usage?format=json']);
 });
+test('old and unrecognized hosts cannot passively refresh a cold account even with live enabled',async()=>{
+  for(const version of ['19.5.1','unknown']){
+   const gateway=coldQuotaGateway(true);
+   await gateway.poll('true',version);
+   assert.deepEqual(gateway.requests,['/api/usage/om-usage?format=json']);
+   assert.deepEqual(gateway.inference,[]);
+  }
+  const provider=createUsageProvider(liveConfig,undefined,undefined,undefined,'19.6.0');
+  assert.equal(provider.onDemandOnly,true);
+  assert.ok(provider.minRefreshIntervalMs!>=60_000);
+ });
 test('[H7] explicit live polling can refresh a cold account and return self-only limits',async()=>{
  const gateway=coldQuotaGateway(false);
  const report=await gateway.poll('true');
@@ -169,7 +182,7 @@ test('self:usage alone exposes key limits with the effective credential despite 
    {id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},limit:8,used:2,exceeded:false,resetAt:'2026-12-08T00:01:00Z'},
   ]});
  }) as typeof fetch;
- const report=await createUsageProvider(liveConfig).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
+ const report=await createUsageProvider(liveConfig,undefined,undefined,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
  assert.ok(report);assert.deepEqual(requests.sort(),[`/api/usage/om-usage?format=json Bearer ${key}`,`/v1/me/status Bearer ${key}`]);
  assert.deepEqual(report.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.remaining,l.scope.shared]),[['requests',2,6,true]]);
  assert.match(report.notes!.join(' '),/allowUsageCommand/);assert.match(report.notes!.join(' '),/self-service totals/i);
@@ -293,7 +306,7 @@ for(const native of [false,true]){
     weeklyWindowStartIso:resetAt,weeklyResetAtIso:'2026-12-21T00:00:00Z',weeklySpentUsd:0,weeklyLimitUsd:5,weeklyExceeded:false,
    }});
   };
-  const report=native?await createUsageProvider(liveConfig,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
+  const report=native?await createUsageProvider(liveConfig,fetchImpl,undefined,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
    :await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
   assert.ok(report);
   if(native){
@@ -322,7 +335,7 @@ for(const native of [false,true]){
    t.mock.timers.tick(2_000);
    return Response.json({allowed:true,personal:{dailyWindowStartIso:resetAt,dailyResetAtIso:next,dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false}});
   };
-  const report=native?await createUsageProvider(liveConfig,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
+  const report=native?await createUsageProvider(liveConfig,fetchImpl,undefined,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
    :await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
   assert.ok(report);
   assert.deepEqual(report.limits.filter(l=>native||l.scope.shared).map(l=>[l.amount.unit,l.amount.remaining,l.status,l.window?.resetsAt]),
@@ -840,7 +853,9 @@ for(const native of [false,true]){
    const text=JSON.stringify(report);assert.ok(!text.includes(marker));assert.ok(!text.includes('sk-pr'));assert.ok(!text.includes('\\u001b'));assert.match(text,/redacted/);
    if(native){assert.deepEqual(report.limits,[]);assert.match(report.notes!.join(' '),/1 critical.*provider-\[redacted\] window-\[redacted\]/);continue;}
    assert.equal(report.limits.length,4);assert.equal(report.limits[0].label,'provider-[redacted] window-[redacted] (raw)');assert.equal(report.limits[0].window?.label,'window-[redacted]');
-   assert.equal(report.limits[2].window?.label,'x'.repeat(115)+'[reda');assert.equal(report.limits[3].label,'x'.repeat(115)+'[reda session (raw)');
+   assert.equal(report.limits[2].window?.label,'x'.repeat(115)+'[reda');
+   // This provider label is also the entire private connection ID, not just a credential echo.
+   assert.equal(report.limits[3].label,'[redacted] session (raw)');
    assert.equal(report.limits[0].amount.usedFraction,.25);assert.equal(report.limits[1].amount.usedFraction,1);assert.equal(report.limits[1].status,'exhausted');
    assert.equal(new Set(report.limits.map(limit=>limit.id)).size,4);
   }
@@ -1095,36 +1110,69 @@ test('budget rule details require live quota consent and the self-status route',
 });
 
 test('stored and live quota caches cannot reuse verbose native reports',()=>{
- const versions=[createUsageProvider(config).cacheVersion,createUsageProvider(liveConfig).cacheVersion];
+ const versions=[createUsageProvider(config).cacheVersion,createUsageProvider(liveConfig,undefined,undefined,undefined,'19.7.0').cacheVersion];
  assert.notEqual(versions[0],versions[1]);
  for(const version of versions)assert.ok(version!==undefined && version>22);
 });
 
-function liveUsageCommand(settings=config){
+function liveUsageCommand(settings=config,change?:'unrelated'|'active'){
  let handler:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
  let apiKey='fixture-key',sessionId='fixture-session';
+ const credentials={generation:1};
  const paths:string[]=[],notices:unknown[]=[],confirmations:string[]=[];
  let approve:()=>boolean=()=>true;
  const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,command)=>{if(name==='omniroute-usage')handler=command.handler;}};
  const fetchImpl:typeof fetch=async(input,init)=>{
   assert.equal(new Headers(init?.headers).get('authorization'),'Bearer fixture-key');
   paths.push(new URL(String(input)).pathname);
+  if(change && paths.at(-1)==='/v1/me/status'){
+   credentials.generation++;if(change==='active')apiKey='replacement';
+  }
   return Response.json({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5}});
  };
- registerDiagnosticCommands(pi as ExtensionAPI,settings,fetchImpl,{},(_ctx,message)=>notices.push(message),()=>{});
+ const provider={state:{config:settings},wireSessionId:()=>sessionId,ownsSource:()=>true} as unknown as Registration;
+ registerDiagnosticCommands(pi as ExtensionAPI,settings,fetchImpl,{},(_ctx,message)=>notices.push(message),()=>{},undefined,provider);
  const run=(args='live',mode:ExtensionCommandContext['mode']='tui')=>handler!(args,{
-  hasUI:true,mode,sessionManager:{getSessionId:()=>sessionId},modelRegistry:{getApiKeyForProvider:async()=>apiKey},
+  hasUI:true,mode,sessionManager:{getSessionId:()=>sessionId},modelRegistry:{authStorage:{credentials},getApiKeyForProvider:async()=>apiKey},
   ui:{confirm:async(_title:string,message:string)=>{confirmations.push(message);return approve();}},
  } as unknown as ExtensionCommandContext);
  return {run,paths,notices,confirmations,approval:(fn:()=>boolean)=>{approve=fn;},
   setKey:(key:string)=>{apiKey=key;},setSession:(id:string)=>{sessionId=id;}};
 }
+test('one approved live refresh survives an unrelated credential change but never relays an old account to a new key',async()=>{
+ for(const change of ['unrelated','active'] as const){
+  const command=liveUsageCommand(config,change);
+  await command.run();
+  assert.deepEqual(command.paths,['/api/usage/om-usage','/v1/me/status']);
+  assert.equal(JSON.stringify(command.notices).includes('Personal daily'),change==='unrelated');
+  if(change==='active')assert.match(String(command.notices.at(-1)),/credential.*withheld.*charges/i);
+ }
+});
+
 test('explicit live usage requires one TUI billing confirmation per invocation; its opt-in is not sticky',async()=>{
  const command=liveUsageCommand();
  await command.run();await command.run();await command.run('json');
  assert.equal(command.confirmations.length,2);
  for(const prompt of command.confirmations)assert.match(prompt,/billable inference/i);
  assert.deepEqual(command.paths,Array(2).fill(['/api/usage/om-usage','/v1/me/status']).flat().concat('/api/usage/om-usage'));
+});
+test('one-time usage before chat verifies the UI session but never substitutes its transcript id for the current key',async()=>{
+ const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
+ const history=new RequestHistory(),inspection=history.bind('not-a-wire-id','main');
+ const provider={state:{config},inspection,wireSessionId:()=>undefined,ownsSource:()=>true} as unknown as Registration;
+ let command:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
+ const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,cmd)=>{if(name==='omniroute-usage')command=cmd.handler;}};
+ const ids:(string|undefined)[]=[],calls:string[]=[];
+ const load:typeof fetch=async input=>{calls.push(new URL(String(input)).pathname);return Response.json({allowed:true});};
+ registerDiagnosticCommands(pi as ExtensionAPI,config,load,{},()=>{},()=>{},undefined,provider);
+ let transcript='not-a-wire-id';
+ const run=(confirm:()=>Promise<boolean>)=>command!('live',{mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>transcript},
+  modelRegistry:{getApiKeyForProvider:async(_provider:string,id?:string)=>{ids.push(id);return 'fixture';}},ui:{confirm},
+ } as unknown as ExtensionCommandContext);
+ await run(async()=>{transcript='replacement';return true;});assert.deepEqual(calls,[]);
+ await run(async()=>true);
+ assert.ok(ids.every(id=>id===undefined));
+ assert.deepEqual(calls,['/api/usage/om-usage','/v1/me/status']);
 });
 test('explicit live usage cannot turn an independent live setting or an RPC dialog into approval',async()=>{
  const command=liveUsageCommand(liveConfig);
@@ -1178,6 +1226,34 @@ test('reset timeline distinguishes fixed resets, rolling expiries, sliding edges
  assert.match(usageView(report,'resets').rows.find(row=>row.cells.join(' ').includes('Sliding'))?.cells.join(' ')??'',/edge passed/i);
 });
 
+test('fixed key limits use reported start and reset; rolling and metered edges stay unscheduled',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-17T08:00:00Z')});
+  const prior='2026-12-16T20:00:00Z',next='2026-12-17T20:00:00Z',month='2027-01-01T00:00:00Z';
+  const full=await usageReport(false,'secret',{allowed:true,personal:{dailyWindowStartIso:prior,dailyResetAtIso:next,dailySpentUsd:1,dailyLimitUsd:4,
+    fiveHourWindowStartIso:prior,fiveHourResetAtIso:next,fiveHourSpentUsd:1,fiveHourLimitUsd:4}},
+    {limits:[{id:'token_limit:month',source:'token_limit',periodStartAt:'2026-12-01T00:00:00Z',resetAt:month,window:'monthly',metric:'tokens',used:5,limit:10},
+      {id:'budget:daily',source:'budget',periodStartAt:prior,resetAt:next,window:'daily',metric:'usd',used:5,limit:10}]});
+  assert.deepEqual(full.limits.map(r=>r.window?.durationMs),[86_400_000,undefined,2_678_400_000,undefined]);
+ });
+test('unavailable accounts explain known reasons without reflecting raw labels or hiding current accounts',async()=>{
+  const r=await usageReport(false,'secret',{allowed:true,providers:[{provider:'codex',plan:'ChatGPT Plus',quotas:{weekly:{usedPercentage:10}},
+    quotaWindowThresholds:{weekly:85}}]},{accountQuotas:[{provider:'anthropic',connectionId:'private-connection-a',available:false,reason:'fetch_failed'},
+    {provider:'github',connectionId:'private-connection-b',available:false,plan:'private@example.com',reason:'raw-private-error'}]});
+  const view=usageView(r,'accounts');
+  assert.match(JSON.stringify(view),/ChatGPT Plus/);
+  assert.match(JSON.stringify(view),/85%.*cutoff|cutoff.*85%/i);
+  assert.match(JSON.stringify(view),/refresh failed/i);
+  assert.doesNotMatch(JSON.stringify(view),/private-connection|raw-private-error|private@example\.com/);
+ });
+test('personal pricing policy exposes valid unpriced models but keeps raw data private',async()=>{
+  const r=await usageReport(false,'test-secret',{allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5,
+    dailyHasUnpricedUsage:true,dailyUnpricedModels:['cx/safe','cx/test-secret','C:\\private\\keys','//bad.example/private'],
+    unpricedUsagePolicy:'count_as_zero'}});
+  const details=usageView(r,'budgets').rows[0].details.join(' ');
+  assert.match(details,/Unpriced models: cx\/safe/);
+  assert.match(details,/count unpriced usage as zero.*pricing lookup failure/i);
+  assert.doesNotMatch(details,/test-secret|private|bad\.example/);
+ });
 test('upstream warning percentage changes account status without changing budget warnings',async()=>{
  const settings=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_QUOTA_WARNING_PERCENT:'65'});
  const r=await fetchUsageSnapshot(settings,'fixture',response({allowed:true,personal:{dailySpentUsd:7,dailyLimitUsd:10},

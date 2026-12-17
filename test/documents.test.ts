@@ -415,4 +415,3 @@ test('native upscale uses separate approvals for metadata and the exact local im
   assert.deepEqual([...f.saved],[['target.png',png]]);
   assert.doesNotMatch(JSON.stringify(f.reports),/high contrast|other\.png|base64/);
 });
-

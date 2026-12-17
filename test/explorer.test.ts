@@ -73,7 +73,7 @@ test('a fully visible nested combo can confirm the capability intersection',asyn
 test('interactive combo browsing can inspect a visible combo without publishing private listing labels',async()=>{
   const {reports,run}=fixture({combos:{data:[
     combo('Main [chat]',[member('v/chat')]),combo('private-hidden-combo',[member('v/chat')]),
-  ]}}, {ctx:{hasUI:true} as Operation['ctx'],choose:async(_title,choices)=>{
+  ]}}, {ctx:{hasUI:true,mode:'tui'} as Operation['ctx'],choose:async(_title,choices)=>{
     assert.doesNotMatch(choices.join('\n'),/private-/);
     return choices.find(choice=>choice.includes('Main [chat]'));
   }});

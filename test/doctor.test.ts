@@ -468,6 +468,19 @@ test('doctor audits exact raw override IDs independently of filters and never re
   assert.deepEqual(matched.overrides,{matched:1,unmatched:[]});assert.equal(matched.checks.find(c=>c.id==='overrides-match')?.status,'ok');
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+test('doctor suggests only visible Kimi API replacements, never coding or web routes',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'omp-kimi-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const file=join(root,'overrides.json');
+ await writeFile(file,JSON.stringify({'moonshot/example':{},'moonshot/old':{},'kimi-code/example':{},'kimi-web/example':{}}));
+ const result=await runDoctor({...config,overridesFile:file},'fixture-key',async input=>{
+  const url=new URL(String(input));
+  return url.pathname==='/v1/models'?Response.json({data:[{id:'kimi/example',type:'chat'}]}):new Response(null,{status:403});
+ });
+ assert.deepEqual(result.overrides?.unmatched,[
+  {id:'moonshot/example',suggestedId:'kimi/example'},{id:'moonshot/old'},{id:'kimi-code/example'},{id:'kimi-web/example'},
+ ]);
+});
+
 test('catalog outage or missing credentials retain file validation without claiming override matches',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'omp-doctor-'));
  try{

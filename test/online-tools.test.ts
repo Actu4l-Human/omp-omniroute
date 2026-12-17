@@ -13,7 +13,7 @@ function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occu
       get sessionManager(){throw new Error('Session content must not be read');}},
     catalogCurrent:()=>true,
     requests:[],
-    catalog:{models:[model],metadata:new Map([[model.id,{limits:{contextLength:100,maxInputTokens:80,contextWindow:80,maxTokens:20}}]]),
+    catalog:{models:[model],metadata:new Map([[model.id,{kind:'chat',pricingStatus:'unknown',limits:{contextLength:100,maxInputTokens:80,contextWindow:80,maxTokens:20}}]]),
       moderation:new Set(['mistral/mistral-moderation-latest'])},
     config:{baseUrl:'https://gateway.example/mounted/v1',onlineTools:options.enabled??true},
     fromTool:options.tool,

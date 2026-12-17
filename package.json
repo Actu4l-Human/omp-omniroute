@@ -24,15 +24,15 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test:integration": "node test/run-bun.ts test ./test/reported-cost.integration.ts ./test/specialty.integration.ts ./test/judgment.integration.ts ./test/search.integration.ts ./test/request-boundaries.integration.ts ./test/primary-wire.integration.ts ./test/native-replay.integration.ts ./test/profile-trust.integration.ts ./test/role-doctor.integration.ts ./test/usage-dashboard.integration.ts",
+    "test:integration": "node test/run-bun.ts test ./test/reported-cost.integration.ts ./test/specialty.integration.ts ./test/judgment.integration.ts ./test/search.integration.ts ./test/request-boundaries.integration.ts ./test/primary-wire.integration.ts ./test/native-replay.integration.ts ./test/profile-trust.integration.ts ./test/role-doctor.integration.ts ./test/usage-dashboard.integration.ts ./test/login.integration.ts ./test/model-browser.integration.ts ./test/request-tools.integration.ts ./test/report-panel.integration.ts ./test/roles.integration.ts ./test/served-model.integration.ts ./test/setup.integration.ts ./test/model-policy.integration.ts ./test/native-tools.integration.ts ./test/control-center.integration.ts ./test/receipts.integration.ts ./test/memory.integration.ts ./test/remote-compaction.integration.ts ./test/compact-command.integration.ts",
     "test:cli": "node test/run-bun.ts test/cli-smoke.ts"
   },
   "engines": {
     "node": ">=24"
   },
   "devDependencies": {
-    "@oh-my-pi/pi-ai": "19.7.0",
-    "@oh-my-pi/pi-coding-agent": "19.7.0",
+    "@oh-my-pi/pi-ai": "19.7.1",
+    "@oh-my-pi/pi-coding-agent": "19.7.1",
     "@types/node": "26.6.6",
     "bun": "1.4.4",
     "typescript": "7.0.2",
@@ -47,7 +47,8 @@
       "tested": [
         "19.5.1",
         "19.6.0",
-        "19.7.0"
+        "19.7.0",
+        "19.7.1"
       ]
     }
   },

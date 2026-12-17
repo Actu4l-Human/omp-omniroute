@@ -10,6 +10,7 @@ import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
 import {registerVideo} from '../src/video.ts';
+import {credentialDigest,type Operation} from '../src/operations.ts';
 import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
 
@@ -32,7 +33,8 @@ const transitions=[
 function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
   provider==='omniroute' && id==='video-session'?key:undefined,
   options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number;catalog?:()=>Catalog;
-    owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean}={}) {
+    owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean;guard?:(ctx:ExtensionContext,key:string)=>string|undefined;
+    watch?:(ctx:ExtensionContext,id:string)=>Promise<void>}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
@@ -48,13 +50,13 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs};
-  registerVideo(pi,settings,async(input,init)=>{
+  const action=registerVideo(pi,settings,async(input,init)=>{
     const headers=new Headers(init?.headers);
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
       auth:headers.get('authorization')});
     marks.push(headers.get('idempotency-key'));
     return serve();
-  },options.wireSessionId,options.catalog,options.owns,options.ownsCatalog);
+  },options.wireSessionId,options.catalog,options.owns,options.ownsCatalog,options.guard,options.watch);
   const command=commands.get('omniroute-video')!;
   const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
@@ -84,7 +86,7 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute-video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,
+  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,action,
     transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
@@ -1128,6 +1130,52 @@ const videoCatalog=()=>mapCatalog({data:[
   {id:'chat/unrelated',type:'chat'},
 ]},config);
 
+const queueInput={action:'queue',endpoint:'bytedance/seedance-2.5/text-to-video'};
+test('a video form never treats timeout or cancellation as approval, and watch accepts only gateway Fal job IDs',async t=>{
+  const watched:string[]=[];
+  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE'},{status:202}),undefined,{watch:async(_ctx,id)=>{watched.push(id);}});
+  let result:unknown,approvals=0;
+  Object.assign(h.ctx.ui,{formDialog:async()=>result,confirm:async()=>{approvals++;return true;}});
+  await h.run('form');result={data:{...queueInput,prompt},timedOut:true};await h.run('form');
+  assert.equal(approvals,0);assert.deepEqual(h.requests,[]);
+  result={data:{...queueInput,prompt}};await h.run('form');assert.equal(approvals,1);
+  assert.deepEqual(h.requests.map(r=>r.body),[{endpoint_id:queueInput.endpoint,transport:'queue',input:{prompt}}]);
+  await h.run('watch upstream-123');await h.run(`watch ${job} extra`);await h.run(`watch ${job}`);
+  assert.deepEqual(watched,[job]);assert.equal(h.requests.length,1);
+});
+
+function videoOperation(h:ReturnType<typeof harness>,overrides:Partial<Operation>={}):Operation {
+  h.ctx.isIdle=()=>false;
+  return {ctx:h.ctx,config:h.settings,signal:new AbortController().signal,fromTool:true,current:()=>true,catalogCurrent:()=>true,
+    confirm:async()=>true,notify:(message:string,type?:string)=>h.notices.push({message,type}),
+    hash:(value:string)=>credentialDigest(key,h.settings.baseUrl,value),...overrides} as Operation;
+}
+test('video tools use typed generation fields and keep prompt flags inert in an active turn',async t=>{
+  const catalog=videoCatalog(),h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog});
+  const text='--seed 35 is part of the description';
+  await h.action.run(videoOperation(h),{action:'generate',model:videoModel,output:'clip.mp4',prompt:text,duration:8});
+  assert.deepEqual(h.requests.map(r=>r.body),[{model:videoModel,prompt:text,response_format:'b64_json',duration:8}]);
+  assert.deepEqual(h.clip(),video);
+  assert.doesNotMatch(JSON.stringify(h.notices),/--seed|fixture-effective/);
+});
+
+test('video tool obtains separate read approval before opening Fal JSON, and cannot spend after a budget or identity change',async t=>{
+  let blocked=false;
+  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE'},{status:202}),undefined,{guard:()=>blocked?'Budget blocked.':undefined});
+  const input={...queueInput,input_file:'input.json'};
+  let approvals=0;
+  await h.action.run(videoOperation(h,{confirm:async(_title,details)=>{
+    assert.match(details,/input\.json/);
+    if(++approvals===1)writeFileSync(join(h.cwd,'input.json'),JSON.stringify({prompt,duration:4}));
+    else blocked=true;
+    return true;
+  }}),input);
+  assert.equal(approvals,2);assert.deepEqual(h.requests,[]);
+  blocked=false;await h.action.run(videoOperation(h,{hash:()=>''}),input);assert.deepEqual(h.requests,[]);
+  await h.action.run(videoOperation(h),input);
+  assert.deepEqual(h.requests.map(r=>r.body),[{endpoint_id:queueInput.endpoint,transport:'queue',input:{prompt,duration:4}}]);
+});
+
 test('video completions fill verbs and flags without exposing unauthenticated catalog contents',t=>{
   const h=harness(t,hit,undefined,{catalog:videoCatalog});
   const values=(prefix:string)=>h.complete(prefix)?.map(item=>item.value)??[];
@@ -1180,7 +1228,8 @@ test('browsing uses a refreshed catalog and submits the selected exact model aft
 });
 
 test('generation forwards supported options with the exact typed prompt and discloses parameters without text',async t=>{
-  const h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:videoCatalog});
+  const catalog=videoCatalog();
+  const h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog});
   let approval='';
   h.ctx.ui.confirm=async(_title,message)=>{approval=message;return true;};
   await h.run(`generate ${videoModel} clip.mp4 --size 720x1280 --duration 8 --aspect-ratio 9:16 --seed 0 -- ${prompt}`);

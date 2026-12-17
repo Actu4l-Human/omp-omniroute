@@ -10,13 +10,22 @@ const policyErrors={
   budget_exceeded:[429,'OmniRoute budget exhausted'],
 } as const;
 type GatewayPolicyCode=keyof typeof policyErrors;
+// Only expose a stable protocol code, never a server-supplied message or identifier.
+const operationErrors:Record<string,true>={
+  persistent_stale_discovery:true,persistent_access_revoked:true,persistent_not_offered:true,persistent_version_mismatch:true,
+  persistent_unsupported_transport:true,persistent_steering_unsupported:true,connection_unavailable:true,not_found:true,
+  LEASE_SCOPE_REQUIRED:true,LEASE_KEY_CONFIGURATION_INVALID:true,LEASE_CAPACITY_UNAVAILABLE:true,LEASE_FENCE_STALE:true,
+  LEASE_CONNECTION_MISMATCH:true,LEASE_NO_ELIGIBLE_CONNECTION:true,LEASE_ELIGIBILITY_UNAVAILABLE:true,LEASE_MODEL_INVALID:true,
+};
 export class GatewayError extends Error {
   readonly code: GatewayErrorCode;
   readonly status?: number;
   readonly policyCode?: GatewayPolicyCode;
-  constructor(message:string,code:GatewayErrorCode,status?:number,policyCode?:GatewayPolicyCode){
+  readonly serviceCode?:string;
+  constructor(message:string,code:GatewayErrorCode,status?:number,policyCode?:GatewayPolicyCode,serviceCode?:string){
     super(message);this.name='GatewayError';this.code=code;this.status=status;
     this.policyCode=policyCode;
+    if(serviceCode && Object.hasOwn(operationErrors,serviceCode))this.serviceCode=serviceCode;
   }
 }
 /** Fal job receipts and gateway request references use local randomUUIDs, not upstream IDs. */
@@ -115,6 +124,47 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
   });
 }
 
+export interface OperationOptions {
+  onServedModel?:(served:string)=>void;
+  method?:'GET'|'POST'|'DELETE';
+  query?:Record<string,string>;
+  body?:unknown;
+  response?:'json'|'text'|'bytes'|'auto';
+  timeoutMs?:number;
+  maxBytes?:number;
+}
+
+// Paths are relative to the configured /v1 surface. No host, escaped path,
+// management endpoint, absolute fallback or server-supplied URL is accepted.
+const getPath=/^(?:combos|auto-combo\/[a-zA-Z0-9:_-]{1,128}\/candidates|explain\/routing|me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|responses\/[a-zA-Z0-9_-]{1,128}|files(?:\/[a-zA-Z0-9_-]{1,160}(?:\/content)?)?|batches(?:\/[a-zA-Z0-9_-]{1,160})?|images\/upscale|music\/generations|voices|providers\/fishaudio\/voices)$/;
+const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|ocr|images\/upscale|audio\/translations|music(?:\/generations)?|sound-generation)$/;
+const deletePath=/^(?:files|batches)\/[a-zA-Z0-9_-]{1,160}$/;
+
+export async function requestOperation(config:Config,key:string,fetchImpl:typeof fetch,path:string,
+  options:OperationOptions={},signal?:AbortSignal,leaseOwner?:string):Promise<unknown> {
+  const {method='GET',query,body,timeoutMs=config.timeoutMs,maxBytes=MAX_JSON_BYTES,response='json'}=options;
+  const routes=method==='GET'?getPath:method==='POST'?postPath:method==='DELETE'?deletePath:undefined;
+  const falStatus=method==='GET' && /^fal\/jobs\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(path) &&
+    query?.result==='false' && Object.keys(query).length===1;
+  const retrieval=method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !query;
+  const health=method==='GET' && path==='models/health' && !!query?.ids && Object.keys(query).length===1;
+  if(!falStatus && !retrieval && !health && !routes?.test(path) || method!=='POST' && body!==undefined || path==='session-leases' && !leaseOwner ||
+    leaseOwner!==undefined && (path!=='session-leases' || !/^vlo_[\w-]{43}$/.test(leaseOwner)) ||
+    !Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>MAX_MEDIA_BYTES || timeoutMs>600_000){
+    throw new GatewayError('Invalid omniroute operation or limit','config');
+  }
+  const {base,path:root}=gatewayBase(config);
+  base.pathname=`${root}/${path}`;
+  if(query)base.search=new URLSearchParams(query).toString();
+  if(base.pathname!==`${root}/${path}` || base.search.length>4096)throw new GatewayError('Invalid omniroute operation path','config');
+  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval});
+  if(retrieval && options.onServedModel){
+    const served=result.headers.get('x-omniroute-model');
+    if(served!==null)options.onServedModel(/^[a-z0-9][\w.:/+()-]{0,299}$/i.test(served) && !served.includes(key)?served:'');
+  }
+  return result.payload;
+}
+
 function encodeBody(value:unknown,maxBytes:number):string {
   let encoded:string|undefined,tooDeep:boolean;
   try{
@@ -131,12 +181,14 @@ function discardBody(response:Response):void {
   void response.body?.cancel().catch(()=>{});
 }
 
-async function readResponseJson(response:Response,max:number,signal:AbortSignal,expiresAt:number,strictUtf8=false){
+async function readResponse(response:Response,max:number,signal:AbortSignal,expiresAt:number,strictUtf8=false,output:OperationOptions['response']='json'){
   if(Number(response.headers.get('content-length'))>max){discardBody(response);throw new GatewayError('OmniRoute response is too large','too-large');}
   if(!response.body || response.body.locked)throw new GatewayError('OmniRoute response could not be read','network');
   const reader=response.body.getReader();
   const cancelReader=()=>{void reader.cancel().catch(()=>{});};
   signal.addEventListener('abort',cancelReader,{once:true});
+  const binary=output==='bytes' || output==='auto' && !/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(response.headers.get('content-type')??'');
+  const chunks=binary?[] as Uint8Array[]:undefined;
   const decoder=new TextDecoder('utf-8',{fatal:strictUtf8});
   let text='',bytes=0;
   try{
@@ -147,28 +199,37 @@ async function readResponseJson(response:Response,max:number,signal:AbortSignal,
       if(chunk.done)break;
       bytes+=chunk.value.byteLength;
       if(bytes>max)throw new GatewayError('OmniRoute response is too large','too-large');
+      if(chunks){chunks.push(chunk.value);continue;}
       try{text+=decoder.decode(chunk.value,{stream:true});}
       catch{throw new GatewayError('OmniRoute response is not valid JSON','invalid-json');}
     }
   }catch(error){cancelReader();throw error;}
   finally{signal.removeEventListener('abort',cancelReader);reader.releaseLock();}
   if(signal.aborted || performance.now()>=expiresAt)throw timeoutError();
+  if(chunks)return {payload:Buffer.concat(chunks,bytes),bytes};
   let payload:unknown;
-  try{payload=JSON.parse(text+decoder.decode());}catch{throw new GatewayError('OmniRoute response is not valid JSON','invalid-json');}
+  try{
+    text+=decoder.decode();
+    if(output==='text')return {payload:text,bytes};
+    payload=JSON.parse(text);
+  }catch{throw new GatewayError('OmniRoute response is not valid JSON','invalid-json');}
   if(jsonDepthExceeded(payload))throw new GatewayError('OmniRoute response is nested too deeply','too-deep');
   // Parsing and immediately settled reads can delay the deadline callback.
   if(performance.now()>=expiresAt)throw timeoutError();
   return {payload,bytes};
 }
 
-async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number):Promise<GatewayError>{
+async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean):Promise<GatewayError>{
   const {status}=response;
   // Only the gateway's documented OpenAI error envelope and status/code pairs
   // are policy evidence. Never retain its message, details, labels or reset data.
-  if((status===400 || status===429) && /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'')){
+  if((status===400 || status===429 || operation && [401,403,404,409,503].includes(status)) && /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'')){
     try{
-      const {payload}=await readResponseJson(response,Math.min(max,MAX_ERROR_BYTES),signal,expiresAt,true);
+      const {payload}=await readResponse(response,Math.min(max,MAX_ERROR_BYTES),signal,expiresAt,true);
       const code=asRecord(asRecord(payload)?.error)?.code;
+      if(operation && typeof code==='string' && Object.hasOwn(operationErrors,code)){
+        return new GatewayError(`omniroute ${code} (HTTP ${status})`,'http',status,undefined,code);
+      }
       if(typeof code==='string' && Object.hasOwn(policyErrors,code)){
         const policyCode=code as GatewayPolicyCode;
         const [expected,message]=policyErrors[policyCode];
@@ -184,7 +245,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'POST';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string}){
+  options:{method:'GET'|'POST'|'DELETE';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   const credential=validCredential(key);
   if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
@@ -194,9 +255,26 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   const expiresAt=budget?.expiresAt??performance.now()+timeoutMs;
   const headers:Record<string,string>={Authorization:`Bearer ${credential}`,Accept:'application/json'};
   if(options.idempotencyKey)headers['Idempotency-Key']=options.idempotencyKey;
-  const body=method==='POST'?encodeBody(options.body,maxBytes):undefined;
-  if(body!==undefined){
-    headers['Content-Type']='application/json';
+  if(options.leaseOwner)headers['X-OmniRoute-Lease-Owner']=options.leaseOwner;
+  if(options.retrieval){
+    headers['X-OmniRoute-No-Cache']='true';
+    headers['X-OmniRoute-No-Memory']='true';
+    headers['X-OmniRoute-No-Log']='true';
+  }
+  if(options.output==='bytes'||options.output==='auto')headers.Accept='*/*';
+  let body:string|FormData|undefined;
+  if(method==='POST'){
+    if(options.output && options.body instanceof FormData){
+      body=options.body;
+      let size=0;
+      body.forEach((value,name)=>{
+        size+=Buffer.byteLength(name)+(typeof value==='string'?Buffer.byteLength(value):value.size+Buffer.byteLength(value.name))+256;
+      });
+      if(size>MAX_MEDIA_BYTES)throw new GatewayError('omniroute upload is too large','too-large');
+    }else{
+      body=encodeBody(options.body??(options.output?{}:undefined),options.output?MAX_MEDIA_BYTES:maxBytes);
+      headers['Content-Type']='application/json';
+    }
     if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
   }
   const remaining=expiresAt-performance.now();
@@ -215,15 +293,15 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     let response:Response;
     try {response=await fetchImpl(url,{method,redirect:'error',headers,body,signal:controller.signal});}
     catch{throw new GatewayError('OmniRoute request failed (network, redirect, or timeout)','network');}
-    if(options.falSubmit && body){
+    if(options.falSubmit && typeof body==='string'){
       falStatus=response.status;
       falRequestId=localFalId(response.headers.get('X-Request-ID'),credential,body);
       if(falRequestId===options.idempotencyKey?.slice(4))falRequestId=undefined;
     }
     if(controller.signal.aborted || performance.now()>=expiresAt){discardBody(response);throw timeoutError();}
     const max=Math.min(maxBytes,budget?.remainingBytes??Infinity);
-    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max);
-    const {payload,bytes}=await readResponseJson(response,max,controller.signal,expiresAt);
+    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined);
+    const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output);
     if(budget)budget.remainingBytes-=bytes;
     return {payload,headers:response.headers,...(falRequestId?{falRequestId}:{})};
   };

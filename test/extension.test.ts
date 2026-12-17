@@ -102,7 +102,7 @@ test('network failure after a first server fallback reports an unreachable gatew
   assert.match(notice,/catalog freshness: stale.*retained.*last-good/i);
   assert.match(notice,/last successful catalog GET without a reported fallback: none/i);assert.match(notice,/refresh failed:.*network/i);
   assert.match(notice,/selected model: unknown/i);assert.doesNotMatch(notice,/catalog GET succeeded/i);
-  assert.equal(h.statuses.at(-1),'OmniRoute: gateway unreachable');
+  assert.equal(h.statuses.at(-1),'omniroute: gateway unreachable');
   assert.equal(h.noticeTypes.at(-1),'warning');assert.equal(calls,2);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
@@ -536,13 +536,14 @@ for(const command of ['omniroute-controls','omniroute-refresh']) {
     });
   }
 }
-test('does not register a provider when key is missing',async()=>{
-  const handlers=new Map<string,Function>();let registered=false;const notices:string[]=[];
-  const pi:any={registerProvider:()=>registered=true,on:(n:string,f:Function)=>handlers.set(n,f)};
-  await installOmniRoute(pi,{OMNIROUTE_BASE_URL:env.OMNIROUTE_BASE_URL});
-  assert.equal(registered,false);
-  handlers.get('session_start')!({}, {ui:{notify:(s:string)=>notices.push(s)}});
-  assert.match(notices[0],/OMNIROUTE_API_KEY/);
+test('a missing key offers native sign-in without registering discovery against an unbound gateway',async()=>{
+  const entries:Parameters<ExtensionAPI['registerProvider']>[1][]=[];
+  const pi:Pick<ExtensionAPI,'registerProvider'|'on'|'registerCommand'>={
+    registerProvider:(_id,config)=>{entries.push(config);},on(){},registerCommand(){},
+  };
+  await installOmniRoute(pi as ExtensionAPI,{OMNIROUTE_BASE_URL:env.OMNIROUTE_BASE_URL});
+  assert.deepEqual(entries.map(entry=>entry.oauth?.name),['omniroute']);
+  assert.ok(entries.every(entry=>!entry.fetchDynamicModels && !entry.usage && !entry.apiKey));
 });
 test('rebinds an idle selected OmniRoute model after refreshing cached transport metadata',async()=>{
   const h=harness(async()=>new Response('{"data":[{"id":"m"}]}'));
@@ -745,6 +746,19 @@ test('catalog alerts suppress baseline and unchanged refresh, then summarize rea
   const count=h.notices.length;await h.timers[0]();assert.equal(h.notices.length,count);
   await h.commands.get('omniroute-changes').handler('',h.ctx);assert.match(h.notices.at(-1)!,/two/);
 });
+test('compression changes do not enable paid features or accept arbitrary gateway engines',async()=>{
+  const h=harness(async()=>Response.json({data:[{id:'m'}]}));
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  const command=h.commands.get('omniroute-controls');
+  for(const value of ['off','default','inherit']){
+    await command.handler('compression '+value,h.ctx);
+    assert.equal(JSON.parse(h.notices.at(-1)!).compression,value);
+  }
+  await command.handler('compression allow-lossy',h.ctx);assert.match(h.notices.at(-1)!,/usage/i);
+  for(const id of ['jobs','lease','batches','translate','ocr','music','classify','fetch','video'])assert.equal(h.commands.has(`omniroute-${id}`),false,id);
+  await h.handlers.get('session_shutdown')!({},h.ctx);
+});
+
 test('controls toggle only supported local settings, refresh routing, and reject arbitrary headers',async()=>{
   const h=harness(async()=>Response.json({data:[{id:'m'}]}));await h.install();
   await h.commands.get('omniroute-controls').handler('cache-bypass on',h.ctx);assert.match(h.notices.at(-1)!,/"bypassCache": true/);
@@ -1237,14 +1251,14 @@ test('catalog success and changes survive rejected or thrown selected-model upda
     await h.timers[0]();
     if(deferred){assert.equal(h.timeouts.size,1);idle=true;await [...h.timeouts.values()][0]();}
     assert.equal(h.registry[0].contextWindow,16384);assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
-    assert.equal(h.statuses.at(-1),`OmniRoute: 1 models; selected model ${failure}`);
+    assert.equal(h.statuses.at(-1),`omniroute: 1 models; selected model ${failure}`);
     await h.commands.get('omniroute-status').handler('',h.ctx);assert.equal(h.noticeTypes.at(-1),'warning');
     assert.ok(!h.notices.join('\n').includes('private host error'));
     await h.commands.get('omniroute-changes').handler('',h.ctx);
     assert.deepEqual(JSON.parse(h.notices.at(-1)!).changes.changed.map((change:any)=>[change.id,change.categories]),[['m',['limits']]]);
     recover=true;await h.timers[0]();
     assert.equal(h.ctx.model.contextWindow,16384);assert.equal(h.selections.length,1);
-    assert.equal(h.statuses.at(-1),'OmniRoute: 1 models');
+    assert.equal(h.statuses.at(-1),'omniroute: 1 models');
     await h.commands.get('omniroute-status').handler('',h.ctx);assert.equal(h.noticeTypes.at(-1),'info');
     await h.handlers.get('session_shutdown')!({},h.ctx);
   }
@@ -1258,14 +1272,14 @@ test('a selected chat ID rediscovered as an embedding warns once and rebinds onl
   await h.timers[0]();await h.timers[0]();
   assert.equal(h.registry[0].kind,'embedding');
   assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);assert.equal(h.timeouts.size,0);
-  assert.equal(h.statuses.at(-1),'OmniRoute: 1 models; selected model incompatible');
+  assert.equal(h.statuses.at(-1),'omniroute: 1 models; selected model incompatible');
   assert.equal(h.noticeTypes.filter(type=>type==='warning').length,1);
   await h.commands.get('omniroute-status').handler('',h.ctx);
   assert.equal(h.noticeTypes.at(-1),'warning');assert.match(h.notices.at(-1)!,/incompatible.*chat/i);
   type='chat';await h.timers[0]();
   assert.equal(h.selections.length,1);assert.equal(h.ctx.model.kind,'chat');assert.equal(h.ctx.model.contextWindow,16384);
   await h.commands.get('omniroute-status').handler('',h.ctx);
-  assert.equal(h.noticeTypes.at(-1),'info');assert.equal(h.statuses.at(-1),'OmniRoute: 1 models');
+  assert.equal(h.noticeTypes.at(-1),'info');assert.equal(h.statuses.at(-1),'omniroute: 1 models');
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
 test('startup does not rebind a stale chat registry row when discovery assigned its ID to another kind',async()=>{
@@ -1275,7 +1289,7 @@ test('startup does not rebind a stale chat registry row when discovery assigned 
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
   await h.timers[0]();
   assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
-  assert.equal(h.statuses.at(-1),'OmniRoute: 1 models; selected model incompatible');
+  assert.equal(h.statuses.at(-1),'omniroute: 1 models; selected model incompatible');
   assert.equal(h.noticeTypes.filter(type=>type==='warning').length,1);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
@@ -1293,7 +1307,7 @@ test('idle rebinding rechecks both live host kinds even when the discovered ID i
     const selected=h.ctx.model;idle=true;
     await [...h.timeouts.values()][0]();
     assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);assert.equal(h.timeouts.size,0);
-    assert.equal(h.statuses.at(-1),'OmniRoute: 1 models; selected model incompatible');
+    assert.equal(h.statuses.at(-1),'omniroute: 1 models; selected model incompatible');
     await h.handlers.get('session_shutdown')!({},h.ctx);
   }
 });
@@ -1304,11 +1318,11 @@ test('a missing selected model warns without switching, deduplicates alerts, and
   const selected=h.ctx.model=structuredClone(h.registry[0]);present=false;
   await h.timers[0]();
   assert.equal(h.registry.length,0);assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
-  assert.equal(h.statuses.at(-1),'OmniRoute: 0 models; selected model missing');
+  assert.equal(h.statuses.at(-1),'omniroute: 0 models; selected model missing');
   const warnings=h.noticeTypes.filter(type=>type==='warning').length;assert.equal(warnings,1);
   await h.timers[0]();assert.equal(h.noticeTypes.filter(type=>type==='warning').length,warnings);
   present=true;await h.timers[0]();
-  assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);assert.equal(h.statuses.at(-1),'OmniRoute: 1 models');
+  assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);assert.equal(h.statuses.at(-1),'omniroute: 1 models');
   await h.commands.get('omniroute-status').handler('',h.ctx);assert.equal(h.noticeTypes.at(-1),'info');
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
@@ -1319,21 +1333,21 @@ test('selection warnings do not follow a different selected model or survive a f
   const selected=h.ctx.model=structuredClone(h.registry[0]);rows=[{id:'other'}];await h.timers[0]();
   h.ctx.model=structuredClone(h.registry[0]);
   await h.commands.get('omniroute-status').handler('',h.ctx);
-  assert.equal(h.noticeTypes.at(-1),'info');assert.equal(h.statuses.at(-1),'OmniRoute: 1 models');
+  assert.equal(h.noticeTypes.at(-1),'info');assert.equal(h.statuses.at(-1),'omniroute: 1 models');
   h.ctx.model=selected;await h.timers[0]();fail=true;await h.timers[0]();
-  assert.equal(h.statuses.at(-1),'OmniRoute: gateway unreachable');assert.equal(h.ctx.model,selected);
+  assert.equal(h.statuses.at(-1),'omniroute: gateway unreachable');assert.equal(h.ctx.model,selected);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
 test('discovery failures are classified as rejected credentials or an invalid response',async()=>{
   let response=()=>new Response('',{status:401});
   const h=harness(async()=>response());
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
-  assert.equal(h.statuses.at(-1),'OmniRoute: credentials rejected');
+  assert.equal(h.statuses.at(-1),'omniroute: credentials rejected');
   await h.commands.get('omniroute-status').handler('',h.ctx);assert.match(h.notices.at(-1)!,/OMNIROUTE_API_KEY/);
   assert.match(h.notices.at(-1)!,/credentials: rejected/i);assert.match(h.notices.at(-1)!,/catalog freshness: unavailable/i);
   assert.doesNotMatch(h.notices.at(-1)!,/retaining last successful/i);
   response=()=>new Response('not json',{status:200});await h.timers[0]();
-  assert.equal(h.statuses.at(-1),'OmniRoute: catalog stale');
+  assert.equal(h.statuses.at(-1),'omniroute: catalog stale');
   await h.commands.get('omniroute-status').handler('',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/rejected the API key|unreachable or overloaded/);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });

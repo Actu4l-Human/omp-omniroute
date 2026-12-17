@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {audioCommands} from '../src/audio-tools.ts';
+import {audioActions,audioCommands} from '../src/audio-tools.ts';
+import {credentialDigest} from '../src/operations.ts';
+import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {applyVoiceDefaults} from '../src/voices.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
 // A 44100 Hz MPEG-1 Layer III frame, 128 kb/s, without padding.
@@ -44,6 +47,48 @@ function run(name:string,op:Operation,args=''){
   assert.ok(command);
   return command.run(op,args);
 }
+
+test('native sound, translation and music require specific consent, share validated inputs, and deliver only a file receipt',async()=>{
+  for(const [verb,model,params,reply,path] of [
+    ['sound','eleven_text_to_sound_v3',{prompt:'private thunder',output:'storm.mp3'},mp3,'sound-generation'],
+    ['music','vertex/lyria-002',{prompt:'private symphony',output:'piece.wav'},{data:[{b64_json:wav.toString('base64'),format:'wav'}]},'music/generations'],
+    ['translate','openai/whisper-1',{input:'clip.wav',output:'reply.txt'},{text:'private response'},'audio/translations'],
+  ] as const){
+    const action=audioActions.find(a=>a.name===`omniroute_${verb}`)!;
+    for(const approved of [true,false]){
+      const h=fixture(reply,{approved});
+      let deferred:(()=>Promise<void>)|undefined;
+      Object.assign(h.op,{config:{media:true},fromTool:true,perform:async(_name:string,work:()=>Promise<void>)=>{deferred=work;}});
+      await action.run(h.op,{model,...params});
+      assert.equal(h.calls.length,0);assert.equal(h.confirmations.length,1);
+      assert.equal(!!deferred,approved);
+      if(approved){
+        await deferred!();assert.deepEqual(h.calls.map(row=>row.path),[path]);
+        assert.equal(h.saves[0].name,params.output);assert.doesNotMatch(h.notices.join(' '),/private/);
+      }
+    }
+  }
+});
+
+test('saved speech preferences are scoped to the listing, model, credential and gateway; favorites never become defaults',async()=>{
+  const f=fixture({voices:[{voice_id:'v_01',name:'Narrator',preview_url:'private link'}]});
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1',OMNIROUTE_MEDIA:'true'});
+  const id='elevenlabs/example',key='voice-fixture-key';
+  const catalog=()=>mapCatalog({data:[{id,type:'audio',subtype:'transcription'},{id,type:'audio',subtype:'speech',owned_by:'elevenlabs'},
+    {id:'fishaudio/another',type:'audio',subtype:'speech',owned_by:'fishaudio'}]},config);
+  let stored:unknown;
+  const store={read:async()=>stored,write:async()=>{},update:async(_name:string,change:(value:unknown)=>unknown)=>{stored=change(stored);}};
+  Object.assign(f.op,{config,catalog:catalog(),catalogCurrent:()=>true,store,hash:(value:string)=>credentialDigest(key,config.baseUrl,value),refresh:async()=>true});
+  const defaults=async(auth=key,url=config.baseUrl)=>{const rows=catalog();await applyVoiceDefaults(rows,store,auth,url);return rows.models.filter(m=>m.voice);};
+  await run('voices',f.op,'favourite elevenlabs');assert.equal((await defaults()).length,0);
+  await run('voices',f.op,'favourites');assert.match(JSON.stringify(f.reports),/v_01/);
+  await run('voices',f.op,'default elevenlabs');
+  assert.deepEqual((await defaults()).map(m=>[m.id,m.kind,m.voice]),[[id,'tts','v_01']]);
+  assert.equal((await defaults('other-key')).length,0);assert.equal((await defaults(key,'https://other.invalid/v1')).length,0);
+  assert.doesNotMatch(JSON.stringify(stored),/private link|Narrator|voice-fixture-key/);
+  await run('voices',f.op,'clear');assert.equal((await defaults()).length,0);
+  assert.equal(f.calls.every(row=>row.path==='voices'),true);
+});
 
 test('translation uploads only a validated multipart audio file and privately saves English text',async()=>{
   const f=fixture({text:'Good morning.\nSecond line.',language:'es',extra:'unrelated gateway data'},
@@ -116,6 +161,16 @@ test('voice commands use read-only provider routes and expose only approved voic
   assert.match(fish.reports[0].notes?.join(' ')??'',/omniroute-voices fishaudio 3\b/);
   assert.doesNotMatch(JSON.stringify(fish.reports),/private|nickname|https:/);
   assert.deepEqual([...eleven.events,...fish.events],['request','request']);
+});
+
+test('voice selection pastes only the chosen voice ID, never a preview, vendor instructions or a paid speech call',async()=>{
+  const f=fixture({voices:[{voice_id:'other',name:'A'},{voice_id:'voice_2',name:'Untrusted text',preview_url:'https://bad.invalid/'}]});
+  const inserted:string[]=[];
+  Object.assign(f.op,{ctx:{hasUI:true,mode:'tui',ui:{supportsEditor:true,pasteToEditor:(text:string)=>inserted.push(text)}},
+    choose:async(_label:string,options:string[])=>options.find(o=>o.includes('voice_2'))});
+  await run('voices',f.op,'pick elevenlabs');
+  assert.deepEqual(inserted,['\"voice_id\": \"voice_2\"']);
+  assert.deepEqual(f.calls.map(c=>c.path),['voices']);assert.deepEqual(f.saves,[]);
 });
 
 test('unsafe voice arguments and URL-only music routes cannot issue any requests',async()=>{

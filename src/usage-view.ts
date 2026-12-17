@@ -1,12 +1,16 @@
 import type {UsageLimit,UsageReport} from '@oh-my-pi/pi-ai';
 import type {AgentSessionsReport} from './sessions.ts';
-import type {SpendRange,SpendReport} from './spend.ts';
+import {usageTimestamp,type SpendRange,type SpendReport} from './spend.ts';
 import type {QuotaHistory} from './usage-insights.ts';
-import {accountProvider,aliasAccountId,usageFreshness,CACHED_QUOTA_CONTEXT,SELF_STATUS_SKIPPED} from './usage.ts';
+import {accountProvider,aliasAccountId,isAccountNotice,usageFreshness,CACHED_QUOTA_CONTEXT,SELF_STATUS_SKIPPED} from './usage.ts';
 
 export const usageTabs=['overview','accounts','budgets','spend','sessions','history','resets'] as const;
 export type UsageTab=typeof usageTabs[number];
 export type ReportSource='usage'|'sessions'|'current'|SpendRange;
+export type SpendDisplay='breakdown'|'daily'|'daily-model';
+export const spendMetrics=['totalTokens','costUsd','listPriceUsd'] as const;
+export type SpendMetric=typeof spendMetrics[number];
+const metricLabels={totalTokens:'Tokens',costUsd:'Billed',listPriceUsd:'List price'} as const;
 export type DashboardReport=UsageReport|SpendReport|AgentSessionsReport;
 interface LocalCacheSummary {
   requests:number;
@@ -18,6 +22,9 @@ export interface UsageViewContext {
   history?:QuotaHistory;
   localRequests?:LocalCacheSummary;
   liveRefreshNote?:string;
+  spendDisplay?:SpendDisplay;
+  spendMetric?:SpendMetric;
+  spendModel?:string;
 }
 export interface DashboardContent {report:DashboardReport;context:UsageViewContext}
 export function reportSource(tab:UsageTab,range:SpendRange='30d',current=false):ReportSource {
@@ -30,8 +37,10 @@ export interface DisplayRow {
   details:string[];
   tone?:Tone;
   fraction?:number;
+  model?:string;
 }
 export interface UsageView {
+  barColumn?:number;
   title:string;
   stats?:[label:string,value:string,tone?:Tone][];
   headers:string[];
@@ -56,6 +65,10 @@ const capitalize=(value:string)=>value.charAt(0).toUpperCase()+value.slice(1);
 // Gateway labels are already redacted. Keep every untrusted label on one visual line.
 function singleLine(value:string) {
   return value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,' ');
+}
+
+function windowName(row:UsageLimit) {
+  return capitalize(singleLine(row.window?.label??'—').replaceAll('_',' ')).replace(/\b(ai|mcp)\b/gi,word=>word.toUpperCase());
 }
 
 // Group by provider but keep each account's opaque identity and fallback number.
@@ -100,11 +113,9 @@ function quotaRow(row:UsageLimit,now:number,account?:string):DisplayRow {
   // Upstream totals may be counts even when the denominator happens to be 100.
   const left=remaining??(account && used!==undefined && limit!==undefined?Math.max(0,limit-used):undefined);
   const available=freshness?capitalize(freshness):left!==undefined?`${format(left)}${unit==='percent'?'%':''} left`:
-    row.status==='exhausted'?'Exceeded':'Unknown';
+    row.status==='exhausted'?'Exceeded':isAccountNotice(row)?'Not reported':'Unknown';
   const label=singleLine(row.label.replace(/ \(status\)$/,''));
-  const kind=account
-    ?capitalize(singleLine(row.window?.label??'Quota').replaceAll('_',' ')).replace(/\b(ai|mcp)\b/gi,word=>word.toUpperCase())
-    :metered?'Metered':row.scope.shared?'Key':row.scope.modelId?'Model':'Scoped';
+  const kind=account?(isAccountNotice(row)?'Account info':windowName(row)):metered?'Metered':row.scope.shared?'Key':row.scope.modelId?'Model':'Scoped';
   const timing=freshness?capitalize(freshness):resetLabel?resetMeaning(row,now).kind:date(resetsAt);
   const details=[...(row.notes??[])];
   if(resetsAt!==undefined)details.push(`${freshness?'Last reported time':capitalize(resetLabel??'Reset')}: ${new Date(resetsAt).toISOString()}`);
@@ -137,13 +148,13 @@ function quotas(report:UsageReport,tab:UsageTab,context:UsageViewContext):UsageV
   for(const row of report.limits){
     const account=row.scope.accountId?accounts.get(row.scope.accountId):undefined;
     if(!account)continue;
-    windows++;
+    if(!isAccountNotice(row))windows++;
     const inactive=usageFreshness(row,now);
     if(inactive)unconfirmed++;
     else if(row.status==='warning')warnings++;
     else if(row.status==='exhausted')exhausted++;
     if(!overview){rows.push(quotaRow(row,now,account.display));continue;}
-    const score=inactive?-2:row.amount.usedFraction??-1;
+    const score=isAccountNotice(row)?-3:inactive?-2:row.amount.usedFraction??-1;
     if(score>(leading.get(account.provider)?.score??-Infinity))leading.set(account.provider,{row:quotaRow(row,now,account.display),score});
   }
   if(overview)for(const {row} of [...leading.values()].sort((a,b)=>b.score-a.score))rows.push(row);
@@ -174,8 +185,10 @@ function resetTimeline(report:UsageReport,accounts:AccountNames,now:number,refre
       const details=[description,...(row.notes??[])];
       const reported=row.window?.resetsAt;
       if(reported!==undefined)details.push(`${at===undefined?'Last reported time (not projected)':'Reported time'}: ${new Date(reported).toISOString()}`);
-      return {cells:[account?.display??singleLine(row.label.replace(/ \(status\)$/,'')),singleLine(row.window?.label??'—'),
-        at!==undefined && at<=now?'Passed':'—',date(at),kind],details};
+      const status=usageFreshness(row,now)?'Unknown':at!==undefined && at<=now?'Passed':
+        row.status==='ok'?'OK':capitalize(row.status??'unknown');
+      return {cells:[account?.display??singleLine(row.label.replace(/ \(status\)$/,'')),windowName(row),
+        status,date(at),kind],details};
     }),
     notes:[refresh,'Reported window timings, not predicted unblock times.'],empty:'No reset information was reported for this key.',
   };
@@ -189,7 +202,7 @@ function historyView(report:UsageReport,accounts:AccountNames,history:QuotaHisto
     const points=history.get(row.id),account=row.scope.accountId?accounts.get(row.scope.accountId):undefined;
     if(!account || !points || points.length<2)continue;
     const last=points[points.length-1];
-    rows.push({cells:[account.display,singleLine(row.window?.label??'Quota'),`${points.length} obs`,percent(last.fraction),
+    rows.push({cells:[account.display,windowName(row),`${points.length} obs`,percent(last.fraction),
       points.map(({fraction})=>bars[Math.min(bars.length-1,Math.floor(fraction*bars.length))]).join('')],
       details:[`${date(points[0].at)} → ${date(last.at)} UTC`,points.map(({fraction,cached})=>`${percent(fraction)}${cached?'*':''}`).join(' → '),
         'Each bar is one observed snapshot; spacing is by observation, not elapsed time. Scale: 0–100% used.',
@@ -202,8 +215,9 @@ function historyView(report:UsageReport,accounts:AccountNames,history:QuotaHisto
   };
 }
 
-function spend(report:SpendReport,local?:UsageViewContext['localRequests']):UsageView {
-  const {summary}=report;
+function spend(report:SpendReport,context:UsageViewContext):UsageView {
+  const {summary,coverage}=report;
+  const {localRequests:local,spendDisplay='breakdown',spendModel,spendMetric='totalTokens'}=context;
   const localNotes:string[]=[];
   if(local?.requests){
     const {cache}=local;
@@ -212,21 +226,49 @@ function spend(report:SpendReport,local?:UsageViewContext['localRequests']):Usag
       `Prompt-cache tokens: ${cache.readObservations?count(cache.readTokens):'unknown'} read, ${cache.writeObservations?count(cache.writeTokens):'unknown'} write (observed counters only).`,
       `Reported cache savings: ${cache.savingsObservations?`${dollars(cache.savedUsd)} (${cache.savingsObservations} observations)`:'unknown (not reported)'}; not a bill or extra charge.`);
   }else localNotes.push('No retained request inspections. Cache use and savings are unknown.');
+  const isDaily=spendDisplay!=='breakdown',perModel=spendDisplay==='daily-model';
+  const series=isDaily?(perModel?(spendModel?report.dailyByModel?.filter(row=>row.model===spendModel):report.dailyByModel):report.daily):undefined;
+  let maximum=0;
+  if(series)for(const row of series)maximum=Math.max(maximum,row[spendMetric]??0);
+  const showSuccess=(value?:number)=>value===undefined?'—':`${count(value)}%`;
+  const showLatency=(value?:number)=>value===undefined?'—':`${count(value)} ms`;
+  const breakdown=!isDaily?report.modelShares?.[0]:undefined;
+  const shares=breakdown && new Map(breakdown.shares.map(row=>[row.modelId,row.usedPercentage]));
+  const rows:DisplayRow[]=isDaily?(series??[]).map(row=>{
+    const model='model' in row && typeof row.model==='string'?row.model:undefined;
+    const value=row[spendMetric];
+    return {cells:[model?`${row.date} · ${singleLine(model)}`:row.date,count(row.requests),count(row.totalTokens),dollars(row.costUsd),dollars(row.listPriceUsd)],model,
+      details:[...(perModel?[]:[`Input: ${count(row.promptTokens)} · Output: ${count(row.completionTokens)}`])],
+      fraction:value===undefined?undefined:maximum>0?value/maximum:0};
+  }):[...report.byProvider,...report.byModel].map(row=>({
+    cells:['model' in row?`Model · ${singleLine(row.model)}`:`Provider · ${singleLine(row.provider)}`,count(row.requests),count(row.totalTokens),dollars(row.costUsd),dollars(row.listPriceUsd)],
+    ...('model' in row && breakdown && shares?.has(`${row.provider} · ${row.model}`)?{fraction:shares.get(`${row.provider} · ${row.model}`)!/100}:{}),
+    details:['model' in row?`Per-model cost · ${singleLine(row.provider??'provider not reported')}`:'Provider subtotal',
+      `Input: ${count(row.promptTokens)} · Output: ${count(row.completionTokens)}`,
+      `Success rate: ${showSuccess(row.successRatePct)} · Mean latency: ${showLatency(row.avgLatencyMs)}`,
+      ...('lastUsed' in row?[`Last used: ${row.lastUsed??'—'}`]:[]),
+      ...(row.costUsd===undefined || row.listPriceUsd===undefined?['A dash means cost was not reported, not $0.']:[])],
+  }));
   return {
-    title:`Key spend · ${report.range}`,
-    stats:[['Billed',dollars(summary.costUsd)],['List price',dollars(summary.listPriceUsd)],['Requests',count(summary.requests)],['Tokens',count(summary.totalTokens)]],
-    headers:['Breakdown','Requests','Tokens','Billed','List price'],
-    rows:[...report.byProvider,...report.byModel].map(row=>({
-      cells:['model' in row?`Model · ${singleLine(row.model)}`:`Provider · ${singleLine(row.provider)}`,count(row.requests),count(row.totalTokens),dollars(row.costUsd),dollars(row.listPriceUsd)],
-      details:['model' in row?`Per-model cost · ${singleLine(row.provider??'provider not reported')}`:'Provider subtotal',
-        `Input: ${count(row.promptTokens)} · Output: ${count(row.completionTokens)}`,
-        ...(row.costUsd===undefined || row.listPriceUsd===undefined?['A dash means cost was not reported, not $0.']:[])],
-    })),
-    notes:[...report.notes.slice(1),...(report.byModelTruncated?['Only some models are shown.']:[]),
-      'Flat-rate subscriptions bill $0. List price is not extra. Unpriced requests can make totals partial.',
-      'Provider and model rows overlap; do not add them together.'],
-    section:{title:'Local session cache',lines:localNotes},
-    empty:'No provider or model breakdown reported.',
+    title:isDaily?`${perModel?'Daily by model':'Daily'} · ${report.range} UTC · ${metricLabels[spendMetric]}${spendModel?` · ${singleLine(spendModel)}`:''}`:`Key spend · ${report.range}`,
+    ...(isDaily?{barColumn:2+spendMetrics.indexOf(spendMetric)}:breakdown?{barColumn:breakdown.metric==='costUsd'?3:2}:{}),
+    stats:[['Billed',dollars(summary.costUsd)],['List price',dollars(summary.listPriceUsd)],['Requests',count(summary.requests)],['Tokens',count(summary.totalTokens)],
+      ['Success',showSuccess(summary.successRatePct)],['Mean latency',showLatency(summary.avgLatencyMs)]],
+    headers:[isDaily?'UTC date'+(perModel?' / model':''):'Breakdown','Requests','Tokens','Billed','List price'],rows,
+    notes:['Flat-rate subscriptions bill $0. List price is not extra. Unpriced requests can make totals partial; this endpoint does not identify them.',
+      ...report.notes.slice(1),
+      ...(isDaily?['Only reported UTC dates are shown; missing dates are not zero. First and last dates can be partial.',
+        ...(perModel?['Daily model totals combine recorded providers. Up to 50 models shown; not additive with other breakdowns.']:[])]:
+        ['Provider and model rows overlap; do not add them together.',
+          ...(breakdown?[`Bars: each model’s share of recorded ${breakdown.metric==='costUsd'?'billed USD':'tokens'} for this range, not remaining quota.`]:[])]),
+      ...(report.byModelTruncated?['The gateway or display omitted some provider/model rows.']:[])],
+    section:{title:'Local session cache and report details',lines:[...localNotes,
+      ...(report.generatedAt?[`Generated: ${report.generatedAt}`]:[]),
+      ...(coverage?[`Requested coverage: ${coverage.from??'—'} to ${coverage.to??'—'}. Retention: ${coverage.retentionDays===undefined?'unknown':`${count(coverage.retentionDays)} days`}.`]:[]),
+      `First request: ${summary.firstRequest??'—'} · Last request: ${summary.lastRequest??'—'}`,
+      `Successful requests: ${count(summary.successfulRequests)} / ${count(summary.requests)} · Success rate: ${showSuccess(summary.successRatePct)}`,
+      `Mean latency: ${showLatency(summary.avgLatencyMs)} · Distinct models: ${count(summary.uniqueModels)}`]},
+    empty:isDaily?(series===undefined?'This gateway did not report this daily series.':'No daily samples in the selected range.'):'No provider or model breakdown reported.',
   };
 }
 
@@ -238,7 +280,12 @@ function sessions(report:AgentSessionsReport):UsageView {
     headers:['Project / session','Last model','Requests','Tokens','Cost'],
     rows:sessions.map(s=>({
       cells:[s.projectName??s.id,singleLine(s.lastModel??'—'),count(s.requestCount),count(s.tokens?.total),dollars(s.costUsd)],
-      details:[`Session: ${s.id}`,`Last seen: ${singleLine(s.lastSeenAt??'—')}`,`Errors: ${count(s.errorCount)} · Unpriced: ${count(s.unpricedCount)}`],
+      details:[`Session: ${s.id}`,`First seen: ${usageTimestamp(s.firstSeenAt)??'—'} · Last seen: ${usageTimestamp(s.lastSeenAt)??'—'}`,
+        `Errors: ${count(s.errorCount)} · Unpriced: ${count(s.unpricedCount)}`,
+        `Tokens: ${count(s.tokens?.input)} input · ${count(s.tokens?.output)} output`,
+        `Prompt cache: ${count(s.tokens?.cacheRead)} read · ${count(s.tokens?.cacheCreation)} write`,
+        `Input / output details: ${count(s.tokens?.uncachedInput)} uncached · ${count(s.tokens?.reasoning)} reasoning`,
+        'Token buckets may overlap. Total is the gateway-reported total.'],
     })),
     notes:[...(partial?['Incomplete results or unpriced requests.']:[]),'Request-time session costs, not key-wide billed totals.'],
     empty:'No attributed sessions found.',
@@ -247,5 +294,5 @@ function sessions(report:AgentSessionsReport):UsageView {
 
 export function usageView(report:DashboardReport,tab:UsageTab,context:UsageViewContext={}):UsageView {
   if('limits' in report)return quotas(report,tab,context);
-  return 'sessions' in report?sessions(report):spend(report,context.localRequests);
+  return 'sessions' in report?sessions(report):spend(report,context);
 }

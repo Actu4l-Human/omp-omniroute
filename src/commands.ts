@@ -1,4 +1,4 @@
-import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Config} from './catalog.ts';
 import {fetchModelHealth,runDoctor,type DoctorReport} from './doctor.ts';
 import {summarizeRequests} from './history.ts';
@@ -6,6 +6,7 @@ import {providerDisabled} from './registry-guard.ts';
 import {redactCredentials,validCredential} from './redaction.ts';
 import type {Registration} from './registration.ts';
 import {querySessions,scopedSpend} from './session-query.ts';
+import {credentialDigest} from './operations.ts';
 import {fetchSessions} from './sessions.ts';
 import {fetchSpend,SPEND_RANGES} from './spend.ts';
 import {redactText,sessionTag} from './telemetry.ts';
@@ -19,6 +20,7 @@ interface DiagnosticOwner {
   sessionId:string|undefined;
   signal:AbortSignal|undefined;
   current:()=>boolean;
+  resolveKey:()=>Promise<string|undefined>;
 }
 const sessionFlags=['--sort','--limit','--offset','--order','--from','--to','--project','--client'];
 const sessionSorts=['lastSeen','firstSeen','requests','tokens','cost'];
@@ -27,7 +29,7 @@ const spendUsage=`/omniroute-spend [${SPEND_RANGES.join('|')}|session|project [n
 const quotaWarning='With OMNIROUTE_LIVE_QUOTA_REFRESH=true, the gateway may run billable inference.';
 const usageChoices=[...usageTabs,'json','live','alias'] as const;
 const consentMs=60_000;
-const usageHelp=`/omniroute-usage [${usageChoices.join('|')}]`;
+const usageHelp=`/omniroute-usage [${usageChoices.join('|')}|pools [provider]]`;
 
 function completions(prefix:string,choices:readonly string[],head='') {
   const matches=choices.filter(choice=>choice.startsWith(prefix)).map(choice=>({value:head+choice,label:choice}));
@@ -57,6 +59,7 @@ export function registerDiagnosticCommands(
   pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,env:Record<string,string|undefined>,
   show:(ctx:ExtensionContext,data:unknown,type?:NoticeType,effectiveKey?:string)=>void,
   onDoctor:(report:DoctorReport)=>void,binding?:()=>unknown,provider?:Registration,insights?:UsageInsights,
+  openPools?:(ctx:ExtensionCommandContext,args:string)=>Promise<void>,
 ):(ctx:ExtensionContext,id:string,display?:(health:unknown,key?:string)=>void,attempt?:AbortSignal)=>Promise<unknown> {
   const settings=()=>provider?.state.config??config;
   // Capture the cancellation scope before credentials; a wire reset may leave the ID undefined.
@@ -65,8 +68,19 @@ export function registerDiagnosticCommands(
     const signal=inspection?.diagnosticSignal;
     const owner=binding?.();
     const wireId=()=>provider?provider.wireSessionId(ctx):ctx.sessionManager?.getSessionId?.();
-    const sessionId=wireId();
-    return {sessionId,signal,current:()=>(!inspection||signal?.aborted===false) && owner===binding?.() && sessionId===wireId()};
+    const sessionId=wireId(),registry=ctx.modelRegistry,baseUrl=settings().baseUrl;
+    const revision=()=>registry?.authStorage?.credentials?.generation;
+    let generation=revision();
+    const bound=()=>(!inspection || signal?.aborted===false) && owner===binding?.() && sessionId===wireId() &&
+      registry===ctx.modelRegistry && settings().baseUrl===baseUrl && (!provider || (provider.ownsDiagnostics?.(ctx)??provider.ownsSource(ctx)));
+    const resolveKey=async()=>{
+      if(!bound())return;
+      const key=await credentials(ctx,sessionId);
+      if(!bound())return;
+      generation=revision();
+      return key;
+    };
+    return {sessionId,signal,resolveKey,current:()=>bound() && generation===revision()};
   }
   function guardedFetch(current:()=>boolean,owner?:AbortSignal,attempt?:AbortSignal):typeof fetch {
     const signal=owner&&attempt?AbortSignal.any([owner,attempt]):owner??attempt;
@@ -77,7 +91,10 @@ export function registerDiagnosticCommands(
     };
   }
   async function quotaReport(config:Config,key:string,requestFetch:typeof fetch,signal?:AbortSignal,mode?:'live'|'stored'){
-    const report=await fetchUsageSnapshot(config,key,requestFetch,signal,env.OMNIROUTE_API_KEY,mode);
+    const blocked=(mode==='live' || mode===undefined && config.liveQuotaRefresh) && provider?.activity?.restriction(key);
+    if(blocked && mode==='live')throw new Error(blocked);
+    const report=await fetchUsageSnapshot(config,key,requestFetch,signal,env.OMNIROUTE_API_KEY,blocked?'stored':mode);
+    if(blocked)(report.notes??=[]).push(blocked);
     insights?.observe(key,report);
     return report;
   }
@@ -91,16 +108,19 @@ export function registerDiagnosticCommands(
         const query=new URLSearchParams({clientSessionId:sessionTag(id)}).toString();
         return fetchSessions(config,key,requestFetch,signal,query,undefined,envKey);
       }
-      return fetchSpend(config,key,source,requestFetch,signal,envKey);
+      return fetchSpend(config,key,source,requestFetch,signal,envKey).then(report=>{
+        if(!signal?.aborted)insights?.observeSpend(key,report);
+        return report;
+      });
     };
   }
   function lookupError(error:unknown,key:string) {
     return error instanceof Error?redactText(redactCredentials(error.message,[key,env.OMNIROUTE_API_KEY])):'OmniRoute lookup failed';
   }
-  async function dashboard(ctx:ExtensionContext,tab:UsageTab,key:string,owner:DiagnosticOwner,liveReport?:UsageReport) {
+  async function dashboard(ctx:ExtensionCommandContext,tab:UsageTab,key:string,owner:DiagnosticOwner,liveReport?:UsageReport) {
     // RPC can advertise a UI but return without invoking the factory. Don't
     // start a second (possibly billable) read when falling back to JSON.
-    let mounted=false,first=true;
+    let mounted=false,first=true,pools=false;
     const dialog=new AbortController();
     const signal=owner.signal?AbortSignal.any([owner.signal,dialog.signal]):dialog.signal;
     const current=()=>!signal.aborted && owner.current();
@@ -111,20 +131,25 @@ export function registerDiagnosticCommands(
         // pi-tui is supplied by OMP's Bun host, not available to plain Node consumers.
         const {usageDashboard}=await import('./usage-dashboard.ts');
         if(!current()){done();return;}
-        return usageDashboard({tab,size:()=>ui.size(),signal,close:done,load:async source=>{
+        const sameAccount=async()=>{
+          if(signal.aborted)return false;
+          const active=await owner.resolveKey();
+          if(current() && active===key)return true;
+          if(current())show(ctx,active?'omniroute credentials changed. Reopen the dashboard.':'OMP could not resolve the omniroute credential. Reopen the dashboard.','warning');
+          done();
+          return false;
+        };
+        return usageDashboard({tab,size:()=>ui.size(),signal,close:done,
+          openPools:openPools?()=>{pools=true;done();}:undefined,load:async source=>{
           // Never mix cached reports for one credential with a different key.
-          const active=first?key:await credentials(ctx,owner.sessionId);
+          const check=!first || !current();
           first=false;
-          if(!current() || active!==key){
-            if(current())show(ctx,active?'OmniRoute credentials changed. Reopen the dashboard.':'OMP could not resolve the OmniRoute credential. Reopen the dashboard.','warning');
-            done();
-            return;
-          }
+          if(check && !await sameAccount())return;
           try {
             const oneShot=source==='usage'?liveReport:undefined;
             if(oneShot)liveReport=undefined;
             const report=oneShot??await reportRequest(source)(key,owner.sessionId,requestFetch,signal);
-            if(!current())return;
+            if(!current() && !await sameAccount())return;
             const context:UsageViewContext={};
             if('limits' in report){
               if(oneShot)context.liveRefreshNote=settings().liveQuotaRefresh===true
@@ -142,16 +167,19 @@ export function registerDiagnosticCommands(
         }});
       },{overlay:true,signal});
     }finally{dialog.abort();}
+    // Wait until the previous modal has closed before asking for a new approval.
+    if(pools && owner.current())await openPools?.(ctx,'');
     return mounted || !owner.current();
   }
-  async function lookup(ctx:ExtensionContext,request:(key:string,sessionId:string|undefined,requestFetch:typeof fetch)=>Promise<unknown>,requiresSession=false,tab?:UsageTab):Promise<void> {
+  async function lookup(ctx:ExtensionCommandContext,request:(key:string,sessionId:string|undefined,requestFetch:typeof fetch)=>Promise<unknown>,requiresSession=false,tab?:UsageTab):Promise<void> {
     const owner=session(ctx);
     const {sessionId,current,signal}=owner;
+    if(!current()){show(ctx,'omniroute is no longer the active provider source. Check /omniroute-setup.','warning');return;}
     if(requiresSession && !sessionId?.trim()){
       show(ctx,'The current OMP session ID is unavailable.','warning');
       return;
     }
-    const key=await credentials(ctx,sessionId);
+    const key=await owner.resolveKey();
     if(!current())return;
     if(!key){
       show(ctx,'OMP could not resolve a valid OmniRoute API key for this session. Check provider authentication.','warning');
@@ -179,37 +207,41 @@ export function registerDiagnosticCommands(
       (!provider || provider.ownsSource(ctx));
   }
   let liveAttempt:AbortController|undefined;
-  async function liveUsage(ctx:ExtensionContext){
+  async function liveUsage(ctx:ExtensionCommandContext){
     if(ctx.mode!=='tui' || !ctx.hasUI || typeof ctx.ui?.confirm!=='function'){
       show(ctx,'One-time live usage requires interactive TUI billing confirmation. No request sent.','warning');
       return;
     }
     const owner=session(ctx),config=settings(),baseUrl=config.baseUrl;
-    if(!owner.sessionId?.trim() || !trusted(ctx,owner,baseUrl)){
+    // A user may open the panel before the first chat. The transcript proves
+    // dialog continuity only; it must never become a wire credential selector.
+    const transcript=ctx.sessionManager?.getSessionId?.();
+    if(!transcript?.trim() || !trusted(ctx,owner,baseUrl)){
       show(ctx,'Active OmniRoute session could not be verified. No request sent.','warning');
       return;
     }
     liveAttempt?.abort();
     const attempt=liveAttempt=new AbortController();
     const signal=owner.signal?AbortSignal.any([owner.signal,attempt.signal]):attempt.signal;
-    const current=()=>!signal.aborted && trusted(ctx,owner,baseUrl);
+    const current=()=>!signal.aborted && transcript===ctx.sessionManager.getSessionId() && trusted(ctx,owner,baseUrl);
     try {
-      const key=await credentials(ctx,owner.sessionId);
+      const key=await owner.resolveKey();
       if(!current())return;
-      if(!key){show(ctx,'OMP could not verify OmniRoute credentials. No request sent.','warning');return;}
+      if(!key){show(ctx,'OMP could not verify omniroute credentials. No request sent.','warning');return;}
       const deadline=Date.now()+consentMs;
       let approved:boolean;
       try {
-        approved=await ctx.ui.confirm('Run one live OmniRoute quota check?',
-          'The configured OmniRoute gateway may run billable inference for one or more upstream accounts. This approves one live check only.',
-          {signal,timeout:consentMs});
+        approved=await ctx.ui.confirm('Run one live omniroute quota check?',
+          'The configured omniroute gateway may run billable inference for one or more upstream accounts. This approves one live check only.'+
+            (owner.sessionId?'':' No chat session is bound yet; this will use the provider-wide credential.'),
+          {signal,timeout:consentMs,initialIndex:1});
       }catch{
         if(current())show(ctx,'Billing confirmation unavailable. No request sent.','warning');
         return;
       }
-      if(!current())return;
+      if(signal.aborted || transcript!==ctx.sessionManager.getSessionId())return;
       if(approved!==true){show(ctx,'Live quota check cancelled. No request sent.','info');return;}
-      const active=await credentials(ctx,owner.sessionId);
+      const active=await owner.resolveKey();
       if(!current())return;
       if(active!==key || Date.now()>=deadline){
         show(ctx,'Approval no longer matches the active OmniRoute session or has timed out. No request sent.','warning');
@@ -222,7 +254,17 @@ export function registerDiagnosticCommands(
         if(current())show(ctx,lookupError(error,key),'warning',key);
         return;
       }
-      if(!current())return;
+      // An unrelated provider may have refreshed while this billable read
+      // was in flight. Recheck the actual credential; never replay the GET.
+      if(!current()){
+        if(signal.aborted || transcript!==ctx.sessionManager.getSessionId())return;
+        const verified=await owner.resolveKey();
+        if(!current())return;
+        if(verified!==key){
+          show(ctx,'omniroute credentials changed during the live check. Results were withheld. This check may still incur charges.','warning');
+          return;
+        }
+      }
       if(typeof ctx.ui.custom==='function'){
         try {if(await dashboard(ctx,'overview',key,{...owner,current,signal},report))return;}
         catch { /* Use the completed snapshot; never retry a possibly billable status GET. */ }
@@ -239,9 +281,9 @@ export function registerDiagnosticCommands(
     }
     const owner=session(ctx),config=settings(),baseUrl=config.baseUrl;
     const current=()=>trusted(ctx,owner,baseUrl);
-    const key=await credentials(ctx,owner.sessionId);
+    const key=await owner.resolveKey();
     if(!current())return;
-    if(!key){show(ctx,'OMP could not resolve OmniRoute credentials for this session.','warning');return;}
+    if(!key){show(ctx,'OMP could not resolve omniroute credentials for this session.','warning');return;}
     const options={signal:owner.signal,timeout:consentMs};
     try {
       // An alias operation never needs an upstream quota refresh.
@@ -260,9 +302,9 @@ export function registerDiagnosticCommands(
       const name=operation==='Clear alias'?'':await ctx.ui.input('Private account alias (letters, numbers, spaces or hyphens; no secrets)',
         aliases.get(target.id),{...options,secret:true});
       if(name===undefined || (operation==='Set alias' && !name.trim()) || !current())return;
-      const active=await credentials(ctx,owner.sessionId);
+      const active=await owner.resolveKey();
       if(!current())return;
-      if(active!==key){show(ctx,'OmniRoute credentials changed. Alias not saved.','warning');return;}
+      if(active!==key){show(ctx,'omniroute credentials changed. Alias not saved.','warning');return;}
       const saved=await insights.setAlias(key,report,target.id,name,env.OMNIROUTE_API_KEY,current);
       if(current())show(ctx,saved?(name?'Private account alias saved.':'Private account alias cleared.'):
         'Alias rejected or could not be saved. Use up to 32 letters, numbers, spaces or hyphens, without a credential or account ID.',saved?'info':'warning');
@@ -272,9 +314,10 @@ export function registerDiagnosticCommands(
   }
 
   pi.registerCommand('omniroute-usage',{description:`Open usage and quotas: ${usageHelp}. 'live' requires one-time billing confirmation. ${quotaWarning}`,
-    getArgumentCompletions:prefix=>completions(prefix.trimStart(),usageChoices),
+    getArgumentCompletions:prefix=>completions(prefix.trimStart(),[...usageChoices,'pools']),
     handler:async(args,ctx)=>{
       const input=args.trim()||'overview';
+      if(openPools && /^pools(?:\s|$)/.test(input))return openPools(ctx,input.slice(5).trim());
       const choice=usageChoices.find(item=>item===input);
       if(!choice){show(ctx,`Usage: ${usageHelp}`,'warning');return;}
       if(choice==='json')return lookup(ctx,reportRequest('usage'));
@@ -308,14 +351,15 @@ export function registerDiagnosticCommands(
       const previous=activeDoctor;
       const attempt=activeDoctor=new AbortController();
       previous?.abort();
-      const {sessionId,current:ownsSession,signal}=session(ctx);
+      const {resolveKey,current:ownsSession,signal}=session(ctx);
       const current=()=>!attempt.signal.aborted && ownsSession();
       try {
-        const key=await credentials(ctx,sessionId);
+        if(!current()){show(ctx,'omniroute is no longer the active provider source. Check /omniroute-setup.','warning');return;}
+        const key=await resolveKey();
         if(!current())return;
         const ready=key && provider?!!ctx.models && provider.readiness(ctx):undefined;
         const requestFetch=guardedFetch(current,signal,attempt.signal);
-        const report=await runDoctor(settings(),key,requestFetch,ready,env.OMNIROUTE_API_KEY,{ctx,provider});
+        const report=await runDoctor(settings(),key,requestFetch,ready,env.OMNIROUTE_API_KEY,{ctx,provider,tools:pi});
         if(!current())return;
         try {onDoctor(report);}
         catch {show(ctx,'Unable to record the OmniRoute diagnostic report.','warning',key);return;}
@@ -327,16 +371,20 @@ export function registerDiagnosticCommands(
     },
   });
   return async(ctx,id,display,attempt)=>{
-    const {sessionId,current:owns,signal}=session(ctx);
+    const {resolveKey,current:owns,signal}=session(ctx);
     const current=()=>owns() && !attempt?.aborted;
     if(!current())return;
-    const key=await credentials(ctx,sessionId);
+    const key=await resolveKey();
     if(!current())return;
     let health;
     if(key){
       try {health=await fetchModelHealth(settings(),key,id,guardedFetch(current,signal,attempt));}
       catch { /* Health is optional; the local catalog is still useful. */ }
       if(!current())return;
+    }
+    if(key && provider?.state.config.sessionRecovery && provider.ownsCatalog(key) && health && typeof health==='object' &&
+      'state' in health && typeof health.state==='string'){
+      provider.activity?.checkpoint(key,'health',credentialDigest(key,settings().baseUrl,`health:${id}`),health.state);
     }
     display?.(health,key);
     return health;

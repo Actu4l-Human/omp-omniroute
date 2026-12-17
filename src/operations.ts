@@ -1,0 +1,504 @@
+import {createHmac} from 'node:crypto';
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {Activity} from './activity.ts';
+import type {MonitorManager} from './background.ts';
+import type {RetrievalStore} from './retrieval.ts';
+import {branchRevision,type Reference} from './recovery.ts';
+import type {ReceiptInput,createReceipts} from './receipts.ts';
+import {readReportedCost} from './cost.ts';
+import type {NativeCall} from './native-api.ts';
+import {scopedSpend} from './session-query.ts';
+import type {UsageInsights} from './usage-insights.ts';
+import {PROVIDER,type Catalog,type Config} from './catalog.ts';
+import {asRecord,GatewayError,requestOperation,type OperationOptions} from './gateway.ts';
+import type {LocalStore} from './local-store.ts';
+import {reserveOperationOutput,readOperationFile,saveOperationFile} from './operation-files.ts';
+import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
+import type {Registration} from './registration.ts';
+import {sessionTag,type RequestRecord} from './telemetry.ts';
+
+export interface OperationReport {
+  title:string;
+  headers:string[];
+  rows:{cells:string[];details?:string[]}[];
+  notes?:string[];
+  empty?:string;
+}
+export interface OperationCommand {
+  name:string;
+  description:string;
+  run:(op:Operation,args:string)=>Promise<void>;
+  complete?:(prefix:string,catalog:Catalog)=>string[];
+}
+type Level='info'|'warning'|'error';
+export interface Operation {
+  readonly ctx:ExtensionContext;
+  readonly fromTool?:boolean;
+  readonly background?:boolean;
+  readonly activity?:Activity;
+  readonly activityScope?:string;
+  readonly monitors?:MonitorManager;
+  readonly retrieval?:{store:RetrievalStore;lifetime:AbortSignal};
+  readonly receiptLifetime?:AbortSignal;
+  checkpoint?(kind:Reference,digest:string,status:string):void;
+  recordCost?(payload:unknown):void;
+  readonly insights?:UsageInsights;
+  readonly spendSignals?:ReturnType<UsageInsights['signals']>;
+  reconcileSession?():Promise<{requests?:number;reportedUsd?:number;unpriced?:number;incomplete:boolean}>;
+  refresh?():Promise<boolean>;
+  resume?<T>(signal:AbortSignal,work:(op:Operation)=>Promise<T>):Promise<T|undefined>;
+  resumeTurn?:NonNullable<Operation['resume']>;
+  perform?(label:string,work:()=>Promise<void>,onSkipped?:()=>void):Promise<void>;
+  readonly config:Config;
+  readonly catalog:Catalog;
+  readonly signal:AbortSignal;
+  readonly profileDir?:string;
+  readonly store?:LocalStore;
+  readonly sessionTag?:string;
+  readonly requests:readonly RequestRecord[];
+  current():boolean;
+  revalidate?():Promise<void>;
+  catalogCurrent():boolean;
+  hash(value:string):string;
+  hasSecret(value:string):boolean;
+  safe(value:unknown,max?:number):string;
+  notify(message:string,level?:Level):void;
+  report(report:OperationReport):Promise<void>;
+  input(label:string,placeholder?:string):Promise<string|undefined>;
+  choose(label:string,choices:readonly string[]):Promise<string|undefined>;
+  confirm(title:string,description:string,requests?:number):Promise<boolean>;
+  request(path:string,options?:OperationOptions,ready?:()=>boolean):Promise<unknown>;
+  lease(owner:string,body:unknown):Promise<unknown>;
+  read(name:string,maxBytes?:number):Promise<Buffer>;
+  checkOutput(name:string):Promise<void>;
+  save(name:string,data:string|Uint8Array):Promise<void>;
+}
+export interface OperationHost {
+  provider:Registration;
+  fetchImpl:typeof fetch;
+  envKey?:string;
+  profileDir?:string;
+  store?:LocalStore;
+  activity?:Activity;
+  insights?:UsageInsights;
+  monitors?:MonitorManager;
+  retrievalStore?:RetrievalStore;
+  receipts?:ReturnType<typeof createReceipts>;
+  refresh?:(ctx:ExtensionContext)=>Promise<boolean>;
+}
+
+type Host=OperationHost & {ctx:ExtensionContext};
+type Invocation={tool?:NativeCall;signal?:AbortSignal;background?:boolean;followUp?:boolean};
+
+export async function perform(op:Operation,label:string,work:()=>Promise<void>,onSkipped?:()=>void):Promise<void>{
+  if(op.perform)await op.perform(label,work,onSkipped);
+  else await work();
+}
+
+const receiptKinds=new Map<string,ReceiptInput['operation']>([
+  ['ocr','ocr'],['images/upscale','upscale'],['audio/translations','translation'],['music','music'],
+  ['music/generations','music'],['sound-generation','sound'],['moderations','moderation'],
+  ['embeddings','embedding'],['rerank','rerank'],['chat/completions','benchmark'],
+]);
+const approvalMs=60_000;
+const cancelled=()=>new GatewayError('Session, provider or credential changed. Reopen the command.','cancelled');
+const refused=(reason:string)=>new GatewayError(reason,'config');
+export function credentialDigest(key:string,baseUrl:string,value:string){
+  return createHmac('sha256',key).update(JSON.stringify([baseUrl,value])).digest('hex');
+}
+
+// Monitors can outlive the invoking command, but not the signed-in authority.
+// Close over a digest and ownership tests, never the bearer or an existing permit.
+function resumer(host:Host,live:()=>boolean,proof:string,followUp=false):NonNullable<Operation['resume']>{
+  return async(signal,work)=>{
+    if(!live() || signal.aborted)return;
+    return execute(host,work,{signal,followUp},key=>live() && credentialDigest(key,host.provider.state.config.baseUrl,'monitor')===proof);
+  };
+}
+
+const busy=new WeakSet<object>();
+export async function runOperation(host:Host,action:(op:Operation)=>Promise<void>,input:Invocation={}):Promise<void>{
+  const owner=host.provider.inspection;
+  if(busy.has(owner)){
+    const message='Finish the open omniroute operation before starting another.';
+    if(input.tool)input.tool.notify(message,'warning');else host.ctx.ui.notify(message,'warning');
+    return;
+  }
+  busy.add(owner);
+  try{await execute(host,action,input);}finally{busy.delete(owner);}
+}
+
+// No command or tool receives a bearer to save, log or forward to an arbitrary destination.
+async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invocation,monitor?:(key:string)=>boolean):Promise<T|undefined>{
+  const {ctx,provider,fetchImpl,profileDir,store,envKey,activity,insights}=host,{tool,background,followUp}=input;
+  const warning=(message:string)=>{
+    if(tool)tool.notify(message,'warning');
+    else if(!monitor)ctx.ui.notify(message,'warning');
+  };
+  const {inspection,state}=provider,{config,catalog}=state;
+  const {cwd,modelRegistry:registry}=ctx;
+  const branch=branchRevision(ctx);
+  const ownerSignal=inspection.diagnosticSignal,session=ctx.sessionManager?.getSessionId?.(),wire=provider.wireSessionId(ctx);
+  if(!ownerSignal || !session || !provider.ownsSource(ctx)){
+    warning('An active omniroute session is required. Check /omniroute-setup and /login omniroute.');return;
+  }
+  let signal=input.signal?AbortSignal.any([ownerSignal,input.signal]):ownerSignal;
+  const interactive=()=>ctx.hasUI && ctx.mode==='tui' && (!ctx.agent || ctx.agent.kind==='main') &&
+    (!tool || ctx.agent?.kind==='main' && ctx.toolContext?.hasUI===true) &&
+    (!(tool || followUp) || ctx.sessionModes?.getState().plan.status!=='active');
+  if(followUp && (!monitor || !config.remoteAgents || !config.jobs || config.noLog || !interactive() || ctx.agent?.kind!=='main'))return;
+  if(tool && ctx.models?.current?.()?.supportsTools===false){
+    warning('The selected model does not support tool calls.');return;
+  }
+  if(tool && (config.nativeTools==='off' || tool.access==='paid' && (config.nativeTools!=='approved'||!interactive()))){
+    warning('This tool requires explicit approval in the main, non-planning OMP terminal. No operation started.');return;
+  }
+  if(background && (!config.backgroundJobs || !ctx.startAsyncJob || !interactive())){
+    warning('Background work requires OMNIROUTE_BACKGROUND_JOBS=true and an interactive OMP job manager.');return;
+  }
+  const revision=()=>registry.authStorage?.credentials?.generation;
+  let generation=revision(),closed=false,transferred=false,jobFailed=false,delivered=false,approvedOutput=false;
+  let job:Parameters<Parameters<NonNullable<ExtensionContext['startAsyncJob']>>[1]>[0]|undefined;
+  const outputs=new Map<string,Awaited<ReturnType<typeof reserveOperationOutput>>>();
+  const close=()=>{
+    closed=true;
+    for(const output of outputs.values())output.release();
+    outputs.clear();
+  };
+  const attached=()=>!ownerSignal.aborted && inspection===provider.inspection && state===provider.state &&
+    config.baseUrl===state.config.baseUrl && (!monitor || state.config===config) &&
+    session===ctx.sessionManager.getSessionId() && branch===branchRevision(ctx) && cwd===ctx.cwd &&
+    (!ctx.sessionManager.getCwd || ctx.sessionManager.getCwd()===cwd) && registry===ctx.modelRegistry && provider.ownsSource(ctx);
+  const live=()=>attached() && wire===provider.wireSessionId(ctx);
+  // The first native job delivery may start the first chat and assign its
+  // wire. A resumed operation resolves and verifies the original key anew;
+  // never allow a wire change inside an approval or after a primary was pinned.
+  let primary=wire;
+  const canResume=()=>{
+    if(!attached())return false;
+    const next=provider.wireSessionId(ctx);
+    primary??=next;
+    return primary===next;
+  };
+  const bound=()=>!closed && !signal.aborted && live();
+  const current=()=>bound() && generation===revision();
+  const guard=()=>{if(!current())throw cancelled();};
+  const authorized=()=>interactive() && (!!tool || !!monitor || !!job || ctx.isIdle());
+  const requireUi=()=>{guard();if(!interactive() || tool && tool.access!=='paid')throw refused('Open this command in the main interactive OMP terminal.');};
+  function progress(stage:string){
+    if(job)void job.reportProgress(stage).catch(()=>{});
+    else tool?.progress(stage);
+  }
+  const resolve=async()=>{
+    if(!bound())throw cancelled();
+    const deadline=AbortSignal.any([signal,AbortSignal.timeout(config.timeoutMs)]);
+    const key=await registry.getApiKeyForProvider(PROVIDER,wire,{signal:deadline,recordAffinity:false}).catch(()=>undefined);
+    if(!bound())throw cancelled();
+    return deadline.aborted?undefined:validCredential(key);
+  };
+  try {
+    const resolved=await resolve();
+    if(!resolved){warning('No usable omniroute credential. Use /login omniroute.');return;}
+    if(monitor && !monitor(resolved))return;
+    const key=resolved;
+    generation=revision();
+    activity?.recover(key);
+    const secrets=[key,envKey,session,wire].filter((v):v is string=>!!v);
+    const hasSecret=(text:string)=>containsCredential(text,secrets);
+    const sensitive=(value:string|Uint8Array)=>typeof value==='string'?hasSecret(value):
+      secrets.some(secret=>Buffer.from(value.buffer,value.byteOffset,value.byteLength).includes(secret));
+    const clean=(s:string,max:number,multiline=false)=>{
+      const redacted=redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]')
+        .replace(/\b(?:sk-|oma_live_|olx_)[\w-]{8,}/g,'[redacted]').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,c=>multiline && c==='\n'?'\n':' ');
+      return redacted.length>max?redacted.slice(0,Math.max(0,max-1))+'…':redacted;
+    };
+    const safe=(value:unknown,max=160)=>typeof value==='string'?clean(value,max):'';
+    const notify=(message:string,level:Level='info')=>{
+      if(!current())return;
+      const text=clean(message,32768,true);
+      if(job){
+        if(level==='info')delivered=true;
+        else jobFailed=true;
+      }
+      if(tool && !job)tool.notify(text,level);
+      else if(!monitor || followUp)ctx.ui.notify(text,level);
+    };
+    if(tool && (hasSecret(tool.proposal)||/\b(?:sk-|oma_live_|olx_|github_pat_|gh[pousr]_)[\w-]{8,}|\bbearer\s+\S+|-----BEGIN [\w ]*PRIVATE KEY-----/i.test(tool.proposal))){
+      warning('Tool arguments may contain a private identifier. Nothing sent.');return;
+    }
+    const verify=async()=>{
+      if(await resolve()!==key)throw cancelled();
+      generation=revision();
+    };
+    async function ask(title:string,description:string):Promise<boolean>{
+      requireUi();
+      if(!authorized())throw refused('Wait for an idle session before approving this operation.');
+      const scope=background?'\nRun as an OMP job. Delivery of the status can start an extra paid model turn. Local cancellation may not stop a remote charge.':'';
+      const full=description+scope+(tool?`\nExact agent proposal (data only):\n${tool.proposal}\nApprove this operation once. No grant is saved.`:'');
+      if(full.length>32768 || title.length>240)throw refused('This proposal is too long to review in full. Shorten it and try again.');
+      const name=clean(title,240),details=clean(full,32768,true);
+      const deadline=Date.now()+approvalMs,options={signal,timeout:approvalMs,initialIndex:1};
+      progress('Waiting for one-time approval');
+      const prompt=`${name}\n${details}`;
+      const yes=(tool || monitor) && ctx.ui.approve?
+        await ctx.ui.approve({full:prompt,compact:prompt},options)==='once':
+        await ctx.ui.confirm(name,details,options)===true;
+      if(!yes){tool?.notify('Not approved. No further action taken.','warning');return false;}
+      await verify();
+      if(Date.now()>=deadline || !authorized() || state.config!==config)throw refused('Approval expired or the session changed. No request sent.');
+      return true;
+    }
+    const project=(report:OperationReport):OperationReport=>({
+      title:safe(report.title,128),headers:report.headers.map(h=>safe(h,60)),
+      rows:report.rows.slice(0,500).map(row=>({cells:row.cells.map(cell=>safe(cell,512)),
+        details:row.details?.slice(0,64).map(detail=>clean(detail,4096,true))})),
+      empty:report.empty?safe(report.empty,512):undefined,
+      notes:[...(report.notes??[]).slice(0,16).map(note=>safe(note,1024)),...(report.rows.length>500?['First 500 results shown.']:[])],
+    });
+    // A two-call approval is only for uploading and then processing that exact file.
+    let approval:{expires:number;step?:'files'|'batches';file?:string}|undefined;
+    let sentTurn=false,receipt:ReceiptInput|undefined;
+    function flushReceipt(){
+      if(!receipt)return;
+      if(current() && state.config===config)host.receipts?.record(op,receipt);
+      receipt=undefined;
+    }
+    async function request(path:string,options:OperationOptions={},ready?:()=>boolean,leaseOwner?:string){
+      const charged=path.startsWith('me/quota/') || options.method==='POST' && !path.endsWith('/cancel') &&
+        (path!=='session-leases' || asRecord(options.body)?.action==='acquire');
+      const guarded=charged||options.method==='POST'||options.method==='DELETE'||path.endsWith('/content')||path==='images/upscale';
+      const readOnly=(options.method??'GET')==='GET';
+      const monitorPath=followUp
+        ? readOnly?/^responses\/[\w-]+$/.test(path):path==='responses' && options.method==='POST' && !sentTurn
+        : readOnly?/^(?:responses|batches|fal\/jobs)\/[\w-]+$/.test(path):options.method==='POST' && /^responses\/[\w-]+\/steer$/.test(path);
+      const metadata=readOnly && (/^auto-combo\/[\w:-]+\/candidates$/.test(path) || path==='models/health' && config.retrieval);
+      if(monitor && !monitorPath || tool && (tool.access==='local' || tool.access==='metadata' && !metadata) ||
+        path==='embeddings' && !config.retrieval && !config.memorySetup ||
+        (path==='rerank'||path==='chat/completions') && !config.retrieval)
+        throw refused('That operation is not available in this context.');
+      const permit=guarded?approval:undefined;
+      if(guarded){
+        approval=undefined;
+        if(!authorized() || !permit || Date.now()>=permit.expires ||
+          permit.step && (path!==permit.step || options.method!=='POST') ||
+          permit.step==='batches' && asRecord(options.body)?.input_file_id!==permit.file)
+          throw refused('This action needs a new interactive confirmation. No request sent.');
+      }
+      if(hasSecret(path)||Object.values(options.query??{}).some(hasSecret))throw refused('Private identifiers cannot be sent as path or query parameters.');
+      await verify();
+      if(permit){
+        for(const output of outputs.values())await output.verify();
+        guard();
+        if(config!==state.config || Date.now()>=permit.expires || !authorized())
+          throw refused('Approval expired, settings changed or the agent became busy. No request sent.');
+      }
+      const restriction=charged && activity?.guard(ctx,key);
+      if(restriction)throw refused(restriction);
+      if(charged && (tool || followUp) && insights?.signals(key)?.keyBlocked)throw refused('The latest key-wide allowance is exhausted.');
+      progress(charged?'Request approved · waiting for the gateway':'Checking gateway metadata');
+      guard();
+      const inspectedRoute=path==='embeddings' || path==='rerank' || path==='chat/completions';
+      if(ready && !ready() || charged && (followUp || tool || inspectedRoute) && !op.catalogCurrent())throw cancelled();
+      if(followUp && charged)sentTurn=true;
+      flushReceipt();
+      const result=await requestOperation(config,key,fetchImpl,path,options,signal,leaseOwner);
+      // A change to another provider must not lose this receipt or its charge.
+      if(generation!==revision())await verify();
+      guard();
+      if(charged && path!=='responses' && !path.endsWith('/steer'))op.recordCost?.(result);
+      if(charged && !monitor && host.receipts && config.inspectRequests && !config.noLog){
+        const operation=receiptKinds.get(path);
+        if(operation){
+          const model=asRecord(options.body)?.model;
+          receipt={operation,outcome:'received',reportedUsd:readReportedCost(result),route:typeof model==='string'?{requestedModel:model}:undefined};
+        }
+      }
+      if(permit?.step==='files'){
+        const file=asRecord(result)?.id;
+        if(typeof file==='string')approval={step:'batches',file,expires:Date.now()+approvalMs};
+      }
+      return result;
+    }
+    const visible=provider.ownsCatalog(key);
+    const op:Operation={ctx,config,profileDir,store,current,safe,notify,hasSecret,request,activity,insights,background,fromTool:!!tool,
+      monitors:host.monitors,receiptLifetime:ownerSignal,
+      retrieval:config.retrieval && host.retrievalStore?{store:host.retrievalStore,lifetime:ownerSignal}:undefined,
+      checkpoint(kind,digest,status){if(current())activity?.checkpoint(key,kind,digest,status);},
+      get signal(){return signal;},
+      async revalidate(){
+        if(generation!==revision())await verify();
+        guard();
+      },
+      get spendSignals(){return current()?insights?.signals(key):undefined;},
+      get activityScope(){return activity?.scope(key);},
+      recordCost(payload){
+        if(!current())return;
+        const charge=readReportedCost(payload);
+        if(charge===undefined)return;
+        activity?.operationCost(inspection,key,charge);
+        if(!job)tool?.charge(charge);
+      },
+      refresh:host.refresh?async()=>{await verify();return current() && await host.refresh!(ctx);}:undefined,
+      async reconcileSession(){
+        if(tool || monitor || !wire)throw refused('No active tagged session is available to reconcile.');
+        await verify();
+        const {summary,incomplete}=await scopedSpend(config,key,'session',wire,async(url,init)=>{
+          guard();
+          return fetchImpl(url,{...init,signal:init?.signal?AbortSignal.any([signal,init.signal]):signal});
+        },envKey);
+        await verify();
+        return {requests:summary.requests,reportedUsd:summary.costUsd,unpriced:summary.unpricedCount,incomplete};
+      },
+      resume:monitor || tool?undefined:resumer(host,canResume,credentialDigest(key,config.baseUrl,'monitor')),
+      resumeTurn:!monitor && !tool && !background && config.remoteAgents && config.jobs && !config.noLog && ctx.agent?.kind==='main' && interactive()
+        ?resumer(host,canResume,credentialDigest(key,config.baseUrl,'monitor'),true):undefined,
+      async perform(label,work,onSkipped){
+        if(!background)return work();
+        guard();
+        if(!approval || transferred || !authorized() || monitor || !ctx.startAsyncJob)
+          throw refused('Background work requires a fresh confirmation.');
+        const name=safe(label,80);
+        const id=ctx.startAsyncJob(`omniroute · ${name}`,async task=>{
+          job=task;
+          // A completed handoff belongs to /jobs, not to the foreground
+          // turn. Esc on a later tool must not discard this paid result.
+          signal=AbortSignal.any([ownerSignal,task.signal]);
+          let started=false;
+          try {
+            await verify();
+            if(!approval || Date.now()>=approval.expires || !authorized() || state.config!==config)throw cancelled();
+            progress('Approved · preparing operation');
+            started=true;
+            await work();
+            if(jobFailed || !delivered)throw refused('The operation did not produce a completion receipt.');
+            await op.revalidate!();
+            return `omniroute · ${name} completed. See the local receipt for details.`;
+          }catch{
+            throw new Error(`omniroute · ${name} did not confirm completion. Remote work may continue; check the gateway before retrying.`);
+          }finally{
+            try{if(!started)onSkipped?.();}finally{close();}
+          }
+        });
+        transferred=true;
+        if(tool)tool.queued(id);
+        else ctx.ui.notify(`omniroute · ${name} started: proc://${safe(id)}. Local cancellation does not guarantee remote cancellation.`,'info');
+      },
+      get catalog(){
+        if(!visible || state.catalog!==catalog)throw refused('Refresh the omniroute catalog with the active credential and reopen this command.');
+        return catalog;
+      },
+      sessionTag:wire?sessionTag(wire):undefined,
+      get requests(){return config.inspectRequests && current()?inspection.select('current')??[]:[];},
+      catalogCurrent:()=>visible && current() && catalog===state.catalog && state.lastSuccess!==undefined && !state.lastGood && !state.lastError && !state.settingsUnreadable,
+      hash:value=>credentialDigest(key,config.baseUrl,value),
+      lease:(owner,body)=>request('session-leases',{method:'POST',body},undefined,owner),
+      async confirm(title,description,requests=1){
+        approval=undefined;approvedOutput=false;
+        if(requests!==1 && (requests!==2 || tool || monitor))throw refused('Invalid operation count.');
+        if(!await ask(title,description))return false;
+        approvedOutput=true;
+        approval={expires:Date.now()+approvalMs,step:requests===2?'files':undefined};
+        return true;
+      },
+      async input(label,placeholder){
+        requireUi();
+        if(tool || monitor)throw refused('The tool must supply complete input.');
+        const result=await ctx.ui.input(safe(label,512),placeholder?safe(placeholder,512):undefined,{signal});
+        guard();
+        if(result && (result.length>1_048_576 || hasSecret(result)))throw refused('Input is too large or contains a private identifier.');
+        return result;
+      },
+      async choose(title,choices){
+        requireUi();if(!choices.length)return;
+        if(tool || monitor)throw refused('The tool must specify a valid choice.');
+        const labels=choices.map(label=>safe(label,512));
+        const choice=await ctx.ui.select(safe(title,512),labels,{signal});guard();
+        if(choice===undefined)return;
+        const index=labels.indexOf(choice);
+        if(index<0 || labels.lastIndexOf(choice)!==index || labels[index]!==choices[index])throw refused('This choice is ambiguous or unsafe.');
+        return choices[index];
+      },
+      async report(data){
+        guard();const report=project(data);let mounted=false;
+        flushReceipt();
+        if(job){notify(report.title);return;}
+        if(tool){tool.report(report);return;}
+        if(interactive() && typeof ctx.ui.custom==='function'){
+          try {
+            await ctx.ui.custom<void>(async(ui,_theme,_keys,done)=>{
+              const {reportPanel}=await import('./report-panel.ts');
+              guard();mounted=true;
+              return reportPanel(report,()=>ui.size(),done);
+            },{overlay:true,signal});
+          } catch {if(mounted){notify('The report closed unexpectedly. Reopen it to inspect the results.','warning');return;}}
+        }
+        if(!mounted && current())ctx.ui.notify(JSON.stringify(report,null,2),'info');
+      },
+      async read(name,maxBytes){
+        requireUi();
+        if(monitor || hasSecret(name) || tool && !await ask('Read a local file?',`Read ${JSON.stringify(name)} inside the current working directory for validation. This does not approve uploading it.`))
+          throw refused('No local input was read.');
+        const data=await readOperationFile(cwd,name,maxBytes);
+        guard();if(sensitive(data))throw refused('The input includes a private identifier.');
+        return data;
+      },
+      async checkOutput(name){
+        requireUi();
+        if(hasSecret(name))throw refused('Choose a filename without private identifiers.');
+        const output=outputs.get(name);
+        if(output)await output.verify();
+        else outputs.set(name,await reserveOperationOutput(cwd,name));
+        guard();
+      },
+      async save(name,data){
+        requireUi();if(sensitive(data))throw refused('The result contains a private identifier; refusing to save it.');
+        if(monitor || tool && !approvedOutput)throw refused('Output publication requires explicit approval.');
+        progress('Validating and saving the approved output');
+        if(!outputs.has(name))await op.checkOutput(name);
+        await verify();await saveOperationFile(cwd,name,data,current,outputs.get(name));
+        delivered=true;
+        if(host.receipts && current() && config.inspectRequests && !config.noLog){
+          host.receipts.published(op,name,data,receipt);
+          receipt=undefined;
+        }
+      },
+    };
+    if(tool && !op.catalogCurrent()){warning('Refresh the live omniroute catalog for this credential before using tools.');return;}
+    const result=await action(op);
+    if(!transferred && (tool || monitor))await verify();
+    if(!transferred)flushReceipt();
+    return result;
+  }catch(error){
+    if(monitor){
+      if(current() && !(error instanceof GatewayError && error.code==='cancelled'))throw error;
+      return;
+    }
+    if(!current() || error instanceof GatewayError && error.code==='cancelled'){
+      if(tool || bound())warning('Session or credential changed. Results withheld. Check the gateway before repeating any paid action.');
+      return;
+    }
+    warning(error instanceof GatewayError?redactCredentials(error.message,[envKey,session,wire]):
+      'The operation could not be completed. Check its inputs and gateway permissions.');
+  }finally{
+    if(!transferred)close();
+  }
+}
+
+export function registerOperations(pi:ExtensionAPI,host:OperationHost,commands:readonly OperationCommand[]){
+  const invoke=async(command:OperationCommand,args:string,ctx:ExtensionContext)=>{
+    const background=/^omniroute-(ocr|upscale|music|sound|translate)$/.test(command.name) && /^--background(?:\s|$)/.test(args.trim());
+    const input=background?args.trim().slice('--background'.length).trim():args.trim();
+    await runOperation({...host,ctx},op=>command.run(op,input),{background});
+  };
+  for(const command of commands){
+    pi.registerCommand(command.name,{
+      description:command.description,
+      ...(command.complete?{getArgumentCompletions:(prefix:string)=>{
+        const choices=command.complete!(prefix.trimStart(),host.provider.state.catalog);
+        return choices.length?choices.map(value=>({label:value,value})):null;
+      }}:{}),
+      handler:(args,ctx)=>invoke(command,args,ctx),
+    });
+  }
+  return invoke;
+}

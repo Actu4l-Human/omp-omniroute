@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {closeSync,constants,fstatSync,fsyncSync,lstatSync,openSync,readSync,renameSync,unlinkSync,writeFileSync,type BigIntStats} from 'node:fs';
+import {closeSync,constants,fstatSync,fsyncSync,lstatSync,openSync,readSync,realpathSync,renameSync,unlinkSync,writeFileSync,type BigIntStats} from 'node:fs';
 import {basename,dirname,join,resolve} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 
@@ -8,7 +8,7 @@ const configNames=['models.yml','models.yaml','models.json','models.jsonc'] as c
 export type ConfigName=typeof configNames[number];
 type Mapping=Record<string,unknown>;
 const stat=(path:string)=>lstatSync(path,{bigint:true,throwIfNoEntry:false});
-const uid=process.getuid?.();
+const uid=process.platform==='win32'?undefined:process.getuid?.();
 
 export function mapping(value:unknown):Mapping|undefined {
   if(value && typeof value==='object' && [Object.prototype,null].includes(Object.getPrototypeOf(value)))return value as Mapping;
@@ -43,7 +43,7 @@ export function locateSetupFile(agentDir:string,explicit?:ConfigName):ConfigLoca
 }
 
 function sameFile(a:BigIntStats,b:BigIntStats|undefined) {
-  return sameEntry(a,b) && b.nlink===1n && a.size===b.size &&
+  return sameEntry(a,b) && a.nlink===b.nlink && a.size===b.size &&
     (a.mtimeNs??a.mtimeMs)===(b.mtimeNs??b.mtimeMs) && (a.ctimeNs??a.ctimeMs)===(b.ctimeNs??b.ctimeMs);
 }
 function sameEntry(a:BigIntStats,b:BigIntStats|undefined):b is BigIntStats {
@@ -66,11 +66,14 @@ export function setupFileCurrent(agentDir:string,explicit:ConfigName|undefined,f
   return !!current && current.path===file.location.path && sameFile(file.location.stat,current.stat) && file.stable();
 }
 
-export function readSetupFile(location:ConfigLocation):SetupFile {
-  const {path,stat:before}=location;
-  if(!before.isFile() || before.nlink!==1n || before.size>BigInt(limit) ||
-    uid!==undefined && (before.uid!==BigInt(uid) || (before.mode&0o022n)!==0n))throw unsafeFile();
-  const stable=directories(path);
+export function readSetupFile(location:ConfigLocation,mode:'inspect'|'migrate'='migrate'):SetupFile {
+  // Read the same configured dotfile OMP reads. Only migration needs private,
+  // unlinked, owner-controlled paths. Inspection never imports its endpoint or key.
+  const inspect=mode==='inspect',path=inspect?realpathSync(location.path):location.path;
+  const before=path===location.path?location.stat:stat(path);
+  if(!before?.isFile() || before.size>BigInt(limit) || !inspect && (before.nlink!==1n ||
+    uid!==undefined && (before.uid!==BigInt(uid) || (before.mode&0o022n)!==0n)))throw unsafeFile();
+  const stable=inspect?()=>realpathSync(location.path)===path && sameFile(before,stat(path)):directories(path);
   const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
   try {
     if(!stable() || !sameFile(before,fstatSync(fd,{bigint:true})))throw changed();
@@ -86,20 +89,12 @@ export function readSetupFile(location:ConfigLocation):SetupFile {
   } finally {closeSync(fd);}
 }
 
-type BunParsers={YAML:{parse:(text:string)=>unknown};JSONC?:{parse:(text:string)=>unknown}};
-export async function parseSetupFile(name:ConfigName,text:string):Promise<unknown> {
-  const bun=(globalThis as typeof globalThis & {Bun?:BunParsers}).Bun;
-  if(name==='models.json' || name==='models.jsonc'){
-    if(bun?.JSONC)return bun.JSONC.parse(text);
-    // Node fixtures mirror OMP's support for comments and trailing commas.
-    const token=/"(?:\\[\s\S]|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g;
-    return JSON.parse(text.replace(token,value=>value.startsWith('/')?' ':value)
-      .replace(/"(?:\\[\s\S]|[^"\\])*"|,(?=\s*[}\]])/g,value=>value===','?'':value));
-  }
-  if(bun)return bun.YAML.parse(text);
-  // Node-only dev dependency; the standalone Bun host has no local yaml module.
-  const {parse}=await import('yaml');
-  return parse(text,{logLevel:'error'});
+// Use the host parsers. OMP resolves even type-only package references while
+// loading a copied extension, which must not trigger an npm registry lookup.
+type Parser={parse:(text:string)=>unknown};
+declare const Bun:{YAML:Parser;JSONC:Parser};
+export function parseSetupFile(name:ConfigName,text:string):unknown {
+  return name==='models.json' || name==='models.jsonc'?Bun.JSONC.parse(text):Bun.YAML.parse(text);
 }
 
 // Limit writes to a single block mapping whose generated fields can be cut
@@ -127,7 +122,7 @@ function children(lines:Line[],start:number,end:number) {
   return result;
 }
 
-export async function removeGeneratedFields(file:SetupFile,root:Mapping,provider:Mapping,remove:readonly string[]):Promise<string> {
+export function removeGeneratedFields(file:SetupFile,root:Mapping,provider:Mapping,remove:readonly string[]):string {
   const {text,location:{name}}=file;
   if(name==='models.json' || name==='models.jsonc')throw new SetupRefusal('This active legacy JSON/JSONC file is read-only in setup. Review it manually, or let OMP load it into YAML before migrating.');
   // Decline document directives, aliases, anchors and tags rather than
@@ -172,7 +167,7 @@ export async function removeGeneratedFields(file:SetupFile,root:Mapping,provider
   if(kept.length)edited.omniroute=Object.setPrototypeOf(Object.fromEntries(kept.map(key=>[key,provider[key]])),Object.getPrototypeOf(provider));
   else delete edited.omniroute;
   const expected=Object.setPrototypeOf({...root,providers:edited},Object.getPrototypeOf(root));
-  if(!isDeepStrictEqual(await parseSetupFile(name,next),expected))throw unsafeFormat();
+  if(!isDeepStrictEqual(parseSetupFile(name,next),expected))throw unsafeFormat();
   return next;
 }
 

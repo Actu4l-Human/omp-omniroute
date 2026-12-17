@@ -1,4 +1,5 @@
 import {isModelId} from './catalog.ts';
+import {watchRemote,statusTimeoutMs} from './background.ts';
 import {asRecord,GatewayError,MAX_MEDIA_BYTES} from './gateway.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 
@@ -11,10 +12,11 @@ const fileId=/^file-[a-f0-9]{24}$/;
 const batchId=/^batch_[a-f0-9]{24}$/;
 const customId=/^[A-Za-z0-9_-]{1,128}$/;
 const inputLimit=16*1024*1024;
+const transferTimeoutMs=300_000;
 const itemLimit=100_000;
 const receiptLimit=100;
 const command='/omniroute-batches';
-const help=`${command} [list | submit <input.jsonl> [--endpoint /v1/…] [--window 24h] [--output-expires-after 3600–2592000] | status <id> | cancel <id> | result <id> <output.jsonl> [--errors]]`;
+const help=`${command} [list | submit <input.jsonl> [--endpoint /v1/…] [--window 24h] [--output-expires-after 3600–2592000] | status <id> | watch <id> | cancel <id> | result <id> <output.jsonl> [--errors]]`;
 
 function refuse(message:string):never{throw new GatewayError(message,'config');}
 const live=(op:Operation)=>op.current() && !op.signal.aborted;
@@ -137,6 +139,7 @@ function state(op:Operation,value:unknown,receipt:ReceiptFields){
   if(!batch || batch.object!=='batch' || !safeId(op,batch.id,batchId) || (receipt.id!==null && batch.id!==receipt.id) ||
     batch.input_file_id!==receipt.file || batch.endpoint!==receipt.endpoint || batch.completion_window!=='24h' || !status)
     refuse('The gateway did not return a matching batch status.');
+  op.checkpoint?.('batch',proof(op,{file:receipt.file,endpoint:receipt.endpoint,id:batch.id}),status);
   const counts=asRecord(batch.request_counts);
   const count=(value:unknown)=>typeof value==='number' && Number.isSafeInteger(value) && value>=0?String(value):'—';
   const resultFile=(value:unknown)=>safeId(op,value,fileId) && value!==receipt.file?value:undefined;
@@ -173,7 +176,7 @@ async function submit(op:Operation,[path,...flags]:string[]){
   payload.set('purpose','batch');
   const buffer=bytes.buffer instanceof ArrayBuffer?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.length):Uint8Array.from(bytes);
   payload.set('file',new Blob([buffer],{type:'application/jsonl'}),name);
-  const uploaded=await op.request('files',{method:'POST',body:payload}).catch(()=>undefined);
+  const uploaded=await op.request('files',{method:'POST',body:payload,timeoutMs:transferTimeoutMs}).catch(()=>undefined);
   if(!live(op))return;
   const file=asRecord(uploaded);
   if(file?.object!=='file' || file.purpose!=='batch' || file.filename!==name || file.bytes!==bytes.length || !safeId(op,file.id,fileId)){
@@ -207,7 +210,7 @@ async function submit(op:Operation,[path,...flags]:string[]){
     if(live(op))op.notify(`Batch ${op.safe(id)} was submitted, but its local receipt could not be saved. Track it by ID in the omniroute dashboard.`, 'warning');
     return;
   }
-  if(live(op))op.notify(`Batch ${op.safe(id)} submitted. Use ${command} status ${op.safe(id)} to check progress.`);
+  if(live(op))op.notify(`Batch ${op.safe(id)} submitted. Use ${command} status ${op.safe(id)} to check progress.${op.config.backgroundJobs?` Track with ${command} watch ${op.safe(id)}.`:''}`);
 }
 
 async function list(op:Operation){
@@ -219,12 +222,21 @@ async function list(op:Operation){
     notes:[`Only local receipts are shown. Use ${command} status <id> for live progress.`,help,`Batch endpoints: ${endpoints.join(', ')}`]});
 }
 
-async function inspect(op:Operation,action:'status'|'cancel'|'result',[id,path,flag,...extra]:string[]){
+async function inspect(op:Operation,action:'status'|'watch'|'cancel'|'result',[id,path,flag,...extra]:string[]){
   if(!safeId(op,id,batchId) || (action==='result'?(!path || flag!==undefined && flag!=='--errors' || extra.length>0):path!==undefined))refuse(help);
   const saved=await owned(op);
   if(!live(op))return;
   const receipt=saved.find(row=>row.id===id);
   if(!receipt)refuse('No local receipt for that batch under this credential. Check Batches in the omniroute dashboard.');
+  if(action==='watch'){
+    await watchRemote(op,`Batch ${receipt.proof.slice(0,12)}`,async fresh=>{
+      const batch=state(fresh,await fresh.request(`batches/${id}`,{timeoutMs:statusTimeoutMs,maxBytes:256*1024}),receipt);
+      const [total,completed,failed]=batch.counts;
+      return {status:batch.status,phase:batch.status==='completed'?'completed':terminal[batch.status]?'failed':'waiting',
+        detail:`${completed} completed, ${failed} failed, ${total} total${batch.output?'; output available':''}${batch.errors?'; errors available':''}`};
+    });
+    return;
+  }
   if(action==='result'){
     filename(op,path);
     await op.checkOutput(path);
@@ -257,7 +269,7 @@ async function inspect(op:Operation,action:'status'|'cancel'|'result',[id,path,f
   if(!chosen)refuse(errors?'This batch has no error file available.':`This batch has no result file available. Use status to see progress, or ${command} result <id> <output.jsonl> --errors to save an available error file.`);
   if(!await op.confirm('Save omniroute batch output?',
     `Download the ${errors?'error':'result'} file from the gateway for batch ${op.safe(id)} and save it privately as ${op.safe(path,220)}. It may contain sensitive request or response data and will not be displayed.`) || !live(op))return;
-  const data=await op.request(`files/${chosen}/content`,{response:'bytes',maxBytes:MAX_MEDIA_BYTES});
+  const data=await op.request(`files/${chosen}/content`,{response:'bytes',maxBytes:MAX_MEDIA_BYTES,timeoutMs:transferTimeoutMs});
   if(!live(op))return;
   if(!Buffer.isBuffer(data))refuse('The gateway did not return a batch JSONL file.');
   let any=false;
@@ -268,6 +280,7 @@ async function inspect(op:Operation,action:'status'|'cancel'|'result',[id,path,f
   if(!any)refuse('The gateway returned an empty batch file.');
   await op.save(path,data);
   if(live(op))op.notify(`Saved batch ${errors?'errors':'results'} to ${op.safe(path,220)}.`);
+  if(live(op) && !errors)op.checkpoint?.('batch',receipt.proof,'saved');
 }
 
 async function run(op:Operation,args:string){
@@ -275,7 +288,7 @@ async function run(op:Operation,args:string){
     const [action='list',...params]=words(args);
     if(action==='list' && !params.length)await list(op);
     else if(action==='submit')await submit(op,params);
-    else if(action==='status' || action==='cancel' || action==='result')await inspect(op,action,params);
+    else if(action==='status' || action==='watch' || action==='cancel' || action==='result')await inspect(op,action,params);
     else refuse(help);
   }catch(error){
     if(live(op))op.notify(error instanceof GatewayError?error.message:'The batch operation could not be completed. Check the input, output filename, and gateway permissions.','warning');
@@ -283,6 +296,6 @@ async function run(op:Operation,args:string){
 }
 
 export const batchCommands:OperationCommand[]=[{
-  name:'omniroute-batches',description:'Submit, inspect, cancel or save omniroute batches.',run,
-  complete:prefix=>['list','submit','status','cancel','result'].filter(action=>action.startsWith(prefix.trimStart())),
+  name:'omniroute-batches',description:'Submit, inspect, watch, cancel or save omniroute batches.',run,
+  complete:prefix=>['list','submit','status','watch','cancel','result'].filter(action=>action.startsWith(prefix.trimStart())),
 }];

@@ -1,6 +1,8 @@
 import {asRecord} from './gateway.ts';
 import {audioMime,decodeInlineAudio,hasAudioFormat,maxInlineAudioBytes,type AudioFormat} from './audio-formats.ts';
-import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import {perform,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
+import type {NativeAction} from './native-api.ts';
+import {savedVoices,selectVoice} from './voices.ts';
 
 const mib=1024*1024;
 const uploadLimit=16*mib;
@@ -11,7 +13,7 @@ const mp3Output='mp3_44100_128';
 const voiceId=/^[A-Za-z0-9_-]{1,128}$/;
 const voicePageSize=50;
 const translateUsage='Usage: /omniroute-translate [openai/whisper-1|groq/whisper-large-v3]';
-const voiceUsage='Usage: /omniroute-voices [elevenlabs|fishaudio [page]]';
+const voiceUsage='Usage: /omniroute-voices [pick|default|favourite] [elevenlabs|fishaudio [page]] or favourites|defaults|clear|remove';
 const soundUsage='Usage: /omniroute-sound [eleven_text_to_sound_v2|eleven_text_to_sound_v3]';
 
 // Each route below returns inline audio with these fields; URL-only models and
@@ -45,8 +47,8 @@ async function chooseModel<T extends string>(op:Operation,args:string,models:rea
   warning(op,usage);
 }
 
-async function outputFile(op:Operation,label:string,extension:string):Promise<string|undefined>{
-  const name=await op.input(`New .${extension} filename in the working directory`,`${label}.${extension}`);
+async function outputFile(op:Operation,label:string,extension:string,filename?:string):Promise<string|undefined>{
+  const name=filename??await op.input(`New .${extension} filename in the working directory`,`${label}.${extension}`);
   if(name===undefined)return;
   if(!name.toLowerCase().endsWith(`.${extension}`)){
     warning(op,`Choose a new .${extension} filename.`);return;
@@ -68,10 +70,10 @@ function inputFormat(name:string):AudioFormat|undefined{
   if(Object.hasOwn(audioMime,ext))return ext as AudioFormat;
 }
 
-async function translate(op:Operation,args:string):Promise<void>{
+async function translate(op:Operation,args:string,input?:string,output?:string):Promise<void>{
   const model=await chooseModel(op,args,translationModels,'Translate audio to English with which model?',translateUsage);
   if(!model)return;
-  const name=await op.input('Relative audio filename (.mp3, .wav, .flac, .ogg, .oga or .opus; up to 16 MiB)');
+  const name=input??await op.input('Relative audio filename (.mp3, .wav, .flac, .ogg, .oga or .opus; up to 16 MiB)');
   if(name===undefined)return;
   const format=inputFormat(name);
   if(!format){warning(op,'Choose a supported audio file: .mp3, .wav, .flac, .ogg, .oga or .opus.');return;}
@@ -79,12 +81,16 @@ async function translate(op:Operation,args:string):Promise<void>{
   if(!hasAudioFormat(bytes,format)){
     warning(op,'The input audio does not match the filename format. No upload was sent.');return;
   }
-  const target=await outputFile(op,'translation','txt');
+  const target=await outputFile(op,'translation','txt',output);
   if(!target || stopped(op))return;
   const ext=format==='opus'?'ogg':format;
   if(!await op.confirm('Translate one audio file to English?',
     `Model: ${model}. Upload one ${ext.toUpperCase()} audio file (${bytes.length} bytes) to omniroute and the model provider. `+
     `The local filename is not sent. Save English text to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
+  await perform(op,'Audio translation',()=>sendTranslation(op,model,bytes,ext,target));
+}
+
+async function sendTranslation(op:Operation,model:string,bytes:Buffer,ext:AudioFormat,target:string){
   const form=new FormData();
   const source=bytes.buffer instanceof ArrayBuffer
     ?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
@@ -101,7 +107,9 @@ async function translate(op:Operation,args:string):Promise<void>{
 }
 
 async function voices(op:Operation,args:string):Promise<void>{
-  const [arg,pageArg,extra]=args.split(/\s+/,3);
+  if(args==='favourites'||args==='defaults'||args==='clear'||args==='remove')return savedVoices(op,args);
+  const action=/^(pick|default|favourite)(?:\s|$)/.exec(args)?.[1];
+  const [arg,pageArg,extra]=(action?args.slice(action.length).trim():args).split(/\s+/,3);
   const provider=arg || await op.choose('List voices from which provider?',['elevenlabs','fishaudio']);
   if(!provider)return;
   if((provider!=='elevenlabs' && provider!=='fishaudio') || extra || pageArg && (provider!=='fishaudio' || !/^[1-9]\d{0,5}$/.test(pageArg))){
@@ -139,6 +147,18 @@ async function voices(op:Operation,args:string):Promise<void>{
   }else if(entries.length>max){
     notes.push(`Showing up to ${max} voices.`);
   }
+  if(action && rows.length){
+    const editor=action==='pick' && op.ctx.mode==='tui' && op.ctx.ui.supportsEditor;
+    const choices=rows.map(({cells:[name,id]})=>`${name} · ${id}`);
+    const selected=await op.choose(editor?'Insert a voice_id into the composer (no speech request)':'Choose a voice_id for the tts tool',choices);
+    if(!selected || stopped(op))return;
+    const id=rows[choices.indexOf(selected)].cells[1];
+    if(action!=='pick')return selectVoice(op,provider,id,action==='favourite');
+    const field=`"voice_id": "${id}"`;
+    if(editor)op.ctx.ui.pasteToEditor(field);
+    else op.notify(`Use ${field} with the matching ${provider} speech model. No speech request was sent.`);
+    return;
+  }
   await op.report({title:fish?`omniroute · Fish Audio voices · page ${page}`:'omniroute · ElevenLabs voices',
     headers:['Voice','Voice ID'],rows,notes,empty:'No voices to display.'});
 }
@@ -160,8 +180,8 @@ async function musicSelection(op:Operation,args:string):Promise<MusicModel|undef
   if(musicModel(choice) && active.has(choice))return choice;
 }
 
-async function generationPrompt(op:Operation,label:string,max:number):Promise<string|undefined>{
-  const value=await op.input(label);
+async function generationPrompt(op:Operation,label:string,max:number,provided?:string):Promise<string|undefined>{
+  const value=provided??await op.input(label);
   if(value===undefined)return;
   const prompt=value.trim();
   if(!prompt || prompt.length>max || op.hasSecret(prompt)){
@@ -170,17 +190,22 @@ async function generationPrompt(op:Operation,label:string,max:number):Promise<st
   return prompt;
 }
 
-async function music(op:Operation,args:string):Promise<void>{
+async function music(op:Operation,args:string,description?:string,output?:string):Promise<void>{
   const model=await musicSelection(op,args);
   if(!model)return;
   const minimax=model.startsWith('minimax/'),format=musicOutputs[model];
-  const prompt=await generationPrompt(op,minimax?'Describe the instrumental music to generate':'Describe the music to generate',minimax?2000:4100);
+  const prompt=await generationPrompt(op,minimax?'Describe the instrumental music to generate':'Describe the music to generate',minimax?2000:4100,description);
   if(!prompt)return;
-  const target=await outputFile(op,'music',format);
+  const target=await outputFile(op,'music',format,output);
   if(!target || stopped(op))return;
   if(!await op.confirm('Generate one piece of music?',
     `Model: ${model}. Send one ${minimax?'instrumental music':'music'} prompt (${prompt.length} characters) to omniroute and the model provider. `+
     `Save the first ${format.toUpperCase()} result to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
+  await perform(op,'Music generation',()=>generateMusic(op,model,prompt,target));
+}
+
+async function generateMusic(op:Operation,model:MusicModel,prompt:string,target:string){
+  const format=musicOutputs[model],minimax=model.startsWith('minimax/');
   const body:Record<string,unknown>={model,prompt};
   if(minimax)Object.assign(body,{is_instrumental:true,output_format:'hex',audio_setting:{format}});
   else if(model.startsWith('elevenlabs/'))body.output_format=mp3Output;
@@ -196,28 +221,47 @@ async function music(op:Operation,args:string):Promise<void>{
   await publish(op,target,audio,'Music');
 }
 
-async function sound(op:Operation,args:string):Promise<void>{
+async function sound(op:Operation,args:string,description?:string,output?:string):Promise<void>{
   const model=await chooseModel(op,args,soundModels,'Generate a sound effect with which ElevenLabs model?',soundUsage);
   if(!model)return;
-  const text=await generationPrompt(op,'Describe the sound effect to generate',2000);
+  const text=await generationPrompt(op,'Describe the sound effect to generate',2000,description);
   if(!text)return;
-  const target=await outputFile(op,'sound','mp3');
+  const target=await outputFile(op,'sound','mp3',output);
   if(!target || stopped(op))return;
   if(!await op.confirm('Generate one sound effect?',
     `Model: elevenlabs/${model}. Send one sound prompt (${text.length} characters) to omniroute and ElevenLabs. `+
     `Save MP3 audio to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
-  const audio=await op.request('sound-generation',{method:'POST',body:{text,model_id:model},query:{output_format:mp3Output},
-    response:'bytes',timeoutMs:generationTimeout,maxBytes:8*mib});
-  if(stopped(op))return;
-  if(!Buffer.isBuffer(audio) || !hasAudioFormat(audio,'mp3')){
-    warning(op,'No valid MP3 audio was returned. Nothing was saved; the request may have been charged.');return;
-  }
-  await publish(op,target,audio,'Sound effect');
+  await perform(op,'Sound generation',async()=>{
+    const audio=await op.request('sound-generation',{method:'POST',body:{text,model_id:model},query:{output_format:mp3Output},
+      response:'bytes',timeoutMs:generationTimeout,maxBytes:8*mib});
+    if(stopped(op))return;
+    if(!Buffer.isBuffer(audio) || !hasAudioFormat(audio,'mp3')){
+      warning(op,'No valid MP3 audio was returned. Nothing was saved; the request may have been charged.');return;
+    }
+    await publish(op,target,audio,'Sound effect');
+  });
 }
 
 export const audioCommands:OperationCommand[]=[
   {name:'omniroute-translate',description:'Translate a local audio file to English text via omniroute.',run:(op,args)=>translate(op,args.trim()),complete:complete(translationModels)},
-  {name:'omniroute-voices',description:'List ElevenLabs or Fish Audio voices via omniroute (read only).',run:(op,args)=>voices(op,args.trim()),complete:complete(['elevenlabs','fishaudio'])},
+  {name:'omniroute-voices',description:'Browse, pick or save a default or favourite ElevenLabs or Fish Audio voice.',run:(op,args)=>voices(op,args.trim()),complete:complete(['elevenlabs','fishaudio','pick elevenlabs','pick fishaudio','default','favourite','favourites','defaults','clear','remove'])},
   {name:'omniroute-music',description:'Generate and save inline music via omniroute.',run:(op,args)=>music(op,args.trim()),complete:complete(musicModels)},
   {name:'omniroute-sound',description:'Generate and save an ElevenLabs sound effect via omniroute.',run:(op,args)=>sound(op,args.trim()),complete:complete(soundModels)},
+];
+
+export const audioActions:NativeAction[]=[
+  {name:'omniroute_translate',label:'Audio translation',access:'paid',background:true,description:'Upload one explicit local audio recording for translation to English. Save text privately without returning it.',
+    fields:{model:{type:'string',enum:translationModels,description:'Exact translation model'},
+      input:{type:'string',max:512,description:'Workspace-relative audio file, up to 16 MiB'},
+      output:{type:'string',max:220,description:'New .txt filename in the working directory'}},
+    run:(op,p)=>translate(op,String(p.model),String(p.input),String(p.output))},
+  {name:'omniroute_music',label:'Music',access:'paid',background:true,description:'Generate one piece of music and save returned audio, without following any URL.',
+    fields:{model:{type:'string',enum:musicModels,description:'Exact inline audio model'},
+      prompt:{type:'string',max:4100,description:'Description (instrumental, up to 2000 characters for MiniMax)'},
+      output:{type:'string',max:220,description:'New .wav for Vertex Lyria or .mp3 for other models'}},
+    run:(op,p)=>music(op,String(p.model),String(p.prompt),String(p.output))},
+  {name:'omniroute_sound',label:'Sound effect',access:'paid',background:true,description:'Generate one ElevenLabs sound effect and save a new MP3.',
+    fields:{model:{type:'string',enum:soundModels,description:'Sound model'},prompt:{type:'string',max:2000,description:'Sound description'},
+      output:{type:'string',max:220,description:'New .mp3 filename in the working directory'}},
+    run:(op,p)=>sound(op,String(p.model),String(p.prompt),String(p.output))},
 ];

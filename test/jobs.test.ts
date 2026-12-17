@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHmac} from 'node:crypto';
 import test from 'node:test';
-import {GatewayError} from '../src/gateway.ts';
+import {asRecord,GatewayError} from '../src/gateway.ts';
 import {jobCommands} from '../src/jobs.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
@@ -23,7 +23,7 @@ function fixture(options:{
   const receipt:{value?:unknown}=options.receipt??{};
   const reports:OperationReport[]=[], messages:string[]=[], confirmations:string[]=[];
   const requests:{path:string; method:string; body:unknown}[]=[], files:[string,string][]=[];
-  const verified:string[]=[];
+  const verified:string[]=[], costs:unknown[]=[];
   const metadata=new Map([
     [publicModel,{kind:'chat',raw:{id:publicModel,root:'gpt-6.2-sol',owned_by:'openai'}}],
     [appModel,{kind:'chat',raw:{id:appModel,root:'gpt-6.2-sol',owned_by:'codex-app-server'}}],
@@ -44,6 +44,7 @@ function fixture(options:{
       return typeof options.approve==='function'?options.approve():options.approve??true;
     },
     notify:(message:string)=>{messages.push(message);},report:async(report:OperationReport)=>{reports.push(report);},
+    recordCost:(value:unknown)=>{costs.push(value);},
     request:async(path:string,optionsIn?:Parameters<Operation['request']>[1])=>{
       requests.push({path,method:optionsIn?.method??'GET',body:optionsIn?.body});
       return options.reply?options.reply(path,optionsIn):queued;
@@ -53,9 +54,226 @@ function fixture(options:{
     }},
     checkOutput:async(name:string)=>{verified.push(name);},save:async(name:string,data:string)=>{files.push([name,data]);},
   } as unknown as Operation;
-  return {run:(args:string)=>jobCommands[0].run(op,args),receipt,reports,messages,confirmations,requests,files,verified};
+  return {op,run:(args:string)=>jobCommands[0].run(op,args),receipt,reports,messages,confirmations,requests,files,verified,costs};
 }
 
+
+function hub(f:ReturnType<typeof fixture>){
+  let run:Function,agent:any;
+  const progress:string[]=[],transcript:unknown[]=[],controller=new AbortController();
+  const resume=async(signal:AbortSignal,work:Function)=>{
+    const current=()=>!signal.aborted && f.op.current();
+    if(!current())return;
+    const result=await work({...f.op,signal,current});
+    if(current())return result;
+  };
+  Object.assign(f.op,{config:{...f.op.config,backgroundJobs:true,jobs:true,remoteAgents:true},ctx:{mode:'tui',hasUI:true,agent:{kind:'main'},
+    startAsyncJob(_label:string,body:Function){run=body;return 'watch-1';},
+    async startAgent(spec:unknown,body:Function){run=body;agent=spec;return {id:'agent-1',jobId:'turn-1'};}},
+    resume,resumeTurn:resume});
+  const turn={id:'agent-1',jobId:'turn-1',signal:controller.signal,append:(message:unknown)=>transcript.push(message),
+    setActivity:(text:string)=>progress.push(text),isShutdown:()=>false,reportProgress:async(text:string)=>progress.push(text)};
+  return {get agent(){return agent;},progress,transcript,turn,stop:()=>controller.abort(),execute:()=>run(turn),
+    follow:(message:unknown)=>agent.onFollowUp(message,turn)};
+}
+const output=[{type:'reasoning',content:[{type:'output_text',text:'private reasoning'}]},
+  {type:'message',role:'assistant',content:[{type:'output_text',text:'A remote answer.'},{type:'image',url:'https://example.invalid/private'}]}];
+const operator={from:'user',text:'Review the final outline.',operator:true};
+const completed={...live,status:'completed',output,usage:{input_tokens:11,input_tokens_details:{cached_tokens:3},output_tokens:8,
+  total_tokens:19,cost_in_usd_ticks:250_000_000,cost:99}};
+const nextId='resp_codex_abcdef0123456789fedcba98';
+
+test('Agent Hub appends verified text and reported usage only when shared; reattach does not bill or account twice',async()=>{
+  const f=fixture({reply:path=>path==='responses'?live:completed}),h=hub(f);
+  await f.run(`agent ${appModel} --share`);await h.execute();
+  assert.equal(h.transcript.length,1);
+  assert.partialDeepStrictEqual(h.transcript[0],{role:'assistant',content:[{type:'text',text:'A remote answer.'}],
+    usage:{input:8,cacheRead:3,output:8,totalTokens:19,cost:{total:0.025}}});
+  assert.doesNotMatch(JSON.stringify(h.transcript),/private reasoning|example\.invalid|turn_active|resp_codex_|A private prompt/);
+  assert.doesNotMatch(h.progress.join(' '),/A remote answer/);
+  const reopened=fixture({receipt:f.receipt,reply:()=>completed}),again=hub(reopened);
+  await reopened.run(`reattach ${appId} --share`);
+  assert.doesNotMatch(await again.execute(),/A remote answer/);
+  assert.deepEqual(again.transcript,[]);
+  assert.equal(f.costs.length,1);assert.deepEqual(reopened.costs,[]);
+  assert.ok(reopened.requests.length>0 && reopened.requests.every(row=>row.method==='GET'));
+  const other=fixture({key:'other',receipt:f.receipt,reply:()=>completed});hub(other);
+  await other.run(`reattach ${appId} --share`);assert.deepEqual(other.requests,[]);
+});
+
+test('Agent Hub does not append unshared output or relay an assistant block containing assignment or job identifiers',async()=>{
+  const unshared=fixture({reply:path=>path==='responses'?live:completed}),hidden=hub(unshared);
+  await unshared.run(`agent ${appModel}`);await hidden.execute();assert.deepEqual(hidden.transcript,[]);
+  const f=fixture({reply:path=>path==='responses'?live:{...completed,output:[{type:'message',role:'assistant',
+    content:[{type:'output_text',text:`Echo: ${prompt} (${appId})` }]}]}}),h=hub(f);
+  await f.run(`agent ${appModel} --share`);const final=await h.execute();
+  assert.doesNotMatch(JSON.stringify([final,h.transcript]),/A private prompt|resp_codex_/);
+  assert.partialDeepStrictEqual(h.transcript[0],{role:'assistant',content:[],usage:{totalTokens:19,cost:{total:0.025}}});
+});
+
+test('opt-in Agent Hub makes one independent follow-up from fresh approved operator input',async()=>{
+  const f=fixture({reply:(path,options)=>path==='responses'?asRecord(options?.body)?.input===prompt?live:{...live,id:nextId}
+    :path.endsWith(nextId)?{...completed,id:nextId}:completed}),h=hub(f);
+  await f.run(`agent ${appModel} --follow-up --share`);await h.execute();
+  for(const message of [{...operator,broadcast:true},{...operator,from:'agent'},{...operator,operator:undefined}])
+    await assert.rejects(h.follow(message),/operator/i);
+  f.op.confirm=async()=>false;await assert.rejects(h.follow(operator),/approv/i);
+  const sends=()=>f.requests.filter(row=>row.method==='POST');
+  assert.equal(sends().length,1);
+  let approvals=0;
+  f.op.confirm=async(title,text)=>{approvals++;assert.match(title,/independent/i);assert.ok(text.includes(operator.text));assert.match(text,/without.*context/i);return true;};
+  assert.match(await h.follow(operator),/completed/);
+  assert.equal(approvals,1);assert.equal(sends().length,2);
+  assert.deepEqual(sends()[1],{method:'POST',path:'responses',body:{model:appModel,input:operator.text,stream:false,background:true,reasoning:{effort:'persistent'}}});
+  assert.equal(h.transcript.length,2);assert.equal(f.costs.length,2);
+  assert.doesNotMatch(JSON.stringify([h.agent,h.transcript,f.receipt.value]),new RegExp([prompt,operator.text,appId,nextId].join('|')));
+});
+
+test('Agent Hub never sends after approval loses scope, is stopped, or adopts no-log',async()=>{
+  for(const invalidation of ['rotation','stop','no-log']){
+    let current=true;
+    const f=fixture({current:()=>current,reply:path=>path==='responses'?live:completed}),h=hub(f);
+    await f.run(`agent ${appModel} --follow-up`);await h.execute();
+    f.op.confirm=async()=>{
+      if(invalidation==='rotation')current=false;
+      else if(invalidation==='stop')h.stop();
+      else f.op.config.noLog=true;
+      return true;
+    };
+    await assert.rejects(h.follow(operator),/session|scope|approv|stop|changed|unavailable/i);
+    assert.equal(f.requests.filter(row=>row.method==='POST').length,1);
+  }
+});
+
+test('Agent Hub does not replay an ambiguous follow-up dispatch',async()=>{
+  let count=0;
+  const f=fixture({reply:path=>{
+    if(path!=='responses')return completed;
+    if(++count===1)return live;
+    throw new GatewayError('signature should never be logged','unreachable');
+  }}),h=hub(f);
+  await f.run(`agent ${appModel} --follow-up`);await h.execute();
+  await assert.rejects(h.follow(operator),/not retried|outcome/i);
+  await assert.rejects(h.follow(operator),/inspect|check|unknown/i);
+  assert.equal(count,2);
+});
+
+test('a refused spend guard does not send and a later attempt must obtain a new approval',async()=>{
+  let blocked=true,sends=0;
+  const f=fixture({reply:path=>path==='responses'?(++sends===1?live:{...live,id:nextId})
+    :path.endsWith(nextId)?{...completed,id:nextId}:completed}),h=hub(f);
+  await f.run(`agent ${appModel} --follow-up`);await h.execute();
+  const request=f.op.request;
+  f.op.request=async(path,options)=>{
+    if(blocked && path==='responses' && options?.method==='POST')throw new GatewayError('Budget reached','config');
+    return request(path,options);
+  };
+  await assert.rejects(h.follow(operator),/spend guard/i);assert.equal(sends,1);
+  blocked=false;
+  await h.follow(operator);assert.equal(sends,2);assert.equal(f.confirmations.length,3);
+});
+
+test('reattach verifies ownership but does not start or disclose before fresh consent',async()=>{
+  const started=fixture({reply:()=>live});await started.run(`start ${appModel}`);
+  const denied=fixture({receipt:started.receipt,approve:false,reply:()=>completed}),h=hub(denied);
+  await denied.run(`reattach ${appId} --share`);
+  assert.equal(h.agent,undefined);assert.deepEqual(h.transcript,[]);
+  assert.doesNotMatch(JSON.stringify([denied.messages,denied.confirmations]),/A remote answer|private reasoning/);
+  assert.deepEqual(denied.requests.map(row=>[row.method,row.path]),[['GET',`responses/${appId}`]]);
+});
+
+test('reattaching without the original input discloses accounting only, not unseen echoes',async()=>{
+  const started=fixture({reply:()=>live});await started.run(`start ${appModel}`);
+  const f=fixture({receipt:started.receipt,reply:()=>({...completed,
+    output:[{type:'message',role:'assistant',content:[{type:'output_text',text:`Original request: ${prompt}`}]}]})}),h=hub(f);
+  await f.run(`reattach ${appId} --share`);
+  const final=await h.execute();
+  assert.doesNotMatch(final,/A private prompt|Original request/);
+  assert.equal(h.transcript.length,1);
+  assert.partialDeepStrictEqual(h.transcript[0],{role:'assistant',content:[],usage:{totalTokens:19,cost:{total:0.025}}});
+  assert.ok(f.requests.every(row=>row.method==='GET'));
+});
+
+test('Agent Hub discards a terminal read that loses the owner or switches to no-log',async()=>{
+  for(const change of ['key','no-log']){
+    let current=true;
+    const f=fixture({current:()=>current,reply:path=>{
+      if(path==='responses')return live;
+      if(change==='key')current=false;
+      else f.op.config.noLog=true;
+      return completed;
+    }}),h=hub(f);
+    await f.run(`agent ${appModel} --share`);
+    await assert.rejects(h.execute(),/session|scope|matching/i);
+    assert.deepEqual(h.transcript,[]);assert.deepEqual(f.costs,[]);
+    assert.doesNotMatch(h.progress.join(' '),/A remote answer/);
+  }
+});
+
+test('Agent Hub rechecks ownership after completion progress before publishing text',async()=>{
+  let current=true;
+  const f=fixture({current:()=>current,reply:path=>path==='responses'?live:completed}),h=hub(f);
+  h.turn.setActivity=text=>{
+    if(text.endsWith(': completed'))current=false;
+    return h.progress.push(text);
+  };
+  await f.run(`agent ${appModel} --share`);
+  await assert.rejects(h.execute(),/session|scope|withheld/i);
+  assert.deepEqual(h.transcript,[]);
+});
+
+test('remote Agent Hub requires opt-in and consent to deliver bounded assistant text, never reasoning, raw assignment or tools',async()=>{
+  const absent=fixture();await absent.run(`agent ${appModel}`);assert.deepEqual(absent.requests,[]);
+  for(const share of [true,false]){
+    const f=fixture({reply:path=>path==='responses'?live:{...live,status:'completed',output}});
+    const h=hub(f);await f.run(`agent ${appModel}${share?' --share':''}`);
+    assert.match(f.messages.join(' '),/agent-1.*turn-1/);
+    assert.doesNotMatch(JSON.stringify(h.agent),/A private prompt/);
+    const final=await h.execute();
+    assert.match(final,/completed/);assert.equal(final.includes('A remote answer.'),share);
+    if(share)assert.match(final,/untrusted/i);
+    assert.doesNotMatch([final,...h.progress].join(' '),/private reasoning|example.invalid|A private prompt/);
+    assert.deepEqual(f.requests.map(x=>[x.path,x.method]),[['responses','POST'],[`responses/${appId}`,'GET']]);
+  }
+});
+
+test('Responses watch only reads owned status; local cancellation never sends a remote cancellation',async()=>{
+  const f=fixture({reply:path=>path==='responses'?queued:{...queued,status:'completed',output}}),h=hub(f);
+  await f.run(`watch ${publicId}`);assert.deepEqual(f.requests,[]);
+  await f.run(`start ${publicModel}`);await f.run(`watch ${publicId}`);
+  const done=await h.execute();assert.match(done,/completed/);assert.doesNotMatch(done,/remote answer/);
+  const other=fixture({key:'other',receipt:f.receipt});hub(other);await other.run(`watch ${publicId}`);assert.deepEqual(other.requests,[]);
+  const busy=fixture(),monitor=hub(busy);await busy.run(`start ${publicModel}`);await busy.run(`watch ${publicId}`);
+  const stopped=monitor.execute();monitor.stop();await assert.rejects(stopped,/local|cancel/i);
+  assert.ok(busy.requests.every(request=>!request.path.endsWith('cancel')));
+});
+
+test('local Agent Hub stop does not cancel; remote cancellation needs its own approval',async()=>{
+  const f=fixture({reply:path=>path.endsWith('/cancel')?{...live,status:'cancelled'}:live}),h=hub(f);
+  await f.run(`agent ${appModel}`);
+  const waiting=h.execute();h.stop();await assert.rejects(waiting,/local|cancel/i);
+  const cancels=()=>f.requests.filter(row=>row.path.endsWith('/cancel'));
+  assert.deepEqual(cancels(),[]);
+  f.op.confirm=async()=>false;await f.run(`cancel ${appId}`);assert.deepEqual(cancels(),[]);
+  f.op.confirm=async()=>true;await f.run(`cancel ${appId}`);
+  assert.deepEqual(cancels(),[{method:'POST',path:`responses/${appId}/cancel`,body:undefined}]);
+});
+
+test('Agent Hub steering rejects broadcasts and peers and checks the same live Codex turn after each decision',async()=>{
+  let turnId='first';
+  const ready=Promise.withResolvers<void>();
+  const f=fixture({reply:()=>({...live,metadata:{...live.metadata,turn_id:turnId}})}),h=hub(f);
+  await f.run(`agent ${appModel}`);const result=h.execute();
+  const operator={from:'user',text:'Narrow to one page.',operator:true};
+  for(const blocked of [{...operator,broadcast:true},{from:'peer',text:operator.text}])await assert.rejects(h.agent.onMessage(blocked));
+  f.op.confirm=async()=>{turnId='next';return true;};
+  await assert.rejects(h.agent.onMessage(operator),/turn|changed/i);assert.ok(f.requests.every(request=>!request.path.endsWith('/steer')));
+  f.op.confirm=async()=>false;await assert.rejects(h.agent.onMessage(operator),/declin|approv/i);
+  f.op.confirm=async(_title,description)=>{assert.ok(description.includes(operator.text));ready.resolve();return true;};
+  await h.agent.onMessage(operator);await ready.promise;
+  assert.deepEqual(f.requests.filter(x=>x.path.endsWith('/steer')),[{method:'POST',path:`responses/${appId}/steer`,body:{input:operator.text}}]);
+  h.stop();await assert.rejects(result,/local|cancel/i);
+});
 
 test('jobs submit confirmed Responses payloads with only the requested input and route-specific persistent fields',async()=>{
   const publicJob=fixture();
@@ -102,6 +320,12 @@ test('jobs withhold dispatch when the catalog becomes stale during approval',asy
   assert.match(f.messages.join(' '),/stale/);
 });
 
+test('a local budget refusal is reported by the operation host, not as a possibly charged remote submission',async()=>{
+  const denial=new GatewayError('Session budget reached. New paid action refused.','config');
+  const f=fixture({reply:()=>{throw denial;}});
+  await assert.rejects(f.run(`start ${publicModel}`),error=>error===denial);
+  assert.doesNotMatch(f.messages.join(' '),/charged|incurred charges|unknown outcome/i);
+});
 test('jobs never replay a possibly billable start and explain gateway capability rejection without leaking errors',async()=>{
   const rejected=Object.assign(new GatewayError(secret,'http',503),{serviceCode:'persistent_stale_discovery'});
   const f=fixture({reply:()=>{throw rejected;}});
@@ -190,6 +414,15 @@ test('jobs steer only live app-server turns and cancel an owned live response wi
   ]);
   assert.equal(active.confirmations.length,2);
   assert.match(active.reports.at(-1)?.rows[0]?.cells.join(' ')??'',/cancelled/);
+});
+
+test('remote cancel does not apply consent to a different app-server turn',async()=>{
+  let turnId='first';
+  const f=fixture({reply:()=>({...live,metadata:{...live.metadata,turn_id:turnId}})});
+  await f.run(`recover ${appId}`);
+  f.op.confirm=async()=>{turnId='different';return true;};
+  await f.run(`cancel ${appId}`);
+  assert.ok(f.requests.every(row=>row.method==='GET'));
 });
 
 test('jobs display no response payload for status and save only explicit assistant text for result',async()=>{

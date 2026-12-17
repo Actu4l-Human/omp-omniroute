@@ -1,11 +1,24 @@
 import type { ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
-import type { Effort, ModelCost } from '@oh-my-pi/pi-ai';
+import type { Effort, Model, ModelCost } from '@oh-my-pi/pi-ai';
 import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
 import {GatewayError} from './gateway.ts';
 import {getCatalogPages} from './catalog-pages.ts';
+import {readNativeOptions,type NativeOptions} from './native-options.ts';
+import {eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
+import {isFixedChatRow,reviewedMessagesRoute,reviewedTokenizer,supportsModelMetadata} from './model-metadata.ts';
 
 export const PROVIDER = 'omniroute';
-export interface Config {
+export interface FeatureOptions extends NativeOptions {
+  webSearch:boolean;
+  video:boolean;
+  imageEdit:boolean;
+  onlineTools:boolean;
+  media:boolean;
+  jobs:boolean;
+  batches:boolean;
+  leases:boolean;
+}
+export interface Config extends FeatureOptions {
   baseUrl: string;
   refreshMs: number;
   timeoutMs: number;
@@ -15,10 +28,12 @@ export interface Config {
   requireTools: boolean;
   reportedCost: boolean;
   liveQuotaRefresh: boolean;
+  usageHistory: boolean;
+  quotaAlerts: boolean;
+  quotaWarningPercent: number;
+  statusWidget: boolean;
   judgments: boolean;
-  webSearch: boolean;
-  video: boolean;
-  imageEdit: boolean;
+  compression?:'off'|'default';
   inspectRequests: boolean;
   catalogAlerts: boolean;
   stickySessions: boolean;
@@ -35,6 +50,7 @@ export interface ModelMetadata {
   tools: boolean | null;
   fixedEffort?: string;
   alwaysReasons?: boolean;
+  remoteCompaction?: ModelOverride['remote_compaction'];
   pricingStatus: 'estimated' | 'unknown' | 'variable';
   creditMetered?: true;
   cost: ModelCost;
@@ -49,7 +65,9 @@ export interface ModelMetadata {
   };
 }
 // The runtime accepts the full cost card and these capabilities beyond the public extension type.
-export type OmniRouteModel = ProviderModelConfig & {cost: ModelCost; supportsTools?: boolean; imageCountBudget?: number; speechFormats?: SpeechFormat[]};
+export type OmniRouteModel = ProviderModelConfig & Pick<Model,'tokenizer'|'promptCache'> &
+  {cost:ModelCost;supportsTools?:boolean;imageCountBudget?:number;speechFormats?:SpeechFormat[];voice?:string;
+    contextPromotionTarget?:string;compactionModel?:string};
 type ModelKind = 'chat' | 'embedding' | 'image' | 'tts' | 'stt' | 'rerank';
 const API_BY_KIND = {embedding: 'openai-embeddings', image: 'openai-images', tts: 'openai-speech', stt: 'openai-transcriptions', rerank: 'openrouter-rerank'} as const;
 export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' | 'unsupported-type' | 'tools-required' | 'unsupported-input';
@@ -58,6 +76,9 @@ export interface Catalog {
   metadata: Map<string, ModelMetadata>;
   /** For shared audio IDs, metadata holds transcription and this map holds speech. */
   speechTwins?: Map<string, ModelMetadata>;
+  /** Intentional command-only catalogs, not OMP inference kinds. */
+  video?:Map<string,{sizes:string[];capabilities?:Record<string,unknown>}>;
+  moderation?:Set<string>;
   skipped: number;
   rejections: Map<string, CatalogSkipReason[]>;
   diagnostics: {
@@ -82,6 +103,15 @@ function interval(name: string, value: string | undefined, fallback: number, min
   if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${name} must be an integer from ${min} to ${max}`);
   return n;
 }
+export function readFeatureOptions(env:Record<string,string|undefined>):FeatureOptions {
+  const enabled=(name:string)=>booleanSetting(name,env[name],false);
+  return {
+    ...readNativeOptions(env),
+    webSearch:enabled('OMNIROUTE_WEB_SEARCH'),video:enabled('OMNIROUTE_VIDEO'),imageEdit:enabled('OMNIROUTE_IMAGE_EDIT'),
+    onlineTools:enabled('OMNIROUTE_ONLINE_TOOLS'),media:enabled('OMNIROUTE_MEDIA'),jobs:enabled('OMNIROUTE_JOBS'),
+    batches:enabled('OMNIROUTE_BATCHES'),leases:enabled('OMNIROUTE_LEASES'),
+  };
+}
 export function readConfig(env: Record<string, string | undefined>): Config {
   if (!env.OMNIROUTE_BASE_URL) throw new Error('Set OMNIROUTE_BASE_URL to your OmniRoute public API root');
   let url: URL;
@@ -93,8 +123,13 @@ export function readConfig(env: Record<string, string | undefined>): Config {
   let path = url.pathname.replace(/\/+$/, '');
   if (!path.endsWith('/v1')) path += '/v1';
   url.pathname = path;
+  const compression=env.OMNIROUTE_COMPRESSION || 'inherit';
+  if(compression!=='inherit' && compression!=='off' && compression!=='default')
+    throw new Error('OMNIROUTE_COMPRESSION must be inherit, default or off');
   return {
     baseUrl: url.toString().replace(/\/$/, ''),
+    ...readFeatureOptions(env),
+    ...(compression!=='inherit'?{compression}:{}),
     refreshMs: interval('OMNIROUTE_REFRESH_MS', env.OMNIROUTE_REFRESH_MS, 300000, 30000, 86400000),
     timeoutMs: interval('OMNIROUTE_TIMEOUT_MS', env.OMNIROUTE_TIMEOUT_MS, 12000, 100, 14000),
     include: list(env.OMNIROUTE_INCLUDE), exclude: list(env.OMNIROUTE_EXCLUDE),
@@ -102,10 +137,11 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     requireTools: booleanSetting('OMNIROUTE_REQUIRE_TOOLS', env.OMNIROUTE_REQUIRE_TOOLS, true),
     reportedCost: booleanSetting('OMNIROUTE_REPORTED_COST', env.OMNIROUTE_REPORTED_COST, false),
     liveQuotaRefresh: booleanSetting('OMNIROUTE_LIVE_QUOTA_REFRESH', env.OMNIROUTE_LIVE_QUOTA_REFRESH, false),
+    usageHistory: booleanSetting('OMNIROUTE_USAGE_HISTORY', env.OMNIROUTE_USAGE_HISTORY, false),
+    quotaAlerts: booleanSetting('OMNIROUTE_QUOTA_ALERTS', env.OMNIROUTE_QUOTA_ALERTS, false),
+    quotaWarningPercent: interval('OMNIROUTE_QUOTA_WARNING_PERCENT', env.OMNIROUTE_QUOTA_WARNING_PERCENT, 80, 1, 100),
+    statusWidget: booleanSetting('OMNIROUTE_STATUS_WIDGET', env.OMNIROUTE_STATUS_WIDGET, false),
     judgments: booleanSetting('OMNIROUTE_JUDGMENTS', env.OMNIROUTE_JUDGMENTS, false),
-    webSearch: booleanSetting('OMNIROUTE_WEB_SEARCH', env.OMNIROUTE_WEB_SEARCH, false),
-    video: booleanSetting('OMNIROUTE_VIDEO', env.OMNIROUTE_VIDEO, false),
-    imageEdit: booleanSetting('OMNIROUTE_IMAGE_EDIT', env.OMNIROUTE_IMAGE_EDIT, false),
     inspectRequests: booleanSetting('OMNIROUTE_INSPECT_REQUESTS', env.OMNIROUTE_INSPECT_REQUESTS, true),
     catalogAlerts: booleanSetting('OMNIROUTE_CATALOG_ALERTS', env.OMNIROUTE_CATALOG_ALERTS, true),
     stickySessions: booleanSetting('OMNIROUTE_STICKY_SESSIONS', env.OMNIROUTE_STICKY_SESSIONS, false),
@@ -116,8 +152,9 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     ...(env.OMNIROUTE_IMAGE_COUNT_BUDGET?{imageCountBudget:interval('OMNIROUTE_IMAGE_COUNT_BUDGET',env.OMNIROUTE_IMAGE_COUNT_BUDGET,0,1,2000)}:{}),
   };
 }
-export function usesChatAdapter(config:Pick<Config,'reportedCost'|'inspectRequests'|'stickySessions'|'bypassCache'|'bypassMemory'|'noLog'>):boolean {
-  return config.reportedCost || config.inspectRequests || config.stickySessions || config.bypassCache || config.bypassMemory || config.noLog;
+export function usesChatAdapter(config:Pick<Config,'reportedCost'|'inspectRequests'|'stickySessions'|'bypassCache'|'bypassMemory'|'noLog'|'compression'> & {leases?:boolean}):boolean {
+  return config.reportedCost || config.inspectRequests || config.stickySessions || config.bypassCache || config.bypassMemory || config.noLog ||
+    !!config.compression || config.leases===true;
 }
 export function compileGlob(glob: string): RegExp {
   const pattern = glob.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
@@ -166,6 +203,7 @@ const mp3OnlySpeech: Record<string,true> = {
 function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]|undefined {
   // Polly accepts WAV but responds with headerless PCM.
   if(/^aws-polly\/(?:standard|neural|long-form|generative)$/.test(id))return ['mp3','pcm','opus'];
+  if(id==='azure-speech/neural')return ['mp3','wav','pcm','opus'];
   if(id==='ollama-local/phonon'||/^(?:google|vertex)\/gemini-(?:2\.5-(?:flash|pro)-preview-tts|3\.1-flash-tts-preview|3\.8-flash(?:-lite)?-tts)$/.test(id))return ['wav','pcm'];
   if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
   // Registered models use the same fixed-codec handlers as the built-in speech routes.
@@ -263,16 +301,31 @@ function claudeThinkingMode(id:string) {
   if(generation>=(family==='haiku'?505:406))return 'anthropic-adaptive';
   return family==='opus'&&generation>=405?'anthropic-budget-effort':'budget';
 }
-export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = false): Catalog {
+interface NativeCapabilities {multimodalHost:boolean;trustedOverrides:boolean;fresh:boolean;hostVersion?:string}
+export function supportsMultimodalHost(version:string){
+  const match=/^(\d+)\.(\d+)\.\d+$/.exec(version);
+  return !!match && (Number(match[1])>19 || Number(match[1])===19 && Number(match[2])>=7);
+}
+
+export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = false, capabilities?:NativeCapabilities): Catalog {
   const envelope = record(payload);
   if (!envelope || !Array.isArray(envelope.data)) throw new Error('OmniRoute models response must contain a data array');
   const include=config.include.map(compileGlob), exclude=config.exclude.map(compileGlob), variablePrice=config.variablePrice.map(compileGlob);
   const models: OmniRouteModel[] = [];
   const metadata = new Map<string, ModelMetadata>();
+  let video:Catalog['video'],moderation:Catalog['moderation'];
   let speechTwins: Map<string, ModelMetadata> | undefined;
   const rejections = new Map<string, CatalogSkipReason[]>();
+  const metadataHost=capabilities?.fresh===true && envelope.lastGood!==true && supportsModelMetadata(capabilities.hostVersion);
+  const trustedMetadata=metadataHost && capabilities?.trustedOverrides===true;
   const rawIds=new Set<string>();
-  if(Object.keys(overrides).length)for(const candidate of envelope.data){const id=record(candidate)?.id;if(isModelId(id))rawIds.add(id);}
+  let ambiguousIds:Set<string>|undefined;
+  if(metadataHost || Object.keys(overrides).length)for(const candidate of envelope.data){
+    const id=record(candidate)?.id;
+    if(!isModelId(id))continue;
+    if(metadataHost && rawIds.has(id))(ambiguousIds??=new Set()).add(id);
+    rawIds.add(id);
+  }
   const diagnostics: Catalog['diagnostics'] = {
     skippedByReason: {invalid:0,duplicate:0,include:0,exclude:0,'unsupported-type':0,'tools-required':0,'unsupported-input':0},
     overrides: auditOverrides(overrides,rawIds),
@@ -304,6 +357,12 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       endpoints.every(endpoint=>endpoint==='images-generations'||endpoint==='images');
     const type = typeof row.type === 'string' ? row.type.toLowerCase() : imageOnly ? 'image' : 'chat';
     const subtype = typeof row.subtype === 'string' ? row.subtype.toLowerCase() : undefined;
+    if(type==='video' && (config.video || config.batches)){
+      const sizes=Array.isArray(row.supported_sizes)?row.supported_sizes.filter((s):s is string=>typeof s==='string' && /^[\w.:-]{1,48}$/.test(s)).slice(0,64):[];
+      const capabilities=record(row.media_capabilities);
+      (video??=new Map()).set(id,{sizes,...(capabilities?{capabilities}:{})});
+    }
+    if(type==='moderation' && (config.onlineTools || config.batches))(moderation??=new Set()).add(id);
     const kind: ModelKind | undefined = type === 'embedding' ? 'embedding' : type === 'image' ? 'image' : type === 'rerank' ? 'rerank'
       : type === 'audio' ? (subtype === 'speech' ? 'tts' : subtype === 'transcription' ? 'stt' : undefined)
       : type === 'chat' || type === 'text' || type === 'completion' ? 'chat' : undefined;
@@ -342,13 +401,23 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const effortMap: Partial<Record<Effort, string>> = {};
     if (dialsEffort) for (const effort of efforts) effortMap[effort] = effort;
     const modalities = Array.isArray(row.input_modalities) ? row.input_modalities : undefined;
-    const input: ('text'|'image')[] = specialty ? ['text'] : modalities ? ['text','image'].filter(x => modalities.includes(x)) as ('text'|'image')[] : caps.vision === true ? ['text','image'] : ['text'];
+    const input:OmniRouteModel['input'] = specialty ? ['text'] : modalities ? ['text','image'].filter(x => modalities.includes(x)) as ('text'|'image')[] : caps.vision === true ? ['text','image'] : ['text'];
     if (!specialty && !applied?.input_modalities && overrideCaps?.vision!==undefined) {
       if (overrideCaps.vision && !input.includes('image'))input.push('image');
       if (!overrideCaps.vision && input.includes('image'))input.splice(input.indexOf('image'),1);
     }
     // OMP sends a text prompt even for edits. Image-only enhancement is a different operation.
     if (input.length === 0 || (kind==='image' && !input.includes('text'))) { reject('unsupported-input', id); continue; }
+    // Responses passthrough must be attested for this deployment, transport
+    // and exact ID. An override cannot manufacture gateway capability evidence.
+    const directMedia=capabilities?.multimodalHost && capabilities.fresh && capabilities.trustedOverrides &&
+      nativeChat && config.multimodal && api==='openai-responses' && original.api_format==='responses' &&
+      Array.isArray(original.supported_endpoints) && original.supported_endpoints.includes('responses') &&
+      !!owner && owner!=='combo' && !/^(?:auto|combo|no-think|codex|cx|cxa|codex-app-server)(?:\/|$)/.test(id) &&
+      !['codex','codex-app-server','cx','cxa'].includes(owner);
+    if(directMedia && applied?.verified_audio_input && Array.isArray(original.input_modalities) && original.input_modalities.includes('audio'))input.push('audio');
+    const videoRead=directMedia && applied?.verified_video_read && record(original.capabilities)?.video_read===true &&
+      tools===true && input.includes('image') && input.includes('audio');
     const creditMetered = owner === 'kiro' || owner === 'kr';
     // Credit charges are reported per request. Even a populated token card is not a tariff.
     const pricing: Record<string, unknown> = creditMetered ? {} : record(row.pricing) ?? {};
@@ -386,6 +455,12 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]${creditMetered ? ' [credit-metered]' : ''}`;
     const formats=kind==='tts'?speechFormats(id,row,applied):undefined;
+    const fixedChat=metadataHost && kind==='chat' && !ambiguousIds?.has(id) && !variable && pricingStatus==='estimated' && isFixedChatRow(id,original);
+    const tokenizer=fixedChat?(trustedMetadata?applied?.tokenizer:undefined)??reviewedTokenizer(id,original):undefined;
+    const trustedNative=fixedChat && trustedMetadata && nativeChat;
+    const promptCache=trustedNative && applied?.prompt_cache!==undefined && !config.bypassCache && api==='anthropic-messages' &&
+      reviewedMessagesRoute(id,original)?applied.prompt_cache:undefined;
+    const remoteCompaction=trustedNative?eligibleRemoteCompaction(config,id,original,api,applied?.remote_compaction):undefined;
     models.push({
       id, name, api, kind,
       reasoning,
@@ -394,6 +469,8 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       input, contextWindow, maxTokens,
       ...(imageCountBudget !== undefined ? {imageCountBudget} : {}),
       ...(formats ? {speechFormats:formats} : {}),
+      ...(tokenizer!==undefined?{tokenizer}:{}),
+      ...(promptCache!==undefined?{promptCache}:{}),
       cost,
       ...(kind === 'chat' && api!=='anthropic-messages' ? {compat: {supportsReasoningEffort: dialsEffort,
         ...(fixedEffort ? {supportsReasoningParams:false,omitReasoningEffort:true,reasoningDisableMode:'omit' as const} : {}),
@@ -401,12 +478,13 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
         ...(input.includes('image') && officialFlashVision(id,owner,original,fixedEffort) ? {stripImageInput:false} : {}),
         ...(dialsEffort ? {omitReasoningEffort: false, reasoningEffortMap: effortMap,
           ...(acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {})} : {}),
-        trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),
+        trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false,...(videoRead?{supportsVideoRead:true}:{})}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),
       ...(api==='openai-responses'?{preferWebsockets:false}:{}),
     });
     const locked=kind!=='chat'?undefined:id.startsWith('no-think/')?'none':fixedEffort?id.slice(id.lastIndexOf('-')+1).toLowerCase():undefined;
     const always=kind==='chat'?[caps.always_reasons,caps.alwaysReasons,row.always_reasons,row.alwaysReasons].find(flag=>typeof flag==='boolean'):undefined;
     const details: ModelMetadata = {kind,raw:structuredClone(original),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,
+      ...(remoteCompaction?{remoteCompaction}:{}),
       ...(locked?{fixedEffort:locked}:{}),...(typeof always==='boolean'?{alwaysReasons:always}:{}),
       ...(tracked?{limits:{contextLength,maxInputTokens,maxOutputTokens,contextWindow,maxTokens}}:{}),
       ...(creditMetered?{creditMetered:true}:{}),cost,missingPriceFields,defaultsUsed};
@@ -416,7 +494,9 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     }
     if (!existing || kind === 'stt') metadata.set(id, details);
   }
-  return {models, metadata, ...(speechTwins ? {speechTwins} : {}), skipped, rejections, diagnostics};
+  const catalog={models,metadata,...(speechTwins?{speechTwins}:{}),...(video?{video}:{}),...(moderation?{moderation}:{}),skipped,rejections,diagnostics};
+  if(capabilities?.trustedOverrides && capabilities.fresh && diagnostics.overrides.matched)projectModelPolicy(catalog);
+  return catalog;
 }
 export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string,
   signal?:AbortSignal,beforeNextPage?:()=>void): Promise<{data: unknown[];lastGood?:true}> {

@@ -9,6 +9,7 @@ import { readModelCache } from '@oh-my-pi/pi-catalog/model-cache';
 import { DEFAULT_CACHE_TTL_MS } from '@oh-my-pi/pi-catalog/model-manager';
 import { RpcClient } from '@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client';
 import { VERSION as sdkVersion } from '@oh-my-pi/pi-utils';
+import { createStdioSpecialtyFixture } from './cli-stdio-specialties.ts';
 import { smokeCliPath, testEnvironment } from './run-bun.ts';
 
 // The SDK launcher also prints omp/<version>. Check the resolved file before even running --version.
@@ -55,7 +56,7 @@ const codexRequests:{model:unknown;tier:unknown;tag:string|null}[]=[];
 const fixturePath=join(root,'tool-fixture.txt');const marker='OMNIROUTE_TOOL_FIXTURE_7b42';
 const searchQuery='loopback catalog fixture';const searchMarker='OMNIROUTE_SEARCH_FIXTURE_9a37';
 const inlineImage='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-let toolScenario:{name:'read'|'web_search';requests:number;followUp:boolean;failure?:unknown}|undefined;
+let toolScenario:{name:'read'|'web_search'|'omniroute_models';requests:number;followUp:boolean;failure?:unknown}|undefined;
 // Native-protocol rows: Responses is selected by api_format:'responses' or supported_endpoints without 'chat';
 // Messages only for verified Claude ownership. IDs are preserved verbatim on the wire, prefix included.
 // codex/ and gh/ cover the canonical and alias Responses prefixes; cx/ stays the chat-completions tier row.
@@ -93,9 +94,12 @@ function satisfiesHost(version:string,host:string){
   return semver.satisfies(version,host)===true;
 }
 let gatewayPrefix='/v1';let nativeFailure:unknown;let fastRequested=false;
+const stdioSpecialties=createStdioSpecialtyFixture();
 const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)=>{
   // A configured gateway prefix precedes /v1 on the wire; strip it so each route asserts the full path once.
   const pathname=new URL(request.url).pathname;calls.push(pathname);
+  const specialty=stdioSpecialties.handle(request,pathname);
+  if(specialty)return specialty;
   const path=pathname.slice(gatewayPrefix.length);
   if(request.headers.get('authorization')!=='Bearer fixture-key'){
     if(toolScenario)toolScenario.failure=new Error('Missing fixture bearer');
@@ -154,8 +158,10 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)
       assert.equal(request.method,'POST');
       const body=record(await request.json());assert.equal(body.model,'fixture-chat');
       const {name}=toolScenario;const callId=`call_${name}_1`;
-      const input=name==='read'?{path:fixturePath}:{query:searchQuery};
-      assert.deepEqual(records(body.tools).map(tool=>record(tool.function).name).filter(tool=>tool!=='report_issue'),[name]);
+      const input=name==='read'?{path:fixturePath}:{query:name==='web_search'?searchQuery:'fixture-image'};
+      // OMP also activates non-hidden extension tools alongside an explicit built-in list.
+      const declared=records(body.tools).map(tool=>record(tool.function).name).filter(tool=>tool!=='report_issue');
+      assert.deepEqual(declared.sort(),name==='omniroute_models'?['omniroute_models','omniroute_preflight','omniroute_route']:[name]);
       toolScenario.requests++;
       const messages=records(body.messages);const results=messages.filter(message=>message.role==='tool');
       if(toolScenario.requests===1){
@@ -169,12 +175,13 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)
       }
       assert.equal(toolScenario.requests,2,'Unexpected extra chat request');
       assert.equal(results.length,1);assert.equal(results[0].tool_call_id,callId);
-      assert.ok(JSON.stringify(results[0].content).includes(name==='read'?marker:searchMarker),`${name} did not return the fixture marker`);
+      const expected=name==='read'?marker:name==='web_search'?searchMarker:'fixture-image';
+      assert.ok(JSON.stringify(results[0].content).includes(expected),`${name} did not return the fixture marker`);
       const toolCalls=messages.flatMap(message=>message.tool_calls===undefined?[]:records(message.tool_calls));
       assert.equal(toolCalls.length,1);const call=record(toolCalls[0].function);assert.equal(call.name,name);
       assert.equal(typeof call.arguments,'string');assert.deepEqual(JSON.parse(String(call.arguments)),input);
       toolScenario.followUp=true;
-      const content=name==='read'?'File contents verified.':'Search results verified.';
+      const content=name==='read'?'File contents verified.':name==='web_search'?'Search results verified.':'Native catalog verified.';
       return new Response(
         frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content},finish_reason:null}]})+
         frame({id:'tool-final',object:'chat.completion.chunk',choices:[{index:0,delta:{},finish_reason:'stop'}]})+
@@ -278,19 +285,23 @@ const denyProxy=Bun.listen({hostname:'127.0.0.1',port:0,socket:{
   },
 }});
 const proxy=`http://127.0.0.1:${denyProxy.port}`;
+const proxyEnv={HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,NO_PROXY:`127.0.0.1:${server.port}`};
 const assertIsolated=()=>assert.equal(blockedConnections,0,'Unexpected HTTP(S) egress from the OMP smoke child'+
   (blockedHosts.size?`: ${[...blockedHosts].join(', ')}`:''));
 const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`http://127.0.0.1:${server.port}/v1`):Record<string,string>=>({...cliEnv,
-  OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extra,
-  HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,NO_PROXY:`127.0.0.1:${server.port}`,
+  OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extra,...proxyEnv,
 });
-async function run(args:string[], reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string,input?:Record<string,unknown>):Promise<string> {
-  const env=cliEnvironment(reported,extraEnv,baseUrl);
-  const stdin=input===undefined?'ignore':Buffer.from(JSON.stringify(input)+'\n');
+function run(args:string[],reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string,input?:Record<string,unknown>):Promise<string> {
+  return runChild(args,cliEnvironment(reported,extraEnv,baseUrl),input===undefined?undefined:[input]);
+}
+async function runChild(args:string[],env:Record<string,string>,input?:readonly Record<string,unknown>[]):Promise<string> {
+  const stdin=input===undefined?'ignore':Buffer.from(input.map(frame=>JSON.stringify(frame)+'\n').join(''));
   const proc=Bun.spawn([...cliCommand,...args],{cwd:env.HOME,env,stdin,stdout:'pipe',stderr:'pipe',timeout:45000});
   const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);
+  stdioSpecialties.assertNoSecrets(stdout,stderr);
   assertIsolated();
   if(nativeFailure)throw nativeFailure;
+  if(toolScenario?.failure)throw toolScenario.failure;
   // `omp models` can report loader errors on stderr and still exit 0 with an empty catalog.
   if(args[0]==='models'&&stderr.includes('Failed to load extension:')){
     if(/Failed to load extension:[^\r\n]*Cannot find package\b/i.test(stderr)){
@@ -374,6 +385,14 @@ try {
   const host:unknown=manifest.omp.compatibility.host;
   assert.ok(typeof host==='string');
   assert.ok(satisfiesHost(version.slice(4),host),`[R33] ${version} is outside the advertised host range ${host}`);
+
+  // Use OMP's local credential store only: no inherited or fixture launch key.
+  const stdioEnv={...await testEnvironment(join(root,'stdio-specialties')),...proxyEnv,OMNIROUTE_JUDGMENTS:'true'};
+  await cp(extensionDir,join(stdioEnv.PI_CODING_AGENT_DIR,'extensions','omniroute'),{recursive:true});
+  await stdioSpecialties.seed(stdioEnv.PI_CODING_AGENT_DIR,`http://127.0.0.1:${server.port}`);
+  stdioSpecialties.assertReplies(await runChild(['auth-gateway','stdio'],stdioEnv,stdioSpecialties.frames),version);
+  console.log('CLI stdio specialties: stored profile credentials served embedding, rerank, speech, transcription and both judgment formats; no broker snapshot route.');
+
   const discovered=JSON.parse(await run(['models','omniroute','--kind','all','--json'],false));
   assert.ok(calls.includes('/v1/models'),'Fresh profile must discover models through the authenticated loopback fixture');
   assert.deepEqual(records(record(discovered).models).map(m=>({id:m.id,kind:m.kind})).sort((a,b)=>String(a.id).localeCompare(String(b.id))),[
@@ -430,6 +449,12 @@ try {
     console.log(`CLI read-tool round trip reported-cost=${reported}: two requests, file marker received, final text delivered`);
     toolScenario=undefined;
   }
+  toolScenario={name:'omniroute_models',requests:0,followUp:false};
+  const catalogResponse=await run(['--no-extensions','-e',extension,'--tools','omniroute_models','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Find the image model.'],false,{OMNIROUTE_AGENT_TOOLS:'read'});
+  assert.equal(toolScenario.failure,undefined);assert.equal(toolScenario.requests,2);assert.ok(toolScenario.followUp);
+  assert.ok(catalogResponse.includes('Native catalog verified.'),catalogResponse);
+  toolScenario=undefined;
+  console.log('CLI native omniroute_models tool: discovered, executed, visible catalog returned to the model');
   // Native Responses and Messages read-tool round trips on the real CLI: Bearer-only auth, exact wire
   // model IDs, a streamed read call, the real file result, then final text with a nested reported cost.
   const nativeArgs=(model:string)=>['--no-extensions','-e',extension,'--tools','read','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model',`omniroute/${model}`,'--mode','json','-p','Read the fixture file and confirm its contents.'];
@@ -457,9 +482,15 @@ try {
   assert.ok(calls.includes('/gateway/v1/models'),'Prefixed discovery did not preserve the gateway path');
   console.log('CLI native Responses/Messages prefixed gateway path: alias rows preserved exact IDs and /gateway/v1 prefix');
   const overridesPath=join(root,'overrides.json');await writeFile(overridesPath,JSON.stringify({'fixture-chat':{context_length:16384,capabilities:{vision:true},pricing:{input:3,output:4}}}));
-  const controlled=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],true,{OMNIROUTE_OVERRIDES_FILE:overridesPath,OMNIROUTE_STICKY_SESSIONS:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'});
+  const controlled=await run(['--no-extensions','-e',extension,'--tools=','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title','--model','omniroute/fixture-chat','--mode','json','-p','Say hello.'],true,{
+    OMNIROUTE_OVERRIDES_FILE:overridesPath,OMNIROUTE_STICKY_SESSIONS:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true',
+    OMNIROUTE_COMPRESSION:'off',OMNIROUTE_MEDIA:'true',OMNIROUTE_ONLINE_TOOLS:'true',OMNIROUTE_LEASES:'true',OMNIROUTE_JOBS:'true',OMNIROUTE_BATCHES:'true',
+    OMNIROUTE_AGENT_TOOLS:'approved',OMNIROUTE_BACKGROUND_JOBS:'true',OMNIROUTE_REMOTE_AGENTS:'true',
+  });
   assert.ok(controlled.includes('OmniRoute smoke passed.'));
   const controlledHeaders=chatRequests.at(-1)!.headers;
+  assert.equal(controlledHeaders.get('x-omniroute-compression'),'off');
+  assert.equal(controlledHeaders.has('x-omniroute-lease-owner'),false);
   assert.equal(controlledHeaders.get('x-omniroute-no-cache'),'true');assert.equal(controlledHeaders.get('x-omniroute-no-memory'),'true');assert.equal(controlledHeaders.get('x-omniroute-no-log'),'true');assert.match(controlledHeaders.get('x-session-id')??'',/^omp-[a-f0-9]{32}$/);
   const overridden=JSON.parse(await run(['models','omniroute','--kind','all','--json','--no-extensions','-e',extension],true));
   assert.equal(overridden.models.find((m:any)=>m.id==='fixture-chat').contextWindow,16384);

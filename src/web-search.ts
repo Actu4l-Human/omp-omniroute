@@ -203,7 +203,7 @@ function hostedRetryGuard(fingerprintKey:Buffer,defaultTimeoutMs:number){
 }
 
 /** `envKey` is the validated launch key: the registry can resolve a different key for a session. */
-export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:string,metrics?:SearchMetrics):Pick<ProviderConfig,'rules'|'webSearch'> {
+export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:string,metrics?:SearchMetrics,guard?:(key:string)=>string|undefined):Pick<ProviderConfig,'rules'|'webSearch'> {
   // RPC loses SearchProviderError identity. Keep the five-minute window scoped
   // to this registration, chat model and effective credential, not its session ID.
   const cooldowns=new Map<string,{until:number;reason:string}>();
@@ -225,9 +225,15 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
       }
       const requested=params.numSearchResults??params.limit??5;
       const limit=Number.isFinite(requested)?Math.min(100,Math.max(1,Math.trunc(requested))):5;
-      // Direct OMP callers may omit parsedQuery; standalone Node cannot load the Bun SDK.
-      const parsed=params.parsedQuery ?? (process.versions.bun && query.includes(':')
-        ? (await import('@oh-my-pi/pi-coding-agent/web/search/query')).parseSearchQuery(query) : undefined);
+      // Some standalone hosts omit this optional subpath. Preserve the raw
+      // query and OMP's own post-filter rather than guessing at its grammar.
+      let parsed=params.parsedQuery;
+      if(!parsed && process.versions.bun && query.includes(':')){
+        const sdk=await import('@oh-my-pi/pi-coding-agent/web/search/query').catch(error=>{
+          if(error?.code!=='ERR_MODULE_NOT_FOUND')throw error;
+        });
+        parsed=sdk?.parseSearchQuery(query);
+      }
       signal?.throwIfAborted();
       const key=validCredential(await modelRegistry.getApiKey(model,params.sessionId,{signal}).catch(()=>undefined));
       signal?.throwIfAborted();
@@ -250,6 +256,8 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
       // Keep raw query syntax and let OMP post-filter, even if the chosen backend ignores native filters.
       // The fingerprint uses the whole wire body; the gateway also keys its cache on locale and filters.
       const body=searchBody(query,limit,recency,parsed);
+      const blocked=guard?.(key);
+      if(blocked)throw new GatewayError(blocked,'config');
       const remember=checkHostedRetry(params,body,scope);
       try{
         const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
