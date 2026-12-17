@@ -1,5 +1,7 @@
 import type {Operation,OperationReport} from './operations.ts';
 
+export const nativeTextLimit=8192;
+
 export interface NativeField {
   type:'string'|'number'|'integer'|'boolean'|'strings'|'integers';
   description:string;

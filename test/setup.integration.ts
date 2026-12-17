@@ -35,10 +35,10 @@ async function fixture(name='models.yml') {
   const file=join(agentDir,name),notices:string[]=[],dialogs:string[]=[];
   let handler:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
   const api={registerCommand(id:string,opts:Parameters<ExtensionAPI['registerCommand']>[1]){
-    if(id==='omniroute-setup')handler=opts.handler;
+    if(id==='setup')handler=opts.handler;
   }} as ExtensionAPI;
   const settings={launched:false,environment:false,baseUrl:undefined as string|undefined};
-  registerSetup(api,profile,()=>settings);
+  registerSetup({pi:api,add:api.registerCommand},profile,()=>settings);
   const controls={input:undefined as string|undefined,select:async(_opts?:{onTimeout:()=>void})=>undefined as string|undefined,
     source:undefined as string|undefined,explicit:undefined as string|undefined,
     endpoint:undefined as string|undefined,runtime:[] as {kind:'register';name:string;sourceId:string;config:object}[]};

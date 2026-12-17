@@ -1,23 +1,38 @@
 import type {Api,AssistantMessage,DiscardedAttemptReason,Model,StreamOptions} from '@oh-my-pi/pi-ai';
-import {populateResponsesUsageFromResponse} from '@oh-my-pi/pi-ai/providers/openai-shared';
+import {calculateOpenAIUsageAccounting,populateResponsesUsageFromResponse} from '@oh-my-pi/pi-ai/providers/openai-shared';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 import {applyReportedCost,nonnegative} from './cost.ts';
+import {asRecord} from './gateway.ts';
 import type {AttemptObserver} from './telemetry.ts';
+
+interface OpenAIUsageEvidence {
+  prompt?:number; output?:number; total?:number; read?:number; writes?:number;
+  hit?:number; miss?:number; reasoning?:number;
+  orchestrationInput?:number; orchestrationRead?:number; orchestrationOutput?:number;
+  native30m?:number; native12h?:number;
+  five?:number; hour?:number;
+  exclusive?:boolean; translated?:boolean; needsInspection?:boolean;
+}
+
+function updateTtl(state:OpenAIUsageEvidence,tiers:unknown,status:unknown) {
+  const buckets=asRecord(tiers);
+  const rawFive=buckets?.ephemeral_5m_input_tokens, rawHour=buckets?.ephemeral_1h_input_tokens;
+  const five=nonnegative(rawFive),hour=nonnegative(rawHour);
+  if(status==='invalid'||status==='inconsistent'||(tiers!=null&&!buckets)||
+    (rawFive!=null&&!Number.isSafeInteger(five))||(rawHour!=null&&!Number.isSafeInteger(hour))){
+    state.five=state.hour=undefined;
+  }else{
+    state.five=five??state.five;
+    state.hour=hour??state.hour;
+  }
+}
 
 /** OmniRoute's tiers partition existing writes; they never add tokens. OMP
  * prices the remainder at the flat rate when only one tier was reported. */
-function translatedTtl(frame:Record<string,unknown>,details:Record<string,unknown>|undefined,writes:number) {
-  const tiers=frame.cache_creation??details?.cache_creation;
-  if(!writes||!tiers||typeof tiers!=='object'||Array.isArray(tiers))return;
-  const status=frame.cache_creation_tier_status??details?.cache_creation_tier_status;
-  if(status==='invalid'||status==='inconsistent')return;
-  const {ephemeral_5m_input_tokens:five,ephemeral_1h_input_tokens:hour}=tiers as Record<string,unknown>;
-  const ephemeral5m=nonnegative(five??0);
-  const ephemeral1h=nonnegative(hour??0);
-  if(ephemeral5m===undefined||ephemeral1h===undefined||!Number.isSafeInteger(ephemeral5m)||!Number.isSafeInteger(ephemeral1h))return;
-  const sum=ephemeral5m+ephemeral1h;
-  if(!sum||sum>writes||(five!=null&&hour!=null&&sum!==writes))return;
-  return {...(ephemeral5m?{ephemeral5m}:{}),...(ephemeral1h?{ephemeral1h}:{})};
+function translatedTtl({five,hour}:OpenAIUsageEvidence,writes:number) {
+  const sum=(five??0)+(hour??0);
+  if(!sum||sum>writes||(five!==undefined&&hour!==undefined&&sum!==writes))return;
+  return {...(five?{ephemeral5m:five}:{}),...(hour?{ephemeral1h:hour}:{})};
 }
 
 export interface AttemptDispatch {
@@ -32,16 +47,17 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
   reportedCost:boolean,onDiscardedAttempt:StreamOptions['onDiscardedAttempt']) {
   let timestamp=0;
   let observed:AssistantMessage|undefined;
+  let evidence:OpenAIUsageEvidence|undefined;
   let sawCounters=false;
+  const chat=model.api==='openai-completions';
   const message=():AssistantMessage=>({
     role:'assistant',api:model.api,provider:model.provider,model:model.id,content:[],timestamp,stopReason:'error',
     usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
   });
-  // Messages updates are cumulative snapshots with optional fields. Responses
+  // Wire usage updates are cumulative snapshots with optional fields. Responses
   // clears its failed output *before* notifying the host of an internal retry.
   function usage(frame:Record<string,unknown>,event:string) {
-    const chat=model.api==='openai-completions';
     const prompt=nonnegative(chat?frame.prompt_tokens:frame.input_tokens);
     const output=nonnegative(chat?frame.completion_tokens:frame.output_tokens);
     const counters=prompt!==undefined||output!==undefined||frame.total_tokens===0;
@@ -65,37 +81,83 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
       }
       return;
     }
-    const details=(chat?frame.prompt_tokens_details:frame.input_tokens_details) as Record<string,unknown>|undefined;
+    const details=asRecord(chat?frame.prompt_tokens_details:frame.input_tokens_details);
+    const hit=nonnegative(frame.prompt_cache_hit_tokens),miss=nonnegative(frame.prompt_cache_miss_tokens);
+    const read=nonnegative(details?.cached_tokens)??(chat?nonnegative(frame.cached_tokens)??hit??nonnegative(frame.cachedContentTokenCount):hit);
     const creation=nonnegative(details?.cache_creation_tokens);
     const native=nonnegative(details?.cache_write_tokens);
-    const writes=creation??native??0;
-    if(!counters&&!writes)return; // A later charge-only frame must not erase token evidence.
-    sawCounters=true;
-    // OMP expects writes inside the prompt. OmniRoute's Claude translation can
-    // report them separately; Responses normally folds them back in already.
-    const extra=details?.cache_creation_in_prompt===false?writes:0;
-    const translated=extra>0||(creation!==undefined&&creation!==(native??0));
-    const cttl=translatedTtl(frame,details,writes);
-    // The SDK may recognize the write total but not Claude's TTL breakdown.
-    // It can also throw before parsing Chat usage / clear a failed Responses attempt.
-    if(!translated&&!cttl&&event!==(chat?'error':'response.failed'))return;
+    const writes=creation??native;
+    const tiers=frame.cache_creation??details?.cache_creation;
+    const nativeTiers=chat?undefined:asRecord(details?.cache_write_tokens_details??frame.cache_write_tokens_details);
+    const native30m=nonnegative(nativeTiers?.ttl_30m_tokens),native12h=nonnegative(nativeTiers?.ttl_12h_tokens);
+    const hasCounters=counters||read!==undefined||writes!==undefined||native30m!==undefined||native12h!==undefined;
+    if(!evidence&&!hasCounters&&!tiers)return;
+    sawCounters||=hasCounters;
+    const state=evidence??={};
+    // Only the latest supplied value for each counter is evidence. In
+    // particular a details-only frame can carry writes but no prompt total.
+    state.needsInspection=event===(chat?'error':'response.failed')||
+      (prompt===undefined&&(state.prompt??0)>0)||(output===undefined&&(state.output??0)>0)||
+      (read===undefined&&(state.read??0)>0)||(writes===undefined&&(state.writes??0)>0);
+    state.total=nonnegative(frame.total_tokens)??
+      ((prompt===undefined||prompt===state.prompt)&&(output===undefined||output===state.output)?state.total:undefined);
+    state.prompt=prompt??state.prompt;
+    state.output=output??state.output;
+    state.read=read??state.read;
+    state.hit=hit??state.hit;
+    state.miss=miss??state.miss;
+    const outputDetails=asRecord(chat?frame.completion_tokens_details:frame.output_tokens_details);
+    state.reasoning=nonnegative(outputDetails?.reasoning_tokens)??state.reasoning;
+    if(!chat){
+      state.orchestrationInput=nonnegative(details?.orchestration_input_tokens)??state.orchestrationInput;
+      state.orchestrationRead=nonnegative(details?.orchestration_input_cached_tokens)??state.orchestrationRead;
+      state.orchestrationOutput=nonnegative(outputDetails?.orchestration_output_tokens)??state.orchestrationOutput;
+      state.native30m=native30m??state.native30m;
+      state.native12h=native12h??state.native12h;
+    }
+    if(writes!==undefined){
+      state.writes=writes;
+      state.translated=creation!==undefined&&creation!==(native??0);
+    }
+    const included=details?.cache_creation_in_prompt;
+    if(typeof included==='boolean')state.exclusive=!included;
+    else if(prompt!==undefined&&native!==undefined&&creation===undefined)state.exclusive=false;
+    if(state.writes===0){
+      state.five=state.hour=undefined;
+    }else if(tiers!==undefined||state.five!==undefined||state.hour!==undefined){
+      updateTtl(state,tiers,frame.cache_creation_tier_status??details?.cache_creation_tier_status);
+    }
+  }
+  function openAISnapshot(state:OpenAIUsageEvidence,cttl?:AssistantMessage['usage']['cttl']) {
+    const {writes,read,output,prompt,total,exclusive,hit,miss,reasoning}=state;
+    // OMP expects writes inside the prompt; translated Claude can report them separately.
+    const extra=exclusive?writes??0:0;
     const snapshot=message();
     if(chat){
-      const u=snapshot.usage;
-      u.cacheRead=nonnegative(details?.cached_tokens)??nonnegative(frame.cached_tokens)??nonnegative(frame.prompt_cache_hit_tokens)??0;
-      u.cacheWrite=writes;
-      u.input=Math.max(0,(prompt??0)+extra-u.cacheRead-writes);
-      u.output=output??0;
-      u.totalTokens=u.input+u.output+u.cacheRead+u.cacheWrite;
+      Object.assign(snapshot.usage,calculateOpenAIUsageAccounting({
+        promptTokens:(prompt??0)+extra,outputTokens:output??0,cachedTokens:read??0,reasoningTokens:reasoning??0,
+        cacheWriteOpenRouter:writes,cacheWriteDeepSeek:miss,hasDeepSeekCacheHitAndMiss:hit!==undefined&&miss!==undefined,
+      }));
     }else{
-      const total=nonnegative(frame.total_tokens);
-      populateResponsesUsageFromResponse(snapshot,translated?{
-        ...frame,input_tokens:(prompt??0)+extra,total_tokens:total===undefined?undefined:total+extra,
-        input_tokens_details:{...details,cache_write_tokens:writes},
-      }:frame);
+      populateResponsesUsageFromResponse(snapshot,{
+        input_tokens:(prompt??0)+extra,output_tokens:output,total_tokens:total===undefined?undefined:total+extra,
+        prompt_cache_hit_tokens:hit,prompt_cache_miss_tokens:miss,
+        input_tokens_details:{cached_tokens:read,cache_write_tokens:writes,
+          cache_write_tokens_details:{ttl_30m_tokens:state.native30m,ttl_12h_tokens:state.native12h},
+          orchestration_input_tokens:state.orchestrationInput,orchestration_input_cached_tokens:state.orchestrationRead},
+        output_tokens_details:{reasoning_tokens:reasoning,orchestration_output_tokens:state.orchestrationOutput},
+      });
     }
+    cttl??=translatedTtl(state,snapshot.usage.cacheWrite);
     if(cttl)snapshot.usage.cttl=cttl;
-    observed=snapshot;
+    return snapshot;
+  }
+  function inspectOpenAI(cleared:boolean) {
+    if(!evidence)return;
+    const cttl=translatedTtl(evidence,evidence.writes??0);
+    if(cleared||evidence.needsInspection||evidence.translated||evidence.exclusive||cttl){
+      return openAISnapshot(evidence,cttl);
+    }
   }
   function charge(result:AssistantMessage) {
     const reported=observer.reportedCost;
@@ -106,7 +168,7 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     const cleared=interrupted&&result.usage.totalTokens===0;
     // Native Messages can include more than the last snapshot. Only fall back
     // to that snapshot if cancellation or an error cleared the native usage.
-    const inspected=observed&&(model.api!=='anthropic-messages'||cleared)?observed:result;
+    const inspected=(model.api==='anthropic-messages'?(cleared?observed:undefined):inspectOpenAI(cleared))??result;
     const {usage}=inspected;
     const estimate=cleared&&!sawCounters?null:estimateUsage&&inspected!==result
       ?calculateCost(model,usage,inspected.timestamp).total:usage.cost.total;
@@ -115,27 +177,34 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
   }
   function reset() {
     observed=undefined;
+    evidence=undefined;
     sawCounters=false;
   }
-  function discarded(result:AssistantMessage,reason:DiscardedAttemptReason) {
-    // The journal consumes this attempt alone, not the delivered replacement.
-    if(observed&&(result===observed||model.api!=='anthropic-messages')){
-      if(result!==observed)result={...result,usage:{...result.usage,...observed.usage}};
-      calculateCost(model,result.usage,result.timestamp);
-    }
+  function journalDiscard(result:AssistantMessage,reason:DiscardedAttemptReason) {
     charge(result);
     reset();
     observer.discarded(result,reason);
     try{onDiscardedAttempt?.(result,reason);}catch{/* Like OMP, don't fail inference on journal errors. */}
   }
+  function discarded(result:AssistantMessage,reason:DiscardedAttemptReason) {
+    const snapshot=inspectOpenAI(result.usage.totalTokens===0);
+    if(snapshot){
+      result={...result,usage:{...result.usage,...snapshot.usage}};
+      calculateCost(model,result.usage,result.timestamp);
+    }
+    journalDiscard(result,reason);
+  }
   const begin:AttemptDispatch['begin']=(serializedBody)=>{
     // A host discard already consumed both its usage and its observed cost. A
     // cancelled backoff never reaches this point, so it keeps the original bill.
-    if((observer.reportedCost??0)>0||(observed?.usage.totalTokens??0)>0){
-      const prior=observed??message();
+    const prior=observed??(evidence&&openAISnapshot(evidence));
+    if((observer.reportedCost??0)>0||(prior?.usage.totalTokens??0)>0){
+      const result=prior??message();
       const reason=observer.discardReason;
-      if(reason==='empty-completion')prior.stopReason='stop';
-      discarded(prior,reason);
+      if(reason==='empty-completion')result.stopReason='stop';
+      // The internal replay did not emit a host discard; price this snapshot once.
+      if(prior)calculateCost(model,result.usage,result.timestamp);
+      journalDiscard(result,reason);
     }else reset();
     timestamp=Date.now();
     observer.payload(undefined,serializedBody);

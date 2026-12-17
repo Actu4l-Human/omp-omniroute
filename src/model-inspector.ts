@@ -11,7 +11,7 @@ import type {ModelControlHost} from './model-switch.ts';
 const speechPrefix='omniroute-speech/';
 const primaryPrefix=`${PROVIDER}/`;
 const pageSize=40;
-const hint='Search by name or ID, or combine filters: provider:cc kind:chat vision:yes tools:yes reasoning:high context:128k price:known';
+const hint='Search by name or ID, or combine filters: structured:yes kind:chat provider:cc vision:yes tools:yes reasoning:high context:128k price:known';
 const kindIcons:Record<ModelMetadata['kind'],string>={chat:'model',embedding:'package',image:'camera',tts:'mic',stt:'mic',rerank:'list'};
 
 interface Target {id:string;speech:boolean}
@@ -85,6 +85,8 @@ function filter(term:string):(choice:ModelChoice)=>boolean {
     case 'status':return ({details})=>value===(details?'accepted':'rejected');
     case 'change':return ({change})=>value==='any'?!!change:change===value;
     case 'tools':return ({details})=>!!details && (yes?details.tools===true:no?details.tools===false:value==='unknown' && details.tools===null);
+    case 'structured':return ({details})=>details?.kind==='chat' &&
+      (yes?details.structuredOutput===true:no?details.structuredOutput===false:value==='unknown' && details.structuredOutput===undefined);
     case 'vision':return ({model,details})=>!!model && (value==='unknown'?details?.kind==='chat' && !model.input.includes('image') &&
       visionEvidence(details)==='unknown':(yes||no) && model.input.includes('image')===yes);
     case 'reasoning':return ({model,details})=>details?.kind==='chat' && (yes||no?model?.reasoning===yes:
@@ -140,7 +142,7 @@ export function modelFilters(query:string,additional:readonly string[]=[]):((cho
 export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean):Promise<Target|undefined> {
   const {ui}=ctx;
   const choices=modelChoices(catalog,diff);
-  if(!choices.length){ui.notify('No omniroute models to inspect. Use /omniroute-refresh first.','warning');return;}
+  if(!choices.length){ui.notify('No omniroute models to inspect. Use /omniroute status refresh first.','warning');return;}
   const page=(query:string,cursor?:string)=>{
     const items:{label:string;description:string;icon:string;value:number}[]=[];
     const filters=modelFilters(query);
@@ -152,6 +154,7 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
       const {id,selector,model,details,change}=choice;
       const description=model && details?[details.kind,model.api,details.limits?`${details.limits.contextWindow} ctx`:undefined,
         details.tools===true?'tools':details.tools===false?'no tools':undefined,model.input.includes('image')?'vision':undefined,
+        details.kind==='chat'?`structured output: ${details.structuredOutput===undefined?'unknown':details.structuredOutput?'yes':'no'}`:undefined,
         `price ${details.pricingStatus}`,change].filter(Boolean).join(' · '):`Rejected: ${catalog.rejections.get(id)?.join(', ')}`;
       items.push({label:selector,description,icon:details?(kindIcons[details.kind]??'model'):'warning',value:i});
     }

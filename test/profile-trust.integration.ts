@@ -150,7 +150,11 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
     const requests:{url:string;authorization:string|null}[]=[];
     const bind=(handlers:Map<string,Function>)=>installOmniRoute({
       on:(event:string,handler:Function)=>handlers.set(event,handler),
-      registerCommand:(name:string,command:{handler:Function})=>handlers.set(name,command.handler),
+      registerCommand:(name:string,command:Parameters<ExtensionAPI['registerCommand']>[1])=>{
+        assert.equal(name,'omniroute');
+        handlers.set(name,command.handler);
+        handlers.set('complete',command.getArgumentCompletions!);
+      },
       registerProvider:(name:string,config:ProviderConfig)=>{
         if(config.baseUrl)registrations.push(new URL(config.baseUrl).origin);
         registry.registerProvider(name,config,sourceId);
@@ -177,17 +181,18 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
       await handlers.get('session_start')?.({},ctx);
       const model=registry.find('omniroute','fixture-chat');
       if(policy){
-        const video=handlers.has('omniroute-video'),search=registry.getProviderWebSearch('omniroute');
-        assert.equal(handlers.has('omniroute-image-edit'),trusted && policy==='OMNIROUTE_IMAGE_EDIT');
-        for(const [flag,command] of [['OMNIROUTE_JOBS','jobs'],['OMNIROUTE_BATCHES','batches'],['OMNIROUTE_LEASES','lease'],
-          ['OMNIROUTE_MEDIA','music'],['OMNIROUTE_MEDIA','ocr'],['OMNIROUTE_ONLINE_TOOLS','fetch']]){
-          assert.equal(handlers.has(`omniroute-${command}`),trusted && policy===flag,command);
+        const enabled=(path:string)=>handlers.get('complete')!(path)?.some((item:{value:string})=>item.value===path)??false;
+        const video=enabled('media video'),search=registry.getProviderWebSearch('omniroute');
+        assert.equal(enabled('media edit'),trusted && policy==='OMNIROUTE_IMAGE_EDIT');
+        for(const [flag,command] of [['OMNIROUTE_JOBS','jobs start'],['OMNIROUTE_BATCHES','jobs batches'],['OMNIROUTE_LEASES','route lease'],
+          ['OMNIROUTE_MEDIA','media music'],['OMNIROUTE_MEDIA','media ocr'],['OMNIROUTE_ONLINE_TOOLS','online fetch']]){
+          assert.equal(enabled(command),trusted && policy===flag,command);
         }
         const judges=['omniroute-systemone','omniroute-decisions'].map(id=>registry.hasProvider(id));
         if(!trusted && phase!=='clean'){
           const startupNotice=notice;
-          await handlers.get('omniroute-doctor')!('',ctx);
-          await handlers.get('omniroute-usage')?.('',ctx);
+          await handlers.get('omniroute')!('doctor',ctx);
+          await handlers.get('omniroute')?.('usage',ctx);
           // Check both processes even if the first bind already leaked discovery.
           return {requests,registrations,model,video,search,judges,startupNotice};
         }
@@ -217,8 +222,8 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
       }
       if(projectQuota || (layered && !layered.trusted) || phase==='replacement-layered-quota'){
         const startupNotice=notice;
-        await handlers.get('omniroute-doctor')!('',ctx);
-        await handlers.get('omniroute-usage')?.('',ctx);
+        await handlers.get('omniroute')!('doctor',ctx);
+        await handlers.get('omniroute')?.('usage',ctx);
         assert.deepEqual(requests.map(request=>request.url),[],'Project settings must be refused before discovery or diagnostics');
         assert.deepEqual(registrations,[]);
         assert.equal(model,undefined);
@@ -267,13 +272,13 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
         assert.deepEqual(requests,[{url:`${url}/models`,authorization:`Bearer ${key}`}]);
         assert.equal(model?.baseUrl,url);
         if(layered?.trusted){
-          await handlers.get('omniroute-usage')!('',ctx);
+          await handlers.get('omniroute')!('usage',ctx);
           assert.ok(requests.some(request=>request.url===`${launcherUrl}/me/status`),'Explicit launcher quota opt-in must remain effective');
         }
         const controls=layered?.trusted?privateFlags:privacy?.launcher??privacy?.profile;
         if(controls)await checkChat(streamSimple,model!,key,ctx.sessionManager.getSessionId(),controls,async()=>{
           notice='';
-          await handlers.get('omniroute-requests')!('last 10',ctx);
+          await handlers.get('omniroute')!('requests last 10',ctx);
           return notice;
         },url);
       }

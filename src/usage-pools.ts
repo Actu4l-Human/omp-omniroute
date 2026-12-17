@@ -142,13 +142,13 @@ function poolReport(op:Operation,provider:string,payload:unknown):OperationRepor
     empty:'No quota pools reported for this provider and key.'};
 }
 
-export const quotaCommands:OperationCommand[]=[{name:'omniroute-quota',description:'Read quota pools for one provider (confirmation required)',
+export const quotaCommands:OperationCommand[]=[{name:'usage pools',description:'Read quota pools for one provider (confirmation required)',
   async run(op,args){
     const input=args.trim()||await op.input('Quota pools: provider ID or alias','e.g. codex');
     if(!input||!op.current())return;
     const provider=input.trim().toLowerCase();
     if(!providerSegment.test(provider)||op.hasSecret(input)||op.hasSecret(provider)){
-      op.notify('Use /omniroute-quota [provider] with one provider ID or alias.','warning');return;
+      op.notify('Use /omniroute usage pools [provider] with one provider ID or alias.','warning');return;
     }
     if(!await op.confirm('Read omniroute quota pools',`Read one quota snapshot for ${provider} with the active key. The gateway reports allocation, schedules and account quotas the key may see. Refreshing a stale upstream reading can trigger billable inference. No lending changes.`,1)||!op.current())return;
     let payload:unknown;

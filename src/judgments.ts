@@ -1,7 +1,7 @@
 import type * as cascadeSdk from '@oh-my-pi/pi-catalog/compat/cascade';
 import type {ExtensionAPI,ProviderConfig,ProviderModelConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,compileGlob,isModelId,positiveInt,type Config} from './catalog.ts';
-import {getCatalogPages} from './catalog-pages.ts';
+import {catalogAvailability,getCatalogPages} from './catalog-pages.ts';
 import {asRecord,GatewayError,safeLabel} from './gateway.ts';
 import {sharedOwners} from './registration-owners.ts';
 import {DECISIONS,decisionsSurvive,rememberJudgment} from './registry-guard.ts';
@@ -47,10 +47,8 @@ async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeo
   signal:AbortSignal,beforeNextPage:()=>void):Promise<unknown[]> {
   // Validate the shared catalog before filtering: a valid empty selection must clear the cached roster.
   const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'judges',envKey,{usableRow:isJudgeRow,signal,beforeNextPage});
-  const status=headers.get('X-OmniRoute-Catalog-Status')?.trim().toLowerCase();
-  const marker=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
   // Returning a partial roster would evict authorized last-good rows from OMP's cache.
-  if(status==='partial'||status==='unavailable'||marker==='last-good'||marker==='stale'||marker==='build-timeout'){
+  if(catalogAvailability(headers)!=='unmarked'){
     throw new GatewayError('OmniRoute decision catalog is incomplete','invalid-shape');
   }
   return payload.data;

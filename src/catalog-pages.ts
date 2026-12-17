@@ -1,4 +1,4 @@
-import {isModelId,type Config} from './catalog.ts';
+import {catalogKind,isModelId,type Config} from './catalog.ts';
 import {asRecord,GatewayError,getGatewayJson} from './gateway.ts';
 import {containsCredential,redactCredentials} from './redaction.ts';
 
@@ -7,8 +7,8 @@ const MAX_ROWS=10_000;
 const MAX_BYTES=20*1024*1024;
 // Retain the strongest warning from any page without replacing first-page metadata.
 const CATALOG_WARNINGS:[string,string[]][]=[
-  ['x-omniroute-catalog',['build-timeout','stale','last-good']],
-  ['x-omniroute-catalog-status',['partial','unavailable']],
+  ['x-omniroute-catalog',['build-timeout','last-good','stale']],
+  ['x-omniroute-catalog-status',['unavailable','partial']],
 ];
 
 // Gateway JSON is freshly parsed and depth-bounded. Drop unsafe property names rather
@@ -27,10 +27,16 @@ function sanitizeMetadata(value:unknown,secrets:readonly (string|undefined)[]):u
   return value;
 }
 
-function audioSubtype(row:Record<string,unknown>):string|undefined {
-  if(typeof row.type!=='string' || row.type.toLowerCase()!=='audio' || typeof row.subtype!=='string')return;
-  const subtype=row.subtype.toLowerCase();
-  if(subtype==='speech' || subtype==='transcription')return subtype;
+function audioSubtype(row:Record<string,unknown>){
+  const kind=catalogKind(row);
+  if(kind==='tts' || kind==='stt')return kind;
+}
+
+export function catalogAvailability(headers:Headers){
+  const status=headers.get('x-omniroute-catalog-status')?.toLowerCase();
+  const marker=headers.get('x-omniroute-catalog')?.toLowerCase();
+  if(status==='partial' || status==='unavailable' || marker==='build-timeout')return 'incomplete';
+  return marker==='last-good' || marker==='stale'?'cached':'unmarked';
 }
 
 interface PageOptions {
@@ -66,17 +72,22 @@ export async function getCatalogPages(config:Config,key?:string,fetchImpl:typeof
       totalRows+=rows.length;
       if(totalRows>MAX_ROWS)throw new GatewayError('OmniRoute response has too many rows','too-large');
 
-      if(!headers)headers=response.headers;
-      else for(const [name,warnings] of CATALOG_WARNINGS){
-        const warning=response.headers.get(name)?.toLowerCase();
-        if(warning && warnings.indexOf(warning)>warnings.indexOf(headers.get(name)?.toLowerCase()??'')){
+      headers??=response.headers;
+      for(const [name,warnings] of CATALOG_WARNINGS){
+        const raw=response.headers.get(name);
+        if(!raw)continue;
+        // Proxies can combine repeated headers into a comma-separated field.
+        const parts=raw.toLowerCase().split(',').map(value=>value.trim());
+        const warning=warnings.find(value=>parts.includes(value));
+        const current=warnings.indexOf(headers.get(name)?.toLowerCase()??'');
+        if(warning && (current<0 || warnings.indexOf(warning)<current)){
           headers=new Headers(headers);
           headers.set(name,warning);
         }
       }
       // OmniRoute trims `after` and restarts at the first row for an unknown ID.
       if(more){
-        if(!isModelId(cursor) || cursor!==cursor.trim() || /[\ud800-\udfff]/u.test(cursor)
+        if(!isModelId(cursor) || cursor!==cursor.trim()
           || cursor!==asRecord(rows.at(-1))?.id || seenIds.has(cursor) || containsCredential(cursor,secrets))throw new GatewayError('OmniRoute response has an invalid or repeated cursor','invalid-shape');
         query.set('after',cursor);
       }
@@ -86,7 +97,7 @@ export async function getCatalogPages(config:Config,key?:string,fetchImpl:typeof
       replay=0;
       if(data)for(let i=0;i<start;i++){
         const old=asRecord(data[data.length-start+i]),row=asRecord(rows[i]);
-        if(!isModelId(old?.id) || row?.id!==old.id || row.type!==old.type || row.subtype!==old.subtype)
+        if(!isModelId(old?.id) || row?.id!==old.id || row.type!==old.type || row.subtype!==old.subtype || audioSubtype(old)!==audioSubtype(row))
           throw new GatewayError('OmniRoute response has an inconsistent catalog replay','invalid-shape');
       }
       let usable=false;

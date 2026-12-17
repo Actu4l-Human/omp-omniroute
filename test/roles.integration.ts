@@ -16,6 +16,9 @@ import {chooseModel,resolveModelTarget} from '../src/model-inspector.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import {kimiReplacement} from '../src/role-diagnostics.ts';
 import {roleCommands} from '../src/roles.ts';
+import {routingCommands} from '../src/subagent-routing.ts';
+import {inspectionActions} from '../src/preflight.ts';
+import {createExtensionModelQuery} from '@oh-my-pi/pi-coding-agent/extensibility/extensions/model-api';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1',OMNIROUTE_REQUIRE_TOOLS:'false'});
 const structuredOptions=compareVersions(VERSION,'19.7.0')>=0;
@@ -67,6 +70,41 @@ test('validates missing API selectors, literal suffix IDs and unsupported modifi
  assert.match(JSON.stringify(reports[0].rows.find(row=>row.cells[0]==='smol')),/speed/i);
  assert.match(JSON.stringify(reports[0].rows.find(row=>row.cells[0]==='task')),/effort.*unsupported/i);
  assert.equal(settings.getModelRole('advisor'),'omniroute/moonshot/k2-test');
+});
+
+test('native role inspection follows the host fallback and never exposes unverified routes without a configured pool',async()=>{
+ const settings=Settings.isolated({modelRoles:{task:`omniroute/missing-never,omniroute/${better}`,advisor:'@task',
+  slow:'other/kimi/not-in-gateway',vision:`omniroute/${base}`,plan:`omniroute/${literal}`}});
+ const reports:OperationReport[]=[],notices:string[]=[];
+ const available=[...models];
+ const registry={mirrorInputs:()=>({settings}),getAvailable:()=>available,getProviderModels:(provider:string)=>available.filter(m=>m.provider===provider)};
+ const ctx={cwd:settings.getCwd(),mode:'print',hasUI:false,modelRegistry:registry,
+  models:createExtensionModelQuery(registry as never,settings,()=>models[0])} as unknown as ExtensionCommandContext;
+ const op={ctx,profileDir:settings.getAgentDir(),config,catalog,current:()=>true,catalogCurrent:()=>true,hasSecret:()=>false,safe:String,
+  notify:(message:string)=>notices.push(message),report:async(report:OperationReport)=>{reports.push(report);}} as unknown as Operation;
+ const tool=inspectionActions.find(action=>action.name==='omniroute_route')!;
+ await withActiveSettings(settings,async()=>{
+  await routingCommands[0].run(op,'@advisor');
+  await tool.run(op,{role:'task'});
+  await tool.run(op,{role:'plan'});
+  assert.deepEqual(reports.map(r=>r.rows[0].cells[0]),[`omniroute/${better}`,`omniroute/${better}`,`omniroute/${literal}`]);
+  assert.match(JSON.stringify(reports[0]),/native|OMP resolves/i);
+  assert.doesNotMatch(JSON.stringify(reports),/missing-never|not-in-gateway/);
+  for(const role of ['slow','vision','not-known','constructor']){
+   await routingCommands[0].run(op,role);
+   assert.equal(reports.length,3,role);
+  }
+  // OMP can memoize a resolved model against the same available-model array.
+  // The current registered target still has to match at the time of reporting.
+  available[1]={...available[1],contextWindow:null};
+  await tool.run(op,{role:'task'});
+  assert.equal(reports[3].rows[0].cells[1],'unknown');
+  available[1]={...available[1],requestModelId:'hidden-route'};
+  await tool.run(op,{role:'task'});
+  assert.equal(reports.length,4);
+  assert.doesNotMatch(JSON.stringify(notices),/hidden-route|not-in-gateway|missing-never/);
+  assert.equal(settings.getModelRole('advisor'),'@task');
+ });
 });
 
 test('compares only exact eligible models and uses effective context and honest price evidence',async()=>{

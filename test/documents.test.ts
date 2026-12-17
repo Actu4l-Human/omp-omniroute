@@ -5,8 +5,8 @@ import {documentActions,documentCommands} from '../src/documents.ts';
 import {asRecord,requestOperation,type OperationOptions} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
-const ocr=documentCommands.find(({name})=>name==='omniroute-ocr')!.run;
-const upscale=documentCommands.find(({name})=>name==='omniroute-upscale')!.run;
+const ocr=documentCommands.find(({name})=>name==='media ocr')!.run;
+const upscale=documentCommands.find(({name})=>name==='media upscale')!.run;
 const pngMagic=Buffer.from('89504e470d0a1a0a','hex');
 function pngChunk(name:string,data=Buffer.alloc(0)){
   const buf=Buffer.alloc(data.length+12);

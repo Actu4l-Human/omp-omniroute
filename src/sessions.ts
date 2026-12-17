@@ -16,8 +16,10 @@ export interface AgentSessionRequest {
   tokens?:SessionTokens; latencyMs?:number; ttftMs?:number;
 }
 export interface AgentSessionDetail {session:AgentSessionSummary; recentRequests:AgentSessionRequest[];}
+export type SessionRead={offset:number;limit:number}|{id:string};
 const count=(v:unknown)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0?v:undefined;
 const sessionIdPattern=/^[\w.:-]{1,256}$/;
+const sessionTagPattern=/^omp-[a-f0-9]{32}$/;
 const invalidShape=()=>new Error('OmniRoute sessions response has an invalid shape');
 type Secrets=readonly (string|undefined)[];
 type ProjectUse='display'|'filter';
@@ -105,14 +107,54 @@ export async function fetchSessions(config:Config,key:string|undefined,fetchImpl
   }
   return mapSessions(await sessionPayload(config,key,fetchImpl,signal,'',query,budget),filters,secrets,projectUse);
 }
-export async function fetchSessionDetail(config:Config,key:string|undefined,id:string,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string):Promise<AgentSessionDetail> {
+export async function fetchSessionDetail(config:Config,key:string|undefined,id:string,fetchImpl:typeof fetch=fetch,
+  signal?:AbortSignal,envKey?:string,clientTag?:string):Promise<AgentSessionDetail> {
   const secrets=[key,envKey];
   if(!sessionIdPattern.test(id)||containsCredential(id,secrets))throw new Error('Invalid session id');
   const root=sessionEnvelope(await sessionPayload(config,key,fetchImpl,signal,'/'+encodeURIComponent(id)));
-  if(!root || asRecord(root.session)?.id!==id || (root.recentRequests!==undefined&&!Array.isArray(root.recentRequests)))
+  const raw=asRecord(root?.session);
+  if(!root || raw?.id!==id || (root.recentRequests!==undefined&&!Array.isArray(root.recentRequests)))
     throw new Error('OmniRoute session detail response has an invalid shape');
-  const mapped=mapSessions({sessions:[root.session]},undefined,secrets);
+  // The detail endpoint is key-scoped, not client-tag-scoped. Verify Current locally.
+  if(clientTag!==undefined&&raw.clientSessionId!==clientTag)
+    throw new Error('OmniRoute session detail does not match the requested filters');
+  const mapped=mapSessions({sessions:[raw]},undefined,secrets);
   return {session:mapped.sessions[0],recentRequests:mapRecentRequests(root.recentRequests,secrets)};
+}
+
+/** Advance only from a complete, nonempty page whose rows and metadata agree. */
+export function sessionPage(report:AgentSessionsReport,step:-1|1):{offset:number;limit:number}|undefined {
+  const {sessions,incomplete}=report;
+  const offset=count(report.offset),limit=count(report.limit),total=count(report.total);
+  if(incomplete||!sessions.length||offset===undefined||limit===undefined||limit<1||limit>100||total===undefined||offset>=total)return;
+  const end=offset+limit,next=offset+step*limit;
+  if(!Number.isSafeInteger(end)||sessions.length!==Math.min(limit,total-offset)
+    ||next<0||next>=total||!Number.isSafeInteger(next+limit))return;
+  const ids=new Set<string>();
+  for(const row of sessions){
+    if(ids.has(row.id))return;
+    ids.add(row.id);
+  }
+  return {offset:next,limit};
+}
+
+/** One explicitly requested page or detail; never retry or broaden a failed scope. */
+export async function browseSessions(config:Config,key:string,read:SessionRead,fetchImpl:typeof fetch,signal:AbortSignal,envKey?:string,clientTag?:string):Promise<AgentSessionsReport|AgentSessionDetail> {
+  const secrets=[key,envKey];
+  if(clientTag!==undefined&&(!sessionTagPattern.test(clientTag)||containsCredential(clientTag,secrets)))
+    throw new Error('Invalid OmniRoute session filter');
+  if('id' in read)return fetchSessionDetail(config,key,read.id,fetchImpl,signal,envKey,clientTag);
+  const {offset,limit}=read;
+  if(count(offset)===undefined||count(limit)===undefined||limit<1||limit>100||!Number.isSafeInteger(offset+limit))
+    throw new Error('Invalid OmniRoute session page');
+  const query=new URLSearchParams({limit:String(limit),sort:'lastSeen',order:'desc',offset:String(offset)});
+  if(clientTag!==undefined)query.set('clientSessionId',clientTag);
+  const report=await fetchSessions(config,key,fetchImpl,signal,query.toString(),undefined,envKey);
+  if(clientTag!==undefined&&report.incomplete)
+    throw new Error('OmniRoute session results could not be verified against the requested filters');
+  if(report.offset!==offset||report.limit!==limit)
+    throw new Error('OmniRoute session response does not match the requested page');
+  return report;
 }
 /** Bounded projection of the gateway's recent-request rows; connection IDs and request bodies stay private. */
 function mapRecentRequests(rows:unknown,secrets:Secrets):AgentSessionRequest[] {

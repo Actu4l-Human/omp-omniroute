@@ -66,6 +66,8 @@ const imageBudgetModel='fixture/vision-chat',retryModel='fixture/primary',soloMo
 const data=[
   {id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
   {id:'fixture-tts',type:'audio',subtype:'speech'},{id:'fixture-stt',type:'audio',subtype:'transcription'},{id:'fixture-rerank',type:'rerank'},
+  {id:'endpoint-embedding',supported_endpoints:['embeddings']},{id:'endpoint-rerank',supported_endpoints:['rerank']},
+  {id:'endpoint-tts',supported_endpoints:['audio-speech']},{id:'endpoint-stt',supported_endpoints:['audio-transcriptions']},
   {id:'ollama-local/phonon',owned_by:'ollama-local',type:'audio',subtype:'speech'},
   {id:'gtts/default',owned_by:'gtts',type:'audio',subtype:'speech'},
   {id:qwenSpeech,owned_by:'qwen-cloud-token-plan',type:'audio',subtype:'speech'},
@@ -374,7 +376,7 @@ for(const [id,prompt,expected] of [
     expect(cost.total).toBeCloseTo(expected,10);
   });
 }
-for(const id of ['fixture-embedding','type-embedding','api-embedding']){
+for(const id of ['fixture-embedding','type-embedding','api-embedding','endpoint-embedding']){
   test(`${id} invokes the native embedding transport and returns indexed vectors and usage`,async()=>{
     const target=model(id);
     const result=await embed(target,{input:'test text',encodingFormat:'float'},options(target));
@@ -505,7 +507,7 @@ test('an image credential resolver failure cannot expose provider details',async
   }),error=>/image/i.test(String(error)) && !/private resolver/.test(String(error)));
 });
 
-for(const id of ['fixture-tts','type-tts','api-tts']){
+for(const id of ['fixture-tts','type-tts','api-tts','endpoint-tts']){
   test(`${id} posts JSON to /audio/speech and returns the audio bytes`,async()=>{
     const target=model(id);
     const result=await synthesizeSpeech(target,{text:'hello',format:'mp3'},options(target));
@@ -577,7 +579,7 @@ test('same-ID speech and transcription twins are individually selectable and kee
     {path:'/v1/audio/transcriptions',model:audioTwin},
   ]);
 },10000);
-for(const id of ['fixture-stt','type-stt','api-stt']){
+for(const id of ['fixture-stt','type-stt','api-stt','endpoint-stt']){
   test(`${id} posts multipart to /audio/transcriptions and returns text`,async()=>{
     const target=model(id);
     const result=await transcribeAudio(target,{audio:new Uint8Array([1,2,3]),mimeType:'audio/wav',fileName:'a.wav',responseFormat:'json'},options(target));
@@ -585,7 +587,7 @@ for(const id of ['fixture-stt','type-stt','api-stt']){
     expect(result.text).toBe('hello');
   });
 }
-for(const id of ['fixture-rerank','type-rerank','api-rerank']){
+for(const id of ['fixture-rerank','type-rerank','api-rerank','endpoint-rerank']){
   test(`${id} posts Cohere-shaped JSON to /rerank and normalizes results`,async()=>{
     const target=model(id);
     const result=await rerank(target,{query:'q',documents:['a','b'],topN:1},options(target));
@@ -608,7 +610,7 @@ for(const change of ['disabled','replaced'])test(`a provider ${change} during th
   };
   try{
     const notices:string[]=[];
-    await commands.get('omniroute-video')!.handler('queue fixture/video a square',{
+    await commands.get('omniroute')!.handler('media video queue fixture/video a square',{
       modelRegistry:registry,cwd:root,hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},
       ui:{confirm:async()=>{approved=true;return true;},notify:(message:string)=>notices.push(message)},
     });
@@ -671,7 +673,7 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
     ui:{notify:(message:string,type:string)=>notices.push({message,type}),setStatus:(_id:string,status:string)=>statuses.push(status)}};
   const command=async(name:string)=>{
     notices.length=0;
-    await commands.get(name)!.handler('',ctx);
+    await commands.get('omniroute')!.handler(name,ctx);
     return notices.at(-1)!;
   };
   const refresh=registry.refreshDiscoverableProviders,state=registry.getProviderDiscoveryState;
@@ -698,7 +700,7 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
     for(const failure of ['shadowed','stale','thrown']){
       mode=failure;
       const before=catalogGets;
-      const notice=await command('omniroute-refresh');
+      const notice=await command('status refresh');
       expect(notice.type).toBe('warning');
       expect(notice.message).toMatch(/omniroute-speech/);
       expect(notice.message).toMatch(/Connectivity: reachable.*Catalog freshness: unconfirmed/s);
@@ -707,11 +709,11 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
       expect(model(audioTwin).kind).toBe('stt');
       expect(model(audioTwin,speech).kind).toBe('tts');
       expect((await synthesizeSpeech(cached,{text:'hello',format:'mp3'},options(cached))).audio).toEqual(mp3Audio);
-      expect((await command('omniroute-status')).message).toContain(speech);
+      expect((await command('status')).message).toContain(speech);
       expect(catalogGets-before).toBe(1);
     }
     mode='ok';
-    expect((await command('omniroute-refresh')).type).toBe('info');
+    expect((await command('status refresh')).type).toBe('info');
     expect(statuses.at(-1)).not.toMatch(/speech catalog unconfirmed/);
 
     // F5 must publish the changed primary even if the new projection cannot land.
@@ -723,7 +725,7 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
       expect(model(changingAudio).kind).toBe(twins?'stt':'tts');
       expect(model(audioTwin,speech).kind).toBe('tts');
       expect(registry.find(speech,changingAudio)?.kind).toBe(twins?undefined:'tts');
-      const notice=await command('omniroute-status');
+      const notice=await command('status');
       expect(notice.type).toBe('warning');
       expect(notice.message).toMatch(/speech catalog unconfirmed/i);
       expect(notice.message).not.toMatch(/private companion|refresh failed|catalog freshness: stale/i);
@@ -732,24 +734,24 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
       mode='ok';
       await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
       expect(registry.find(speech,changingAudio)?.kind).toBe(twins?'tts':undefined);
-      expect((await command('omniroute-status')).type).toBe('info');
+      expect((await command('status')).type).toBe('info');
       expect(catalogGets-before).toBe(2);
     }
 
     // A newer picker generation must not inherit a delayed failure.
     mode='late';
-    const pending=command('omniroute-refresh');
+    const pending=command('status refresh');
     await entered.promise;
     mode='ok';
     await registry.refreshProvider('omniroute','online',{refreshCommandCredentials:true});
     release.resolve();await pending;
-    expect((await command('omniroute-status')).message).not.toContain(speech);
+    expect((await command('status')).message).not.toContain(speech);
 
     mode='stale';
-    expect((await command('omniroute-refresh')).type).toBe('warning');
+    expect((await command('status refresh')).type).toBe('warning');
     const before=projections;
     cfgDisabledProviders.set(settings,[speech]);
-    expect((await command('omniroute-refresh')).message).not.toContain(speech);
+    expect((await command('status refresh')).message).not.toContain(speech);
     expect(projections).toBe(before);
   }finally{
     release.resolve();

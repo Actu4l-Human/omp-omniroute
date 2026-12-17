@@ -13,6 +13,7 @@ import {asRecord} from './gateway.ts';
 import type {ModelOverrides} from './overrides.ts';
 import {containsCredential} from './redaction.ts';
 import type {Registration} from './registration.ts';
+import {preservesWireId} from './model-diagnostics.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
 const providers=[PROVIDER,speechProvider,`${PROVIDER}-systemone`,`${PROVIDER}-decisions`];
@@ -26,7 +27,7 @@ type Effort=(typeof efforts)[number];
 type Secrets=readonly (string|undefined)[];
 type RoleIssue='retired-claude-web'|'cached-not-listed'|'not-in-catalog'|'catalog-absence-unconfirmed'|
  'discovery-rejected'|'incompatible-kind'|'vision-unsupported'|'tools-unsupported'|'effort-unsupported'|
- 'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp';
+ 'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp'|'wire-id-overridden';
 interface RoleTarget {provider:string;id:string;kind?:Kind}
 interface RoleSelector extends RoleTarget {effort?:Effort;speed?:Speed;suggestedId?:string;issues:RoleIssue[];rejections?:CatalogSkipReason[]}
 interface RoleAssignment {
@@ -43,7 +44,7 @@ export interface RoleDiagnostics {
 export interface RoleContext {ctx:ExtensionContext;provider?:Registration}
 interface RoleView {
  catalog:Catalog;catalogCurrent:boolean;hasSecret:(value:string)=>boolean;
- host:RoleSettings;
+ host:RoleSettings;onlyRole?:string;
 }
 
 /** Only the consolidated API prefix changed. Don't guess or suggest a route that is not listed. */
@@ -61,7 +62,7 @@ export function retiredClaudeWebId(id:string):boolean {
 }
 
 export function displayModelId(value:unknown,secrets:Secrets):value is string {
- return isModelId(value) && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value) &&
+ return isModelId(value) &&
   !/(?:^|\/)(?:\.{1,2}|~)?\/|\\|:\/\//.test(value) && !/(?:^|\/)[a-z]:\//i.test(value) &&
   !/\b(?:Bearer\s+\S|(?:sk-|oma_live_|olx_)[\w-]{8,})/i.test(value) && !containsCredential(value,secrets);
 }
@@ -237,13 +238,15 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  const ids=new Set<string>();
  if(active?.provider===PROVIDER || active?.provider===speechProvider)ids.add(active.id);
  const builtInRoles:readonly string[]=settings?modules?.[2]?.MODEL_ROLE_IDS??[]:[];
- const roles=new Set(Object.keys(effective));
- for(const role of Object.keys(edited??{}))roles.add(role);
- if(view && settings){
-  for(const role of Object.keys(savedRoles??{}))roles.add(role);
-  for(const role of modules?.[2]?.getKnownRoleIds?.(settings)??[])roles.add(role);
+ const roles=new Set(view?.onlyRole?[view.onlyRole]:Object.keys(effective));
+ if(!view?.onlyRole){
+  for(const role of Object.keys(edited??{}))roles.add(role);
+  if(view && settings){
+   for(const role of Object.keys(savedRoles??{}))roles.add(role);
+   for(const role of modules?.[2]?.getKnownRoleIds?.(settings)??[])roles.add(role);
+  }
+  for(const role of builtInRoles)roles.add(role);
  }
- for(const role of builtInRoles)roles.add(role);
  let available:Model[]|undefined;
  let omitted=0,examined=0;
  for(const role of roles){
@@ -332,6 +335,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    const localRow=!live && localCatalogKind?local?.models.find(candidate=>candidate.id===id && candidate.kind===localCatalogKind):undefined;
    const row=registered??mapped??localRow;
    const issues:RoleIssue[]=[];
+   if((primary || companion) && registered && !preservesWireId(registered))issues.push('wire-id-overridden');
    if((primary || companion) && retiredClaudeWebId(id))issues.push('retired-claude-web');
    const rejections=primary||companion?(liveProjection?.rejections.get(id)??(!live?local?.rejections.get(id):undefined)):undefined;
    if(rejections?.length && !mappedKind && (!registered || live?.ids.has(id)))issues.push('discovery-rejected');

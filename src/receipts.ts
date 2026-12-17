@@ -5,12 +5,13 @@ import {validDocument} from './document-formats.ts';
 import {readOperationFile} from './operation-files.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {displayModelId} from './role-diagnostics.ts';
-import type {RequestRecord} from './telemetry.ts';
+import type {GatewayHints,RequestRecord} from './telemetry.ts';
 import {privateVideoText} from './video-input.ts';
 
 const operations={chat:'Chat',image:'Image',video:'Video',speech:'Speech',transcription:'Transcription',ocr:'OCR',
   upscale:'Upscale',translation:'Translation',music:'Music',sound:'Sound',search:'Search',job:'Job',batch:'Batch',
-  embedding:'Embedding',rerank:'Rerank',moderation:'Moderation',benchmark:'Benchmark',compaction:'Compaction',operation:'Operation'} as const;
+  embedding:'Embedding',rerank:'Rerank',moderation:'Moderation',benchmark:'Benchmark',compaction:'Compaction',
+  webFetch:'Web fetch',siteMap:'Site map',classification:'Classification',tokenCount:'Token count',operation:'Operation'} as const;
 const outcomes={completed:'Completed',failed:'Failed',cancelled:'Cancelled',pending:'Pending',received:'Reply received'} as const;
 const transports={
   'openai-completions':'Chat Completions','openai-responses':'OpenAI Responses','anthropic-messages':'Anthropic Messages',
@@ -38,6 +39,8 @@ export interface ReceiptInput {
   operation:keyof typeof operations;
   outcome?:keyof typeof outcomes;
   reportedUsd?:number;
+  incrementalHit?:true;
+  hints?:GatewayHints;
   route?:{
     transport?:keyof typeof transports;
     requestedModel?:string;
@@ -88,6 +91,14 @@ function projection(input:ReceiptInput,isPrivate:ReceiptScope['isPrivate']):Reco
   if(!Object.hasOwn(outcomes,outcome))return;
   const details:string[]=[];
   const cost=nonnegative(input.reportedUsd);
+  const hint=nonnegative(input.hints?.gatewayCostHeaderUsd),tokens=input.hints?.gatewayTokenHeaders;
+  if(input.incrementalHit)details.push('Semantic cache hit: zero incremental cost. Replayed usage is not a new charge.');
+  else if(hint!==undefined && hint!==cost)details.push(`Gateway cost hint: $${Number(hint.toPrecision(10))} · ${hint===0?'zero can mean unpriced':'not a confirmed charge'}.`);
+  if(tokens){
+    for(const [name,value] of [['input',tokens.input],['output',tokens.output]] as const){
+      if(value!==undefined && Number.isSafeInteger(value) && value>=0)details.push(`Gateway ${name} hint: ${value} tokens.`);
+    }
+  }
   const artifact=input.artifact?.[attested]===true && !isPrivate(input.artifact.name)?input.artifact:undefined;
   const route=input.route;
   if(route){
@@ -102,7 +113,8 @@ function projection(input:ReceiptInput,isPrivate:ReceiptScope['isPrivate']):Reco
     if(route.ompFallback===true)details.push('OMP fallback: observed (separate from gateway retries)');
   }
   if(artifact)details.push(`Local artifact: ${artifact.mime} · ${artifact.size} bytes`);
-  return {cells:[operations[input.operation],outcomes[outcome],cost===undefined?'Unknown':`Reported $${Number(cost.toPrecision(10))}`],details,artifact};
+  const amount=input.incrementalHit?'Cache hit · $0':cost===undefined?'Unknown':`Reported $${Number(cost.toPrecision(10))}`;
+  return {cells:[operations[input.operation],outcomes[outcome],amount],details,artifact};
 }
 
 const textControl=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
@@ -227,14 +239,16 @@ export function createReceipts(pi:Pick<ExtensionAPI,'on'>) {
     if(row.outcome==='aborted')return;
     recordScoped(scope,{operation:'chat',outcome:row.outcome==='error'?'failed':'completed',
       reportedUsd:row.reportedCostSource==='cache-hit'?undefined:row.reportedUsd??(row.cost.source==='reported'?row.cost.usd:undefined),
+      incrementalHit:row.reportedCostSource==='cache-hit' && row.cacheHit && row.reportedUsd===0?true:undefined,
+      hints:{gatewayCostHeaderUsd:row.gatewayCostHeaderUsd,gatewayTokenHeaders:row.gatewayTokenHeaders},
       route:{requestedModel:row.requestedModel,servedModel:row.servedModel??row.responseModel,gatewayFallbacks:row.fallbackAttempts,
         accountFallbacks:row.accountFallbacks,sameAccountRetries:row.sameAccountRetries,ompFallback},
     });
   }
 
-  const command:OperationCommand={name:'omniroute-receipts',description:'Review local operation receipts and preview verified artifacts',
+  const command:OperationCommand={name:'requests receipts',description:'Review local operation receipts and preview verified artifacts',
     async run(op:ScopedOperation,args){
-      if(args.trim()){op.notify('Usage: /omniroute-receipts','warning');return;}
+      if(args.trim()){op.notify('Usage: /omniroute requests receipts','warning');return;}
       const {ctx,receiptLifetime:lifetime,activityScope:authority}=op;
       if(op.fromTool || op.background || !op.current() || op.signal.aborted || lifetime?.aborted)return;
       const revision=ctx.modelRegistry?.authStorage?.credentials?.generation;

@@ -5,7 +5,7 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {button,node,text} from './dashboard-ui.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {inspectedHostModel,manualCompaction,modelDiagnostics,type ModelTierInspection} from './model-diagnostics.ts';
+import {inspectedHostModel,manualCompaction,modelDiagnostics,preservesWireId,type ModelTierInspection} from './model-diagnostics.ts';
 import {modelFilters,modelProviders,reasoningEvidence,visionEvidence,type ModelChoice} from './model-inspector.ts';
 import {gatewayTierRoute,modelSwitchCapabilities,sameModel,switchAdvancedOnBranch,type BrowserEffort,type BrowserTier,type ModelControlHost} from './model-switch.ts';
 import {redactText} from './telemetry.ts';
@@ -32,6 +32,7 @@ const maxQuery=512;
 const stale='Catalog or session changed. Close and reopen.';
 const kinds={chat:'Chat',embedding:'Embedding',image:'Image',tts:'Speech',stt:'Transcription',rerank:'Rerank'};
 const flags=['yes','no','unknown'];
+const searchHint='Name, ID · e.g. structured:yes';
 const nonRepeatingKeys={enter:true,s:true,c:true,f:true,b:true,g:true,v:true,h:true,p:true,e:true,t:true,escape:true};
 const tierNames:Record<ServiceTier|BrowserTier,string>={auto:'Auto',default:'Default',flex:'Flex',scale:'Scale',
   priority:'Priority',ultrafast:'Ultrafast',clear:'Clear override'};
@@ -59,7 +60,7 @@ function healthLabel(value:unknown,id:string):string {
   return `Gateway reports ${label}${timing}`;
 }
 
-function exactModel(choice:ModelChoice,models:Model[],current:BrowserOptions['current']):Model|undefined {
+function exactModel(choice:ModelChoice,models:Model[],current:BrowserOptions['current'],inspectOnly=false):Model|undefined {
   if(choice.speech || choice.details?.kind!=='chat' || !choice.model)return;
   // Never resolve a display string, role alias, or tier suffix through fuzzy matching.
   let found:Model|undefined;
@@ -68,13 +69,14 @@ function exactModel(choice:ModelChoice,models:Model[],current:BrowserOptions['cu
     if(found)return;
     found=model;
   }
-  if(found && found.api===choice.model.api && (found.kind??'chat')==='chat' && current(found))return found;
+  if(found && found.api===choice.model.api && (found.kind??'chat')==='chat' && current(found) && (inspectOnly || preservesWireId(found)))return found;
 }
 
 function fastLabel(choice:ModelChoice,model:Model|undefined):string {
   if(choice.details?.kind!=='chat')return 'Not applicable';
   if(/^(?:claude\/)?(?:gh|github|ghe-copilot)\//.test(choice.id))return 'Unavailable · gateway adapter strips the tier';
   if(!model)return 'Unconfirmed · no current selectable mapping';
+  if(!preservesWireId(model))return 'Unconfirmed · OMP can change the wire ID';
   if(!serviceTierFamily(model) || !realizesPriorityServiceTier('priority',model))return 'Unavailable on this OMP mapping';
   return gatewayTierRoute(choice,model)?'Eligible to request Priority · serving not confirmed':'Unavailable · gateway tier support is unverified';
 }
@@ -82,7 +84,7 @@ function fastLabel(choice:ModelChoice,model:Model|undefined):string {
 function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog['rejections']):Fact[] {
   const {details,model,id,change}=choice;
   if(!details || !model)return [['Status','Rejected'],['Reason',rejections.get(id)?.join(', ')??'Not mapped']];
-  const {cost,limits,tools,pricingStatus}=details;
+  const {cost,limits,tools,structuredOutput,pricingStatus}=details;
   const rate=pricingStatus==='estimated'?`Estimated $${cost.input} in / $${cost.output} out per 1M tokens`:
     details.creditMetered?'Unknown token price · credit-metered':pricingStatus==='variable'?'Variable · depends on routed model':'Unknown';
   const vision=model.input.includes('image'),visionSource=visionEvidence(details);
@@ -92,6 +94,7 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
   if(details.kind==='chat'){
     const evidence=reasoningEvidence(id,details,model);
     rows.push(['Tools',tools===null?'Unknown':`${tools?'Yes':'No'} (${details.appliedOverrides?.capabilities?.tool_calling===undefined?'reported':'override'})`],
+      ['Structured output',structuredOutput===undefined?'Unknown':structuredOutput?'Reported yes · route unverified':'Reported no'],
       ['Vision',`${vision?'Image input':'Text only'} (${visionSource==='override'?'override':visionSource==='reported'?'mapped from catalog':'vision not reported'})`],
       ['Reasoning',`${model.reasoning?'Mapped on':'Not mapped on'} · ${evidence.advertised===null?'not reported':evidence.advertised?'reported yes':'reported no'}`],
       ['Efforts',evidence.fixedEffort?`Fixed ${evidence.fixedEffort}`:evidence.alwaysReasons?'Always reasons':evidence.selectableEfforts.join(', ')||'No selectable efforts'],
@@ -105,6 +108,7 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
     if(model.contextPromotionTarget)rows.push(['Promote to',safe(model.contextPromotionTarget)]);
     if(model.compactionModel)rows.push(['Compact with',safe(model.compactionModel)]);
     const diagnostics=modelDiagnostics(registered);
+    if(diagnostics.wireIdOverridden)rows.push(['Wire ID','OMP can change this ID · not selectable here']);
     const manual=manualCompaction(details);
     if(manual)rows.push(['Manual compaction',manual]);
     if(diagnostics.tokenizer)rows.push(['Tokenizer',diagnostics.tokenizer]);
@@ -130,6 +134,7 @@ function filterFields(choices:ModelChoice[]) {
     {key:'provider',label:'Provider',values:['',...modelProviders(choices)]},
     {key:'kind',label:'Kind',values:['',...Object.keys(kinds)]},
     {key:'tools',label:'Tools',values:['',...flags]},
+    {key:'structured',label:'Structured output',values:['',...flags]},
     {key:'vision',label:'Vision',values:['',...flags]},
     {key:'reasoning',label:'Reasoning',values:['',...flags,'fixed','always','none','minimal','low','medium','high','xhigh','max']},
     {key:'context',label:'Context',values:['','unknown','32k','64k','128k','256k','1m']},
@@ -466,7 +471,7 @@ export function modelBrowser(options:BrowserOptions) {
     const columns=indices.map(index=>{
       const row=choices[index];
       const selected=inspectedHostModel(active,row.id,row.speech,row.model?.api);
-      return facts(row,selected && current(selected)?selected:exactModel(row,models,current),options.rejections);
+      return facts(row,selected && current(selected)?selected:exactModel(row,models,current,true),options.rejections);
     });
     const labels=[...new Set(columns.flatMap(items=>items.map(([label])=>label)))];
     const comparable=columns.length>1;
@@ -483,7 +488,7 @@ export function modelBrowser(options:BrowserOptions) {
       }
       if(narrow)return [text(label,'strong'),...values.map((value,i)=>node('text',{
         key:`${label}-${i}`,title:value,spans:[{t:`${i?'B':'A'} · ${value}`,s:'muted'}],wrap:'word',lines:2}))];
-      return [node('row',{key:label,gap:'sm',children:[node('col',{basis:15,children:text(label,'strong')}),
+      return [node('row',{key:label,gap:'sm',children:[node('col',{basis:18,children:text(label,'strong')}),
         ...values.map((value,i)=>node('col',{key:String(i),grow:1,basis:0,children:text(value)}))]})];
     });
     return [comparable && text('Comparison · pinned models','strong'),
@@ -507,13 +512,13 @@ export function modelBrowser(options:BrowserOptions) {
   function listView(limit:number,narrow:boolean):JSXNode {
     const start=Math.floor(listIndex/limit)*limit,total=shown.length;
     const active=values.filter(Boolean).length;
-    return [editing?node('input',{key:'query',text:query,cursor,prompt:'Search: ',placeholder:'Name, ID or filter terms',sendable:false,
+    return [editing?node('input',{key:'query',text:query,cursor,prompt:'Search: ',placeholder:searchHint,sendable:false,
       // Search keys are handled by the overlay so closing the input never orphans focus.
       aria:'Search models',onFocus:()=>{},onEdit:inputEdit}):
-      node('row',{gap:'sm',children:[button('search','/ Search'),text(query?safe(query):'Name, ID or filter terms','muted',1)]}),
+      node('row',{gap:'sm',children:[button('search','/ Search'),text(query?safe(query):searchHint,'muted',1)]}),
       node('row',{gap:'sm',children:[text(`${onlyFavourites?'Favourites':active?`Models · ${active} filters`:'Models'}`,'strong',1),
         text(total?`${start+1}–${Math.min(total,start+limit)} of ${total}`:'0 results')]}),
-      !total && text(!choices.length?'No models yet. Use /omniroute-refresh.':onlyFavourites?'No favourites match. B shows all models.':'No matches. Change the search or filters.'),
+      !total && text(!choices.length?'No models yet. Use /omniroute status refresh.':onlyFavourites?'No favourites match. B shows all models.':'No matches. Change the search or filters.'),
       total>0 && node('list',{key:'results',aria:'Model results',selected:String(shown[listIndex]),
         onSelect:id=>action('row',id),onActivate:id=>action('row',id),children:shown.slice(start,start+limit).map(at=>{
           const row=choices[at],selector=safe(row.selector);

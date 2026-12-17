@@ -1,16 +1,20 @@
 import {PROVIDER,type ModelMetadata} from './catalog.ts';
+import {modelTokenizers} from './model-metadata.ts';
 import {cacheLifetime} from './context-metrics.ts';
 import {explorerCommands} from './explorer.ts';
 import {GatewayError} from './gateway.ts';
-import type {NativeAction} from './native-api.ts';
+import {nativeTextLimit,type NativeAction} from './native-api.ts';
 import type {Operation,OperationReport} from './operations.ts';
 import {inspectRole} from './subagent-routing.ts';
 
 const categories={systemPrompt:'System prompt',systemContext:'System context',systemTools:'Tool schemas',instructionFiles:'Instructions',skills:'Skills',messages:'Messages'};
 const count=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 const amount=(n:number)=>Number.isFinite(n)?`$${Number(n.toPrecision(8))}`:'not available';
+export function isPreflightModelId(id:string){
+  return /^[a-z0-9][a-z0-9_.:@/+()-]{0,299}$/i.test(id) && !/(?:^|\/)\.\.?\/|:\/|\/\/|^(?:users|home|tmp|var)\//i.test(id);
+}
 function modelId(op:Operation,id:string){
-  return /^[a-z0-9][a-z0-9_.:@/+()-]{0,299}$/i.test(id) && !/(?:^|\/)\.\.?\/|:\/|\/\/|^(?:users|home|tmp|var)\//i.test(id) && op.safe(id,300)===id && !op.hasSecret(id);
+  return isPreflightModelId(id) && op.safe(id,300)===id && !op.hasSecret(id);
 }
 
 function rates({pricingStatus,creditMetered,cost}:ModelMetadata,inputTokens:number){
@@ -20,15 +24,35 @@ function rates({pricingStatus,creditMetered,cost}:ModelMetadata,inputTokens:numb
   return cost;
 }
 
+export function preflightTarget(op:Operation,model?:string){
+  if(!op.catalogCurrent())throw new GatewayError('Refresh the live catalog before estimating costs.','config');
+  const {ctx,catalog}=op,selected=ctx.models?.current?.()??ctx.model;
+  const id=model?.trim() || (selected?.provider===PROVIDER?selected.id:undefined);
+  const exact=id?.startsWith(`${PROVIDER}/`) && !catalog.metadata.has(id) && !catalog.rejections.has(id)?id.slice(PROVIDER.length+1):id;
+  const meta=exact && catalog.metadata.get(exact);
+  if(!exact || !modelId(op,exact) || !meta || meta.kind!=='chat')throw new GatewayError('Choose an exact visible omniroute chat model ID for preflight.','config');
+  const current=selected?.provider===PROVIDER && selected.id===exact;
+  return {exact,meta,selected,current};
+}
+
+/** A one-shot counter keeps OMP's short-fragment cache out of subsequent requests. */
+export async function countLocalText(input:string,encoding:unknown){
+  const tokenizer=modelTokenizers.find(name=>name===encoding);
+  const unavailable=()=>new GatewayError('OMP’s local tokenizer is unavailable. Text was not sent.','config');
+  if(!process.versions.bun)throw unavailable();
+  try{
+    const {Tokenizer}=await import('@oh-my-pi/pi-agent-core');
+    const counter=new Tokenizer(tokenizer?{tokenizer}:undefined);
+    return {tokens:counter.countTokens(input,'strict'),tokenizer};
+  }catch{
+    // A missing/unsupported host encoder must never fall through to a network count.
+    throw unavailable();
+  }
+}
+
 /** All numbers here come from OMP and the current key's catalog, not a tokenizer POST. */
 export async function showPreflight(op:Operation,model?:string,outputTokens?:number):Promise<void>{
-  if(!op.catalogCurrent())throw new GatewayError('Refresh the live catalog before estimating costs.','config');
-  const {ctx,catalog}=op,selected=ctx.models?.current?.();
-  const id=model?.trim() || (selected?.provider===PROVIDER?selected.id:undefined);
-  const exact=id && !catalog.metadata.has(id) && id.startsWith(`${PROVIDER}/`)?id.slice(PROVIDER.length+1):id;
-  const meta=exact && catalog.metadata.get(exact);
-  if(!exact || !modelId(op,exact) || !meta || meta.kind!=='chat')throw new GatewayError('Choose an exact visible omniroute chat model ID for local preflight.','config');
-  const current=selected?.provider===PROVIDER && selected.id===exact;
+  const {ctx}=op,{exact,meta,selected,current}=preflightTarget(op,model);
   const usage=ctx.getContextUsage?.(),breakdown=await ctx.getContextBreakdown?.();
   if(!op.current() || !op.catalogCurrent())return;
   const sameModel=!breakdown?.model || breakdown.model.id===selected?.id && breakdown.model.provider===selected?.provider;
@@ -84,28 +108,52 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
 }
 
 export const inspectionActions:NativeAction[]=[{
-  name:'omniroute_models',label:'Model catalog',access:'local',description:'Search the active credential’s cached omniroute model IDs, input capabilities, limits and known prices. No inference.',
+  name:'omniroute_models',label:'Model catalog',access:'local',description:'Search public model IDs, OMP providers and capabilities in the current credential’s cached catalog. Continue with the returned offset and same filters. No inference.',
   fields:{query:{type:'string',description:'Case-insensitive ID substring',optional:true,max:128},
     kind:{type:'string',enum:['chat','embedding','image','tts','stt','rerank'],description:'Limit to one model kind',optional:true},
     limit:{type:'integer',min:1,max:25,optional:true,description:'Maximum rows (default 12)'},
-    capability:{type:'string',enum:['tools','reasoning','image','audio'],description:'Require a confirmed capability',optional:true}},
-  async run(op,{query,kind,limit,capability}){
-    const search=String(query??'').toLowerCase(),rows:OperationReport['rows']=[];
-    for(const model of op.catalog.models){
-      if(kind && model.kind!==kind || !model.id.toLowerCase().includes(search) || !modelId(op,model.id))continue;
-      const meta=model.kind==='tts' && op.catalog.speechTwins?.get(model.id) || op.catalog.metadata.get(model.id);
-      if(!meta || meta.kind!==model.kind)continue;
+    offset:{type:'integer',min:0,max:10000,optional:true,description:'Matching public rows to skip (default 0). Use the next offset from the previous page.'},
+    minContext:{type:'integer',min:1,optional:true,description:'Require at least this many mapped input tokens, excluding fallback-only windows.'},
+    minOutput:{type:'integer',min:1,optional:true,description:'Require at least this many mapped output tokens, excluding fallback-only output limits.'},
+    pricing:{type:'string',enum:['estimated','unknown','variable'],optional:true,description:'Filter by the evidence for token pricing. Estimated is not a final charge.'},
+    capability:{type:'string',enum:['tools','reasoning','image','audio','structured'],optional:true,
+      description:'Require a capability from the cached catalog. Structured means declared output support, not verified strict schemas, strict tools or route support.'}},
+  async run(op,{query,kind,limit,offset,minContext,minOutput,pricing,capability}){
+    const {catalog}=op,search=String(query??'').toLowerCase(),rows:OperationReport['rows']=[];
+    const start=Number(offset??0),size=Number(limit??12);
+    // Reserve room for the fixed title, headings and notes. Never cut a long
+    // ID mid-row or skip matches that did not fit the tool's response budget.
+    let skip=start,room=nativeTextLimit-512,more=false;
+    for(const model of catalog.models){
+      if(kind && model.kind!==kind || search && !model.id.toLowerCase().includes(search))continue;
+      const twin=model.kind==='tts'?catalog.speechTwins?.get(model.id):undefined;
+      const meta=twin??catalog.metadata.get(model.id);
+      if(!meta || meta.kind!==model.kind || pricing && meta.pricingStatus!==pricing)continue;
+      const limits=meta.limits;
+      const window=limits?.contextLength || limits?.maxInputTokens?limits.contextWindow:undefined;
+      const output=limits?.maxOutputTokens?limits.maxTokens:undefined;
+      if(typeof minContext==='number' && (!window || window<minContext) ||
+        typeof minOutput==='number' && (!output || output<minOutput))continue;
       const capabilities:string[]=[...model.input];
       if(meta.tools===true)capabilities.push('tools');
       if(model.reasoning)capabilities.push('reasoning');
-      if(capability && !capabilities.includes(String(capability)))continue;
-      const price=rates(meta,0),window=meta.limits;
-      rows.push({cells:[model.id,meta.kind,capabilities.join(', '),window?.contextLength||window?.maxInputTokens?String(window.contextWindow):'unknown',
-        price?`${price.input} / ${price.output}`:meta.pricingStatus]});
-      if(rows.length===Number(limit??12))break;
+      if(meta.kind==='chat' && meta.structuredOutput===true)capabilities.push('structured');
+      if(capability && !capabilities.includes(String(capability)) || !modelId(op,model.id))continue;
+      if(skip){skip--;continue;}
+      if(rows.length===size){more=true;break;}
+      const price=rates(meta,0);
+      const rate=price?`${price.input} / ${price.output}${meta.cost.longContext?' (tiered)':''}`:meta.creditMetered?'unknown (credits)':meta.pricingStatus;
+      const cells=[model.id,meta.kind,capabilities.join(', '),String(window??'unknown'),rate,String(output??'unknown'),twin?'omniroute-speech':PROVIDER];
+      for(const cell of cells)room-=cell.length+3;
+      if(room<0){more=true;break;}
+      rows.push({cells});
     }
-    await op.report({title:'omniroute · model catalog',headers:['Gateway ID','Kind','Inputs and capabilities','Window','USD/M input / output'],rows,
-      empty:'No matching public model IDs.',notes:['Discovery metadata, not a live availability guarantee. Use exact IDs.']});
+    const page=rows.length?` · ${start+1}–${start+rows.length}${more?` · Next offset: ${start+rows.length}`:''}`:'';
+    await op.report({title:`omniroute · model catalog${page}`,
+      headers:['Gateway ID','Kind','Inputs and capabilities','Input window','USD/M input / output','Output cap','OMP provider'],rows,
+      empty:start?'No more matching public model IDs.':'No matching public model IDs.',
+      notes:['Discovery metadata, not a live availability guarantee. OMP selector: <OMP provider>/<Gateway ID>. Use exact IDs.',
+        'Token prices are estimates. A refreshed catalog can change page order.']});
   },
 },{
   name:'omniroute_preflight',label:'Context preflight',access:'local',description:'Estimate active context, compaction headroom and the next request cost locally. Sends no prompt or network request.',
@@ -114,12 +162,12 @@ export const inspectionActions:NativeAction[]=[{
   run:(op,input)=>showPreflight(op,input.model as string|undefined,input.outputTokens as number|undefined),
 },{
   name:'omniroute_route',label:'Route candidates',access:'metadata',description:'Inspect a configured subagent role locally or retrieve currently eligible auto-channel candidates (one authenticated metadata read). Does not change routing.',
-  fields:{role:{type:'string',optional:true,max:64,description:'Configured OMP role (exclusive with channel)'},
+  fields:{role:{type:'string',optional:true,max:65,description:'Local OMP role such as task or @task. Shows the configured pool, otherwise its verified native omniroute chat preference. Exclusive with channel.'},
     channel:{type:'string',optional:true,max:133,description:'Exact visible auto or auto/<channel> gateway selector'}},
   async run(op,{role,channel}){
-    if(typeof role==='string' && !channel && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(role))return inspectRole(op,role);
+    if(typeof role==='string' && !channel)return inspectRole(op,role);
     if(typeof channel==='string' && !role && /^auto(?:\/[a-zA-Z0-9:_-]{1,128})?$/.test(channel))
-      return explorerCommands.find(command=>command.name==='omniroute-routing')!.run(op,channel);
+      return explorerCommands.find(command=>command.name==='route')!.run(op,channel);
     throw new GatewayError('Choose exactly one configured role or an auto channel.','config');
   },
 }];

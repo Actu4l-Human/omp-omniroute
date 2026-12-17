@@ -12,7 +12,8 @@ import {shouldUseCompactionV2Streaming} from '@oh-my-pi/pi-agent-core/compaction
 import {shouldUseOpenAiRemoteCompaction} from '@oh-my-pi/pi-agent-core/compaction/openai';
 import {readConfig,mapCatalog,supportsMultimodalHost} from '../src/catalog.ts';
 import {audioCommands} from '../src/audio-tools.ts';
-import {credentialDigest,type Operation} from '../src/operations.ts';
+import type {Operation} from '../src/operations.ts';
+import {credentialDigest} from '../src/redaction.ts';
 import {localStore} from '../src/local-store.ts';
 import {applyVoiceDefaults} from '../src/voices.ts';
 
@@ -66,7 +67,7 @@ test('native registry retains a confirmed speech default, per-request voice wins
   request:async()=>({voices:[{voice_id:'shared_voice',name:'Narrator',preview_url:'private'}]}),refresh:async()=>true,
   choose:async(_title:string,items:string[])=>items[0]} as unknown as Operation;
  try{
-  const voices=audioCommands.find(row=>row.name==='omniroute-voices')!;
+  const voices=audioCommands.find(row=>row.name==='media voices')!;
   await voices.run(op,'default elevenlabs');
   expect(JSON.stringify(await store.read('voices'))).not.toMatch(/private|fixture-projection-key|Narrator/);
   const other=catalog();await applyVoiceDefaults(other,store,'different-key',baseUrl);

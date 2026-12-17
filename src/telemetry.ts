@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type {ContextMeasurement} from './context-metrics.ts';
 import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
-import { redactCredentials } from './redaction.ts';
+import { containsCredential, redactCredentials } from './redaction.ts';
 
 /** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
@@ -18,6 +18,14 @@ const ACCOUNT_FALLBACK_REASONS=['capacity','stream_early_eof','stream_readiness'
 const COMPRESSION_MODES=['off','lite','standard','aggressive','ultra','rtk','codex-responses','omniglyph','stacked'] as const;
 const COMPRESSION_SOURCES=['request-header','api-key','routing-override','active-profile','auto-trigger','default','off'] as const;
 const MAX_REASONING_BODY_CHARS=32*1024;
+// The gateway's recovery includes names taken from upstream error bodies. Its
+// syntax check does not make arbitrary names safe to display, even under messages.*.
+const DROPPED_FIELD_NAMES:Readonly<Record<string,true>>={reasoning:true,reasoning_effort:true,reasoning_budget:true,reasoning_content:true,
+  thinking:true,think:true,chat_template:true,context_management:true,diagnostics:true,verbosity:true,top_k:true,top_p:true,
+  temperature:true,seed:true,user:true,response_format:true,tools:true,tool_choice:true,parallel_tool_calls:true,service_tier:true,speed:true,
+  'messages.*.name':true,'messages.*.reasoning_content':true};
+const MAX_DROPPED_FIELDS=32,MAX_DROPPED_FIELD_LENGTH=128;
+const DROPPED_FIELDS_HEADER='x-omniroute-dropped-fields';
 type ProviderLatchName=typeof PROVIDER_LATCHES[number];
 type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REASONING_EFFORTS[number];summary?:typeof REASONING_SUMMARIES[number];};
 /** Responses API events whose `response` envelope reports the served tier and usage. */
@@ -31,11 +39,17 @@ export type RequestedTier=Tier|'not-requested'|'other';
 /** `unknown`: no protocol-defined field reported a recognizable tier. */
 export type ServedTier=Tier|'unknown';
 export interface RequestControls { stickySessions:boolean; bypassCache:boolean; bypassMemory:boolean; noLog:boolean; }
-export interface RequestRecord {
+export interface GatewayHints {
+  gatewayCostHeaderUsd?:number;
+  gatewayTokenHeaders?:{input?:number;output?:number};
+}
+export interface RequestRecord extends GatewayHints {
   requestedModel:string; servedModel?:string; responseModel?:string; upstreamProvider?:string; requestId?:string;
   routingDecision?:string; gatewayVersion?:string; status?:number; observedResponses:number;
   /** Additional gateway routing attempts reported for the final response. Omission is not proof of zero. */
   fallbackAttempts?:number;
+  /** Gateway-reported translated upstream names from the final response. Omission is not proof of zero. */
+  droppedFields?:{names:readonly string[];omitted:number};
   accountFallbacks?:number; accountFallbackReasons?:Record<string,number>; sameAccountRetries?:number; routingWaitMs?:number;
   emergencyFallback?:{from:string;to:string};
   contextWindow?:number; contextWindowBelowRequested?:true;
@@ -54,7 +68,7 @@ export interface RequestRecord {
   cost:{source:'reported'|'estimated'|'unknown';usd?:number};
   /** Catalog estimate before any accounting override, explicit incremental bill, and final OMP total. */
   estimatedUsd?:number; reportedUsd?:number; reportedCostSource?:UsageCost['source']|'cache-hit'; ompTotalUsd?:number;
-  gatewayCostHeaderUsd?:number; cacheHit?:boolean; costSavedUsd?:number; providerCredits?:number;
+  cacheHit?:boolean; costSavedUsd?:number; providerCredits?:number;
   /** A generic false HIT flag alone does not report a cache lookup. */
   cacheStatus?:'hit'|'miss'|'bypass'|'ineligible'|'unknown';
   cacheSimilarity?:number; cacheSavedTokens?:number; cacheSyntheticLatency?:true;
@@ -86,11 +100,42 @@ function headerInteger(value:unknown,min=0,max=Number.MAX_SAFE_INTEGER):number|u
   }
 }
 
+// Header counters can be provisional or use a different input definition.
+// Never merge them into SDK usage, token totals, prices or calibration.
+function tokenHeaders(incoming:unknown,outgoing:unknown,placeholder=false):GatewayHints['gatewayTokenHeaders']{
+  const min=placeholder?1:0,input=headerInteger(incoming,min),output=headerInteger(outgoing,min);
+  if(input===undefined && output===undefined)return;
+  return {...(input!==undefined?{input}:{}),...(output!==undefined?{output}:{})};
+}
+
+/** Only these numeric hints leave a successful operation's response headers. */
+export function operationHints(headers:Headers):GatewayHints|undefined {
+  const gatewayCostHeaderUsd=headerUsd(headers.get('x-omniroute-response-cost'));
+  const gatewayTokenHeaders=tokenHeaders(headers.get('x-omniroute-tokens-in'),headers.get('x-omniroute-tokens-out'));
+  if(gatewayCostHeaderUsd!==undefined || gatewayTokenHeaders)return {gatewayCostHeaderUsd,gatewayTokenHeaders};
+}
+
 /** A route label safe to display or persist as an OMP assistant identity. Never rewrite an unsafe ID. */
 export function routeLabel(value:unknown,secrets:string[]=[]):string|undefined {
   if(typeof value==='string'&&/^[a-z\d][a-z\d._@:+/()\-]{0,159}$/i.test(value)&&
     !/:\/\/|\/\/|(?:^|\/)\.\.?(?:\/|$)|^[a-z]:\/|^(?:home|users|var|tmp|etc|root|opt|mnt|private)\/|omp-[\da-f]{32}|(?:^|\/)\bsk-[a-z\d_-]{8,}/i.test(value)&&
     redactCredentials(value,secrets)===value)return value;
+}
+
+function readDroppedFields(value:unknown,secrets:string[]):RequestRecord['droppedFields'] {
+  if(typeof value!=='string'||!value||value.length>MAX_DROPPED_FIELDS*(MAX_DROPPED_FIELD_LENGTH+2)-2)return;
+  const fields=value.split(', ',MAX_DROPPED_FIELDS+1);
+  if(fields.length>MAX_DROPPED_FIELDS)return;
+  // A credential spanning list separators is not a list of public names.
+  if(secrets.some(secret=>secret.includes(',')&&containsCredential(value,[secret])))return;
+  const names:string[]=[];
+  let omitted=0;
+  for(const field of new Set(fields)){
+    if(!field||field.length>MAX_DROPPED_FIELD_LENGTH||/[^A-Za-z0-9_.*[\]-]/.test(field))return;
+    if(Object.hasOwn(DROPPED_FIELD_NAMES,field)&&!containsCredential(field,secrets))names.push(field);
+    else omitted++;
+  }
+  return {names,omitted};
 }
 
 function readAccountReasons(value:unknown):Record<string,number>|undefined {
@@ -246,6 +291,9 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     info.accountFallbackReasons=readAccountReasons(h('x-omniroute-account-fallback-reasons'));
     info.sameAccountRetries=headerInteger(h('x-omniroute-same-account-retries'),1,1_000_000);
     info.routingWaitMs=headerInteger(h('x-omniroute-routing-wait-ms'),1,1_000_000);
+    const droppedFields=readDroppedFields(h(DROPPED_FIELDS_HEADER),secrets);
+    if(droppedFields)info.droppedFields=droppedFields;
+    else delete info.droppedFields;
   }
   return {
     response(response:ProviderResponseMetadata) {
@@ -263,6 +311,8 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const stream=typeof h['content-type']==='string'&&/^text\/event-stream(?:\s*;|$)/i.test(h['content-type']);
       const placeholder=stream&&!confirmedHit;
       info.gatewayCostHeaderUsd=placeholder&&headerCost===0?undefined:headerCost;
+      const hints=tokenHeaders(h['x-omniroute-tokens-in'],h['x-omniroute-tokens-out'],placeholder);
+      if(hints)info.gatewayTokenHeaders=hints;
       const latency=headerInteger(h['x-omniroute-latency-ms']);
       info.gatewayLatencyMs=placeholder&&latency===0?undefined:latency;
       info.cacheStatus=confirmedHit?'hit':cache==='BYPASS'||cacheEligibility==='bypass'?'bypass':
@@ -333,7 +383,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     failedRouting(headers:Headers) {
       // OMP may reject an HTTP response before its onResponse hook. Keep only
-      // aggregate account routing evidence without changing the hook count.
+      // routing and dropped-field evidence without changing the hook count.
       if(inspect)accountRouting(name=>headers.get(name));
     },
     latch(value:unknown):void {
@@ -354,7 +404,14 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         const type=typeof frame.type==='string'?frame.type:event??'';
         const terminal=(RESPONSE_TERMINAL as readonly string[]).includes(type);
         const response=obj(frame.response);
-        if(type==='response.in_progress'&&typeof response.id==='string'&&/^resp_keepalive_omniroute(?:_|$)/.test(response.id))return;
+        const provisional=type==='response.created'||type==='response.in_progress';
+        const keepalive=provisional&&typeof response.id==='string'&&/^resp_keepalive_omniroute(?:_|$)/.test(response.id);
+        if(type==='response.in_progress'&&keepalive)return;
+        // Feed counters for sparse terminal receipts without treating
+        // provisional envelope usage as a settlement.
+        if(observe&&provisional&&!keepalive&&response.usage&&typeof response.usage==='object'&&!Array.isArray(response.usage)){
+          observe(response.usage as Record<string,unknown>,type);
+        }
         const envelope=terminal?response.usage:type==='message_start'?obj(frame.message).usage:frame.usage;
         if(envelope!==frame.usage)noteUsage(envelope,type,observe);
         noteUsage(frame.usage,frame.error?'error':type,observe);

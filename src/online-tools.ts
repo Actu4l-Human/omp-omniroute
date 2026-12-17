@@ -1,8 +1,8 @@
-import {PROVIDER,positiveInt,type Catalog} from './catalog.ts';
+import {PROVIDER,positiveInt} from './catalog.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
-import {showPreflight} from './preflight.ts';
+import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
 
 const textBytes=64*1024;
 const pageBytes=1024*1024;
@@ -44,8 +44,13 @@ function requireOnline(op:Operation):void {
   if(!op.config.onlineTools)throw invalidInput('This command requires OMNIROUTE_ONLINE_TOOLS=true.');
 }
 
-function checkModel(op:Operation,value:string):string {
-  if(!modelId.test(value)||containsSecret(op,value))throw invalidInput('Use a valid, credential-free model ID.');
+// Counts already require a visible preflight ID. Only remote calls need the narrower wire grammar.
+export function acceptsTextModel(id:string,remote:boolean):boolean {
+  return (!remote || modelId.test(id)) && !credentialText.test(id);
+}
+
+function checkModel(op:Operation,value:string,remote=true):string {
+  if(!acceptsTextModel(value,remote)||op.hasSecret(value))throw invalidInput('Use a valid, credential-free model ID.');
   return value;
 }
 
@@ -58,11 +63,12 @@ function optionRange(value:string|undefined,label:string,fallback:number,min:num
 
 // Text after `--` is taken literally, never parsed as command flags or an @file.
 function textArgs(args:string,allowed:readonly string[],usage:string){
-  let rest=args.trim();
+  let rest=args.trimStart();
   const values=new Map<string,string>();
   if(rest.length>textBytes+4096)throw invalidInput(usage);
   while(rest.startsWith('--')){
-    if(/^--(?:\s|$)/.test(rest))return {values,text:rest.slice(2).trim()};
+    const delimiter=/^--(?:\r\n|\s|$)/.exec(rest);
+    if(delimiter)return {values,text:rest.slice(delimiter[0].length)};
     const flag=/^(--[a-z]+)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?=\s|$)/.exec(rest);
     if(!flag||!allowed.includes(flag[1])||values.has(flag[1]))throw invalidInput(usage);
     const value=flag[2]??flag[3]??flag[4];
@@ -71,11 +77,11 @@ function textArgs(args:string,allowed:readonly string[],usage:string){
     rest=rest.slice(flag[0].length).trimStart();
   }
   if(values.size&&rest)throw invalidInput(usage);
-  return {values,text:rest};
+  return {values,text:rest.trimEnd()};
 }
 
 async function promptText(op:Operation,value:string):Promise<string|undefined> {
-  return value||(await op.input('Text to send (do not include credentials)'))?.trim()||undefined;
+  return value||await op.input('Text to send (do not include credentials)')||undefined;
 }
 
 function validateText(op:Operation,text:string):void {
@@ -134,52 +140,67 @@ async function show(op:Operation,report:OperationReport,name?:string,data?:strin
   await op.report(report);
 }
 
+const localContext:OperationCommand={
+  name:'context local',description:'Estimate context and next input price locally: [model]',async run(op,args){
+    await showPreflight(op,args);
+  },
+};
+
 const tokens:OperationCommand={
-  name:'omniroute-tokens',description:'Estimate local context or count explicitly supplied text',async run(op,args){
-    const trimmed=args.trim();
-    if(/^local(?:\s|$)/.test(trimmed)){
-      const match=/^local(?:\s+([a-z0-9][a-z0-9_.:@/-]{0,299}))?$/i.exec(trimmed);
-      if(!match)throw invalidInput('Usage: /omniroute-tokens local [model]');
-      await showPreflight(op,match[1]===undefined?undefined:checkModel(op,match[1]));
-      return;
-    }
-    const usage='Usage: /omniroute-tokens local [model] or /omniroute-tokens [messages] [--model ID] [--reserve N] [--out result.json] [-- text]';
-    const messages=/^messages(?:\s|$)/.test(trimmed);
-    if(messages)requireOnline(op);
-    const parsed=textArgs(messages?args.trim().slice('messages'.length):args,['--model','--reserve','--out'],usage);
-    const active=op.ctx.model;
-    const activeChat=active?.provider===PROVIDER&&(!active.kind||active.kind==='chat')?active:undefined;
-    const id=parsed.values.get('--model')??activeChat?.id??(await op.input('omniroute chat model ID (from the model catalog)'))?.trim();
+  name:'context count',literalText:true,description:'Count supplied text in OMP locally; gateway or messages requires confirmation',
+  complete:prefix=>['gateway','messages','--model','--reserve','--out'].filter(value=>value.startsWith(prefix)),
+  async run(op,args){
+    const usage='Usage: /omniroute context count [gateway|messages] [--model ID] [--reserve N] [--out result.json] [-- text]';
+    const trimmed=args.trimStart(),mode=/^(gateway|messages)(?=\s|$)/.exec(trimmed)?.[1];
+    if(mode==='messages')requireOnline(op);
+    const rest=mode?trimmed.slice(mode.length).trimStart():trimmed;
+    if(rest && !rest.startsWith('--'))throw invalidInput(usage);
+    const {values,text}=textArgs(rest,['--model','--reserve','--out'],usage);
+    const active=op.ctx.models?.current?.()??op.ctx.model;
+    const id=values.get('--model')??(active?.provider===PROVIDER?active.id:undefined)??
+      (await op.input('omniroute chat model ID (from the model catalog)'))?.trim();
     if(!id)return;
-    const model=checkModel(op,id);
-    const entry=op.catalog.models.find(row=>row.id===model&&(!row.kind||row.kind==='chat'));
-    const limits=op.catalog.metadata.get(model)?.limits;
-    const live=activeChat?.id===model?activeChat:undefined;
-    if(!entry&&!live)throw invalidInput('Select an available omniroute chat model.');
+    const {exact:model,meta,selected,current}=preflightTarget(op,id);
+    checkModel(op,model,mode!==undefined);
+    const entry=op.catalog.models.find(row=>row.id===model && row.kind==='chat');
+    const candidate=current?selected:op.ctx.modelRegistry?.find?.(PROVIDER,model);
+    const live=candidate?.provider===PROVIDER && candidate.id===model && candidate.baseUrl===op.config.baseUrl?candidate:undefined;
+    const {limits}=meta;
     const ceiling=limits?.contextWindow??positiveInt(live?.contextWindow)??positiveInt(entry?.contextWindow);
     // If the catalog only knows the input limit, it does not know the total context window.
     const context=limits?.contextLength??(limits?.maxInputTokens===undefined?ceiling:undefined);
-    const reserve=optionRange(parsed.values.get('--reserve'),'Output reserve',limits?.maxTokens??live?.maxTokens??entry?.maxTokens??0,0,Number.MAX_SAFE_INTEGER);
-    const input=await promptText(op,parsed.text);
-    if(input===undefined)return;
+    const reserve=optionRange(values.get('--reserve'),'Output reserve',limits?.maxTokens??live?.maxTokens??entry?.maxTokens??0,0,Number.MAX_SAFE_INTEGER);
+    const input=mode?await promptText(op,text):text || await op.input('Text to count locally in OMP (not sent to the gateway)');
+    if(input===undefined || !op.current())return;
     validateText(op,input);
-    const name=parsed.values.get('--out');
+    const name=values.get('--out');
     await output(op,name,/\.json$/i);
-    if(!op.current())return;
-    const description=messages?'The gateway may forward this text to the model provider, which may log or charge for it.':
-      'The text leaves OMP for a gateway-local estimate; it is not sent to the model provider by this endpoint.';
-    if(!await op.confirm('Count input tokens?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text to the gateway (${gatewayHost(op)}) for ${op.safe(model,300)} (1 request). ${description} No session content or tools are included.${publication(op,name,'the token-count summary')}`)||!op.current())return;
-    const payload=asRecord(messages
-      ? await post(op,'messages/count_tokens',{model,messages:[{role:'user',content:input}]})
-      : await post(op,'responses/input_tokens',{model,input}));
-    if(!op.current())return;
-    const count=payload?.input_tokens;
-    if(typeof count!=='number'||!Number.isSafeInteger(count)||count<0||payload?.error)throw invalidResponse('The gateway returned an invalid token count.');
+    if(!op.catalogCurrent())return;
     const notes=[`Output reserve: ${reserve} tokens. Negative headroom means the limit would be exceeded. Only the supplied text was counted.`];
+    let count:number,source:string;
+    if(!mode){
+      const local=await countLocalText(input,live?.tokenizer??entry?.tokenizer);
+      if(!op.catalogCurrent())return;
+      count=local.tokens;source='OMP estimate';
+      notes.push(`Local tokenizer: ${local.tokenizer??'OMP default (o200k)'}. No text sent. Provider tokenization and message overhead can differ.`);
+      if(name && !await op.confirm('Save the local token estimate?',`Write only the count, model and limits to ${op.safe(name,220)}. No input text or gateway request.`))return;
+    }else{
+      const messages=mode==='messages';
+      const description=messages?'The gateway may forward this text to the model provider, which may log or charge for it.':
+        'The text leaves OMP for a gateway-local estimate; it is not sent to the model provider by this endpoint.';
+      if(!await op.confirm('Count input tokens?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text to the gateway (${gatewayHost(op)}) for ${op.safe(model,300)} (1 request). ${description} No session content or tools are included.${publication(op,name,'the token-count summary')}`)||!op.catalogCurrent())return;
+      const payload=asRecord(messages
+        ? await post(op,'messages/count_tokens',{model,messages:[{role:'user',content:input}]})
+        : await post(op,'responses/input_tokens',{model,input}));
+      if(!op.current())return;
+      const value=payload?.input_tokens;
+      if(typeof value!=='number'||!Number.isSafeInteger(value)||value<0||payload?.error)throw invalidResponse('The gateway returned an invalid token count.');
+      count=value;
+      source=!messages||payload?.source==='local'?'Gateway estimate':payload?.source==='provider'?'Provider count':'Gateway count';
+    }
     if(!limits?.contextLength && !limits?.maxInputTokens && ceiling!==undefined)notes.push('Headroom uses the configured model window; the upstream limit was not advertised.');
     const headroom=ceiling===undefined?null:ceiling-count;
     const afterReserve=context===undefined?null:Math.min(ceiling??context,context-reserve)-count;
-    const source=!messages||payload?.source==='local'?'Gateway estimate':payload?.source==='provider'?'Provider count':'Gateway count';
     await show(op,{title:'omniroute token preflight',headers:['Model','Source','Input tokens','Input headroom','After output reserve'],
       rows:[{cells:[op.safe(model),source,String(count),String(headroom??'—'),String(afterReserve??'—')]}],notes},name,
     name===undefined?undefined:JSON.stringify({model,source,inputTokens:count,reserve,inputHeadroom:headroom,afterReserve},null,2)+'\n');
@@ -188,7 +209,7 @@ const tokens:OperationCommand={
 
 async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
   requireOnline(op);
-  const usage=map?'Usage: /omniroute-map URL [--limit N] [--out links.txt]':'Usage: /omniroute-fetch URL [--out page.md]';
+  const usage=map?'Usage: /omniroute online map URL [--limit N] [--out links.txt]':'Usage: /omniroute online fetch URL [--out page.md]';
   const input=args.trim();
   const split=input.search(/\s/);
   const first=(split===-1?input:input.slice(0,split));
@@ -254,15 +275,10 @@ function score(value:unknown):number|undefined {
 }
 
 const moderation:OperationCommand={
-  name:'omniroute-moderate',description:'Moderate explicit text via the gateway',
-  complete(prefix,catalog:Catalog){
-    const match=/^--model (\S*)$/.exec(prefix);
-    if(!match)return [];
-    return [...(catalog.moderation??[])].filter(id=>modelId.test(id)&&id.startsWith(match[1])).slice(0,30).map(id=>`--model ${id}`);
-  },
+  name:'online moderate',literalText:true,description:'Moderate explicit text via the gateway',
   async run(op,args){
     requireOnline(op);
-    const {values,text}=textArgs(args,['--model','--out'],'Usage: /omniroute-moderate [--model ID] [--out result.json] [-- text]');
+    const {values,text}=textArgs(args,['--model','--out'],'Usage: /omniroute online moderate [--model ID] [--out result.json] [-- text]');
     const input=await promptText(op,text);
     if(input!==undefined)await runModeration(op,{text:input,model:values.get('--model'),output:values.get('--out')});
   },
@@ -306,9 +322,9 @@ async function runModeration(op:Operation,{text:input,model:id=defaultModeration
 }
 
 const classification:OperationCommand={
-  name:'omniroute-classify',description:'Classify explicit text against user-supplied labels via Jina',async run(op,args){
+  name:'online classify',literalText:true,description:'Classify explicit text against user-supplied labels via Jina',async run(op,args){
     requireOnline(op);
-    const {values,text}=textArgs(args,['--model','--labels','--out'],'Usage: /omniroute-classify --labels A,B [--model ID] [--out result.json] [-- text]');
+    const {values,text}=textArgs(args,['--model','--labels','--out'],'Usage: /omniroute online classify --labels A,B [--model ID] [--out result.json] [-- text]');
     const labelText=values.get('--labels')??await op.input('Comma-separated labels (at least two)');
     if(labelText===undefined)return;
     if(labelText.length>2000)throw invalidInput('Use 2–20 distinct, short labels without credentials.');
@@ -353,9 +369,9 @@ async function runClassification(op:Operation,{text:input,labels:provided,model:
 }
 
 export const onlineCommands:OperationCommand[]=[
-  tokens,
-  {name:'omniroute-fetch',description:'Fetch a public page through the gateway',run:(op,args)=>webPage(op,args,false)},
-  {name:'omniroute-map',description:'Map a public site without visiting returned links',run:(op,args)=>webPage(op,args,true)},
+  localContext,tokens,
+  {name:'online fetch',description:'Fetch a public page through the gateway',run:(op,args)=>webPage(op,args,false)},
+  {name:'online map',description:'Map a public site without visiting returned links',run:(op,args)=>webPage(op,args,true)},
   moderation,
   classification,
 ];

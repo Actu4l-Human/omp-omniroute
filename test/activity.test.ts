@@ -29,7 +29,7 @@ function fixture(){
     let value:OperationReport|undefined;
     const op={ctx,config,catalog,activity,activityScope:activity.scope(key),sessionTag:sessionTag(session),catalogCurrent:()=>true,
       hasSecret:()=>false,current:()=>true,report:async(report:OperationReport)=>{value=report;},...extra} as Operation;
-    await activityCommands.find(row=>row.name===`omniroute-${name}`)!.run(op,'');assert.ok(value);return value;
+    await activityCommands.find(row=>row.name===name)!.run(op,'');assert.ok(value);return value;
   }
   return {activity,ctx,notices,inspection,emit,report,config,setEvidence:(value:typeof evidence)=>{evidence=value;}};
 }
@@ -47,9 +47,9 @@ test('model statistics use measured completions and compare only available, comp
   f.activity.observe(i,sample({elapsedMs:99000}),other,session);
   const stats=f.activity.models(i,f.activity.scope(key)).get('slow');
   assert.equal(stats?.samples,3);assert.equal(stats.latencyMs,1801);assert.equal(stats.ttftMs,200);
-  assert.match(JSON.stringify((await f.report('performance')).notes),/fast.*lower median latency/);
+  assert.match(JSON.stringify((await f.report('requests performance')).notes),/fast.*lower median latency/);
   for(const context of [{catalogCurrent:()=>false},{spendSignals:{at:Date.now(),blockedModels:new Set(['fast'])}}]){
-    assert.doesNotMatch(JSON.stringify((await f.report('performance',context)).notes),/lower median latency/);
+    assert.doesNotMatch(JSON.stringify((await f.report('requests performance',context)).notes),/lower median latency/);
   }
 });
 
@@ -67,7 +67,7 @@ test('a reported-cost guard never turns estimates, another credential, expired w
   const row=sample({reportedUsd:.08,discardedAttempts:{count:2,reasons:{},tokens:10,reportedUsd:.03,unpriced:1}});
   f.activity.observe(i,row,key,session);f.activity.observe(i,row,key,session);
   assert.match(f.activity.guard(f.ctx,key)??'',/session budget/i);
-  assert.match(JSON.stringify(await f.report('budget')),/0\.11/);
+  assert.match(JSON.stringify(await f.report('usage guard')),/0\.11/);
   f.inspection.cancelDiagnostics();assert.match(f.activity.guard(f.ctx,key)??'',/session budget/i);
 });
 
@@ -92,11 +92,11 @@ test('event timeline excludes raw data and duplicated host outcomes; clearing th
   f.emit('tool_execution_end',{toolCallId:secret,toolName:'read',isError:false,result:{content:secret}});
   f.emit('mode_changed',{previous:{},state:{goal:{status:'active',objective:secret},plan:{status:'inactive',planFilePath:secret}}});
   for(let i=0;i<2;i++)f.emit('session_stop',{session_id:session,turn_id:0,stop_hook_active:true,signal:new AbortController().signal,messages:[secret]});
-  const rendered=JSON.stringify(await f.report('timeline'));
+  const rendered=JSON.stringify(await f.report('requests timeline'));
   assert.doesNotMatch(rendered+f.notices.join(),new RegExp(secret));
   assert.match(rendered,/503/);assert.match(rendered,/goal/);assert.match(rendered,/read.*ms/);assert.match(rendered,/retry_fallback_succeeded/);
   assert.equal(f.notices.filter(text=>text.includes('Session summary')).length,1);
-  f.inspection.cancelDiagnostics();assert.doesNotMatch(JSON.stringify(await f.report('timeline')),/credential_disabled/);
+  f.inspection.cancelDiagnostics();assert.doesNotMatch(JSON.stringify(await f.report('requests timeline')),/credential_disabled/);
 });
 
 test('only the fallback destination that actually runs gets a receipt marker, never advisor arrivals or subsequent primary turns',()=>{
@@ -116,7 +116,7 @@ test('manual reconciliation compares only the current wire and credential, never
   f.activity.observe(i,sample({reportedUsd:.6}),key,'different-wire');
   f.activity.observe(i,sample({reportedUsd:.7}),other,session);
   f.activity.observe(i,sample({reportedUsd:.8}),undefined,session);
-  const result=JSON.stringify(await f.report('reconcile',{reconcileSession:async()=>({requests:3,reportedUsd:.35,unpriced:1,incomplete:true})}));
+  const result=JSON.stringify(await f.report('usage reconcile',{reconcileSession:async()=>({requests:3,reportedUsd:.35,unpriced:1,incomplete:true})}));
   assert.match(result,/0\.2.*0\.35/);assert.match(result,/partial/i);assert.doesNotMatch(result,/0\.[678]/);
 });
 
@@ -128,6 +128,6 @@ test('cache warming only vetoes costly or uncertain refreshes; inspection-off su
   assert.deepEqual(f.emit('cache_warming_decision',{...known,warmCost:0}),{action:'stop'});
   f.emit('after_provider_response',{status:429,headers:{}});
   f.activity.observe(f.inspection,sample({reportedUsd:.1}),key,session);
-  assert.doesNotMatch(JSON.stringify(await f.report('timeline')),/429/);
+  assert.doesNotMatch(JSON.stringify(await f.report('requests timeline')),/429/);
   assert.equal(f.activity.overview(f.inspection,f.activity.scope(key)).reportedUsd,undefined);
 });

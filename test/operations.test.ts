@@ -10,7 +10,7 @@ import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
 import {createReceipts} from '../src/receipts.ts';
 import {readOperationFile,saveOperationFile} from '../src/operation-files.ts';
-import {runOperation,type Operation} from '../src/operations.ts';
+import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
 import type {Registration} from '../src/registration.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid/team/v1'}),key='synthetic-operation-key';
@@ -32,6 +32,103 @@ function fixture(response?:(path:string)=>Response){
   }},action);
   return {ctx,provider,credentials,notices,calls,run,retire:()=>{active=false;},rotate:()=>{credential='different-key';},branch:()=>{session='other-session';},decline:()=>{answer=false;}};
 }
+
+test('cancelling an operation during a stalled key lookup releases it without an approval or dispatch',{timeout:1500},async()=>{
+  const h=fixture(),gate=Promise.withResolvers<string>(),started=Promise.withResolvers<void>(),controller=new AbortController();
+  h.ctx.modelRegistry.getApiKeyForProvider=async()=>{started.resolve();return gate.promise;};
+  let invoked=false;
+  const task=runOperation({ctx:h.ctx,provider:h.provider,fetchImpl:async()=>assert.fail('unexpected request')},
+    async()=>{invoked=true;},{signal:controller.signal});
+  await started.promise;controller.abort();await task;
+  gate.resolve(key);
+  assert.equal(invoked,false);assert.deepEqual(h.notices,[]);
+});
+
+test('the native picker searches complete local lists, keeps stable IDs across pages and never calls the gateway',async()=>{
+  const f=fixture(),labels=Array.from({length:135},(_,index)=>`${index%2?'vendor':'other'}/model-${index}`);
+  let selected:string|undefined;
+  Object.assign(f.ctx,{agent:{kind:'main'}});
+  Object.assign(f.ctx.ui,{input:async()=>undefined,select:async()=>assert.fail('unexpected fallback'),
+    searchSelect:async(_title:string,source:any,{signal}:{signal:AbortSignal})=>{
+      const found:string[]=[];
+      let cursor:string|undefined,index:number|undefined;
+      do{
+        const page=await source.search('VENdor/MODEL-',cursor,signal);
+        assert.ok(page.items.length<=40);
+        for(const row of page.items){
+          if(row.label==='vendor/model-131')index=row.value;
+          found.push(row.label);
+        }
+        cursor=page.next;
+      }while(cursor);
+      assert.deepEqual(found,labels.filter(s=>s.startsWith('vendor/')));
+      const stop=new AbortController();stop.abort();
+      assert.deepEqual((await source.search('',undefined,stop.signal)).items,[]);
+      return index;
+    }});
+  await f.run(async op=>{
+    assert.equal(op.interactive,true);
+    selected=await op.choose('Models',labels);
+    f.provider.state.config={...config,noLog:true};
+    assert.equal(op.interactive,false);
+  });
+  assert.deepEqual(f.notices,[]);
+  assert.equal(selected,'vendor/model-131');
+  assert.deepEqual(f.calls,[]);
+});
+
+test('private IDs never appear in a guest-mirrored selector, even when the list is short',async()=>{
+  const f=fixture(),id='batch_234567890123456789012345',mirrored:unknown[]=[];
+  Object.assign(f.ctx.ui,{select:async(...args:unknown[])=>{mirrored.push(args);return id;}});
+  let picked:string|undefined;
+  await f.run(async op=>{picked=await op.choose('Saved batches',[id],'private');});
+  assert.equal(picked,undefined);
+  assert.doesNotMatch(JSON.stringify(f.notices),new RegExp(id));
+  Object.assign(f.ctx.ui,{searchSelect:async(_title:string,source:any,{signal}:{signal:AbortSignal})=>{
+    const page=await source.search('batch',undefined,signal);
+    return page.items.find((item:any)=>item.label===id)?.value;
+  }});
+  await f.run(async op=>{picked=await op.choose('Saved batches',[id],'private');});
+  assert.equal(picked,id);assert.deepEqual(mirrored,[]);
+});
+
+test('an interrupted, ambiguous or redacted search choice never becomes a model selection',async()=>{
+  for(const kind of ['branch','generation','redacted','duplicate','negative','cancel']){
+    const f=fixture(),labels=Array.from({length:40},(_,i)=>`model-${i}`);
+    if(kind==='redacted')labels[0]=key;
+    if(kind==='duplicate')labels[1]=labels[0];
+    let selected:string|undefined,visible:string|undefined;
+    Object.assign(f.ctx.ui,{searchSelect:async(_title:string,source:any,{signal}:{signal:AbortSignal})=>{
+      const page=await source.search('',undefined,signal);
+      if(kind==='branch')f.branch();
+      if(kind==='generation')f.credentials.generation++;
+      if(kind==='branch'||kind==='generation')assert.deepEqual((await source.search('',undefined,signal)).items,[]);
+      visible=JSON.stringify(page);
+      return kind==='cancel'?undefined:kind==='negative'?-1:page.items[0].value;
+    }});
+    await f.run(async op=>{selected=await op.choose('Choose',labels);});
+    assert.ok(visible,kind);assert.doesNotMatch(visible,new RegExp(key));
+    assert.equal(selected,undefined,kind);
+    assert.deepEqual(f.calls,[]);
+    assert.doesNotMatch(f.notices.join(''),new RegExp(key));
+  }
+});
+
+test('older hosts page and filter long lists without confusing option labels for controls',async()=>{
+  const f=fixture(),labels=Array.from({length:80},(_,index)=>`choice-${index}`);
+  labels[78]='Next page';
+  let dialog=0;
+  Object.assign(f.ctx.ui,{input:async()=> 'next page',select:async(_title:string,rows:string[])=>{
+    assert.ok(rows.length<45);
+    if(++dialog===1)return rows.find(row=>row==='Next page');
+    if(dialog===2)return rows.find(row=>row.startsWith('Filter'));
+    return rows.find(row=>row.endsWith('Next page')&&row!=='Next page');
+  }});
+  let selected:string|undefined;
+  await f.run(async op=>{selected=await op.choose('Actions',labels);});
+  assert.equal(selected,'Next page');
+  assert.equal(dialog,3);assert.deepEqual(f.calls,[]);
+});
 
 test('resumed job work proves the original session and credential and never inherits an upload approval',async()=>{
   for(const change of ['none','credential','session','source','clear','cancel']){
@@ -204,6 +301,16 @@ test('Fal monitoring can only request bounded status, never attested results or 
   assert.deepEqual(h.calls,[`https://example.invalid/team/v1/fal/jobs/${id}?result=false`]);
 });
 
+test('a local refusal at the dispatch boundary is not reported as an uncertain submission',async()=>{
+  const h=fixture();
+  await h.run(async op=>{
+    if(await op.confirm('Review job','One submission'))await op.request('responses',{method:'POST'},()=>false);
+  });
+  assert.deepEqual(h.calls,[]);
+  assert.match(h.notices.join(' '),/before dispatch.*no (?:gateway )?request was sent/i);
+  assert.doesNotMatch(h.notices.join(' '),/outcome|repeating any paid/i);
+});
+
 test('an approval authorizes a single bounded request, never a retry or an unrelated gateway path',async()=>{
   const h=fixture();let result:unknown;
   await h.run(async op=>{
@@ -255,6 +362,54 @@ test('each approved comparison and notification-only embedding probe has its own
   assert.deepEqual(report.rows.map((row:{cells:string[]})=>row.cells[2]),['Reported $0.03','Reported $0.02','Reported $0.01']);
   assert.doesNotMatch(JSON.stringify(report),/sensitive sample|synthetic-operation-key/);
 });
+test('scoped operation receipts separate gateway hints, body charges and explicit zeroes, and never retain arbitrary headers',async()=>{
+  const {ctx,provider,notices}=fixture();
+  const receipts=createReceipts({on(){}} as never),activity=new Activity(provider,{} as never);
+  provider.state.config={...config,retrieval:true,onlineTools:true};provider.state.lastSuccess=1;
+  const responses=[
+    Response.json({usage:{cost:.04}},{headers:{'X-OmniRoute-Response-Cost':'0.10','X-OmniRoute-Tokens-In':'100','x-private-note':'unrelated-secret'}}),
+    Response.json({ok:true},{headers:{'X-OmniRoute-Response-Cost':'0','X-OmniRoute-Tokens-Out':'0','X-OmniRoute-Model':'file:///private'}}),
+    Response.json({ok:true},{headers:{'X-OmniRoute-Tokens-In':'1e3','X-OmniRoute-Tokens-Out':'-1','X-OmniRoute-Response-Cost':'0.9 USD'}}),
+    new Response(Buffer.from([1,2,3]),{headers:{'content-type':'audio/wav','X-OmniRoute-Response-Cost':'0.25'}}),
+  ];
+  const host={ctx,provider,activity,receipts,fetchImpl:async()=>responses.shift()!};
+  await runOperation(host,async op=>{
+    for(const path of ['embeddings','classify','web/map','music/generations']){
+      if(await op.confirm('Review','One synthetic request'))
+        await op.request(path,{method:'POST',response:'auto',body:{model:'test/route',input:'private-text',url:'private-url'}});
+    }
+  });
+  assert.equal(responses.length,0);
+  assert.equal(activity.totals(activity.scope(key))?.reportedUsd,.04);
+  Object.assign(ctx,{hasUI:false});
+  await runOperation(host,op=>receipts.command.run(op,''));
+  const report=JSON.parse(notices.at(-1)!);
+  assert.deepEqual(report.rows.map((row:OperationReport['rows'][number])=>row.cells.slice(0,3)),[
+    ['Music','Reply received','Unknown'],['Site map','Reply received','Unknown'],
+    ['Classification','Reply received','Unknown'],['Embedding','Reply received','Reported $0.04'],
+  ]);
+  const [music,map,classify,embed]=report.rows.map((row:OperationReport['rows'][number])=>row.details?.join(' '));
+  assert.match(music,/cost hint.*\$0\.25/i);assert.doesNotMatch(map,/hint/i);
+  assert.match(classify,/cost hint.*unpriced.*output hint: 0/i);
+  assert.match(embed,/cost hint.*\$0\.1.*input hint: 100/i);
+  assert.doesNotMatch(JSON.stringify(report),/private-|unrelated-secret|fixture-bearer|file:|0\.9 USD/);
+});
+
+test('receipt evidence is not retained when inspection is disabled or the local no-log policy is set',async()=>{
+  for(const changed of [{inspectRequests:false},{noLog:true}]){
+    const {ctx,provider,notices}=fixture();
+    const receipts=createReceipts({on(){}} as never),activity=new Activity(provider,{} as never);
+    provider.state.config={...config,...changed};
+    const host={ctx,provider,activity,receipts,fetchImpl:async()=>Response.json({ok:true},{headers:{'X-OmniRoute-Response-Cost':'0.45'}})};
+    await runOperation(host,async op=>{
+      if(await op.confirm('Review','One request'))await op.request('moderations',{method:'POST'});
+    });
+    Object.assign(ctx,{hasUI:false});
+    await runOperation(host,op=>receipts.command.run(op,''));
+    assert.deepEqual(JSON.parse(notices.at(-1)!).rows,[]);
+  }
+});
+
 test('a paid reply survives unrelated credential-store changes but is withheld after an actual key switch',async()=>{
   for(const changed of [false,true]){
     const h=fixture(()=>{

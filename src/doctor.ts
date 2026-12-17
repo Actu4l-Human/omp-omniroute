@@ -150,7 +150,7 @@ interface CatalogEvidence {
  rows:number;uniqueIds:number;unusableRows:number;schema?:string;
  completeness:'complete'|'partial'|'unavailable'|'unconfirmed';freshness:'last-good'|'stale'|'build-timeout'|'unconfirmed';
  declaredTransports:Partial<Record<Transport,number>>;undeclaredRows:number;inferredChatRows:number;
- declarations:{tools:Counts;vision:Counts;reasoning:Counts};
+ declarations:{tools:Counts;vision:Counts;reasoning:Counts;structuredOutput:Counts};
 }
 function summarizeCatalog(rows:unknown[],ids:Set<string>,headers:Headers,secrets:readonly (string|undefined)[]):CatalogEvidence {
  const freshness=headers.get('x-omniroute-catalog')?.trim().toLowerCase();
@@ -160,7 +160,7 @@ function summarizeCatalog(rows:unknown[],ids:Set<string>,headers:Headers,secrets
  const catalog:CatalogEvidence={rows:rows.length,uniqueIds:ids.size,unusableRows:0,undeclaredRows:0,inferredChatRows:0,
   freshness:freshness==='stale'||freshness==='last-good'||freshness==='build-timeout'?freshness:'unconfirmed',
   completeness:completeness==='complete'||completeness==='partial'||completeness==='unavailable'?completeness:'unconfirmed',
-  declaredTransports:{},declarations:{tools:counts(),vision:counts(),reasoning:counts()}};
+  declaredTransports:{},declarations:{tools:counts(),vision:counts(),reasoning:counts(),structuredOutput:counts()}};
  // Gateway schema identifiers are static or suffixed with the metadata sync's ISO time.
  if(schema && /^model-metadata-v\d{1,4}:(?:static|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z)$/.test(schema) && displayModelId(schema,secrets))catalog.schema=schema;
  const transportIds=new Map<Transport,Set<string>>();
@@ -184,11 +184,12 @@ function summarizeCatalog(rows:unknown[],ids:Set<string>,headers:Headers,secrets
    if(row.type==='chat' && row.api_format===undefined && row.supported_endpoints===undefined)catalog.inferredChatRows++;
   }
   const caps=asRecord(row.capabilities);
-  const {tools,vision,reasoning}=catalog.declarations;
+  const {tools,vision,reasoning,structuredOutput}=catalog.declarations;
   const thinking=typeof caps?.reasoning==='boolean'?caps.reasoning:typeof caps?.thinking==='boolean'?caps.thinking:caps?.supportsThinking;
   tools[caps?.tool_calling===true?'yes':caps?.tool_calling===false?'no':'unknown']++;
   vision[caps?.vision===true?'yes':caps?.vision===false?'no':'unknown']++;
   reasoning[thinking===true?'yes':thinking===false?'no':'unknown']++;
+  structuredOutput[caps?.structured_output===true?'yes':caps?.structured_output===false?'no':'unknown']++;
  }
  for(const [transport,seen] of transportIds)catalog.declaredTransports[transport]=seen.size;
  return catalog;
@@ -355,13 +356,13 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
      // Display can tolerate omitted pagination; authentication needs the entire first page.
      if(page.incomplete || page.total===undefined || page.limit===undefined || page.offset!==0
        || page.sessions.length!==Math.min(page.total,page.limit))return warning('Invalid sessions response.');
-     message=`Agent-session endpoint available (self:usage). ${attribution} /omniroute-sessions lists attributed sessions.`;
+     message=`Agent-session endpoint available (self:usage). ${attribution} /omniroute usage sessions lists attributed sessions.`;
      break;
     }
     case 'self-usage':
      if(root.range!==undefined && root.range!=='1d')return warning('Invalid self-usage range.');
      mapSpend(root,'1d',secrets);
-     message='Self-service usage endpoint available (self:usage). /omniroute-spend reports key-scoped usage and cost by range.';
+     message='Self-service usage endpoint available (self:usage). /omniroute usage spend reports key-scoped usage and cost by range.';
      break;
     case 'usage':
      if(!isLegacyUsage(root))return warning('Invalid usage response; expected allowUsageCommand access and quota data.');

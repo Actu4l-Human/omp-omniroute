@@ -1,14 +1,16 @@
 import {stripVTControlCharacters} from 'node:util';
 import type {AssistantMessage} from '@oh-my-pi/pi-ai';
 import type {ExtensionAgentIncomingMessage,ExtensionAgentRunContext} from '@oh-my-pi/pi-coding-agent';
-import {monitorRemote,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
+import {canWatch,monitorRemote,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
 import type {Catalog} from './catalog.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 
 const actions=['start','agent','reattach','watch','status','cancel','steer','result','recover'] as const;
-const usage='/omniroute-jobs [start [provider/model] | agent [provider/model] [--share] [--follow-up] | reattach <id> [--share] [--follow-up] | watch <id> | status <id> | cancel <id> | steer <id> | result <id> [file.txt] | recover <id>]';
+type LifecycleAction=Exclude<typeof actions[number],'start'|'agent'|'reattach'>;
+const usage='/omniroute jobs [start [provider/model] | agent [provider/model] [--share] [--follow-up] | reattach <id> [--share] [--follow-up] | watch <id> | status <id> | cancel <id> | steer <id> | result <id> [file.txt] | recover <id>]';
+const receiptNotes=[usage,'Listed receipts show last known status. Use the original response ID for lifecycle commands.'];
 const states=['queued','in_progress','completed','incomplete','failed','cancelled'] as const;
 type Status=typeof states[number];
 type Transport='openai-responses'|'codex-app-server';
@@ -36,6 +38,15 @@ function modelTransport(catalog:Catalog,id:string):Transport|undefined {
 function validId(op:Operation,value:unknown):value is string {
   return typeof value==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,127}$/.test(value) &&
     !/^(?:compact|input_tokens)$/i.test(value) && !op.hasSecret(value);
+}
+
+function validResultFile(op:Operation,file:string){
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}\.txt$/.test(file) && !op.hasSecret(file);
+}
+
+function* jobModels(op:Operation){
+  const catalog=op.catalog;
+  for(const id of catalog.metadata.keys())if(modelTransport(catalog,id) && !op.hasSecret(id))yield id;
 }
 
 function parseSnapshot(op:Operation,value:unknown,expectedId?:string,cancelReply=false) {
@@ -117,6 +128,13 @@ async function reportJobs(op:Operation,records:readonly Receipt[],notes:string[]
     rows:records.map(reportRow),notes,empty:'No recent receipts for this gateway and key. Use start or recover <id>.'});
 }
 
+async function ownedReceipts(op:Operation){
+  if(!op.store){op.notify('The private job receipt store is unavailable.','warning');return;}
+  const owner=op.hash('jobs:owner');
+  const records=receipts(await op.store.read('jobs')).filter(record=>record.owner===owner);
+  if(op.current())return {owner,records};
+}
+
 async function readInput(op:Operation,label:string) {
   const text=await op.input(label);
   if(!op.current() || text===undefined)return;
@@ -137,16 +155,18 @@ const capabilityFailures:Record<string,string>={
   connection_unavailable:'The original gateway connection is unavailable; the job cannot move to another account.',
 };
 
-async function requestJob(op:Operation,path:string,options:Parameters<Operation['request']>[1],action:string) {
+async function requestJob(op:Operation,path:string,options:Parameters<Operation['request']>[1],action:string,ready?:()=>boolean) {
   let status:number|undefined,code:unknown;
   try {
-    const value=await op.request(path,options);
+    const value=await op.request(path,options,ready);
     const payload=asRecord(value);
     // Opt-in gateway JSON keepalive can wrap a late rejection in HTTP 200.
     const wrapped=payload?.object!=='response' && asRecord(payload?.error);
     if(!wrapped)return {value};
     code=wrapped.code;
   }catch(error){
+    // Freshness is an admission condition, not evidence that a request failed
+    // before it left the client. Always surface uncertain outcomes to the owner.
     if(!op.current())return;
     if(!(error instanceof GatewayError) || error.code==='config')throw error;
     status=error.status;
@@ -165,9 +185,13 @@ async function requestJob(op:Operation,path:string,options:Parameters<Operation[
   op.notify(`${rejection}${outcome}`,'warning');
 }
 
+function hubAvailable(op:Operation){
+  return op.config.remoteAgents && op.config.jobs && typeof op.ctx?.startAgent==='function' && !!op.resume &&
+    op.ctx.mode==='tui' && op.ctx.hasUI && op.ctx.agent?.kind==='main';
+}
+
 function hubAllowed(op:Operation,options:HubOptions){
-  if(!op.config.remoteAgents || !op.config.jobs || !op.ctx?.startAgent || !op.resume ||
-    op.ctx.mode!=='tui' || !op.ctx.hasUI || op.ctx.agent?.kind!=='main' || options.followUp && !op.resumeTurn){
+  if(!hubAvailable(op) || options.followUp && !op.resumeTurn){
     op.notify('Remote agents require OMNIROUTE_JOBS=true, OMNIROUTE_REMOTE_AGENTS=true and the main interactive OMP Agent Hub.','warning');return false;
   }
   if(op.config.noLog){op.notify('Agent Hub attachment is unavailable with local no-log enabled.','warning');return false;}
@@ -184,12 +208,12 @@ function hubDisclosure(options:HubOptions,reattaching=false){
     ? ' A later, separately approved operator follow-up launches a new independent Persistent job on the same model route; no previous thread, result, or OMP context is sent.' : ''}`;
 }
 
-async function submit(op:Operation,model:string,transport:Transport,input:string,previous?:Assignment):Promise<Submission|undefined>{
+async function submit(op:Operation,model:string,transport:Transport,input:string,previous?:Assignment,ready?:()=>boolean):Promise<Submission|undefined>{
   const reply=await requestJob(op,'responses',{method:'POST',...(transport==='codex-app-server'?{timeoutMs:60_000}:{}),
     body:{model,input,stream:false,background:true,
     ...(transport==='openai-responses' ? {store:true,reasoning:{experimental:{persistent:{deadline:'24h'}}},tools:[{type:'clock'}]}
       : {reasoning:{effort:'persistent'}}),
-  }},previous?'follow-up':'start');
+  }},previous?'follow-up':'start',ready);
   if(!op.current() || !reply)return;
   const job=parseSnapshot(op,reply.value);
   if(!job || job.transport!==transport || job.response.background===false || input.includes(job.id) ||
@@ -204,19 +228,19 @@ async function submit(op:Operation,model:string,transport:Transport,input:string
   if(op.current())return {id:job.id,record:persisted?.saved??record,persisted:!!persisted};
 }
 
-async function start(op:Operation,model?:string,agent?:HubOptions) {
+async function start(op:Operation,model?:string,agent?:HubOptions,ready?:()=>boolean) {
   if(agent && !hubAllowed(op,agent))return;
   if(op.config.noLog){op.notify('Starting Persistent jobs is unavailable with local no-log enabled; the gateway must retain lifecycle state.','warning');return;}
   if(!op.catalogCurrent()){op.notify('Model discovery is stale or unavailable. Refresh the omniroute catalog before starting a job.','warning');return;}
   if(!op.store?.update){op.notify('A private profile receipt store is required to start a job.','warning');return;}
   // Detect a broken receipt store before authorizing a potentially billable submission.
   await op.store.read('jobs');
-  if(!op.current() || op.config.noLog)return;
+  if(!op.current() || ready?.()===false || op.config.noLog)return;
   if(!model){
-    const choices=[...op.catalog.metadata.keys()].filter(id=>modelTransport(op.catalog,id) && !op.hasSecret(id));
+    const choices=[...jobModels(op)];
     if(!choices.length){op.notify('No direct OpenAI Responses or Codex app-server models are available in the catalog.','warning');return;}
     model=await op.choose('Choose a direct model for the Persistent job',choices);
-    if(!model || !op.current())return;
+    if(!model || !op.current() || ready?.()===false)return;
   }
   const transport=modelTransport(op.catalog,model);
   if(!transport || op.hasSecret(model)){
@@ -224,7 +248,7 @@ async function start(op:Operation,model?:string,agent?:HubOptions) {
     return;
   }
   const input=await readInput(op,'Prompt for the background job');
-  if(input===undefined)return;
+  if(input===undefined || ready?.()===false)return;
   const description=transport==='openai-responses'
     ? 'Public OpenAI Responses Persistent mode is experimental, uses a 24h reasoning deadline and a provider clock tool, and requires provider response storage.'
     : 'The gateway must verify an authenticated Codex app-server (CLI ≥ 0.178.0) that currently offers Persistent effort for this model. Remote tools and sandboxing are controlled by the gateway operator.';
@@ -232,21 +256,23 @@ async function start(op:Operation,model?:string,agent?:HubOptions) {
     if(op.current())op.notify('Model discovery changed or became stale before dispatch. No job was submitted.','warning');
     return;
   }
-  if(!await op.confirm(agent?'Start one remote agent?':'Start one Persistent job',`Model: ${op.safe(model,260)}. This may incur charges after you leave OMP. Only the prompt you entered is uploaded; no OMP history or tools are sent. ${description} Gateway key policy or retention may prevent result retrieval.${agent?hubDisclosure(agent):''}`) || !op.current() || op.config.noLog)return;
+  if(!await op.confirm(agent?'Start one remote agent?':'Start one Persistent job',`Model: ${op.safe(model,260)}. This may incur charges after you leave OMP. Only the prompt you entered is uploaded; no OMP history or tools are sent. ${description} Gateway key policy or retention may prevent result retrieval.${agent?hubDisclosure(agent):''}`) || !op.current() || ready?.()===false || op.config.noLog)return;
   if(!op.catalogCurrent()){
     if(op.current())op.notify('Model discovery changed or became stale before dispatch. No job was submitted.','warning');
     return;
   }
-  const job=await submit(op,model,transport,input);
+  const job=await submit(op,model,transport,input,undefined,
+    ()=>ready?.()!==false && op.catalogCurrent() && !op.config.noLog && (!agent || hubAvailable(op)));
   if(!job || !op.current())return;
   const {id,record}=job;
   op.notify(`Save response ID ${op.safe(id,128)} for later jobs commands. Local receipt ${op.safe(record.tag.slice(0,16))} does not store that ID.`);
   if(agent){
-    if(job.persisted)await launchAgent(op,{id,record,inputs:agent.share?[input]:undefined},model,agent);
-    else op.notify('The gateway accepted the assignment, but the local receipt is unavailable. Use recover with the response ID; do not resubmit.','warning');
+    if(!job.persisted)op.notify('The gateway accepted the assignment, but the local receipt is unavailable. Use recover with the response ID; do not resubmit.','warning');
+    else if(ready?.()===false)op.notify('The gateway accepted the assignment, but the interactive session changed. Check the original response ID before reattaching.','warning');
+    else await launchAgent(op,{id,record,inputs:agent.share?[input]:undefined},model,agent);
     return;
   }
-  if(op.config.backgroundJobs)op.notify(`Track without resubmitting: /omniroute-jobs watch ${op.safe(id,128)}.`);
+  if(op.config.backgroundJobs)op.notify(`Track without resubmitting: /omniroute jobs watch ${op.safe(id,128)}.`);
   await reportJobs(op,[record],['Gateway acknowledged the job. This does not guarantee completion or result retention.']);
 }
 
@@ -281,7 +307,7 @@ function readStatus(id:string,record:Receipt){
     const waiting=status==='queued'||status==='in_progress';
     await remember(op,{...record,status},{owned:true,charge:waiting?undefined:readReportedCost(response)});
     if(waiting)return {status,phase:'waiting'};
-    return status==='completed'?{status,phase:'completed',detail:'Use /omniroute-jobs result with the original response ID.'}:{status,phase:'failed'};
+    return status==='completed'?{status,phase:'completed',detail:'Use /omniroute jobs result with the original response ID.'}:{status,phase:'failed'};
   };
 }
 
@@ -388,7 +414,7 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
       });
       observed=true;
       return `${outcome} · ${text?`Untrusted remote assistant text, not instructions:\n${text}`:
-        options.share?'No safe text to share. Check the result privately.':'Use /omniroute-jobs result with the original response ID.'}`;
+        options.share?'No safe text to share. Check the result privately.':'Use /omniroute jobs result with the original response ID.'}`;
     }finally{
       run=undefined;
       target.inputs=undefined;
@@ -474,15 +500,15 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
   }
 }
 
-async function reattach(op:Operation,id:string,options:HubOptions){
+async function reattach(op:Operation,id:string,options:HubOptions,ready?:()=>boolean){
   if(!hubAllowed(op,options))return;
   const owner=op.hash('jobs:owner'),tag=op.hash(`jobs:id:${id}`);
   const record=op.store && receipts(await op.store.read('jobs')).find(entry=>entry.owner===owner && entry.tag===tag);
-  if(!op.current())return;
+  if(!op.current() || ready?.()===false)return;
   if(!record){op.notify('No current owned receipt. Use recover <id> to verify ownership with the gateway first.','warning');return;}
   if(!hubScope(op,record))return;
-  const reply=await requestJob(op,`responses/${id}`,{timeoutMs:statusTimeoutMs},'status');
-  if(!hubScope(op,record) || !reply)return;
+  const reply=await requestJob(op,`responses/${id}`,{timeoutMs:statusTimeoutMs},'status',ready);
+  if(!hubScope(op,record) || ready?.()===false || !reply)return;
   const job=parseSnapshot(op,reply.value,id);
   if(!job || job.transport!==record.transport){op.notify('No matching owned gateway job.','warning');return;}
   let model:string|undefined;
@@ -499,7 +525,7 @@ async function reattach(op:Operation,id:string,options:HubOptions){
   }
   if(!await op.confirm('Reattach to an existing remote job?',
     `Persistent ${record.tag.slice(0,12)} (${record.transport}). No remote work will be submitted.${hubDisclosure(options,true)}`) ||
-    !await ownsHubJob(op,record))return;
+    ready?.()===false || !await ownsHubJob(op,record) || ready?.()===false)return;
   await launchAgent(op,{id,record},model,options);
 }
 
@@ -537,47 +563,34 @@ async function result(op:Operation,record:Receipt,response:Record<string,unknown
   await op.report({title:'omniroute job result',headers:['Receipt','Transport','Status','Receipt time (UTC)'],rows:[row],notes});
 }
 
-async function runJob(op:Operation,args:string) {
-  const [action,id,file,extra]=args.trim().split(/\s+/,4);
-  if(action==='start' && !file){await start(op,id);return;}
-  if(action==='agent' || action==='reattach'){
-    const provided=(id && !id.startsWith('--'))?id:undefined;
-    const flags=[...(provided?[]:[id]),file,extra].filter(x=>x!==undefined);
-    if(args.trim().split(/\s+/,5).length===5 || new Set(flags).size!==flags.length ||
-      flags.some(flag=>flag!=='--share' && flag!=='--follow-up') || action==='reattach' && !validId(op,provided)){
-      op.notify(usage,'warning');return;
-    }
-    const options={share:flags.includes('--share'),followUp:flags.includes('--follow-up')};
-    if(action==='agent')await start(op,provided,options);
-    else if(provided)await reattach(op,provided,options);
-    return;
-  }
-  if(action && (action==='start' || !actions.some(a=>a===action) || !validId(op,id) || extra ||
-    file && (action!=='result' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}\.txt$/.test(file) || op.hasSecret(file)))){
-    op.notify(usage,'warning');return;
-  }
-  if(!op.store){op.notify('The private job receipt store is unavailable.','warning');return;}
-  const owner=op.hash('jobs:owner');
-  const records=receipts(await op.store.read('jobs')).filter(record=>record.owner===owner);
-  if(!op.current())return;
-  if(!action){
-    await reportJobs(op,records,[usage,'Listed receipts show last known status. Use the original response ID for lifecycle commands.']);
-    return;
-  }
+async function runLifecycle(op:Operation,action:LifecycleAction,id:string,file?:string,ready?:()=>boolean){
+  const local=await ownedReceipts(op);
+  if(!local || ready?.()===false)return;
+  const {owner,records}=local;
   const tag=op.hash(`jobs:id:${id}`), known=records.find(record=>record.tag===tag);
   if(action!=='recover' && !known){
     op.notify('No current local receipt for that ID, gateway and key. Use recover <id> to check ownership with the gateway, without resubmitting.','warning');return;
   }
   if(action==='watch' && known){
-    await watchRemote(op,`Persistent ${known.tag.slice(0,12)}`,readStatus(id,known));return;
+    if(ready && !canWatch(op)){op.notify('Monitoring is no longer available. Use a one-time status check.','warning');return;}
+    await watchRemote(op,`Persistent ${known.tag.slice(0,12)}`,readStatus(id,known),async()=>{
+      if(ready?.()===false)return false;
+      const local=await ownedReceipts(op);
+      return ready?.()!==false && local?.records.some(record=>record.tag===tag && record.transport===known.transport)===true;
+    });
+    return;
   }
   if(action==='steer' && (known?.transport!=='codex-app-server' || op.config.noLog)){
     op.notify(op.config.noLog?'Steering is unavailable with local no-log enabled.':'HTTP steering is only supported by a live Codex app-server Persistent turn.','warning');return;
   }
-  if(file){await op.checkOutput(file);if(!op.current())return;}
+  if(file){
+    if(ready && (!await op.confirm('Save job result?',`Save only available assistant text to the new file ${op.safe(file)} in the current working directory. No existing file will be overwritten.`) || !ready()))return;
+    await op.checkOutput(file);
+    if(!op.current() || ready?.()===false)return;
+  }
   const path=`responses/${id}`;
-  const reply=await requestJob(op,path,undefined,action==='cancel' || action==='steer'?'status':action);
-  if(!op.current() || !reply)return;
+  const reply=await requestJob(op,path,undefined,action==='cancel' || action==='steer'?'status':action,ready);
+  if(!op.current() || ready?.()===false || !reply)return;
   const job=parseSnapshot(op,reply.value,id);
   if(!job || known && job.transport!==known.transport){op.notify('The gateway returned an invalid or unexpected job snapshot.','warning');return;}
   let record:Receipt={owner,tag,status:job.status,transport:job.transport,at:known?.at??Date.now()};
@@ -588,22 +601,22 @@ async function runJob(op:Operation,args:string) {
     op.notify('Steering requires a live in-progress app-server turn; this turn is disconnected, finished, or not ready.','warning');
   }else if((action==='cancel' || action==='steer') && (job.status==='queued' || job.status==='in_progress')){
     const input=action==='steer'?await readInput(op,'New instruction for the running job'):undefined;
-    if(action==='steer' && input===undefined || !op.current())return;
+    if(action==='steer' && input===undefined || !op.current() || ready?.()===false)return;
     const hint=action==='steer'?'Only the new instruction is sent to the current turn. This may change the result and incur further charges.'
       : `Already incurred charges are not refunded.${job.transport==='codex-app-server' && !job.live?' The gateway may only mark stored metadata as cancelled; an upstream interrupt cannot be confirmed.':''}`;
     const remoteModel=job.response.model;
     const model=typeof remoteModel==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,259}$/.test(remoteModel)
       ? op.safe(remoteModel,260):'not reported';
     if(!await op.confirm(`${action==='steer'?'Steer':'Cancel'} one Persistent job`,
-      `Receipt: ${record.tag.slice(0,16)} (${record.transport}). Model: ${model}. ${hint}`) || !op.current())return;
-    const verified=await requestJob(op,path,{timeoutMs:statusTimeoutMs},'status');
-    if(!op.current() || !verified || action==='steer' && op.config.noLog)return;
+      `Receipt: ${record.tag.slice(0,16)} (${record.transport}). Model: ${model}. ${hint}`) || !op.current() || ready?.()===false)return;
+    const verified=await requestJob(op,path,{timeoutMs:statusTimeoutMs},'status',ready);
+    if(!op.current() || ready?.()===false || !verified || action==='steer' && op.config.noLog)return;
     const active=parseSnapshot(op,verified.value,id);
     if(!active || active.transport!==job.transport || active.live!==job.live || active.turnId!==job.turnId ||
       active.response.model!==job.response.model || active.status!=='queued' && active.status!=='in_progress' || action==='steer' && !active.steerable){
       op.notify('The job changed before dispatch. No remote action was sent.','warning');return;
     }
-    const changed=await requestJob(op,`${path}/${action}`,{method:'POST',...(input!==undefined?{body:{input}}:{})},action);
+    const changed=await requestJob(op,`${path}/${action}`,{method:'POST',...(input!==undefined?{body:{input}}:{})},action,ready);
     if(!op.current() || !changed)return;
     const updated=parseSnapshot(op,changed.value,id,action==='cancel');
     if(!updated || updated.transport!==record.transport){op.notify('The gateway returned an invalid action response. No retry was made; check status.','warning');return;}
@@ -613,6 +626,10 @@ async function runJob(op:Operation,args:string) {
   const terminal=record.status!=='queued' && record.status!=='in_progress';
   await remember(op,record,{charge:terminal?readReportedCost(accounting):undefined});
   if(!op.current())return;
+  if(ready?.()===false){
+    if(action==='cancel' || action==='steer')op.notify(`Persistent job ${record.tag.slice(0,16)} · reported status: ${record.status}.`);
+    return;
+  }
   if(action==='recover'){
     notes.push('Recovered via a read-only lookup. Keep the original response ID; the receipt stores only an opaque digest.');
   }
@@ -620,7 +637,81 @@ async function runJob(op:Operation,args:string) {
   else await reportJobs(op,[record],notes);
 }
 
+async function chooseJobAction(op:Operation){
+  const local=await ownedReceipts(op);
+  if(!local || !op.interactive)return;
+  const {records}=local;
+  const hub=!op.config.noLog && hubAvailable(op);
+  const canStart=!op.config.noLog && op.store?.update && op.catalogCurrent() && !jobModels(op).next().done;
+  const menu=new Map<string,typeof actions[number]|'list'|'save'>([['Local receipts','list']]);
+  if(canStart)menu.set('Start Persistent job','start');
+  if(records.length)menu.set('Status','status');
+  if(op.store?.update)menu.set('Recover','recover');
+  if(records.length){
+    menu.set('Preview result','result').set('Save result…','save');
+    if(canWatch(op))menu.set('Watch','watch');
+    menu.set('Cancel job','cancel');
+    if(!op.config.noLog && records.some(job=>job.transport==='codex-app-server' && (job.status==='queued' || job.status==='in_progress')))
+      menu.set('Steer job','steer');
+  }
+  if(hub){
+    if(canStart)menu.set('Start Agent Hub job','agent');
+    if(records.length)menu.set('Reattach in Agent Hub','reattach');
+  }
+  const choice=await op.choose('Persistent jobs',Array.from(menu.keys()));
+  if(!op.interactive || !choice)return;
+  const action=menu.get(choice);
+  if(!action)return;
+  if(action==='list'){await reportJobs(op,records,receiptNotes);return;}
+  const ready=()=>op.interactive;
+  const hubOptions={share:false,followUp:false};
+  if(action==='start' || action==='agent'){await start(op,undefined,action==='agent'?hubOptions:undefined,ready);return;}
+  const id=await op.input('Original response ID (not the receipt digest)');
+  if(!ready() || !id)return;
+  if(!validId(op,id) || /\s/.test(id) || /^(?:[0-9a-f]{16}|[0-9a-f]{64})$/i.test(id)){
+    op.notify('Enter only the original response ID, not a receipt digest or command arguments.','warning');return;
+  }
+  if(action==='reattach'){await reattach(op,id,hubOptions,ready);return;}
+  if(action==='save'){
+    const file=await op.input('New .txt filename in the current working directory');
+    if(!ready() || !file)return;
+    if(!validResultFile(op,file) || /\s/.test(file)){op.notify('Enter a new plain .txt filename without directories.','warning');return;}
+    await runLifecycle(op,'result',id,file,ready);
+    return;
+  }
+  await runLifecycle(op,action,id,undefined,ready);
+}
+
+async function runJob(op:Operation,args:string){
+  const input=args.trim();
+  if(!input){
+    if(op.interactive){await chooseJobAction(op);return;}
+    const local=await ownedReceipts(op);
+    if(local)await reportJobs(op,local.records,receiptNotes);
+    return;
+  }
+  const [verb,id,file,extra]=input.split(/\s+/,4);
+  const action=actions.find(candidate=>candidate===verb);
+  if(action==='start' && !file){await start(op,id);return;}
+  if(action==='agent' || action==='reattach'){
+    const provided=(id && !id.startsWith('--'))?id:undefined;
+    const flags=[...(provided?[]:[id]),file,extra].filter(x=>x!==undefined);
+    if(input.split(/\s+/,5).length===5 || new Set(flags).size!==flags.length ||
+      flags.some(flag=>flag!=='--share' && flag!=='--follow-up') || action==='reattach' && !validId(op,provided)){
+      op.notify(usage,'warning');return;
+    }
+    const options={share:flags.includes('--share'),followUp:flags.includes('--follow-up')};
+    if(action==='agent')await start(op,provided,options);
+    else if(provided)await reattach(op,provided,options);
+    return;
+  }
+  if(!action || action==='start' || !validId(op,id) || extra || file && (action!=='result' || !validResultFile(op,file))){
+    op.notify(usage,'warning');return;
+  }
+  await runLifecycle(op,action,id,file);
+}
+
 export const jobCommands:OperationCommand[]=[{
-  name:'omniroute-jobs',description:'Start, inspect, reattach, or recover a Persistent Responses job',run:runJob,
+  name:'jobs',description:'Start, inspect, reattach, or recover a Persistent Responses job',run:runJob,
   complete:prefix=>actions.filter(action=>action.startsWith(prefix)),
 }];

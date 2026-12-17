@@ -42,7 +42,7 @@ export function recordQuota(report:UsageReport,baseUrl:string,key:string,legacy:
   if(live && Array.isArray(status?.limits))for(const raw of status.limits){
     const limit=asRecord(raw),scope=asRecord(limit?.scope),reset=timestamp(limit?.resetAt);
     if(!limit || !scope || !(reset>now) || !(timestamp(limit.periodStartAt)<=at) || typeof limit.exceeded!=='boolean' ||
-      !['daily','weekly','monthly'].includes(String(limit.window)) ||
+      (limit.window!=='daily' && limit.window!=='weekly' && limit.window!=='monthly') ||
       !(limit.source==='usage_limit' && limit.metric==='usd' || limit.source==='token_limit' && limit.metric==='tokens' ||
         limit.source==='key_quota' && limit.metric==='requests'))continue;
     if(scope.type==='global' && scope.value==null){

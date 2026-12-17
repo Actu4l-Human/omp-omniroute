@@ -119,7 +119,7 @@ const verdict=(confirmed:boolean)=>confirmed?'confirmed':'not confirmed';
 async function inspectCombos(op:Operation,args:string):Promise<void> {
   let name=args.trim();
   const chat=visibleChat(op);
-  const notFound='Combo not found in the current visible chat catalog. Run /omniroute-combos to list visible combos.';
+  const notFound='Combo not found in the current visible chat catalog. Run /omniroute route combos to list visible combos.';
   if(name && chat.get(name)?.metadata.raw.owned_by!=='combo'){
     if(isCurrent(op))op.notify(notFound,'warning');
     return;
@@ -152,7 +152,7 @@ async function inspectCombos(op:Operation,args:string):Promise<void> {
     await publish(op,{title:'omniroute combos',headers:['Combo','Strategy','Listed steps','Cache protection','Pricing'],
       rows:Array.from(combos.values(),combo=>({cells:[combo.name,combo.strategy,String(combo.members.length),cacheProtection(combo),pricing(combo.chat)],
         details:[`Catalog limits: ${limits(combo.chat)}`]})),
-      notes:['Run /omniroute-combos <name> to inspect members and confirmed capabilities. Only visible chat combos are shown.'],
+      notes:['Run /omniroute route combos <name> to inspect members and confirmed capabilities. Only visible chat combos are shown.'],
       empty:'No combos from this endpoint are present in the current chat catalog.'});
     return;
   }
@@ -290,7 +290,7 @@ async function inspectRouting(op:Operation,args:string):Promise<void> {
   const notes=['Session events require an exact request-id match in the current session. Unmatched events are never displayed.',
     'Retries and fallback are not confirmed by the gateway event ring; only an explicit local response observation is shown.',
     'The gateway may record a different internal ID than it returns to the client; absence of a match is not evidence that routing did not occur.',
-    'Use /omniroute-routing auto or /omniroute-routing auto/<channel> for a current candidate pool.'];
+    'Use /omniroute route auto or /omniroute route auto/<channel> for a current candidate pool.'];
   if(knownOutcomes>0)notes.unshift(`Matched session events with a reported outcome: ${successful} of ${knownOutcomes} successful.`);
   if(!rows.length && quality)notes.unshift('No exact request-id matches in the current session.');
   if(quality)rows.push(quality);
@@ -299,6 +299,6 @@ async function inspectRouting(op:Operation,args:string):Promise<void> {
 }
 
 export const explorerCommands:OperationCommand[]=[
-  {name:'omniroute-combos',description:'Inspect visible combo strategies, members and capabilities: /omniroute-combos [name]',run:inspectCombos},
-  {name:'omniroute-routing',description:'Inspect session routing or visible auto candidates: /omniroute-routing [auto|auto/<channel>]',run:inspectRouting},
+  {name:'route combos',description:'Inspect visible combo strategies, members and capabilities: /omniroute route combos [name]',run:inspectCombos},
+  {name:'route',description:'Inspect session routing or visible auto candidates: /omniroute route [auto|auto/<channel>]',run:inspectRouting},
 ];

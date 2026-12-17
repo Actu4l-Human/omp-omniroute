@@ -163,6 +163,14 @@ test('C1 control characters are removed from names and reject IDs',()=>{
   assert.deepEqual(result.models.map(({id,name})=>[id,name]),[['c1','Readable']]);
   assert.equal(result.diagnostics.skippedByReason.invalid,1);
 });
+test('unsafe Unicode cannot rename or disguise a native selector, including a split display surrogate',()=>{
+  const id='供应商/𠮷-model';
+  const rows=[chat({id,name:'Clear\u202E\u2066\u2028\u200B text'}),chat({id:'edge',name:'x'.repeat(239)+'𠮷'})];
+  const bad=['a\u202Eb','a\u2066b','a\u200Bb','a\u2028b','a\u2029b','a\ud800b','a\udfffb'];
+  const {models,diagnostics}=mapCatalog({data:[...rows,...bad.map(id=>chat({id}))]},config());
+  assert.deepEqual(models.map(m=>[m.id,m.name]),[[id,'Clear text'],['edge','x'.repeat(239)]]);
+  assert.equal(diagnostics.skippedByReason.invalid,bad.length);
+});
 test('only nonblank bounded control-free IDs can identify models, without rewriting them',()=>{
   const ids=[' ', '\u00a0', 'x\u007f', 'x\u009f', 'x\n', 'x'.repeat(513), 42, null, 'x'.repeat(512), 'a/b c'];
   assert.deepEqual(ids.filter(isModelId),['x'.repeat(512),'a/b c']);
@@ -184,6 +192,47 @@ test('only unambiguous image-generation endpoints imply images; prompt-based edi
     ['openrouter/krea/k3-edit','openai-images',['text','image']],
   ]);
   assert.deepEqual([...result.rejections],[['topaz/topaz-enhance',['unsupported-input']]]);
+});
+test('legacy specialty-only endpoints use native transports without guessing from the ID or widening ambiguous routes',()=>{
+  const input=[
+    {id:'vendor/search',supported_endpoints:['embeddings'],capabilities:{tool_calling:false}},
+    {id:'vendor/score',supported_endpoints:['rerank','rerank']},
+    {id:'vendor/speak',supported_endpoints:['audio-speech']},
+    {id:'vendor/hear',type:'audio',supported_endpoints:['audio-transcriptions']},
+    {id:'vendor/by-format',api_format:'embeddings'},
+    {id:'vendor/conversation',supported_endpoints:['embeddings','chat']},
+    {id:'vendor/responses',supported_endpoints:['responses','rerank']},
+    {id:'vendor/ordinary-embed'},
+    {id:'vendor/decision',api_format:'systemone'},
+    {id:'vendor/edit-only',supported_endpoints:['images-edits']},
+    {id:'vendor/ambiguous',supported_endpoints:['rerank','embeddings']},
+    {id:'vendor/dual-audio',supported_endpoints:['audio-speech','audio-transcriptions']},
+    {id:'vendor/audio',supported_endpoints:['audio']},
+    {id:'vendor/video',supported_endpoints:['videos']},
+    {id:'vendor/wrong-type',type:[]},
+  ];
+  const result=mapCatalog({data:input},config(),{},true);
+  assert.deepEqual(result.models.map(m=>[m.id,m.api]),[
+    ['vendor/search','openai-embeddings'],['vendor/score','openrouter-rerank'],['vendor/speak','openai-speech'],
+    ['vendor/hear','openai-transcriptions'],['vendor/by-format','openai-embeddings'],
+    ['vendor/conversation','openai-completions'],['vendor/responses','openai-responses'],['vendor/ordinary-embed','openai-completions'],
+  ]);
+  assert.deepEqual([...result.rejections],input.slice(8).map(({id})=>[id,['unsupported-type']]));
+  const override=mapCatalog({data:input},config(),{'vendor/ambiguous':{api:'openrouter-rerank'}});
+  assert.equal(override.metadata.get('vendor/ambiguous')?.kind,'rerank');
+});
+test('structured-output declarations retain true, false and unreported separately from tool support',()=>{
+  const data=[
+    {id:'structured',capabilities:{structured_output:true}},
+    {id:'tools',capabilities:{structured_output:false,tool_calling:true}},
+    {id:'absent'},{id:'wrong',capabilities:{structured_output:'true'}},
+    {id:'media',type:'image',capabilities:{structured_output:true}},
+  ];
+  const result=mapCatalog({data},config());
+  assert.deepEqual([...result.metadata.values()].map(m=>[m.structuredOutput,m.tools]),[
+    [true,null],[false,true],[undefined,null],[undefined,null],[undefined,null],
+  ]);
+  assert.equal(result.models[0].supportsTools,undefined);
 });
 test('selects embedding and image transports and excludes unsupported types', () => {
   const {models} = mapCatalog({data:[chat({id:'embed',type:'embedding'}),chat({id:'image',type:'image'}),chat({id:'audio',type:'audio'})]},config());
@@ -414,6 +463,17 @@ test('[PR19] only explicit speech route overrides can bypass a transcription-onl
     assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api]),[[id,'tts','openai-speech']]);
   }
 });
+test('speech-only nodes cannot publish phantom transcription without an explicit route override',()=>{
+  const id='speaker/voice';
+  const data=['transcription','speech'].map(subtype=>({id,type:'audio',subtype,supported_endpoints:['audio-speech']}));
+  for(const pair of [data,data.toReversed()]){
+    const {models,speechTwins}=mapCatalog({data:pair},config());
+    assert.deepEqual(models.map(m=>[m.id,m.kind]),[[id,'tts']]);
+    assert.equal(speechTwins,undefined);
+  }
+  const result=mapCatalog({data},config(),{[id]:{api:'openai-transcriptions'}});
+  assert.deepEqual(result.models.map(m=>[m.id,m.kind]),[[id,'stt']]);
+});
 test('[PR19] explicit speech, duplex and legacy audio endpoints retain genuine speech twins',()=>{
   for(const supported_endpoints of [['audio-speech'],['audio-transcriptions','audio-speech'],['audio']]){
     const speech={...syncedSpeech,supported_endpoints};
@@ -531,9 +591,12 @@ test('Hyperbolic Melo and registered MiniMax speech stay MP3-only despite incomp
     {...speech,id:'other/melo-tts',owned_by:'other',speech_formats:['wav']},
     {...custom,id:'minimax/foreign',owned_by:'other',speech_formats:['wav']},
     {...custom,id:'other/speech-studio',owned_by:'minimax',speech_formats:['pcm']},
-    {...custom,id:'minimax/asr',owned_by:'minimax',subtype:'transcription'},
+    {...custom,id:'minimax/asr',owned_by:'minimax',subtype:'transcription',api_format:'audio-transcriptions',supported_endpoints:['audio-transcriptions']},
+    {...custom,id:'minimax/phantom-asr',owned_by:'minimax',subtype:'transcription'},
   ];
-  assert.deepEqual(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]),[
+  const result=mapCatalog({data},config());
+  assert.deepEqual(result.rejections.get('minimax/phantom-asr'),['unsupported-type']);
+  assert.deepEqual(result.models.map(m=>[m.id,m.speechFormats]),[
     [hyperbolic,['mp3']],['hyperbolic/studio',['mp3']],[minimax,['mp3']],
     ['minimax/unregistered',['wav']],['other/melo-tts',['wav']],
     ['minimax/foreign',['wav']],['other/speech-studio',['pcm']],['minimax/asr',undefined],

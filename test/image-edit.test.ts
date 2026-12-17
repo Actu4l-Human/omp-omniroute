@@ -6,7 +6,8 @@ import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerImageEdit} from '../src/image-edit.ts';
-import {credentialDigest,type Operation} from '../src/operations.ts';
+import type {Operation} from '../src/operations.ts';
+import {credentialDigest} from '../src/redaction.ts';
 import type {Registration} from '../src/registration.ts';
 
 const root='http://127.0.0.1:7890/proxy';
@@ -58,12 +59,12 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
       catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])},
     };},
   } as unknown as Registration;
-  const action=registerImageEdit(pi as unknown as ExtensionAPI,config,async(input,init)=>{
+  const action=registerImageEdit({pi:pi as unknown as ExtensionAPI,add:pi.registerCommand},config,async(input,init)=>{
     const headers=new Headers(init?.headers);
     marks.push('post');calls.push({url:String(input),method:init?.method,redirect:init?.redirect,key:headers.get('authorization'),body:JSON.parse(String(init?.body))});
     return serve(init);
   },provider);
-  const run=(args=command)=>commands.get('omniroute-image-edit')!.handler(args,ctx);
+  const run=(args=command)=>commands.get('media edit')!.handler(args,ctx);
   return {cwd,file,put,notices,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
 }
 

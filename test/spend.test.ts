@@ -12,6 +12,23 @@ const payload=(extra:Record<string,unknown>={})=>({
 test('spend endpoint preserves the proxy prefix and range query',()=>{
   assert.equal(gatewayUrl(config,'meUsage','','?range=7d'),'http://127.0.0.1:20128/prefix/v1/me/usage?range=7d');
 });
+test('provider breakdown discloses overflow and unsafe labels without changing gateway totals',()=>{
+  const byProvider=Array.from({length:20},(_,i)=>({provider:`provider-${i+1}`,requests:1,costUsd:i===19?0:1}));
+  const complete=mapSpend(payload({byProvider,summary:{requests:20,costUsd:19}}),'7d');
+  assert.deepEqual(JSON.parse(JSON.stringify(complete)).byProvider.at(-1),{provider:'provider-20',requests:1,costUsd:0});
+  assert.equal(complete.byProviderTruncated,undefined);
+  const summary={requests:21,costUsd:21};
+  for(const provider of ['provider-21','private@example.test']){
+    const extra={provider,requests:1,costUsd:2};
+    const partial=mapSpend(payload({byProvider:provider==='provider-21'?[...byProvider,extra]:[extra,...byProvider],summary}),'7d');
+    assert.equal(JSON.parse(JSON.stringify(partial)).byProviderTruncated,true);
+    assert.equal(partial.byModelTruncated,false);
+    assert.equal(partial.coverage?.truncatedByRetention,false);
+    assert.partialDeepStrictEqual(partial.summary,summary);
+    assert.deepEqual(partial.byProvider,complete.byProvider);
+    assert.doesNotMatch(JSON.stringify(partial),/private@example/);
+  }
+});
 test('daily usage keeps UTC dates and distinct cross-provider model totals instead of inventing missing days',()=>{
   const r=mapSpend(payload({daily:[{date:'2026-11-28',requests:1,totalTokens:10,costUsd:0},
     {date:'2026-11-26',requests:2,totalTokens:5,costUsd:1.5},{date:'2026-11-31',requests:9}],
@@ -20,7 +37,54 @@ test('daily usage keeps UTC dates and distinct cross-provider model totals inste
       {date:'2026-11-28',model:'other',totalTokens:4,costUsd:0},{date:'2026-11-28',model:'C:\\private\\path'}]}),'7d');
   assert.deepEqual(r.daily?.map(d=>[d.date,d.requests,d.costUsd]),[['2026-11-26',2,1.5],['2026-11-28',1,0]]);
   assert.deepEqual(r.dailyByModel?.map(d=>[d.date,d.model,d.totalTokens]),[['2026-11-26','m',5],['2026-11-28','m',6],['2026-11-28','other',4]]);
+  assert.equal(r.dailyTruncated,true);
+  assert.equal(r.dailyByModelTruncated,true);
 });
+
+function utcRow(i:number){
+  return {date:new Date(Date.UTC(2026,0,1+i)).toISOString().slice(0,10),totalTokens:i};
+}
+test('daily series keep 91 UTC dates but disclose any bounded omissions separately',()=>{
+  const daily=Array.from({length:91},(_,i)=>utcRow(i));
+  const dailyByModel=daily.map(row=>({...row,model:'m'}));
+  const atLimit=mapSpend(payload({range:'90d',daily,dailyByModel}),'90d');
+  assert.deepEqual(atLimit.daily,daily);
+  assert.deepEqual(atLimit.dailyByModel,dailyByModel);
+  assert.equal(atLimit.dailyTruncated,undefined);
+  assert.equal(atLimit.dailyByModelTruncated,undefined);
+  const overLimit=mapSpend(payload({range:'90d',daily:[...daily,utcRow(91)],dailyByModel}),'90d');
+  assert.equal(overLimit.dailyTruncated,true);
+  assert.equal(overLimit.dailyByModelTruncated,undefined);
+  assert.deepEqual(overLimit.daily,daily);
+  const modelOverLimit=mapSpend(payload({range:'90d',daily,dailyByModel:[...dailyByModel,{...utcRow(91),model:'m'}]}),'90d');
+  assert.equal(modelOverLimit.dailyByModelTruncated,true);
+  assert.equal(modelOverLimit.dailyTruncated,undefined);
+  assert.deepEqual(modelOverLimit.dailyByModel,dailyByModel);
+  assert.deepEqual(modelOverLimit.summary,atLimit.summary);
+});
+
+test('a 51st daily model is disclosed without claiming missing range-wide model rows',()=>{
+  const dailyByModel=Array.from({length:50},(_,i)=>({date:'2026-11-28',model:`model-${String(i).padStart(2,'0')}`,totalTokens:1}));
+  const atLimit=mapSpend(payload({byModel:[],dailyByModel}),'7d');
+  assert.deepEqual(atLimit.dailyByModel,dailyByModel);
+  assert.equal(atLimit.dailyByModelTruncated,undefined);
+  const overLimit=mapSpend(payload({byModel:[],dailyByModel:[...dailyByModel,{date:'2026-11-28',model:'model-50',totalTokens:2}]}),'7d');
+  assert.equal(overLimit.dailyByModelTruncated,true);
+  assert.equal(overLimit.byModelTruncated,false);
+  assert.deepEqual(overLimit.dailyByModel,dailyByModel);
+});
+
+test('different models that clip to one label cannot be mixed into the same daily drilldown',()=>{
+  const prefix='m'.repeat(120),date='2026-11-28';
+  const r=mapSpend(payload({byModel:[{provider:'p',model:prefix+'A',totalTokens:1}],dailyByModel:[
+    {date,model:prefix+'B',totalTokens:5},
+    {date,model:prefix+'A',totalTokens:1},
+    {date:'2026-11-27',model:prefix+'B',totalTokens:7},
+  ]}),'7d');
+  assert.deepEqual(r.dailyByModel,[{date,model:prefix,totalTokens:1}]);
+  assert.equal(r.dailyByModelTruncated,true);
+});
+
 
 test('a rolling one-day range can cover two UTC dates, never a date outside the reported window',()=>{
   const r=mapSpend(payload({range:'1d',generatedAt:'2026-11-29T02:00:00+02:00',
@@ -39,7 +103,8 @@ test('schema-shaped usage maps billed and list-price totals without inventing ab
   assert.equal(r.notes.length,1);assert.match(r.notes[0],/billed cost/);
 });
 test('the requested range wins over the echoed one and model rows are bounded',()=>{
-  const rows=Array.from({length:52},(_,i)=>({model:`m${i}`,requests:52-i}));
+  const rows=Array.from({length:51},(_,i)=>({model:`m${i}`,requests:51-i}));
+  assert.equal(mapSpend(payload({byModel:rows.slice(0,50)}),'7d').byModelTruncated,false);
   const r=mapSpend(payload({range:'1d',byModel:rows}),'90d');
   assert.equal(r.range,'90d');assert.equal(r.byModel.length,50);assert.equal(r.byModelTruncated,true);assert.equal(r.byModel[49].model,'m49');
   assert.equal(mapSpend(payload({byModelTruncated:true}),'7d').byModelTruncated,true);
@@ -104,6 +169,33 @@ test('[AUD-004] key spend rejects HTTP 200 failure envelopes, not valid zero tot
   }
   const zero=await fetchSpend(config,'secret','7d',fixtureFetch(async()=>Response.json({range:'7d',summary:{requests:0,costUsd:0},byModel:[],byProvider:[]})));
   assert.deepEqual([zero.summary.requests,zero.summary.costUsd],[0,0]);
+});
+
+test('missing breakdown series leave omissions unknown and preserve zero versus absent metrics',()=>{
+  const r=mapSpend({summary:{requests:0,costUsd:0}},'1d');
+  assert.deepEqual(r.byProvider,[]);
+  assert.deepEqual(r.byModel,[]);
+  assert.equal(r.daily,undefined);
+  assert.equal(r.dailyByModel,undefined);
+  assert.equal(r.byProviderTruncated,undefined);
+  assert.equal(r.dailyTruncated,undefined);
+  assert.equal(r.dailyByModelTruncated,undefined);
+  assert.equal(r.summary.costUsd,0);
+  assert.equal(r.summary.listPriceUsd,undefined);
+});
+
+test('matching cost and tokens cannot establish complete model shares when requests disagree',async()=>{
+  const sharesConfig={...config,usageShares:true};
+  const data=payload({coverage:{from:'2026-11-22T00:00:00Z',to:'2026-11-29T00:00:00Z',truncatedByRetention:false},
+    summary:{requests:2,costUsd:1,totalTokens:10},byModel:[{model:'m',provider:'p',requests:2,costUsd:1,totalTokens:10}],
+    dailyByModel:[{date:'2026-11-29',model:'private@example.test',totalTokens:1}]});
+  const spend=(requests:number)=>fetchSpend(sharesConfig,'fixture-key','7d',fixtureFetch(async()=>Response.json({
+    ...data,byModel:[{...data.byModel[0],requests}],
+  })));
+  assert.deepEqual((await spend(2)).modelShares?.map(row=>row.shares[0]),[
+    {modelId:'p · m',usedPercentage:100},{modelId:'p · m',usedPercentage:100},
+  ]);
+  assert.equal((await spend(1)).modelShares,undefined);
 });
 
 test('an invalid range is rejected before any request',async()=>{

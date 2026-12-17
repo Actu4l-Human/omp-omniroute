@@ -47,6 +47,12 @@ test('credit metering is distinct from unknown pricing but ignores changes to un
   const after=catalog([row('a',{owned_by:'kiro',pricing:{input:4,output:8,long_context:{threshold:10,input:6}}})]);
   assert.equal(diffCatalog(before,after),undefined);
 });
+test('a structured-output declaration can disappear or be explicitly disabled without changing tool support',()=>{
+  const variants=[true,false,undefined,'yes'].map(structured_output=>catalog([row('m',{capabilities:{structured_output,tool_calling:true}})]));
+  assert.deepEqual(diffCatalog(variants[0],variants[1])?.changed[0]?.categories,['capabilities']);
+  assert.deepEqual(diffCatalog(variants[1],variants[2])?.changed[0]?.categories,['capabilities']);
+  assert.equal(diffCatalog(variants[2],variants[3]),undefined);
+});
 test('changing an always-on thinking policy is a capability change even when tiers do not change',()=>{
   const variants=[false,true].map(always_reasons=>catalog([row('m',{capabilities:{always_reasons,effort_tiers:['medium']}})]));
   assert.deepEqual(diffCatalog(variants[0],variants[1])?.changed[0]?.categories,['capabilities']);

@@ -1,0 +1,138 @@
+import {expect,test} from 'bun:test';
+import type {AssistantMessage,Context,Model} from '@oh-my-pi/pi-ai';
+import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
+import {buildModel} from '@oh-my-pi/pi-catalog/build';
+import {readConfig} from '../src/catalog.ts';
+import {createOmniRouteStream} from '../src/reported-cost.ts';
+import type {RequestRecord} from '../src/telemetry.ts';
+
+const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-key'});
+const context:Context={messages:[{role:'user',content:'Hello',timestamp:1}]};
+function model(api:'openai-completions'|'openai-responses'){
+  return buildModel({api,id:'fixture',name:'Fixture',provider:'omniroute',baseUrl:config.baseUrl,reasoning:false,input:['text'],
+    cost:{input:1,output:2,cacheRead:0.25,cacheWrite:3},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
+}
+const chat=model('openai-completions'),responses=model('openai-responses');
+const frame=(data:unknown)=>`data: ${JSON.stringify(data)}\n\n`;
+const sse=(id:string,...events:object[])=>new Response(events.map(frame).join('')+'data: [DONE]\n\n',{
+  headers:{'content-type':'text/event-stream','x-omniroute-request-id':id},
+});
+const chatChunk={id:'chatcmpl-fixture',object:'chat.completion.chunk',model:chat.id};
+const chatUsage={prompt_tokens:5000,completion_tokens:100,total_tokens:5100,prompt_tokens_details:{cached_tokens:300}};
+const translated={cache_creation_tokens:1200,cache_creation_in_prompt:false};
+const expiresInFiveMinutes={ephemeral_5m_input_tokens:1200};
+const observedTokens={input:4700,output:100,cacheRead:300,cacheWrite:1200,total:6300};
+const response={id:'resp_fixture',model:responses.id,output:[]};
+const created={type:'response.created',response:{...response,status:'in_progress'}};
+const progress={type:'response.in_progress',response:{...response,status:'in_progress',usage:{
+  input_tokens:5000,output_tokens:100,total_tokens:5100,input_tokens_details:{cached_tokens:300},cost:0.02,
+}}};
+function completed(id:string,usage:object,...previous:object[]){
+  const item={type:'message',id:'msg_fixture',role:'assistant',status:'completed',content:[{type:'output_text',text:'ok'}]};
+  return sse(id,created,...previous,
+    {type:'response.output_item.added',output_index:0,item:{...item,content:[]}},
+    {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:'ok'},
+    {type:'response.output_item.done',output_index:0,item},
+    {type:'response.completed',response:{...response,status:'completed',output:[item],usage}});
+}
+
+async function exchange(target:Model,...replies:Response[]){
+  const records:RequestRecord[]=[];
+  const discarded:{reason:string;usage:AssistantMessage['usage']}[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
+    onRequest:record=>{records.push(record);}},builtins);
+  const events=adapter.native!(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
+    providerRetryWait:async()=>{},
+    onDiscardedAttempt:({usage},reason)=>discarded.push({usage,reason}),
+    fetch:async()=>{
+      const reply=replies.shift();
+      if(!reply)throw new Error('Unexpected fixture request');
+      return reply;
+    },
+  });
+  for await(const _ of events){}
+  const result=await events.result();
+  expect(replies).toEqual([]);
+  expect(records).toHaveLength(1);
+  return {result,record:records[0]!,discarded};
+}
+
+for(const reported of [false,true]){
+  test(`Chat trailing exclusive write usage preserves the base snapshot (reported=${reported})`,async()=>{
+    const wire=sse('chat',
+      {...chatChunk,choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:null}]},
+      {...chatChunk,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{...chatUsage,...(reported?{cost_in_usd_ticks:0}:{})}},
+      {...chatChunk,choices:[],usage:{...(reported?{cost:0.08}:{}),cache_creation:expiresInFiveMinutes,prompt_tokens_details:translated}});
+    const {result,record}=await exchange(chat,wire);
+    expect(result.stopReason).toBe('stop');
+    expect(record.tokens).toEqual(observedTokens);
+    expect(record.cacheWriteTier).toBe('short');
+    // 4,700×$1 + 100×$2 + 300×$0.25 + 1,200×$3, per million.
+    expect(record.estimatedUsd).toBeCloseTo(0.008575,12);
+    if(reported){
+      expect(record.reportedCostSource).toBe('usage.cost_in_usd_ticks');
+      expect(record.cost).toEqual({source:'reported',usd:0});
+      expect(result.usage.cost.total).toBe(0);
+    }else{
+      expect(record.cost.source).toBe('estimated');
+      expect(record.cost.usd).toBeCloseTo(0.008575,12);
+    }
+    // The inspector must not install its reconstructed counters on the SDK output.
+    expect(result.usage.cacheWrite).toBe(0);
+  },5000);
+}
+
+test('Chat in-band error uses the last explicit zeroes without losing prior input',async()=>{
+  const wire=sse('error',
+    {...chatChunk,choices:[{index:0,delta:{role:'assistant',content:'partial'},finish_reason:null}],usage:{
+      ...chatUsage,prompt_tokens_details:{...chatUsage.prompt_tokens_details,...translated,cache_creation:expiresInFiveMinutes},
+    }},
+    {error:{type:'invalid_request_error',code:'invalid_request_error',message:'Fixture stream error'},usage:{
+      completion_tokens:0,prompt_tokens_details:{cache_write_tokens:0,cached_tokens:0},
+    }});
+  const {result,record}=await exchange(chat,wire);
+  expect(result.stopReason).toBe('error');
+  expect(record.tokens).toEqual({input:5000,output:0,cacheRead:0,cacheWrite:0,total:5000});
+  expect(record.cacheWriteTier).toBeUndefined();
+  expect(record.estimatedUsd).toBeCloseTo(0.005,12);
+});
+
+test('Responses completes with a sparse cache receipt and ignores provisional cost',async()=>{
+  const keepalive={type:'response.in_progress',response:{...progress.response,id:'resp_keepalive_omniroute_fixture',usage:{
+    input_tokens:50000,output_tokens:1000,total_tokens:51000,cost:0.5,
+  }}};
+  const {result,record}=await exchange(responses,completed('receipted',{
+    input_tokens_details:translated,cache_creation:expiresInFiveMinutes,
+  },progress,keepalive));
+  expect(result.stopReason).toBe('stop');
+  expect(record.tokens).toEqual(observedTokens);
+  expect(record.estimatedUsd).toBeCloseTo(0.008575,12);
+  expect(record.cost.source).toBe('estimated');
+  expect(result.usage.totalTokens).toBe(0);
+  expect(result.usage.cost.total).toBe(0);
+});
+
+test('Responses prices split TTL evidence on the discarded attempt, not the replacement',async()=>{
+  const first=sse('interrupted',created,progress,
+    {type:'response.in_progress',response:{...response,status:'in_progress',usage:{
+      output_tokens:100,input_tokens_details:{...translated,cache_creation_tokens:400},
+      cache_creation:{ephemeral_5m_input_tokens:400},
+    }}},
+    {type:'response.failed',response:{...response,status:'failed',error:{code:'stream_incomplete',message:'Upstream websocket closed before response.completed'},
+      usage:{input_tokens_details:translated,cache_creation:{ephemeral_1h_input_tokens:800}}}});
+  const replacement=completed('replacement',{input_tokens:9,output_tokens:1,total_tokens:10});
+  const {result,record,discarded}=await exchange(responses,first,replacement);
+  expect(result.stopReason).toBe('stop');
+  expect(discarded).toHaveLength(1);
+  expect(discarded[0]).toMatchObject({reason:'provider-error',usage:{
+    input:4700,output:100,cacheRead:300,cacheWrite:1200,totalTokens:6300,cttl:{ephemeral5m:400,ephemeral1h:800},
+  }});
+  // The one-hour bucket is 2× input price; the five-minute bucket uses the flat $3/M write rate.
+  expect(discarded[0]!.usage.cost.total).toBeCloseTo(0.007775,12);
+  expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:6300});
+  expect(record.requestId).toBe('replacement');
+  expect(record.tokens).toEqual({input:9,output:1,cacheRead:0,cacheWrite:0,total:10});
+  expect(record.reportedUsd).toBeUndefined();
+  expect(record.estimatedUsd).toBeCloseTo(0.000011,12);
+  expect(result.usage.cost.total).toBeCloseTo(0.000011,12);
+},5000);

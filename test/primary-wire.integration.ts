@@ -164,9 +164,9 @@ async function withTranscript(run:Scenario,noLog=false,sticky=false){
       const dispatchLoop=traced(dispatch),refuseLoop=traced(refuse);
       const checkCurrent=async(id?:string)=>{
         if(!id){
-          for(const [command,args] of [['omniroute-sessions','current'],['omniroute-spend','session'],['omniroute-spend','project']] as const){
+          for(const [command,args] of [['usage sessions','current'],['usage spend','session'],['usage spend','project']] as const){
             notice='';
-            await commands.get(command)!(args,ctx);
+            await commands.get('omniroute')!(`${command} ${args}`,ctx);
             expect(credentialIds).toEqual([]);
             expect(lookups).toEqual([]);
             expect(notice).toMatch(/session.*unavailable/i);
@@ -174,14 +174,14 @@ async function withTranscript(run:Scenario,noLog=false,sticky=false){
           return;
         }
         notice='';
-        await commands.get('omniroute-sessions')!('current',ctx);
+        await commands.get('omniroute')!('usage sessions current',ctx);
         expect(credentialIds.splice(0)).toEqual([id]);
         expect(lookups.splice(0)).toEqual([{path:'/v1/me/sessions',tag:tagFor(id),authorization:`Bearer ${keyFor(id)}`}]);
         expect(JSON.parse(notice)).toMatchObject({sessions:[{id:'as_current'}]});
       };
       const checkSpend=async(id:string)=>{
         notice='';
-        await commands.get('omniroute-spend')!('session',ctx);
+        await commands.get('omniroute')!('usage spend session',ctx);
         expect(credentialIds.splice(0)).toEqual([id]);
         expect(lookups.splice(0)).toEqual([{path:'/v1/me/sessions',tag:tagFor(id),authorization:`Bearer ${keyFor(id)}`}]);
         expect(JSON.parse(notice)).toMatchObject({scope:'session',sessionCount:1,summary:{requests:1,costUsd:0.012}});
@@ -194,7 +194,7 @@ async function withTranscript(run:Scenario,noLog=false,sticky=false){
       };
       const history=async(filter:'current'|''='current')=>{
         notice='';
-        await commands.get('omniroute-requests')!(filter,ctx);
+        await commands.get('omniroute')!(`requests ${filter}`,ctx);
         return JSON.parse(notice).requests;
       };
       return {state,freshSession,reload,compacting,compacted,refuse,refuseLoop,beforeTurn,beginTurn,startAgent,

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildRequestHeaders} from '../src/telemetry.ts';
-import {fetchSessions,fetchSessionDetail,mapSessions} from '../src/sessions.ts';
+import {browseSessions,fetchSessions,fetchSessionDetail,mapSessions,sessionPage} from '../src/sessions.ts';
 import {querySessions} from '../src/session-query.ts';
 import {readConfig} from '../src/catalog.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/proxy/v1'});
@@ -142,4 +142,179 @@ test('malformed session lists do not pass as a successful empty report',()=>{
 test('paths in unexpected session labels are not displayed or used as project names',()=>{
   const report=mapSessions({sessions:[{...session,projectName:'C:\\private',client:'/private',lastModel:'../private'}]});
   assert.equal(report.sessions[0].requestCount,4);assert.doesNotMatch(JSON.stringify(report),/private/);
+});
+
+const second={...session,id:'key:def'};
+test('only complete session pages with reliable bounds can navigate',()=>{
+  const first=mapSessions({sessions:[session,second],total:5,limit:2,offset:0});
+  const middle=mapSessions({sessions:[session,second],total:5,limit:2,offset:2});
+  const last=mapSessions({sessions:[session],total:5,limit:2,offset:4});
+  assert.equal(sessionPage(first,-1),undefined);
+  assert.deepEqual(sessionPage(first,1),{offset:2,limit:2});
+  assert.deepEqual(sessionPage(middle,-1),{offset:0,limit:2});
+  assert.deepEqual(sessionPage(middle,1),{offset:4,limit:2});
+  assert.deepEqual(sessionPage(last,-1),{offset:2,limit:2});
+  assert.equal(sessionPage(last,1),undefined);
+  const terminalFull=mapSessions({sessions:[session,second],total:4,limit:2,offset:2});
+  assert.equal(sessionPage(terminalFull,1),undefined);
+  for(const report of [
+    {...middle,total:undefined},{...middle,limit:undefined},{...middle,offset:undefined},
+    {...middle,total:Number.MAX_SAFE_INTEGER+1},{...middle,offset:Number.MAX_SAFE_INTEGER+1},{...middle,limit:1.5},
+    {...middle,total:0},{...middle,total:3},{...middle,total:2},
+    {...middle,sessions:[]},{...middle,sessions:[session]},{...middle,sessions:[session,second,{...second,id:'third'}]},
+    {...middle,sessions:[session,session]},{...middle,incomplete:true},
+    {...last,total:Number.MAX_SAFE_INTEGER,offset:Number.MAX_SAFE_INTEGER-1},
+    mapSessions({sessions:[],total:0,limit:20,offset:0}),
+    mapSessions({sessions:[session,{noId:true}],total:3,limit:2,offset:0}),
+  ]){
+    assert.equal(sessionPage(report,-1),undefined);
+    assert.equal(sessionPage(report,1),undefined);
+  }
+  // The dashboard must not use duplicate rows for navigation; the ordinary report still retains them.
+  const ordinary=mapSessions({sessions:[session,session],total:3,limit:2,offset:0});
+  assert.deepEqual(ordinary.sessions.map(row=>row.id),[session.id,session.id]);
+  assert.equal(sessionPage(ordinary,1),undefined);
+});
+
+test('continuation sends a single bounded GET on the existing prefix and retains the verified current scope',async()=>{
+  const key='fixture-active-key',envKey='fixture-environment-key';
+  const records=[{...session,clientSessionId:tag},{...second,clientSessionId:tag}];
+  let calls=0;
+  const fetchPage=(async (input,init)=>{
+    calls++;
+    const url=new URL(String(input));
+    assert.equal(url.pathname,'/proxy/v1/me/sessions');
+    assert.deepEqual(Object.fromEntries(url.searchParams),{limit:'2',sort:'lastSeen',order:'desc',offset:'2',clientSessionId:tag});
+    assert.equal(init?.method,'GET');
+    assert.equal(init?.body,undefined);
+    assert.equal(init?.redirect,'error');
+    assert.equal(new Headers(init?.headers).get('authorization'),`Bearer ${key}`);
+    assert.doesNotMatch(url.href,/fixture-(?:active|environment)-key|\/private\//);
+    return Response.json({sessions:records,total:5,limit:2,offset:2});
+  }) as typeof fetch;
+  const signal=new AbortController().signal;
+  const report=await browseSessions(config,key,{offset:2,limit:2},fetchPage,signal,envKey,tag);
+  assert.ok('sessions' in report);
+  assert.deepEqual(report.sessions.map(row=>row.id),['key:abc','key:def']);
+  assert.deepEqual([report.offset,report.limit,report.total],[2,2,5]);
+  assert.doesNotMatch(JSON.stringify(report),/clientSessionId|omp-[a-f0-9]{32}/);
+  assert.equal(calls,1);
+  const all=await browseSessions(config,key,{offset:0,limit:2},(async input=>{
+    assert.equal(new URL(String(input)).searchParams.has('clientSessionId'),false);
+    return Response.json({sessions:[],total:0,offset:0,limit:2});
+  }) as typeof fetch,signal);
+  assert.ok('sessions' in all);
+  assert.deepEqual([all.sessions,all.total,all.offset],[[],0,0]);
+});
+
+test('continuations reject a changed or missing position and ignored current filters without broadening or retrying',async()=>{
+  const signal=new AbortController().signal;
+  const page={sessions:[{...session,clientSessionId:tag}],total:3,limit:2,offset:2};
+  for(const [change,expected] of [
+    [{offset:0},/page|paging|offset/i],[{offset:undefined},/page|paging|offset/i],
+    [{limit:1},/page|paging|limit/i],[{limit:undefined},/page|paging|limit/i],
+    [{sessions:[session]},/filter|match/i],
+    [{sessions:[{...session,clientSessionId:'different-scope'}]},/filter|match/i],
+    [{sessions:[page.sessions[0],{clientSessionId:'different-scope'}]},/filter|match|invalid shape/i],
+  ] as const){
+    let calls=0;
+    const fetchPage=(async input=>{
+      calls++;
+      assert.equal(new URL(String(input)).searchParams.get('clientSessionId'),tag);
+      return Response.json({...page,...change});
+    }) as typeof fetch;
+    await assert.rejects(browseSessions(config,'fixture-key',{offset:2,limit:2},fetchPage,signal,undefined,tag),expected);
+    assert.equal(calls,1);
+  }
+});
+
+test('recent request history uses the exact encoded id and retains only allowed fields, measured zeros and missing values',async()=>{
+  const key='fixture-active-key',envKey='fixture-environment-key';
+  const timestamp='2026-11-10T00:00:00Z';
+  const recentRequests=[{
+    timestamp,provider:'gateway',model:'model-a',status:429,success:false,tokens:{input:0,output:0,cacheRead:0,reasoning:0},
+    latencyMs:0,ttftMs:0,path:'/private/request',connectionId:'private-connection',apiKey:key,prompt:'private-prompt',projectName:'private-repo',costUsd:5,
+  },{timestamp,model:envKey,status:null,success:true},...Array.from({length:50},()=>({status:'200',success:true}))];
+  const signal=new AbortController().signal;
+  let calls=0;
+  const fetchDetail=(async (input,init)=>{
+    calls++;
+    const url=new URL(String(input));
+    assert.equal(url.pathname,'/proxy/v1/me/sessions/key%3Aabc');
+    assert.equal(url.search,'');
+    assert.equal(init?.method,'GET');
+    assert.equal(init?.body,undefined);
+    assert.equal(init?.redirect,'error');
+    assert.equal(new Headers(init?.headers).get('authorization'),`Bearer ${key}`);
+    assert.doesNotMatch(url.href,/fixture-(?:active|environment)-key|\/private\//);
+    return Response.json({session:{...session,clientSessionId:tag},recentRequests});
+  }) as typeof fetch;
+  const detail=await browseSessions(config,key,{id:session.id},fetchDetail,signal,envKey,tag);
+  assert.ok('recentRequests' in detail);
+  assert.equal(detail.session.id,'key:abc');
+  assert.equal(detail.recentRequests.length,50);
+  assert.equal(calls,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(detail.recentRequests[0])),{
+    timestamp,provider:'gateway',model:'model-a',status:429,success:false,tokens:{input:0,output:0,cacheRead:0,reasoning:0},latencyMs:0,ttftMs:0,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(detail.recentRequests[1])),{timestamp,model:'[redacted]',success:true});
+  assert.doesNotMatch(JSON.stringify(detail),/private|fixture-(?:active|environment)-key|clientSessionId|omp-[a-f0-9]{32}/);
+  const empty=await browseSessions(config,key,{id:session.id},(async input=>{
+    assert.equal(new URL(String(input)).search,'');
+    return Response.json({session});
+  }) as typeof fetch,signal,envKey);
+  assert.ok('recentRequests' in empty);
+  assert.deepEqual(empty.recentRequests,[]);
+});
+
+test('recent request history rejects a different raw id or current tag without falling back to an unfiltered call',async()=>{
+  const signal=new AbortController().signal;
+  for(const record of [{...second,clientSessionId:tag},session,{...session,clientSessionId:'different-scope'}]){
+    let calls=0;
+    const fetchDetail=(async input=>{
+      calls++;
+      assert.equal(new URL(String(input)).search,'');
+      return Response.json({session:record,recentRequests:[{model:'private-unrelated'}]});
+    }) as typeof fetch;
+    await assert.rejects(browseSessions(config,'fixture-key',{id:session.id},fetchDetail,signal,undefined,tag),error=>
+      /match|invalid shape|filter/i.test(String(error))&&!/private-unrelated|different-scope/.test(String(error)));
+    assert.equal(calls,1);
+  }
+});
+
+test('invalid session read parameters cannot put credentials in URLs or request unbounded pages',async()=>{
+  const key='fixture-active-key',envKey='fixture-environment-key';
+  let calls=0;
+  const send=(async()=>{calls++;return Response.json({});}) as typeof fetch;
+  const signal=new AbortController().signal;
+  for(const read of [{id:`s:${key}`},{id:`s:${envKey}`},{id:'..'},{id:'key/foo'},
+    {offset:Number.MAX_SAFE_INTEGER,limit:2},{offset:-1,limit:2},{offset:0.5,limit:2},{offset:0,limit:0},{offset:0,limit:101}]){
+    await assert.rejects(browseSessions(config,key,read,send,signal,envKey),/invalid/i);
+  }
+  for(const invalidTag of ['',key,envKey,'omp-zyx']){
+    await assert.rejects(browseSessions(config,key,{offset:0,limit:2},send,signal,envKey,invalidTag),/invalid/i);
+    await assert.rejects(browseSessions(config,key,{id:session.id},send,signal,envKey,invalidTag),/invalid/i);
+  }
+  await assert.rejects(browseSessions(config,tag,{id:session.id},send,signal,envKey,tag),/invalid/i);
+  assert.equal(calls,0);
+});
+
+test('session browsing stops a pending request on caller cancellation or the configured deadline',async()=>{
+  const short=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_TIMEOUT_MS:'100'});
+  const caller=new AbortController();
+  let sent:AbortSignal|null|undefined,calls=0;
+  const pending=(async (_input,init)=>{
+    calls++;
+    sent=init?.signal;
+    return new Promise<Response>(()=>{});
+  }) as typeof fetch;
+  const result=browseSessions(config,'fixture-key',{offset:2,limit:2},pending,caller.signal);
+  caller.abort();
+  await assert.rejects(result,{code:'cancelled'});
+  assert.equal(sent?.aborted,true);
+  await assert.rejects(browseSessions(config,'fixture-key',{id:session.id},pending,caller.signal),{code:'cancelled'});
+  assert.equal(calls,1);
+  await assert.rejects(browseSessions(short,'fixture-key',{id:session.id},pending,new AbortController().signal),{code:'timeout'});
+  assert.equal(sent?.aborted,true);
+  assert.equal(calls,2);
 });

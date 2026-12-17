@@ -3,7 +3,7 @@ import test from 'node:test';
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
-import {inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
+import {chooseModel,inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid'});
 const id='cx/gpt-6.2';
@@ -24,12 +24,34 @@ test('text model inspection reports only exact selected host diagnostics without
   }
 });
 
+test('fallback picker distinguishes reported structured output from missing and inapplicable metadata',async()=>{
+  const catalog=mapCatalog({data:[{id:'example/yes',capabilities:{structured_output:true}},
+    {id:'example/no',capabilities:{structured_output:false}},{id:'example/unknown'},
+    {id:'example/embedding',type:'embedding',capabilities:{structured_output:true}}]},
+  {...config,requireTools:false});
+  for(const [filter,wanted,evidence] of [['yes','yes',true],['TRUE','yes',true],['no','no',false],['false','no',false],['unknown','unknown',undefined]] as const){
+    let searching=false;
+    const ctx={ui:{select:async(_title:string,options:string[])=>{
+      if(!searching){searching=true;return 'Search models…';}
+      const models=options.filter(option=>option.startsWith('omniroute/'));
+      assert.deepEqual(models.map(option=>option.split(' · ')[0]),[`omniroute/example/${wanted}`]);
+      assert.ok(models[0].includes(` · structured output: ${wanted} · `));
+      return models[0];
+    },input:async()=>`structured:${filter}`}} as unknown as ExtensionContext;
+    const target=await chooseModel(ctx,catalog,undefined,()=>true);
+    assert.ok(target);
+    assert.equal(target.id,`example/${wanted}`);
+    assert.equal(target.speech,false);
+    assert.equal(inspectedModel(catalog,target)?.details?.structuredOutput,evidence);
+  }
+});
+
 test('manual gateway compaction is distinct from host native compaction configuration',()=>{
   const row=catalog.metadata.get(id)!;
   const metadata=new Map(catalog.metadata).set(id,{...row,remoteCompaction:'v1' as const});
   const mapping=inspectedModel({...catalog,metadata},{id,speech:false})?.mapping;
   assert.ok(mapping && 'manualCompaction' in mapping);
-  assert.equal(mapping.manualCompaction,'Manual V1 · /omniroute-compact');
+  assert.equal(mapping.manualCompaction,'Manual V1 · /omniroute context compact');
   assert.equal(mapping.remoteCompaction,undefined);
 });
 

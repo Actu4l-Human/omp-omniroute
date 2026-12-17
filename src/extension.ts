@@ -2,8 +2,9 @@ import {randomUUID} from 'node:crypto';
 import {nativeLaunchControls} from './native-options.ts';
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,readConfig,readFeatureOptions,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
-import {commandFeatures,onboardingMenu,type CommandFeatures} from './command-menu.ts';
+import {PROVIDER,readConfig,readFeatureOptions,skipDescriptions,type Config,type ModelMetadata} from './catalog.ts';
+import {commandFeatures,type CommandFeatures} from './command-menu.ts';
+import {createCommandRouter,type CommandRouter} from './command-router.ts';
 import {registerDiagnosticCommands} from './commands.ts';
 import {summarizeRequests} from './history.ts';
 import {registerImageEdit} from './image-edit.ts';
@@ -12,12 +13,14 @@ import {isLaunchCredential,omniRouteLogin,type ProfileLogin} from './login.ts';
 import {registerLeaseExit} from './leases.ts';
 import {registerOperations,runOperation,type Operation,type OperationHost} from './operations.ts';
 import {sessionAccess} from './session-access.ts';
+import {operatorKey} from './registry-guard.ts';
 import {registerOmniRouteComposer} from './composer.ts';
 import {registerCompaction} from './compact-command.ts';
 import {observeMedia} from './media-receipts.ts';
 import {Activity,registerActivity} from './activity.ts';
 import {registerMonitors,watchFal} from './background.ts';
-import {commandSurface,registerControlCenter} from './control-center.ts';
+import {registerControlCenter} from './control-center.ts';
+import {registerControls} from './controls.ts';
 import type {NativeAction} from './native-api.ts';
 import {registerNativeTools} from './native-tools.ts';
 import {registerSubagentRouting} from './subagent-routing.ts';
@@ -31,17 +34,6 @@ import {registerLifecycle,type Show} from './lifecycle.ts';
 import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
 import {registerOmniRouteProvider,type Registration} from './registration.ts';
 import {registerVideo} from './video.ts';
-
-const controls={
-  sticky:['stickySessions'],'cache-bypass':['bypassCache'],'memory-bypass':['bypassMemory'],'no-log':['noLog'],
-  private:['noLog','bypassMemory','bypassCache'],inspect:['inspectRequests'],alerts:['catalogAlerts'],
-} as const;
-const skipDescriptions:Record<CatalogSkipReason,string>={
-  invalid:'Invalid catalog row or model ID',duplicate:'Duplicate model ID',
-  include:'Does not match OMNIROUTE_INCLUDE',exclude:'Matches OMNIROUTE_EXCLUDE',
-  'unsupported-type':'Model type has no supported OMP transport','tools-required':'Tool calling is explicitly disabled while OMNIROUTE_REQUIRE_TOOLS is true',
-  'unsupported-input':'Text input is required for this route; image input alone is not enough',
-};
 
 type ConfigReader=((env:Record<string,string|undefined>,profileUrl?:string)=>Config) & {features?:FeatureOptions};
 type FeatureOptions=ReturnType<typeof readFeatureOptions>;
@@ -153,22 +145,23 @@ function displayMetadata({raw,fixedEffort:_fixed,alwaysReasons:_always,...mapped
 export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,string|undefined>=process.env,fetchImpl:typeof fetch=fetch,
   adapter?:NonNullable<ProviderConfig['streamSimple']>,profile?:GatewayProfile):Promise<void> {
   pi.setLabel?.(PROVIDER);
+  const menu=createCommandRouter(pi);
   const env:{OMNIROUTE_API_KEY?:string}={};
   const show:Show=(ctx,data,type='info',effectiveKey)=>{
-    // Match the exact display representation, including JSON escapes and
-    // stripped DEL/C1 bytes. A resolved credential can differ from the env key.
+    // Match the exact display representation, including JSON escapes.
+    // A resolved credential can differ from the environment key.
     const text=typeof data==='string';
     const message=text?data:JSON.stringify(data,null,2);
     const keys=[env.OMNIROUTE_API_KEY,effectiveKey].filter((key):key is string=>!!key && key!=='OMNIROUTE_API_KEY')
       .map(key=>text?key:JSON.stringify(key).slice(1,-1));
-    ctx.ui.notify(redactCredentials(message,keys).replace(/[\x7f-\x9f]/g,''),type);
+    ctx.ui.notify(redactCredentials(message,keys).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}\p{Cs}\u2028\u2029]/gu,''),type);
   };
   let configured:Config|undefined,pinned:string|undefined,load:ConfigReader,active:Registration|undefined;
   let flags:ReturnType<typeof readFeatureOptions>;
   async function checkGateway(url?:string){
     if(!profile)return;
     const setup=await inspectSetup(profile,url);
-    if(setup.conflict)throw new Error(`${setup.message} Use /omniroute-setup check.`);
+    if(setup.conflict)throw new Error(`${setup.message} Use /omniroute setup check.`);
   }
   try {
     load=settings===process.env?await launchConfig():(input,url)=>readConfig({...input,OMNIROUTE_BASE_URL:input.OMNIROUTE_BASE_URL||url});
@@ -176,28 +169,30 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
     env.OMNIROUTE_API_KEY=validCredential(settings.OMNIROUTE_API_KEY);
     if(isLaunchCredential(env.OMNIROUTE_API_KEY)){
       const note='The gateway launcher owns omniroute for this session. Temporary credentials cannot be saved. Open OMP directly for /login omniroute.';
-      for(const name of ['omniroute-doctor','omniroute-setup'])
-        pi.registerCommand(name,{description:'Explain launcher-managed authentication',handler:async(_args,ctx)=>show(ctx,note)});
+      menu.unavailable(note);
+      for(const name of ['doctor','setup'] as const)
+        menu.add(name,{description:'Explain launcher-managed authentication',handler:async(_args,ctx)=>show(ctx,note)});
       pi.on('session_start',(_event,ctx)=>show(ctx,note));
       return;
     }
     if(profile){
-      registerSetup(pi,profile,()=>({baseUrl:active?.state.config.baseUrl??configured?.baseUrl??pinned,
+      registerSetup(menu,profile,()=>({baseUrl:active?.state.config.baseUrl??configured?.baseUrl??pinned,
         environment:!!env.OMNIROUTE_API_KEY,launched:!!active,owns:active?.ownsSource}));
-      registerProfileCommands(pi,profile);
+      registerProfileCommands(menu,profile);
     }
     if(settings.OMNIROUTE_API_KEY && !env.OMNIROUTE_API_KEY)throw new Error('Set a valid OMNIROUTE_API_KEY before starting OMP');
     if(profile)pinned=await readGateway(profile.agentDir);
     if(pinned || settings.OMNIROUTE_BASE_URL)configured=load(settings,pinned);
     await checkGateway(configured?.baseUrl);
-    if(env.OMNIROUTE_API_KEY && !settings.OMNIROUTE_BASE_URL)throw new Error('Set OMNIROUTE_BASE_URL together with OMNIROUTE_API_KEY, or remove both before /login. Check /omniroute-setup for generated configuration.');
+    if(env.OMNIROUTE_API_KEY && !settings.OMNIROUTE_BASE_URL)throw new Error('Set OMNIROUTE_BASE_URL together with OMNIROUTE_API_KEY, or remove both before /login. Check /omniroute setup for generated configuration.');
     if(pinned && configured?.baseUrl!==pinned)throw new Error('This profile is bound to another omniroute gateway. Use a separate OMP profile.');
     if(pinned && profile?.broker && !env.OMNIROUTE_API_KEY)throw new Error('omniroute gateway profiles require a local credential store, not a shared auth broker.');
     flags=configured??load.features??readFeatureOptions(settings);
   } catch(error) {
     const message=error instanceof Error?error.message:'Invalid OmniRoute configuration';
+    menu.unavailable('omniroute is disabled. Use /omniroute doctor to inspect the configuration.');
     pi.on('session_start',(_event,ctx)=>{show(ctx,`${PROVIDER} disabled: ${message}`,'warning');});
-    if(typeof pi.registerCommand==='function')pi.registerCommand('omniroute-doctor',{description:'Explain invalid omniroute configuration',handler:async(_args,ctx)=>{show(ctx,`${PROVIDER} configuration error: ${message}`,'error');}});
+    menu.add('doctor',{description:'Explain invalid omniroute configuration',handler:async(_args,ctx)=>{show(ctx,`${PROVIDER} configuration error: ${message}`,'error');}});
     return;
   }
   const features=await commandFeatures(pi,flags);
@@ -207,7 +202,7 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
   const oauth=omniRouteLogin({profile,configured,environmentKey:()=>env.OMNIROUTE_API_KEY,fetchImpl,checkGateway,resolve:url=>load(settings,url),
     activate:async config=>{
       if(!active){
-        active=await installConfigured(pi,config,fetchImpl,env,show,adapter,profile,login,features,waiting);
+        active=await installConfigured(menu,config,fetchImpl,env,show,adapter,profile,login,features,waiting);
         waiting=undefined;
       }else if(login?.preferEnvironment){
         // Now that the endpoint is bound, a saved login can outrank the env fallback.
@@ -223,18 +218,16 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
       if(!active){waiting=ctx;await features.tools?.visibility?.update('none');}
     });
     pi.on('session_shutdown',()=>{waiting=undefined;});
-    pi=onboardingMenu(pi,flags,features.commands);
     return;
   }
-  active=await installConfigured(pi,configured,fetchImpl,env,show,adapter,profile,login,features);
+  active=await installConfigured(menu,configured,fetchImpl,env,show,adapter,profile,login,features);
 }
 
-async function installConfigured(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,env:Record<string,string|undefined>,
+async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:typeof fetch,env:Record<string,string|undefined>,
   show:Show,adapter:ProviderConfig['streamSimple'],profile:GatewayProfile|undefined,login:ProfileLogin|undefined,features:CommandFeatures,waiting?:ExtensionContext) {
   const store=profile?localStore(profile.agentDir,config.baseUrl):undefined;
   const insights=new UsageInsights(config,store);
-  const surface=commandSurface(pi,config.composer?()=>access.snapshot():undefined);
-  pi=surface.pi;
+  const {pi,add}=menu;
   const provider=await registerOmniRouteProvider(pi,config,fetchImpl,env,adapter,login,insights,features.search,store);
   const activity=provider.activity=new Activity(provider,insights,pi);
   activity.onChat=(row,key,wire,revision,ompFallback)=>{
@@ -250,120 +243,55 @@ async function installConfigured(pi:ExtensionAPI,config:Config,fetchImpl:typeof 
     retrievalStore:config.retrieval?new (await import('./retrieval.ts')).RetrievalStore():undefined};
   const access=sessionAccess(pi,host,features.tools?.visibility);
   const publication=observeMedia(host);
-  if(config.remoteCompaction)registerCompaction(pi,host);
-  const invoke=registerOperations(pi,host,features.commands);
+  if(config.remoteCompaction)registerCompaction(menu,host);
+  registerOperations(menu,host,features.commands);
   const media:NativeAction[]=[];
   const guard=(ctx:ExtensionContext,key:string)=>activity.guard(ctx,key);
   const background=(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>runOperation({...host,ctx},work,{background:true});
-  const pools=features.commands.find(command=>command.name==='omniroute-quota')!;
   if(config.leases)registerLeaseExit(pi,provider,fetchImpl);
   if(config.judgments)await registerJudgments(pi,config,fetchImpl,env.OMNIROUTE_API_KEY,login?.preferEnvironment?undefined:login?.oauth);
-  if(config.video)media.push(registerVideo(pi,config,fetchImpl,ctx=>provider.wireSessionId(ctx),()=>{
+  if(config.video)media.push(registerVideo(menu,config,fetchImpl,ctx=>provider.wireSessionId(ctx),()=>{
     const state=provider.state;
     return state.lastSuccess!==undefined && !state.lastError && !state.lastGood && !state.settingsUnreadable?state.catalog:undefined;
   },ctx=>provider.ownsSource(ctx),key=>provider.ownsCatalog(key),guard,
     (ctx,id)=>runOperation({...host,ctx},op=>watchFal(op,id)),background,publication));
-  if(config.imageEdit)media.push(registerImageEdit(pi,config,fetchImpl,provider,guard,background,publication));
-  const lifecycle=registerLifecycle(pi,provider,show,access);
+  if(config.imageEdit)media.push(registerImageEdit(menu,config,fetchImpl,provider,guard,background,publication));
+  const lifecycle=registerLifecycle(menu,provider,show,access);
   host.refresh=lifecycle.refresh;
   features.tools?.connect(host,media);
-  registerUsageWidget(pi,provider,insights,activity);
-  registerControlCenter(pi,provider,activity,surface.invoke,waiting);
-  if(waiting){lifecycle.start(waiting);await access.update(waiting);}
-  const modelHealth=registerDiagnosticCommands(pi,config,fetchImpl,env,show,report=>{
+  registerUsageWidget(menu,provider,insights,activity);
+  const modelHealth=registerDiagnosticCommands(menu,config,fetchImpl,env,show,report=>{
     provider.doctorChecks=report.checks.map(({id,status})=>({id,status}));
-  },()=>provider.inspection.binding,provider,insights,(ctx,args)=>invoke(pools,args,ctx));
-  pi.registerCommand('omniroute-cache',{description:'Inspect retained cache, compression and provider changes without polling',handler:async(_args,ctx)=>{
+  },()=>provider.inspection.binding,provider,insights,(ctx,args)=>menu.invoke('usage pools',args,ctx));
+  add('requests cache',{description:'Inspect retained cache, compression and provider changes without polling',handler:async(args,ctx)=>{
+    if(args.trim())return show(ctx,'Usage: /omniroute requests cache','warning');
     const inspection=provider.inspection;
     if(!await openRequestInspector(ctx,inspection,'cache')){
       const {cache,providerLatches}=summarizeRequests(inspection.select('current')??[]);
       show(ctx,{cache,providerLatches,scope:'Current conversation within the last 50 registry requests. Savings are not billed cost.'});
     }
   }});
-  pi.registerCommand('omniroute-last',{description:'Show the latest inspected chat request in this session, without prompts or secrets',handler:async(_args,ctx)=>{
-    show(ctx,provider.inspection.lastRequest??'No inspected chat request in this session yet. Inspection is enabled by default; use /omniroute-controls inspect on if disabled.');
+  add('requests latest',{description:'Show the latest inspected request in this session, without prompts or secrets',handler:async(args,ctx)=>{
+    if(args.trim())return show(ctx,'Usage: /omniroute requests latest','warning');
+    show(ctx,provider.inspection.lastRequest??'No inspected chat request in this session yet. Inspection is enabled by default; use /omniroute setup controls inspect on if disabled.');
   }});
-  pi.registerCommand('omniroute-requests',{description:'Inspect requests or summarize observed cost and caching: /omniroute-requests [json|last N|failed|current|summary [current]]',
+  add('requests',{description:'Inspect requests or summarize observed cost and caching: [json|last N|failed|current|summary [current]]',
+    getArgumentCompletions:prefix=>['json','last ','failed','current','summary','summary current']
+      .filter(value=>value.startsWith(prefix)).map(value=>({value,label:value.trim()})),
     handler:async(args,ctx)=>{
       const input=args.trim();
       if(!input && ctx.hasUI && typeof ctx.ui.custom==='function' && await openRequestInspector(ctx,provider.inspection))return;
       const summary=/^summary(?:\s+(current))?$/.exec(input);
       const requests=provider.inspection.select(summary?summary[1]??'last 50':input==='json'?'':input);
-      if(!requests){show(ctx,'Usage: /omniroute-requests [json|last N|failed|current|summary [current]] (N: 1–50, default: 10)','warning');return;}
+      if(!requests){show(ctx,'Usage: /omniroute requests [json|last N|failed|current|summary [current]] (N: 1–50, default: 10)','warning');return;}
       if(summary){
         show(ctx,{scope:summary[1]?'current':'registry',summary:summarizeRequests(requests),
           coverage:'Up to 50 retained inspected requests. Discards are separate; estimates and partial observations are not a bill. The live session.maxCost gate may omit discarded attempts.'});
       }else show(ctx,{requests});
     }});
-  let controlsCommand=0;
-  pi.registerCommand('omniroute-controls',{description:'Show or change chat request controls (private toggles no-log and both bypass requests)',
-    getArgumentCompletions:prefix=>{
-      const choices=Object.keys(controls).flatMap(control=>[`${control} on`,`${control} off`]);
-      choices.push('compression off','compression default','compression inherit');
-      const matches=choices.filter(value=>value.startsWith(prefix.trimStart())).map(value=>({value,label:value}));
-      return matches.length?matches:null;
-    },handler:async(args,ctx)=>{
-      const parts=args.trim().split(/\s+/).filter(Boolean);
-      const owner=provider.state;
-      let refreshed=true;
-      if(parts.length) {
-        const [control,value]=parts;
-        const compression=control==='compression';
-        if(parts.length!==2 || !(compression?['inherit','off','default'].includes(value):Object.hasOwn(controls,control) && ['on','off'].includes(value))){
-          show(ctx,'Usage: /omniroute-controls [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts] [on|off] or compression [inherit|default|off]','warning');return;
-        }
-        if(!ctx.isIdle()){show(ctx,'Change request controls when the current turn is idle.','warning');return;}
-        const fields=compression?[]:controls[control as keyof typeof controls];
-        const enabled=value==='on';
-        const transport=control!=='alerts';
-        const mode=value==='off'||value==='default'?value:undefined;
-        if(compression?owner.config.compression!==mode:fields.some(field=>owner.config[field]!==enabled)) {
-          // Publish a single snapshot and revision, including all three private
-          // flags. In-flight requests keep the settings they started with.
-          const next={...owner.config};
-          if(compression)next.compression=mode;
-          else for(const field of fields)next[field]=enabled;
-          owner.config=next;
-          updateUsageWidget(provider,ctx);
-          if(transport){
-            owner.controlRevision++;
-            controlsCommand++;
-          }
-        }
-        if(transport){
-          const live=lifecycle.commandLive(ctx),command=controlsCommand,revision=owner.controlRevision;
-          refreshed=await lifecycle.refresh(ctx);
-          // A peer can supersede discovery without retiring this command's UI.
-          if(!live() || command!==controlsCommand)return;
-          refreshed&&=revision===owner.controlRevision;
-        }
-      }
-      const {stickySessions,bypassCache,bypassMemory,noLog,inspectRequests,catalogAlerts}=owner.config;
-      const interceptionReady=provider.readiness(ctx);
-      show(ctx,{private:noLog && bypassMemory && bypassCache,stickySessions,bypassCache,bypassMemory,noLog,inspectRequests,catalogAlerts,interceptionReady,
-        compression:owner.config.compression??'inherit',
-        scope:'Chat requests sharing this OMP registry only; reload restores environment defaults. Headers request gateway behavior, not guaranteed enforcement.',
-        ...(!refreshed?{warning:'Catalog refresh was superseded. Use /omniroute-status to check the current catalog.'}:
-          owner.lastError?{warning:'Discovery failed; retaining the cached catalog. Check interception readiness for the selected model.'}:
-          !interceptionReady?{warning:'Chat interception is not ready for this selection. Check the model and refresh while idle.'}:{}),
-      });
-    }});
-  pi.registerCommand('omniroute-model',{description:'Browse the cached catalog or inspect one mapping: /omniroute-model [model id or provider/id]',
-    getArgumentCompletions:prefix=>{
-      const {catalog}=provider.state;
-      const query=prefix.trimStart();
-      const ids=new Set([...catalog.metadata.keys(),...catalog.rejections.keys()]);
-      const matches=[...ids].flatMap(id=>{
-        const value=id.startsWith(query)?id:`${PROVIDER}/${id}`;
-        if(value!==id && ids.has(value))return [];
-        return value.startsWith(query)?[{value,label:value,description:catalog.metadata.has(id)?'Accepted model':`Skipped: ${catalog.rejections.get(id)!.map(reason=>skipDescriptions[reason]).join('; ')}`}]:[];
-      });
-      for(const id of catalog.speechTwins?.keys()??[]){
-        const value=`omniroute-speech/${id}`;
-        if(value.startsWith(query) && !ids.has(value))matches.push({value,label:value,description:'Speech companion'});
-      }
-      return matches.length?matches:null;
-    },handler:async(args,ctx)=>{
+  registerControls(add,provider,lifecycle,show);
+  add('model',{description:'Browse the cached catalog or inspect one mapping: [model id or provider/id]',
+    handler:async(args,ctx)=>{
       const {catalog}=provider.state;
       const input=args.trim();
       const binding=provider.inspection.binding;
@@ -381,8 +309,8 @@ async function installConfigured(pi:ExtensionAPI,config:Config,fetchImpl:typeof 
             async key(signal){
               if(!owned())return;
               const deadline=AbortSignal.any([signal,AbortSignal.timeout(config.timeoutMs)]);
-              const key=validCredential(await registry.getApiKeyForProvider(PROVIDER,wire,{signal:deadline,recordAffinity:false}));
-              if(key && !deadline.aborted && owned() && provider.ownsCatalog(key))return key;
+              const key=await operatorKey(registry,wire,deadline);
+              if(key && owned() && provider.ownsCatalog(key))return key;
             },
           },{latestInspection:()=>provider.inspection.lastRequest,canSwitch:model=>owned() && current(model)});
         if(handled || !live()){
@@ -391,12 +319,12 @@ async function installConfigured(pi:ExtensionAPI,config:Config,fetchImpl:typeof 
         }
       }
       if(!input && (!ctx.hasUI || !ctx.ui.searchSelect && !ctx.ui.select)){
-        show(ctx,'Usage: /omniroute-model <gateway ID or provider/ID>. Open the interactive picker with no arguments in the TUI.','warning');return;
+        show(ctx,'Usage: /omniroute model <gateway ID or provider/ID>. Open the interactive picker with no arguments in the TUI.','warning');return;
       }
       const target=input?resolveModelTarget(catalog,input):await chooseModel(ctx,catalog,lifecycle.changes,()=>binding===provider.inspection.binding);
       if(!target || binding!==provider.inspection.binding)return;
       const {id,speech}=target;
-      const missing='No metadata for that selector in the last successful discovery. Use /omniroute-refresh, then pass the exact gateway model ID or its provider/ID.';
+      const missing='No metadata for that selector in the last successful discovery. Use /omniroute status refresh, then pass the exact gateway model ID or its provider/ID.';
       const current=provider.state.catalog;
       if(speech?!current.speechTwins?.has(id):!current.metadata.has(id) && !current.rejections.has(id)){show(ctx,missing,'warning');return;}
       await modelHealth(ctx,id,(health,key)=>{
@@ -406,9 +334,11 @@ async function installConfigured(pi:ExtensionAPI,config:Config,fetchImpl:typeof 
         if(!entry){show(ctx,missing,'warning');return;}
         const {selector,details,mapping,reasons}=entry;
         show(ctx,{id,selector,accepted:!!details,...(details?displayMetadata(details):{}),...mapping,health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
-          ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute-refresh.'}:{})},details?'info':'warning',key);
+          ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute status refresh.'}:{})},details?'info':'warning',key);
       });
     }});
+  registerControlCenter(menu,provider,activity,access.snapshot,waiting);
+  if(waiting){lifecycle.start(waiting);await access.update(waiting);}
   return provider;
 }
 export default function omniroute(pi:ExtensionAPI):Promise<void> {return installOmniRoute(pi);}

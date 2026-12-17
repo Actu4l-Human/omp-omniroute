@@ -2,7 +2,7 @@ import {asRecord} from './gateway.ts';
 import {audioMime,decodeInlineAudio,hasAudioFormat,maxInlineAudioBytes,type AudioFormat} from './audio-formats.ts';
 import {perform,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 import type {NativeAction} from './native-api.ts';
-import {savedVoices,selectVoice} from './voices.ts';
+import {defaultVoiceVendors,savedVoices,selectVoice,voiceVendors} from './voices.ts';
 
 const mib=1024*1024;
 const uploadLimit=16*mib;
@@ -12,9 +12,9 @@ const soundModels=['eleven_text_to_sound_v2','eleven_text_to_sound_v3'] as const
 const mp3Output='mp3_44100_128';
 const voiceId=/^[A-Za-z0-9_-]{1,128}$/;
 const voicePageSize=50;
-const translateUsage='Usage: /omniroute-translate [openai/whisper-1|groq/whisper-large-v3]';
-const voiceUsage='Usage: /omniroute-voices [pick|default|favourite] [elevenlabs|fishaudio [page]] or favourites|defaults|clear|remove';
-const soundUsage='Usage: /omniroute-sound [eleven_text_to_sound_v2|eleven_text_to_sound_v3]';
+const translateUsage='Usage: /omniroute media translate [openai/whisper-1|groq/whisper-large-v3]';
+const voiceUsage='Usage: /omniroute media voices [pick|default|favourite] [elevenlabs|fishaudio [page]] or favourites|defaults|clear|remove';
+const soundUsage='Usage: /omniroute media sound [eleven_text_to_sound_v2|eleven_text_to_sound_v3]';
 
 // Each route below returns inline audio with these fields; URL-only models and
 // models needing an input audio reference are intentionally not offered. ComfyUI
@@ -107,15 +107,37 @@ async function sendTranslation(op:Operation,model:string,bytes:Buffer,ext:AudioF
 }
 
 async function voices(op:Operation,args:string):Promise<void>{
+  const menu=!args && op.interactive;
+  if(menu){
+    const actions=new Map([
+      ['Browse voices',''],
+      [op.ctx.ui.supportsEditor?'Insert voice ID into composer':'Choose a voice ID for tts','pick'],
+    ]);
+    if(op.store?.update){
+      actions.set('View favourites','favourites');
+      actions.set('Save a favourite…','favourite');
+      actions.set('Remove a favourite…','remove');
+      actions.set('View speech defaults','defaults');
+      if(defaultVoiceVendors(op).length)actions.set('Set a speech default…','default');
+      actions.set('Clear a speech default…','clear');
+    }
+    const choice=await op.choose('Speech voices · no synthesis',[...actions.keys()]);
+    if(!choice || !op.interactive || !actions.has(choice))return;
+    args=actions.get(choice)!;
+  }
   if(args==='favourites'||args==='defaults'||args==='clear'||args==='remove')return savedVoices(op,args);
   const action=/^(pick|default|favourite)(?:\s|$)/.exec(args)?.[1];
   const [arg,pageArg,extra]=(action?args.slice(action.length).trim():args).split(/\s+/,3);
-  const provider=arg || await op.choose('List voices from which provider?',['elevenlabs','fishaudio']);
-  if(!provider)return;
+  const vendors=action==='default'?defaultVoiceVendors(op):voiceVendors;
+  if(!vendors.length || action==='default' && arg && !vendors.some(vendor=>vendor===arg)){
+    warning(op,'Speech defaults need a matching speech model in the current catalog and a private profile. No voices requested.');return;
+  }
+  const provider=arg || await op.choose('List voices from which provider?',vendors);
+  if(!provider || menu && !op.interactive)return;
   if((provider!=='elevenlabs' && provider!=='fishaudio') || extra || pageArg && (provider!=='fishaudio' || !/^[1-9]\d{0,5}$/.test(pageArg))){
     warning(op,voiceUsage);return;
   }
-  if(stopped(op))return;
+  if(stopped(op) || action==='default' && (!op.catalogCurrent() || !vendors.includes(provider)))return;
   const fish=provider==='fishaudio',page=pageArg || '1';
   const result=asRecord(await (fish
     ?op.request('providers/fishaudio/voices',{query:{page_number:page,page_size:String(voicePageSize)}})
@@ -142,7 +164,7 @@ async function voices(op:Operation,args:string):Promise<void>{
     const currentPage=Number(page),total=result?.total;
     const more=result?.has_more===true || (result?.has_more==null && result?.window_limited!==true &&
       result?.total_is_exact!==false && typeof total==='number' && Number.isSafeInteger(total) && total>currentPage*voicePageSize);
-    if(more && currentPage<999999)notes.push(`Next page: /omniroute-voices fishaudio ${currentPage+1}`);
+    if(more && currentPage<999999)notes.push(`Next page: /omniroute media voices fishaudio ${currentPage+1}`);
     else if(result?.window_limited===true)notes.push('Fish Audio limits how far this listing can be paged.');
   }else if(entries.length>max){
     notes.push(`Showing up to ${max} voices.`);
@@ -150,8 +172,8 @@ async function voices(op:Operation,args:string):Promise<void>{
   if(action && rows.length){
     const editor=action==='pick' && op.ctx.mode==='tui' && op.ctx.ui.supportsEditor;
     const choices=rows.map(({cells:[name,id]})=>`${name} · ${id}`);
-    const selected=await op.choose(editor?'Insert a voice_id into the composer (no speech request)':'Choose a voice_id for the tts tool',choices);
-    if(!selected || stopped(op))return;
+    const selected=await op.choose(editor?'Insert a voice_id into the composer (no speech request)':'Choose a voice_id for the tts tool',choices,'private');
+    if(!selected || stopped(op) || menu && !op.interactive)return;
     const id=rows[choices.indexOf(selected)].cells[1];
     if(action!=='pick')return selectVoice(op,provider,id,action==='favourite');
     const field=`"voice_id": "${id}"`;
@@ -166,7 +188,7 @@ async function voices(op:Operation,args:string):Promise<void>{
 async function musicSelection(op:Operation,args:string):Promise<MusicModel|undefined>{
   if(args){
     if(musicModel(args) && !op.hasSecret(args))return args;
-    warning(op,'Choose a supported inline music model. Run /omniroute-music without arguments to see available models.');return;
+    warning(op,'Choose a supported inline music model. Run /omniroute media music without arguments to see available models.');return;
   }
   const entries=asRecord(await op.request('music/generations'))?.data;
   if(stopped(op))return;
@@ -243,10 +265,10 @@ async function sound(op:Operation,args:string,description?:string,output?:string
 }
 
 export const audioCommands:OperationCommand[]=[
-  {name:'omniroute-translate',description:'Translate a local audio file to English text via omniroute.',run:(op,args)=>translate(op,args.trim()),complete:complete(translationModels)},
-  {name:'omniroute-voices',description:'Browse, pick or save a default or favourite ElevenLabs or Fish Audio voice.',run:(op,args)=>voices(op,args.trim()),complete:complete(['elevenlabs','fishaudio','pick elevenlabs','pick fishaudio','default','favourite','favourites','defaults','clear','remove'])},
-  {name:'omniroute-music',description:'Generate and save inline music via omniroute.',run:(op,args)=>music(op,args.trim()),complete:complete(musicModels)},
-  {name:'omniroute-sound',description:'Generate and save an ElevenLabs sound effect via omniroute.',run:(op,args)=>sound(op,args.trim()),complete:complete(soundModels)},
+  {name:'media translate',description:'Translate a local audio file to English text via omniroute.',run:(op,args)=>translate(op,args.trim()),complete:complete(translationModels)},
+  {name:'media voices',description:'Browse, pick or save a default or favourite ElevenLabs or Fish Audio voice.',run:(op,args)=>voices(op,args.trim()),complete:complete(['elevenlabs','fishaudio','pick elevenlabs','pick fishaudio','default','favourite','favourites','defaults','clear','remove'])},
+  {name:'media music',description:'Generate and save inline music via omniroute.',run:(op,args)=>music(op,args.trim()),complete:complete(musicModels)},
+  {name:'media sound',description:'Generate and save an ElevenLabs sound effect via omniroute.',run:(op,args)=>sound(op,args.trim()),complete:complete(soundModels)},
 ];
 
 export const audioActions:NativeAction[]=[

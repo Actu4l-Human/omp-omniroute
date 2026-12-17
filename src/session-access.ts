@@ -2,21 +2,27 @@ import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import type {OperationHost} from './operations.ts';
 import {branchRevision} from './recovery.ts';
-import {containsCredential,validCredential} from './redaction.ts';
+import {containsCredential} from './redaction.ts';
+import {stableOperatorKey} from './registry-guard.ts';
 import {toolMode,type ToolVisibility} from './tool-visibility.ts';
 
 /** Passive reads never start OAuth, change credential affinity or contact the gateway. */
-export async function currentAuthority(ctx:ExtensionContext,host:Pick<OperationHost,'provider'>){
-  const {provider}=host,{inspection,state}=provider,{modelRegistry:registry}=ctx;
-  const signal=inspection.diagnosticSignal,auth=registry?.authStorage;
-  if(!signal || signal.aborted || !provider.ownsSource(ctx) || auth?.credentials?.hasOAuth?.(PROVIDER) || auth?.keys?.source?.(PROVIDER)?.kind==='oauth')return;
-  const wire=provider.wireSessionId(ctx),revision=branchRevision(ctx),generation=auth?.credentials?.generation;
-  const options={signal:AbortSignal.any([signal,AbortSignal.timeout(Math.min(2000,state.config.timeoutMs))]),recordAffinity:false};
-  const key=validCredential(await (auth?.keys?.get?auth.keys.get(PROVIDER,wire,options):registry.getApiKeyForProvider(PROVIDER,wire,options)));
-  const current=()=>!signal.aborted && inspection===provider.inspection && state===provider.state && registry===ctx.modelRegistry &&
-    generation===registry.authStorage?.credentials?.generation && wire===provider.wireSessionId(ctx) &&
-    revision===branchRevision(ctx) && provider.ownsSource(ctx);
-  if(key && !options.signal.aborted && current())return {key,current,wire};
+export async function currentAuthority(ctx:ExtensionContext,{provider}:Pick<OperationHost,'provider'>){
+  const {inspection,state}=provider,{modelRegistry:registry,sessionManager}=ctx;
+  const signal=inspection.diagnosticSignal,auth=registry?.authStorage,credentials=auth?.credentials;
+  if(!signal || signal.aborted || !provider.ownsSource(ctx) || credentials?.hasOAuth?.(PROVIDER))return;
+  const source=auth?.keys?.source?.(PROVIDER)?.kind;
+  const wire=provider.wireSessionId(ctx),revision=branchRevision(ctx),sessionId=sessionManager?.getSessionId?.();
+  const bound=()=>!signal.aborted && inspection===provider.inspection && state===provider.state && registry===ctx.modelRegistry &&
+    auth===registry.authStorage && credentials===auth?.credentials && sessionManager===ctx.sessionManager &&
+    sessionId===sessionManager?.getSessionId?.() && !credentials?.hasOAuth?.(PROVIDER) &&
+    source===auth?.keys?.source?.(PROVIDER)?.kind && wire===provider.wireSessionId(ctx) && revision===branchRevision(ctx) && provider.ownsSource(ctx);
+  const deadline=AbortSignal.any([signal,AbortSignal.timeout(Math.min(2000,state.config.timeoutMs))]);
+  const verified=await stableOperatorKey(registry,wire,deadline,bound);
+  if(!verified?.key)return;
+  const {key,generation}=verified;
+  const current=()=>generation===credentials?.generation && bound();
+  if(current())return {key,current,bound,wire};
 }
 
 /** Only allowlisted, public selector strings cross into synchronous completion.
@@ -37,7 +43,12 @@ export function sessionAccess(pi:ExtensionAPI,host:OperationHost,visibility?:Too
   async function update(ctx:ExtensionContext,planning?:boolean){
     const revision=++sequence;
     const {config,catalog}=provider.state;
-    if(!visibility && !config.sessionRecovery && !config.composer)return;
+    // Both an extension fallback and a models.yml override report "config".
+    // Hide the previous snapshot while checking the actual key at this boundary.
+    const previous=view;
+    view=undefined;
+    if(!visibility && !config.sessionRecovery && (!ctx.hasUI || ctx.agent?.kind==='sub' ||
+      provider.state.lastSuccess===undefined || provider.state.lastGood || provider.state.lastError || provider.state.settingsUnreadable))return;
     const authority=await currentAuthority(ctx,host).catch(()=>undefined);
     if(revision!==sequence || catalog!==provider.state.catalog || config!==provider.state.config)return;
     const {key,current,wire}=authority??{};
@@ -49,16 +60,14 @@ export function sessionAccess(pi:ExtensionAPI,host:OperationHost,visibility?:Too
       const evidence=key?activity.recover(key):undefined;
       activity.onLayout?.(evidence?.layout,ctx);
       if(evidence?.hints.length && ctx.hasUI && ctx.agent?.kind==='main'){
-        ctx.ui.notify(`omniroute · ${evidence.hints.length} saved observations on this branch. Review /omniroute-recovery. No remote work restarted.`,'info');
+        ctx.ui.notify(`omniroute · ${evidence.hints.length} saved observations on this branch. Review /omniroute requests recovery. No remote work restarted.`,'info');
       }
     }
-    if(config.composer){
-      if(!connected)view=undefined;
-      else if(changed || view?.()?.catalog!==catalog){
-        const valid=current!;
-        view=completions(catalog,[key,host.envKey,wire,ctx.sessionManager.getSessionId()],()=>valid() && catalog===provider.state.catalog &&
+    if(connected && ctx.hasUI && ctx.agent?.kind!=='sub'){
+      const valid=current!;
+      view=!changed && previous?.()?.catalog===catalog?previous:
+        completions(catalog,[key,host.envKey,wire,ctx.sessionManager.getSessionId()],()=>valid() && catalog===provider.state.catalog &&
           !provider.state.lastError && !provider.state.lastGood && !provider.state.settingsUnreadable);
-      }
     }
     lastScope=scope;lastBinding=binding;
     if(visibility){
@@ -66,13 +75,11 @@ export function sessionAccess(pi:ExtensionAPI,host:OperationHost,visibility?:Too
       await visibility.update(toolMode(ctx,connected,blocked,planning));
     }
   }
-  if(visibility){
-    pi.on('mode_changed',(event,ctx)=>update(ctx,event.state.plan.status==='active'));
-    pi.on('credential_disabled',async event=>{
-      if(event.provider!==PROVIDER)return;
-      sequence++;view=undefined;
-      await visibility.update('none');
-    });
-  }
+  if(visibility)pi.on('mode_changed',(event,ctx)=>update(ctx,event.state.plan.status==='active'));
+  pi.on('credential_disabled',async event=>{
+    if(event.provider!==PROVIDER)return;
+    sequence++;view=undefined;
+    await visibility?.update('none');
+  });
   return {update,snapshot:()=>view?.(),retire(){sequence++;view=undefined;lastBinding=undefined;lastScope=undefined;}};
 }

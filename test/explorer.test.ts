@@ -25,7 +25,7 @@ function fixture(responses:Record<string,unknown>,overrides:Partial<Operation>={
       return responses[path];
     },...overrides} as unknown as Operation;
   return {reads,reports,notices,run:(name:string,args='')=>{
-    const command=explorerCommands.find(item=>item.name===`omniroute-${name}`);
+    const command=explorerCommands.find(item=>item.name===name);
     assert.ok(command);
     return command.run(op,args);
   }};
@@ -43,7 +43,7 @@ test('combo details stop capability proof at dangling, cyclic, hidden and weak m
     combo('Nested',[ref('Main [chat]'),member('v/plain',false,false),member('v/hidden'),member('v/key-echo')]),
     combo('private-hidden-combo',[member('v/chat')]),
   ]}});
-  await run('combos','Main [chat]');
+  await run('route combos','Main [chat]');
   assert.equal(reports.length,1);
   const result=JSON.stringify(reports[0]);
   assert.match(result,/round-robin/);
@@ -66,7 +66,7 @@ test('a fully visible nested combo can confirm the capability intersection',asyn
   const {reports,run}=fixture({combos:{object:'list',data:[
     combo('Main [chat]',[ref('Nested')]),combo('Nested',[member('v/chat')]),
   ]}});
-  await run('combos','Main [chat]');
+  await run('route combos','Main [chat]');
   assert.match(JSON.stringify(reports[0]),/Vision: confirmed · Reasoning: confirmed · Tools: confirmed/);
 });
 
@@ -77,7 +77,7 @@ test('interactive combo browsing can inspect a visible combo without publishing 
     assert.doesNotMatch(choices.join('\n'),/private-/);
     return choices.find(choice=>choice.includes('Main [chat]'));
   }});
-  await run('combos');
+  await run('route combos');
   assert.equal(reports[0].title,'omniroute combo: Main [chat]');
   assert.ok(reports[0].rows.some(row=>row.cells[1]==='v/chat'));
 });
@@ -95,7 +95,7 @@ test('candidate view requires exact current chat selectors and explains reported
     candidate('chat'),candidate('v/hidden'),candidate('v/embed'),candidate('v/key-echo'),
     candidate('v/Chat',{model:'v/chat'}),
   ]}});
-  await run('routing','auto/coding:free');
+  await run('route','auto/coding:free');
   assert.deepEqual(reads.map(row=>row.path),[path]);
   assert.deepEqual(reports[0].rows.map(row=>row.cells.slice(0,4)),[
     ['v/chat','1','Unreachable','Excluded'],['v/chat','2','Reachable','Not excluded'],
@@ -110,7 +110,7 @@ test('candidate view requires exact current chat selectors and explains reported
 
 test('candidate limits omit OMP fallback values and distinguish input from total context',async()=>{
   const {reports,run}=fixture({'auto-combo/auto/candidates':{channel:'auto',candidates:[candidate('v/unknown')]}});
-  await run('routing','auto');
+  await run('route','auto');
   const detail=reports[0].rows[0].details?.join('\n')??'';
   assert.match(detail,/16000 context · input unknown · output unknown/);
   assert.match(detail,/Pricing: unknown/);
@@ -119,8 +119,8 @@ test('candidate limits omit OMP fallback values and distinguish input from total
 
 test('routing never sends a query for a hidden or malformed channel',async()=>{
   const {reads,notices,run}=fixture({});
-  await run('routing','auto/not-visible');
-  await run('routing','auto/../../explain/routing');
+  await run('route','auto/not-visible');
+  await run('route','auto/../../explain/routing');
   assert.deepEqual(reads,[]);
   assert.equal(notices.length,2);
 });
@@ -142,7 +142,7 @@ test('routing event rows require local request IDs and gateway quality stays agg
     event('unrelated-owner',{latencyMs:904,model:'private-unrelated'}),
   ],quality:[quality('private-rare',1,0.99),quality('chat',64,0.8),quality('plain',81,0.6),quality('private-quality-pair',70,0.75)]}},
   {ctx:{hasUI:false,sessionManager:{getBranch:()=>branch}} as unknown as Operation['ctx'],requests:[requestRecord('session-own')]});
-  await run('routing');
+  await run('route');
   const result=JSON.stringify(reports[0]);
   assert.match(result,/151 ms/);
   assert.match(result,/152 ms/);
@@ -156,7 +156,7 @@ test('routing event rows require local request IDs and gateway quality stays agg
 test('a mismatched event alone cannot publish per-event details or a small aggregate',async()=>{
   const {reports,run}=fixture({'explain/routing':{events:[event('other-id',{latencyMs:901}),event('unknown',{latencyMs:902})],
     quality:[quality('chat',49,0.8)]}}, {requests:[requestRecord('unknown')]});
-  await run('routing');
+  await run('route');
   assert.deepEqual(reports[0].rows,[]);
   assert.match(reports[0].empty??'',/no exact request-id matches/i);
   assert.doesNotMatch(JSON.stringify(reports[0]),/901 ms|902 ms|other-id|v\/chat/);
@@ -166,7 +166,7 @@ test('only a separate local fallback observation establishes extra gateway attem
   const {reports,run}=fixture({'explain/routing':{events:[
     event('recorded',{retries:0,fallbackUsed:false}),event('not-recorded',{retries:7,fallbackUsed:true}),
   ]}}, {requests:[{...requestRecord('recorded'),fallbackAttempts:2},requestRecord('not-recorded')]});
-  await run('routing');
+  await run('route');
   const rows=reports[0].rows.filter(row=>row.cells[0]==='Session event');
   assert.match(JSON.stringify(rows[0]),/Additional gateway attempts reported in the local response: 2/);
   assert.doesNotMatch(JSON.stringify(rows[1]),/additional gateway attempts|fallback used|7 retries/i);
@@ -178,6 +178,6 @@ test('a catalog or credential switch during a gateway read suppresses the stale 
     current=false;
     return {data:[combo('Main [chat]',[member('v/chat')])]};
   }});
-  await run('combos','Main [chat]');
+  await run('route combos','Main [chat]');
   assert.deepEqual(reports,[]);
 });

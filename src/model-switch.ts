@@ -2,6 +2,7 @@ import {THINKING_EFFORTS,realizesPriorityServiceTier,serviceTierFamily,shouldSen
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {OmniRouteModel} from './catalog.ts';
 import type {ModelChoice} from './model-inspector.ts';
+import {preservesWireId} from './model-diagnostics.ts';
 
 export type BrowserEffort=Effort|'off';
 export type BrowserTier='priority'|'flex'|'clear';
@@ -14,7 +15,8 @@ export interface ModelControlHost {
 }
 
 export function sameModel(a:Model|undefined,b:Model|undefined):boolean {
-  return a===b || !!a && !!b && a.provider===b.provider && a.id===b.id && a.api===b.api && a.baseUrl===b.baseUrl;
+  return a===b || !!a && !!b && a.provider===b.provider && a.id===b.id && a.api===b.api && a.baseUrl===b.baseUrl &&
+    preservesWireId(a) && preservesWireId(b);
 }
 
 export function gatewayTierRoute(choice:ModelChoice,model:Model|undefined): model is Model {

@@ -32,8 +32,11 @@ export function smokeCliPath():string|undefined{
   return resolve(path);
 }
 
-function bunArguments(){
+export const cliSmokeSuccess='CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search, video and image-edit commands.';
+
+function bunInvocation(){
   const args=process.argv.slice(2);
+  let smoke=false;
   if(args[0]==='test'){
     for(let i=1;i<args.length;i++){
       const arg=args[i];
@@ -46,36 +49,42 @@ function bunArguments(){
     if(args[0]&&!args[0].startsWith('-')){
       args[0]=resolve(args[0]);
       // Follow links only for identification. Leave other scripts' arguments and missing-script errors to Bun.
-      const smoke=new URL('./cli-smoke.ts',import.meta.url);
-      if(args[1]&&existsSync(args[0])&&existsSync(smoke)&&realpathSync.native(args[0])===realpathSync.native(smoke)){
-        args[1]=resolve(args[1]);
-      }
+      const entry=new URL('./cli-smoke.ts',import.meta.url);
+      smoke=existsSync(args[0])&&existsSync(entry)&&realpathSync.native(args[0])===realpathSync.native(entry);
+      if(smoke&&args[1])args[1]=resolve(args[1]);
     }
     args.unshift('--no-env-file');
   }
-  return args;
+  return {args,smoke};
 }
 
 async function main(){
+  const {args,smoke}=bunInvocation();
   const root=await mkdtemp(resolve(tmpdir(),'omp-omniroute-bun-'));
   try{
     const env=await testEnvironment(root);
+    // All of Bun's temp directories are inside root; only this process removes the tree.
+    if(smoke)env.OMNIROUTE_SMOKE_LAUNCHED='1';
     const externalCli=smokeCliPath();
     if(externalCli!==undefined)env.OMNIROUTE_SMOKE_CLI=externalCli;
     // Bun's npm installer uses bin/bun.exe on every supported platform, including POSIX.
     const bun=fileURLToPath(new URL('../node_modules/bun/bin/bun.exe',import.meta.url));
     const {promise,resolve:complete,reject}=Promise.withResolvers<number>();
     // OMP reads cwd/.env independently of Bun and passes Bun.env on to RPC children.
-    const child=spawn(bun,bunArguments(),{cwd:root,env,stdio:'inherit',timeout:600000,killSignal:'SIGKILL'});
-    let interrupted=0;
+    const child=spawn(bun,args,{cwd:root,env,stdio:'inherit',timeout:600000,killSignal:'SIGKILL'});
+    let interrupted=0,childError:Error|undefined;
     const interrupt=()=>{interrupted=130;child.kill('SIGKILL');};
     const terminate=()=>{interrupted=143;child.kill('SIGKILL');};
     process.once('SIGINT',interrupt);process.once('SIGTERM',terminate);
-    const cleanup=()=>{process.off('SIGINT',interrupt);process.off('SIGTERM',terminate);};
-    child.once('error',error=>{cleanup();reject(error);});
-    child.once('close',(code,signal)=>{cleanup();complete(interrupted || (code ?? (signal?128+constants.signals[signal]:1)));});
+    child.on('error',error=>{childError??=error;});
+    child.once('close',(code,signal)=>{
+      process.off('SIGINT',interrupt);process.off('SIGTERM',terminate);
+      if(childError)reject(childError);
+      else complete(interrupted || (code ?? (signal?128+constants.signals[signal]:1)));
+    });
     process.exitCode=await promise;
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+  if(smoke&&process.exitCode===0)console.log(cliSmokeSuccess);
 }
 
 if(import.meta.main)await main();

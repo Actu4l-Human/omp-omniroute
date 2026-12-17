@@ -63,6 +63,25 @@ test('explicit spend reads support scoped, complete per-model shares, not mixed 
  assert.equal((await native('19.7.0'))?.limits.some(row=>row.modelUsages),false);
 });
 
+test('invalid self-status window values never throw away a valid personal reading or stop dispatch',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const live={...config,liveQuotaRefresh:true},insights=new UsageInsights(live);
+ const generatedAt=new Date(start).toISOString(),resetAt=new Date(start+60_000).toISOString();
+ const cap={source:'token_limit',metric:'tokens',scope:{type:'global',value:null},periodStartAt:generatedAt,resetAt,
+  exceeded:true,used:100,limit:100};
+ const limits=[{...cap,id:'broken',window:{toString:0}},{...cap,id:'nested',window:['daily']},
+  {...cap,id:'model',window:['weekly'],scope:{type:'model',value:'cx/test'}}];
+ const get:typeof fetch=async url=>Response.json(String(url).endsWith('/me/status')?{generatedAt,limits}:
+  {allowed:true,personal:{dailyLimitUsd:10,dailySpentUsd:3,dailyWindowStartIso:generatedAt,dailyResetAtIso:resetAt}});
+ const report=await fetchUsageSnapshot(live,key,get);
+ insights.observe(key,report);
+ const signals=insights.signals(key);
+ assert.equal(signals?.dailyUsd,3);
+ assert.equal(signals?.keyBlocked,undefined);assert.equal(signals?.blockedModels.size,0);
+ const native=await createUsageProvider(live,get,undefined,insights,'19.7.1').fetchUsage(credential,{fetch:get});
+ assert.deepEqual(native?.limits.map(row=>[row.id,row.amount.remaining]),[['personal:daily',7]]);
+});
+
 test('routing gates require current key or model enforcement, not raw account or metered snapshots',async t=>{
  t.mock.timers.enable({apis:['Date'],now:start});
  const live={...config,liveQuotaRefresh:true},insights=new UsageInsights(live);

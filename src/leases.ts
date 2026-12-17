@@ -3,8 +3,9 @@ import type {SimpleStreamOptions} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import {asRecord,GatewayError,requestOperation} from './gateway.ts';
-import {credentialDigest,type OperationCommand} from './operations.ts';
-import {validCredential} from './redaction.ts';
+import type {OperationCommand} from './operations.ts';
+import {credentialDigest} from './redaction.ts';
+import {operatorKey} from './registry-guard.ts';
 import type {Registration} from './registration.ts';
 import {sharedOwners} from './registration-owners.ts';
 
@@ -30,7 +31,7 @@ export function wrapLeaseFetch(base:ChatFetch,signal:AbortSignal|undefined,baseU
     if(headers.has('X-OmniRoute-Lease-Owner') || headers.has('X-OmniRoute-Lease-Generation'))
       throw new GatewayError('omniroute lease headers must come from the active reservation.','config');
     if(!hold || !signal)return base(input,init);
-    if(hold.conflict)throw new GatewayError('Check /omniroute-lease status before retrying this lease.','cancelled');
+    if(hold.conflict)throw new GatewayError('Check /omniroute route lease status before retrying this lease.','cancelled');
     const bearer=/^Bearer\s+(.+)$/i.exec(headers.get('authorization')??'')?.[1];
     if(active(signal)!==hold || (init?.method??request?.method)?.toUpperCase()!=='POST' || hold.model!==model ||
       !['/chat/completions','/responses','/messages'].some(path=>url===baseUrl+path) ||
@@ -49,14 +50,14 @@ export function wrapLeaseFetch(base:ChatFetch,signal:AbortSignal|undefined,baseU
 
 const actions=['acquire','status','renew','release'];
 export const leaseCommand:OperationCommand={
-  name:'omniroute-lease',description:'Reserve an exclusive upstream connection: /omniroute-lease acquire | status | renew | release',
+  name:'route lease',description:'Reserve an exclusive upstream connection: /omniroute route lease acquire | status | renew | release',
   complete:prefix=>actions.filter(value=>value.startsWith(prefix)),
   async run(op,args){
     const action=args.trim()||'status',signal=op.signal;
-    if(!actions.includes(action)){op.notify('Usage: /omniroute-lease acquire | status | renew | release','warning');return;}
+    if(!actions.includes(action)){op.notify('Usage: /omniroute route lease acquire | status | renew | release','warning');return;}
     const hold=active(signal),hash=op.hash('lease');
     if(hold && hold.hash!==hash){forget(signal);op.notify('The key changed. The previous lease cannot be reused; it will expire at the gateway.','warning');return;}
-    if(!hold && action!=='acquire'){op.notify('No active exclusive lease in this session. Select an omniroute model and use /omniroute-lease acquire.');return;}
+    if(!hold && action!=='acquire'){op.notify('No active exclusive lease in this session. Select an omniroute model and use /omniroute route lease acquire.');return;}
     if(hold && action==='acquire'){op.notify('An exclusive lease is already active. Release it before acquiring another.','warning');return;}
     const selected=()=>{
       const row=op.ctx.models.current();
@@ -85,7 +86,7 @@ export const leaseCommand:OperationCommand={
       }
       if(error.status===undefined){
         if(hold)hold.conflict=true;
-        op.notify(hold?'Lease action not confirmed. Check /omniroute-lease status before retrying.':
+        op.notify(hold?'Lease action not confirmed. Check /omniroute route lease status before retrying.':
           'Lease acquisition not confirmed. A reservation may still exist until gateway expiry. No retry was made.','warning');
         return;
       }
@@ -104,7 +105,7 @@ export const leaseCommand:OperationCommand={
       return;
     }
     leases.set(signal,{owner,generation,model,hash,expires});
-    op.notify(`Exclusive lease · ${op.safe(model)} · expires ${new Date(expires).toISOString()}. Use /omniroute-lease renew or release.`);
+    op.notify(`Exclusive lease · ${op.safe(model)} · expires ${new Date(expires).toISOString()}. Use /omniroute route lease renew or release.`);
   },
 };
 
@@ -117,7 +118,7 @@ export function registerLeaseExit(pi:ExtensionAPI,provider:Registration,fetchImp
     const {config}=provider.state;
     try {
       const wire=provider.wireSessionId(ctx);
-      const key=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wire,{signal:deadline,recordAffinity:false}));
+      const key=await operatorKey(ctx.modelRegistry,wire,deadline);
       if(!key || !provider.ownsSource(ctx) || active(signal)!==hold || wire!==provider.wireSessionId(ctx) ||
           hold.hash!==credentialDigest(key,config.baseUrl,'lease'))return;
       await requestOperation(config,key,fetchImpl,'session-leases',{method:'POST',timeoutMs:1500,

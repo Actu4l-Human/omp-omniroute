@@ -16,10 +16,10 @@ const atlas='cx/gpt-6.2',luna='cc/claude-sonnet-5-5';
 const row=(id:string,name:string)=>({id,name});
 const rows=[
   {...row(atlas,'Atlas'),api_format:'responses',context_length:256000,max_output_tokens:8192,pricing:{input:2,output:8},
-    capabilities:{tool_calling:true,vision:true,reasoning:true,effort_tiers:['low','high','none','private-tier']},private:'private-metadata'},
-  {...row(luna,'Luna'),owned_by:'claude',context_length:96000,capabilities:{tool_calling:true,vision:false,reasoning:true,effort_tiers:['high']}},
+    capabilities:{tool_calling:true,vision:true,reasoning:true,structured_output:true,effort_tiers:['low','high','none','private-tier']},private:'private-metadata'},
+  {...row(luna,'Luna'),owned_by:'claude',context_length:96000,capabilities:{tool_calling:true,vision:false,reasoning:true,structured_output:false,effort_tiers:['high']}},
   row('gh/gpt-6.2','Relay'),
-  {...row('lab/embed','Embedding'),type:'embedding'},
+  {...row('lab/embed','Embedding'),type:'embedding',capabilities:{structured_output:true}},
   ...['speech','transcription'].map(subtype=>({...row('lab/voice','Voice'),type:'audio',subtype})),
   {...row('lab/rejected','Rejected'),type:'other'},
 ];
@@ -129,6 +129,35 @@ test('guided filters can be composed and reset without changing the search',asyn
   });
 });
 
+test('keyboard filters and details distinguish structured output declarations from unknowns',async()=>{
+  await display(async({term,screen,resize,switched,healthIds})=>{
+    const focusStructured=()=>{
+      term.press('g');
+      for(let i=0;i<8 && !/›\s+Structured output/.test(screen());i++)term.press('down');
+      expect(screen()).toMatch(/›\s+Structured output:/);
+    };
+    expect(screen()).toContain('structured:yes');
+    resize(48,18);focusStructured();
+    term.press('right');term.press('enter');
+    expect(screen()).toContain('Atlas');
+    expect(screen()).not.toMatch(/Luna|Relay|Embedding/);
+    resize(108,32);term.press('enter');
+    expect(screen()).toMatch(/Structured.*reported yes/i);
+    term.press('escape');
+    focusStructured();term.press('right');term.press('enter');
+    expect(screen()).toContain('Luna');
+    expect(screen()).not.toMatch(/Atlas|Relay|Embedding/);
+    term.press('enter');expect(screen()).toMatch(/Structured.*reported no/i);term.press('escape');
+    query(term,'structured:unknown'); // A typed filter combines with the guided filter.
+    expect(screen()).toContain('0 results');
+    focusStructured();term.press('right');term.press('enter');
+    expect(screen()).toContain('Relay');
+    expect(screen()).not.toMatch(/Atlas|Luna|Embedding/);
+    term.press('enter');expect(screen()).toMatch(/Structured.*unknown/i);
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);
+  });
+});
+
 test('comparison requires two explicit pins and keeps both exact selectors visible',async()=>{
   await display(async({term,screen,resize,state,switched})=>{
     term.press('c');term.press('v');
@@ -196,6 +225,17 @@ test('explicit native switch rejects stale ownership, stale registry rows, busy 
     term.press('enter');term.press('s');state.live=false;term.press('enter');
     expect(screen()).toMatch(/reopen/i);
     expect(switched).toEqual([]);
+  });
+});
+
+test('a wire alias introduced during review cannot change the selected model or any session controls',async()=>{
+  await display(async({term,screen,state,switched,changes})=>{
+    term.press('enter');term.press('s');term.press('e');
+    state.models=state.models.map(model=>model.id===atlas?{...model,requestModelId:'not-approved/private-id'}:model);
+    term.press('enter');await setImmediate();
+    expect(screen()).toMatch(/not selectable|wire ID/i);
+    expect(screen()).not.toContain('private-id');
+    expect(switched).toEqual([]);expect(changes).toEqual([]);
   });
 });
 

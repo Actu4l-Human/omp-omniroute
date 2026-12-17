@@ -45,6 +45,98 @@ test('quota history records distinct real upstream timestamps, without repeats, 
  assert.match(chart.rows[0].details.join(' '),/15%.*85%/);
 });
 
+test('native and manual observations chart personal spend only for the same key, gateway and cap',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const {data,store}=memoryStore(),insights=new UsageInsights(config,store),urls:string[]=[];
+ const read=(dailySpentUsd:number,overrides:Record<string,unknown>={})=>({
+  allowed:true,personal:{dailySpentUsd,dailyLimitUsd:450,weeklySpentUsd:60,weeklyLimitUsd:800,
+   fiveHourSpentUsd:dailySpentUsd,fiveHourLimitUsd:225,...overrides},
+ });
+ const native=createUsageProvider(config,async url=>{
+  urls.push(String(url));
+  return Response.json(read(0));
+ },undefined,insights,'19.7.1');
+ await native.fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchFixture({})});
+ assert.deepEqual(urls,['http://127.0.0.1:20128/api/usage/om-usage?format=json']);
+ t.mock.timers.tick(10_000);
+ const denied=await fetchUsageSnapshot(config,key,fetchFixture(read(9,{dailyExceeded:true,dailyPricingFailure:true,fiveHourLimitUsd:null})));
+ insights.observe(key,denied);
+ t.mock.timers.tick(10_000);
+ const report=await fetchUsageSnapshot(config,key,fetchFixture(read(225)));
+ insights.observe(key,report);
+ const current=await insights.history(key,report);
+ assert.deepEqual(current?.get('personal:daily'),[{at:start,fraction:0},{at:start+20_000,fraction:.5}]);
+ assert.deepEqual(current?.get('personal:five-hour'),[{at:start,fraction:0},{at:start+20_000,fraction:1}]);
+ assert.equal(current?.has('personal:weekly'),false,'a provider-specific week is not a verified key window');
+ const chart=usageView(report,'history',{history:current});
+ assert.deepEqual(chart.rows.map(row=>row.cells.slice(0,4)),[
+  ['Personal key','Daily','2 obs','50%'],['Personal key','Five-hour','2 obs','100%'],
+ ]);
+ assert.match(chart.rows[0].details.join(' '),/spend.*not.*headroom/i);
+ assert.doesNotMatch(JSON.stringify(data.get('history')),/private|personal|daily|weekly|five-hour|127\.0\.0\.1|:450\b|:225\b/);
+ const restarted=new UsageInsights(config,store);
+ assert.deepEqual(await restarted.history(key,report),current);
+ assert.equal((await restarted.history('different-key',report))?.size,0);
+ const elsewhere=new UsageInsights({...config,baseUrl:'https://elsewhere.invalid/v1'},store);
+ assert.equal((await elsewhere.history(key,report))?.size,0);
+ const resized=await fetchUsageSnapshot(config,key,fetchFixture(read(225,{dailyLimitUsd:900})));
+ const afterChange=await restarted.history(key,resized);
+ assert.equal(afterChange?.has('personal:daily'),false);
+ assert.deepEqual(afterChange?.get('personal:five-hour'),current?.get('personal:five-hour'));
+ assert.equal(urls.length,1);
+});
+
+test('idle polls and restarts preserve personal spend changes; blocked or expired readings cannot hide them or invent spend',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const {data,store}=memoryStore();
+ let insights=new UsageInsights(config,store);
+ async function observe(dailySpentUsd:number,extra:Record<string,unknown>={}){
+  const report=await fetchUsageSnapshot(config,key,fetchFixture({allowed:true,personal:{dailySpentUsd,dailyLimitUsd:10,...extra}}));
+  insights.observe(key,report);
+  return (await insights.history(key,report))?.get('personal:daily');
+ }
+ await observe(1);
+ t.mock.timers.tick(30_000);
+ const measured=[{at:start,fraction:.1},{at:start+30_000,fraction:.2}];
+ assert.deepEqual(await observe(2),measured);
+ const persisted=data.get('history');
+ for(let i=0;i<40;i++){
+  if(i===20)insights=new UsageInsights(config,store);
+  t.mock.timers.tick(300_000);
+  assert.deepEqual(await observe(2),measured);
+ }
+ assert.equal(data.get('history'),persisted,'identical polls must not rewrite the history file');
+ for(const [usd,flags] of [[2,{dailyExceeded:true,dailyPricingFailure:true}],[10,{dailyExceeded:false}],
+   [6,{dailyResetAtIso:new Date(Date.now()).toISOString()}]] as const){
+  t.mock.timers.tick(1_000);
+  assert.deepEqual(await observe(usd,flags),measured);
+ }
+ t.mock.timers.tick(5_000);
+ assert.deepEqual(await observe(0),[...measured,{at:Date.now(),fraction:0}]);
+});
+
+test('actual upstream sample times survive unchanged values, unlike polling a personal spend counter',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start+60_000});
+ const insights=new UsageInsights(config),first=await snapshot(35,start),next=await snapshot(35,start+60_000);
+ insights.observe(key,first);insights.observe(key,next);
+ assert.deepEqual((await insights.history(key,next))?.get(first.limits[0].id),[{at:start,fraction:.35},{at:start+60_000,fraction:.35}]);
+});
+
+test('personal readings never coalesce identically named upstream windows across accounts',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const insights=new UsageInsights(config);
+ async function collect(a:number,b:number,personal:number){
+  const report=await fetchUsageSnapshot(config,key,fetchFixture({allowed:true,personal:{dailySpentUsd:personal,dailyLimitUsd:100},
+   providers:[a,b].map((usedPercentage,i)=>({provider:'claude',connectionId:`private-${i}`,
+    fetchedAt:new Date(Date.now()).toISOString(),quotas:{daily:{usedPercentage}}}))}));
+  insights.observe(key,report);return report;
+ }
+ await collect(5,8,0);t.mock.timers.tick(1000);
+ const report=await collect(20,70,15);
+ const rows=usageView(report,'history',{history:await insights.history(key,report)}).rows;
+ assert.deepEqual(rows.map(row=>[row.cells[0],row.cells[3]]),[['Personal key','15%'],['Claude 1','20%'],['Claude 2','70%']]);
+ assert.doesNotMatch(JSON.stringify(rows),/private-|account:|quota:/);
+});
 test('legacy cache history records real changes but does not turn unchanged polls into new samples',async t=>{
  t.mock.timers.enable({apis:['Date'],now:start});
  const {store}=memoryStore();
@@ -214,14 +306,14 @@ test('alias command chooses an opaque account locally and never uses the indepen
  const settings=readConfig({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
  const {store}=memoryStore(),insights=new UsageInsights(settings,store),paths:string[]=[],notices:unknown[]=[];
  let usage:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
- const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,cmd)=>{if(name==='omniroute-usage')usage=cmd.handler;}};
+ const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,cmd)=>{if(name==='usage')usage=cmd.handler;}};
  const payload=fixture(41),fetchImpl:typeof fetch=async input=>{
   paths.push(new URL(String(input)).pathname);
   return Response.json(payload);
  };
  const provider={state:{config:settings},wireSessionId:()=> 'test-session',ownsSource:()=>true} as unknown as Registration;
- registerDiagnosticCommands(pi as ExtensionAPI,settings,fetchImpl,{},(_ctx,msg)=>notices.push(msg),()=>{},undefined,provider,insights);
- let operation='Set alias';
+ registerDiagnosticCommands({pi:pi as ExtensionAPI,add:pi.registerCommand},settings,fetchImpl,{},(_ctx,msg)=>notices.push(msg),()=>{},undefined,provider,insights);
+ let operation='Set alias',confirmed=false;
  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=> 'test-session'},modelRegistry:{getApiKeyForProvider:async()=>key},ui:{
   select:async(title:string,options:string[])=>{
    if(title.startsWith('Choose')){
@@ -230,12 +322,20 @@ test('alias command chooses an opaque account locally and never uses the indepen
    }
    return operation;
   },input:async()=> 'Main plan',
+  confirm:async(_title:string,description:string,options:{initialIndex:number})=>{
+   assert.match(description,/Claude 1/);
+   assert.doesNotMatch(description,/Main plan|private-/);
+   assert.equal(options.initialIndex,1);confirmed=true;
+   return true;
+  },
  }} as unknown as ExtensionCommandContext;
  await usage!('alias',ctx);
  const report=await snapshot(41),id=report.limits[0].scope.accountId!;
  assert.equal((await insights.aliases(key,report)).get(id),'Main plan');
+ assert.equal(confirmed,false);
  operation='Clear alias';
  await usage!('alias',ctx);
+ assert.equal(confirmed,true);
  assert.equal((await insights.aliases(key,report)).get(id),undefined);
  assert.deepEqual(paths,['/api/usage/om-usage','/api/usage/om-usage']);
  assert.doesNotMatch(JSON.stringify(notices),/private-|Main plan/);

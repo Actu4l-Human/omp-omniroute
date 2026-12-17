@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
+import {installOmniRoute} from '../src/extension.ts';
+
+const endpoint='http://127.0.0.1:8080/prefix/v1';
+const environment={OMNIROUTE_BASE_URL:endpoint,OMNIROUTE_API_KEY:'fixture-catalog-only'};
+const optional=Object.fromEntries(['BACKGROUND_JOBS','REMOTE_AGENTS','SESSION_RECOVERY','RETRIEVAL','MEMORY_SETUP',
+  'REMOTE_COMPACTION','COMPOSER','WEB_SEARCH','JUDGMENTS','VIDEO','IMAGE_EDIT','MEDIA','ONLINE_TOOLS','JOBS','BATCHES','LEASES']
+  .map(name=>[`OMNIROUTE_${name}`,'true']));
+
+type Command=Parameters<ExtensionAPI['registerCommand']>[1];
+async function session(env:Record<string,string>){
+  const commands=new Map<string,Command>(),inputs:Function[]=[];
+  const notes:string[]=[],requests:string[]=[],foreign:string[]=[];
+  let credentials=0;
+  const pi={on:(event:string,cb:Function)=>{if(event==='input')inputs.push(cb);},registerProvider(){},
+    registerCommand:(id:string,command:Command)=>{assert.ok(!commands.has(id));commands.set(id,command);},
+    getCommands:()=>foreign.map(name=>({name,source:'extension'})),
+  } as unknown as ExtensionAPI;
+  const fetchImpl=async(input:Parameters<typeof fetch>[0])=>{
+    requests.push(String(input));
+    return Response.json({sessions:[],total:0,offset:0,limit:10});
+  };
+  await installOmniRoute(pi,env,fetchImpl as typeof fetch,()=>assert.fail('Menu navigation is local'));
+  const ctx={mode:'print',hasUI:false,ui:{notify:(message:string)=>notes.push(message)},isIdle:()=>true,
+    sessionManager:{getSessionId:()=> 'menu-session'},modelRegistry:{getApiKeyForProvider:async()=>{credentials++;return 'resolved-fixture';}},
+  } as unknown as ExtensionCommandContext;
+  const root=commands.get('omniroute')!;
+  return {commands,notes,requests,foreign,get credentials(){return credentials;},
+    async input(event:{source:string;text:string}){
+      for(const handler of inputs){
+        const result=await handler({type:'input',...event},ctx);
+        if(result?.handled)return result;
+      }
+    },
+    complete:(prefix:string)=>root.getArgumentCompletions!(prefix)??[],
+    async run(args:string){notes.length=0;await root.handler(args,ctx);return notes.join('\n');},
+  };
+}
+
+test('one namespaced slash entry exposes only enabled workflows and inert, local help',async()=>{
+  for(const env of [{},environment,{...environment,...optional}]){
+    const h=await session(env);
+    assert.deepEqual([...h.commands.keys()],['omniroute']);
+    const topics=h.complete('');
+    assert.ok(topics.some(item=>item.value==='help'));
+    assert.ok(topics.every(item=>item.description&&!item.inlineAction));
+    const values=(prefix:string)=>h.complete(prefix).map(item=>item.value.trim());
+    const enabled=Object.hasOwn(env,'OMNIROUTE_MEDIA');
+    assert.equal(values('').includes('media'),enabled);
+    assert.equal(values('media ').includes('media ocr'),enabled);
+    assert.equal(values('memory ').includes('memory index'),enabled);
+    assert.equal(values('requests ').includes('requests recovery'),enabled);
+    const text=await h.run('');
+    if(env===environment)assert.match(text,/\/omniroute usage/);
+    else if(!enabled)assert.match(text,/\/login omniroute/);
+    const help=await h.run('help media');
+    assert.equal(help.includes('/omniroute media ocr'),enabled);
+    assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
+  }
+});
+
+test('menu guidance reflects launcher and invalid setup states rather than offering an unavailable login',async()=>{
+  for(const {env,expected} of [
+    {env:{...environment,OMNIROUTE_API_KEY:'omniroute-no-auth'},expected:/launcher.*temporary credentials/i},
+    {env:{OMNIROUTE_API_KEY:'private-fixture-marker'},expected:/disabled.*\/omniroute doctor/i},
+  ]){
+    const h=await session(env);
+    for(const args of ['','help','usage','help usage']){
+      const text=await h.run(args);
+      assert.match(text,expected);
+      assert.doesNotMatch(text,/^Connect with \/login|private-fixture-marker/);
+    }
+    assert.equal(h.credentials,0);assert.deepEqual(h.requests,[]);
+  }
+});
+test('whole-prefix argument completion preserves nested filters and dispatches through the right session',async()=>{
+  const h=await session(environment);
+  const values=(prefix:string)=>h.complete(prefix).map(choice=>choice.value);
+  assert.ok(values('usage se').some(value=>value.trim()==='usage sessions'));
+  assert.deepEqual(values('usage sessions --sort cost --or'),['usage sessions --sort cost --order']);
+  assert.deepEqual(values('usage spend 3'),['usage spend 30d']);
+  assert.ok(values('setup controls compression o').includes('setup controls compression off'));
+  assert.equal(h.credentials,0);assert.deepEqual(h.requests,[]);
+  await h.run('  usage   sessions  --limit 10 --sort cost --order asc');
+  assert.equal(h.credentials,1);assert.equal(h.requests.length,1);
+  const url=new URL(h.requests[0]);assert.equal(url.pathname,'/prefix/v1/me/sessions');
+  assert.equal(url.searchParams.get('sort'),'cost');assert.equal(url.searchParams.get('order'),'asc');
+});
+
+test('leaf suggestions do not advertise unavailable background, remote-agent or message-count actions',async()=>{
+  for(const enhanced of ['false','true']){
+    const h=await session({...environment,OMNIROUTE_COMPOSER:enhanced,OMNIROUTE_JOBS:'true',OMNIROUTE_BATCHES:'true',OMNIROUTE_VIDEO:'true'});
+    const values=(prefix:string)=>h.complete(prefix).map(item=>item.value.trim());
+    assert.ok(values('jobs ').includes('jobs start'));
+    assert.ok(values('context count g').includes('context count gateway'));
+    for(const topic of ['jobs ','jobs batches ','media video ','context count ']){
+      assert.ok(!values(topic).some(value=>/ (?:--background|agent|reattach|watch|messages)$/.test(value)),topic);
+    }
+  }
+  const enabled=await session({...environment,...optional});
+  for(const value of ['jobs watch','jobs agent','jobs reattach','jobs batches watch','media video --background','context count messages']){
+    assert.ok(enabled.complete(value).some(item=>item.value.trim()===value),value);
+  }
+});
+test('unknown, unavailable and malformed commands never dispatch a nearby operation or reflect untrusted input',async()=>{
+  const h=await session({...environment,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
+  for(const text of ['usage-live private-marker','media video private-marker','usage live private-marker',
+    'status refresh private-marker','status ref private-marker','help private-marker','constructor private-marker',
+    '__proto__ private-marker','context compact private-marker','usage\nlive private-marker',
+    'requests performance private-marker','requests timeline private-marker','usage reconcile private-marker','usage guard private-marker']){
+    const output=await h.run(text);
+    assert.match(output,/\/omniroute/);assert.doesNotMatch(output,/private-marker/);
+  }
+  assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
+});
+
+test('migration hints point to enabled equivalents without copying old arguments or executing the new action',async()=>{
+  const h=await session({...environment,...optional});
+  for(const [old,replacement] of [['last','requests latest'],['refresh','status refresh'],['tokens local','context local'],
+    ['tokens messages','context count messages'],['tokens','context count'],['quota','usage pools'],['usage pools','usage pools'],
+    ['image-edit','media edit'],['semantic-forget','memory forget'],['video generate','media video']]){
+    assert.deepEqual(await h.input({source:'interactive',text:`/omniroute-${old} private-text-789`}),{handled:true},old);
+    const note=h.notes.at(-1)!;
+    assert.ok(note.includes(`/omniroute ${replacement}`),note);
+    assert.match(note,/Nothing sent/);assert.doesNotMatch(note,/private-text-789|generate/);
+  }
+  assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
+  const off=await session(environment);
+  for(const old of ['video','semantic-forget','tokens messages']){
+    assert.deepEqual(await off.input({source:'rpc',text:`/omniroute-${old} secret-789`}),{handled:true},old);
+    const note=off.notes.at(-1)!;
+    assert.match(note,/\/omniroute help/);
+    assert.doesNotMatch(note,/media video|memory forget|count messages|secret-789/);
+  }
+  assert.equal(off.credentials,0);assert.deepEqual(off.requests,[]);
+});
+
+test('old command input is consumed locally, not rerouted or sent as a prompt, without shadowing other owners',async()=>{
+  const h=await session(environment);
+  for(const source of ['interactive','rpc']){
+    assert.deepEqual(await h.input({source,text:'/omniroute-video generate private-marker'}),{handled:true});
+    assert.deepEqual(await h.input({source,text:'/omniroute\tmedia video private-marker'}),{handled:true});
+    assert.deepEqual(await h.input({source,text:'/omniroute\nusage private-marker'}),{handled:true});
+    assert.match(h.notes.at(-1)!,/\/omniroute help/);assert.doesNotMatch(h.notes.at(-1)!,/private-marker/);
+  }
+  // Prompt templates and file commands need not be present in getCommands().
+  h.foreign.push('omniroute-model');
+  for(const text of ['/omniroute-other something','/omniroute-review','/omniroute-model something','/omniroute-constructor',
+    '/usage','/login omniroute','/omniroute usage','Please explain /omniroute-model'])
+    assert.equal(await h.input({source:'interactive',text}),undefined);
+  assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
+});

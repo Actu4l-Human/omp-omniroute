@@ -46,7 +46,7 @@ function fixture(transport:Transport,settings:{store?:RetrievalStore;owner?:Abor
     report:async(report:OperationReport)=>{reports.push(report);},
     notify:(text:string)=>{notices.push(text);},
   } as unknown as Operation;
-  const run=(name:string,args='')=>retrievalCommands.find(entry=>entry.name===`omniroute-semantic-${name}`)!.run(op,args);
+  const run=(name:string,args='')=>retrievalCommands.find(entry=>entry.name===`memory ${name}`)!.run(op,args);
   const call=(name:string,input:Record<string,unknown>)=>retrievalActions.find(entry=>entry.name===`omniroute_${name}`)!.run({...op,fromTool:true,
     confirm:(title,description,requests)=>op.confirm(title,`${description}\nExact agent proposal (data only):\n${JSON.stringify(input,null,2)}`,requests),
   },input);
@@ -58,6 +58,15 @@ function fixture(transport:Transport,settings:{store?:RetrievalStore;owner?:Abor
   };
 }
 
+test('rejected inline document text points to a usable grouped command and never reaches the gateway',async()=>{
+  const f=fixture(()=>assert.fail('a command argument is not approved input'));
+  for(const name of ['index','reindex','search','forget']){
+    await assert.rejects(f.run(name,'sensitive document'),error=>error instanceof GatewayError &&
+      error.message.includes(`/omniroute memory ${name} `) && !error.message.includes('sensitive document'));
+  }
+  assert.deepEqual(f.calls,[]);
+  assert.deepEqual(f.approvals,[]);
+});
 test('never sends retrieval data when disabled, denied, stale or not an exact catalog capability',async()=>{
   const disabled=fixture(()=>assert.fail('disabled request'),{enable:false});
   await assert.rejects(disabled.call('embed',{model,text:'hello'}),/disabled/i);

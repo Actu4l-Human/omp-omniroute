@@ -20,7 +20,7 @@ function fixture(policy:string){
   registerSubagentRouting({on(name:string,callback:Function){if(name==='before_subagent_spawn')handler=callback;}} as ExtensionAPI,
     provider as any,{signals:()=>({at:Date.now(),blockedModels})} as any,
     {scope:()=>key,models:()=>new Map([['a',{samples:4,latencyMs:950,failureRate:0}],['c',{samples:6,latencyMs:120,failureRate:0}]])} as any);
-  return {state,blockedModels,rotate(){key='other-key';},run:(extra:object={})=>handler({agent:'task',modelRole:'task',patterns:['omniroute/a:high','omniroute/b'],...extra},ctx)};
+  return {state,ctx,blockedModels,rotate(){key='other-key';},run:(extra:object={})=>handler({agent:'task',modelRole:'task',patterns:['omniroute/a:high','omniroute/b'],...extra},ctx)};
 }
 
 test('non-manual policies rank only authorized available gateway selectors with scoped evidence',async()=>{
@@ -40,6 +40,87 @@ test('quota-aware routing cannot fall through to OMP’s original exhausted pool
   for(const model of ['a','b','c','unknown'])h.blockedModels.add(model);
   assert.equal((await h.run()).block,true);
   assert.equal(await h.run({patterns:['another/a']}),undefined);
+});
+
+test('automatic policies never grant a different wire route under the same displayed ID',async()=>{
+  for(const changes of [
+    {requestModelId:'other-route'},
+    {thinking:{effortRouting:{off:'other-route'}}},
+    {compat:{extraBody:{model:'other-route'}}},
+    {compat:{wireModelIdMode:'fireworks'}},
+  ]){
+    for(const policy of ['balanced','strict']){
+      const h=fixture(policy),models=h.ctx.modelRegistry.getAvailable();
+      Object.assign(models[0],changes);
+      h.ctx.modelRegistry.getAvailable=()=>models;
+      const result=await h.run({patterns:['omniroute/a']});
+      if(policy==='strict')assert.equal(result?.block,true);
+      else{
+        assert.equal(result?.model[0],'omniroute/b');
+        assert.ok(!result.model.includes('omniroute/a'));
+      }
+      assert.doesNotMatch(JSON.stringify(result),/other-route/);
+      assert.equal(await h.run({modelRole:undefined,patterns:['omniroute/a']}),undefined);
+    }
+  }
+});
+
+test('a literal suffix or unrecognized pattern is neither an effort grant nor a quota-block target',async()=>{
+  for(const policy of ['strict','balanced','quota-aware']){
+    for(const pattern of ['omniroute/a:high','omniroute/a:high:fast','omniroute/a:low:medium','omniroute/a:bad']){
+      const h=fixture(policy);
+      for(const id of h.state.config.routingModels.task)h.blockedModels.add(id);
+      h.state.catalog.metadata.set('a:high',h.state.catalog.metadata.get('a')!);
+      const result=await h.run({patterns:[pattern]});
+      if(policy==='strict')assert.equal(result?.block,true);else assert.equal(result,undefined);
+    }
+  }
+  const h=fixture('balanced');
+  Object.assign(h.ctx,{models:{resolve:()=>({provider:'omniroute',id:'a:high',baseUrl:h.state.config.baseUrl})}});
+  assert.equal(await h.run(),undefined);
+});
+
+test('an absent or remapped effort target leaves authorized fallback candidates intact, except in strict mode',async()=>{
+  for(const policy of ['strict','balanced','economy','subscription-first','context-aware','quota-aware','performance']){
+    for(const scenario of ['absent','aliased','unresolved']){
+      const h=fixture(policy),rows=h.ctx.modelRegistry.getAvailable();
+      if(scenario==='absent')rows.shift();
+      if(scenario==='aliased')Object.assign(rows[0],{requestModelId:'another-route'});
+      h.ctx.modelRegistry.getAvailable=()=>rows;
+      Object.assign(h.ctx,{models:{resolve:()=>scenario==='unresolved'?undefined:rows[0]}});
+      const result=await h.run();
+      if(policy==='strict')assert.equal(result?.block,true,scenario);
+      else{
+        assert.ok(result?.model.includes('omniroute/c'),`${policy} ${scenario}`);
+        assert.ok(!result.model.some((selector:string)=>selector.startsWith('omniroute/a')));
+        if(policy==='balanced')assert.deepEqual(result.model,['omniroute/b','omniroute/c','omniroute/unknown']);
+      }
+    }
+  }
+});
+
+test('automatic selection respects the ordered effort fallbacks OMP supplied for the same model',async()=>{
+  const h=fixture('balanced');
+  const result=await h.run({patterns:['omniroute/a:high','omniroute/a:low','omniroute/b']});
+  assert.deepEqual(result?.model,['omniroute/a:high','omniroute/a:low','omniroute/b','omniroute/c','omniroute/unknown']);
+});
+
+test('changing branch, session or auth source during key resolution invalidates automatic selection',async()=>{
+  for(const policy of ['strict','balanced'])for(const change of ['branch','session','authority','source']){
+    const h=fixture(policy),registry=h.ctx.modelRegistry,gate=Promise.withResolvers<string>();
+    let source='env',session='session-a';
+    Object.assign(h.ctx.sessionManager,{branchNavigationRevision:0,getSessionId:()=>session});
+    Object.assign(registry.authStorage,{keys:{source:()=>({kind:source})}});
+    registry.getApiKeyForProvider=()=>gate.promise;
+    const pending=h.run();
+    if(change==='branch')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:1});
+    if(change==='session')session='session-b';
+    if(change==='authority')registry.authStorage={credentials:{generation:1}};
+    if(change==='source')source='runtime';
+    gate.resolve('fixture-routing-key');
+    const result=await pending;
+    if(policy==='strict')assert.equal(result?.block,true);else assert.equal(result,undefined);
+  }
 });
 
 test('strict routing refuses stale, ambiguous and unapproved role patterns but never replaces explicit user selectors',async()=>{
