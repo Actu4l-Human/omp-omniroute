@@ -2,6 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildRequestHeaders, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
 const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
+
+test('reasoning tokens follow the latest recognized usage of the final attempt without treating missing as zero',()=>{
+  for(const frame of [
+    {usage:{completion_tokens_details:{reasoning_tokens:23}}},
+    {type:'response.completed',response:{usage:{output_tokens_details:{reasoning_tokens:23}}}},
+    {type:'message_delta',usage:{output_tokens_details:{thinking_tokens:23}}},
+  ]){
+    const observer=createRequestObserver('fixture',undefined,0);
+    observer.sse(JSON.stringify(frame));
+    observer.sse('{"usage":{"output_tokens_details":{"reasoning_tokens":-1}}}');
+    assert.equal(observer.finish({},1).tokens?.reasoning,23);
+    observer.payload({});
+    assert.equal(observer.finish({},2).tokens?.reasoning,undefined);
+  }
+  const observer=createRequestObserver('fixture',undefined,0);
+  observer.sse('{"usage":{"completion_tokens_details":{"reasoning_tokens":0}}}');
+  assert.equal(observer.finish({},1).tokens?.reasoning,0);
+  assert.equal(observer.finish({},1,null).tokens?.reasoning,0);
+});
 test('request controls preserve other headers and use stable opaque session attribution',()=>{
   const a=buildRequestHeaders({...off,stickySessions:true,bypassCache:true,bypassMemory:true},'private/path/session',{Authorization:'Bearer secret','X-Test':'ok'});
   const b=buildRequestHeaders({...off,stickySessions:true},'private/path/session');

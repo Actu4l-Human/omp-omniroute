@@ -9,6 +9,16 @@ function request(id:string,outcome='stop',status=200) {
   return observer.finish({stopReason:outcome},10);
 }
 
+test('history keeps only a validated gateway count as fallback evidence',()=>{
+  const history=new RequestHistory().bind('fixture','main');
+  for(const value of ['2','0','1e2','-7','9007199254740992','2, 3']){
+    const observer=createRequestObserver('combo',undefined,0);
+    observer.response({status:200,headers:{'X-OmniRoute-Fallback-Attempts':value,'x-omniroute-model':'another-model'}});
+    history.record(observer.finish({stopReason:'stop'},10));
+    assert.equal(history.select('current')?.[0].fallbackAttempts,value==='2'?2:undefined);
+  }
+});
+
 test('history evicts globally in completion order without evicting the active parent’s last request',()=>{
   const history=new RequestHistory();
   const parent=history.bind('parent','main');const child=history.bind('child','sub');

@@ -29,6 +29,8 @@ export interface RequestControls { stickySessions:boolean; bypassCache:boolean; 
 export interface RequestRecord {
   requestedModel:string; servedModel?:string; responseModel?:string; upstreamProvider?:string; requestId?:string;
   routingDecision?:string; gatewayVersion?:string; status?:number; observedResponses:number;
+  /** Additional gateway routing attempts reported for the final response. Omission is not proof of zero. */
+  fallbackAttempts?:number;
   startedAt:string; finishedAt:string; elapsedMs:number; ttftMs?:number; outcome:string;
   /** Provider waits, including unbilled HTTP retries. Delay is scheduled, not measured. */
   retries?:{count:number;reasons:Record<string,number>;delayMs:number};
@@ -36,7 +38,7 @@ export interface RequestRecord {
   failedAttempts?:number;
   /** Allowlisted sticky OMP serialization changes, including flips during a replay. */
   providerLatches?:Partial<Record<ProviderLatchName,number>>;
-  tokens?:{input?:number;output?:number;cacheRead?:number;cacheWrite?:number;total?:number};
+  tokens?:{input?:number;output?:number;reasoning?:number;cacheRead?:number;cacheWrite?:number;total?:number};
   cost:{source:'reported'|'estimated'|'unknown';usd?:number};
   /** Catalog estimate before any accounting override, explicit incremental bill, and final OMP total. */
   estimatedUsd?:number; reportedUsd?:number; reportedCostSource?:UsageCost['source']|'cache-hit'; ompTotalUsd?:number;
@@ -120,15 +122,22 @@ export interface AttemptObserver {
   failedTransport():void;
 }
 export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[],inspect=true) {
-  let info:Partial<RequestRecord>={};let attempts=0;
+  let info:Partial<RequestRecord>={};let attempts=0,reasoningTokens:number|undefined;
   type ObserveUsage=(usage:Record<string,unknown>,event:string)=>void;
   const noteUsage=(usage:unknown,event:string,observe?:ObserveUsage)=>{
     if(!usage||typeof usage!=='object'||Array.isArray(usage))return;
-    observe?.(usage as Record<string,unknown>,event);
+    const fields=usage as Record<string,unknown>;
+    observe?.(fields,event);
+    if(inspect){
+      const details=obj(fields.output_tokens_details);
+      const count=nonnegative(obj(fields.completion_tokens_details).reasoning_tokens)??
+        nonnegative(details.reasoning_tokens)??nonnegative(details.thinking_tokens);
+      if(count!==undefined&&Number.isSafeInteger(count))reasoningTokens=count;
+    }
     // Replayed credits and USD describe the original request, not the zero-cost hit.
     if(info.reportedCostSource==='cache-hit')return;
     if(inspect){
-      const credits=nonnegative((usage as Record<string,unknown>).provider_credits);
+      const credits=nonnegative(fields.provider_credits);
       if(credits!==undefined)info.providerCredits=credits;
     }
     const amount=readUsageCost(usage);
@@ -159,7 +168,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   let served:Tier|undefined;
   let retries:RequestRecord['retries'];
   let emptyRetry=false;
-  const resetAttempt=()=>{info={};served=undefined;emptyRetry=false;};
+  const resetAttempt=()=>{info={};served=reasoningTokens=undefined;emptyRetry=false;};
   const retireFailure=()=>{
     if(failed)priorFailures++;
     dispatched=failed=false;
@@ -188,6 +197,8 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       info.upstreamProvider=text(h['x-omniroute-provider']);
       info.servedModel=text(h['x-omniroute-model']);
       info.routingDecision=text(h['x-omniroute-decision']);
+      const fallback=h['x-omniroute-fallback-attempts'];
+      if(typeof fallback==='string'&&/^[1-9]\d{0,15}$/.test(fallback)&&Number.isSafeInteger(Number(fallback)))info.fallbackAttempts=Number(fallback);
       info.gatewayVersion=text(h['x-omniroute-version']);
       info.costSavedUsd=headerUsd(h['x-omniroute-cost-saved']);
       // Per-key policy may forward upstream anthropic-ratelimit-* headers (OmniRoute 3.8.54).
@@ -304,7 +315,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         ...(requested!==undefined?{requestedTier:requested}:{}),servedTier:served??'unknown',
         startedAt:new Date(started).toISOString(),finishedAt:new Date(ended).toISOString(),elapsedMs:Math.max(0,ended-started),
         outcome:text(m.stopReason)??'error',
-        tokens:originalTotal===null?undefined:{input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens)},
+        tokens:originalTotal===null?(reasoningTokens===undefined?undefined:{reasoning:reasoningTokens}):{
+          input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens),
+          ...(reasoningTokens!==undefined?{reasoning:reasoningTokens}:{}),
+        },
         ompTotalUsd,estimatedUsd,
         ...(discardedCount>0?{discardedAttempts:{count:discardedCount,reasons:{...discardedReasons},tokens:discardedTokens,
           ...(discardedUsd!==undefined?{reportedUsd:discardedUsd,...(discardedUnpriced?{unpriced:discardedUnpriced}:{})}:{})}}:{}),
