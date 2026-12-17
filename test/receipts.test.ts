@@ -48,6 +48,22 @@ test('only reported costs and safe bounded route facts survive into scoped recei
   assert.ok(!JSON.stringify(h.reports).includes('cx/gpt'));
 });
 
+test('only verified semantic cache hits show zero incremental cost, not replayed charges or savings',async()=>{
+  const h=fixture(tmpdir());
+  const base={requestedModel:'openai/example',outcome:'stop',gatewayCostHeaderUsd:0,cost:{source:'unknown'}} as RequestRecord;
+  h.receipts.recordChat(h.scope,base);
+  h.receipts.recordChat(h.scope,{...base,cacheHit:true});
+  h.receipts.recordChat(h.scope,{...base,cacheHit:true,reportedUsd:0,reportedCostSource:'cache-hit',
+    cost:{source:'reported',usd:0},estimatedUsd:13,costSavedUsd:42,gatewayTokenHeaders:{input:28,output:2}});
+  await h.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
+  const rows=h.reports[0].rows;
+  assert.deepEqual(rows.map(row=>row.cells[2]),['Cache hit · $0','Unknown','Unknown']);
+  assert.match(rows[0].details!.join(' '),/incremental.*replay/i);
+  assert.match(rows[0].details!.join(' '),/input hint: 28.*output hint: 2/i);
+  assert.match(rows[1].details!.join(' '),/cost hint.*unpriced/i);
+  assert.doesNotMatch(JSON.stringify(rows),/13|42/);
+});
+
 test('approved inert text insertion fails closed on cancel, focus changes, draft edits and changed bytes',async()=>{
   const cwd=await mkdtemp(join(tmpdir(),'omniroute-receipt-'));
   try {

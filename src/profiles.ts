@@ -1,7 +1,7 @@
 import {lstat,mkdir,readdir,realpath,symlink,unlink,rmdir} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {asRecord} from './gateway.ts';
 import {pinGateway,readGateway} from './local-store.ts';
 import {trustedRoot} from './login.ts';
@@ -52,10 +52,11 @@ async function createProfile(profilesDir:string,name:string,url:string) {
   }
 }
 
-export function registerProfileCommands(pi:Pick<ExtensionAPI,'registerCommand'>,profile:GatewayProfile) {
-  registerIconCommand(pi,profile.agentDir);
-  pi.registerCommand('omniroute-profile',{
-    description:'List omniroute profiles or add an isolated gateway: /omniroute-profile [list|add <name>]',
+export function registerProfileCommands(menu:ActionHost,profile:GatewayProfile) {
+  registerIconCommand(menu,profile.agentDir);
+  menu.add('setup profile',{
+    description:'List profiles or add an isolated gateway: [list|add <name>]',
+    getArgumentCompletions:prefix=>['list','add '].filter(value=>value.startsWith(prefix)).map(value=>({value,label:value.trim()})),
     async handler(args,ctx){
       const input=args.trim();
       if(!input || input==='list'){
@@ -69,14 +70,14 @@ export function registerProfileCommands(pi:Pick<ExtensionAPI,'registerCommand'>,
             const agent=await lstat(dir).catch(()=>undefined);
             if(agent?.isDirectory() && await readGateway(dir).catch(()=>undefined))lines.push(`omp --profile ${entry.name}`);
           }
-          lines.push('Add a gateway with /omniroute-profile add <name>. Open a fresh process to switch.');
+          lines.push('Add a gateway with /omniroute setup profile add <name>. Open a fresh process to switch.');
           ctx.ui.notify(lines.join('\n'),'info');
         }catch{ctx.ui.notify('Could not list omniroute profiles. Check directory permissions.','warning');}
         return;
       }
       const name=/^add +([^ ]+)$/.exec(input)?.[1];
       if(!name || !validName(name) || !ctx.hasUI || !ctx.ui.input || !ctx.ui.confirm){
-        ctx.ui.notify('Usage: /omniroute-profile [list|add <name>]. Use a new lowercase OMP profile name.','warning');return;
+        ctx.ui.notify('Usage: /omniroute setup profile [list|add <name>]. Use a new lowercase OMP profile name.','warning');return;
       }
       const address=await ctx.ui.input('omniroute HTTPS gateway URL (include any proxy prefix)');
       if(!address)return;

@@ -1,4 +1,7 @@
 import {test,expect} from 'bun:test';
+import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {zod,type ExtensionAPI,type ExtensionContext,type ProviderConfig,type ToolDefinition} from '@oh-my-pi/pi-coding-agent';
 import {createTestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
 import {installOmniRoute} from '../src/extension.ts';
@@ -6,12 +9,15 @@ import {installOmniRoute} from '../src/extension.ts';
 const key='fixture-dispatch-authority',session='private-fixture-session',text='Private example for categorization';
 const base='https://loopback.invalid/org/v1';
 const enabled={OMNIROUTE_AGENT_TOOLS:'approved',OMNIROUTE_ONLINE_TOOLS:'true',OMNIROUTE_IMAGE_EDIT:'true',OMNIROUTE_VIDEO:'true',OMNIROUTE_MEDIA:'true'};
-async function fixture(flags:Record<string,string>){
+async function fixture(flags:Record<string,string>,catalogExtras:Record<string,unknown>[]=[]){
   const tools=new Map<string,ToolDefinition>(),prompts:string[]=[],notices:string[]=[],calls:{path:string;body:unknown}[]=[];
   let provider:ProviderConfig|undefined,active=key;
+  let discoveries=0;
+  let command:Parameters<ExtensionAPI['registerCommand']>[1];
   const model={id:'example/chat',provider:'omniroute',kind:'chat',baseUrl:base};
   const pi={zod,on(){},registerProvider(id:string,config:ProviderConfig){if(id==='omniroute'&&config.fetchDynamicModels)provider=config;},
-    registerCommand(){},registerTool(tool:ToolDefinition){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);}};
+    registerCommand(name:string,definition:typeof command){if(name==='omniroute')command=definition;},
+    registerTool(tool:ToolDefinition){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);}};
   const ctx={mode:'tui',hasUI:true,toolContext:{hasUI:true},cwd:process.cwd(),agent:{kind:'main'},isIdle:()=>false,
     models:{current:()=>model},sessionManager:{getSessionId:()=>session},
     modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],getApiKeyForProvider:async()=>active},
@@ -19,9 +25,15 @@ async function fixture(flags:Record<string,string>){
       prompts.push(full);if(grant||grants)throw new Error('no remembered grants');return 'once';}}} as unknown as ExtensionContext;
   await installOmniRoute(pi as unknown as ExtensionAPI,{OMNIROUTE_API_KEY:key,OMNIROUTE_BASE_URL:base,...flags},async(url,init)=>{
     const path=new URL(String(url)).pathname;
-    if(path==='/org/v1/models')return Response.json({data:[{id:model.id,name:'PRIVATE_NAME',context_length:256000,capabilities:{tool_calling:true},
+    if(path==='/org/v1/models'){
+      discoveries++;
+      return Response.json({data:[{id:model.id,name:'PRIVATE_NAME',context_length:256000,capabilities:{tool_calling:true},
       pricing:{input:2,output:6},internal_note:session},{id:'do-not-expose/'+key},
-      {id:'example/encoder',type:'embedding',dimensions:3},{id:'example/ranker',type:'rerank'}]});
+      {id:'example/structured',capabilities:{structured_output:true}},
+      {id:'example/explicit-no',capabilities:{structured_output:false,tool_calling:true,reasoning:true}},
+      {id:'example/encoder',type:'embedding',dimensions:3,capabilities:{structured_output:true}},{id:'example/ranker',type:'rerank'},
+      ...catalogExtras]});
+    }
     calls.push({path,body:JSON.parse(String(init?.body??'{}'))});
     if(path==='/org/v1/models/health')return Response.json({data:[{id:'example/chat',state:'ok',private:session}]});
     if(path==='/org/v1/embeddings')return Response.json({model:'example/encoder',data:[{index:0,embedding:[1,0,2]}],usage:{cost:0.001}});
@@ -32,9 +44,48 @@ async function fixture(flags:Record<string,string>){
   },()=>{throw new Error('No chat request expected');});
   await provider!.fetchDynamicModels!(key);
   const run=(name:string,params:Record<string,unknown>,signal?:AbortSignal)=>tools.get(`omniroute_${name}`)!.execute('tool-fixture',params,signal,undefined,ctx);
-  return {tools,calls,ctx,notices,prompts,run,rotate(){active='changed-key';}};
+  return {tools,calls,ctx,notices,prompts,run,dispatch:(args:string)=>command.handler(args,ctx as Parameters<typeof command.handler>[1]),
+    get discoveries(){return discoveries;},rotate(){active='changed-key';}};
 }
 const local=['omniroute_models','omniroute_preflight','omniroute_route'];
+test('the native OMP tokenizer counts only supplied text, without a paid fallback, text echo or extra tool',async()=>{
+  const h=await fixture({});
+  const model=h.ctx.models.current()!;
+  model.tokenizer='o200k';
+  const inputs:string[]=[];
+  Object.assign(h.ctx.ui,{input:async(label:string)=>{inputs.push(label);return 'Hello world!';}});
+  await h.dispatch('context count --reserve 10');
+  const local=JSON.parse(h.notices[0]);
+  expect(local.rows[0].cells).toEqual(['example/chat','OMP estimate','3','255997','255987']);
+  expect(local.notes.join(' ')).toContain('o200k');
+  expect(inputs).toHaveLength(1);expect(inputs[0]).toMatch(/local/i);
+  await h.dispatch('context count --model omniroute/example/structured --reserve 0 -- Hello world!');
+  const fallback=JSON.parse(h.notices[1]);
+  expect(fallback.rows[0].cells.slice(0,3)).toEqual(['example/structured','OMP estimate','3']);
+  expect(fallback.notes.join(' ')).toMatch(/default.*o200k/i);
+  expect(h.notices.join(' ')).not.toMatch(/Hello world|private-fixture-session|fixture-dispatch-authority/);
+  expect(h.calls).toEqual([]);expect(h.prompts).toEqual([]);expect(h.tools.size).toBe(0);
+});
+test('exporting a local estimate saves only the reviewed numbers and checks cancellation before publication',async()=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omni-text-count-'));
+  try{
+    const h=await fixture({});
+    let allow=false;
+    const reviews:string[]=[];
+    Object.assign(h.ctx,{cwd,isIdle:()=>true});
+    Object.assign(h.ctx.ui,{confirm:async(_title:string,review:string)=>{reviews.push(review);return allow;}});
+    const command='context count --reserve 0 --out estimate.json -- Hello world!';
+    await h.dispatch(command);
+    expect(await readdir(cwd)).toEqual([]);
+    allow=true;await h.dispatch(command);
+    const content=await readFile(join(cwd,'estimate.json'),'utf8');
+    expect(JSON.parse(content)).toMatchObject({model:'example/chat',source:'OMP estimate',inputTokens:3,reserve:0});
+    expect(reviews).toHaveLength(2);
+    expect(reviews[0]).toContain('estimate.json');
+    expect([content,...reviews,...h.notices].join(' ')).not.toMatch(/Hello world|private-fixture-session|fixture-dispatch-authority/);
+    expect(h.calls).toEqual([]);
+  }finally{await rm(cwd,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+});
 test('native tools require both launch authorization and the specific service, read-only discovery does not publish raw catalog data',async()=>{
   const off=await fixture({...enabled,OMNIROUTE_AGENT_TOOLS:'off'});expect(off.tools.size).toBe(0);
   for(const flags of [{...enabled,OMNIROUTE_AGENT_TOOLS:'read'},{OMNIROUTE_AGENT_TOOLS:'approved'}]){
@@ -46,6 +97,88 @@ test('native tools require both launch authorization and the specific service, r
     expect(h.prompts).toEqual([]);expect(h.calls).toEqual([]);
     h.rotate();const stale=await h.run('models',{});expect(stale.isError).toBe(true);expect(JSON.stringify(stale)).not.toContain('example/chat');
   }
+});
+
+test('local model tool filters structured output independently of tools, reasoning and specialty kinds',async()=>{
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read',OMNIROUTE_REQUIRE_TOOLS:'false'});
+  Object.assign(h.ctx,{hasUI:false,toolContext:{hasUI:false},mode:'print'});
+  const list=async(params:Record<string,unknown>)=>{
+    const result=await h.run('models',params),content=result.content[0];
+    expect(result.isError).toBe(false);
+    return content?.type==='text'?content.text:'';
+  };
+  const filtered=await list({capability:'structured',limit:1});
+  expect(filtered.match(/^example\/\S+/gm)).toEqual(['example/structured']);
+  expect(filtered).toMatch(/^example\/structured · chat · text, structured · /m);
+  expect(await list({capability:'structured',kind:'embedding'})).toMatch(/No matching/);
+  const all=await list({query:'example/'});
+  expect(all).toMatch(/^example\/explicit-no · chat · text, tools, reasoning · /m);
+  expect(all).toMatch(/^example\/chat · chat · text, tools · /m);
+  expect(all).not.toMatch(/^example\/encoder.*structured/m);
+  expect(h.prompts).toEqual([]);expect(h.calls).toEqual([]);
+});
+
+test('agent catalog results page after filtering, retain complete long IDs and never rediscover or cross keys',async()=>{
+  const ids=Array.from({length:42},(_,i)=>`target/${String(i).padStart(2,'0')}-${'a'.repeat(272)}`);
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read'},ids.flatMap((id,index)=>[
+    {id:`target/unsupported-${index}`,type:'embedding'},
+    {id,context_length:128000,max_input_tokens:96000,max_output_tokens:4096,pricing:{input:0,output:2},
+     capabilities:{structured_output:true},name:'PRIVATE_NAME'},
+  ]));
+  const baseQuery={kind:'chat',query:'TARGET/',limit:25,capability:'structured',minContext:96000,minOutput:4096,pricing:'estimated'};
+  let offset=0;
+  const seen:string[]=[];
+  for(let page=0;page<5;page++){
+    const result=await h.run('models',{...baseQuery,offset});
+    expect(result.isError).toBe(false);
+    const body=result.content[0].text;
+    expect(body.length).toBeLessThanOrEqual(8192);expect(body).toContain('not a live availability guarantee');
+    expect(body).not.toMatch(/PRIVATE_NAME|unsupported-|private-fixture|fixture-dispatch-authority/);
+    const rows=body.split('\n').filter(line=>line.startsWith('target/'));
+    for(const row of rows){
+      const [id,kind,capabilities,window,price,output,provider]=row.split(' · ');
+      expect([kind,capabilities,window,price,output,provider]).toEqual(['chat','text, structured','96000','0 / 2','4096','omniroute']);
+      seen.push(id);
+    }
+    const next=body.match(/next offset: (\d+)/i);
+    if(!next)break;
+    expect(Number(next[1])).toBeGreaterThan(offset);
+    offset=Number(next[1]);expect(offset).toBe(seen.length);
+  }
+  expect(seen).toEqual(ids);
+  for(const params of [{offset:ids.length},{minContext:96001},{minOutput:4097},{pricing:'unknown'}]){
+    const result=await h.run('models',{...baseQuery,...params});
+    expect(result.content[0].text).toMatch(/no (more )?matching/i);expect(result.content[0].text).not.toMatch(/next offset/i);
+  }
+  for(const params of [{offset:-1},{offset:1.5},{minContext:0},{minOutput:0}]){
+    expect((await h.run('models',params)).isError).toBe(true);
+  }
+  h.rotate();
+  const lost=await h.run('models',{...baseQuery,offset:1});
+  expect(lost.isError).toBe(true);expect(JSON.stringify(lost)).not.toContain('target/');
+  expect(h.discoveries).toBe(1);expect(h.calls).toEqual([]);expect(h.prompts).toEqual([]);
+});
+
+test('the local agent receives both audio providers and never uses catalog placeholders as known prices or limits',async()=>{
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read',OMNIROUTE_REQUIRE_TOOLS:'false'},[
+    {id:'audio/shared',type:'audio',subtype:'speech'},{id:'audio/shared',type:'audio',subtype:'transcription'},
+    {id:'audio/plain',type:'audio',subtype:'speech'},
+    {id:'kr/credits',owned_by:'kiro',pricing:{input:0,output:0}},
+    {id:'sample/variable',pricing:{input:1,output:2,variable:true}},
+  ]);
+  const list=async(params:Record<string,unknown>)=>(await h.run('models',params)).content[0].text;
+  const first=await list({query:'audio/',limit:1});
+  expect(first).toMatch(/next offset: 1/i);
+  const audio=first+'\n'+await list({query:'audio/',offset:1});
+  expect(audio).toMatch(/^audio\/shared · tts .* · omniroute-speech$/m);
+  expect(audio).toMatch(/^audio\/shared · stt .* · omniroute$/m);
+  expect(audio).toMatch(/^audio\/plain · tts .* · omniroute$/m);
+  const credits=await list({query:'kr/'});
+  expect(credits).toContain('credits');expect(credits).not.toContain('0 / 0');
+  expect(await list({query:'kr/',minContext:1})).toMatch(/No matching/);
+  expect(await list({query:'example/chat',minOutput:1})).toMatch(/No matching/);
+  expect(await list({query:'sample/',pricing:'variable'})).toContain('sample/variable');
+  expect(h.discoveries).toBe(1);expect(h.calls).toEqual([]);
 });
 
 test('interactive approval is exact, per-action and separate from host grants; expanded native card shows actual outcome, not arguments',async()=>{

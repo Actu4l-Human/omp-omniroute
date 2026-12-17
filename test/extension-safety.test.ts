@@ -3,7 +3,7 @@ import test, {type TestContext} from 'node:test';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {installOmniRoute} from '../src/extension.ts';
 
-async function install(t:TestContext,rows:unknown[],key='fixture-key') {
+async function install(t:TestContext,rows:unknown[],key='fixture-key',hasUI=false) {
   const handlers=new Map<string,Function>();
   const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
   const notices:string[]=[];
@@ -15,7 +15,7 @@ async function install(t:TestContext,rows:unknown[],key='fixture-key') {
     registerProvider:(_name:string,config:ProviderConfig)=>{provider=config;},
   };
   const ctx:any={
-    ui:{notify:(message:string)=>notices.push(message)},hasUI:false,isIdle:()=>true,
+    ui:{notify:(message:string)=>notices.push(message),setStatus:(_id:string,status?:string)=>{if(status)notices.push(status);}},hasUI,isIdle:()=>true,
     models:{current:()=>registry[0]},sessionManager:{getSessionId:()=>'fixture-session'},
     setInterval:(callback:Function)=>handlers.set('interval',callback),clearTimer:()=>handlers.delete('interval'),
     modelRegistry:{
@@ -36,9 +36,9 @@ async function install(t:TestContext,rows:unknown[],key='fixture-key') {
   },()=>{throw new Error('Unexpected chat request');});
   t.after(async()=>{await handlers.get('session_shutdown')?.({},ctx);});
   await handlers.get('session_start')!({},ctx);
-  const command=commands.get('omniroute-model');
+  const command=commands.get('omniroute');
   return {provider,notices,command,async inspect(id:string){
-    await command!.handler(id,ctx);
+    await command!.handler(`model ${id}`,ctx);
     return notices.at(-1)!;
   }};
 }
@@ -53,9 +53,9 @@ for(const [label,key] of [['whitespace','  \t '],['no-auth sentinel','N/A'],['pa
 
 test('image-only models explain the text requirement in completions and inspection',async t=>{
   const id='vendor/enhance';
-  const h=await install(t,[{id:'vendor/chat'},{id,type:'image',input_modalities:['image'],output_modalities:['image']}]);
+  const h=await install(t,[{id:'vendor/chat'},{id,type:'image',input_modalities:['image'],output_modalities:['image']}],undefined,true);
   const requiresText=/\btext\b.*\b(?:required|needed|mandatory)\b|\b(?:requires?|needs?|must)\b.*\btext\b/i;
-  const completion=h.command!.getArgumentCompletions!('vendor/en')?.find(item=>item.value===id);
+  const completion=h.command!.getArgumentCompletions!('model vendor/en')?.find(item=>item.value===`model ${id}`);
   assert.match(completion?.description??'',requiresText);
   const report=JSON.parse(await h.inspect(id));
   assert.equal(report.accepted,false);
@@ -64,7 +64,7 @@ test('image-only models explain the text requirement in completions and inspecti
 });
 
 for(const shape of ['deep','wide']) {
-  test(`/omniroute-model bounds ${shape} raw metadata before pretty printing and preserves mapped fields`,async t=>{
+  test(`/omniroute model bounds ${shape} raw metadata before pretty printing and preserves mapped fields`,async t=>{
     let extra:unknown;
     if(shape==='deep') {
       // Within the gateway depth limit; indentation alone amplifies the compact leaf array.

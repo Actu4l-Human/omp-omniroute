@@ -1,6 +1,7 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
 import {readConfig} from '../src/catalog.ts';import {fetchModelHealth,runDoctor} from '../src/doctor.ts';
+import {doctorView} from '../src/doctor-view.ts';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 const origin='https://127.0.0.1:20128';
 const config=readConfig({OMNIROUTE_BASE_URL:origin+'/v1'});
@@ -38,6 +39,41 @@ function fixture(path:string):Response {
   default:return new Response(null,{status:404});
  }
 }
+test('doctor sheet puts actionable issues first, distinguishes a public catalog from key proof, and does not mutate the JSON report',async()=>{
+ const key='private-doctor-fixture',envKey='env-doctor-fixture';
+ const report=await runDoctor(config,key,async url=>{
+  const path=String(url).slice(origin.length);
+  if(path==='/v1/models?limit=500')return Response.json({data:[
+   {id:'m',supported_endpoints:['responses','chat'],capabilities:{tool_calling:true,structured_output:false}},
+   {id:'n',api_format:'responses',capabilities:{structured_output:true}},{id:'o',type:'chat'}]},
+   {headers:{'x-model-catalog-version':'model-metadata-v3:static'}});
+  if(path==='/v1/models/health')return Response.json({data:[{id:'m',state:'cooling'},{id:'unlisted',state:'ok'}]});
+  return new Response('gateway-private-text',{status:403});
+ });
+ report.checks.push({id:'overrides-file',status:'error',message:`Bad ${key} ${envKey.replace('-','-\u200b')}\u001b[2J configuration`});
+ const snapshot=structuredClone(report);
+ const view=doctorView(report,[key,envKey]);
+ assert.deepEqual(report,snapshot);
+ assert.equal(view.bearer,'unconfirmed');assert.equal(view.models,3);assert.equal(view.errors,1);
+ assert.ok(view.warnings>0);
+ const checks=view.pages[0].rows;
+ assert.equal(checks[0].state,'error');
+ assert.ok(checks.some(row=>row.state==='unavailable' && row.details.some(line=>line.includes('OMNIROUTE_LIVE_QUOTA_REFRESH'))));
+ assert.ok(checks.some(row=>row.state==='warning' && /key|bearer/i.test(row.label)));
+ const catalog=view.pages.find(page=>page.id==='catalog')!;
+ const structured=catalog.rows.find(row=>row.label==='Structured output');
+ assert.ok(structured);assert.match(JSON.stringify(structured),/1 yes.*1 no.*1 unknown/i);
+ assert.match(JSON.stringify(catalog),/2 unobserved/i);assert.match(JSON.stringify(catalog),/1 health-only/i);
+ assert.match(JSON.stringify(catalog),/model-metadata-v3:static/);
+ assert.doesNotMatch(JSON.stringify(view),/gateway-private-text|private-doctor|env-doctor|\\u001b|\u200b|sk-[a-z0-9]{8}/i);
+});
+test('missing credentials do not become zero models, while a real empty roster remains zero',async()=>{
+ const denied=doctorView(await runDoctor(config,undefined,async()=>assert.fail('missing key is local')),[]);
+ assert.equal(denied.models,undefined);assert.equal(denied.bearer,'unconfirmed');
+ assert.equal(denied.pages[0].rows[0].state,'error');
+ const empty=await runDoctor(config,'fixture-key',async url=>String(url).includes('/models?')?Response.json({data:[]}):fixture(String(url).slice(origin.length)));
+ assert.equal(doctorView(empty,[]).models,0);
+});
 for(const live of [false,true]){
  test(`[H7] doctor ${live?'can verify the bearer through opted-in self-status alone':'leaves skipped self-status unavailable and the bearer unverified'}`,async()=>{
   const settings=readConfig({OMNIROUTE_BASE_URL:origin+'/v1',...(live?{OMNIROUTE_LIVE_QUOTA_REFRESH:'true'}:{})});
@@ -126,11 +162,11 @@ test('gateway evidence distinguishes model declarations, read permissions and un
  const r=await runDoctor(config,'secret',async url=>{
   const path=String(url).slice(origin.length);
   if(path===paths[0])return Response.json({data:[
-   {id:'respond',api_format:'responses',supported_endpoints:['responses','responses','ws:/responses'],capabilities:{tool_calling:true,vision:false}},
-   {id:'respond',supported_endpoints:['responses']},
+   {id:'respond',api_format:'responses',supported_endpoints:['responses','responses','ws:/responses'],capabilities:{tool_calling:true,vision:false,structured_output:true}},
+   {id:'respond',supported_endpoints:['responses'],capabilities:{structured_output:false}},
    {id:'talk',type:'audio',subtype:'speech',supported_endpoints:['audio-speech'],capabilities:{tool_calling:false}},
    {id:'talk',type:'audio',subtype:'transcription',supported_endpoints:['audio-transcriptions','private-endpoint']},
-   {id:'bare',capabilities:{tool_calling:'true',reasoning:true}},
+   {id:'bare',capabilities:{tool_calling:'true',reasoning:true,structured_output:'true'}},
   ]},{headers:{'X-Model-Catalog-Version':'model-metadata-v1:private-header','X-OmniRoute-Version':'3.8.56','X-OmniRoute-Catalog-Status':'partial'}});
   if(path===paths[2])return new Response('private-response',{status:403});
   if(path===paths[3])return new Response(null,{status:404});
@@ -138,7 +174,7 @@ test('gateway evidence distinguishes model declarations, read permissions and un
  });
  assert.partialDeepStrictEqual(r.gateway,{inference:'not-tested',bearer:'confirmed',deploymentVersion:'3.8.56',catalog:{rows:5,uniqueIds:3,completeness:'partial',freshness:'unconfirmed',
   declaredTransports:{responses:1,'responses-websocket':1,'audio-speech':1,'audio-transcriptions':1},undeclaredRows:1,
-  declarations:{tools:{yes:1,no:1,unknown:3},vision:{yes:0,no:1,unknown:4},reasoning:{yes:1,no:0,unknown:4}}},
+  declarations:{tools:{yes:1,no:1,unknown:3},vision:{yes:0,no:1,unknown:4},reasoning:{yes:1,no:0,unknown:4},structuredOutput:{yes:1,no:1,unknown:3}}},
   permissions:{models:'observed',health:'observed',sessions:'denied','self-usage':'not-found',usage:'observed','self-status':'not-tested'}});
  assert.equal(r.checks.find(c=>c.id==='models')?.status,'warning');
  assert.doesNotMatch(JSON.stringify(r),/private-(?:header|endpoint|response)|secret/);
@@ -425,7 +461,7 @@ test('self-usage check is informational when absent, warns on missing scope or f
    assert.match(check.message,/\bsession\b/i);
    assert.match(check.message,/\bproject\b/i);
    assert.match(check.message,/\/me\/sessions|separate|independent|unaffected|still available/i);
-   assert.doesNotMatch(check.message,/\/omniroute-spend is unavailable/i);
+   assert.doesNotMatch(check.message,/\/omniroute usage spend is unavailable/i);
   }
  }
  const ok=await runDoctor(config,'secret',async url=>fixture(String(url).slice(origin.length)));

@@ -1,6 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import type {Model} from '@oh-my-pi/pi-ai';
-import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError} from './gateway.ts';
@@ -37,8 +38,8 @@ const modelUpdateMessages={
   missing:'The selected OmniRoute model is absent from the latest discovered catalog. It remains selected; choose an available model or check filters and refresh.',
   incompatible:'The selected OmniRoute model has an incompatible kind for chat. The selection was not changed; choose a chat model or check the catalog and refresh.',
   alias:'OMP resolved the selected OmniRoute ID to a different model. The selection was not changed; choose an exact match or check the catalog and refresh.',
-  rejected:'Selected-model metadata was not applied because OMP could not resolve model authentication. Check authentication and run /omniroute-refresh while idle.',
-  failed:'Selected-model metadata could not be applied. The catalog was refreshed; retry /omniroute-refresh while idle and check OMP diagnostics if this persists.',
+  rejected:'Selected-model metadata was not applied because OMP could not resolve model authentication. Check authentication and run /omniroute status refresh while idle.',
+  failed:'Selected-model metadata could not be applied. The catalog was refreshed; retry /omniroute status refresh while idle and check OMP diagnostics if this persists.',
 } as const;
 // Extension setModel is an explicit default-role selection, even for the same
 // ID. It also clears an active retry walk. Inspect the live branch, including
@@ -63,10 +64,10 @@ export type Show=(ctx:ExtensionContext,data:unknown,type?:'info'|'warning'|'erro
 const permissionChecks=['authentication','usage','self-status','sessions','self-usage'];
 function permissionSummary(provider:Registration):string {
   const checks=provider.doctorChecks;
-  if(!checks?.length)return 'Permissions: unknown. Run /omniroute-doctor to check authentication, allowUsageCommand and self:usage.';
+  if(!checks?.length)return 'Permissions: unknown. Run /omniroute doctor to check authentication, allowUsageCommand and self:usage.';
   // A warning can also mean an unsupported endpoint. Do not infer scopes from it.
   const observations=permissionChecks.map(id=>`${id}: ${checks.find(check=>check.id===id)?.status??'unknown'}`);
-  return `Permissions (last /omniroute-doctor): ${observations.join(', ')}. Run /omniroute-doctor for current allowUsageCommand and self:usage checks.`;
+  return `Permissions (last /omniroute doctor): ${observations.join(', ')}. Run /omniroute doctor for current allowUsageCommand and self:usage checks.`;
 }
 
 function hasCatalog(state:Registration['state']):boolean {
@@ -84,7 +85,7 @@ function discoverySummary(state:Registration['state'],shadowed:boolean):string {
   const credentials=rejected?'rejected':success?'catalog GET succeeded; inference not tested':'unknown';
   const freshness=skipped?'unknown':!available?'unavailable':lastError?'stale':lastGood?'last-good (server fallback)':'unconfirmed';
   const retained=lastGood && !success?' The retained catalog is a server last-good fallback.':'';
-  const warning=state.settingsUnreadable?` ${settingsWarning}`:shadowed?' OMP did not invoke extension discovery. Configured discovery in models.yml may be shadowing the extension; check the omniroute provider and run /omniroute-refresh.':'';
+  const warning=state.settingsUnreadable?` ${settingsWarning}`:shadowed?' OMP did not invoke extension discovery. Configured discovery in models.yml may be shadowing the extension; check the omniroute provider and run /omniroute status refresh.':'';
   return `Connectivity: ${connectivity}. Credentials: ${credentials}.\nCatalog freshness: ${freshness}.${retained}${warning}`;
 }
 
@@ -141,7 +142,7 @@ function attachPeriodic(owner:Owner,registry:ExtensionContext['modelRegistry'],b
   };
 }
 
-export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Show,access?:ReturnType<typeof sessionAccess>) {
+export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show:Show,access?:ReturnType<typeof sessionAccess>) {
   let alertBaseline:Catalog|undefined;
   let lastChanges:{at:string;changes:CatalogDiff}|undefined;
   let pending:{work:ReturnType<Observe>;generation:number;revision:number;source:ReturnType<typeof discoverySource>;intent:DiscoveryIntent}|undefined;
@@ -212,11 +213,11 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       `${catalog.models.length} model(s), ${catalog.skipped} skipped${skipped?` (${skipped})`:''}. Last successful catalog GET without a reported fallback: ${lastSuccess!==undefined?new Date(lastSuccess).toISOString():'none in this session'}.`,
       failure,
       ...failedJudgments.map(id=>`Judgment refresh failed for ${id}. OMP may be using cached models.`),
-      provider.state.speechRefreshFailed?`Speech catalog unconfirmed: ${provider.speechProvider} may have cached or missing speech rows. Retry /omniroute-refresh.`:'',
+      provider.state.speechRefreshFailed?`Speech catalog unconfirmed: ${provider.speechProvider} may have cached or missing speech rows. Retry /omniroute status refresh.`:'',
       `Chat interception: ${provider.readiness(ctx)?'ready':'not ready'}. Selected model: ${selectionSummary(ctx)}.${update?` ${modelUpdateMessages[update.state]}`:''}`,
       permissionSummary(provider),
-      fallbacks?`Fallback limits (${fallbacks}). Use /omniroute-model <id> and exact-ID overrides to supply verified limits.`:'',
-      unmatched?`${unmatched} override key(s) matched no gateway model. Use /omniroute-doctor for exact IDs and suggestions.`:'',
+      fallbacks?`Fallback limits (${fallbacks}). Use /omniroute model <id> and exact-ID overrides to supply verified limits.`:'',
+      unmatched?`${unmatched} override key(s) matched no gateway model. Use /omniroute doctor for exact IDs and suggestions.`:'',
       'Catalog costs are estimates; unknown/variable costs are not free.',
     ].filter(Boolean).join('\n');
   };
@@ -529,7 +530,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
         const changes=diffCatalog(alertBaseline,owner.catalog);alertBaseline=owner.catalog;
         if(changes) {
           lastChanges={at:new Date().toISOString(),changes};
-          if(owner.config.catalogAlerts)show(ctx,`${PROVIDER} catalog changed: ${changes.added.length} added, ${changes.removed.length} removed, ${changes.changed.length} changed. Use /omniroute-changes for details.`);
+          if(owner.config.catalogAlerts)show(ctx,`${PROVIDER} catalog changed: ${changes.added.length} added, ${changes.removed.length} removed, ${changes.changed.length} changed. Use /omniroute status changes for details.`);
         }
       }
       updateStatus(ctx);
@@ -642,17 +643,20 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       return (wireId??=wire)===wire;
     };
   }
-  pi.registerCommand('omniroute-refresh',{description:'Refresh only the omniroute model catalog now',handler:async(_args,ctx)=>{
+  add('status refresh',{description:'Refresh the omniroute catalog without changing other providers',handler:async(args,ctx)=>{
+    if(args.trim())return show(ctx,'Usage: /omniroute status refresh','warning');
     const live=commandLive(ctx);
     const refreshed=await refresh(ctx);
     if(!live())return;
     if(refreshed)show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
-    else show(ctx,'omniroute catalog refresh was superseded. Use /omniroute-status to check the current catalog.','warning');
+    else show(ctx,'omniroute catalog refresh was superseded. Use /omniroute status to check the current catalog.','warning');
   }});
-  pi.registerCommand('omniroute-status',{description:'Show discovery, selected model, chat interception and last doctor checks without network requests',handler:async(_args,ctx)=>{
+  add('status',{description:'Show discovery, selected model, chat interception and last doctor checks offline',handler:async(args,ctx)=>{
+    if(args.trim())return show(ctx,'Usage: /omniroute status [refresh|changes]','warning');
     updateStatus(ctx);show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
   }});
-  pi.registerCommand('omniroute-changes',{description:'Show the latest meaningful catalog change',handler:async(_args,ctx)=>{
+  add('status changes',{description:'Show the latest meaningful catalog change',handler:async(args,ctx)=>{
+    if(args.trim())return show(ctx,'Usage: /omniroute status changes','warning');
     show(ctx,lastChanges??'No catalog changes observed after the initial successful discovery.');
   }});
   return {start,refresh:async(ctx:ExtensionContext)=>!!await refresh(ctx),commandLive,get changes(){return lastChanges?.changes;}};

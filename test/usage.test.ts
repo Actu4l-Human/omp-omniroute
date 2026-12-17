@@ -529,12 +529,34 @@ test('uncapped accounting rollovers are visible but cannot supply a native reset
   ['personal:daily',1.5,undefined,Date.parse('2026-12-10T00:00:00Z')],['status:monthly',3.25,undefined,Date.parse(resetAt)],
  ]);
  const native=await usageReport(true,'secret',legacy,self);
- assert.deepEqual(native.limits,[]);
+ assert.deepEqual(native.limits.map(row=>[row.label,row.amount,row.window,row.scope.shared,row.status]),[
+  ['Personal daily spend',{unit:'usd',used:1.5},undefined,false,'unknown'],
+  ['Monthly spend (metered)',{unit:'usd',used:3.25},undefined,false,'unknown'],
+ ]);
  const notes=native.notes!.join(' ');
- assert.match(notes,/2 uncapped/i);
- assert.match(notes,/not key-wide/i);
+ assert.match(notes,/not key-wide/i);assert.match(notes,/overlap/i);
  assert.doesNotMatch(notes,/No usable usage/);
 });
+test('unknown prices, malformed caps, expired periods and amounts that would round to a false zero stay off native cards',async t=>{
+ const now=Date.parse('2026-12-09T12:00:00Z'),future='2026-12-10T00:00:00Z';
+ t.mock.timers.enable({apis:['Date'],now});
+ const personal={dailySpentUsd:1.5,dailyLimitUsd:null,dailyResetAtIso:future};
+ const cost={period:'daily',currency:'USD',usedUsd:1,limitUsd:null,resetAt:future};
+ for(const [local,remote] of [
+  [{dailyPricingFailure:true},{unpricedRequests:4}],
+  [{dailyHasUnpricedUsage:true},{currency:'EUR'}],
+  [{dailyLimitUsd:'bad'},{limitUsd:'unknown'}],
+  [{dailyResetAtIso:new Date(now).toISOString()},{resetAt:new Date(now).toISOString()}],
+  [{dailySpentUsd:.001},{usedUsd:.0049}],
+  [{dailyResetAtIso:null},{period:'unknown'}],
+ ]){
+  const report=await usageReport(true,'secret',{allowed:true,personal:{...personal,...local}},{usage:{cost:{...cost,...remote}}});
+  assert.deepEqual(report.limits,[]);
+ }
+ const zero=await usageReport(true,'secret',{allowed:true,personal:{...personal,dailySpentUsd:0}});
+ assert.deepEqual(zero.limits.map(row=>row.amount),[{unit:'usd',used:0}]);
+});
+
 test('only the matching primary budget merges in the full report, keeping fail-closed flags and independent resets',async t=>{
  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-08T12:00:00Z')});
  const budget=(id:string,window:string,used:number,limit:number,resetAt:string)=>({id,source:'budget',metric:'usd',window,scope:{type:'global',value:null},used,limit,exceeded:true,resetAt});
@@ -673,14 +695,15 @@ test('only key-wide windows enter native binding and reset scheduling; scoped me
  assert.deepEqual(report.limits.slice(2).map(l=>[l.amount.used,l.amount.unit,l.status]),Array(3).fill([100,'tokens','exhausted']));
  assert.match(notes,/1 critical.*upstream session/i);
  assert.match(notes,/3 scoped counters.*3 exhausted/i);
- assert.match(notes,/omniroute-usage/);
+ assert.match(notes,/omniroute usage/);
  assert.doesNotMatch(JSON.stringify([native,report]),/private-|secret|\\u0000/);
 });
 test('compact usage counts equally spent accounts without deduplicating their windows',async()=>{
  const account=(connectionId:string)=>({provider:'vendor',connectionId,quotas:{weekly:{remainingPercentage:20}}});
  const report=await usageReport(true,'secret',{allowed:true,providers:[account('private-a'),account('private-b')]});
  const notes=report.notes!.join(' ');
- assert.match(notes,/2 upstream accounts.*2 cached windows.*2 warnings/i);
+ assert.match(notes.slice(0,48),/raw: 2 warnings/i);
+ assert.match(notes,/2 upstream accounts.*2 cached windows/i);
  assert.match(notes,/vendor weekly.*20% left/i);
  assert.doesNotMatch(JSON.stringify(report),/private-/);
 });
@@ -716,7 +739,7 @@ test('a partial account refresh cannot present a dropped exhausted window as cur
  const native=await usageReport(true,'secret',legacy,self);
  assert.deepEqual(native.limits,[]);
  const notes=native.notes!.join(' ');
- assert.match(notes,/2 cached windows.*1 unconfirmed/i);
+ assert.match(notes,/1 unconfirmed.*2 cached windows/i);
  assert.doesNotMatch(notes,/critical|% left/i);
 });
 test('stale accounts without normalized quotas cannot leave apparently current cached readings',async()=>{
@@ -735,7 +758,7 @@ test('stale accounts without normalized quotas cannot leave apparently current c
   const native=await usageReport(true,'secret',legacy,self);
   assert.deepEqual(native.limits,[]);
   const notes=native.notes!.join(' ');
-  assert.match(notes,/2 upstream accounts.*2 cached windows.*1 stale/i);
+  assert.match(notes,/1 stale.*2 upstream accounts.*2 cached windows/i);
   assert.doesNotMatch(notes,/critical|% left/i);
  }
 });
@@ -763,7 +786,7 @@ test('self-service account snapshots alone are informational, not schedulable ke
  const detailed=await usageReport(false,'secret',{allowed:false},self);
  assert.deepEqual(detailed.limits.map(l=>[l.label,l.amount.usedFraction]),[['vendor weekly (raw)',.75]]);
  const native=await usageReport(true,'secret',{allowed:false},self);
- assert.deepEqual(native.limits,[]);assert.match(native.notes!.join(' '),/1 cached window\b.*1 stale/i);
+ assert.deepEqual(native.limits,[]);assert.match(native.notes!.join(' '),/1 stale.*1 cached window\b/i);
  assert.doesNotMatch(native.notes!.join(' '),/75%|25%|% left/i);
  assert.doesNotMatch(JSON.stringify([native,detailed]),/private-|No usable usage/);
 });
@@ -783,10 +806,10 @@ test('native overview bounds details while counting all account windows and flag
  const notes=native.notes!.join(' ');
  assert.match(notes,/5 upstream accounts.*29 cached windows/i);
  assert.match(notes,/25 warnings.*Z\.AI weekly: 8% left/i);
- assert.match(notes,/1 critical.*Codex session/i);
+ assert.match(notes.slice(0,72),/raw: 1 critical.*Codex session/i);
  for(const state of ['stale','expired','unknown'])assert.match(notes,new RegExp(`1 ${state}`,'i'));
  assert.match(notes,/not key-wide/i);
- assert.match(notes.slice(0,72),/\/omniroute-usage/);
+ assert.match(notes.slice(0,72),/\/omniroute usage/);
  assert.doesNotMatch(notes,/request-window|private-|14%|[12]% left|OMNIROUTE_LIVE_QUOTA_REFRESH|not cutoff-adjusted/i);
  assert.ok(notes.length<350,'native overview must not grow a note for every upstream window');
  const full=await usageReport(false,'secret',legacy);
@@ -876,7 +899,7 @@ for(const native of [false,true]){
    if(native){
     assert.deepEqual(forward.limits,[]);assert.deepEqual(reverse.limits,[]);
     for(const report of [forward,reverse]){
-     assert.match(report.notes!.join(' '),/2 upstream accounts.*2 cached windows.*1 critical/i);
+     assert.match(report.notes!.join(' '),/1 critical.*2 upstream accounts.*2 cached windows/i);
      assert.ok(!JSON.stringify(report).includes(key));
     }
     continue;
@@ -1121,7 +1144,7 @@ function liveUsageCommand(settings=config,change?:'unrelated'|'active'){
  const credentials={generation:1};
  const paths:string[]=[],notices:unknown[]=[],confirmations:string[]=[];
  let approve:()=>boolean=()=>true;
- const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,command)=>{if(name==='omniroute-usage')handler=command.handler;}};
+ const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,command)=>{if(name==='usage')handler=command.handler;}};
  const fetchImpl:typeof fetch=async(input,init)=>{
   assert.equal(new Headers(init?.headers).get('authorization'),'Bearer fixture-key');
   paths.push(new URL(String(input)).pathname);
@@ -1131,7 +1154,7 @@ function liveUsageCommand(settings=config,change?:'unrelated'|'active'){
   return Response.json({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5}});
  };
  const provider={state:{config:settings},wireSessionId:()=>sessionId,ownsSource:()=>true} as unknown as Registration;
- registerDiagnosticCommands(pi as ExtensionAPI,settings,fetchImpl,{},(_ctx,message)=>notices.push(message),()=>{},undefined,provider);
+ registerDiagnosticCommands({pi:pi as ExtensionAPI,add:pi.registerCommand},settings,fetchImpl,{},(_ctx,message)=>notices.push(message),()=>{},undefined,provider);
  const run=(args='live',mode:ExtensionCommandContext['mode']='tui')=>handler!(args,{
   hasUI:true,mode,sessionManager:{getSessionId:()=>sessionId},modelRegistry:{authStorage:{credentials},getApiKeyForProvider:async()=>apiKey},
   ui:{confirm:async(_title:string,message:string)=>{confirmations.push(message);return approve();}},
@@ -1161,10 +1184,10 @@ test('one-time usage before chat verifies the UI session but never substitutes i
  const history=new RequestHistory(),inspection=history.bind('not-a-wire-id','main');
  const provider={state:{config},inspection,wireSessionId:()=>undefined,ownsSource:()=>true} as unknown as Registration;
  let command:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
- const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,cmd)=>{if(name==='omniroute-usage')command=cmd.handler;}};
+ const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,cmd)=>{if(name==='usage')command=cmd.handler;}};
  const ids:(string|undefined)[]=[],calls:string[]=[];
  const load:typeof fetch=async input=>{calls.push(new URL(String(input)).pathname);return Response.json({allowed:true});};
- registerDiagnosticCommands(pi as ExtensionAPI,config,load,{},()=>{},()=>{},undefined,provider);
+ registerDiagnosticCommands({pi:pi as ExtensionAPI,add:pi.registerCommand},config,load,{},()=>{},()=>{},undefined,provider);
  let transcript='not-a-wire-id';
  const run=(confirm:()=>Promise<boolean>)=>command!('live',{mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>transcript},
   modelRegistry:{getApiKeyForProvider:async(_provider:string,id?:string)=>{ids.push(id);return 'fixture';}},ui:{confirm},

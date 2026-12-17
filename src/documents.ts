@@ -8,8 +8,8 @@ const mib=1024*1024;
 const inputLimit=16*mib;
 const imageLimit=32*mib;
 const timeoutMs=360_000;
-const ocrUsage='Usage: /omniroute-ocr <provider/model> <input> <output.md|.txt> [--pages 0,2-5]\nUse /omniroute-ocr models to list supported models, or omit arguments to choose a model. Local PNG/JPEG, PDF, WebP and Office DOCX/PPTX/XLSX as supported by the model. --pages selects zero-based pages on Mistral PDF requests only. Saves up to 8 MiB of UTF-8 Markdown text.';
-const upscaleUsage='Usage: /omniroute-upscale <provider/model> <input> <output.png|.jpg|.jpeg|.webp> [--factor N] [--creativity 0-100] [--format png|jpeg|webp] [-- <guidance prompt>]\nUse /omniroute-upscale models to list options, or omit arguments to choose a model. Local still PNG/JPEG/WebP only; saves one inline image up to 32 MiB. Firefly returns remote URLs, not inline images, and is not offered.';
+const ocrUsage='Usage: /omniroute media ocr <provider/model> <input> <output.md|.txt> [--pages 0,2-5]\nUse /omniroute media ocr models to list supported models, or omit arguments to choose a model. Local PNG/JPEG, PDF, WebP and Office DOCX/PPTX/XLSX as supported by the model. --pages selects zero-based pages on Mistral PDF requests only. Saves up to 8 MiB of UTF-8 Markdown text.';
+const upscaleUsage='Usage: /omniroute media upscale <provider/model> <input> <output.png|.jpg|.jpeg|.webp> [--factor N] [--creativity 0-100] [--format png|jpeg|webp] [-- <guidance prompt>]\nUse /omniroute media upscale models to list options, or omit arguments to choose a model. Local still PNG/JPEG/WebP only; saves one inline image up to 32 MiB. Firefly returns remote URLs, not inline images, and is not offered.';
 const fileHelp='Input: one local file up to 16 MiB. Quote paths containing spaces. Use a new output filename in the working directory. Interactive and potentially billable; provider limits may be lower.';
 const modelSyntax=/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9][A-Za-z0-9_.:@-]*){1,3}$/;
 const mime:Readonly<Record<DocumentFormat,string>>={
@@ -222,7 +222,7 @@ async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput
   const provider=ocrProviders.find(row=>row.id===owner);
   const format=fileFormat(input);
   const vertex=owner==='vertex-deepseek-ocr' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(modelId) && modelId!=='deepseek-ocr-maas';
-  if(!provider || rest.length || (!vertex && !provider.models.includes(modelId))){op.notify('Choose an exact OCR model from /omniroute-ocr models.','warning');return;}
+  if(!provider || rest.length || (!vertex && !provider.models.includes(modelId))){op.notify('Choose an exact OCR model from /omniroute media ocr models.','warning');return;}
   if(!format || !provider.formats.includes(format)){
     op.notify('That OCR model does not support the selected local file format.','warning');return;
   }
@@ -300,7 +300,7 @@ async function runUpscale(op:Operation,{model,input,output,factor:requested,crea
     op.notify(upscaleUsage,'warning');return;
   }
   if(/^(?:adobe-firefly|firefly)\//.test(model)){
-    op.notify('Firefly upscale returns a remote URL instead of an inline image. Choose a model from /omniroute-upscale models.','warning');return;
+    op.notify('Firefly upscale returns a remote URL instead of an inline image. Choose a model from /omniroute media upscale models.','warning');return;
   }
   if(requested!==undefined && (!Number.isSafeInteger(requested) || requested<2 || requested>16) ||
     creativity!==undefined && (!Number.isSafeInteger(creativity) || creativity<0 || creativity>100) ||
@@ -310,11 +310,11 @@ async function runUpscale(op:Operation,{model,input,output,factor:requested,crea
   const models=loaded??await upscaleModels(op);
   if(!models)return;
   const provider=models.find(row=>row.id===model);
-  if(!provider){op.notify('Choose an exact inline-capable model from /omniroute-upscale models.','warning');return;}
+  if(!provider){op.notify('Choose an exact inline-capable model from /omniroute media upscale models.','warning');return;}
   const factor=requested??provider.factors[0];
   if(!provider.factors.includes(factor) || creativity!==undefined && !provider.creative ||
     provider.required && !prompt || prompt!==undefined && !provider.prompt || formatOption!==undefined && provider.nativeFormat){
-    op.notify('Choose a supported factor, creativity percentage or guidance prompt from /omniroute-upscale models.','warning');return;
+    op.notify('Choose a supported factor, creativity percentage or guidance prompt from /omniroute media upscale models.','warning');return;
   }
   await op.checkOutput(output);
   const bytes=await op.read(input,inputLimit);
@@ -341,8 +341,8 @@ async function runUpscale(op:Operation,{model,input,output,factor:requested,crea
 }
 
 export const documentCommands:OperationCommand[]=[
-  {name:'omniroute-ocr',description:'Extract text from a local document or image',run:ocr},
-  {name:'omniroute-upscale',description:'Upscale a local image and save an inline result',run:upscale},
+  {name:'media ocr',description:'Extract text from a local document or image',run:ocr},
+  {name:'media upscale',description:'Upscale a local image and save an inline result',run:upscale},
 ];
 
 const fileFields={

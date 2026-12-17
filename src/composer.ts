@@ -1,5 +1,5 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
-import type {Catalog} from './catalog.ts';
+import {skipDescriptions,type Catalog} from './catalog.ts';
 import {imageEditDescriptor} from './image-edit.ts';
 import {displayModelId} from './role-diagnostics.ts';
 import {generationFlags,privateVideoText,videoCapabilities} from './video-input.ts';
@@ -22,12 +22,12 @@ export function registerOmniRouteComposer(pi:ExtensionAPI,enabled:boolean):void 
   });
 }
 
-type Item={label:string;value:string;description?:string};
-type Candidate=string|{value:string;description?:string};
+type Item={label:string;value:string;description?:string;state?:string};
+type Candidate=string|Omit<Item,'label'>;
 type Options={choices:Iterable<Candidate>;prefix?:string;head?:string};
 const handled={
-  'omniroute-model':true,'omniroute-video':true,'omniroute-image-edit':true,'omniroute-voices':true,
-  'omniroute-jobs':true,'omniroute-tokens':true,'omniroute-moderate':true,
+  model:true,'media video':true,'media edit':true,'media voices':true,
+  jobs:true,'context local':true,'context count':true,'online moderate':true,
 } as const;
 const imageEditModels=imageEditDescriptor.fields.model.enum??[];
 const voices=['elevenlabs','fishaudio','pick','default','favourite','favourites','defaults','clear','remove'];
@@ -43,29 +43,35 @@ function safeModel(id:string,snapshot:ComposerSnapshot):boolean {
   return token.test(id) && !opaqueId.test(id) && displayModelId(id,[]) && !privateVideoText(id,[]) && !snapshot.isPrivate(id);
 }
 
-function* inspector({catalog,isPrivate}:ComposerSnapshot):Iterable<Candidate> {
-  const snapshot={catalog,isPrivate};
-  const published=new Set(catalog.models.map(model=>model.id));
-  function* ids(candidate:Candidate,id:string){
-    if(!safeModel(id,snapshot))return;
-    yield candidate;
-    const selector=`omniroute/${id}`;
-    if(!published.has(selector) && !catalog.metadata.has(selector) && !catalog.rejections.has(selector) && !isPrivate(selector))
-      yield {value:selector,description:typeof candidate==='string'?undefined:candidate.description};
+const count=new Intl.NumberFormat('en-US');
+function* inspector(snapshot:ComposerSnapshot,prefix:string):Iterable<Candidate> {
+  const {catalog}=snapshot;
+  function selector(id:string,speech=false) {
+    if(!speech && id.startsWith(prefix))return safeModel(id,snapshot)?id:undefined;
+    const provider=speech?'omniroute-speech/':'omniroute/';
+    if(!provider.startsWith(prefix) && !prefix.startsWith(provider))return;
+    const value=provider+id;
+    if(value.startsWith(prefix) && !catalog.metadata.has(value) && !catalog.rejections.has(value) &&
+      !snapshot.isPrivate(value) && safeModel(id,snapshot))return value;
   }
   for(const model of catalog.models){
     const speech=model.kind==='tts' && catalog.speechTwins?.has(model.id);
-    if(speech){
-      const value=`omniroute-speech/${model.id}`;
-      if(safeModel(model.id,snapshot) && !isPrivate(value) && !published.has(value) && !catalog.rejections.has(value))
-        yield {value,description:'Speech companion'};
-      continue;
+    const value=selector(model.id,speech);
+    if(!value)continue;
+    const meta=catalog.metadata.get(model.id),limits=meta?.limits;
+    const state=limits && (limits.contextLength || limits.maxInputTokens)?`${model.kind} · ${count.format(limits.contextWindow)} ctx`:model.kind;
+    const details=[speech?'Speech companion':model.api];
+    if(model.kind==='chat'){
+      if(meta?.structuredOutput)details.push('structured output');
+      if(model.reasoning && model.thinking?.efforts.length)details.push(`Reasoning efforts: ${model.thinking.efforts.join(', ')}`);
     }
-    const effortList=model.kind==='chat' && model.reasoning?model.thinking?.efforts?.filter(effort=>
-      ['minimal','low','medium','high','xhigh','max'].includes(effort)):undefined;
-    yield* ids({value:model.id,description:effortList?.length?`Reasoning efforts: ${effortList.join(', ')}`:undefined},model.id);
+    yield {value,state,description:details.join(' · ')};
   }
-  for(const id of catalog.rejections.keys())if(!published.has(id))yield* ids({value:id,description:'Skipped model'},id);
+  for(const [id,reasons] of catalog.rejections){
+    if(catalog.metadata.has(id))continue;
+    const value=selector(id);
+    if(value)yield {value,state:'Skipped',description:reasons.map(reason=>skipDescriptions[reason]).join('; ')};
+  }
 }
 
 function argumentsAtCursor(prefix:string) {
@@ -158,23 +164,22 @@ export function completeOmniRouteArguments(command:string,prefix:string,snapshot
   const catalog=snapshot?.catalog;
   let result:Options;
   switch(command){
-    case 'omniroute-model':result={choices:!words.length && snapshot?inspector(snapshot):[]};break;
-    case 'omniroute-video':result=video(words,partial,snapshot);break;
-    case 'omniroute-image-edit':result=imageEdit(words,partial,snapshot);break;
-    case 'omniroute-voices':result={choices:!words.length?voices:
+    case 'model':result={choices:!words.length && snapshot?inspector(snapshot,partial):[]};break;
+    case 'media video':result=video(words,partial,snapshot);break;
+    case 'media edit':result=imageEdit(words,partial,snapshot);break;
+    case 'media voices':result={choices:!words.length?voices:
       words.length===1 && ['pick','default','favourite'].includes(words[0])?voices.slice(0,2):[]};break;
-    case 'omniroute-jobs':result={choices:words.length?[]:jobActions};break;
-    case 'omniroute-tokens':{
-      if(words[0]==='local'){
-        result={choices:words.length===1 && catalog && snapshot?filterIds(catalog.models.flatMap(row=>row.kind==='chat'?[row.id]:[]),
-          id=>safeModel(id,snapshot)):[]};break;
-      }
+    case 'jobs':result={choices:words.length?[]:jobActions};break;
+    case 'context local':
+      result={choices:!words.length && catalog && snapshot?filterIds(catalog.models.flatMap(row=>row.kind==='chat'?[row.id]:[]),
+        id=>safeModel(id,snapshot)):[]};break;
+    case 'context count':{
       const ids=catalog?.models.flatMap(row=>row.kind==='chat' && snapshot && safeModel(row.id,snapshot)?[row.id]:[])??[];
-      result=options(words[0]==='messages'?words.slice(1):words,partial,{'--model':ids,'--reserve':true,'--out':true});
-      if(!words.length)result={choices:['local','messages',...result.choices]};
+      result=options(words[0]==='messages'||words[0]==='gateway'?words.slice(1):words,partial,{'--model':ids,'--reserve':true,'--out':true});
+      if(!words.length)result={choices:['gateway','messages',...result.choices]};
       break;
     }
-    case 'omniroute-moderate':
+    case 'online moderate':
       result=options(words,partial,{'--model':catalog && snapshot?[...(catalog.moderation??[])].filter(id=>safeModel(id,snapshot)):[],'--out':true});break;
     default:return null;
   }
@@ -185,7 +190,7 @@ export function completeOmniRouteArguments(command:string,prefix:string,snapshot
     if(!item.value.startsWith(result.prefix??partial) || seen.has(item.value))continue;
     const value=head+(result.head??'')+item.value;
     if(snapshot?.isPrivate(value))continue;
-    items.push({label:item.value,value,...(item.description && {description:item.description})});
+    items.push({label:item.value,value,...(item.description && {description:item.description}),...(item.state && {state:item.state})});
     if(items.length===30)break;
     seen.add(item.value);
   }

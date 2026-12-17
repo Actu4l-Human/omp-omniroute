@@ -1,6 +1,7 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import {GatewayError} from './gateway.ts';
+import {validCredential} from './redaction.ts';
 import {sharedOwners,type CliHook} from './registration-owners.ts';
 
 type Registry=ExtensionContext['modelRegistry'];
@@ -19,7 +20,7 @@ const settingsSdk=process.versions.bun?await Promise.all([
 }):undefined;
 
 const none:readonly string[]=[];
-export const settingsWarning='OMP provider settings could not be read. Authenticated discovery was skipped. Check settings and run /omniroute-refresh.';
+export const settingsWarning='OMP provider settings could not be read. Authenticated discovery was skipped. Check settings and run /omniroute status refresh.';
 
 /** An unavailable SDK has no list; a throwing read must not authorize discovery. */
 export function readDisabledProviders(registry:Registry):readonly string[]|undefined {
@@ -34,6 +35,46 @@ export function readDisabledProviders(registry:Registry):readonly string[]|undef
 
 export function providerDisabled(registry:Registry,id:string):boolean {
   return readDisabledProviders(registry)?.includes(id)??true;
+}
+
+/** OMP's registry drops recordAffinity for stored logins. A menu or diagnostic
+ * must not pin a row as though it had served a chat. Keep the registry's own
+ * resolver for overrides, provider-wide settings and no-auth sentinels. */
+export async function operatorKey(registry:Registry,wire:string|undefined,signal:AbortSignal):Promise<string|undefined>{
+  if(signal.aborted || providerDisabled(registry,PROVIDER))return;
+  const auth=registry.authStorage,keys=auth?.keys;
+  const {promise:interrupted,resolve}=Promise.withResolvers<undefined>();
+  const abort=()=>resolve(undefined);
+  signal.addEventListener('abort',abort,{once:true});
+  try{
+    const source=keys?.source?.(PROVIDER)?.kind;
+    if(source==='oauth')return;
+    const options={signal,recordAffinity:false};
+    const lookup=source==='api_key'?keys.getWithCredential(PROVIDER,wire,options).then(row=>row?.apiKey):
+      registry.getApiKeyForProvider(PROVIDER,wire,options);
+    // Config resolvers may finish after their caller's signal, or ignore it.
+    const key=await Promise.race([lookup,interrupted]);
+    if(!signal.aborted && auth===registry.authStorage && source===keys?.source?.(PROVIDER)?.kind &&
+      !providerDisabled(registry,PROVIDER))return validCredential(key);
+  }catch{
+    // Resolver failures may contain the key or the command that produced it.
+    return;
+  }finally{signal.removeEventListener('abort',abort);}
+}
+
+/** OMP may adopt another process's auth write during key selection. A single
+ * same-key confirmation on a stable generation is enough; never retry HTTP. */
+export async function stableOperatorKey(registry:Registry,wire:string|undefined,signal:AbortSignal,bound:()=>boolean){
+  const auth=registry.authStorage,store=auth?.credentials;
+  const attached=()=>!signal.aborted && auth===registry.authStorage && store===auth?.credentials && bound();
+  let generation=store?.generation;
+  const key=await operatorKey(registry,wire,signal);
+  if(!attached())return;
+  if(generation!==store?.generation){
+    generation=store?.generation;
+    if(!key || await operatorKey(registry,wire,signal)!==key || !attached() || generation!==store?.generation)return;
+  }
+  return {key,generation};
 }
 
 export const DECISIONS=`${PROVIDER}-decisions`;

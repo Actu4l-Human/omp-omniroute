@@ -8,6 +8,7 @@ import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-p
 import type {Model} from '@oh-my-pi/pi-ai';
 import {readConfig} from '../src/catalog.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
+import {createCommandRouter} from '../src/command-router.ts';
 import type {DoctorReport} from '../src/doctor.ts';
 import {installOmniRoute} from '../src/extension.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
@@ -44,8 +45,8 @@ function commandHost(serve:(url:URL)=>Response|Promise<Response>,resolve:(provid
     requests.push({url,authorization:new Headers(init?.headers).get('authorization'),signal:init?.signal});
     return serve(url);
   };
-  const command=(name:string)=>commands.get(`omniroute-${name}`)!;
-  const run=(name:string,args='')=>command(name).handler(args,ctx);
+  const command=()=>commands.get('omniroute')!;
+  const run=(name:string,args='')=>command().handler(args?`${name} ${args}`:name,ctx);
   const install=(environment:Record<string,string|undefined>=env)=>installOmniRoute(pi,environment,fetchImpl,noInference);
   const emitSession=(type:string)=>handlers.get(type)!({type},ctx);
   const shutdown=()=>emitSession('session_shutdown');
@@ -57,13 +58,90 @@ function harness(...args:Parameters<typeof commandHost>) {
   const {pi,ctx,fetchImpl,command,run,requests}=commandHost(...args);
   const events:{data:unknown;type?:string}[]=[];
   const owner={binding:Symbol()};
-  const health=registerDiagnosticCommands(pi,config,fetchImpl,env,(_ctx,data,type)=>events.push({data,type}),
+  const health=registerDiagnosticCommands(createCommandRouter(pi),config,fetchImpl,env,(_ctx,data,type)=>events.push({data,type}),
     report=>events.push({data:report,type:'recorded'}),()=>owner.binding);
   return {command,run,ctx,requests,events,owner,health:(id:string)=>health(ctx,id)};
 }
 
+test('superseding doctor interrupts uncooperative credential resolution without running the stale probes',{timeout:1500},async()=>{
+  const started=Promise.withResolvers<void>(),late=Promise.withResolvers<string>();
+  let first=true;
+  const h=harness(()=>assert.fail('neither diagnostic should probe the gateway'),async()=>{
+    if(first){first=false;started.resolve();return late.promise;}
+    return undefined;
+  });
+  const stale=h.run('doctor');
+  await started.promise;
+  await h.run('doctor');
+  await stale;
+  late.resolve('stale-private-value');
+  await setImmediate();
+  assert.deepEqual(h.requests,[]);
+  assert.equal(h.events.filter(event=>event.type==='recorded').length,1);
+  assert.doesNotMatch(JSON.stringify(h.events),/stale-private-value/);
+});
+
+test('a diagnostic can adopt a stable external credential update but never replays probes or trusts a moving store',async()=>{
+  for(const unstable of [false,true]){
+    const credentials={generation:1};
+    const h=harness(()=>Response.json({allowed:true}),async()=>{
+      if(unstable || credentials.generation===1)credentials.generation++;
+      return effectiveKey;
+    });
+    Object.assign(h.ctx.modelRegistry,{authStorage:{credentials}});
+    await h.run('usage','json');
+    assert.deepEqual(h.requests.map(r=>r.authorization),unstable?[]:[`Bearer ${effectiveKey}`]);
+  }
+});
+
+test('a completed lookup survives an unrelated provider refresh, not a key rotation, without replaying the GET',async()=>{
+  for(const command of ['usage','failed-usage','health'])for(const rotated of [false,true]){
+    const credentials={generation:1};
+    const h=harness(()=>{
+      credentials.generation++;
+      if(command==='health')return Response.json({data:[{id:'fixture-route',state:'ok'}]});
+      if(command==='failed-usage')return new Response('private-upstream',{status:403});
+      return Response.json({allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:5}});
+    },async()=>rotated && credentials.generation>1?'replacement-key':effectiveKey);
+    Object.assign(h.ctx.modelRegistry,{authStorage:{credentials}});
+    if(command==='health'){
+      const value=await h.health('fixture-route');
+      if(rotated)assert.equal(value,undefined);else assert.match(JSON.stringify(value),/ok/);
+    }else{
+      await h.run('usage','json');
+      if(rotated)assert.deepEqual(h.events,[]);
+      else assert.match(JSON.stringify(h.events),command==='usage'?/Personal daily/:/allowUsageCommand/);
+      assert.doesNotMatch(JSON.stringify(h.events),/private-upstream|fixture-effective|replacement-key/);
+    }
+    assert.equal(h.requests.length,1);
+  }
+});
+
+test('a session, branch or credential change inside a pending key lookup cannot authorize the previous account',async()=>{
+  for(const change of ['branch','session','generation','storage']){
+    const key=Promise.withResolvers<string>(),started=Promise.withResolvers<void>();
+    const credentials={generation:1};
+    const h=harness(()=>Response.json({allowed:true}),async()=>{
+      if(credentials.generation!==1)return 'replacement-key';
+      started.resolve();return key.promise;
+    });
+    Object.assign(h.ctx.modelRegistry,{authStorage:{credentials}});
+    let session='before';
+    Object.assign(h.ctx.sessionManager,{branchNavigationRevision:4,getSessionId:()=>session});
+    const task=h.run('usage','json');
+    await started.promise;
+    if(change==='branch')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:5});
+    if(change==='session')session='after';
+    if(change==='generation')credentials.generation++;
+    if(change==='storage')Object.assign(h.ctx.modelRegistry,{authStorage:{credentials:{generation:1}}});
+    key.resolve('previous-key');await task;
+    assert.equal(h.requests.length,0,change);
+    assert.deepEqual(h.events,[],change);
+  }
+});
+
 test('replacing the provider during credential resolution retires usage, spend, sessions, doctor and health before dispatch',async()=>{
-  for(const command of ['usage','spend','sessions','doctor','model']){
+  for(const command of ['usage','usage spend','usage sessions','doctor','model']){
     let owning=true,reads=0;
     const h=commandHost(()=>Response.json({allowed:true}),async()=>{
       reads++;owning=false;return 'foreign-credential';
@@ -93,11 +171,11 @@ test('candidate exploration never joins a new credential to the previous key’s
   const h=commandHost(url=>url.pathname.endsWith('/models')?Response.json({data:[{id:'internal-route',owned_by:'combo',type:'chat'}]}):
     Response.json({object:'list',data:[{name:'internal-route',strategy:'priority',models:[]}]}),async()=>key);
   await h.install();await h.discover(key);
-  key='second-key';await h.run('combos','internal-route');
+  key='second-key';await h.run('route combos','internal-route');
   assert.equal(h.requests.length,1);
   const alert=h.notices.at(-1)?.message??'';
   assert.match(alert,/refresh|credential/i);assert.doesNotMatch(alert,/internal-route|first-key|second-key/);
-  await h.discover(key);await h.run('combos','internal-route');
+  await h.discover(key);await h.run('route combos','internal-route');
   assert.equal(h.requests.at(-1)?.url.pathname.endsWith('/combos'),true);
   assert.match(h.notices.at(-1)!.message,/internal-route/);
 });
@@ -197,7 +275,7 @@ for(const live of [false,true]){
 
 test('session filters preserve the selected page and sort; completions replace the whole OMP argument prefix',async()=>{
   const h=harness(()=>Response.json({sessions:[row],limit:4,offset:2,total:3}));
-  await h.run('sessions','--sort cost --order asc --limit 4 --offset 2 --client omp --project example --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z');
+  await h.run('usage sessions','--sort cost --order asc --limit 4 --offset 2 --client omp --project example --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z');
   const [{url}]=h.requests;
   assert.equal(url.pathname,'/v1/me/sessions');
   const params=url.searchParams;
@@ -206,18 +284,18 @@ test('session filters preserve the selected page and sort; completions replace t
   for(const [name,value] of Object.entries({sort:'cost',order:'asc',limit:'4',offset:'2',client:'omp',project:'example'}))assert.equal(params.get(name),value);
   assert.equal(h.events[0].type,'info');
   assert.partialDeepStrictEqual(h.events[0].data,{limit:4,offset:2,total:3,sessions:[{id:'as_abc'}]});
-  const complete=(prefix:string)=>h.command('sessions').getArgumentCompletions!(prefix)?.map(item=>item.value);
-  assert.deepEqual(complete('cur'),['current']);
-  assert.deepEqual(complete('--sort cost --or'),['--sort cost --order']);
-  assert.deepEqual(complete('--sort cost --order a'),['--sort cost --order asc']);
-  assert.deepEqual(h.command('spend').getArgumentCompletions!('pr')?.map(item=>item.value),['project']);
+  const complete=(prefix:string)=>h.command().getArgumentCompletions!(`usage sessions ${prefix}`)?.map(item=>item.value);
+  assert.deepEqual(complete('cur'),['usage sessions current']);
+  assert.deepEqual(complete('--sort cost --or'),['usage sessions --sort cost --order']);
+  assert.deepEqual(complete('--sort cost --order a'),['usage sessions --sort cost --order asc']);
+  assert.deepEqual(h.command().getArgumentCompletions!('usage spend pr')?.map(item=>item.value),['usage spend project']);
 });
 
 test('session lists reject the whole page when the gateway ignores the requested interval',async()=>{
   for(const lastSeenAt of ['2025-12-31T23:59:59.999Z','2026-01-02T00:00:00.001Z',undefined]){
     const unrelated={...row,id:'as_unrelated',lastSeenAt};
     const h=harness(()=>Response.json({sessions:[row,unrelated],limit:20,offset:0,total:2}));
-    await h.run('sessions','--from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z');
+    await h.run('usage sessions','--from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z');
     assert.deepEqual(h.events.map(event=>event.type),['warning']);
     assert.match(String(h.events[0].data),/filters/i);
     assert.doesNotMatch(JSON.stringify(h.events),/as_unrelated/);
@@ -227,7 +305,7 @@ test('session lists reject the whole page when the gateway ignores the requested
 test('key spend labels the requested range and warns separately about retention and an unsafe echo',async()=>{
   const h=commandHost(()=>Response.json({range:'private-range-echo',summary:{requests:3,costUsd:0.25},coverage:{truncatedByRetention:true}}));
   await h.install();
-  await h.run('spend','30d');
+  await h.run('usage spend','30d');
   assert.deepEqual(h.requests.map(({url})=>url.search),['?range=30d']);
   const report=JSON.parse(h.notices[0].message);
   assert.equal(report.range,'30d');
@@ -239,9 +317,9 @@ test('key spend labels the requested range and warns separately about retention 
 
 test('current and scoped spend use the chat attribution tag, not the raw session or the key-wide spend endpoint',async()=>{
   const h=harness(()=>Response.json({sessions:[row],total:1,limit:20,offset:0}));
-  await h.run('sessions','current');
-  await h.run('spend','session');
-  await h.run('spend','project example');
+  await h.run('usage sessions','current');
+  await h.run('usage spend','session');
+  await h.run('usage spend','project example');
   assert.deepEqual(h.requests.map(({url,authorization})=>[url.pathname,url.searchParams.get('clientSessionId'),url.searchParams.get('project'),authorization]),[
     ['/v1/me/sessions',tag,null,'Bearer fixture-effective'],['/v1/me/sessions',tag,null,'Bearer fixture-effective'],['/v1/me/sessions',null,'example','Bearer fixture-effective'],
   ]);
@@ -256,7 +334,7 @@ test('[R19] with interception disabled, session spend labels tagged coverage wit
     return Response.json({sessions,total:sessions.length,limit:100,offset:0});
   });
   await h.install({...env,OMNIROUTE_INSPECT_REQUESTS:'false'});
-  await h.run('spend','session');
+  await h.run('usage spend','session');
   assert.deepEqual(h.requests.map(({url})=>[url.pathname,url.searchParams.getAll('clientSessionId')]),[['/v1/me/sessions',[tag]]]);
   assert.ok(!h.requests[0].url.href.includes(session));
   assert.equal(h.notices[0].type,'info');
@@ -269,7 +347,7 @@ test('[R19] with interception disabled, session spend labels tagged coverage wit
 
 test('project spend without a name resolves the attributed project before requesting its totals',async()=>{
   const h=harness(()=>Response.json({sessions:[row],total:1,limit:20,offset:0}));
-  await h.run('spend','project');
+  await h.run('usage spend','project');
   assert.deepEqual(h.requests.map(({url})=>[url.searchParams.get('clientSessionId'),url.searchParams.get('project')]),[
     [tag,null],[null,'example'],
   ]);
@@ -280,7 +358,7 @@ test('implicit project spend never copies either credential from the attributed 
   for(const {key,environment} of credentialCases)for(const secret of secrets){
     const h=commandHost(()=>Response.json({sessions:[{...row,projectName:`team-${secret}-demo`}],total:1,limit:1,offset:0}),async()=>key);
     await h.install(environment);
-    await h.run('spend','project');
+    await h.run('usage spend','project');
     assert.deepEqual(h.requests.map(({url,authorization})=>[url.pathname,url.searchParams.get('clientSessionId'),url.searchParams.get('project'),authorization]),
       [['/v1/me/sessions',tag,null,`Bearer ${effectiveKey}`]]);
     assert.deepEqual(h.notices.map(n=>n.type),['warning']);
@@ -304,9 +382,9 @@ test('session list, detail and key spend redact both credentials before clipping
       }
     },async()=>key);
     await h.install(environment);
-    await h.run('sessions');
-    await h.run('sessions',row.id);
-    await h.run('spend','7d');
+    await h.run('usage sessions');
+    await h.run('usage sessions',row.id);
+    await h.run('usage spend','7d');
     assert.deepEqual(h.requests.map(r=>r.authorization),['Bearer fixture-effective','Bearer fixture-effective','Bearer fixture-effective']);
     assert.deepEqual(h.notices.map(n=>n.type),['info','info','info']);
     for(const {message} of h.notices)assert.doesNotMatch(message,/fixture-eff|fixture-env|\\u001b/i);
@@ -317,14 +395,21 @@ test('session list, detail and key spend redact both credentials before clipping
   }
 });
 
-test('credential-bearing catalog IDs never reach OMP cache rows or accepted and skipped model completions',async()=>{
+test('credential-bearing catalog IDs never reach OMP cache rows or accepted and skipped model completions',async t=>{
   const data=[{id:'safe'},...secrets.flatMap(key=>[{id:`route/${key}-chat`},{id:`route/${key}-skipped`,type:'unsupported'}])];
   const h=commandHost(()=>Response.json({data}));
   await h.install();
   const models=await h.discover();
   assert.deepEqual(models.map(model=>model.id),['safe']);
-  const choices=h.command('model').getArgumentCompletions!('');
-  assert.deepEqual(choices?.map(choice=>choice.value),['safe']);
+  const choices=()=>h.command().getArgumentCompletions!('model ');
+  assert.equal(choices(),null,'unbound discovery has no current session to authorize suggestions');
+  const statuses:string[]=[];
+  h.ctx.ui.setStatus=(_id,status)=>{if(status)statuses.push(status);};
+  Object.assign(h.ctx,{hasUI:true,mode:'tui',setInterval:()=>1,clearTimer:()=>{}});
+  await h.emitSession('session_switch');
+  t.after(()=>h.shutdown());
+  assert.deepEqual(choices()?.map(choice=>choice.value),['model safe']);
+  for(const secret of secrets)assert.ok(!statuses.join(' ').includes(secret));
 });
 
 function echoedCatalog(url:URL) {
@@ -360,6 +445,22 @@ test('trimmed echoes of padded credentials cannot become model IDs or survive in
   assert.doesNotMatch(JSON.stringify({models,metadata}),/fixture-eff|fixture-env/);
 });
 
+test('removing invisible formatting from a display name cannot reassemble a discovery credential',async()=>{
+  for(const symbol of ['\u202E','\u2066','\u200B','\u2028','\u2029','\ud800']){
+    const hidden=secrets.map(key=>key.replace('-',`-${symbol}`));
+    const name=`Example ${hidden.join(' / ')}`;
+    const h=commandHost(url=>url.pathname.endsWith('/health')?Response.json({data:[]}):Response.json({data:[
+      {id:'safe',name,extra:{[hidden[0]]:'not-for-display',description:hidden[1],text:'Public\u2066detail'}},
+    ]}),async()=>'rotated-key');
+    await h.install();
+    const models=await h.discover();
+    assert.equal(models[0].name,'Example [redacted] / [redacted] [price unknown]');
+    await h.run('model','safe');
+    const output=h.notices.at(-1)!.message;
+    assert.doesNotMatch(output,/fixture-|not-for-display|[\p{Cf}\u2028\u2029]/u);
+    assert.equal(JSON.parse(output).raw.extra.description,'[redacted]');
+  }
+});
 test('model inspection cannot expose discovery credentials after OMP rotates its key',async()=>{
   const h=commandHost(echoedCatalog,async()=>'new-inspection-key');
   await h.install();
@@ -382,8 +483,8 @@ test('discovery never copies an echoed environment key into a continuation URL u
 
 test('invalid diagnostic arguments are refused locally without reflecting the input',async()=>{
   const h=harness(()=>Response.json({}));
-  for(const [name,args] of [['sessions','--sort private-text'],['sessions','--limit 0'],['sessions','--offset -1'],['sessions','--from not-a-date'],
-    ['sessions','current --order sideways'],['sessions','as_abc --limit 5'],['spend','session private-text'],['spend','9d'],['usage','private-text'],['doctor','private-text']]){
+  for(const [name,args] of [['usage sessions','--sort private-text'],['usage sessions','--limit 0'],['usage sessions','--offset -1'],['usage sessions','--from not-a-date'],
+    ['usage sessions','current --order sideways'],['usage sessions','as_abc --limit 5'],['usage spend','session private-text'],['usage spend','9d'],['usage','private-text'],['doctor','private-text']]){
     await h.run(name,args);
     const notice=h.events.pop()!;
     assert.equal(notice.type,'warning');
@@ -483,7 +584,7 @@ test('[AUD-003] shutdown aborts pending doctor and spend requests without later 
     return url.pathname==='/v1/models'?Response.json({data:[{id:'m'}]}):Response.json({range:'7d',summary:{requests:1}});
   });
   await h.install({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
-  const pending=[h.run('doctor'),h.run('spend','7d')];
+  const pending=[h.run('doctor'),h.run('usage spend','7d')];
   t.after(async()=>{reply.resolve();await Promise.allSettled(pending);});
   await entered.promise;
   await h.shutdown();
@@ -532,7 +633,7 @@ for(const stage of ['credentials','catalog GET'] as const){
     assert.equal(h.notices.length,0);
     assert.deepEqual(paths(),before);
     if(stage==='catalog GET')assert.equal(abortedBeforeReply,true);
-    await h.run('spend','7d');
+    await h.run('usage spend','7d');
     assert.deepEqual(paths(),[...before,'/v1/me/usage?range=7d']);
     assert.deepEqual(h.notices.map(({type})=>type),['info']);
     assert.partialDeepStrictEqual(JSON.parse(h.notices[0].message),{summary:{requests:2}});
@@ -560,7 +661,7 @@ test('[AUD-003] a newer doctor with failed credentials retires the old doctor bu
   });
   await h.install({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   t.after(async()=>{reply.resolve();await Promise.allSettled(work);await h.shutdown();});
-  const previous=h.run('doctor'),spend=h.run('spend','project example');
+  const previous=h.run('doctor'),spend=h.run('usage spend','project example');
   work.push(previous,spend);
   await entered.promise;
   const catalog=h.requests.find(({url})=>url.pathname==='/v1/models');
@@ -608,7 +709,7 @@ for(const args of ['project','project example']){
       const lookup=url.searchParams.has('clientSessionId');
       return Response.json({sessions:[{...row,id:`as_${offset}`}],total:lookup?1:2,limit:1,offset});
     });
-    const pending=h.run('spend',args);
+    const pending=h.run('usage spend',args);
     t.after(async()=>{reply.resolve();await Promise.allSettled([pending]);});
     await entered.promise;
     h.ctx.sessionManager.getSessionId=()=> 'rotated-test-session';
@@ -630,7 +731,7 @@ test('optional health fails silently, never retries with the environment key, an
   const h=harness(()=>new Response('private-text fixture-effective fixture-environment',{status:403}));
   assert.equal(await h.health('m'),undefined);
   assert.deepEqual(h.events,[]);
-  await h.run('spend','project example');
+  await h.run('usage spend','project example');
   assert.equal(h.events[0].type,'warning');
   assert.doesNotMatch(String(h.events[0].data),/private-text|fixture-effective|fixture-environment/);
 });

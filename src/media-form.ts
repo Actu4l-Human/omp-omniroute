@@ -1,6 +1,7 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {NativeAction} from './native-api.ts';
-import {credentialDigest,type Operation} from './operations.ts';
+import type {Operation} from './operations.ts';
+import {credentialDigest} from './redaction.ts';
 
 export type MediaBackground=(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>;
 export type MediaGuard=(ctx:ExtensionContext,key:string)=>string|undefined;

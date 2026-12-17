@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {audioActions,audioCommands} from '../src/audio-tools.ts';
-import {credentialDigest} from '../src/operations.ts';
+import {credentialDigest} from '../src/redaction.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {applyVoiceDefaults} from '../src/voices.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
@@ -43,7 +43,7 @@ function fixture(response:unknown,options:{inputs?:string[];file?:Buffer;approve
 }
 
 function run(name:string,op:Operation,args=''){
-  const command=audioCommands.find(command=>command.name===`omniroute-${name}`);
+  const command=audioCommands.find(command=>command.name===`media ${name}`);
   assert.ok(command);
   return command.run(op,args);
 }
@@ -88,6 +88,60 @@ test('saved speech preferences are scoped to the listing, model, credential and 
   assert.doesNotMatch(JSON.stringify(stored),/private link|Narrator|voice-fixture-key/);
   await run('voices',f.op,'clear');assert.equal((await defaults()).length,0);
   assert.equal(f.calls.every(row=>row.path==='voices'),true);
+});
+
+test('the native voice menu keeps preferences local and separates selection from speech generation',async()=>{
+  const f=fixture({voices:[{voice_id:'reader',name:'Narrator'}]});
+  const pasted:string[]=[],seen:string[][]=[];
+  const queue=[/favourites/i,/insert/i,/elevenlabs/,/reader/,/no such choice/];
+  Object.assign(f.op,{interactive:true,ctx:{mode:'tui',hasUI:true,ui:{supportsEditor:true,pasteToEditor:(text:string)=>pasted.push(text)}},
+    store:{read:async()=>[],update:async()=>assert.fail('no preference change approved')},
+    hash:(value:string)=>value,catalogCurrent:()=>false,choose:async(_title:string,options:string[])=>{
+      seen.push(options);const expected=queue.shift()!;return options.find(option=>expected.test(option));
+    }});
+  await run('voices',f.op);
+  assert.match(f.reports[0].title,/favourites/);assert.deepEqual(f.calls,[]);
+  assert.ok(!seen[0].some(row=>/set.*default/i.test(row)));
+  await run('voices',f.op);
+  await run('voices',f.op);
+  assert.deepEqual(pasted,['"voice_id": "reader"']);
+  assert.deepEqual(f.calls.map(c=>c.path),['voices']);
+  assert.deepEqual(f.confirmations,[]);
+});
+
+test('voice defaults offer only verified speech vendors, with no voice lookup for unsupported or stale targets',async()=>{
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://voice.invalid/v1',OMNIROUTE_MEDIA:'true'});
+  const f=fixture({items:[{_id:'fish_voice',title:'Reader',type:'tts'}]},{approved:false});
+  const catalog=mapCatalog({data:[{id:'el/not-speech',type:'audio',subtype:'transcription',owned_by:'elevenlabs'},
+    {id:'fish/sample',type:'audio',subtype:'speech',owned_by:'fishaudio'}]},config);
+  let fresh=true;
+  const choices:string[][]=[];
+  Object.assign(f.op,{config,catalog,interactive:true,catalogCurrent:()=>fresh,ctx:{mode:'tui',hasUI:true,ui:{}},
+    store:{update:async()=>assert.fail('no consent')},choose:async(_title:string,rows:string[])=>{
+      choices.push(rows);return choices.length===1?rows.find(label=>/set.*default/i.test(label)):rows[0];
+    }});
+  await run('voices',f.op);
+  assert.deepEqual(choices[1],['fishaudio']);
+  assert.deepEqual(f.calls.map(c=>c.path),['providers/fishaudio/voices']);
+  assert.match(f.confirmations[0],/fish\/sample/);
+  await run('voices',f.op,'default elevenlabs');
+  fresh=false;
+  await run('voices',f.op,'default fishaudio');
+  assert.equal(f.calls.length,1);
+  assert.match(f.notices.join(' '),/speech|catalog/);
+});
+
+test('dismissing voice actions or losing interactive authority before choosing a provider makes no request',async()=>{
+  for(const rotated of [false,true]){
+    const f=fixture({voices:[]});
+    Object.assign(f.op,{interactive:true,ctx:{mode:'tui',hasUI:true,ui:{supportsEditor:false}},choose:async(_title:string,options:string[])=>{
+      if(!rotated)return;
+      Object.assign(f.op,{interactive:false});
+      return options[0];
+    }});
+    await run('voices',f.op);
+    assert.deepEqual(f.calls,[]);assert.deepEqual(f.reports,[]);
+  }
 });
 
 test('translation uploads only a validated multipart audio file and privately saves English text',async()=>{
@@ -158,7 +212,7 @@ test('voice commands use read-only provider routes and expose only approved voic
   assert.equal(fish.calls[0].options?.method??'GET','GET');
   assert.deepEqual(fish.calls[0].options?.query,{page_number:'2',page_size:'50'});
   assert.deepEqual(fish.reports[0].rows.map(row=>row.cells),[['Reader','fish_456']]);
-  assert.match(fish.reports[0].notes?.join(' ')??'',/omniroute-voices fishaudio 3\b/);
+  assert.match(fish.reports[0].notes?.join(' ')??'',/omniroute media voices fishaudio 3\b/);
   assert.doesNotMatch(JSON.stringify(fish.reports),/private|nickname|https:/);
   assert.deepEqual([...eleven.events,...fish.events],['request','request']);
 });

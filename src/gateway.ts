@@ -1,5 +1,6 @@
 import type { Config } from './catalog.ts';
-import { validCredential } from './redaction.ts';
+import {stripDisplayControls,validCredential} from './redaction.ts';
+import {operationHints,type GatewayHints} from './telemetry.ts';
 export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'meStatus' | 'meUsage';
 type RequestEndpoint = 'search' | 'video' | 'imageEdit' | 'falSubmit' | 'falStatus';
 export type GatewayErrorCode = 'config' | 'cancelled' | 'timeout' | 'network' | 'http' | 'too-large' | 'too-deep' | 'invalid-json' | 'invalid-shape';
@@ -126,6 +127,7 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
 
 export interface OperationOptions {
   onServedModel?:(served:string)=>void;
+  onHints?:(hints:GatewayHints)=>void;
   method?:'GET'|'POST'|'DELETE';
   query?:Record<string,string>;
   body?:unknown;
@@ -161,6 +163,10 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   if(retrieval && options.onServedModel){
     const served=result.headers.get('x-omniroute-model');
     if(served!==null)options.onServedModel(/^[a-z0-9][\w.:/+()-]{0,299}$/i.test(served) && !served.includes(key)?served:'');
+  }
+  if(options.onHints){
+    const hints=operationHints(result.headers);
+    if(hints)options.onHints(hints);
   }
   return result.payload;
 }
@@ -322,4 +328,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
 }
 export const asRecord=(value:unknown):Record<string,unknown>|undefined=>value!==null && typeof value==='object' && !Array.isArray(value)?value as Record<string,unknown>:undefined;
 /** Strip terminal controls and bound remote labels before display. */
-export const safeLabel=(value:unknown,fallback:string):string=>typeof value==='string' && value.trim()?value.replace(/[\x00-\x1f\x7f-\x9f]/g,'').slice(0,120):fallback;
+export function safeLabel(value:unknown,fallback:string):string {
+  const label=typeof value==='string'?stripDisplayControls(value.slice(0,120)):'';
+  return label.trim()?label:fallback;
+}

@@ -89,6 +89,66 @@ test('new response resets retry metadata and unknown cost is not reported as fre
   assert.equal(r.cost.source,'unknown');assert.equal(r.cost.usd,undefined);assert.equal(r.requestId,'attempt2');
   assert.equal(r.gatewayCostHeaderUsd,0);assert.equal(r.observedResponses,2);
 });
+const dropHeader='X-OmniRoute-Dropped-Fields';
+
+test('dropped-field evidence keeps exact public upstream names, not unknown names or credential echoes',()=>{
+  const o=createRequestObserver('fixture',undefined,0,[' seed ','soning_b']);
+  o.payload({service_tier:'priority',reasoning:{effort:'high'}});
+  o.response({status:200,headers:{[dropHeader]:['context_management','messages.*.name','messages.*.reasoning_content',
+    'private.lookup','reasoning','reasoning_budget','reasoning_effort','seed','service_tier','thinking','tools','top_k','user','verbosity','verbosity'].join(', ')}});
+  const record=o.finish({stopReason:'stop'},10);
+  assert.deepEqual(record.droppedFields,{names:['context_management','messages.*.name','messages.*.reasoning_content','reasoning',
+    'reasoning_effort','service_tier','thinking','tools','top_k','user','verbosity'],omitted:3});
+  assert.doesNotMatch(JSON.stringify(record),/private\.lookup|reasoning_budget|seed/);
+  assert.equal(record.requestedTier,'priority');
+  assert.equal(record.servedTier,'unknown');
+});
+
+test('dropped-field evidence rejects corrupt headers and bounds the complete list',()=>{
+  const o=createRequestObserver('fixture',undefined,0,['thinking, user']);
+  for(const value of [undefined,'','reasoning, ','reasoning,,tools','reasoning,tools','reasoning, tools\n',
+    'reasoning, \u001b[31mtools','reasoning, /etc/passwd','reasoning, key=value','reasoning,  tools','thinking, user',
+    `reasoning, ${'x'.repeat(129)}`,Array(33).fill('tools').join(', '),'x'.repeat(4159)]){
+    o.response({status:200,headers:value===undefined?{}:{[dropHeader]:value}});
+    assert.equal(o.finish({},10).droppedFields,undefined,JSON.stringify(value?.slice(0,48)));
+  }
+  const maxLength=Array.from({length:32},(_,i)=>String(i).padStart(3,'0')+'x'.repeat(125)).join(', ');
+  o.response({status:200,headers:{[dropHeader]:maxLength}});
+  assert.deepEqual(o.finish({},10).droppedFields,{names:[],omitted:32});
+});
+
+test('dropped fields come from the final response, not requests, events or discarded attempts',()=>{
+  const o=createRequestObserver('fixture',undefined,0);
+  o.payload({reasoning:{effort:'high'}});
+  o.sse(JSON.stringify({[dropHeader]:'reasoning',droppedFields:['reasoning']}));
+  assert.equal(o.finish({},10).droppedFields,undefined);
+  o.response({status:200,headers:{[dropHeader]:'reasoning'}});
+  o.retry({reason:'empty completion',delayMs:5});
+  assert.deepEqual(o.finish({stopReason:'aborted'},10).droppedFields,{names:['reasoning'],omitted:0});
+  o.discarded({},'empty-completion');
+  assert.equal(o.finish({},10).droppedFields,undefined);
+  o.response({status:200,headers:{[dropHeader]:'thinking'}});
+  o.payload();
+  assert.equal(o.finish({},10).droppedFields,undefined);
+  o.response({status:200,headers:{[dropHeader]:'tools'}});
+  o.response({status:200,headers:{[dropHeader]:'seed'}});
+  assert.deepEqual(o.finish({},10).droppedFields,{names:['seed'],omitted:0});
+  o.response({status:200,headers:{}});
+  assert.equal(o.finish({},10).droppedFields,undefined);
+  o.payload();
+  o.failedResponse(422);
+  o.failedRouting(new Headers({[dropHeader]:'tools'}));
+  assert.deepEqual(o.finish({stopReason:'error'},10).droppedFields,{names:['tools'],omitted:0});
+  o.payload();
+  o.failedResponse(503);
+  o.failedRouting(new Headers());
+  assert.equal(o.finish({stopReason:'error'},10).droppedFields,undefined);
+  const disabled=createRequestObserver('fixture',undefined,0,[],false);
+  disabled.response({status:200,headers:{[dropHeader]:'tools'}});
+  disabled.failedRouting(new Headers({[dropHeader]:'reasoning'}));
+  assert.equal(disabled.finish({},10).droppedFields,undefined);
+});
+
 test('exact costs and provider credits survive lower-priority or malformed frames on every chat transport',()=>{
   for(const [event,frame] of [
     ['chat.completion.chunk',{usage:{cost_in_usd_ticks:1,cost:9,provider_credits:0.25}}],
@@ -585,6 +645,27 @@ test('cache outcomes distinguish request exclusions and unknowns from an observe
     o.payload(body,undefined,bypass);o.response({status:200,headers:{...headers}});
     assert.equal(o.finish({stopReason:'stop'},10).cacheStatus,expected);
   }
+});
+
+test('gateway token headers are bounded per-attempt hints, never a replacement for body usage',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.response({status:200,headers:{'X-OmniRoute-Tokens-In':'32','X-OmniRoute-Tokens-Out':'0','X-OmniRoute-Response-Cost':'0.1234'}});
+  const row=o.finish({stopReason:'stop',usage:{input:9,output:2,totalTokens:11}},10);
+  assert.deepEqual(row.gatewayTokenHeaders,{input:32,output:0});
+  assert.equal(row.tokens?.input,9);assert.equal(row.tokens?.output,2);assert.equal(row.tokens?.total,11);
+  assert.equal(row.cost.source,'unknown');assert.equal(row.reportedUsd,undefined);
+  o.response({status:200,headers:{'content-type':'text/event-stream','x-omniroute-tokens-in':'0','x-omniroute-tokens-out':'8'}});
+  const partial=o.finish({stopReason:'error'},20,null);
+  assert.deepEqual(partial.gatewayTokenHeaders,{output:8});assert.equal(partial.tokens,undefined);
+  for(const value of ['0.1','-1','1e4','12, 34','9007199254740992','private-header']){
+    o.response({status:200,headers:{'x-omniroute-tokens-in':value,'x-omniroute-tokens-out':value}});
+    assert.equal(o.finish({},30).gatewayTokenHeaders,undefined);
+  }
+  o.response({status:200,headers:{'x-omniroute-tokens-in':'123'}});
+  o.payload({});assert.equal(o.finish({stopReason:'aborted'},50).gatewayTokenHeaders,undefined);
+  const off=createRequestObserver('m','unknown',0,[],false);
+  off.response({status:200,headers:{'x-omniroute-tokens-in':'123'}});
+  assert.equal(off.finish({},20).gatewayTokenHeaders,undefined);
 });
 
 test('zero streaming placeholders are omitted without hiding measured latency or semantic hit savings',()=>{

@@ -10,7 +10,8 @@ import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
 import {registerVideo} from '../src/video.ts';
-import {credentialDigest,type Operation} from '../src/operations.ts';
+import type {Operation} from '../src/operations.ts';
+import {credentialDigest} from '../src/redaction.ts';
 import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
 
@@ -50,14 +51,14 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs};
-  const action=registerVideo(pi,settings,async(input,init)=>{
+  const action=registerVideo({pi,add:pi.registerCommand},settings,async(input,init)=>{
     const headers=new Headers(init?.headers);
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
       auth:headers.get('authorization')});
     marks.push(headers.get('idempotency-key'));
     return serve();
   },options.wireSessionId,options.catalog,options.owns,options.ownsCatalog,options.guard,options.watch);
-  const command=commands.get('omniroute-video')!;
+  const command=commands.get('media video')!;
   const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
     const result=await handlers.get(event.type)?.(event,ctx);
@@ -74,7 +75,7 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.ok(notice.message.includes(job));
     assert.match(notice.message,/unknown|uncertain|may (?:have|be)|possibly/i);
     assert.match(notice.message,/(?:do not|don't|avoid|before|never).*(?:resubmit|retry|submit|queue again)/i);
-    assert.doesNotMatch(JSON.stringify(notices),/upstream-id|private-error|fixture-effective|private-prompt|https:|saved|omniroute-video poll/i);
+    assert.doesNotMatch(JSON.stringify(notices),/upstream-id|private-error|fixture-effective|private-prompt|https:|saved|omniroute media video poll/i);
     return notice.message;
   }
   function assertIndeterminateGeneration(){
@@ -83,7 +84,7 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     const notice=notices.at(-1)!;
     assert.equal(notice.type,'error');
     assert.match(notice.message,/may have been charged.*do not resubmit.*operator/i);
-    assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute-video poll|new filename|before resubmit/i);
+    assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute media video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
   return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,action,
@@ -211,7 +212,7 @@ for(const event of transitions){
         }
         assert.deepEqual(h.requests,[]);
         assert.deepEqual(h.files(),[]);
-        assert.doesNotMatch(JSON.stringify(h.notices),/fixture-effective|private-prompt|omniroute-video poll|saved/i);
+        assert.doesNotMatch(JSON.stringify(h.notices),/fixture-effective|private-prompt|omniroute media video poll|saved/i);
       }
     });
   }
@@ -306,7 +307,7 @@ for(const outcome of ['generation','queued','uncertain'] as const){
     if(outcome==='generation'){
       assert.deepEqual(h.clip(),video);
       assert.match(notice.message,/clip\.mp4/);
-    } else if(outcome==='queued')assert.ok(notice.message.includes(`/omniroute-video poll ${job} `));
+    } else if(outcome==='queued')assert.ok(notice.message.includes(`/omniroute media video poll ${job} `));
     else h.assertUncertainSubmission();
     await h.assertTransitionsBlocked(false);
     assert.equal(h.requests.length,1);
@@ -400,7 +401,7 @@ for(const [provider,requestId] of [['xai',undefined],['uc','render_42-A']] as co
     assert.match(message,/(?:do not|don't|avoid|never).*(?:resubmit|retry|generate again|repeat)/i);
     assert.match(message,/provider|operator|gateway/i);
     if(requestId)assert.ok(message.includes(requestId));
-    assert.doesNotMatch(message,/new filename|different filename|omniroute-video poll|https:|private-result|signed-secret|fixture-effective|private-prompt/i);
+    assert.doesNotMatch(message,/new filename|different filename|omniroute media video poll|https:|private-result|signed-secret|fixture-effective|private-prompt/i);
   });
 }
 
@@ -411,7 +412,7 @@ test('[R31] external video recovery suppresses secret, prompt-derived and malfor
     assert.deepEqual(h.requests.map(r=>r.method),['POST']);
     const output=JSON.stringify(h.notices);
     assert.match(output,/(?:do not|don't|avoid|never).*(?:resubmit|retry|generate again|repeat)/i);
-    assert.doesNotMatch(output,/fixture-effective|private-prompt|sk-secret|unsafe-id|https:|private-result|omniroute-video poll/i);
+    assert.doesNotMatch(output,/fixture-effective|private-prompt|sk-secret|unsafe-id|https:|private-result|omniroute media video poll/i);
   }
 });
 
@@ -422,7 +423,7 @@ test('callback-only generation returns a request reference but never starts a ma
   assert.deepEqual(h.files(),[]);
   assert.match(h.notices[0].message,/callback-42/);
   assert.match(h.notices[0].message,/callback.only/i);
-  assert.doesNotMatch(h.notices[0].message,/omniroute-video poll|saved|private-prompt/i);
+  assert.doesNotMatch(h.notices[0].message,/omniroute media video poll|saved|private-prompt/i);
 });
 
 test('native Fal receipts give the local job ID to poll, not the upstream request ID or any remote URL',async t=>{
@@ -435,7 +436,7 @@ test('native Fal receipts give the local job ID to poll, not the upstream reques
     await h.run(queue);
     assert.deepEqual(h.requests,[{url:`${root}/v1/fal/run`,method:'POST',auth:`Bearer ${key}`,
       body:{endpoint_id:'bytedance/seedance-2.5/text-to-video',transport:'queue',input:{prompt}}}]);
-    assert.ok(h.notices[0].message.includes(`/omniroute-video poll ${job} `));
+    assert.ok(h.notices[0].message.includes(`/omniroute media video poll ${job} `));
     assert.match(h.notices[0].message,/\.webm/i);
     assert.doesNotMatch(h.notices[0].message,/upstream-id|private-prompt|\/v1\/fal/);
     assert.deepEqual(h.files(),[]);
@@ -452,7 +453,7 @@ test('SUBMITTED without tracking retains the local reference but does not recomm
     assert.notEqual(notice.type,'info');
     assert.ok(notice.message.includes(job));
     assert.match(notice.message,/tracking|not pollable|cannot (?:poll|track)/i);
-    assert.doesNotMatch(notice.message,/omniroute-video poll|poll.*again|upstream-id|private-prompt|saved/i);
+    assert.doesNotMatch(notice.message,/omniroute media video poll|poll.*again|upstream-id|private-prompt|saved/i);
   }
 });
 
@@ -585,7 +586,7 @@ for(const status of [202,...uncertainStatuses]){
       assert.notEqual(h.notices[0].type,'info');
       const output=JSON.stringify(h.notices);
       assert.ok(!output.includes(id));
-      assert.doesNotMatch(output,/private-error|fixture-effective|private-prompt|omniroute-video poll/i);
+      assert.doesNotMatch(output,/private-error|fixture-effective|private-prompt|omniroute media video poll/i);
     }
   });
 }
@@ -962,7 +963,7 @@ test('[R32] failed video delivery reports both HTTP failure and incomplete clean
   assert.match(message,/charg|bill/i);
   assert.match(message,/do not resubmit/i);
   assert.match(message,/operator|provider/i);
-  assert.doesNotMatch(message,/new filename|omniroute-video poll/i);
+  assert.doesNotMatch(message,/new filename|omniroute media video poll/i);
   assert.match(message,/cleanup|temporary|staging/i);
   assert.ok(!message.includes(h.cwd));
   assert.doesNotMatch(message,/\.omniroute-|private-marker|private-error|fixture-effective|private-prompt|https:|saved/i);
@@ -1037,7 +1038,7 @@ test('[PR19] exclusive publication protects a racing output and warns against re
     assert.match(message,/(?:do not|don't|avoid|never).*(?:resubmit|retry|generate again|repeat)/i);
     assert.match(message,/operator|provider/i);
     if(request_id==='render_42-A')assert.ok(message.includes(request_id));
-    assert.doesNotMatch(message,/(?:new|different|another|unused) file\s*name|omniroute-video poll|fixture-effective|private-prompt|sk-secret|unsafe-id|https:|base64/i);
+    assert.doesNotMatch(message,/(?:new|different|another|unused) file\s*name|omniroute media video poll|fixture-effective|private-prompt|sk-secret|unsafe-id|https:|base64/i);
   }
 });
 
@@ -1279,7 +1280,7 @@ test('a plain Fal JSON queue keeps the endpoint-specific duration type and never
   assert.deepEqual(h.requests.map(r=>r.body),[{endpoint_id:'fal-ai/wan/text-to-video',transport:'queue',
     input:{prompt:'rain over a lake',duration:6,seed:0}}]);
   assert.deepEqual(h.marks,[null]);
-  assert.match(h.notices[0].message,/omniroute-video poll/);
+  assert.match(h.notices[0].message,/omniroute media video poll/);
 });
 
 test('Fal JSON queue rejects unsafe data, paths, and a file changed while awaiting consent',async t=>{
@@ -1422,7 +1423,7 @@ test('a maximum-length recoverable command can repeat its whole prompt behind a 
   assert.equal(h.requests.length,2);
   assert.deepEqual(h.requests[1].body,h.requests[0].body);
   assert.equal(h.marks[1],h.marks[0]);
-  assert.ok(h.notices.at(-1)!.message.includes(`/omniroute-video poll ${job} `));
+  assert.ok(h.notices.at(-1)!.message.includes(`/omniroute media video poll ${job} `));
 });
 
 test('plain queue, generation and polling never carry a reservation key or pinned connection',async t=>{
@@ -1462,7 +1463,7 @@ test('a lost queue receipt can be recovered once with the same binding and fresh
     body:{endpoint_id:endpoint,connection_id:connection,transport:'queue',input:{prompt}}}));
   assert.match(h.marks[0]!,/^omp-[0-9a-f-]{36}$/);
   assert.equal(h.marks[0],h.marks[1]);
-  assert.ok(h.notices.at(-1)!.message.includes(`/omniroute-video poll ${job} `));
+  assert.ok(h.notices.at(-1)!.message.includes(`/omniroute media video poll ${job} `));
   await h.run(retry);
   assert.equal(h.requests.length,2);
   await h.run(poll);
@@ -1487,7 +1488,7 @@ test('a reservation miss or ignored key can dispatch again; a mismatched referen
     assert.match(notice.message,/new.*job|charged again/i);
     if(original===lost){
       assert.ok(notice.message.includes(job));
-      assert.doesNotMatch(notice.message,/omniroute-video poll/);
+      assert.doesNotMatch(notice.message,/omniroute media video poll/);
     }
     assert.doesNotMatch(notice.message,handlePattern);
   }
@@ -1501,8 +1502,8 @@ test('known receipts, conflicting IDs and refused or unsupported connections nev
     await h.run(recoverable);
     assert.equal(h.requests.length,1);
     assert.doesNotMatch(h.notices[0].message,handlePattern);
-    if(serve===hit)assert.ok(h.notices[0].message.includes(`/omniroute-video poll ${job} `));
-    else assert.doesNotMatch(h.notices[0].message,/omniroute-video poll|private-error/);
+    if(serve===hit)assert.ok(h.notices[0].message.includes(`/omniroute media video poll ${job} `));
+    else assert.doesNotMatch(h.notices[0].message,/omniroute media video poll|private-error/);
   }
 });
 
@@ -1523,7 +1524,7 @@ test('a fresh Fal budget denial is confirmed pre-dispatch, without a recovery of
     assert.equal(h.notices[0].type,'error');
     assert.match(h.notices[0].message,/budget/i);
     assert.match(h.notices[0].message,/before dispatch/i);
-    assert.doesNotMatch(h.notices[0].message,/unknown|charged|do not resubmit|vr:|private-error|fixture-effective|private-prompt|omniroute-video poll/i);
+    assert.doesNotMatch(h.notices[0].message,/unknown|charged|do not resubmit|vr:|private-error|fixture-effective|private-prompt|omniroute media video poll/i);
   }
 });
 
@@ -1541,7 +1542,7 @@ test('a denied Fal recovery does not resolve the original uncertain submission o
     assert.match(notice.message,/may have been charged.*do not resubmit/i);
     if(original===lost)assert.ok(notice.message.includes(job));
     assert.ok(!notice.message.includes(otherJob));
-    assert.doesNotMatch(notice.message,/may have submitted a new|vr:|private-error|omniroute-video poll/i);
+    assert.doesNotMatch(notice.message,/may have submitted a new|vr:|private-error|omniroute media video poll/i);
     await h.run(retry);
     assert.equal(h.requests.length,2);
   }
@@ -1557,7 +1558,7 @@ test('a recovery authorization denial preserves both the key diagnostic and the 
   assert.match(notice.message,/check the session API key/i);
   assert.match(notice.message,/original.*unknown.*may have been charged.*do not resubmit/i);
   assert.ok(notice.message.includes(job));
-  assert.doesNotMatch(notice.message,/private-error|vr:|omniroute-video poll/i);
+  assert.doesNotMatch(notice.message,/private-error|vr:|omniroute media video poll/i);
   await h.run(retry);
   assert.equal(h.requests.length,2);
 });
@@ -1571,7 +1572,7 @@ test('ambiguous receipt loss allows one confirmed replay, never an automatic or 
     assert.equal(h.requests.length,1);
     await h.run(retry);
     assert.match(h.notices[1].message,/unknown/i);
-    assert.doesNotMatch(h.notices[1].message,/vr:|omniroute-video poll|private-error/);
+    assert.doesNotMatch(h.notices[1].message,/vr:|omniroute media video poll|private-error/);
     await h.run(retry);
     assert.equal(h.requests.length,2);
   }
@@ -1587,7 +1588,7 @@ test('a reflected idempotency key cannot become a receipt or be disclosed after 
   await h.run(retry);
   await h.run(retry);
   assert.equal(h.requests.length,2);
-  assert.doesNotMatch(JSON.stringify(h.notices),/omp-|omniroute-video poll/);
+  assert.doesNotMatch(JSON.stringify(h.notices),/omp-|omniroute media video poll/);
   assert.ok(!JSON.stringify(h.notices).includes(h.marks[0]!.slice(4)));
   assert.doesNotMatch(h.notices[1].message,handlePattern);
 });

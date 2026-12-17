@@ -17,6 +17,7 @@ const queued={id:publicId,object:'response',status:'queued',model:publicModel,ou
 
 function fixture(options:{
   key?:string; origin?:string; noLog?:boolean; catalogCurrent?:()=>boolean; current?:()=>boolean;
+  interactive?:()=>boolean;
   approve?:boolean|(()=>boolean); receipt?:{value?:unknown}; input?:string;
   reply?:(path:string,options:Parameters<Operation['request']>[1])=>unknown;
 }={}) {
@@ -34,6 +35,7 @@ function fixture(options:{
   const op={
     catalog:{metadata},config:{noLog:options.noLog??false},signal:new AbortController().signal,
     current:options.current??(()=>true),catalogCurrent:options.catalogCurrent??(()=>true),
+    get interactive(){return options.interactive?.()??false;},
     hash:(value:string)=>createHmac('sha256',`${options.origin??'one'}/${options.key??'test'}`).update(value).digest('hex'),
     hasSecret:(value:string)=>value.includes(secret),
     safe:(value:unknown,max=160)=>String(value).replaceAll(secret,'[redacted]').replace(/[\x00-\x1f\x7f-\x9f]/g,'').slice(0,max),
@@ -375,6 +377,215 @@ test('jobs list opaque receipts and allow read-only recovery under the original 
   await recovered.run(`recover ${publicId}`);
   await recovered.run(`status ${publicId}`);
   assert.deepEqual(recovered.requests.map(x=>[x.path,x.method]),[[`responses/${publicId}`,'GET'],[`responses/${publicId}`,'GET']]);
+});
+
+function selectJobAction(op:Operation,label:string){
+  op.choose=async(_title,choices)=>{
+    assert.ok(choices.includes(label),`Expected ${label} in ${choices.join(', ')}`);
+    return label;
+  };
+}
+
+test('blank jobs uses local receipts first in the dialog and lists directly without an interactive terminal',async()=>{
+  const f=fixture({interactive:()=>true});
+  await f.run(`recover ${publicId}`);
+  f.requests.length=0;
+  f.op.choose=async(_title,choices)=>{
+    assert.equal(choices[0],'Local receipts');
+    return choices[0];
+  };
+  await f.run('  ');
+  const direct=fixture({receipt:f.receipt});
+  direct.op.choose=async()=>assert.fail('Non-interactive jobs must not open a picker');
+  await direct.run('');
+  assert.deepEqual(f.reports.at(-1),direct.reports[0]);
+  assert.match(direct.reports[0]?.rows[0]?.cells.join(' ')??'',/queued/);
+  assert.doesNotMatch(JSON.stringify([f.reports,f.receipt]),new RegExp(publicId));
+  assert.deepEqual([...f.requests,...direct.requests],[]);
+});
+
+test('jobs dialog does not fall back to listing or requesting when dismissed or given an unoffered action',async()=>{
+  for(const choice of [undefined,'','Remote database']){
+    const f=fixture({interactive:()=>true});
+    f.op.choose=async()=>choice;
+    f.op.input=async()=>assert.fail('No valid action was selected');
+    await f.run('');
+    assert.deepEqual([...f.reports,...f.requests],[]);
+  }
+});
+
+test('jobs dialog hides actions that require logging, current models, or unavailable OMP capabilities',async()=>{
+  const owned=fixture({reply:()=>live});
+  await owned.run(`recover ${appId}`);
+  for(const reason of ['no-log','stale catalog','no job manager']){
+    const f=fixture({receipt:owned.receipt,interactive:()=>true,noLog:reason==='no-log',catalogCurrent:()=>reason!=='stale catalog'});
+    hub(f);
+    f.op.config.backgroundJobs=reason==='no job manager';
+    f.op.config.remoteAgents=reason!=='stale catalog';
+    if(reason==='no job manager')Object.assign(f.op.ctx,{startAsyncJob:undefined,startAgent:undefined});
+    f.op.choose=async(_title,choices)=>{
+      assert.ok(choices.includes('Status'));
+      assert.ok(choices.includes('Recover'));
+      assert.doesNotMatch(choices.join('\n'),/watch|agent hub/i);
+      assert.equal(choices.includes('Start Persistent job'),reason==='no job manager');
+      if(reason==='no-log')assert.doesNotMatch(choices.join('\n'),/steer/i);
+      return undefined;
+    };
+    await f.run('');
+    assert.deepEqual(f.requests,[]);
+  }
+});
+
+test('jobs dialog rejects a digest, path, or pasted flags before any lookup',async()=>{
+  const f=fixture({interactive:()=>true});
+  selectJobAction(f.op,'Recover');
+  for(const id of ['../models','resp_abc%2fmore',`${publicId} --share`,`${publicId}\n`,`${publicId}\nrecover`,
+    f.op.hash(`jobs:id:${publicId}`),f.op.hash(`jobs:id:${publicId}`).slice(0,16)]){
+    f.op.input=async()=>id;
+    await f.run('');
+  }
+  assert.deepEqual(f.requests,[]);
+  assert.equal(f.receipt.value,undefined);
+});
+
+test('jobs dialog looks up a validated ID only with a current owned receipt',async()=>{
+  const owned=fixture({interactive:()=>true});
+  await owned.run(`recover ${publicId}`);
+  owned.requests.length=0;
+  selectJobAction(owned.op,'Status');
+  owned.op.input=async()=>publicId;
+  await owned.run('');
+  assert.deepEqual(owned.requests,[{path:`responses/${publicId}`,method:'GET',body:undefined}]);
+  assert.match(owned.reports.at(-1)?.rows[0]?.cells.join(' ')??'',/queued/);
+  owned.op.input=async()=>appId;
+  await owned.run('');
+  assert.equal(owned.requests.length,1);
+  assert.doesNotMatch(JSON.stringify([owned.reports,owned.receipt]),new RegExp(publicId));
+});
+
+test('a catalog refresh or busy terminal after dispatch cannot hide the uncertain outcome of a paid job',async()=>{
+  for(const menu of [false,true]){
+    let fresh=true,idle=true;
+    const f=fixture({interactive:()=>menu && idle,catalogCurrent:()=>fresh,reply:path=>{
+      assert.equal(path,'responses');fresh=false;idle=false;
+      throw new GatewayError('private gateway response','timeout');
+    }});
+    if(menu)f.op.choose=async(_title,choices)=>choices.find(choice=>choice==='Start Persistent job' || choice===publicModel);
+    await f.run(menu?'':`start ${publicModel}`);
+    assert.deepEqual(f.requests.map(row=>row.method),['POST']);
+    assert.match(f.messages.at(-1)??'',/not retried.*unknown outcome.*charges/i);
+    assert.doesNotMatch(f.messages.join(' '),/private gateway response|private prompt/i);
+    assert.equal(f.receipt.value,undefined);
+  }
+});
+
+test('an in-flight cancel or steer still reports a failed POST if the terminal becomes busy',async()=>{
+  for(const action of ['Cancel job','Steer job']){
+    let idle=true;
+    const f=fixture({interactive:()=>idle,reply:(path,options)=>{
+      if(options?.method!=='POST')return live;
+      idle=false;throw new GatewayError('private reply','http',503);
+    }});
+    await f.run(`recover ${appId}`);
+    selectJobAction(f.op,action);
+    f.op.input=async label=>label.includes('response ID')?appId:prompt;
+    await f.run('');
+    assert.equal(f.requests.filter(row=>row.method==='POST').length,1);
+    assert.match(f.messages.at(-1)??'',/not retried.*check the job/i);
+    assert.doesNotMatch(f.messages.join(' '),/private reply/);
+  }
+});
+
+test('jobs dialog cancellation and submission do not POST when approval is declined',async()=>{
+  const f=fixture({interactive:()=>true,approve:false,input:publicId});
+  await f.run(`recover ${publicId}`);
+  f.requests.length=0;
+  selectJobAction(f.op,'Cancel job');
+  await f.run('');
+  f.op.choose=async(_title,choices)=>choices.find(choice=>choice==='Start Persistent job' || choice===publicModel);
+  f.op.input=async()=>prompt;
+  await f.run('');
+  assert.deepEqual(f.requests,[{path:`responses/${publicId}`,method:'GET',body:undefined}]);
+  assert.match(f.confirmations[0]??'',/cancel.+Persistent job/i);
+  assert.match(f.confirmations[1]??'',/start.+Persistent job/i);
+});
+
+test('jobs dialog exports only to an approved new text file',async()=>{
+  let approved=false;
+  const f=fixture({interactive:()=>true,approve:()=>approved,reply:()=>({...completed,id:publicId,model:publicModel,metadata:{}})});
+  await f.run(`recover ${publicId}`);
+  f.requests.length=0;
+  selectJobAction(f.op,'Save result…');
+  const filename='answer.txt';
+  f.op.input=async label=>/response ID/.test(label)?publicId:filename;
+  await f.run('');
+  assert.deepEqual([...f.requests,...f.verified,...f.files],[]);
+  approved=true;
+  await f.run('');
+  assert.match(f.confirmations.at(-1)??'',/answer\.txt/);
+  assert.deepEqual(f.verified,[filename]);
+  assert.deepEqual(f.files,[[filename,'A remote answer.']]);
+  assert.deepEqual(f.requests,[{path:`responses/${publicId}`,method:'GET',body:undefined}]);
+});
+
+test('jobs dialog starts and reattaches Agent Hub jobs without sharing or enabling follow-ups',async()=>{
+  const f=fixture({interactive:()=>true,reply:path=>path==='responses'?live:completed}),h=hub(f);
+  f.op.choose=async(_title,choices)=>choices.find(choice=>choice==='Start Agent Hub job' || choice===appModel);
+  await f.run('');
+  await h.execute();
+  assert.equal(h.agent.onFollowUp,undefined);
+  assert.deepEqual(h.transcript,[]);
+  assert.equal(f.requests.filter(request=>request.method==='POST').length,1);
+  const reopened=fixture({interactive:()=>true,receipt:f.receipt,reply:()=>completed,input:appId}),again=hub(reopened);
+  selectJobAction(reopened.op,'Reattach in Agent Hub');
+  await reopened.run('');
+  await again.execute();
+  assert.equal(again.agent.onFollowUp,undefined);
+  assert.deepEqual(again.transcript,[]);
+  assert.ok(reopened.requests.every(request=>request.method==='GET'));
+});
+
+test('jobs dialog watch does not create a local monitor after the owned receipt disappears during consent',async()=>{
+  const f=fixture({interactive:()=>true,input:publicId});
+  await f.run(`recover ${publicId}`);
+  f.requests.length=0;
+  hub(f);
+  f.op.config.monitorMode='native';
+  let starts=0;
+  f.op.ctx.startAsyncJob=()=>{starts++;return 'watch-1';};
+  f.op.confirm=async()=>{f.receipt.value=undefined;return true;};
+  selectJobAction(f.op,'Watch');
+  await f.run('');
+  assert.equal(f.receipt.value,undefined);
+  assert.equal(starts,0);
+  assert.deepEqual(f.requests,[]);
+});
+
+test('jobs dialog stops when the session ceases to be interactive during a choice or ID input',async()=>{
+  for(const stage of ['choice','input']){
+    let interactive=true;
+    const f=fixture({interactive:()=>interactive});
+    f.op.choose=async()=>{
+      if(stage==='choice')interactive=false;
+      return 'Recover';
+    };
+    f.op.input=async()=>{
+      assert.equal(stage,'input','Do not open another dialog after the session changed');
+      interactive=false;
+      return publicId;
+    };
+    await f.run('');
+    assert.deepEqual([...f.reports,...f.requests],[]);
+  }
+});
+
+test('jobs dialog will not start background work after the terminal becomes non-interactive during approval',async()=>{
+  let interactive=true;
+  const f=fixture({interactive:()=>interactive,approve:()=>{interactive=false;return true;}});
+  f.op.choose=async(_title,choices)=>choices.find(choice=>choice==='Start Persistent job' || choice===publicModel);
+  await f.run('');
+  assert.match(f.confirmations[0]??'',/start.+Persistent job/i);
+  assert.deepEqual(f.requests,[]);
 });
 
 test('jobs reject unsafe response IDs and never attach mismatched or credential-echoing receipts',async()=>{

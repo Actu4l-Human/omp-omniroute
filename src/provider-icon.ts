@@ -1,6 +1,6 @@
 import {readFile,writeFile,lstat} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
-import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {PROVIDER} from './catalog.ts';
 import {privateDirectory} from './local-store.ts';
 
@@ -20,13 +20,14 @@ async function exportIcon(agentDir:string) {
   return file;
 }
 
-export function registerIconCommand(pi:Pick<ExtensionAPI,'registerCommand'>,agentDir:string) {
-  pi.registerCommand('omniroute-icon',{
+export function registerIconCommand({add}:ActionHost,agentDir:string) {
+  add('setup icon',{
     description:'Set, export or reset the omniroute icon in the active Tern profile',
+    getArgumentCompletions:prefix=>['set','export','reset'].filter(value=>value.startsWith(prefix)).map(value=>({value,label:value})),
     handler:async(args,ctx)=>{
       const action=args.trim()||'set';
       if(!['set','reset','export'].includes(action) || !ctx.hasUI || !ctx.ui.confirm){
-        ctx.ui.notify('Usage: /omniroute-icon [set|reset|export] in interactive OMP.','warning');return;
+        ctx.ui.notify('Usage: /omniroute setup icon [set|reset|export] in interactive OMP.','warning');return;
       }
       const reset=action==='reset';
       const prompt=action==='export'?'Save a copy of the 64px icon in this profile without changing settings?':

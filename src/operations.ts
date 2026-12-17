@@ -1,5 +1,5 @@
-import {createHmac} from 'node:crypto';
-import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost,ActionPath} from './command-router.ts';
 import type {Activity} from './activity.ts';
 import type {MonitorManager} from './background.ts';
 import type {RetrievalStore} from './retrieval.ts';
@@ -9,13 +9,15 @@ import {readReportedCost} from './cost.ts';
 import type {NativeCall} from './native-api.ts';
 import {scopedSpend} from './session-query.ts';
 import type {UsageInsights} from './usage-insights.ts';
-import {PROVIDER,type Catalog,type Config} from './catalog.ts';
+import type {Catalog,Config} from './catalog.ts';
+import {stableOperatorKey} from './registry-guard.ts';
 import {asRecord,GatewayError,requestOperation,type OperationOptions} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {reserveOperationOutput,readOperationFile,saveOperationFile} from './operation-files.ts';
-import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
+import {pickOperationLabel} from './operation-picker.ts';
+import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import type {Registration} from './registration.ts';
-import {sessionTag,type RequestRecord} from './telemetry.ts';
+import {sessionTag,type GatewayHints,type RequestRecord} from './telemetry.ts';
 
 export interface OperationReport {
   title:string;
@@ -25,14 +27,17 @@ export interface OperationReport {
   empty?:string;
 }
 export interface OperationCommand {
-  name:string;
+  name:ActionPath;
   description:string;
   run:(op:Operation,args:string)=>Promise<void>;
-  complete?:(prefix:string,catalog:Catalog)=>string[];
+  complete?:(prefix:string)=>string[];
+  noArguments?:true;
 }
 type Level='info'|'warning'|'error';
 export interface Operation {
   readonly ctx:ExtensionContext;
+  /** An idle, current main terminal, not a tool, monitor or background task. */
+  readonly interactive:boolean;
   readonly fromTool?:boolean;
   readonly background?:boolean;
   readonly activity?:Activity;
@@ -57,7 +62,7 @@ export interface Operation {
   readonly sessionTag?:string;
   readonly requests:readonly RequestRecord[];
   current():boolean;
-  revalidate?():Promise<void>;
+  revalidate?(options?:{force?:boolean;signal?:AbortSignal}):Promise<void>;
   catalogCurrent():boolean;
   hash(value:string):string;
   hasSecret(value:string):boolean;
@@ -65,7 +70,7 @@ export interface Operation {
   notify(message:string,level?:Level):void;
   report(report:OperationReport):Promise<void>;
   input(label:string,placeholder?:string):Promise<string|undefined>;
-  choose(label:string,choices:readonly string[]):Promise<string|undefined>;
+  choose(label:string,choices:readonly string[],scope?:'private'):Promise<string|undefined>;
   confirm(title:string,description:string,requests?:number):Promise<boolean>;
   request(path:string,options?:OperationOptions,ready?:()=>boolean):Promise<unknown>;
   lease(owner:string,body:unknown):Promise<unknown>;
@@ -99,13 +104,12 @@ const receiptKinds=new Map<string,ReceiptInput['operation']>([
   ['ocr','ocr'],['images/upscale','upscale'],['audio/translations','translation'],['music','music'],
   ['music/generations','music'],['sound-generation','sound'],['moderations','moderation'],
   ['embeddings','embedding'],['rerank','rerank'],['chat/completions','benchmark'],
+  ['web/fetch','webFetch'],['web/map','siteMap'],['classify','classification'],
+  ['responses/input_tokens','tokenCount'],['messages/count_tokens','tokenCount'],
 ]);
 const approvalMs=60_000;
 const cancelled=()=>new GatewayError('Session, provider or credential changed. Reopen the command.','cancelled');
 const refused=(reason:string)=>new GatewayError(reason,'config');
-export function credentialDigest(key:string,baseUrl:string,value:string){
-  return createHmac('sha256',key).update(JSON.stringify([baseUrl,value])).digest('hex');
-}
 
 // Monitors can outlive the invoking command, but not the signed-in authority.
 // Close over a digest and ownership tests, never the bearer or an existing permit.
@@ -140,7 +144,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
   const branch=branchRevision(ctx);
   const ownerSignal=inspection.diagnosticSignal,session=ctx.sessionManager?.getSessionId?.(),wire=provider.wireSessionId(ctx);
   if(!ownerSignal || !session || !provider.ownsSource(ctx)){
-    warning('An active omniroute session is required. Check /omniroute-setup and /login omniroute.');return;
+    warning('An active omniroute session is required. Check /omniroute setup and /login omniroute.');return;
   }
   let signal=input.signal?AbortSignal.any([ownerSignal,input.signal]):ownerSignal;
   const interactive=()=>ctx.hasUI && ctx.mode==='tui' && (!ctx.agent || ctx.agent.kind==='main') &&
@@ -189,12 +193,13 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
     if(job)void job.reportProgress(stage).catch(()=>{});
     else tool?.progress(stage);
   }
-  const resolve=async()=>{
+  const resolve=async(attempt?:AbortSignal)=>{
     if(!bound())throw cancelled();
-    const deadline=AbortSignal.any([signal,AbortSignal.timeout(config.timeoutMs)]);
-    const key=await registry.getApiKeyForProvider(PROVIDER,wire,{signal:deadline,recordAffinity:false}).catch(()=>undefined);
-    if(!bound())throw cancelled();
-    return deadline.aborted?undefined:validCredential(key);
+    const signals=[signal,AbortSignal.timeout(config.timeoutMs)];
+    if(attempt)signals.push(attempt);
+    const verified=await stableOperatorKey(registry,wire,AbortSignal.any(signals),bound);
+    if(!bound() || verified && verified.generation!==revision())throw cancelled();
+    return verified?.key;
   };
   try {
     const resolved=await resolve();
@@ -226,8 +231,8 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
     if(tool && (hasSecret(tool.proposal)||/\b(?:sk-|oma_live_|olx_|github_pat_|gh[pousr]_)[\w-]{8,}|\bbearer\s+\S+|-----BEGIN [\w ]*PRIVATE KEY-----/i.test(tool.proposal))){
       warning('Tool arguments may contain a private identifier. Nothing sent.');return;
     }
-    const verify=async()=>{
-      if(await resolve()!==key)throw cancelled();
+    const verify=async(attempt?:AbortSignal)=>{
+      if(await resolve(attempt)!==key)throw cancelled();
       generation=revision();
     };
     async function ask(title:string,description:string):Promise<boolean>{
@@ -298,20 +303,22 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       progress(charged?'Request approved · waiting for the gateway':'Checking gateway metadata');
       guard();
       const inspectedRoute=path==='embeddings' || path==='rerank' || path==='chat/completions';
-      if(ready && !ready() || charged && (followUp || tool || inspectedRoute) && !op.catalogCurrent())throw cancelled();
+      if(ready && !ready())throw refused('The operation changed before dispatch. No gateway request was sent for this step.');
+      if(charged && (followUp || tool || inspectedRoute) && !op.catalogCurrent())throw cancelled();
       if(followUp && charged)sentTurn=true;
       flushReceipt();
-      const result=await requestOperation(config,key,fetchImpl,path,options,signal,leaseOwner);
+      const operation=charged && !monitor && host.receipts && config.inspectRequests && !config.noLog?receiptKinds.get(path):undefined;
+      let hints:GatewayHints|undefined;
+      const transport=operation?{...options,onHints:(value:GatewayHints)=>{hints=value;}}:options;
+      const result=await requestOperation(config,key,fetchImpl,path,transport,signal,leaseOwner);
       // A change to another provider must not lose this receipt or its charge.
       if(generation!==revision())await verify();
       guard();
       if(charged && path!=='responses' && !path.endsWith('/steer'))op.recordCost?.(result);
-      if(charged && !monitor && host.receipts && config.inspectRequests && !config.noLog){
-        const operation=receiptKinds.get(path);
-        if(operation){
-          const model=asRecord(options.body)?.model;
-          receipt={operation,outcome:'received',reportedUsd:readReportedCost(result),route:typeof model==='string'?{requestedModel:model}:undefined};
-        }
+      if(operation){
+        const model=options.body instanceof FormData?options.body.get('model'):asRecord(options.body)?.model;
+        receipt={operation,outcome:'received',reportedUsd:readReportedCost(result),hints,
+          route:typeof model==='string'?{requestedModel:model}:undefined};
       }
       if(permit?.step==='files'){
         const file=asRecord(result)?.id;
@@ -325,8 +332,12 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       retrieval:config.retrieval && host.retrievalStore?{store:host.retrievalStore,lifetime:ownerSignal}:undefined,
       checkpoint(kind,digest,status){if(current())activity?.checkpoint(key,kind,digest,status);},
       get signal(){return signal;},
-      async revalidate(){
-        if(generation!==revision())await verify();
+      get interactive(){
+        return !tool && !monitor && !background && current() && state.config===config && interactive() && ctx.isIdle() &&
+          typeof ctx.ui.select==='function' && typeof ctx.ui.input==='function';
+      },
+      async revalidate(options){
+        if(options?.force || generation!==revision())await verify(options?.signal);
         guard();
       },
       get spendSignals(){return current()?insights?.signals(key):undefined;},
@@ -408,11 +419,14 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
         if(result && (result.length>1_048_576 || hasSecret(result)))throw refused('Input is too large or contains a private identifier.');
         return result;
       },
-      async choose(title,choices){
+      async choose(title,choices,scope){
         requireUi();if(!choices.length)return;
         if(tool || monitor)throw refused('The tool must specify a valid choice.');
-        const labels=choices.map(label=>safe(label,512));
-        const choice=await ctx.ui.select(safe(title,512),labels,{signal});guard();
+        // Long exact IDs can also include the omniroute-speech/ selector prefix.
+        const labels=choices.map(label=>safe(label,544));
+        const choice=await pickOperationLabel(op,safe(title,512),labels,scope);
+        guard();
+        if(state.config!==config)throw cancelled();
         if(choice===undefined)return;
         const index=labels.indexOf(choice);
         if(index<0 || labels.lastIndexOf(choice)!==index || labels[index]!==choices[index])throw refused('This choice is ambiguous or unsafe.');
@@ -484,21 +498,22 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
   }
 }
 
-export function registerOperations(pi:ExtensionAPI,host:OperationHost,commands:readonly OperationCommand[]){
-  const invoke=async(command:OperationCommand,args:string,ctx:ExtensionContext)=>{
-    const background=/^omniroute-(ocr|upscale|music|sound|translate)$/.test(command.name) && /^--background(?:\s|$)/.test(args.trim());
-    const input=background?args.trim().slice('--background'.length).trim():args.trim();
-    await runOperation({...host,ctx},op=>command.run(op,input),{background});
-  };
+export function registerOperations({add}:ActionHost,host:OperationHost,commands:readonly OperationCommand[]){
   for(const command of commands){
-    pi.registerCommand(command.name,{
+    add(command.name,{
       description:command.description,
       ...(command.complete?{getArgumentCompletions:(prefix:string)=>{
-        const choices=command.complete!(prefix.trimStart(),host.provider.state.catalog);
+        const choices=command.complete!(prefix.trimStart());
         return choices.length?choices.map(value=>({label:value,value})):null;
       }}:{}),
-      handler:(args,ctx)=>invoke(command,args,ctx),
+      async handler(args,ctx){
+        if(command.noArguments && args.trim()){
+          ctx.ui.notify(`Usage: /omniroute ${command.name}`,'warning');return;
+        }
+        const background=/^media (ocr|upscale|music|sound|translate)$/.test(command.name) && /^--background(?:\s|$)/.test(args.trim());
+        const input=background?args.trim().slice('--background'.length).trim():args.trim();
+        await runOperation({...host,ctx},op=>command.run(op,input),{background});
+      },
     });
   }
-  return invoke;
 }

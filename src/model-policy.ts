@@ -4,8 +4,7 @@ import type {ModelOverride} from './overrides.ts';
 import {reviewedResponsesRoute} from './model-metadata.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {credentialDigest} from './operations.ts';
-import {containsCredential} from './redaction.ts';
+import {containsCredential,credentialDigest} from './redaction.ts';
 
 /** The SDK's ambient compaction fetch bypasses the chat stream hook; only a private, confirmed operation may use this. */
 export function eligibleRemoteCompaction(config:Config,id:string,original:Record<string,unknown>,
@@ -141,5 +140,5 @@ export async function editModelPolicy(ctx:ExtensionContext,id:string,catalog:Cat
   });
   if(!applied || !live())return;
   const refreshed=await host.refresh();
-  ctx.ui.notify(refreshed?'Context preferences saved. Inspect the refreshed mapping for eligible targets.':'Preferences saved; /omniroute-refresh is still needed.',refreshed?'info':'warning');
+  ctx.ui.notify(refreshed?'Context preferences saved. Inspect the refreshed mapping for eligible targets.':'Preferences saved; /omniroute status refresh is still needed.',refreshed?'info':'warning');
 }

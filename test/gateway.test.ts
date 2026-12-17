@@ -100,10 +100,10 @@ test('idempotency is restricted to explicit Fal queue requests and never sent to
  assert.equal(sent[0].redirect,'error');
  assert.deepEqual(await sent[0].json(),body);
 });
-test('usage rejects C0 and DEL in bearer credentials before dispatch',async()=>{
+test('usage rejects ASCII controls, invisible formatting and malformed Unicode in bearer credentials before dispatch',async()=>{
  let sent=false;
  const send:typeof fetch=async()=>{sent=true;return Response.json({});};
- for(const key of ['\x00key','\tkey','bad\nkey','key\r','bad\x1bkey','\x1fkey','\x7fkey']){
+ for(const key of ['\x00key','\tkey','bad\nkey','key\r','bad\x1bkey','\x1fkey','\x7fkey','k\u202Eey','key\u2028','k\ud800ey']){
   await assert.rejects(getGatewayJson(local,'usage',key,send),{code:'config'});
  }
  assert.equal(sent,false);
@@ -306,6 +306,35 @@ test('trimmed echoes of either padded credential cannot become catalog continuat
    assert.deepEqual(urls,[`http://127.0.0.1:8888/prefix/v1/${path}?limit=500`]);
   }
  }
+});
+test('explicitly incomplete 200 model pages cannot publish a roster or be masked by a cached page',async()=>{
+ for(const warning of [
+  {'X-OmniRoute-Catalog-Status':'PaRtIaL'},
+  {'X-OmniRoute-Catalog-Status':'complete, unavailable'},
+  {'X-OmniRoute-Catalog':'build-timeout'},
+ ] as Record<string,string>[]){
+  for(const page of [1,2]){
+   let requests=0;
+   await assert.rejects(fetchCatalog(local,'fixture-key',async()=>{
+    if(++requests<page)return Response.json({data:[{id:'a'}],has_more:true,last_id:'a'},{headers:{'X-OmniRoute-Catalog':'last-good'}});
+    return Response.json({data:page===1?[]:[{id:'b'}]},{headers:warning});
+   }),e=>e instanceof GatewayError && e.code==='invalid-shape' && /incomplete/.test(e.message));
+   assert.equal(requests,page);
+  }
+ }
+});
+test('endpoint-only audio twins survive pagination without replaying a different audio direction',async()=>{
+ const id='audio/two',listen={id,supported_endpoints:['audio-transcriptions']},speak={id,supported_endpoints:['audio-speech']};
+ const next={id:'next'};
+ const pages=async(second:typeof speak)=>{
+  let calls=0;
+  return fetchCatalog(local,'fixture-key',async()=>Response.json(++calls===1?
+   {data:[listen,speak],has_more:true,last_id:id}:{data:[second,next],has_more:false}));
+ };
+ const result=mapCatalog(await pages(speak),local);
+ assert.deepEqual(result.models.map(m=>[m.id,m.kind]),[[id,'stt'],[id,'tts'],['next','chat']]);
+ assert.equal(result.speechTwins?.get(id)?.kind,'tts');
+ await assert.rejects(pages(listen),{code:'invalid-shape'});
 });
 test('a 200 error or refusal cannot publish an empty or partially successful catalog',async()=>{
  for(const failure of [{error:{message:'private rejection'}},{allowed:false}]){

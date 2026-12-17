@@ -63,8 +63,8 @@ test('a clean profile offers native login without sending a key, verifies a prot
     const changed=await harness(profile,{OMNIROUTE_BASE_URL:root,OMNIROUTE_API_KEY:'different'});
     assert.ok(!changed.configs.some(c=>c.fetchDynamicModels));assert.deepEqual(changed.calls,[]);
     const prompts:string[]=[];
-    await changed.commands.get('omniroute-profile')!.handler('list',{ui:{notify:(message:string)=>prompts.push(message)}} as never);
-    assert.match(prompts[0],/\/omniroute-profile add/);
+    await changed.commands.get('omniroute')!.handler('setup profile list',{ui:{notify:(message:string)=>prompts.push(message)}} as never);
+    assert.match(prompts[0],/\/omniroute setup profile add/);
     assert.deepEqual(changed.calls,[]);
   }
 });
@@ -120,7 +120,7 @@ test(`a launcher ${token.startsWith('olx_')?'token':'no-auth sentinel'} cannot b
     assert.equal(h.configs.length,0);
     assert.equal(h.calls.length,0);
     const messages:string[]=[];
-    await h.commands.get('omniroute-doctor')!.handler('',{ui:{notify:(text:string)=>messages.push(text)}} as never);
+    await h.commands.get('omniroute')!.handler('doctor',{ui:{notify:(text:string)=>messages.push(text)}} as never);
     assert.match(messages.join(' '),/launch/i);
     assert.ok(!messages.join(' ').includes(token));
     assert.equal(await readGateway(profile.agentDir),undefined);
@@ -135,13 +135,13 @@ test('commands visible before first login become usable without rebuilding the o
   const h=await harness(await home(t));
   const notices:string[]=[];
   const ctx={ui:{notify:(message:string)=>notices.push(message)}} as never;
-  const before=h.commands.get('omniroute-controls')!;
-  await before.handler('',ctx);assert.match(notices.pop()!,/login omniroute/);
+  const before=h.commands.get('omniroute')!;
+  await before.handler('setup controls',ctx);assert.match(notices.pop()!,/login omniroute/);
   assert.equal(h.calls.length,0);
   await h.login([gateway,'yes',fixtureKey]);
-  await before.handler('',ctx);
+  await before.handler('setup controls',ctx);
   assert.equal(JSON.parse(notices.pop()!).inspectRequests,true);
-  assert.ok(before.getArgumentCompletions!('compression')?.some(option=>option.value==='compression off'));
+  assert.ok(before.getArgumentCompletions!('setup controls compression')?.some(option=>option.value==='setup controls compression off'));
 });
 
 test('login declines insecure and redirected credentials, aborts and unmasked prompts before contacting a gateway',async t=>{

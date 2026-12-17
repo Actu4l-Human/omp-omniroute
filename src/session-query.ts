@@ -3,8 +3,8 @@ import {fetchSessionDetail,fetchSessions,sessionName} from './sessions.ts';
 import type {SpendTotals} from './spend.ts';
 import {sessionTag} from './telemetry.ts';
 
-const SESSION_USAGE='Usage: /omniroute-sessions [id | current] [--limit 1..100] [--offset n] [--sort lastSeen|firstSeen|requests|tokens|cost] [--order asc|desc] [--project name] [--client name] [--from ISO] [--to ISO]';
-const SPEND_USAGE='Usage: /omniroute-spend session | project [name]';
+const SESSION_USAGE='Usage: /omniroute usage sessions [id | current] [--limit 1..100] [--offset n] [--sort lastSeen|firstSeen|requests|tokens|cost] [--order asc|desc] [--project name] [--client name] [--from ISO] [--to ISO]';
+const SPEND_USAGE='Usage: /omniroute usage spend session | project [name]';
 const MAX_PAGES=10;
 const unsafe=/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
 
@@ -79,7 +79,7 @@ export async function scopedSpend(config:Config,key:string,args:string,sessionId
       const current=await fetchSessions(config,key,fetchImpl,undefined,query.toString(),budget,envKey,'filter');
       projectName=current.sessions[0]?.projectName;
       if(!projectName||current.incomplete||current.sessions.length!==1||current.total!==1||(current.offset??0)!==0)
-        throw new Error('Cannot resolve a unique project for the current session. Use /omniroute-spend project <name>.');
+        throw new Error('Cannot resolve a unique project for the current session. Use /omniroute usage spend project <name>.');
     }
     const query=new URLSearchParams({limit:'100',sort:'firstSeen',order:'asc'});
     if(projectName)query.set('project',projectName);

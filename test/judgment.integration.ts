@@ -177,7 +177,7 @@ async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=r
     periodic:async()=>{assert.ok(interval);await interval();},
     command:async(name:string)=>{
       notices.length=0;
-      await commands.get(name)!('',ctx);
+      await commands.get('omniroute')!(name,ctx);
     },
     shutdown:async()=>{await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);},
   };
@@ -452,7 +452,7 @@ test('startup and manual refresh reapply exclusions to both freshly cached judge
   expect(registry.find(systemone,jev)?.kind).toBe('judge');
   expect(registry.find(decisions,luna)?.kind).toBe('judge');
 
-  for(const refresh of [host.start,()=>host.command('omniroute-refresh')]){
+  for(const refresh of [host.start,()=>host.command('status refresh')]){
     discoveryKeys.clear();
     await refresh();
     expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
@@ -465,7 +465,7 @@ test('startup and manual refresh reapply exclusions to both freshly cached judge
 },10000);
 
 const liveRefreshes={
-  manual:()=>host.command('omniroute-refresh'),
+  manual:()=>host.command('status refresh'),
   periodic:()=>host.periodic(),
   'host-initiated':()=>registry.refreshRuntimeProviders('online'),
 };
@@ -478,7 +478,7 @@ async function expectJudgeDiscovery(refresh:()=>Promise<void>,disabled:string[],
   expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
   expect(host.notices.filter(({type})=>type==='warning' || type==='error')).toEqual([]);
   // A timer can record a failed probe without notifying until the next status command.
-  await host.command('omniroute-status');
+  await host.command('status');
   expect(host.notices.at(-1)?.type).toBe('info');
   expect(host.notices.at(-1)?.message).not.toMatch(/judgment refresh failed/i);
 }
@@ -504,7 +504,7 @@ test('[S-12] unreadable attached settings prevent authenticated discovery withou
     for(const refresh of Object.values(liveRefreshes)){
       const before=httpRequests;
       await refresh();
-      await host.command('omniroute-status');
+      await host.command('status');
       expect(httpRequests).toBe(before);
       expect(registry.find('omniroute',luna)?.kind).toBe('chat');
       expect(registry.find(systemone,jev)?.kind).toBe('judge');
@@ -516,7 +516,7 @@ test('[S-12] unreadable attached settings prevent authenticated discovery withou
     }
   } finally {registry.mirrorInputs=inputs;}
   discoveryKeys.clear();chatDiscoveryKeys.clear();
-  await host.command('omniroute-refresh');
+  await host.command('status refresh');
   expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
   expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
   expect(host.notices.at(-1)?.type).toBe('info');
@@ -550,7 +550,7 @@ for(const [provider,original,row] of [
       expect(registry.getProviderModels(provider).map(model=>model.id)).toEqual([original]);
       expect(registry.getProviderDiscoveryState(provider)?.error).not.toContain('private settings detail');
     }
-    await host.command('omniroute-refresh');
+    await host.command('status refresh');
     expect(host.notices.at(-1)?.type).toBe('info');
   },10000);
 }
@@ -643,7 +643,7 @@ test('[PR19] disabling chat during lifecycle credential resolution skips HTTP wi
     if(config==='fixture-chat'){entered.resolve();await release.promise;}
     return config;
   });
-  const refresh=host.command('omniroute-refresh');
+  const refresh=host.command('status refresh');
   try {
     await Promise.race([entered.promise,refresh.then(()=>{throw new Error('Expected pending primary credential resolution');})]);
     cfgDisabledProviders.set(runtimeSettings,[systemone,decisions,'omniroute']);
@@ -657,12 +657,12 @@ test('[PR19] disabling chat during lifecycle credential resolution skips HTTP wi
   };
   expect(httpRequests).toBe(before);
   expectNoFailure();
-  await host.command('omniroute-status');
+  await host.command('status');
   expectNoFailure();
   expect(httpRequests).toBe(before);
 
   cfgDisabledProviders.set(runtimeSettings,[systemone,decisions]);
-  await host.command('omniroute-refresh');
+  await host.command('status refresh');
   expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
   expect(registry.getProviderDiscoveryState('omniroute')).toMatchObject({status:'ok',stale:false,source:'provider',models:[luna]});
   expectNoFailure();
@@ -675,7 +675,7 @@ test('a failed Decisions refresh warns separately while System One updates and c
   expect(host.notices.some(({message,type})=>type==='warning' && /decisions/i.test(message))).toBe(true);
   expect(registry.getProviderModels(systemone)).toEqual([]);
   expect(registry.find(decisions,luna)?.kind).toBe('judge');
-  for(const command of ['omniroute-refresh','omniroute-status']){
+  for(const command of ['status refresh','status']){
     await host.command(command);
     const summary=host.notices.map(({message})=>message).join('\n');
     expect(summary).toMatch(/Catalog freshness: unconfirmed/i);
@@ -685,7 +685,7 @@ test('a failed Decisions refresh warns separately while System One updates and c
     expect(registry.find(decisions,luna)?.kind).toBe('judge');
   }
   failedKey=undefined;status='complete';
-  await host.command('omniroute-refresh');
+  await host.command('status refresh');
   expect(host.notices.at(-1)?.type).toBe('info');
   expect(registry.find(systemone,jev)?.kind).toBe('judge');
 },10000);

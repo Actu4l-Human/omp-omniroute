@@ -1,13 +1,13 @@
 import {isAbsolute,normalize} from 'node:path';
 import type {Model} from '@oh-my-pi/pi-ai';
 import {PROVIDER,type ModelMetadata} from './catalog.ts';
+import {preservesWireId} from './model-diagnostics.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {describeRoles,displayModelId,roleModelEligible,roleSettings,type RoleDiagnostics,type RoleSettings} from './role-diagnostics.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
 const defaultEffort='Use model default';
 const reviewEdit='Review edit…';
-const pageSize=35;
 const tabs=['Validate','Compare'] as const;
 const concreteEfforts=['minimal','low','medium','high','xhigh','max'] as const;
 type Assignment=RoleDiagnostics['assignments'][number];
@@ -21,19 +21,23 @@ interface Edit {
  apply:(selector:string)=>void;
 }
 
+export function roleDetails(row:Assignment):string[]{
+ return [...row.selectors.map(item=>`${item.provider}/${item.id}${item.effort?` · effort ${item.effort}`:''}${item.speed?` · speed ${item.speed}`:''}`+
+   `${item.issues.length?` · ${item.issues.join(', ')}`:''}${item.rejections?.length?` · ${item.rejections.join(', ')}`:''}`+
+   `${item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:''}`),
+   ...(row.presetSelectors??[]).map(item=>`Shadowed preset selector: ${item.provider}/${item.id}`+
+    (item.issues.length?` · ${item.issues.join(', ')}`:'')+
+    (item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:'')),
+   ...(row.omittedSelectors?[`${row.omittedSelectors} more selectors omitted`]:[])];
+}
+
 function roleValidation(op:Operation,diagnostics:RoleDiagnostics):OperationReport {
  const rows=diagnostics.assignments.map(row=>({cells:[row.role,row.source??'unknown',row.presetOverride??'—',
   row.resolved?`${row.resolved.provider}/${row.resolved.id}`:row.resolution==='other-provider'?'another provider':row.resolution??'—',
   [...row.selectors.map(item=>`${item.id}${item.issues.length?`: ${item.issues.join(', ')}`:''}`+
    (item.suggestedId?` · suggest ${item.provider}/${item.suggestedId}`:'')),
    ...(row.hasOtherSelectors?['other selectors not shown']:[])].join('; ')||'—'],
-  details:[...row.selectors.map(item=>`${item.provider}/${item.id}${item.effort?` · effort ${item.effort}`:''}${item.speed?` · speed ${item.speed}`:''}`+
-   `${item.issues.length?` · ${item.issues.join(', ')}`:''}${item.rejections?.length?` · ${item.rejections.join(', ')}`:''}`+
-   `${item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:''}`),
-   ...(row.presetSelectors??[]).map(item=>`Shadowed preset selector: ${item.provider}/${item.id}`+
-    (item.issues.length?` · ${item.issues.join(', ')}`:'')+
-    (item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:'')),
-   ...(row.omittedSelectors?[`${row.omittedSelectors} more selectors omitted`]:[])],}));
+  details:roleDetails(row)}));
  const preset=diagnostics.preset;
  const notes=[`OMP settings: ${diagnostics.settings}. omniroute catalog: ${diagnostics.localCatalog}.`,
   'A catalog or registry match does not prove live inference access. No settings were changed.'];
@@ -66,7 +70,7 @@ function alternatives(op:Operation,host:RoleSettings,role:string,targets?:readon
   if(targets && !targets.some(target=>target.provider===model.provider && target.id===model.id))continue;
   const selector=`${model.provider}/${model.id}`,entry=mapped.get(selector);
   if(!entry || entry.details.kind!==(model.kind??'chat') || !displayModelId(model.id,[]) || op.hasSecret(selector) ||
-   model.baseUrl.replace(/\/$/,'')!==op.config.baseUrl || model.requestModelId && model.requestModelId!==model.id ||
+   model.baseUrl.replace(/\/$/,'')!==op.config.baseUrl || !preservesWireId(model) ||
    !/^[^\s,?*\[\]{}]+$/.test(model.id))continue;
   const {details,efforts:gatewayEfforts}=entry;
   // A current model may be ineligible; include it in the comparison, never in the alternatives picker.
@@ -79,23 +83,9 @@ function alternatives(op:Operation,host:RoleSettings,role:string,targets?:readon
 }
 
 async function pickCandidate(op:Operation,choices:readonly Candidate[]):Promise<Candidate|undefined> {
- let offset=0,query='';
- while(op.current()){
-  const matches=query?choices.filter(({model})=>`${model.provider}/${model.id}`.toLowerCase().includes(query)):choices;
-  const page=matches.slice(offset,offset+pageSize);
-  const labels=page.map(({model},index)=>`${offset+index+1}. ${op.safe(`${model.provider}/${model.id}`,496)}`);
-  const answer=await op.choose(`Eligible omniroute alternatives · ${matches.length} found`,[...labels,
-   ...(offset+pageSize<matches.length?['Next page']:[]),...(offset?['Previous page']:[]),'Filter by model ID…']);
-  if(!answer || !op.current())return;
-  if(answer==='Next page'){offset+=pageSize;continue;}
-  if(answer==='Previous page'){offset-=pageSize;continue;}
-  if(answer==='Filter by model ID…'){
-   const input=await op.input('Filter eligible model IDs (empty resets)');
-   if(input!==undefined && input.length<=512 && !op.hasSecret(input)){query=input.trim().toLowerCase();offset=0;}
-   continue;
-  }
-  return page[labels.indexOf(answer)];
- }
+ const labels=choices.map(({model})=>`${model.provider}/${model.id}`);
+ const answer=await op.choose(`Eligible omniroute alternatives · ${choices.length}`,labels);
+ if(answer && op.current())return choices[labels.indexOf(answer)];
 }
 
 function comparison(row:Assignment,baseline:Target|undefined,before:Candidate|undefined,after:Candidate):OperationReport {
@@ -165,6 +155,7 @@ function exactSelector(op:Operation,host:RoleSettings,role:string,candidate:Cand
  const accepts=host.modules?.[2]?.getRoleInfo?.(role,host.settings).accepts;
  const resolved=host.modules?.[1]?.resolveModelRoleValue?.(selector,accepts?models.filter(accepts):models,{settings:host.settings});
  if(resolved?.model?.provider!==model.provider || resolved.model.id!==model.id || resolved.warning ||
+  resolved.model.baseUrl!==model.baseUrl || !preservesWireId(resolved.model) ||
   (effort?!resolved.explicitThinkingLevel||resolved.thinkingLevel!==effort:resolved.explicitThinkingLevel))return;
  return selector;
 }
@@ -199,7 +190,7 @@ async function review(op:Operation,host:RoleSettings,row:Assignment,candidate:Ca
 async function runRoles(op:Operation,args:string):Promise<void> {
  const action=args.trim().toLowerCase();
  if(action && action!=='validate' && action!=='compare'){
-  op.notify('Usage: /omniroute-roles [validate|compare]','warning');return;
+  op.notify('Usage: /omniroute route roles [validate|compare]','warning');return;
  }
  const interactive=op.ctx.hasUI && op.ctx.mode==='tui';
  const tab=action || (interactive?await op.choose('omniroute roles',tabs):'Validate')?.toLowerCase();
@@ -228,6 +219,6 @@ async function runRoles(op:Operation,args:string):Promise<void> {
 }
 
 export const roleCommands:OperationCommand[]=[{
- name:'omniroute-roles',description:'Validate OMP roles and presets, or compare exact omniroute alternatives',
+ name:'route roles',description:'Validate OMP roles and presets, or compare exact omniroute alternatives',
  run:runRoles,complete:prefix=>['validate','compare'].filter(value=>value.startsWith(prefix)),
 }];

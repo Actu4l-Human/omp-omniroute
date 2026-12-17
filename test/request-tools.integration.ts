@@ -8,6 +8,7 @@ import {signal,type Signal,type UiNode} from '@oh-my-pi/pi-tui';
 import {readConfig} from '../src/catalog.ts';
 import {RequestHistory,type RequestInspection} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
+import type {Activity} from '../src/activity.ts';
 import {openRequestInspector,registerUsageWidget,updateUsageWidget} from '../src/request-tools.ts';
 import {createRequestObserver} from '../src/telemetry.ts';
 import type {UsageInsights} from '../src/usage-insights.ts';
@@ -101,6 +102,20 @@ test('local inspector scopes history, distinguishes evidence, and never serializ
   });
 });
 
+test('the inspector identifies header-only counters as hints without presenting a price as final',async()=>{
+  const active=new RequestHistory().bind('fixture','main');
+  const observer=createRequestObserver('example/chat','unknown',0);
+  observer.response({status:200,headers:{'x-omniroute-tokens-in':'89','x-omniroute-tokens-out':'13','x-omniroute-response-cost':'0.001'}});
+  active.record(observer.finish({stopReason:'stop'},10));
+  await display(active,(term,screen)=>{
+    term.press('enter');
+    expect(screen()).toMatch(/Gateway input hint\s+89/i);
+    expect(screen()).toMatch(/Gateway output hint\s+13/i);
+    expect(screen()).toMatch(/Final cost\s+Unknown/i);
+    expect(screen()).not.toMatch(/Gateway-reported USD/);
+  });
+});
+
 test('cache entry opens current-session evidence and keyboard navigation reaches route and reasoning receipts',async()=>{
   const registry=new RequestHistory();
   const active=registry.bind('fixture','main');
@@ -130,6 +145,30 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
   },'cache');
 });
 
+test('terminal route and reasoning panels show final gateway field evidence, scoped to the selected requests',async()=>{
+  const registry=new RequestHistory();
+  const current=registry.bind('fixture-session','main');
+  const observer=createRequestObserver('fixture-combo',undefined,0,['seed']);
+  observer.payload({service_tier:'priority',reasoning:{effort:'high'}});
+  observer.response({status:200,headers:{'X-OmniRoute-Dropped-Fields':'messages.*.name, private.field, reasoning_effort, seed, service_tier'}});
+  current.record(observer.finish({stopReason:'stop'},10));
+  registry.bind('fixture-other','sub').record(observed('other-model',true));
+  await display(current,(term,screen)=>{
+    term.press('right');term.press('r');
+    expect(screen()).toMatch(/Gateway dropped fields[\s\S]*upstream names[\s\S]*messages\.\*\.name[\s\S]*reasoning_effort[\s\S]*service_tier/i);
+    expect(screen()).toMatch(/2 names withheld/i);
+    expect(screen()).not.toMatch(/private\.field|\bseed\b/);
+    term.press('g');
+    expect(screen()).toMatch(/Requested tier\s+priority[\s\S]*Reported tier\s+Not reported/i);
+    expect(screen()).toMatch(/Gateway dropped options[\s\S]*reasoning_effort[\s\S]*service_tier/);
+    expect(screen()).not.toContain('messages.*.name');
+    term.press('s');
+    expect(screen()).toMatch(/Dropped fields\s+5 fields · 1 response/);
+    term.press('right');term.press('s');
+    expect(screen()).not.toMatch(/Dropped fields|0 fields/i);
+  });
+});
+
 test('headless and unsupported custom UI retain text fallback',async()=>{
   const inspection=new RequestHistory().bind('fixture','main');
   expect(await openRequestInspector({hasUI:false} as ExtensionContext,inspection)).toBe(false);
@@ -155,7 +194,8 @@ test('native composer modes scale to narrow terminals and never include request-
   }
 });
 
-function widget(options:{enabled?:boolean;alerts?:boolean}={}){
+type Prompt={title:string;labels:string[];dialog?:{signal?:AbortSignal;initialIndex?:number};resolve:(label?:string)=>void};
+function widget(options:{enabled?:boolean;alerts?:boolean;activity?:Activity}={}){
   const session='private-session',mainConfig=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',
     OMNIROUTE_STATUS_WIDGET:String(!!options.enabled),OMNIROUTE_QUOTA_ALERTS:String(!!options.alerts)});
   const history=new RequestHistory();
@@ -163,8 +203,9 @@ function widget(options:{enabled?:boolean;alerts?:boolean}={}){
   let effective='fixture-effective-key',wire:string|undefined='wire-session',generation=1,apiReads=0;
   let nowUntil=Date.now()+60_000;
   let resolveKey:((value:string)=>void)|undefined;
-  let hold=false;
-  const input={mode:'tui',hasUI:true,agent:{kind:'main'},models:{current:()=>model},
+  let hold=false,idle=true;
+  const prompts:Prompt[]=[];
+  const input={mode:'tui',hasUI:true,agent:{kind:'main'},models:{current:()=>model},isIdle:()=>idle,
     sessionManager:{getSessionId:()=>session},modelRegistry:{authStorage:{credentials:{get generation(){return generation;}}},
       getApiKeyForProvider:async(_provider:string,id:string)=>{
         expect(id).toBe(wire);apiReads++;
@@ -176,7 +217,12 @@ function widget(options:{enabled?:boolean;alerts?:boolean}={}){
     ui:{setWidget:(_id:string,content:readonly string[]|undefined,options?:{placement:string})=>{
       if(content)expect(options?.placement).toBe('aboveEditor');
       visible=content?.join('\n')??'';
-    },notify:(message:string,type:string)=>notices.push({type,message})},
+    },notify:(message:string,type:string)=>notices.push({type,message}),
+    select:(title:string,items:{label:string}[],dialog?:Prompt['dialog'])=>{
+      const {promise,resolve}=Promise.withResolvers<string|undefined>();
+      prompts.push({title,labels:items.map(item=>item.label),dialog,resolve});
+      return promise;
+    }},
     setInterval:(tick:()=>void)=>{ticks.add(tick);return tick;},clearTimer:(tick:()=>void)=>{ticks.delete(tick);}};
   const ctx=input as unknown as ExtensionContext;
   const state={config:mainConfig,lastSuccess:1,lastGood:true};
@@ -191,11 +237,12 @@ function widget(options:{enabled?:boolean;alerts?:boolean}={}){
   let command:Parameters<ExtensionAPI['registerCommand']>[1]['handler'];
   let changeView:(event:{agentId?:string},ctx:ExtensionContext)=>void;
   registerUsageWidget({
-    registerCommand:(_name:string,options:Parameters<ExtensionAPI['registerCommand']>[1])=>{command=options.handler;},
-    on:(_event:string,handler:typeof changeView)=>{changeView=handler;},
-  } as unknown as ExtensionAPI,provider,insights);
+    add:(_name,options)=>{command=options.handler;},
+    pi:{on:(_event:string,handler:typeof changeView)=>{changeView=handler;}} as unknown as ExtensionAPI,
+  },provider,insights,options.activity);
   function observe(key:string,summary:string,warning?:string){quota=summary;for(const observer of observers)observer(key,summary,warning);}
-  return {ctx,provider,state,notices,ticks,observe,get visible(){return visible;},get inspection(){return inspection;},get apiReads(){return apiReads;},
+  return {ctx,provider,state,notices,ticks,observe,prompts,get visible(){return visible;},get inspection(){return inspection;},get apiReads(){return apiReads;},
+    busy:(value:boolean)=>{idle=!value;},
     select:(p:string,id:string,baseUrl=mainConfig.baseUrl)=>{model={provider:p,id,baseUrl};},
     showAgent:(agentId?:string)=>changeView({agentId},ctx),
     expire:()=>{nowUntil=Date.now()-1;},
@@ -298,5 +345,70 @@ test('quota alerts work with the widget off and drop mismatched and retired obse
   h.showAgent();h.deactivate();h.observe('fixture-effective-key','','Exceeded Gemini daily');await setImmediate();
   expect(h.notices).toHaveLength(2);
   expect(h.visible).toBe('');expect(h.ticks.size).toBe(0);
+  updateUsageWidget(h.provider,h.ctx,'shutdown');
+});
+
+function recovered(){
+  const saves:[string,string|undefined][]=[];
+  const activity={overview:()=>({}),saveLayout:(key:string,layout:string)=>{saves.push([key,layout]);}} as unknown as Activity;
+  return {activity,saves};
+}
+
+test('bare widget action chooses one layout with OMP select and persists only an intentional change',async()=>{
+  const {activity,saves}=recovered();
+  const h=widget({activity});
+  h.state.config.sessionRecovery=true;
+  h.inspection.record(observed('requested-model'));
+  updateUsageWidget(h.provider,h.ctx,'reset');
+  let pending=h.command('');
+  const [first]=h.prompts;
+  expect(first.labels).toEqual(['Off · current','Compact','Standard','Expanded']);
+  expect(first.dialog?.initialIndex).toBe(0);
+  expect(first.dialog?.signal).toBe(h.inspection.diagnosticSignal);
+  first.resolve(undefined);await pending;
+  pending=h.command('');h.prompts[1].resolve('Unlisted');await pending;
+  pending=h.command('');h.prompts[2].resolve('Off · current');await pending;
+  // Showing, cancelling, malformed and identical choices change nothing and never resolve a key.
+  expect(h.visible).toBe('');expect(h.notices).toEqual([]);expect(h.apiReads).toBe(0);expect(saves).toEqual([]);
+  pending=h.command('');h.prompts[3].resolve('Compact');await pending;
+  expect(h.visible).toContain('omniroute');expect(h.visible.split('\n')).toHaveLength(1);
+  expect(saves).toEqual([['fixture-effective-key','compact']]);
+  expect(h.notices).toEqual([{type:'info',message:expect.stringContaining('widget on')}]);
+  pending=h.command('');
+  expect(h.prompts[4].labels).toEqual(['Off','Compact · current','Standard','Expanded']);
+  expect(h.prompts[4].dialog?.initialIndex).toBe(1);
+  h.prompts[4].resolve('Expanded');await pending;
+  expect(h.visible).toContain('Cache read · 19 tokens');
+  expect(saves.at(-1)).toEqual(['fixture-effective-key','expanded']);
+  // Busy: no chooser, the existing status fallback only.
+  h.busy(true);await h.command('');
+  expect(h.prompts).toHaveLength(5);expect(saves).toHaveLength(2);
+  expect(h.notices.at(-1)?.message).toContain('widget on');
+  h.busy(false);
+  await h.command('off');expect(h.visible).toBe('');expect(saves.at(-1)).toEqual(['fixture-effective-key','off']);
+  updateUsageWidget(h.provider,h.ctx,'shutdown');
+});
+
+test('delayed widget choices are dropped after focus, concurrent, navigation or session changes',async()=>{
+  const {activity,saves}=recovered();
+  const h=widget({activity});
+  h.state.config.sessionRecovery=true;
+  updateUsageWidget(h.provider,h.ctx,'reset');
+  let pending=h.command('');h.showAgent('child');h.prompts[0].resolve('Compact');await pending;
+  await h.command('');expect(h.prompts).toHaveLength(1);
+  h.showAgent();expect(h.visible).toBe('');expect(saves).toEqual([]);
+  pending=h.command('');await h.command('');expect(h.prompts).toHaveLength(2);
+  await h.command('standard');h.prompts[1].resolve('Expanded');await pending;
+  expect(saves).toEqual([['fixture-effective-key','standard']]);
+  pending=h.command('');activity.onLayout!('compact',h.ctx);h.prompts[2].resolve('Expanded');await pending;
+  expect(h.visible.split('\n')).toHaveLength(1);expect(saves).toHaveLength(1);
+  const notices=h.notices.length;
+  pending=h.command('');h.switchSession();h.prompts[3].resolve('Off');await pending;
+  expect(h.visible).toContain('omniroute');expect(h.notices).toHaveLength(notices);
+  // A persistence read that outlives its session neither saves nor notifies the next one.
+  h.block();pending=h.command('expanded');
+  expect(h.notices).toHaveLength(notices+1);
+  h.switchSession();h.resolve('fixture-effective-key');await pending;
+  expect(h.notices).toHaveLength(notices+1);expect(saves).toHaveLength(1);
   updateUsageWidget(h.provider,h.ctx,'shutdown');
 });

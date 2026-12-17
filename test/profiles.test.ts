@@ -13,11 +13,11 @@ test('profile creation needs consent and creates a new native launch scope witho
   const profilesDir=join(root,'profiles'),agentDir=join(root,'agent');
   const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
   const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand(id,options){commands.set(id,options);}};
-  registerProfileCommands(pi,{agentDir,profilesDir,name:'default',broker:false});
+  registerProfileCommands({pi:pi as ExtensionAPI,add:pi.registerCommand},{agentDir,profilesDir,name:'default',broker:false});
   let consent=false,prompts=0;
   const output:string[]=[];
   const ctx={hasUI:true,ui:{notify:(msg:string)=>output.push(msg),input:async()=>{prompts++;return 'https://work.invalid/team';},confirm:async()=>consent}};
-  const run=async(args:string,id='omniroute-profile')=>{
+  const run=async(args:string,id='setup profile')=>{
     const handler=commands.get(id)!.handler;
     await handler(args,ctx as unknown as Parameters<typeof handler>[1]);
   };
@@ -38,7 +38,7 @@ test('profile creation needs consent and creates a new native launch scope witho
   await symlink(elsewhere,join(profilesDir,'linked'),process.platform==='win32'?'junction':'dir');
   await run('add linked');assert.deepEqual(await readdir(elsewhere),[]);
   await mkdir(agentDir,{recursive:true});
-  await run('export','omniroute-icon');
+  await run('export','setup icon');
   const iconFile=join(agentDir,'omniroute','omniroute.png');
   const png=await readFile(iconFile);
   assert.equal(png.readUInt32BE(0),0x89504e47);assert.equal(png.readUInt32BE(16),64);assert.equal(png.readUInt32BE(20),64);

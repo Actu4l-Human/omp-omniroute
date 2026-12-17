@@ -7,10 +7,10 @@ import {asRecord} from './gateway.ts';
 
 const type='omniroute.recovery.v1';
 const actions={
-  response:'/omniroute-jobs · use the original response ID to reattach',
-  batch:'/omniroute-batches list · status requires the saved receipt',
-  video:'/omniroute-video poll · use the original Fal job ID',
-  lease:'/omniroute-lease status · previous ownership cannot be restored',
+  response:'/omniroute jobs · use the original response ID to reattach',
+  batch:'/omniroute jobs batches list · status requires the saved receipt',
+  video:'/omniroute media video poll · use the original Fal job ID',
+  lease:'/omniroute route lease status · previous ownership cannot be restored',
   health:'Last model health observation only · open the model browser to recheck',
 };
 export type Reference=keyof typeof actions;
@@ -78,7 +78,7 @@ export function recoveryJournal(pi:ExtensionAPI,provider:Registration,ctx:Extens
   };
 }
 
-export const recoveryCommand:OperationCommand={name:'omniroute-recovery',description:'Review this branch’s last observed spend and opaque operation references without contacting the gateway',async run(op){
+export const recoveryCommand:OperationCommand={name:'requests recovery',noArguments:true,description:'Review this branch’s last observed spend and opaque operation references without contacting the gateway',async run(op){
   const state=op.activity?.totals(op.activityScope);
   if(!state || !op.config.sessionRecovery || op.config.noLog || !op.config.inspectRequests){
     op.notify('Session recovery needs OMNIROUTE_SESSION_RECOVERY=true, inspection on, no-log off, and a main session.','warning');return;

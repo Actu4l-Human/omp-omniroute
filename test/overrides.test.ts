@@ -32,6 +32,11 @@ test('rejects invalid fields, identifiers, nested values and prototype pollution
   for(const contents of ['{"__proto__":{}}','{"x":{"capabilities":{"constructor":true}}}','{"x":{"pricing":{"__proto__":0}}}'])
     await withFile(contents,async path=>{await assert.rejects(loadOverrides(path),/override/i);});
 });
+test('invisible selectors and display overrides cannot disguise a model',async()=>{
+  for(const row of [{'  ':{}},{'a\u2066b':{}},{x:{name:'name\u202Eid'}},{x:{name:'line\u2028separator'}}]){
+    await withFile(JSON.stringify(row),async path=>assert.rejects(loadOverrides(path),/override/i));
+  }
+});
 test('accepts none effort tiers and a bounded image budget',async()=>{
   await withFile('{"x":{"capabilities":{"effort_tiers":["none","low"]},"image_count_budget":90}}',async path=>{
     assert.deepEqual(await loadOverrides(path),{x:{capabilities:{effort_tiers:['none','low']},image_count_budget:90}});

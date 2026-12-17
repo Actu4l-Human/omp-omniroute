@@ -6,7 +6,7 @@ import {readConfig} from '../src/catalog.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
 import type {UsageInsights} from '../src/usage-insights.ts';
-import {credentialDigest} from '../src/operations.ts';
+import {credentialDigest} from '../src/redaction.ts';
 
 const endpoint='https://example.invalid/prefix/v1',key='fixture-memory-owner',id='private-session-01';
 const tag=credentialDigest(key,endpoint,'jobs:id:resp_private123');

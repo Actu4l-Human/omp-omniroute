@@ -277,7 +277,7 @@ async function withSession(initial:SessionHeader,run:(session:BoundSession)=>Pro
         },
         async command(name){
           notice='';
-          await commands.get(name)!('',ctx);
+          await commands.get('omniroute')!(name,ctx);
           return notice;
         },
       });
@@ -578,7 +578,7 @@ for(const [name,promptCacheKey,expected] of [
       expect(headers.get('x-session-id')).toBe(expectedTag(tanId));
       expect(body.prompt_cache_key).toBe(expected);
       expect(wire).not.toContain(rotatedOwner);
-      const last=await command('omniroute-last'),history=await command('omniroute-requests');
+      const last=await command('requests latest'),history=await command('requests');
       for(const output of [last,history])expect(output).not.toContain(rotatedOwner);
       const record=JSON.parse(last);
       expect(record).toMatchObject({outcome:'stop',sessionTag:expectedTag(tanId),
@@ -751,9 +751,9 @@ test('inspection redacts padded effective and environment keys in headers and SS
       response.headers.set('x-omniroute-decision','d'.repeat(285)+effective);
       return response;
     });
-    const last=await command('omniroute-last');
+    const last=await command('requests latest');
     await branch(branchHeader);
-    const history=await command('omniroute-requests');
+    const history=await command('requests');
     for(const output of [last,history]){
       // Catch split control-normalized echoes and a token straddling the inspection length limit.
       for(const key of [effective,configured])expect(output).not.toContain(key.slice(0,12));

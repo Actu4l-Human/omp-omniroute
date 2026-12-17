@@ -17,7 +17,11 @@ export interface SpendReport {
   byModel:(SpendTotals&{model:string;provider?:string;successRatePct?:number;avgLatencyMs?:number;lastUsed?:string})[];
   daily?:({date:string}&SpendTotals)[];
   dailyByModel?:({date:string;model:string}&SpendTotals)[];
+  // Breakdown omissions are independent of the summary and gateway retention.
+  byProviderTruncated?:true;
   byModelTruncated:boolean;
+  dailyTruncated?:true;
+  dailyByModelTruncated?:true;
   modelShares?:{metric:'costUsd'|'totalTokens';shares:{modelId:string;usedPercentage:number}[]}[];
   notes:string[];
 }
@@ -71,18 +75,25 @@ export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (stri
     return day && !containsCredential(day,secrets) && (!fromDay||day>=fromDay) && (!toDay||day<=toDay)?day:undefined;
   };
   const byProvider:SpendReport['byProvider']=[];
-  for(const candidate of Array.isArray(root.byProvider)?root.byProvider:[]) {
-    const r=asRecord(candidate);const provider=str(r?.provider);if(!r || !provider)continue;
+  const providerRows=Array.isArray(root.byProvider)?root.byProvider:[];
+  for(const candidate of providerRows) {
     if(byProvider.length>=MAX_PROVIDERS)break;
+    const r=asRecord(candidate);const provider=str(r?.provider);if(!r || !provider)continue;
     byProvider.push({provider,...totals(r),successRatePct:percent(r.successRatePct),avgLatencyMs:num(r.avgLatencyMs)});
   }
-  const models:SpendReport['byModel']=[],modelLabels=new Map<string,string>();
+  const models:SpendReport['byModel']=[],modelLabels=new Map<string,string>(),usedModelLabels=new Set<string>();
+  // The dashboard filters daily rows by their display label, so two raw names
+  // that sanitize to the same label cannot share a daily series.
+  const rememberModel=(raw:string,label:string)=>{
+    if(usedModelLabels.has(label))return false;
+    modelLabels.set(raw,label);usedModelLabels.add(label);return true;
+  };
   const rows=Array.isArray(root.byModel)?root.byModel:[];
   for(const candidate of rows) {
     if(models.length>=MAX_MODELS)break;
     const r=asRecord(candidate);if(!r || typeof r.model!=='string')continue;
     const model=str(r.model);if(!model)continue;
-    modelLabels.set(r.model,model);
+    rememberModel(r.model,model);
     models.push({model,provider:str(r.provider),...totals(r),successRatePct:percent(r.successRatePct),avgLatencyMs:num(r.avgLatencyMs),lastUsed:time(r.lastUsed)});
   }
   const daily:SpendReport['daily']=Array.isArray(root.daily)?[]:undefined;
@@ -107,8 +118,7 @@ export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (stri
       if(!model){
         if(modelLabels.size>=MAX_MODELS)continue;
         model=str(r.model);
-        if(!model)continue;
-        modelLabels.set(r.model,model);
+        if(!model || !rememberModel(r.model,model))continue;
       }
       let days=daysByModel.get(r.model);
       if(!days){days=new Set();daysByModel.set(r.model,days);}
@@ -128,13 +138,17 @@ export function mapSpend(payload:unknown,range:SpendRange,secrets:readonly (stri
       successRatePct:percent(summary.successRatePct),uniqueModels:num(summary.uniqueModels),avgLatencyMs:num(summary.avgLatencyMs),
       firstRequest:time(summary.firstRequest),lastRequest:time(summary.lastRequest)},
     byProvider,byModel:models,byModelTruncated:root.byModelTruncated===true || models.length<rows.length,
-    ...(daily?{daily}:{}),...(dailyByModel?{dailyByModel}:{}),notes,
+    ...(byProvider.length<providerRows.length?{byProviderTruncated:true as const}:{}),
+    ...(daily?{daily,...(Array.isArray(root.daily) && daily.length<root.daily.length?{dailyTruncated:true as const}:{})}:{}),
+    ...(dailyByModel?{dailyByModel,...(Array.isArray(root.dailyByModel) && dailyByModel.length<root.dailyByModel.length?{dailyByModelTruncated:true as const}:{})}:{}),notes,
   };
 }
 function modelShares(report:SpendReport){
   const {summary,byModel,coverage}=report;
   if(!byModel.length || report.byModelTruncated || coverage?.truncatedByRetention!==false ||
     !coverage.from || !coverage.to || Date.parse(coverage.to)-Date.parse(coverage.from)!==parseInt(report.range,10)*86400000)return;
+  if(summary.requests!==undefined && byModel.every(row=>row.requests!==undefined) &&
+    byModel.reduce((n,row)=>n+row.requests!,0)!==summary.requests)return;
   const names=byModel.map(row=>`${row.provider} · ${row.model}`);
   if(new Set(names).size!==names.length || byModel.some(row=>!row.provider || !/^[\w.-]+$/.test(row.provider) ||
     !/^[\w.:+/-]+$/.test(row.model) || /\b(?:sk-|oma_live_|olx_)/i.test(`${row.provider}/${row.model}`)))return;
@@ -160,8 +174,7 @@ export async function fetchSpend(config:Config,key:string|undefined,range:SpendR
         const shares=modelShares(report);
         if(shares)report.modelShares=shares;
       }
-      if(Array.isArray(raw.daily) && raw.daily.length!==report.daily?.length)return report;
-      recordSpend(report,config.baseUrl,key);
+      if(!report.dailyTruncated)recordSpend(report,config.baseUrl,key);
     }
     return report;
   }

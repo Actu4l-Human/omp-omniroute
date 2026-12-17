@@ -21,9 +21,11 @@ function reply(text:string,metadata:Record<string,string>={},provider?:string,re
 
 for(const inspectRequests of [false,true]){
   test(`native chat delivers the verified gateway model with inspection ${inspectRequests?'on':'off'}`,async()=>{
-    const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests})},builtins);
+    const records:RequestRecord[]=[];
+    const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests}),onRequest:r=>records.push(r)},builtins);
     const events=adapter.native!(model,context,{apiKey:'test-key',signal:AbortSignal.timeout(timeoutMs),
-      fetch:async()=>reply('answer',{'x-omniroute-model':'claude-opus-5','x-omniroute-provider':'gateway-provider'},'native-provider'),
+      fetch:async()=>reply('answer',{'x-omniroute-model':'claude-opus-5','x-omniroute-provider':'gateway-provider',
+        'X-OmniRoute-Dropped-Fields':'messages.*.name, private-field, top_k'},'native-provider'),
     });
     let done:AssistantMessage|undefined;
     for await(const event of events)if(event.type==='done')done=event.message;
@@ -32,6 +34,9 @@ for(const inspectRequests of [false,true]){
     expect(result.model).toBe(model.id);
     expect(result.upstreamModel).toBe('claude-opus-5');
     expect(result.upstreamProvider).toBe('native-provider');
+    expect(records).toHaveLength(inspectRequests?1:0);
+    if(inspectRequests)expect(records[0].droppedFields).toEqual({names:['messages.*.name','top_k'],omitted:1});
+    expect(JSON.stringify(records)).not.toContain('private-field');
     expect(result.content).toContainEqual(expect.objectContaining({type:'text',text:'answer'}));
   });
 }
@@ -40,7 +45,8 @@ for (const api of ['openai-responses','anthropic-messages'] as const) {
   test(`${api} delivers gateway attribution without replacing native response identity`,async()=>{
     const target=buildModel({provider:'omniroute',id:'fixture-combo',name:'Fixture',api,baseUrl:model.baseUrl,
       reasoning:false,input:['text'],cost:model.cost,contextWindow:8192,maxTokens:2048});
-    const adapter=createOmniRouteStream({getSettings:()=>controls},builtins);
+    const records:RequestRecord[]=[];
+    const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
     const id=api==='openai-responses'?'resp_fixture':'msg_fixture';
     const responsesMessage={type:'message',id:'msg_output',role:'assistant',status:'completed',content:[{type:'output_text',text:'ok'}]};
     const response={id,model:'body-model'};
@@ -59,9 +65,11 @@ for (const api of ['openai-responses','anthropic-messages'] as const) {
         {type:'message_stop'},
       ].map(event=>`event: ${event.type}\n`+frame(event)).join('');
     const result=await adapter.native!(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
-      fetch:async()=>new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-model':'claude-opus-5','x-omniroute-provider':'cc'}}),
+      fetch:async()=>new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-model':'claude-opus-5','x-omniroute-provider':'cc',
+        'x-omniroute-dropped-fields':'reasoning, verbosity'}}),
     }).result();
     expect(result).toMatchObject({stopReason:'stop',api,provider:'omniroute',model:'fixture-combo',responseId:id,upstreamModel:'claude-opus-5',upstreamProvider:'cc'});
+    expect(records[0].droppedFields).toEqual({names:['reasoning','verbosity'],omitted:0});
     expect(result.content).toContainEqual(expect.objectContaining({type:'text',text:'ok'}));
   });
 }
@@ -93,8 +101,10 @@ test('native signed reasoning identity wins over the gateway model header',async
 });
 
 test('a replay never adds its discarded route to either the final or discarded message',async()=>{
-  const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true,reportedCost:true})},builtins);
-  const replies=[reply('',{'x-omniroute-model':'discarded-model','x-omniroute-provider':'discarded-provider'}),reply('final')];
+  const records:RequestRecord[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true,reportedCost:true}),onRequest:r=>records.push(r)},builtins);
+  const replies=[reply('',{'x-omniroute-model':'discarded-model','x-omniroute-provider':'discarded-provider',
+    'x-omniroute-dropped-fields':'reasoning_effort'}),reply('final')];
   let discarded:AssistantMessage|undefined;
   const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),providerRetryWait:async()=>{},
     onDiscardedAttempt:message=>{discarded=message;},fetch:async()=>replies.shift()!,
@@ -105,6 +115,8 @@ test('a replay never adds its discarded route to either the final or discarded m
   expect(discarded).toBeDefined();
   expect(discarded?.upstreamModel).toBeUndefined();
   expect(discarded?.upstreamProvider).toBeUndefined();
+  expect(records).toHaveLength(1);
+  expect(records[0].droppedFields).toBeUndefined();
 });
 
 test('managed lease wrapper sees authenticated native POSTs even with all observation disabled',async()=>{

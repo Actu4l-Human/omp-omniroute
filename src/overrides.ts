@@ -2,6 +2,7 @@ import { constants, open } from 'node:fs/promises';
 import {isAbsolute} from 'node:path';
 import type {ModelPromptCache,ModelTokenizer} from '@oh-my-pi/pi-ai';
 import {cacheTiers,exactMetadataId,maxCacheSeconds,modelTokenizers} from './model-metadata.ts';
+import {unsafeDisplayText} from './redaction.ts';
 
 export const SPEECH_FORMATS = ['mp3','wav','pcm','opus','aac','flac'] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
@@ -74,11 +75,11 @@ function strings(value:unknown,allowed:readonly string[],minimum=0):void {
 function validate(value:unknown):ModelOverrides {
   const all=record(value);
   for(const [id,candidate] of Object.entries(all)) {
-    if(!id||id.length>512||/[\x00-\x1f\x7f-\x9f]/.test(id)) fail();
+    if(id.length>512 || !id.trim() || unsafeDisplayText.test(id)) fail();
     const row=record(candidate);
     for(const [key,v] of Object.entries(row)) {
       if(!Object.hasOwn(fields,key)) fail();
-      if(key==='name'&&(typeof v!=='string'||!v.trim()||v.length>240||/[\x00-\x1f\x7f-\x9f]/.test(v))) fail();
+      if(key==='name'&&(typeof v!=='string'||!v.trim()||v.length>240||unsafeDisplayText.test(v))) fail();
       if(key==='type') choices(v,['chat','text','completion','embedding','image','audio','rerank']);
       if(key==='subtype') choices(v,['speech','transcription']);
       if(key==='api'&&(typeof v!=='string'||!Object.hasOwn(apis,v))) fail();

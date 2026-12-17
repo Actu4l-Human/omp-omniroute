@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {monitorCommand,registerMonitors,watchFal} from '../src/background.ts';
+import {canWatch,monitorCommand,registerMonitors,watchFal,watchRemote} from '../src/background.ts';
 import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
-import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {AsyncJobSnapshot,AsyncJobSnapshotItem,ExtensionAPI,ExtensionAsyncJobRunContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {Registration} from '../src/registration.ts';
 
 const id='11111111-1111-4111-8111-111111111111';
@@ -52,8 +52,17 @@ test('local stop, forbidden remote status and timeout never cancel or resubmit a
   }
 });
 
-function terminalFixture({mode='silent',approved=true,hasManagedTimers=true}:
-  {mode?:'native'|'silent'|'ask';approved?:boolean;hasManagedTimers?:boolean}={}){
+const nativeId='native-1';
+const nativeRow=(fields:Partial<AsyncJobSnapshotItem>={}):AsyncJobSnapshotItem=>({
+  id:nativeId,type:'extension',status:'running',ownerId:'agent-1',startTime:1,
+  label:'private title',intent:'private intent',caption:'private caption',command:'private command',...fields,
+});
+const jobSnapshot=(running:AsyncJobSnapshotItem[]=[],recent:AsyncJobSnapshotItem[]=[]):AsyncJobSnapshot=>({
+  running,recent,delivery:{queued:0,delivering:false,pendingJobIds:[]},
+});
+
+function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runNative=false,jobId=nativeId,kind='main'}:
+  {mode?:'native'|'silent'|'ask';approved?:boolean;hasManagedTimers?:boolean;runNative?:boolean;jobId?:string;kind?:'main'|'sub'}={}){
   const controller=new AbortController();
   const events=new Map<string,(event:unknown,ctx:ExtensionContext)=>unknown>();
   const notices:string[]=[],reviews:string[]=[],reports:OperationReport[]=[],calls:Parameters<Operation['request']>[]=[],
@@ -63,13 +72,23 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true}:
   const config={backgroundJobs:true,monitorMode:mode,baseUrl:'https://fixture.invalid/v1'};
   const inspection={binding:Symbol(),diagnosticSignal:controller.signal};
   let wire='wire-1',session='session-1',sameSource=true,lookUp=()=> 'credential-1',select=(choices:readonly string[])=>choices[0];
-  let response:()=>unknown=()=>pending,review=async()=>approved;
-  const ctx={mode:'tui',hasUI:true,agent:{kind:'main',id:'agent-1'},cwd:'/workspace',
+  let response:()=>unknown=()=>pending,review=async()=>approved,readSnapshot:ExtensionContext['getAsyncJobSnapshot']=()=>null;
+  const jobController=new AbortController(),requestSignals:AbortSignal[]=[],jobProgress:string[]=[],settled:string[]=[];
+  let stopNative=()=>{jobController.abort();return true;};
+  const ctx={mode:'tui',hasUI:true,agent:{kind,id:'agent-1'},cwd:'/workspace',
     sessionManager:{getSessionId:()=>session,getCwd:()=>'/workspace'},modelRegistry:{authStorage:{credentials}},
     isIdle:()=>true,setTimeout:hasManagedTimers?setTimeout:undefined,clearTimer:hasManagedTimers?clearTimeout:undefined,
     ui:{setStatus:(_key:string,value?:string)=>statuses.push(value),notify:(message:string)=>notices.push(message)},
-    startAsyncJob(label:string){jobLabels.push(label);return 'native-1';},
-    cancelAsyncJob:(value:string)=>{nativeStops.push(value);return true;},
+    getAsyncJobSnapshot:()=>readSnapshot(),
+    startAsyncJob(label:string,run:(job:ExtensionAsyncJobRunContext)=>Promise<string>){
+      jobLabels.push(label);
+      if(runNative)void run({jobId,signal:jobController.signal,isShutdown:()=>false,
+        reportProgress:async(text:string)=>{jobProgress.push(text);}}).then(
+        value=>{settled.push(value);},(error:Error)=>{settled.push(error.message);},
+      );
+      return jobId;
+    },
+    cancelAsyncJob:(value:string)=>{nativeStops.push(value);return stopNative();},
   } as unknown as ExtensionContext;
   const provider={inspection,state:{config},wireSessionId:()=>wire,ownsSource:()=>sameSource} as unknown as Registration;
   const pi={on:(name:string,fn:(event:unknown,ctx:ExtensionContext)=>unknown)=>events.set(name,fn)} as unknown as ExtensionAPI;
@@ -84,13 +103,19 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true}:
       checkpoint:(...parts:string[])=>checkpoints.push(parts),
       request:async(...args:Parameters<Operation['request']>)=>{calls.push(args);return response();},
       resume:async(signal:AbortSignal,read:(fresh:Operation)=>Promise<unknown>)=>{
-        if(!signal.aborted && proof===lookUp())return read({...op,signal} as unknown as Operation);
+        if(!signal.aborted && proof===lookUp()){
+          requestSignals.push(signal);
+          return read({...op,signal} as unknown as Operation);
+        }
       },
     } as unknown as Operation;
     return op;
   };
-  return {notices,reviews,reports,calls,statuses,checkpoints,jobLabels,nativeStops,
+  return {notices,reviews,reports,calls,statuses,checkpoints,jobLabels,nativeStops,requestSignals,jobProgress,settled,operation,
     watch:()=>watchFal(operation(),id),manage:(args='')=>monitorCommand.run(operation(),args),
+    snapshot:(read:ExtensionContext['getAsyncJobSnapshot'])=>{readSnapshot=read;},
+    cancelJob:()=>jobController.abort(),
+    failNativeStop:()=>{stopNative=()=>{throw new Error('private host error');};},
     respond:(get:()=>unknown)=>{response=get;},review:(confirm:()=>Promise<boolean>)=>{review=confirm;},
     choose:(pick:(choices:readonly string[])=>string)=>{select=pick;},
     emit:(name:string,event?:unknown)=>events.get(name)?.(event??{type:name},ctx),
@@ -110,8 +135,9 @@ test('silent Fal watch reads status only, shows local progress, and never submit
   assert.match(f.reviews[0],/does not.*model turn/i);
   assert.equal(f.calls.length,1);
   assert.equal(f.jobLabels.length,0);
-  assert.match(f.statuses.at(-1)??'',/1.*monitor/);
+  assert.match(f.statuses.at(-1)??'',/1.*monitor.*\/omniroute jobs monitors/);
   await f.manage('list');
+  assert.doesNotMatch(f.reports.at(-1)?.notes?.join(' ')??'',/OMP \/jobs/);
   assert.match(uiOutput(f),/IN_QUEUE.*queue position 4/);
   f.respond(()=>({id,status:'COMPLETED',video_url:'https://private.invalid/video',logs:['gateway-private']}));
   t.mock.timers.tick(1000);await drain();
@@ -137,6 +163,34 @@ test('ask honors only the chosen delivery mode and still requires confirmation',
   assert.match(native.reviews[0],/paid model turn/i);
   assert.equal(native.jobLabels.length,1);
   native.cancel();
+});
+
+test('watch only offers available delivery channels and never promotes an unavailable silent monitor',async()=>{
+  const f=terminalFixture({mode:'ask',hasManagedTimers:false,approved:false});
+  f.choose(choices=>{assert.equal(choices.length,1);assert.match(choices[0],/native/i);return choices[0];});
+  const op=f.operation();
+  assert.equal(canWatch(op),true);await f.watch();
+  assert.match(f.reviews[0],/paid/);
+  Object.assign(op.ctx,{startAsyncJob:undefined});
+  assert.equal(canWatch(op),false);
+  assert.equal(canWatch(terminalFixture({mode:'silent',hasManagedTimers:false}).operation()),false);
+  assert.equal(canWatch(terminalFixture({kind:'sub'}).operation()),false);
+  assert.deepEqual(f.jobLabels,[]);assert.deepEqual(f.calls,[]);
+});
+
+test('changing a local receipt during delivery selection or approval cannot start an OMP job',async()=>{
+  for(const stage of ['mode','approval','late-rotation']){
+    const f=terminalFixture({mode:'ask'}),op=f.operation();
+    let valid=true;
+    f.choose(choices=>{if(stage==='mode')valid=false;return choices.find(choice=>/native/i.test(choice))!;});
+    f.review(()=>{if(stage==='approval')valid=false;return true;});
+    await watchRemote(op,'Batch example',async()=>{throw new Error('unexpected monitor');},async()=>{
+      if(stage==='late-rotation'&&f.reviews.length)f.changeSession();
+      return valid;
+    });
+    assert.equal(f.reviews.length,stage==='mode'?0:1);
+    assert.deepEqual(f.jobLabels,[]);assert.deepEqual(f.calls,[]);
+  }
 });
 
 test('silent monitoring without managed timers cannot fall back to a native job',async()=>{
@@ -212,4 +266,139 @@ test('pruning an old watch cannot cancel a native job ID through a repointed ses
   await moved.manage('list');
   assert.equal(moved.reports.at(-1)?.rows.length,0);
   assert.deepEqual(moved.nativeStops,[]);
+});
+
+test('native monitor list correlates a watch to /jobs without copying snapshot text or unrelated jobs',async()=>{
+  const f=terminalFixture({mode:'native'});
+  f.snapshot(()=>jobSnapshot([nativeRow(),nativeRow({id:'unrelated-native'})],
+    [nativeRow({ownerId:'unrelated-agent',status:'cancelled'})]));
+  await f.watch();await f.manage('list');
+  const report=f.reports.at(-1)!;
+  const row=report.rows[0];
+  assert.match(row.cells[0],/^m[1-9]\d*$/);
+  assert.equal(report.rows.length,1);
+  assert.match(row.cells.join(' '),/native-1.*Running/);
+  assert.match(report.notes?.join(' ')??'',/OMP \/jobs/);
+  assert.match(f.jobLabels[0],new RegExp(`\\b${row.cells[0]}\\b`));
+  assert.match(f.notices[0],/\/omniroute jobs monitors/);
+  assert.doesNotMatch(uiOutput(f),new RegExp(`${id}|private |unrelated-`));
+  f.cancel();
+});
+
+test('a missing, unrelated or unavailable native job snapshot does not stop status reads',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture({mode:'native',runNative:true});
+  await f.watch();await drain();
+  for(const [snapshot,label] of [
+    [()=>jobSnapshot([],[nativeRow({ownerId:'unrelated-agent',status:'failed'}),nativeRow({type:'bash',status:'cancelled'})]),'Not in snapshot'],
+    [()=>null,'Snapshot unavailable'],
+    [()=>{throw new Error('private snapshot error');},'Snapshot unavailable'],
+  ] as const){
+    f.snapshot(snapshot);
+    await f.manage('list');
+    const row=f.reports.at(-1)?.rows[0];
+    assert.ok(row);
+    assert.match(row.cells.join(' '),new RegExp(`native-1.*${label}`));
+    assert.match(row.cells.join(' '),/IN_QUEUE/);
+  }
+  t.mock.timers.tick(1000);await drain();
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.nativeStops,[]);
+  assert.doesNotMatch(uiOutput(f),/unrelated-agent|private snapshot error/);
+  f.cancel();await drain();
+});
+
+test('a confirmed native finish or cancellation aborts a pending monitor read without requesting cancellation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const status of ['completed','failed','cancelled'] as const){
+    const f=terminalFixture({mode:'native',runNative:true}),late=Promise.withResolvers<unknown>();
+    f.respond(()=>late.promise);
+    f.snapshot(()=>jobSnapshot([nativeRow()]));
+    await f.watch();await drain();
+    assert.equal(f.calls.length,1);
+    f.snapshot(()=>jobSnapshot([],[nativeRow({status,endTime:2})]));
+    await f.manage('list');
+    assert.equal(f.reports.at(-1)?.rows.length,0);
+    assert.equal(f.requestSignals[0].aborted,true);
+    late.resolve({id,status:'COMPLETED'});
+    await drain();
+    t.mock.timers.tick(30*60_000);await drain();
+    f.rotate();
+    assert.deepEqual(f.nativeStops,[]);
+    assert.equal(f.calls.length,1);
+    assert.equal(f.checkpoints.length,0);
+    assert.doesNotMatch([uiOutput(f),...f.jobProgress,...f.settled].join(' '),/COMPLETED|private /);
+  }
+});
+
+test('the next status poll reconciles a confirmed native stop without a new remote read',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture({mode:'native',runNative:true});
+  f.snapshot(()=>jobSnapshot([nativeRow()]));
+  await f.watch();await drain();
+  f.snapshot(()=>jobSnapshot([],[nativeRow({status:'cancelled',endTime:2})]));
+  t.mock.timers.tick(1000);await drain();
+  assert.equal(f.calls.length,1);
+  assert.match(f.settled[0]??'',/monitoring stopped locally/i);
+  assert.deepEqual(f.nativeStops,[]);
+});
+
+test('native /jobs cancellation wins over a late status response and does not get repeated on rotation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture({mode:'native',runNative:true}),late=Promise.withResolvers<unknown>();
+  f.respond(()=>late.promise);
+  await f.watch();await drain();
+  f.cancelJob();f.rotate();
+  assert.equal(f.requestSignals[0].aborted,true);
+  late.resolve({id,status:'COMPLETED'});
+  await drain();await f.manage('list');
+  assert.equal(f.reports.at(-1)?.rows.length,0);
+  assert.deepEqual(f.nativeStops,[]);
+  assert.equal(f.checkpoints.length,0);
+  assert.doesNotMatch(f.settled.join(' '),/COMPLETED/);
+});
+
+test('a late response is not published after the native job has already settled',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture({mode:'native',runNative:true}),late=Promise.withResolvers<unknown>();
+  f.respond(()=>late.promise);
+  f.snapshot(()=>jobSnapshot([nativeRow()]));
+  await f.watch();await drain();
+  f.snapshot(()=>jobSnapshot([],[nativeRow({status:'completed',endTime:2})]));
+  late.resolve({id,status:'COMPLETED'});
+  await drain();
+  assert.match(f.settled[0]??'',/monitoring stopped locally/i);
+  assert.doesNotMatch(f.jobProgress.join(' '),/COMPLETED/);
+  assert.deepEqual(f.nativeStops,[]);
+});
+
+test('stopping native monitoring aborts local requests even when OMP cannot cancel the job',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture({mode:'native',runNative:true}),late=Promise.withResolvers<unknown>();
+  f.respond(()=>late.promise);f.failNativeStop();
+  await f.watch();await drain();await f.manage('list');
+  const local=f.reports.at(-1)?.rows[0]?.cells[0];
+  await f.manage(`stop ${local}`);
+  assert.equal(f.requestSignals[0].aborted,true);
+  assert.match(f.notices.at(-1)??'',/stopped locally/i);
+  late.resolve({id,status:'COMPLETED'});await drain();
+  assert.doesNotMatch([uiOutput(f),...f.settled].join(' '),/private host error|COMPLETED/);
+});
+
+test('an invalid native job reference is not echoed in the monitor list or startup notice',async()=>{
+  for(const jobId of ['private job\n\x1b[1m',id]){
+    const f=terminalFixture({mode:'native',jobId});
+    await f.watch();await f.manage('list');
+    assert.equal(f.reports.at(-1)?.rows.length,1);
+    assert.doesNotMatch(uiOutput(f),new RegExp(`${id}|private job|proc://`));
+    f.cancel();
+  }
+});
+
+test('native watch cannot be started by a subagent',async()=>{
+  const f=terminalFixture({mode:'native',kind:'sub'});
+  await f.watch();await f.manage('list');
+  assert.equal(f.reviews.length,0);
+  assert.equal(f.jobLabels.length,0);
+  assert.equal(f.reports.length,0);
 });

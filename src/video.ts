@@ -2,12 +2,13 @@ import {createHmac,randomUUID,timingSafeEqual} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {lstat,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
-import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {PROVIDER,isModelId,type Catalog,type Config} from './catalog.ts';
 import {asRecord,FalSubmissionError,GatewayError,localFalId,requestGateway} from './gateway.ts';
-import {redactCredentials,validCredential} from './redaction.ts';
+import {redactCredentials} from './redaction.ts';
 import {sharedOwners} from './registration-owners.ts';
-import {providerDisabled} from './registry-guard.ts';
+import {operatorKey,providerDisabled} from './registry-guard.ts';
 import {preflightVideoOutput,saveVideo,UnsupportedVideoUrl,validateVideoFilename} from './video-output.ts';
 import {generationFlags,generationOptions,privateVideoText,readFalInput,videoCapabilities,videoChargeDetails,videoOptionHint,
   type FalInput,type VideoOptions} from './video-input.ts';
@@ -339,7 +340,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       }
       if(command.action==='queue'){
         const state=status==='COMPLETED'?'completed':'pending';
-        return [`Fal video ${state}. Run /omniroute-video poll ${id} ${filenameHint}`,'info'];
+        return [`Fal video ${state}. Run /omniroute media video poll ${id} ${filenameHint}`,'info'];
       }
       if(status!=='COMPLETED')return ['Fal video still pending. Run the same poll command again later.','info'];
       if(result)item=falVideo(result);
@@ -380,12 +381,12 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
   }
 }
 
-export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
+export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof fetch,
   wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId(),
   catalog?:()=>Catalog|undefined,owns?:(ctx:ExtensionContext)=>boolean,ownsCatalog?:(key:string)=>boolean,
   spendGuard?:MediaGuard,watch?:(ctx:ExtensionContext,id:string)=>Promise<void>,background?:MediaBackground,observe?:MediaObserver):NativeAction {
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
-  const usage=`Usage: /omniroute-video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input>. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
+  const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input>. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
   const receipts=new Map<string,LostReceipt>();
   let form:AbortController|undefined;
   const unavailable='Recovery reference unavailable, expired or not valid for this request. No request sent. Check with the gateway operator.';
@@ -408,7 +409,7 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
   pi.on('session_before_switch',guard);
   pi.on('session_before_branch',guard);
   pi.on('session_before_tree',guard);
-  pi.registerCommand('omniroute-video',{description:`Form, watch <Fal ID>, or --background generate. ${usage}`,getArgumentCompletions:completeVideo,
+  add('media video',{description:'Video form, model list, generation and Fal queue operations',getArgumentCompletions:completeVideo,
     handler:async(args,ctx)=>{
       if(typeof ctx.ui?.notify!=='function')return;
       const target=/^watch\s+([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(args.trim());
@@ -474,12 +475,9 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
       };
       if(!canContinue())return;
       if(paid && !op?.fromTool && ctx.isIdle?.()===false)return notify('Wait for an idle session before opening video controls. No request sent.','warning');
-      const resolveKey=async()=>{
-        try {
-          const timeout=AbortSignal.timeout(config.timeoutMs),signal=op?AbortSignal.any([timeout,op.signal]):timeout;
-          const key=validCredential(await registry.getApiKeyForProvider(PROVIDER,wireId,{signal,recordAffinity:false}));
-          if(!signal.aborted)return key;
-        }catch { /* A failed lookup does not authorize a request. */ }
+      const resolveKey=()=>{
+        const timeout=AbortSignal.timeout(config.timeoutMs);
+        return operatorKey(registry,wireId,op?AbortSignal.any([timeout,op.signal]):timeout);
       };
       const key=await resolveKey();
       if(!canContinue())return;
@@ -526,7 +524,7 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
         const row=modelCatalog?.video?.get(generate.id);
         if(modelCatalog && !row)return ctx.ui.notify('Video model is not listed in the current catalog. No request sent.','warning');
         const options=generate.tokens?generationOptions(generate.tokens,videoCapabilities(generate.id,row)):undefined;
-        if(generate.tokens && !options)return ctx.ui.notify('Unsupported video option or value for this model. Use /omniroute-video models to check supported options. No request sent.','warning');
+        if(generate.tokens && !options)return ctx.ui.notify('Unsupported video option or value for this model. Use /omniroute media video models to check supported options. No request sent.','warning');
         command={action:'generate',id:generate.id,filename:generate.filename,prompt:generate.prompt,options};
       }else if(parsed.action==='poll'){
         if(!safeReference(parsed.id,key,'') || [parsed.id,parsed.filename].some(value=>privateVideoText(value,secrets)))return ctx.ui.notify('Invalid Fal job ID or output filename.','error');
@@ -597,7 +595,7 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
               const handle=`vr:${randomUUID()}`;
               if(receipts.size>=16)receipts.delete(receipts.keys().next().value!);
               receipts.set(handle,{source:new WeakRef(source),endpoint,connection,idempotencyKey,binding,fromFile,requestId,expires:Date.now()+600_000,busy:false});
-              return ` After checking with the operator, you have 10 minutes to use /omniroute-video recover ${handle} ${fromFile?'--input <same-input.json>':'<same-prompt>'}. This may submit and charge again.`;
+              return ` After checking with the operator, you have 10 minutes to use /omniroute media video recover ${handle} ${fromFile?'--input <same-input.json>':'<same-prompt>'}. This may submit and charge again.`;
             }};
           }
         }

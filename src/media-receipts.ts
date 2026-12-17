@@ -1,8 +1,8 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {readReportedCost} from './cost.ts';
-import {credentialDigest,type Operation,type OperationHost} from './operations.ts';
+import type {Operation,OperationHost} from './operations.ts';
 import {branchRevision} from './recovery.ts';
-import {containsCredential} from './redaction.ts';
+import {containsCredential,credentialDigest} from './redaction.ts';
 import {receiptArtifact} from './receipts.ts';
 
 export type MediaObserver=ReturnType<typeof observeMedia>;

@@ -6,7 +6,8 @@ import {homedir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {crc32} from 'node:zlib';
 import type {Model} from '@oh-my-pi/pi-ai';
-import type {ExtensionAPI,ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type Descriptor,type MediaBackground,type MediaGuard} from './media-form.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaObserver} from './media-receipts.ts';
@@ -26,7 +27,7 @@ const models:Readonly<Record<string,true>>={
 };
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
-const usage='Usage: /omniroute-image-edit <openai/gpt-image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
+const usage='Usage: /omniroute media edit <openai/gpt-image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
 const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each); a PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
 const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
 class EditRefusal extends Error {}
@@ -345,7 +346,7 @@ async function editCredential(registry:ModelRegistry,row:Model,session:string|un
   } finally {deadline.removeEventListener('abort',abort);}
 }
 
-export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,provider:Registration,
+export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:typeof fetch,provider:Registration,
   spendGuard?:MediaGuard,background?:MediaBackground,observe?:MediaObserver):NativeAction {
   let running:AbortController|undefined;
   const invalidate=()=>{running?.abort();};
@@ -355,7 +356,7 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
   pi.on('session_before_switch',invalidate);
   pi.on('session_before_branch',invalidate);
   pi.on('session_before_tree',invalidate);
-  pi.registerCommand('omniroute-image-edit',{description:'Edit local images: form | [--background] <model> <output> --image <file> -- <prompt> (TUI only)',
+  add('media edit',{description:'Edit local images: form | [--background] <model> <output> --image <file> -- <prompt> (TUI only)',
     handler:async(args,ctx)=>{
       if(typeof ctx.ui?.notify!=='function')return;
       const deferred=/^--background\s+/.test(args.trim());
@@ -420,7 +421,7 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           if(row?.id===id && row.provider===PROVIDER && row.kind==='image' && row.api==='openai-images' && row.baseUrl===baseUrl)return row;
         };
         const row=matchingRow(true);
-        const stale='The live OmniRoute model, session, working directory or authorization changed. Check /omniroute-refresh and use an exact OpenAI image model ID.';
+        const stale='The live OmniRoute model, session, working directory or authorization changed. Check /omniroute status refresh and use an exact OpenAI image model ID.';
         if(!row)throw new EditRefusal(stale);
         const current=()=>{if(matchingRow(true)!==row)throw new EditRefusal(stale);};
         // After POST, local publication still requires the same authority, not the same catalog snapshot.

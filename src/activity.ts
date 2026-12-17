@@ -216,7 +216,7 @@ export class Activity {
       if(!limit)continue;
       const exceeded=spent!==undefined && spent>=limit;
       const message=exceeded?`omniroute ${period} budget reached (${money(spent)} observed, ${money(limit)} threshold).`:
-        spent===undefined?`Unknown or stale ${period} spend. Check /omniroute-budget; this is not a hard limit.`:undefined;
+        spent===undefined?`Unknown or stale ${period} spend. Check /omniroute usage guard; this is not a hard limit.`:undefined;
       if(!message)continue;
       if(exceeded && config.budgetGuard==='block')return `${message} New paid action refused.`;
       if(ctx?.hasUI && !ledger?.warned.has(message)){
@@ -227,7 +227,7 @@ export class Activity {
   }
   reportTimeline(op:Operation){
     return op.report({title:'omniroute · activity',headers:['UTC','Event','Details'],rows:op.config.inspectRequests?this.timeline().rows:[],
-      notes:['Last 100 local events. OMP fallback is separate from gateway account retries.'],empty:'No events retained for this session. Check /omniroute-controls inspect.'});
+      notes:['Last 100 local events. OMP fallback is separate from gateway account retries.'],empty:'No events retained for this session. Check /omniroute setup controls inspect.'});
   }
 }
 
@@ -251,17 +251,17 @@ async function performanceReport(op:Operation){
       details:[`Retries: ${row.retries} · prompt cache read: ${row.cacheRead} tokens`]})),notes,empty:'No measured chat requests for the active credential.'});
 }
 export const activityCommands:OperationCommand[]=[
-  {name:'omniroute-performance',description:'Compare measured per-model performance and compatible alternatives',run:performanceReport},
-  {name:'omniroute-timeline',description:'Inspect recent OMP and gateway retries, fallback and tool activity',run:op=>op.activity!.reportTimeline(op)},
-  {name:'omniroute-budget',description:'Review observed session and daily spend and new-action policy',async run(op){
+  {name:'requests performance',noArguments:true,description:'Compare measured per-model performance and compatible alternatives',run:performanceReport},
+  {name:'requests timeline',noArguments:true,description:'Inspect recent OMP and gateway retries, fallback and tool activity',run:op=>op.activity!.reportTimeline(op)},
+  {name:'usage guard',noArguments:true,description:'Review observed session and daily spend and new-action policy',async run(op){
     const total=op.activity!.totals(op.activityScope);
     await op.report({title:`omniroute · budget · ${op.config.budgetGuard}`,headers:['Scope','Reported','Warning threshold'],rows:[
       {cells:['Session',money(total?.reportedUsd),money(op.config.sessionBudgetUsd)],details:[`Estimates: ${money(total?.estimatedUsd)}; unpriced attempts: ${total?.unpriced??0}`]},
       {cells:['Daily',money(op.spendSignals?.dailyUsd),money(op.config.dailyBudgetUsd)]}],
       notes:['Only observed charges for this credential count. Estimates are not a bill. No reservation, host-wide limit or hidden polling.',
-        'Read /omniroute-spend 1d or /omniroute-usage for a daily observation. Missing spend is unknown.']});
+        'Read /omniroute usage spend 1d or /omniroute usage for a daily observation. Missing spend is unknown.']});
   }},
-  {name:'omniroute-reconcile',description:'Compare local charges to the gateway’s current tagged session (manual read)',async run(op){
+  {name:'usage reconcile',noArguments:true,description:'Compare local charges to the gateway’s current tagged session (manual read)',async run(op){
     if(!op.sessionTag || !op.reconcileSession){op.notify('Start a tagged omniroute session first.','warning');return;}
     const gateway=await op.reconcileSession();if(!op.current())return;
     const local=op.activity!.totals(op.activityScope,op.sessionTag);
@@ -297,7 +297,7 @@ export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:
   pi.on('credential_disabled',(e,ctx)=>{
     if(e.provider!==PROVIDER || !provider.ownsDiagnostics(ctx))return;
     activity.note(e.type,'Credential disabled by OMP');
-    if(ctx.hasUI && ctx.agent?.kind==='main')ctx.ui.notify('omniroute credential disabled. Check /omniroute-doctor or /login omniroute.','warning');
+    if(ctx.hasUI && ctx.agent?.kind==='main')ctx.ui.notify('omniroute credential disabled. Check /omniroute doctor or /login omniroute.','warning');
   });
   pi.on('after_provider_response',(e,ctx)=>{
     if(live(ctx) && selected(ctx) && Number.isInteger(e.status) && e.status>=100 && e.status<=599)activity.note(e.type,`Host HTTP ${e.status}`);
@@ -338,6 +338,6 @@ export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:
     const totals=activity.totals(lastScope);
     if(sessionSummary)ctx.ui.notify(`omniroute · Session summary: ${samples.length} recent requests · ${samples.filter(s=>s.failed).length} failures. Last observed key: ${money(totals?.reportedUsd)} reported, ${money(totals?.estimatedUsd)} estimated separately.`,'info');
     if(sessionBudgetUsd && totals?.reportedUsd!==undefined && totals.reportedUsd>=sessionBudgetUsd)
-      ctx.ui.notify('omniroute session budget reached. Check /omniroute-budget before new requests.','warning');
+      ctx.ui.notify('omniroute session budget reached. Check /omniroute usage guard before new requests.','warning');
   });
 }

@@ -12,12 +12,15 @@ tsconfig.json               Strict runtime checking: index.ts and src/**/*.ts
 .env.example                Environment reference, not automatically loaded
 overrides.example.json      Exact-ID override example
 src/
-  extension.ts              Factory, capability opt-ins, inspection and control commands
-  command-menu.ts           First-login command menu and capability gates
+  extension.ts              Factory, registration, feature selection and inspection
+  command-router.ts         One /omniroute entry, local help, action dispatch and completion
+  command-menu.ts           Launch-time capability gates for actions and tools
+  controls.ts               Native settings chooser and registry-wide request controls
   setup.ts                  Provider conflict checks and migration preview
   setup-config.ts           Bounded profile reads, YAML edits and private backup
   operations.ts             Session checks, confirmations and gateway commands
   operation-files.ts        Explicit input and exclusive output handling
+  operation-picker.ts       Local search and paging for long operation choices
   report-panel.ts           Keyboard and terminal report viewer
   explorer.ts               Combo, candidate and recent routing views
   roles.ts                  Effective role comparison and reviewed changes
@@ -50,6 +53,8 @@ src/
   attempt.ts                Per-POST usage, replay and discarded-attempt accounting
   cost.ts                   Reported USD parsing and additive accounting
   doctor.ts                 Local override and read-only gateway diagnostics
+  doctor-view.ts            Check, model, tool and role evidence for display
+  doctor-dashboard.ts       Interactive diagnostics and same-snapshot JSON
   role-diagnostics.ts       Effective roles, presets, stale selections and capability diagnostics
   gateway.ts                Bounded authenticated gateway requests, errors and URLs
   history.ts                Session inspection and bounded registry request history
@@ -79,8 +84,10 @@ test/
   primary-wire.integration.ts        Primary attribution, credentials and /fresh
   request-boundaries.integration.ts  Retry costs, sticky IDs and pricing snapshots
   native-replay.integration.ts       Interrupted streams, cancellation and discarded charges
+  attempt.integration.ts             Sparse token counters and cache writes across SSE frames
   profile-trust.integration.ts       Disposable project, profile and launcher environments
   role-doctor.integration.ts         Scoped settings and effective role diagnostics
+  doctor-dashboard.integration.ts    Diagnostic navigation, evidence and Tern layout
   usage-dashboard.integration.ts     Interactive report navigation on OMP's terminal renderer
   login.integration.ts               Actual provider picker, setup conflicts, sign-in and logout
   setup.integration.ts               OMP's native YAML/JSONC parsers, conflict checks and safe migration
@@ -219,6 +226,7 @@ The CLI smoke distinguishes failed discovery from cache hits. Count requests **w
   - With either reader, require the expected model/API, payload identity, freshness within the SDK TTL and both effective and payload authority. Deep-compare the entire snapshot after dispatch, including timestamps. Checking IDs and APIs alone misses freshness-only writes. This tests cache semantics, not SQLite file byte identity, [mixed selections or custom cache paths](configuration.md#cache-limitations-and-troubleshooting).
 - **Cached images:** use `auth-gateway stdio` before `session_start` on the fresh catalog. Accept inline generation and reject a URL-only edit. Each call must make exactly one authenticated POST with no discovery or result download. The SDK checks additionally cover edit fallback, streamed limits, cancellation and hook restoration after another registry unloads, including offline rows from a custom cache path.
 - **Audio listing:** run `omp models find omniroute --kind all --json` twice in a separate profile. Require both `omniroute/duplex` (STT) and `omniroute-speech/duplex` (TTS) each time, exactly one authenticated `GET /audio/v1/models` on the cold invocation and no fixture requests on the warm one. An exact provider lookup hides the companion.
+- **Command routing:** check the single entry and the RPC notifications for gated help, a refused retired action and a local count. Local counting must use the host tokenizer even with no extension-local dependencies. No inference or token-count POST is allowed in this scenario.
 
 Direct CLI invocations have a 45-second timeout. Tool scenarios require two chat requests: the streamed tool call, then the real tool result before final text. Web search also requires exactly one `/v1/search` request. Specialty requests have five-second abort signals. Teardown removes the temporary profiles and stops loopback servers.
 
@@ -228,12 +236,15 @@ Keep [optional capability](configuration.md#optional-judgments-web-search-and-vi
 
 In a disposable interactive terminal, compare the display with the fixture's request log:
 
-- Inspect `/omniroute-model` on the current and minimum hosts. Filter the cached list, select a speech twin, then cancel another lookup. Only the selected result should need health. Compare `/omniroute-requests summary current` with the retained per-session history.
-- Exercise `/omniroute-image-edit` with synthetic references and a disposable PNG mask. Declining must send nothing. For an approved loopback edit, check the exact prefix, model, input order, output file signature and single POST.
+- Check that OMP lists one `omniroute` slash entry before and after sign-in. `/omniroute help` must stay local. In the control center search for a model action with **/**, cancel, then use **I** to put a command into an empty draft without dispatch. Verify an existing draft survives. Complete `usage sessions --sort cost --or` and check that the full path and arguments survive completion.
+- Cancel `/omniroute setup controls` at each dialog, then apply one change and compare `/omniroute setup controls json`. A cancelled or stale selection must not refresh. With background watching enabled, match a local monitor to its native `/jobs` ID, cancel the local job, and verify no remote cancellation or further poll occurs.
 
-- After an unmarked successful catalog GET, `/omniroute-status` should show `Catalog freshness: unconfirmed` and the last successful GET without a reported fallback. A repeated response can be stale while the gateway refreshes it. Keep the explicit `last-good` warning distinct. Status itself must not make a request.
-- Run `/usage` and `/omniroute-usage` on a multi-account fixture. Expect a short summary in the first and a navigable table in the second. Switching among Overview, Accounts and Budgets should not issue additional GETs. Check `/omniroute-usage json` for the skipped self-status notice and no `/v1/me/status` GET by default, then a GET with a trusted `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in a new fixture launch. Check that minute and rolling five-hour edges stay out of native reset scheduling while detailed readings and independent fixed resets remain available.
-- In a private writable workspace, enter `/omniroute-video generate <fixture-model> clip.mp4 <synthetic-prompt>`. Check the external-URL warning and limits, then cancel at the billable confirmation. Require zero generation POSTs. On POSIX repeat in a group-writable, nonsticky directory: expect refusal **before** confirmation or submission.
+- Inspect `/omniroute model` on the current and minimum hosts. Filter the cached list, select a speech twin, then cancel another lookup. Only the selected result should need health. Compare `/omniroute requests summary current` with the retained per-session history.
+- Exercise `/omniroute media edit` with synthetic references and a disposable PNG mask. Declining must send nothing. For an approved loopback edit, check the exact prefix, model, input order, output file signature and single POST.
+
+- After an unmarked successful catalog GET, `/omniroute status` should show `Catalog freshness: unconfirmed` and the last successful GET without a reported fallback. A repeated response can be stale while the gateway refreshes it. Keep the explicit `last-good` warning distinct. Status itself must not make a request.
+- Run `/usage` and `/omniroute usage` on a multi-account fixture. Expect a short summary in the first and a navigable table in the second. Switching among Overview, Accounts and Budgets should not issue additional GETs. Check `/omniroute usage json` for the skipped self-status notice and no `/v1/me/status` GET by default, then a GET with a trusted `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in a new fixture launch. Check that minute and rolling five-hour edges stay out of native reset scheduling while detailed readings and independent fixed resets remain available.
+- In a private writable workspace, enter `/omniroute media video generate <fixture-model> clip.mp4 <synthetic-prompt>`. Check the external-URL warning and limits, then cancel at the billable confirmation. Require zero generation POSTs. On POSIX repeat in a group-writable, nonsticky directory: expect refusal **before** confirmation or submission.
 - For [queue recovery](configuration.md#queue-receipt-recovery), simulate a lost receipt and an existing reservation on loopback. Decline recovery first: no second POST. Confirm only against the fixture and require the same connection and idempotency key, then poll the returned job once. Never log the key, prompt or authorization header.
 
 For automated video cases, hold a generation or poll open while a competing command targets the same destination. Exercise transitions before the session ID changes, external-URL refusal without retry, and cleanup warnings alongside save failures. Use synthetic media and never contact a foreign download host.

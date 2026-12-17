@@ -1,6 +1,6 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import type {FeatureOptions} from './catalog.ts';
-import type {NativeAction,NativeCall,NativeField} from './native-api.ts';
+import {nativeTextLimit,type NativeAction,type NativeCall,type NativeField} from './native-api.ts';
 import {runOperation,type OperationHost,type OperationReport} from './operations.ts';
 import {inspectionActions} from './preflight.ts';
 import {ToolVisibility} from './tool-visibility.ts';
@@ -46,7 +46,7 @@ function responseText(report:OperationReport){
   for(const row of rows.slice(0,25))lines.push(row.cells.join(' · '),...(row.details??[]).slice(0,3));
   if(rows.length>25)lines.push('First 25 results only.');
   if(!rows.length && empty)lines.push(empty);
-  return [...lines,...notes.slice(0,8)].join('\n').slice(0,8192);
+  return [...lines,...notes.slice(0,8)].join('\n').slice(0,nativeTextLimit);
 }
 
 /** Register descriptors before OMP snapshots discovery, even on first login.

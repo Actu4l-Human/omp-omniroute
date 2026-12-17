@@ -40,6 +40,8 @@ function requestDetails(row:RequestRecord):Details {
   const {input,output,reasoning,cacheRead,cacheWrite,total}=row.tokens??{};
   tally('Input tokens',input);tally('Output tokens',output);tally('Reasoning tokens',reasoning);
   tally('Cache read tokens',cacheRead);tally('Cache write tokens',cacheWrite);tally('Total tokens',total);
+  tally('Gateway input hint',row.gatewayTokenHeaders?.input);
+  tally('Gateway output hint',row.gatewayTokenHeaders?.output);
   if(row.cacheStatus!==undefined)add('Gateway cache',cacheLabels[row.cacheStatus]);
   const reported=row.reportedUsd??(row.cost.source==='reported'?row.cost.usd:undefined);
   amount('Gateway-reported USD',reported);
@@ -84,6 +86,12 @@ function routeDetails(row:RequestRecord):Details {
   if(row.contextWindow!==undefined)items.push(['Served context window',`${measurement(row.contextWindow)} tokens${row.contextWindowBelowRequested?' · smaller than requested model':''}`]);
   if(row.gatewayLatencyMs!==undefined&&!row.cacheSyntheticLatency)items.push(['Gateway latency',duration(row.gatewayLatencyMs)]);
   if(row.routingDecision?.startsWith('strategy='))items.push(['Gateway decision',row.routingDecision]);
+  if(row.droppedFields){
+    const {names,omitted}=row.droppedFields;
+    items.push(['Gateway dropped fields','Translated upstream names']);
+    for(const name of names)items.push(['Dropped field',name]);
+    if(omitted)items.push(['Display filter',`${measurement(omitted)} ${omitted===1?'name':'names'} withheld`]);
+  }
   return items;
 }
 
@@ -94,6 +102,11 @@ function reasoningDetails(row:RequestRecord):Details {
       [mode,effort,summary?`${summary} summary`:undefined].filter(Boolean).join(' · ')||'Not observed'],
     ['Reasoning summary',row.reasoningSummaryObserved?'Summary observed':'Not observed']];
   if(row.tokens?.reasoning!==undefined)items.push(['Reasoning tokens',measurement(row.tokens.reasoning)]);
+  const dropped=row.droppedFields?.names.filter(name=>/^(?:reasoning(?:_(?:effort|budget|content))?|thinking|think|messages\.\*\.reasoning_content|service_tier|speed)$/.test(name));
+  if(dropped?.length){
+    items.push(['Gateway dropped options','Translated upstream names']);
+    for(const name of dropped)items.push(['Dropped option',name]);
+  }
   if(row.providerLatches)for(const [latch,count] of Object.entries(row.providerLatches)){
     items.push(['Provider latch',`${latch} ×${measurement(count)}`]);
   }
@@ -139,7 +152,7 @@ function attemptReasons(reasons:Record<string,number>):string|undefined {
 }
 
 function requestSummary(rows:readonly RequestRecord[]):Details {
-  const {requests,failedRequests,failedAttempts,delivered,failedFinal,discarded,retries,cache,providerLatches}=summarizeRequests(rows);
+  const {requests,failedRequests,failedAttempts,delivered,failedFinal,discarded,retries,cache,providerLatches,droppedFields}=summarizeRequests(rows);
   const items:Details=[['Retained requests',`${requests} · ${failedRequests} failed / aborted`]];
   function cost(label:string,group:typeof delivered):void {
     if(group.reported.usd!==undefined)items.push([`${label} · reported`,`${usd(group.reported.usd)} · ${group.reported.count} observed`]);
@@ -155,6 +168,10 @@ function requestSummary(rows:readonly RequestRecord[]):Details {
   if(cache.writeObservations)items.push(['Cache write tokens',measurement(cache.writeTokens)]);
   if(failedAttempts)items.push(['Failed attempts',measurement(failedAttempts)]);
   if(retries.count)items.push(['Retries',`${retries.count} · ${duration(retries.delayMs)} scheduled wait`]);
+  if(droppedFields){
+    const {count,responses}=droppedFields;
+    items.push(['Dropped fields',`${measurement(count)} ${count===1?'field':'fields'} · ${measurement(responses)} ${responses===1?'response':'responses'}`]);
+  }
   if(discarded.count)items.push(['Discarded attempts',`${discarded.count} · ${measurement(discarded.tokens)} tokens`]);
   if(discarded.reportedUsd!==undefined)items.push(['Discarded · reported',usd(discarded.reportedUsd)]);
   if(discarded.unpriced)items.push(['Discarded · unknown cost',measurement(discarded.unpriced)]);

@@ -1,7 +1,8 @@
 import {realpathSync} from 'node:fs';
 import {isAbsolute,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {readGateway} from './local-store.ts';
 import {trustedRoot} from './login.ts';
 import type {GatewayProfile} from './profiles.ts';
@@ -11,7 +12,7 @@ import {field,locateSetupFile,mapping,parseSetupFile,profileConfigName,readSetup
 const providerId='omniroute';
 const extensionEntry=fileURLToPath(new URL('../index.ts',import.meta.url));
 const restart='Quit OMP and relaunch from a clean, trusted shell with one extension install. Do not use /restart.';
-const repair='Use /omniroute-setup migrate for a generated configuration, or review this provider in the active OMP profile manually.';
+const repair='Use /omniroute setup migrate for a generated configuration, or review this provider in the active OMP profile manually.';
 const manual='Before a manual edit, make an owner-only backup, then remove only the generated fields listed in the preview. Keep modelOverrides and other entries; leave config.yml, roles and environment settings alone.';
 const knownProviderFields=['baseUrl','apiKey','headers','auth','authHeader','compat','remoteCompaction','disableStrictTools',
   'guardrailIdentifier','guardrailVersion','guardrailTrace','requestMetadata','transport','discovery','models'] as const;
@@ -52,7 +53,7 @@ function configInspection(profile:GatewayProfile,approved?:string,explicit?:Conf
     if(!location)return {conflict:false,message:'No active model configuration file in this OMP profile.'};
     const file=readSetupFile(location,mode);
     const parsed=parseSetupFile(location.name,file.text);
-    if(!setupFileCurrent(profile.agentDir,explicit,file))throw new SetupRefusal('The active model configuration changed while it was being inspected. Run /omniroute-setup check again.');
+    if(!setupFileCurrent(profile.agentDir,explicit,file))throw new SetupRefusal('The active model configuration changed while it was being inspected. Run /omniroute setup check again.');
     const root=mapping(parsed);
     if(!root && parsed!==undefined && parsed!==null)throw new Error();
     const provider=mapping(field(field(root,'providers'),providerId));
@@ -150,7 +151,7 @@ function generatedKeys(provider:Record<string,unknown>):string[] {
   return managedFields.filter(key=>Object.hasOwn(provider,key));
 }
 
-export function registerSetup(pi:ExtensionAPI,profile:GatewayProfile,state:()=>SetupState):void {
+export function registerSetup({pi,add}:ActionHost,profile:GatewayProfile,state:()=>SetupState):void {
   let running:AbortController|undefined;
   const cancel=()=>{running?.abort();};
   pi.on?.('session_before_shutdown',cancel);
@@ -159,14 +160,19 @@ export function registerSetup(pi:ExtensionAPI,profile:GatewayProfile,state:()=>S
   pi.on?.('session_before_switch',cancel);
   pi.on?.('session_before_branch',cancel);
   pi.on?.('session_before_tree',cancel);
-  pi.registerCommand('omniroute-setup',{
-    description:'Check for competing omniroute configuration or migrate a generated provider (check | migrate)',
+  add('setup',{
+    description:'Check for conflicting configuration or review a migration: check | migrate',
+    getArgumentCompletions:prefix=>['check','migrate'].filter(value=>value.startsWith(prefix)).map(value=>({value,label:value})),
     async handler(args,ctx){
       const action=args.trim()||'check';
       const notify=(message:string,warning=false)=>ctx.ui.notify(message,warning?'warning':'info');
-      if(action!=='check' && action!=='migrate'){notify('Usage: /omniroute-setup [check|migrate]',true);return;}
+      if(action!=='check' && action!=='migrate'){
+        notify(state().launched?'See /omniroute help setup for available settings.':
+          'Use /omniroute setup check or /omniroute setup migrate. Connect with /login omniroute for request controls and display settings.',true);
+        return;
+      }
       if(action==='migrate' && (!ctx.hasUI || ctx.mode!=='tui' || !ctx.isIdle() || running)){
-        notify('Run /omniroute-setup migrate in an idle interactive OMP session.',true);return;
+        notify('Run /omniroute setup migrate in an idle interactive OMP session.',true);return;
       }
       const controller=action==='migrate'?new AbortController():undefined;
       if(controller)running=controller;

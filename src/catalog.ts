@@ -2,10 +2,11 @@ import type { ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
 import type { Effort, Model, ModelCost } from '@oh-my-pi/pi-ai';
 import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
 import {GatewayError} from './gateway.ts';
-import {getCatalogPages} from './catalog-pages.ts';
+import {catalogAvailability,getCatalogPages} from './catalog-pages.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';
 import {eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
 import {isFixedChatRow,reviewedMessagesRoute,reviewedTokenizer,supportsModelMetadata} from './model-metadata.ts';
+import {stripDisplayControls,unsafeDisplayText} from './redaction.ts';
 
 export const PROVIDER = 'omniroute';
 export interface FeatureOptions extends NativeOptions {
@@ -48,6 +49,7 @@ export interface ModelMetadata {
   raw: Record<string, unknown>;
   appliedOverrides?: ModelOverride;
   tools: boolean | null;
+  structuredOutput?: boolean;
   fixedEffort?: string;
   alwaysReasons?: boolean;
   remoteCompaction?: ModelOverride['remote_compaction'];
@@ -71,6 +73,12 @@ export type OmniRouteModel = ProviderModelConfig & Pick<Model,'tokenizer'|'promp
 type ModelKind = 'chat' | 'embedding' | 'image' | 'tts' | 'stt' | 'rerank';
 const API_BY_KIND = {embedding: 'openai-embeddings', image: 'openai-images', tts: 'openai-speech', stt: 'openai-transcriptions', rerank: 'openrouter-rerank'} as const;
 export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' | 'unsupported-type' | 'tools-required' | 'unsupported-input';
+export const skipDescriptions:Record<CatalogSkipReason,string>={
+  invalid:'Invalid catalog row or model ID',duplicate:'Duplicate model ID',
+  include:'Does not match OMNIROUTE_INCLUDE',exclude:'Matches OMNIROUTE_EXCLUDE',
+  'unsupported-type':'Model type has no supported OMP transport','tools-required':'Tool calling is explicitly disabled while OMNIROUTE_REQUIRE_TOOLS is true',
+  'unsupported-input':'Text input is required for this route; image input alone is not enough',
+};
 export interface Catalog {
   models: OmniRouteModel[];
   metadata: Map<string, ModelMetadata>;
@@ -161,7 +169,7 @@ export function compileGlob(glob: string): RegExp {
   return new RegExp(`^${pattern}$`);
 }
 export function isModelId(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 512 && value.trim() !== '' && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+  return typeof value === 'string' && value.length <= 512 && value.trim() !== '' && !unsafeDisplayText.test(value);
 }
 export function positiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
@@ -301,6 +309,48 @@ function claudeThinkingMode(id:string) {
   if(generation>=(family==='haiku'?505:406))return 'anthropic-adaptive';
   return family==='opus'&&generation>=405?'anthropic-budget-effort':'budget';
 }
+const endpointKinds:Record<string,ModelKind>={
+  chat:'chat','chat-completions':'chat',responses:'chat',messages:'chat','anthropic-messages':'chat',
+  embeddings:'embedding',rerank:'rerank',images:'image','images-generations':'image',
+  'audio-speech':'tts','audio-transcriptions':'stt',
+};
+const nonChatFormats=new Set(['audio','audio-translations','audio-generation','video','videos','music','ocr','decisions','systemone',
+  'image-edits','images-edits','search','web-fetch','moderation','ws:/responses']);
+
+// An explicit type wins. A conversation endpoint can coexist with media;
+// otherwise require one unambiguous specialty, never guess from a model name.
+function endpointKind(row:Record<string,unknown>):ModelKind|undefined {
+  const endpoints=row.supported_endpoints,format=row.api_format;
+  if(!Array.isArray(endpoints) || !endpoints.length){
+    if(typeof format==='string' && Object.hasOwn(endpointKinds,format))return endpointKinds[format];
+    return typeof format==='string' && nonChatFormats.has(format)?undefined:'chat';
+  }
+  let kind:ModelKind|undefined,ambiguous=false;
+  for(const endpoint of endpoints){
+    const next=typeof endpoint==='string' && Object.hasOwn(endpointKinds,endpoint)?endpointKinds[endpoint]:undefined;
+    if(next==='chat')return 'chat';
+    if(!next || kind && kind!==next)ambiguous=true;
+    kind=next;
+  }
+  return ambiguous?undefined:kind;
+}
+
+// Pagination uses the raw direction, even when a synced node emits a
+// contradictory companion that must later be filtered from the roster.
+export function catalogKind(row:Record<string,unknown>):ModelKind|undefined {
+  if(row.type==null)return endpointKind(row);
+  if(typeof row.type!=='string')return;
+  const type=row.type.toLowerCase();
+  if(type==='text' || type==='completion' || type==='chat')return 'chat';
+  if(type==='embedding' || type==='image' || type==='rerank')return type;
+  if(type!=='audio')return;
+  if(row.subtype==null){
+    const kind=endpointKind(row);
+    return kind==='tts' || kind==='stt'?kind:undefined;
+  }
+  const subtype=typeof row.subtype==='string'?row.subtype.toLowerCase():undefined;
+  return subtype==='speech'?'tts':subtype==='transcription'?'stt':undefined;
+}
 interface NativeCapabilities {multimodalHost:boolean;trustedOverrides:boolean;fresh:boolean;hostVersion?:string}
 export function supportsMultimodalHost(version:string){
   const match=/^(\d+)\.(\d+)\.\d+$/.exec(version);
@@ -352,25 +402,21 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     if (include.length > 0 && !include.some(pattern => pattern.test(id))) { reject('include', id); continue; }
     if (exclude.some(pattern => pattern.test(id))) { reject('exclude', id); continue; }
     const {effective:row,applied}=applyOverridesToRow(original,overrides);
-    const endpoints=row.supported_endpoints;
-    const imageOnly=row.type==null && Array.isArray(endpoints) && endpoints.length>0 &&
-      endpoints.every(endpoint=>endpoint==='images-generations'||endpoint==='images');
-    const type = typeof row.type === 'string' ? row.type.toLowerCase() : imageOnly ? 'image' : 'chat';
-    const subtype = typeof row.subtype === 'string' ? row.subtype.toLowerCase() : undefined;
+    const type=typeof row.type==='string'?row.type.toLowerCase():undefined;
     if(type==='video' && (config.video || config.batches)){
       const sizes=Array.isArray(row.supported_sizes)?row.supported_sizes.filter((s):s is string=>typeof s==='string' && /^[\w.:-]{1,48}$/.test(s)).slice(0,64):[];
       const capabilities=record(row.media_capabilities);
       (video??=new Map()).set(id,{sizes,...(capabilities?{capabilities}:{})});
     }
     if(type==='moderation' && (config.onlineTools || config.batches))(moderation??=new Set()).add(id);
-    const kind: ModelKind | undefined = type === 'embedding' ? 'embedding' : type === 'image' ? 'image' : type === 'rerank' ? 'rerank'
-      : type === 'audio' ? (subtype === 'speech' ? 'tts' : subtype === 'transcription' ? 'stt' : undefined)
-      : type === 'chat' || type === 'text' || type === 'completion' ? 'chat' : undefined;
-    // Synced audio nodes also emit a speech row when only transcription is routable.
-    if (kind==='tts' && Array.isArray(endpoints) && endpoints.includes('audio-transcriptions') &&
-      !endpoints.includes('audio-speech') && !endpoints.includes('audio') &&
-      applied?.api!=='openai-speech' && applied?.subtype!=='speech') {
-      reject('unsupported-type',id); continue;
+    const kind=catalogKind(row);
+    if((kind==='tts' || kind==='stt') && !applied?.api && !applied?.subtype){
+      const endpoints=row.supported_endpoints;
+      const speech=Array.isArray(endpoints)?endpoints.includes('audio-speech'):row.api_format==='audio-speech';
+      const transcription=Array.isArray(endpoints)?endpoints.includes('audio-transcriptions'):row.api_format==='audio-transcriptions';
+      if((kind==='tts'?transcription && !speech:speech && !transcription) && !(Array.isArray(endpoints) && endpoints.includes('audio'))){
+        reject('unsupported-type',id); continue;
+      }
     }
     const existing = metadata.get(id);
     if (existing && (speechTwins?.has(id) ||
@@ -451,7 +497,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     }
     // Read the budget from the reviewed override, never from an unreviewed gateway field of the same name.
     const imageCountBudget = kind === 'chat' && input.includes('image') ? applied?.image_count_budget ?? config.imageCountBudget : undefined;
-    const cleanedName = typeof row.name === 'string' ? row.name.replace(/[\x00-\x1f\x7f-\x9f]/g,'').slice(0,240) : '';
+    const cleanedName = typeof row.name === 'string' ? stripDisplayControls(row.name.slice(0,240)) : '';
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]${creditMetered ? ' [credit-metered]' : ''}`;
     const formats=kind==='tts'?speechFormats(id,row,applied):undefined;
@@ -484,6 +530,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const locked=kind!=='chat'?undefined:id.startsWith('no-think/')?'none':fixedEffort?id.slice(id.lastIndexOf('-')+1).toLowerCase():undefined;
     const always=kind==='chat'?[caps.always_reasons,caps.alwaysReasons,row.always_reasons,row.alwaysReasons].find(flag=>typeof flag==='boolean'):undefined;
     const details: ModelMetadata = {kind,raw:structuredClone(original),...(applied?{appliedOverrides:applied}:{}),tools,pricingStatus,
+      ...(kind==='chat' && typeof caps.structured_output==='boolean'?{structuredOutput:caps.structured_output}:{}),
       ...(remoteCompaction?{remoteCompaction}:{}),
       ...(locked?{fixedEffort:locked}:{}),...(typeof always==='boolean'?{alwaysReasons:always}:{}),
       ...(tracked?{limits:{contextLength,maxInputTokens,maxOutputTokens,contextWindow,maxTokens}}:{}),
@@ -503,8 +550,9 @@ export async function fetchCatalog(config: Config, key?: string, fetchImpl: type
   try {
     const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey,{signal,beforeNextPage});
     if(payload.data.length && !payload.data.some(row=>isModelId(record(row)?.id)))throw new GatewayError('OmniRoute models response has no usable model IDs','invalid-shape');
-    const state=headers.get('X-OmniRoute-Catalog')?.trim().toLowerCase();
-    return state==='last-good'||state==='stale'?{data:payload.data,lastGood:true}:{data:payload.data};
+    const state=catalogAvailability(headers);
+    if(state==='incomplete')throw new GatewayError('OmniRoute models catalog is incomplete','invalid-shape');
+    return state==='cached'?{data:payload.data,lastGood:true}:payload;
   } catch(error) {
     if(error instanceof GatewayError)throw new GatewayError(error.message.replace(/^OmniRoute (?!models )/,'OmniRoute models '),error.code,error.status);
     throw error;

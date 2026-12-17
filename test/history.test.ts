@@ -19,6 +19,39 @@ test('history keeps only a validated gateway count as fallback evidence',()=>{
   }
 });
 
+test('request history retains diagnostic token hints without counting a debit, estimate or cache credit',()=>{
+  const history=new RequestHistory().bind('fixture','main');
+  const observer=createRequestObserver('model','unknown',0);
+  observer.response({status:200,headers:{'x-omniroute-tokens-in':'4000','x-omniroute-tokens-out':'12','x-omniroute-response-cost':'8.21'}});
+  history.record(observer.finish({stopReason:'stop'},200));
+  const rows=history.select('current')!;
+  assert.deepEqual(rows[0].gatewayTokenHeaders,{input:4000,output:12});
+  assert.equal(rows[0].tokens?.total,undefined);
+  const summary=summarizeRequests(rows);
+  assert.equal(summary.delivered.unknown,1);assert.equal(summary.delivered.reported.usd,undefined);
+  assert.equal(summary.cache.savingsObservations,0);
+});
+
+test('latest, current and registry summaries only include dropped fields reported by each selected final response',()=>{
+  const history=new RequestHistory();
+  const parent=history.bind('fixture-parent','main');
+  const child=history.bind('fixture-child','sub');
+  const observe=(value:string)=>{
+    const observer=createRequestObserver('combo',undefined,0);
+    observer.response({status:200,headers:{'X-OmniRoute-Dropped-Fields':value}});
+    return observer.finish({stopReason:'stop'},10);
+  };
+  parent.record(observe('messages.*.name, unknown_private, tools'));
+  assert.deepEqual(parent.lastRequest?.droppedFields,{names:['messages.*.name','tools'],omitted:1});
+  child.record(observe('reasoning, user'));
+  parent.record(request('no-header'));
+  assert.equal(parent.lastRequest?.droppedFields,undefined);
+  assert.deepEqual(parent.select('current')?.map(row=>row.droppedFields),[undefined,{names:['messages.*.name','tools'],omitted:1}]);
+  assert.deepEqual(summarizeRequests(parent.select('current')!).droppedFields,{responses:1,count:3,omitted:1});
+  assert.deepEqual(summarizeRequests(parent.select('last 50')!).droppedFields,{responses:2,count:5,omitted:1});
+  assert.equal(summarizeRequests(parent.select('last 1')!).droppedFields,undefined);
+});
+
 test('history evicts globally in completion order without evicting the active parent’s last request',()=>{
   const history=new RequestHistory();
   const parent=history.bind('parent','main');const child=history.bind('child','sub');

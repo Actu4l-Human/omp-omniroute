@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm, mkdir, copyFile, cp, open, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
 import { join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
@@ -158,7 +160,7 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)
       assert.equal(request.method,'POST');
       const body=record(await request.json());assert.equal(body.model,'fixture-chat');
       const {name}=toolScenario;const callId=`call_${name}_1`;
-      const input=name==='read'?{path:fixturePath}:{query:name==='web_search'?searchQuery:'fixture-image'};
+      const input=name==='read'?{path:fixturePath}:name==='web_search'?{query:searchQuery}:{query:'fixture-image',offset:0,limit:1};
       // OMP also activates non-hidden extension tools alongside an explicit built-in list.
       const declared=records(body.tools).map(tool=>record(tool.function).name).filter(tool=>tool!=='report_issue');
       assert.deepEqual(declared.sort(),name==='omniroute_models'?['omniroute_models','omniroute_preflight','omniroute_route']:[name]);
@@ -177,6 +179,7 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)
       assert.equal(results.length,1);assert.equal(results[0].tool_call_id,callId);
       const expected=name==='read'?marker:name==='web_search'?searchMarker:'fixture-image';
       assert.ok(JSON.stringify(results[0].content).includes(expected),`${name} did not return the fixture marker`);
+      if(name==='omniroute_models')assert.match(JSON.stringify(results[0].content),/fixture-image · image .* · omniroute/);
       const toolCalls=messages.flatMap(message=>message.tool_calls===undefined?[]:records(message.tool_calls));
       assert.equal(toolCalls.length,1);const call=record(toolCalls[0].function);assert.equal(call.name,name);
       assert.equal(typeof call.arguments,'string');assert.deepEqual(JSON.parse(String(call.arguments)),input);
@@ -298,6 +301,10 @@ async function runChild(args:string[],env:Record<string,string>,input?:readonly 
   const stdin=input===undefined?'ignore':Buffer.from(input.map(frame=>JSON.stringify(frame)+'\n').join(''));
   const proc=Bun.spawn([...cliCommand,...args],{cwd:env.HOME,env,stdin,stdout:'pipe',stderr:'pipe',timeout:45000});
   const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);
+  checkChild(args,stdout,stderr,code);
+  return stdout;
+}
+function checkChild(args:string[],stdout:string,stderr:string,code:number){
   stdioSpecialties.assertNoSecrets(stdout,stderr);
   assertIsolated();
   if(nativeFailure)throw nativeFailure;
@@ -309,7 +316,61 @@ async function runChild(args:string[],env:Record<string,string>,input?:readonly 
     }
     assert.fail('OmniRoute model discovery: Failed to load extension. Check the extension entry point and its compatibility with the selected OMP CLI.');
   }
-  assert.equal(code,0,stderr+'\n'+stdout);return stdout;
+  assert.equal(code,0,stderr+'\n'+stdout);
+}
+// RpcClient consumes extension UI frames internally. Read the stock JSONL
+// protocol here so the check observes the menu a client actually receives.
+async function checkMenu(args:string[],env:Record<string,string>,media:boolean){
+  const before=calls.length;
+  const options=['--mode','rpc','--model','omniroute/fixture-chat',...args];
+  const prompts=[
+    {id:'menu',message:'/omniroute help media',notice:/\/omniroute media|Unknown or unavailable action/},
+    {id:'local-count',message:'/omniroute context count --model fixture-chat --reserve 0 -- Hello world!',notice:/OMP estimate/},
+    {id:'retired',message:'/omniroute-video generate private-fixture-marker',notice:/retired/},
+  ];
+  const proc=Bun.spawn([...cliCommand,...options],{cwd:env.HOME,env,stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:45000});
+  const stderr=new Response(proc.stderr).text(),lines:string[]=[],notes:string[]=[];
+  // Prompt success acknowledges admission. Closing stdin at that point can
+  // dispose the session before an async slash command delivers its result.
+  let step=0;
+  function send(){
+    const {id,message}=prompts[step];
+    proc.stdin.write(JSON.stringify({id,type:'prompt',message})+'\n');
+    return proc.stdin.flush();
+  }
+  try{
+    await send();
+    for await(const line of createInterface({input:Readable.fromWeb(proc.stdout)})){
+      lines.push(line);
+      const frame=record(JSON.parse(line));
+      if(frame.type==='response')assert.equal(frame.success,true,`RPC rejected ${frame.id}`);
+      if(frame.type!=='extension_ui_request'||frame.method!=='notify')continue;
+      const text=String(frame.message);
+      notes.push(text);
+      assert.notEqual(frame.messageType,'error',`Command ${prompts[step]?.id} failed`);
+      if(!prompts[step]?.notice.test(text))continue;
+      if(++step===prompts.length)await proc.stdin.end();
+      else await send();
+    }
+  }finally{
+    if(step<prompts.length)proc.kill();
+    await proc.exited;
+  }
+  checkChild(options,lines.join('\n'),await stderr,await proc.exited);
+  const menu=notes.find(text=>prompts[0].notice.test(text));
+  assert.ok(menu,'Missing local media help');
+  assert.equal(menu.includes('/omniroute media video'),media);
+  assert.equal(menu.includes('/omniroute media edit'),media);
+  const retired=notes.find(text=>text.includes('retired')&&text.includes('/omniroute help'));
+  assert.ok(retired);
+  assert.equal(retired.includes('/omniroute media video'),media);
+  const count=notes.find(note=>note.includes('OMP estimate'));
+  assert.ok(count,'The packaged OMP host must count a synthetic snippet locally.');
+  assert.deepEqual(JSON.parse(count).rows[0].cells.slice(0,3),['fixture-chat','OMP estimate','3']);
+  assert.doesNotMatch(count,/Hello world/);
+  assert.ok(!notes.join('').includes('private-fixture-marker'));
+  assert.ok(calls.slice(before).every(path=>path.endsWith('/models')||path.endsWith('/om-usage')),
+    'Help, local token counting and retired commands must never submit content');
 }
 const privateControls={OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true',OMNIROUTE_NO_LOG:'true'};
 function readWarmCache(path:string,version:string){
@@ -501,9 +562,10 @@ try {
   try {
     await rpc.start();
     const available=await rpc.getAvailableCommands();
-    for(const name of ['omniroute-video','omniroute-image-edit']){
-      assert.ok(!available.some(command=>command.name===name),`${name} must be opt-in`);
-    }
+    assert.deepEqual(available.filter(c=>c.name.startsWith('omniroute')).map(c=>c.name),['omniroute']);
+    const before=calls.length;
+    await rpc.promptAndWait('/omniroute usage json',undefined,5000);
+    assert.deepEqual(calls.slice(before),['/api/usage/om-usage'],'Grouped report runs locally, using stored quota only');
     assert.deepEqual(await rpc.setFastMode(true),{enabled:true,active:true});
     const fast=await rpc.promptAndWait('Run on the fast tier.',undefined,5000);
     assert.ok(JSON.stringify(fast).includes('0.0123'),'Reported cost missing on Fast turn');
@@ -515,6 +577,7 @@ try {
     await assert.rejects(rpc.setFastMode(true),/Fast mode is unavailable/);
   } finally {await rpc.stop();}
   assertIsolated();
+  await checkMenu(chatArgs,cliEnvironment(true),false);
   const fastSelector=await run([...chatArgs,'--model',`omniroute/${codexId}:fast`,'--mode','json','-p','Run with the fast selector.'],true);
   assert.ok(fastSelector.includes('0.0123'));
   assert.deepEqual(codexRequests.map(r=>[r.model,r.tier]),[[codexId,'priority'],[codexId,undefined],[codexId,'flex'],[codexId,'priority']]);
@@ -595,9 +658,7 @@ try {
   try {
     await optRpc.start();
     const available=await optRpc.getAvailableCommands();
-    for(const name of ['omniroute-video','omniroute-image-edit']){
-      assert.ok(available.some(command=>command.name===name && command.source==='extension'),`Missing ${name}`);
-    }
+    assert.deepEqual(available.filter(c=>c.name.startsWith('omniroute')).map(c=>[c.name,c.source]),[['omniroute','extension']]);
     toolScenario={name:'web_search',requests:0,followUp:false};
     const search=await optRpc.promptAndWait('Search for the loopback fixture.',undefined,10000);
     assert.equal(toolScenario.failure,undefined);assert.equal(toolScenario.requests,2);assert.equal(toolScenario.followUp,true);
@@ -605,5 +666,6 @@ try {
     assert.ok(JSON.stringify(search).includes('Search results verified.'));
   } finally {toolScenario=undefined;await optRpc.stop();}
   assertIsolated();
+  await checkMenu(headlessArgs,cliEnvironment(false,optEnv),true);
   console.log('CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search, video and image-edit commands.');
 } finally {denyProxy.stop(true);server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}

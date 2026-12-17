@@ -1,5 +1,5 @@
 import {createHmac} from 'node:crypto';
-import type {UsageReport} from '@oh-my-pi/pi-ai';
+import type {UsageLimit,UsageReport} from '@oh-my-pi/pi-ai';
 import {evidenceFor,type KeySignals} from './usage-evidence.ts';
 import type {SpendReport} from './spend.ts';
 import type {Config} from './catalog.ts';
@@ -10,7 +10,10 @@ import {accountProvider,aliasAccountId,matchesPrivateAccountId,spendPressure,ups
 
 export interface QuotaPoint {readonly at:number;readonly fraction:number;readonly cached?:true}
 export type QuotaHistory=ReadonlyMap<string,readonly QuotaPoint[]>;
-type HistoryFile=Record<string,QuotaPoint[]>;
+// A poll of a personal counter does not identify a new upstream sample. Keep
+// this distinction when merging pending observations with another run's file.
+type StoredPoint=QuotaPoint & {polled?:true};
+type HistoryFile=Record<string,StoredPoint[]>;
 type Listener=(key:string,summary:string,warning?:string)=>void;
 type QuotaSummary=Readonly<{text:string;expiresAt:number;meters:{name:string;used:number}[]}>;
 const retainedMs=30*24*60*60_000,summaryMs=5*60_000,maxSeries=128,maxPoints=32,maxAliases=128;
@@ -22,13 +25,13 @@ const isSample=(value:unknown):value is QuotaPoint=>{
  return !!r && typeof r.at==='number' && Number.isSafeInteger(r.at) && typeof r.fraction==='number' && r.fraction>=0 && r.fraction<=1;
 };
 
-function retainPoints(points:QuotaPoint[],now:number) {
- const observed:QuotaPoint[]=[];
- for(const {at,fraction,cached} of points.sort((a,b)=>a.at-b.at || Number(!!a.cached)-Number(!!b.cached))){
+function retainPoints(points:StoredPoint[],now:number) {
+ const observed:StoredPoint[]=[];
+ for(const {at,fraction,cached,polled} of points.sort((a,b)=>a.at-b.at || Number(!!a.cached)-Number(!!b.cached))){
   if(at<now-retainedMs || at>now)continue;
   const previous=observed.at(-1);
-  if(previous?.at===at || cached && previous?.fraction===fraction)continue;
-  observed.push({at,fraction,...(cached===true?{cached}:{})});
+  if(previous?.at===at || (cached===true || polled===true) && previous?.fraction===fraction)continue;
+  observed.push({at,fraction,...(cached===true?{cached}:{}),...(polled===true?{polled}:{})});
  }
  return observed.slice(-maxPoints);
 }
@@ -54,6 +57,15 @@ function mergeHistory(file:HistoryFile,additions:HistoryFile,now:number):History
  if(!changed)return file;
  const rows=Object.entries(result);
  return rows.length<=maxSeries?result:Object.fromEntries(rows.sort((a,b)=>b[1].at(-1)!.at-a[1].at(-1)!.at).slice(0,maxSeries));
+}
+
+// A blocked or expired measurement is not a new point, but the same cap can
+// still identify earlier readings. A provider-specific week cannot.
+function personalSeries(row:UsageLimit){
+ const {limit}=row.amount;
+ if(!limit || !(row.id==='personal:daily' || row.id==='personal:five-hour' || row.id==='personal:weekly' && row.scope.shared))return;
+ // A changed cap starts a different series. Only its keyed digest is stored.
+ return JSON.stringify([row.id,limit]);
 }
 
 /** Local quota observations: no polling, no credentials or private display labels in history. */
@@ -153,9 +165,15 @@ export class UsageInsights {
    if(fraction===undefined || !(fraction>=0 && fraction<=1) || usageFreshness(row,now))continue;
    const reset=row.window?.resetsAt;
    if(!id){
-    const measurement=alerts?spendPressure(row):undefined;
+    const measurement=spendPressure(row);
+    if(!measurement || measurement.at<=now-summaryMs || measurement.at>now)continue;
     const {used,limit}=row.amount;
-    if(measurement && !seenSpend.has(measurement.id) && used!==undefined && limit!==undefined && limit>0 && measurement.at>now-summaryMs && measurement.at<=now){
+    // Pricing refusals can force the native allowance to 100% below the cap.
+    if(history && measurement.id===row.id && used!==undefined && limit && fraction===Math.min(1,used/limit)){
+     const series=personalSeries(row);
+     if(series)additions[this.#selector(key,'personal-window',series)]=[{at:measurement.at,fraction,polled:true}];
+    }
+    if(alerts && !seenSpend.has(measurement.id) && used!==undefined && limit!==undefined && limit>0){
      seenSpend.add(measurement.id);
      const warnAt=measurement.threshold??threshold;
      // The rolling expiry changes as spend ages out; it is not a new fixed window.
@@ -214,7 +232,7 @@ export class UsageInsights {
   if(newlyHigh)warningParts.push(`Cached upstream quota: ${newlyHigh} ${newlyHigh===1?'window reached':'windows reached'} ${this.#config.quotaWarningPercent}% used`);
   if(spendWarnings.length)warningParts.push(...spendWarnings);
   if(keyWarnings>spendWarnings.length)warningParts.push(`${keyWarnings-spendWarnings.length} other spend windows reached their warning thresholds`);
-  const warning=warningParts.length?`${warningParts.join('. ')}. See /omniroute-usage.`:undefined;
+  const warning=warningParts.length?`${warningParts.join('. ')}. See /omniroute usage.`:undefined;
   for(const callback of this.#listeners){
    try {callback(key,text,warning);} catch { /* Notification/rendering cannot fail usage polling. */ }
   }
@@ -256,9 +274,11 @@ export class UsageInsights {
   const file=mergeHistory(readHistory(stored,now),readHistory(this.#samples,now),now);
   const output=new Map<string,readonly QuotaPoint[]>();
   for(const row of report.limits){
-   if(!aliasAccountId(row.scope.accountId))continue;
-   const points=file[this.#selector(key,'window',row.id)];
-   if(points?.length)output.set(row.id,points);
+   const account=aliasAccountId(row.scope.accountId);
+   const series=account?row.id:personalSeries(row);
+   if(!series)continue;
+   const points=file[this.#selector(key,account?'window':'personal-window',series)];
+   if(points?.length)output.set(row.id,account?points:points.map(({at,fraction})=>({at,fraction})));
   }
   return output;
  }

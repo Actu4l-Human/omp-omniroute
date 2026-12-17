@@ -322,7 +322,7 @@ async function healthAction(op:Operation,input:Record<string,unknown>){
 async function search(op:Operation,check:()=>void,input:unknown,limit:number){
   check();
   const binding=indexBinding(op),index=binding.get();
-  if(!index)throw invalid('No approved semantic index for this session and credential. Run /omniroute-semantic-index first.');
+  if(!index)throw invalid('No approved semantic index for this session and credential. Run /omniroute memory index first.');
   const checkIndex=()=>{
     check();
     if(binding.get()!==index)throw invalid('The approved semantic index expired or changed. Search results withheld.');
@@ -342,14 +342,14 @@ async function search(op:Operation,check:()=>void,input:unknown,limit:number){
 }
 
 function noArguments(op:Operation,args:string,name:string){
-  if(op.fromTool || args.trim())throw invalid(`Run /omniroute-semantic-${name} in the terminal without arguments. Paste text only in the dialog.`);
+  if(op.fromTool || args.trim())throw invalid(`Run /omniroute memory ${name} in the terminal without arguments. Paste text only in the dialog.`);
 }
 async function editIndex(op:Operation,args:string,replace:boolean){
   const check=guard(op);check();
   noArguments(op,args,replace?'reindex':'index');
   const binding=indexBinding(op),previous=binding.get();
-  if(replace && !previous)throw invalid('No approved semantic index to reindex. Run /omniroute-semantic-index first.');
-  if(!replace && previous)throw invalid('A collection is already indexed. Use /omniroute-semantic-reindex or /omniroute-semantic-forget.');
+  if(replace && !previous)throw invalid('No approved semantic index to reindex. Run /omniroute memory index first.');
+  if(!replace && previous)throw invalid('A collection is already indexed. Use /omniroute memory reindex or /omniroute memory forget.');
   let model:ExactModel,docs:readonly string[];
   const reuse='Re-embed current documents',paste='Paste replacement documents';
   const choice=replace?await op.choose('Reindex the approved semantic collection',[reuse,paste]):paste;
@@ -358,7 +358,7 @@ async function editIndex(op:Operation,args:string,replace:boolean){
   if(choice===reuse && previous){
     model=exactModel(op,previous.model,'embedding');docs=previous.documents;
   }else if(choice===paste){
-    const id=await op.input('Paste the exact embedding model ID from /omniroute-model');
+    const id=await op.input('Paste the exact embedding model ID from /omniroute model');
     check();
     if(!id)return;
     model=exactModel(op,id,'embedding');
@@ -401,16 +401,16 @@ export const retrievalActions:NativeAction[]=[
 ];
 
 export const retrievalCommands:OperationCommand[]=[
-  {name:'omniroute-semantic-index',description:'Index a terminal-selected collection of pasted documents after explicit approval.',run:(op,args)=>editIndex(op,args,false)},
-  {name:'omniroute-semantic-reindex',description:'Re-embed or replace the current approved semantic collection.',run:(op,args)=>editIndex(op,args,true)},
-  {name:'omniroute-semantic-search',description:'Search the approved semantic collection with a terminal-entered query.',async run(op,args){
+  {name:'memory index',description:'Index a terminal-selected collection of pasted documents after explicit approval.',run:(op,args)=>editIndex(op,args,false)},
+  {name:'memory reindex',description:'Re-embed or replace the current approved semantic collection.',run:(op,args)=>editIndex(op,args,true)},
+  {name:'memory search',description:'Search the approved semantic collection with a terminal-entered query.',async run(op,args){
     const check=guard(op);check();noArguments(op,args,'search');
-    if(!indexBinding(op).get())throw invalid('No approved semantic index for this session and credential. Run /omniroute-semantic-index first.');
+    if(!indexBinding(op).get())throw invalid('No approved semantic index for this session and credential. Run /omniroute memory index first.');
     const query=await op.input('Semantic query to send (no credentials)');
     check();
     if(query)await search(op,check,query,5);
   }},
-  {name:'omniroute-semantic-forget',description:'Forget the approved collection from this session; nothing is sent to the gateway.',async run(op,args){
+  {name:'memory forget',description:'Forget the approved collection from this session; nothing is sent to the gateway.',async run(op,args){
     const check=guard(op,false);check();noArguments(op,args,'forget');
     const binding=indexBinding(op),index=binding.get();
     if(!index){op.notify('No approved semantic collection is stored for this session.');return;}

@@ -1,7 +1,9 @@
-import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {PROVIDER} from './catalog.ts';
 import {summarizeRequests,type RequestInspection} from './history.ts';
-import {redactCredentials,validCredential} from './redaction.ts';
+import {redactCredentials} from './redaction.ts';
+import {operatorKey} from './registry-guard.ts';
 import type {Registration} from './registration.ts';
 import {redactText,routeLabel,type RequestRecord} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
@@ -9,6 +11,7 @@ import type {Activity} from './activity.ts';
 import type {WidgetSnapshot} from './native-ui.ts';
 import {cacheLifetime} from './context-metrics.ts';
 import {currentAuthority} from './session-access.ts';
+import {branchRevision} from './recovery.ts';
 
 export async function openRequestInspector(ctx:ExtensionContext,inspection:RequestInspection,initial?:'cache'):Promise<boolean> {
   if(!ctx.hasUI || typeof ctx.ui?.custom!=='function' || ctx.mode && ctx.mode!=='tui')return false;
@@ -114,17 +117,24 @@ const selectedOmniRoute=(ctx:ExtensionContext,baseUrl:string)=>{
   return model?.provider===PROVIDER && model.baseUrl===baseUrl?model.id:undefined;
 };
 const quotaText=(value:string,key:string)=>redactText(redactCredentials(value,[key])).trim();
+const layouts=[
+  {value:'off',name:'Off',description:'Hide the widget for this session'},
+  {value:'compact',name:'Compact',description:'One line with connection and selected model'},
+  {value:'standard',name:'Standard',description:'Adds available costs, timing and context'},
+  {value:'expanded',name:'Expanded',description:'Adds route, tier, cache, fallback and available quota details'},
+] as const;
 
-export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insights:UsageInsights,activity?:Activity):void {
+export function registerUsageWidget({pi,add}:ActionHost,provider:Registration,insights:UsageInsights,activity?:Activity):void {
   let mode=provider.state.config.widgetMode;
   let widget:typeof import('./native-ui.ts').composerWidget|undefined,loading=false;
   let enabledOverride:boolean|undefined;
   let active:ActiveView|undefined;
   let unsubscribe:(()=>void)|undefined;
-  let mainVisible=true,focusRevision=0;
+  let mainVisible=true,focusRevision=0,layoutRevision=0,choosing=false;
   if(activity)activity.onLayout=(layout,ctx)=>{
     enabledOverride=layout===undefined?undefined:layout!=='off';
     mode=layout && layout!=='off'?layout:provider.state.config.widgetMode;
+    layoutRevision++;
     if(ctx)update(ctx);
   };
   const enabled=()=>enabledOverride??provider.state.config.statusWidget;
@@ -252,11 +262,9 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
     const revision=focusRevision,sessionId=wireId;
     // OmniRoute registers API-key login only. Never refresh OAuth or change
     // OMP's sticky credential selection just to display passive observations.
-    const {authStorage}=ctx.modelRegistry;
-    if(authStorage?.credentials?.hasOAuth?.(PROVIDER) || authStorage?.keys?.source?.(PROVIDER)?.kind==='oauth')return;
-    const options={signal:diagnostic,recordAffinity:false};
-    const effective=validCredential(await (authStorage?.keys?.get
-      ?authStorage.keys.get(PROVIDER,sessionId,options):ctx.modelRegistry.getApiKeyForProvider(PROVIDER,sessionId,options)));
+    if(!diagnostic || ctx.modelRegistry.authStorage?.credentials?.hasOAuth?.(PROVIDER))return;
+    const deadline=AbortSignal.any([diagnostic,AbortSignal.timeout(Math.min(2000,provider.state.config.timeoutMs))]);
+    const effective=await operatorKey(ctx.modelRegistry,sessionId,deadline);
     if(!effective || key!==undefined && key!==effective || diagnostic?.aborted || !fresh(view) ||
       generation!==credentialsGeneration(ctx) || wireId!==provider.wireSessionId(ctx))return;
     // Focus controls the main composer's visibility, not quota notifications.
@@ -304,6 +312,38 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
   function restoreCachedQuota():void {
     if(enabled() && inspect() && insights.hasCachedSummary())void observe().catch(()=>{});
   }
+  async function apply(ctx:ExtensionContext,choice:string):Promise<void> {
+    if(choice==='compact' || choice==='standard' || choice==='expanded')mode=choice;
+    if(choice){enabledOverride=choice!=='off';layoutRevision++;}
+    update(ctx);
+    if(choice && enabled())restoreCachedQuota();
+    // Report before awaiting persistence so the notice cannot reach a later session.
+    ctx.ui.notify(`omniroute widget ${enabled()?'on':'off'}.${!enabled()?'':!inspect()?' Request inspection is off.':' Shown above the editor when an omniroute model is selected.'}`,'info');
+    if(choice && activity && provider.state.config.sessionRecovery){
+      const layout=enabled()?mode:'off',revision=layoutRevision;
+      const authority=await currentAuthority(ctx,{provider}).catch(()=>undefined);
+      if(authority?.current() && revision===layoutRevision)activity.saveLayout(authority.key,layout);
+    }
+  }
+  async function choose(ctx:ExtensionContext,signal:AbortSignal):Promise<void> {
+    const {inspection,state}=provider,{config}=state,binding=inspection.binding,session=ctx.sessionManager.getSessionId();
+    const generation=credentialsGeneration(ctx),wire=provider.wireSessionId(ctx),branch=branchRevision(ctx);
+    const revision=layoutRevision,focus=focusRevision,before=enabled()?mode:'off';
+    // Passive: checks only local state, never resolves a key or contacts the gateway.
+    const current=()=>!signal.aborted && provider.state===state && state.config===config && provider.inspection===inspection &&
+      inspection.binding===binding && session===ctx.sessionManager.getSessionId() && generation===credentialsGeneration(ctx) &&
+      wire===provider.wireSessionId(ctx) && branch===branchRevision(ctx) && revision===layoutRevision && focus===focusRevision &&
+      mainVisible && widgetContext(ctx) && provider.ownsSource(ctx) && ctx.isIdle();
+    if(choosing || !binding || !current())return;
+    const options=layouts.map(({value,name,description})=>({label:value===before?`${name} · current`:name,description}));
+    let selected:string|undefined;
+    choosing=true;
+    try{
+      selected=await ctx.ui.select('omniroute widget · this session',options,{signal,timeout:60000,initialIndex:layouts.findIndex(({value})=>value===before)});
+    }finally{choosing=false;}
+    const value=layouts[options.findIndex(({label})=>label===selected)]?.value;
+    if(value && value!==before && current())await apply(ctx,value);
+  }
   widgets.set(provider,update);
   // This is not a session lifecycle hook; it fires on the main session when
   // the interactive editor changes between the main and child views.
@@ -315,8 +355,8 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
     update(ctx);
     if(mainVisible)restoreCachedQuota();
   });
-  pi.registerCommand('omniroute-widget',{
-    description:'Show or change the optional omniroute widget for this OMP session: /omniroute-widget [on|off|compact|standard|expanded]',
+  add('setup widget',{
+    description:'Choose or change the session widget: [on|off|compact|standard|expanded]',
     getArgumentCompletions:prefix=>{
       const matches=['on','off','compact','standard','expanded'].filter(value=>value.startsWith(prefix.trim())).map(value=>({value,label:value}));
       return matches.length?matches:null;
@@ -325,21 +365,14 @@ export function registerUsageWidget(pi:ExtensionAPI,provider:Registration,insigh
       const choice=args.trim();
       const layout=choice==='compact' || choice==='standard' || choice==='expanded';
       if(choice && !layout && choice!=='on' && choice!=='off'){
-        ctx.ui.notify('Usage: /omniroute-widget [on|off|compact|standard|expanded]','warning');return;
+        ctx.ui.notify('Usage: /omniroute setup widget [on|off|compact|standard|expanded]','warning');return;
       }
       if(!widgetContext(ctx) || !provider.ownsSource(ctx)){
         ctx.ui.notify('The omniroute widget is available in the active main terminal session.','info');return;
       }
-      if(layout)mode=choice;
-      if(choice)enabledOverride=choice!=='off';
-      update(ctx);
-      if(choice && enabled())restoreCachedQuota();
-      if(choice && activity && provider.state.config.sessionRecovery){
-        const layout=enabled()?mode:'off';
-        const authority=await currentAuthority(ctx,{provider}).catch(()=>undefined);
-        if(authority?.current() && layout===(enabled()?mode:'off'))activity.saveLayout(authority.key,layout);
-      }
-      ctx.ui.notify(`omniroute widget ${enabled()?'on':'off'}.${!enabled()?'':!inspect()?' Request inspection is off.':' Shown above the editor when an omniroute model is selected.'}`,'info');
+      const signal=provider.inspection.diagnosticSignal;
+      if(!choice && signal && mainVisible && typeof ctx.ui.select==='function' && ctx.isIdle())return choose(ctx,signal);
+      await apply(ctx,choice);
     },
   });
 }

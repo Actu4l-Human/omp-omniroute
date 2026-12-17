@@ -1,8 +1,8 @@
 import type {Catalog} from './catalog.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {credentialDigest,type Operation} from './operations.ts';
-import {containsCredential} from './redaction.ts';
+import type {Operation} from './operations.ts';
+import {containsCredential,credentialDigest} from './redaction.ts';
 
 type Preference={model:string;voice:string;vendor:string;proof:string};
 const limit=256;
@@ -25,6 +25,13 @@ function matches(catalog:Catalog,id:string,vendor:string){
   return (!owner || owner===vendor) && (prefix===vendor || owner===vendor &&
     (vendor==='elevenlabs' && prefix==='el' || vendor==='fishaudio' && prefix==='fish'));
 }
+export const voiceVendors=['elevenlabs','fishaudio'] as const;
+export function defaultVoiceVendors(op:Operation){
+  if(!op.store?.update || !op.catalogCurrent())return [];
+  const {catalog}=op;
+  return voiceVendors.filter(vendor=>catalog.models.some(row=>row.kind==='tts' && matches(catalog,row.id,vendor) && !op.hasSecret(row.id)));
+}
+
 export async function applyVoiceDefaults(catalog:Catalog,store:LocalStore,key:string,baseUrl:string){
   if(!catalog.models.some(row=>row.kind==='tts'))return;
   const saved=records(await store.read('voices').catch(()=>undefined));
@@ -48,11 +55,11 @@ export async function savedVoices(op:Operation,action:'favourites'|'defaults'|'c
   if(!op.current())return;
   if(action==='favourites'||action==='defaults'){
     await op.report({title:`omniroute · voice ${action}`,headers:['Provider','Model','Voice ID'],rows:owned.map(row=>({cells:[row.vendor,row.model||'—',row.voice]})),
-      empty:`No saved voice ${action} for this credential.`,notes:[defaults?'Clear a model preference with /omniroute-voices clear.':'Use voice_id in tts or remove a favourite with /omniroute-voices remove.']});return;
+      empty:`No saved voice ${action} for this credential.`,notes:[defaults?'Clear a model preference with /omniroute media voices clear.':'Use voice_id in tts or remove a favourite with /omniroute media voices remove.']});return;
   }
   if(!owned.length){op.notify('No matching voice preferences.');return;}
   const labels=owned.map(row=>`${row.model||row.vendor} · ${row.voice}`);
-  const label=await op.choose(defaults?'Clear the saved speech default':'Remove a favourite voice',labels);
+  const label=await op.choose(defaults?'Clear the saved speech default':'Remove a favourite voice',labels,'private');
   const selected=label && owned[labels.indexOf(label)];
   if(!selected || !await op.confirm('Remove this local voice preference?',label) || !op.current())return;
   await op.store.update('voices',old=>op.current()?records(old).filter(row=>row.proof!==selected.proof):old);
@@ -84,7 +91,7 @@ export async function selectVoice(op:Operation,vendor:string,voice:string,favour
     return [{...entry,proof},...other.slice(0,limit-1)];
   });
   if(!saved || !op.current())return;
-  if(favourite){op.notify('Favourite voice saved. Use /omniroute-voices favourites.');return;}
+  if(favourite){op.notify('Favourite voice saved. Use /omniroute media voices favourites.');return;}
   const refreshed=await op.refresh?.();
-  if(op.current())op.notify(refreshed?'Voice preference saved and catalog refreshed.':'Voice preference saved. Run /omniroute-refresh to update the native speech model.',refreshed?'info':'warning');
+  if(op.current())op.notify(refreshed?'Voice preference saved and catalog refreshed.':'Voice preference saved. Run /omniroute status refresh to update the native speech model.',refreshed?'info':'warning');
 }

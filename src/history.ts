@@ -21,6 +21,7 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
   const discarded:{count:number;reasons:Record<string,number>;tokens:number;reportedCount:number;reportedUsd?:number;unpriced:number}=
     {count:0,reasons:{},tokens:0,reportedCount:0,unpriced:0};
   let failedRequests=0,failedAttempts=0;
+  let droppedFields:{responses:number;count:number;omitted:number}|undefined;
   for(const row of rows){
     const failed=isFailed(row);
     if(failed)failedRequests++;
@@ -54,6 +55,12 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
       cache.savedUsd=(cache.savedUsd??0)+row.costSavedUsd;
     }
     if(row.providerLatches)addCounts(providerLatches,row.providerLatches);
+    if(row.droppedFields){
+      droppedFields??={responses:0,count:0,omitted:0};
+      droppedFields.responses++;
+      droppedFields.count+=row.droppedFields.names.length+row.droppedFields.omitted;
+      droppedFields.omitted+=row.droppedFields.omitted;
+    }
     if(row.retries){
       retries.requests++;
       retries.count+=row.retries.count;
@@ -70,7 +77,8 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
       addCounts(discarded.reasons,reasons);
     }
   }
-  return {requests:rows.length,failedRequests,failedAttempts,cache,providerLatches,retries,delivered,failedFinal,discarded};
+  return {requests:rows.length,failedRequests,failedAttempts,cache,providerLatches,retries,delivered,failedFinal,discarded,
+    ...(droppedFields?{droppedFields}:{})};
 }
 
 const capacity=50;
@@ -95,11 +103,13 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
-    gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency}=record;
+    gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
     ...(record.measurement?{measurement:record.measurement}:{}),
     gatewayVersion,status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,
     ...(fallbackAttempts!==undefined?{fallbackAttempts}:{}),
+    ...(droppedFields?{droppedFields}:{}),
+    ...(record.gatewayTokenHeaders?{gatewayTokenHeaders:record.gatewayTokenHeaders}:{}),
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,
     discardedAttempts,retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,

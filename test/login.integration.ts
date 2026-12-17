@@ -4,11 +4,19 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {AuthStorage,getOAuthProviders,isLoginListed} from '@oh-my-pi/pi-ai';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
-import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {createTestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
 import {installOmniRoute} from '../src/extension.ts';
+import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {completeOmniRouteArguments} from '../src/composer.ts';
+import {RequestHistory} from '../src/history.ts';
+import {sessionAccess} from '../src/session-access.ts';
+import {registerDiagnosticCommands} from '../src/commands.ts';
+import {runOperation} from '../src/operations.ts';
 
 const provider='omniroute',rootUrl='https://gateway.invalid/team/v1',key='fixture-saved-api-key';
 // The host's actual component is TSX, not a runtime import of the extension.
@@ -27,6 +35,83 @@ async function pickLogin(auth:AuthStorage){
     expect(selected).toBe(provider);
   }finally{term.dispose();}
 }
+
+async function isolatedRegistry(run:(auth:AuthStorage,registry:ModelRegistry,settings:Settings,database:string)=>Promise<void>){
+  const root=await mkdtemp(join(tmpdir(),'omp-operator-keys-')),database=join(root,'auth.db');
+  const auth=await AuthStorage.create(database);
+  try{
+    const settings=Settings.isolated();
+    const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,settings,cacheDbPath:join(root,'catalog.db'),
+      fetch:async()=>{throw new Error('Registry must not use the network');}});
+    await run(auth,registry,settings,database);
+  }finally{auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+}
+
+test('basic completions distinguish an OMP config override from a fallback with the same source kind',async()=>{
+  await isolatedRegistry(async(auth,modelRegistry)=>{
+    const config=readConfig({OMNIROUTE_BASE_URL:rootUrl}),catalog=mapCatalog({data:[{id:'vendor/private-model'}]},config);
+    const ctx={hasUI:true,agent:{kind:'main'},modelRegistry,sessionManager:{getSessionId:()=> 'fixture-session'}} as unknown as ExtensionContext;
+    const access=sessionAccess({on(){}} as ExtensionAPI,{
+      envKey:key,fetchImpl:async()=>{throw new Error('No gateway request expected');},
+      provider:{state:{config,catalog,lastSuccess:1},inspection:new RequestHistory().bind('fixture-session','main'),
+        ownsSource:()=>true,wireSessionId:()=>undefined,ownsCatalog:(value:string)=>value===key} as never,
+    });
+    const choices=()=>completeOmniRouteArguments('model','vendor/',access.snapshot())?.map(item=>item.value);
+    let lookups=0;
+    auth.keys.setResolver(async reference=>{lookups++;return reference;});
+    auth.keys.setConfig(provider,'another-key');
+    await access.update(ctx);
+    expect(choices()).toEqual([]);
+    auth.keys.setConfig(provider,key,{fallback:true});
+    await access.update(ctx);
+    const before=lookups;
+    expect(choices()).toEqual(['vendor/private-model']);
+    expect(choices()).toEqual(['vendor/private-model']);
+    expect(lookups).toBe(before);
+    auth.keys.setConfig(provider,'another-key');
+    const changed=access.update(ctx);
+    expect(choices()).toEqual([]);
+    await changed;
+    expect(choices()).toEqual([]);
+  });
+});
+
+test('usage and operator lookups honor a stored login without recording a chat pin or bypassing disabled providers',async()=>{
+  await isolatedRegistry(async(auth,modelRegistry,settings,database)=>{
+    const wire='fixture-wire';
+    await auth.credentials.set(provider,{type:'api_key',source:'login',key});
+    const notices:string[]=[];
+    const ctx={modelRegistry,hasUI:false,sessionManager:{getSessionId:()=>wire},
+      ui:{notify:(message:string)=>notices.push(message)}} as unknown as ExtensionContext;
+    const config=readConfig({OMNIROUTE_BASE_URL:rootUrl});
+    const urls:string[]=[];
+    const fetchImpl:typeof fetch=async(input,init)=>{
+      urls.push(new Headers(init?.headers).get('authorization')===`Bearer ${key}`?new URL(String(input)).pathname:'unexpected credential');
+      return Response.json({allowed:true});
+    };
+    let usage:(args:string,ctx:ExtensionContext)=>Promise<void>;
+    registerDiagnosticCommands({pi:{} as ExtensionAPI,add:(path,action)=>{if(path==='usage')usage=action.handler;}},
+      config,fetchImpl,{},()=>{},()=>{});
+    const registration={state:{config,catalog:mapCatalog({data:[{id:'fixture-chat'}]},config)},inspection:new RequestHistory().bind(wire,'main'),
+      ownsSource:()=>true,ownsCatalog:(value:string)=>value===key,wireSessionId:()=>wire} as never;
+    const inspect=()=>runOperation({ctx,provider:registration,fetchImpl},async op=>{
+      await op.request('models/health',{query:{ids:'fixture-chat'}});
+    });
+    const peer=await AuthStorage.create(database);
+    try{await peer.credentials.set('unrelated',{type:'api_key',key:'fixture-unrelated-key'});}
+    finally{peer.close();}
+    await usage!('json',ctx);await inspect();
+    expect(notices).toEqual([]);
+    expect(urls).toEqual(['/team/api/usage/om-usage','/team/v1/models/health']);
+    expect(auth.sessions.sticky?.(provider,wire)).toBeUndefined();
+    cfgDisabledProviders.set(settings,[provider]);
+    await usage!('json',ctx);await inspect();
+    expect(urls).toHaveLength(2);
+    cfgDisabledProviders.set(settings,[]);
+    await modelRegistry.getApiKeyForProvider(provider,wire);
+    expect(auth.sessions.sticky?.(provider,wire)?.type).toBe('api_key');
+  });
+});
 
 test('a generated provider blocks duplicate registration and a conflict introduced in the login dialog receives no bearer',async()=>{
   const root=await mkdtemp(join(tmpdir(),'omp-managed-source-'));
@@ -49,13 +134,13 @@ test('a generated provider blocks duplicate registration and a conflict introduc
     await expect(first.login({onAuth(){},onBrowserSession:async()=>{},onPrompt:async prompt=>{
       if(prompt.secret)await writeFile(file,yaml);
       return answers.shift()!;
-    }})).rejects.toThrow(/omniroute-setup/);
+    }})).rejects.toThrow(/omniroute setup/);
     expect(calls).toEqual([]);
     for(const settings of [{OMNIROUTE_BASE_URL:rootUrl,OMNIROUTE_API_KEY:key},{OMNIROUTE_API_KEY:key}]){
       registered.length=0;commands.clear();await load(settings);
       const notices:string[]=[];
-      await commands.get('omniroute-doctor')!.handler('',{ui:{notify:(text:string)=>notices.push(text)}} as never);
-      expect(notices.join(' ')).toContain('/omniroute-setup');
+      await commands.get('omniroute')!.handler('doctor',{ui:{notify:(text:string)=>notices.push(text)}} as never);
+      expect(notices.join(' ')).toContain('/omniroute setup');
       expect(notices.join(' ')).not.toContain(key);
       expect(registered).toEqual([]);
       expect(calls).toEqual([]);

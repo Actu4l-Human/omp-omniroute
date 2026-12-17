@@ -48,6 +48,8 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   const profile={agentDir:join(cwd,'profile'),profilesDir:join(cwd,'profiles'),name:'default',broker:false};
   const settings={OMNIROUTE_API_KEY:key,OMNIROUTE_BASE_URL:`http://127.0.0.1:${address.port}/team/v1`,OMNIROUTE_JOBS:'true',OMNIROUTE_BATCHES:'true'};
   let active=key,approve=false;
+  const picks:string[]=[];
+  const shared:string[]=[];
   const notices:string[]=[],confirmations:string[]=[];
   async function connect(){
     let registration:ProviderConfig|undefined;
@@ -57,27 +59,42 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
     assert.ok(registration?.fetchDynamicModels);await registration.fetchDynamicModels(key);
     const ctx={mode:'tui',cwd,hasUI:true,sessionManager:{getSessionId:()=> 'operation-owner'},agent:{kind:'main'},isIdle:()=>true,
       modelRegistry:{getApiKeyForProvider:async()=>active,getProviderWebSearch:()=>registration!.webSearch},
-      ui:{input:async()=>secret,notify:(msg:string)=>notices.push(msg),confirm:async(title:string,info:string,options:{initialIndex:number})=>{
+      ui:{input:async(label:string)=>label.includes('response ID')?responseId:secret,
+        select:async(label:string,options:string[])=>{
+          shared.push(label,...options);
+          if(options.includes(picks[0]))return picks.shift();
+        },
+        searchSelect:async(_label:string,source:any,{signal}:{signal:AbortSignal})=>{
+          const page=await source.search('',undefined,signal);
+          const item=page.items.find((row:any)=>row.label===picks[0]);
+          if(item){picks.shift();return item.value;}
+        },
+        notify:(msg:string)=>notices.push(msg),confirm:async(title:string,info:string,options:{initialIndex:number})=>{
         assert.equal(options.initialIndex,1);confirmations.push(`${title}: ${info}`);return approve;
       }}} as unknown as ExtensionCommandContext;
-    return async(name:string,args:string)=>commands.get(`omniroute-${name}`)!.handler(args,ctx);
+    return async(name:string,args:string)=>commands.get('omniroute')!.handler(`${name} ${args}`,ctx);
   }
   await writeFile(join(cwd,'work.jsonl'),input);
   const run=await connect();
-  await run('jobs','start '+model);await run('batches','submit work.jsonl');
+  await run('jobs','start '+model);await run('jobs batches','submit work.jsonl');
   assert.equal(confirmations.length,2);assert.deepEqual(paths,['GET /team/v1/models?limit=500']);
-  approve=true;await run('jobs','start '+model);await run('batches','submit work.jsonl');
+  approve=true;await run('jobs','start '+model);await run('jobs batches','submit work.jsonl');
   assert.deepEqual(paths.slice(1),['POST /team/v1/responses','POST /team/v1/files','POST /team/v1/batches']);
   assert.partialDeepStrictEqual(bodies[0],{input:secret,model,background:true,stream:false,store:true});
   assert.deepEqual(bodies[1],{purpose:'batch',name:'work.jsonl',content:input});
   assert.deepEqual(bodies[2],{endpoint:'/v1/responses',input_file_id:file,completion_window:'24h'});
   const reopened=await connect(),count=paths.length;
-  active='different-key';await reopened('jobs',`status ${responseId}`);await reopened('batches',`status ${batch}`);
+  active='different-key';await reopened('jobs',`status ${responseId}`);await reopened('jobs batches',`status ${batch}`);
   assert.equal(paths.length,count);
-  active=key;await reopened('jobs',`result ${responseId} job.txt`);await reopened('batches',`result ${batch} results.jsonl`);
+  active=key;await reopened('jobs',`result ${responseId} job.txt`);await reopened('jobs batches',`result ${batch} results.jsonl`);
   assert.equal(await readFile(join(cwd,'job.txt'),'utf8'),'job answer');assert.equal(await readFile(join(cwd,'results.jsonl'),'utf8'),output);
   assert.deepEqual(paths.slice(count),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`,`GET /team/v1/files/${result}/content`]);
-  await reopened('batches',`result ${batch} results.jsonl`);assert.equal(paths.length,count+3);
+  await reopened('jobs batches',`result ${batch} results.jsonl`);assert.equal(paths.length,count+3);
+  picks.push('Status','Select a saved batch',`${batch} · /v1/responses`,'Check status');
+  await reopened('jobs','');await reopened('jobs batches','');
+  assert.deepEqual(picks,[]);
+  assert.doesNotMatch(shared.join('\n'),new RegExp(`${batch}|${file}|${responseId}`));
+  assert.deepEqual(paths.slice(count+3),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`]);
   await reopened('usage','pools codex');
   assert.match(notices.at(-1)!,/self:usage.*403/);assert.equal(paths.at(-1),'GET /team/v1/me/quota/codex');
   const prefs=join(profile.agentDir,'omniroute');

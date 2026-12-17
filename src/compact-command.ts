@@ -1,10 +1,11 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
-import type {ExtensionAPI,ExtensionContext,SessionBeforeCompactEvent,SessionBeforeCompactResult} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionContext,SessionBeforeCompactEvent,SessionBeforeCompactResult} from '@oh-my-pi/pi-coding-agent';
+import type {ActionHost} from './command-router.ts';
 import {PROVIDER} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
 import type {runRemoteCompaction as runNative} from './compaction.ts';
-import {credentialDigest,runOperation,type OperationHost} from './operations.ts';
-import {containsCredential} from './redaction.ts';
+import {runOperation,type OperationHost} from './operations.ts';
+import {containsCredential,credentialDigest} from './redaction.ts';
 import {roleSettings} from './role-diagnostics.ts';
 import {currentAuthority} from './session-access.ts';
 import {sessionTag} from './telemetry.ts';
@@ -37,7 +38,7 @@ async function privacyPolicy(ctx:ExtensionContext,profileDir?:string){
 
 /** The global SDK endpoint switch bypasses the extension's transport. Keep the
  * authorization local to one explicit foreground compact, never a cached row. */
-export function registerCompaction(pi:ExtensionAPI,host:OperationHost){
+export function registerCompaction({pi,add}:ActionHost,host:OperationHost){
   const {provider}=host,scope=new AsyncLocalStorage<Ticket>();
   let armed:Ticket|undefined;
   pi.on('session_before_compact',async(event,ctx)=>{
@@ -46,14 +47,16 @@ export function registerCompaction(pi:ExtensionAPI,host:OperationHost){
     armed.claimed=true;
     try{return await armed.run(event,ctx);}catch{return {cancel:true};}
   });
-  pi.registerCommand('omniroute-compact',{description:'Review one native compaction of a verified Responses conversation',async handler(args,ctx){
-    if(args.trim()){ctx.ui.notify('Usage: /omniroute-compact (current verified Responses model only)','warning');return;}
+  add('context compact',{description:'Review one native compaction of a verified Responses conversation',async handler(args,ctx){
+    if(args.trim()){ctx.ui.notify('Usage: /omniroute context compact (current verified Responses model only)','warning');return;}
     await runOperation({...host,ctx},async op=>{
       const {config}=op,session=ctx.sessionManager,id=session.getSessionId(),leaf=session.getLeafId?.();
       const model=ctx.models.current(),wire=provider.wireSessionId(ctx);
-      const available=()=>ctx.hasUI && ctx.mode==='tui' && ctx.agent?.kind==='main' && !ctx.hasPendingMessages?.() &&
+      const catalog=provider.state.catalog;
+      const attached=()=>ctx.hasUI && ctx.mode==='tui' && ctx.agent?.kind==='main' && !ctx.hasPendingMessages?.() &&
         ctx.sessionModes?.getState().plan.status!=='active' && session===ctx.sessionManager && session.getLeafId?.()===leaf &&
-        op.current() && op.catalogCurrent() && provider.readiness(ctx) && provider.state.config===config && model===ctx.models.current();
+        provider.state.catalog===catalog && provider.readiness(ctx) && provider.state.config===config && model===ctx.models.current();
+      const available=()=>op.current() && op.catalogCurrent() && attached();
       if(!id || !leaf || !model || model.provider!==PROVIDER || model.api!=='openai-responses' || model.baseUrl!==config.baseUrl ||
         !config.remoteCompaction || config.leases || config.bypassCache || config.bypassMemory || config.noLog || config.compression ||
         !ctx.isIdle() || !available() || !ctx.compact || armed || op.hasSecret(model.id)){
@@ -71,6 +74,7 @@ export function registerCompaction(pi:ExtensionAPI,host:OperationHost){
       if(!allowed() || !ctx.isIdle() || !await op.confirm(`Approve native ${mode.toUpperCase()} compaction?`,
         `Send the current conversation history, including messages, tool output and any retained attachments, to ${model.id} via the configured gateway. This may contain private text and incur charges. The extension cannot apply OMP’s private obfuscator. Confirm only if this history is safe to share.\nOMP will save the provider’s opaque replacement history. Replay requires this exact model, gateway, key and session. No automatic retry or fallback.`))return;
       const authority=await currentAuthority(ctx,host);
+      if(authority && !op.current())await op.revalidate!();
       if(!authority || !allowed() || !ctx.isIdle() || !authority.current() ||
         credentialDigest(authority.key,config.baseUrl,'compact')!==op.hash('compact'))return;
       const restricted=host.activity?.guard(ctx,authority.key);
@@ -78,13 +82,16 @@ export function registerCompaction(pi:ExtensionAPI,host:OperationHost){
       // Abort the host operation too, before its 30-second extension deadline:
       // a timed-out hook without a result can otherwise start OMP's summarizer.
       const deadline=AbortSignal.any([op.signal,AbortSignal.timeout(24_000)]);
-      let completed=false,attempted=false;
+      let completed=false,attempted=false,revoked:unknown;
       let result:Awaited<ReturnType<typeof runNative>>|undefined;
       const journal=accounting?.journalCompletion?.(session,{purpose:'compaction:remote',usageOnly:true});
       const ticket:Ticket={claimed:false,async run(event,active){
         const signal=AbortSignal.any([deadline,event.signal]);
+        // After the single POST, finish reading privately across an unrelated
+        // auth-store update. Require fresh proof before returning any history.
         const current=()=>armed===ticket && !signal.aborted && !event.customInstructions && active.sessionManager===session &&
-          active.modelRegistry===ctx.modelRegistry && active.models.current()===model && allowed() && authority.current();
+          active.modelRegistry===ctx.modelRegistry && active.models.current()===model &&
+          (attempted?authority.bound() && attached() && policy():allowed() && authority.current());
         if(!current())return {cancel:true};
         const response=await runRemoteCompaction({mode,model,baseUrl:config.baseUrl,preparation:event.preparation,apiKey:authority.key,
           ownerTag:sessionTag(id),sessionTag:config.stickySessions && wire?sessionTag(wire):undefined,
@@ -98,6 +105,9 @@ export function registerCompaction(pi:ExtensionAPI,host:OperationHost){
             return host.fetchImpl(url,init);
           }});
         if(!current())return {cancel:true};
+        try{await op.revalidate!({force:true,signal});}
+        catch(error){revoked=error;return {cancel:true};}
+        if(!current() || !allowed())return {cancel:true};
         result=response;
         return {compaction:response.compaction};
       }};
@@ -109,6 +119,8 @@ export function registerCompaction(pi:ExtensionAPI,host:OperationHost){
           onComplete:saved=>{completed=!!result && saved.preserveData?.openaiRemoteCompaction===result.compaction.preserveData?.openaiRemoteCompaction;}}));
       }catch{/* No raw provider/SDK error reaches the terminal. */}
       finally{armed=undefined;}
+      if(revoked)throw revoked;
+      if(attempted && !op.current())await op.revalidate!({signal:deadline});
       // The hook cannot append while the host is deciding which history to
       // replace. Account only the content-free native usage, on its owner.
       if(result){

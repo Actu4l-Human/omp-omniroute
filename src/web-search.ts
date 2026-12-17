@@ -137,9 +137,9 @@ export class SearchMetrics {
 }
 
 export function searchCommands(metrics:SearchMetrics):OperationCommand[] {
-  return [{name:'omniroute-search',description:'Show local omniroute search stats',async run(op,args){
+  return [{name:'online search',description:'Show local omniroute search stats',async run(op,args){
     const action=args.trim();
-    if(action && action!=='stats')throw new GatewayError('Usage: /omniroute-search stats','config');
+    if(action && action!=='stats')throw new GatewayError('Usage: /omniroute online search stats','config');
     if(!op.current())return;
     const cells=metrics.stats(op.hash(metricsScope));
     await op.report({title:'omniroute search stats',headers:['Responses','Cached','Reported queries','Reported tokens','Reported cost'],

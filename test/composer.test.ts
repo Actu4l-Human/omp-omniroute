@@ -29,23 +29,25 @@ test('the optional native shape changes no input, key binding or active shape',(
 });
 
 test('model completions are exact and private or stale values never appear',()=>{
-  assert.deepEqual(values('omniroute-model','omniroute/CX/priv'),[]);
-  assert.deepEqual(values('omniroute-model','CX/sk-'),[]);
-  const matches=complete('omniroute-model','CX/GPT-V2')!;
+  assert.deepEqual(values('model','omniroute/CX/priv'),[]);
+  assert.deepEqual(values('model','CX/sk-'),[]);
+  const matches=complete('model','CX/GPT-V2')!;
   assert.equal(matches[0].value,'CX/GPT-V2');
   assert.match(matches[0].description??'',/low, high/);
-  assert.deepEqual(completeOmniRouteArguments('omniroute-model','CX/'),[]);
-  assert.deepEqual(values('omniroute-tokens','  local  CX/G'),['  local  CX/GPT-V2']);
+  assert.deepEqual(completeOmniRouteArguments('model','CX/'),[]);
+  assert.deepEqual(values('context local','  CX/G'),['  CX/GPT-V2']);
+  assert.deepEqual(values('context count','gateway --model CX/G'),['gateway --model CX/GPT-V2']);
+  assert.deepEqual(values('context count','-- never-complete --m'),[]);
 });
 
 test('completion only changes the active structured argument, never prompt text or paths',()=>{
-  assert.deepEqual(values('omniroute-video','generate openai/s'),['generate openai/sora-2']);
-  assert.deepEqual(values('omniroute-video','generate openai/sora-2 x.mp4 --size='),['generate openai/sora-2 x.mp4 --size=720x1280']);
-  assert.deepEqual(values('omniroute-video','generate openai/sora-2 x.mp4 -- tell me --s'),[]);
-  assert.deepEqual(values('omniroute-video','poll 1234'),[]);
-  assert.deepEqual(values('omniroute-image-edit','openai/gpt-image-2 "my output.png" --i'),['openai/gpt-image-2 "my output.png" --image']);
-  assert.deepEqual(values('omniroute-image-edit','openai/gpt-image-2 output.png --image ./'),[]);
-  assert.deepEqual(values('omniroute-voices','pick fi'),['pick fishaudio']);
-  assert.deepEqual(values('omniroute-voices','pick elevenlabs 123'),[]);
-  assert.equal(complete('model','CX/'),null);
+  assert.deepEqual(values('media video','generate openai/s'),['generate openai/sora-2']);
+  assert.deepEqual(values('media video','generate openai/sora-2 x.mp4 --size='),['generate openai/sora-2 x.mp4 --size=720x1280']);
+  assert.deepEqual(values('media video','generate openai/sora-2 x.mp4 -- tell me --s'),[]);
+  assert.deepEqual(values('media video','poll 1234'),[]);
+  assert.deepEqual(values('media edit','openai/gpt-image-2 "my output.png" --i'),['openai/gpt-image-2 "my output.png" --image']);
+  assert.deepEqual(values('media edit','openai/gpt-image-2 output.png --image ./'),[]);
+  assert.deepEqual(values('media voices','pick fi'),['pick fishaudio']);
+  assert.deepEqual(values('media voices','pick elevenlabs 123'),[]);
+  assert.equal(complete('status','CX/'),null);
 });

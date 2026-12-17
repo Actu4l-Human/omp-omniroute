@@ -52,7 +52,7 @@ function launchNotice(file:string,profile:string,cwd:string){
 }
 
 export function createMemoryCommand(loadHost:(op:Operation)=>Promise<MemoryHost|undefined>):OperationCommand {
- return {name:'omniroute-memory',description:'Review native Mnemopi embeddings or a native index migration (interactive only)',
+ return {name:'memory setup',description:'Review native Mnemopi embeddings or a native index migration (interactive only)',
   complete:prefix=>'reindex'.startsWith(prefix)?['reindex ']:[],
   async run(op,args){
    if(!op.config.memorySetup){op.notify('Set OMNIROUTE_MEMORY_SETUP=true in a trusted launch environment to enable memory setup.','warning');return;}
@@ -90,7 +90,7 @@ export function createMemoryCommand(loadHost:(op:Operation)=>Promise<MemoryHost|
    const metadata=catalog.metadata.get(model);
    const matches=eligible(model);
    if(!matches || metadata?.kind!=='embedding'){
-    op.notify('Use /omniroute-memory [reindex] <exact discovered embedding ID>, without a provider selector or modifiers.','warning');return;
+    op.notify('Use /omniroute memory setup [reindex] <exact discovered embedding ID>, without a provider selector or modifiers.','warning');return;
    }
    const host=await loadHost(op);
    if(!current()){changed();return;}
@@ -101,7 +101,7 @@ export function createMemoryCommand(loadHost:(op:Operation)=>Promise<MemoryHost|
    if(!ready()){changed();return;}
    const existing=host.inspect();
    if(reindex && existing?.state!=='indexed'){
-    op.notify('No reviewable existing Mnemopi store was found. Use /omniroute-memory without reindex for an isolated new store. Nothing was changed.','warning');return;
+    op.notify('No reviewable existing Mnemopi store was found. Use /omniroute memory setup without reindex for an isolated new store. Nothing was changed.','warning');return;
    }
    if(reindex && existing?.state==='indexed' && existing.groups.some(row=>row.model===model)){
     op.notify('The existing index already has this model stamp. OMP cannot prove endpoint identity or force a same-ID vector rebuild; choose a different exact model or an isolated new store.','warning');return;
