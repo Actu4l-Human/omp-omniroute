@@ -777,6 +777,40 @@ test('native OMP reports each billed attempt once, correcting the empty completi
   });
 },10000);
 
+test('late Chat SSE error keeps HTTP 200 and only the allowlisted error code in request history',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='late-chat-sse-error';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id);
+    expect(target?.api).toBe('openai-completions');
+    const requests:{method:string|undefined;path:string}[]=[];
+    const chunk={id:'chatcmpl-late-error',object:'chat.completion.chunk',model:chatRow.id};
+    const events=streamSimple(target!,context,{apiKey:'fixture-key',sessionId,signal:AbortSignal.timeout(3500),
+      fetch:async(input,init)=>{
+        const url=input instanceof Request?input.url:String(input);
+        requests.push({method:init?.method??(input instanceof Request?input.method:undefined),path:new URL(url).pathname});
+        return new Response(frame({...chunk,choices:[{index:0,delta:{role:'assistant',content:'PRIVATE text delta'},finish_reason:null}]})+
+          frame({error:{code:'bad_request',type:'invalid_request_error',message:'PRIVATE gateway error',status:400,retry_after:17}})+
+          'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+      },
+    });
+    let terminalErrors=0;
+    for await(const event of events)if(event.type==='error')terminalErrors++;
+    expect((await events.result()).stopReason).toBe('error');
+    expect(terminalErrors).toBe(1);
+    expect(requests).toEqual([{method:'POST',path:'/v1/chat/completions'}]);
+
+    const latest=await session.command('requests latest');
+    const failed=await session.command('requests','failed');
+    const record=JSON.parse(latest);
+    const expected={outcome:'error',status:200,observedResponses:1,inStreamFailure:true,streamErrorCode:'bad_request',failedAttempts:1};
+    expect(record).toMatchObject(expected);
+    expect(JSON.parse(failed).requests).toEqual([expect.objectContaining(expected)]);
+    expect(latest+failed).not.toMatch(/PRIVATE|retry_after|invalid_request_error/);
+    expect(record).not.toHaveProperty('retries');
+  });
+},10000);
+
 test('request history shows the latest ten, current session and failed retries without disclosing input',async()=>{
   await withNativeRegistry(async(registry,bind)=>{
     const sessionId='private-parent-session',childId='private-child-session',sideId='private-side-session';

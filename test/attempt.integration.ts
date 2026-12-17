@@ -92,6 +92,8 @@ test('Chat in-band error uses the last explicit zeroes without losing prior inpu
     }});
   const {result,record}=await exchange(chat,wire);
   expect(result.stopReason).toBe('error');
+  expect(record).toMatchObject({status:200,inStreamFailure:true,failedAttempts:1});
+  expect(record).not.toHaveProperty('streamErrorCode');
   expect(record.tokens).toEqual({input:5000,output:0,cacheRead:0,cacheWrite:0,total:5000});
   expect(record.cacheWriteTier).toBeUndefined();
   expect(record.estimatedUsd).toBeCloseTo(0.005,12);
@@ -118,7 +120,8 @@ test('Responses prices split TTL evidence on the discarded attempt, not the repl
       output_tokens:100,input_tokens_details:{...translated,cache_creation_tokens:400},
       cache_creation:{ephemeral_5m_input_tokens:400},
     }}},
-    {type:'response.failed',response:{...response,status:'failed',error:{code:'stream_incomplete',message:'Upstream websocket closed before response.completed'},
+    // Use an allowlisted code so the failed attempt has evidence to retire on replay.
+    {type:'response.failed',response:{...response,status:'failed',error:{code:'stream_error',message:'Upstream websocket closed before response.completed'},
       usage:{input_tokens_details:translated,cache_creation:{ephemeral_1h_input_tokens:800}}}});
   const replacement=completed('replacement',{input_tokens:9,output_tokens:1,total_tokens:10});
   const {result,record,discarded}=await exchange(responses,first,replacement);
@@ -130,7 +133,9 @@ test('Responses prices split TTL evidence on the discarded attempt, not the repl
   // The one-hour bucket is 2× input price; the five-minute bucket uses the flat $3/M write rate.
   expect(discarded[0]!.usage.cost.total).toBeCloseTo(0.007775,12);
   expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:6300});
-  expect(record.requestId).toBe('replacement');
+  expect(record).toMatchObject({status:200,outcome:'stop',observedResponses:2,failedAttempts:1,requestId:'replacement'});
+  expect(record).not.toHaveProperty('inStreamFailure');
+  expect(record).not.toHaveProperty('streamErrorCode');
   expect(record.tokens).toEqual({input:9,output:1,cacheRead:0,cacheWrite:0,total:10});
   expect(record.reportedUsd).toBeUndefined();
   expect(record.estimatedUsd).toBeCloseTo(0.000011,12);
