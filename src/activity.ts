@@ -5,6 +5,7 @@ import {calibration,measureContext} from './context-metrics.ts';
 import {recoveryJournal,rememberHint,type RecoveryState,type Reference} from './recovery.ts';
 import {PROVIDER} from './catalog.ts';
 import {nonnegative} from './cost.ts';
+import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import type {RequestInspection} from './history.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 import type {Registration} from './registration.ts';
@@ -24,6 +25,7 @@ interface Ledger extends RecoveryState {wires:Map<string,Totals>;warned:Set<stri
 type Capture=(row:RequestRecord)=>RequestRecord['measurement'];
 interface Timeline {
   fallbackTarget?:string;
+  modelRejection?:{model:string;wire:string;generation:number|undefined};
   rows:{cells:string[]}[];samples:Sample[];timers:Map<string,number>;fallback?:string;mode?:string;lastTurn?:number;lastScope?:string;
 }
 const money=(usd?:number)=>usd===undefined?'unknown':`$${Number(usd.toPrecision(8))}`;
@@ -138,9 +140,32 @@ export class Activity {
     if(inspection===this.#provider.inspection)this.#journal?.save(key,ledger);
     this.note('operation_charge',`Reported ${money(usd)} · extension operation`,inspection);
   }
-  observe(inspection:RequestInspection,row:RequestRecord,key?:string,wire?:string,capture?:Capture){
+  modelUnavailable(ctx:ExtensionContext):boolean{
+    const provider=this.#provider,{config,settingsUnreadable}=provider.state;
+    if(!config.inspectRequests || settingsUnreadable || ctx.agent?.kind!=='main')return false;
+    const signal=provider.inspection.diagnosticSignal;
+    const rejection=signal && !signal.aborted && this.#timelines.get(signal)?.modelRejection;
+    if(!rejection || !provider.ownsSource(ctx) || provider.wireSessionId(ctx)!==rejection.wire ||
+      ctx.modelRegistry.authStorage?.credentials?.generation!==rejection.generation)return false;
+    const model=ctx.models?.current();
+    return model?.provider===PROVIDER && model.baseUrl===config.baseUrl && model.id===rejection.model;
+  }
+  clearModelRejection():void{
+    const signal=this.#provider.inspection.diagnosticSignal;
+    const timeline=signal && this.#timelines.get(signal);
+    if(timeline)delete timeline.modelRejection;
+  }
+  observe(inspection:RequestInspection,row:RequestRecord,key?:string,wire?:string,capture?:Capture,primary=false):void{
     if(!inspection.binding || !this.#provider.state.config.inspectRequests || this.#seen.has(row))return;
     this.#seen.add(row);
+    const modelRejected=row.gatewayErrorCode==='model_not_supported';
+    if(modelRejected)this.note('chat_failure',MODEL_UNAVAILABLE_MESSAGE,inspection);
+    if(primary && inspection===this.#provider.inspection){
+      const timeline=this.timeline(inspection);
+      if(modelRejected && row.outcome==='error' && wire){
+        timeline.modelRejection={model:row.requestedModel,wire,generation:this.#ctx?.modelRegistry?.authStorage?.credentials?.generation};
+      }else delete timeline.modelRejection;
+    }
     if(row.accountFallbacks || row.fallbackAttempts || row.sameAccountRetries){
       this.note('gateway_routing',`Gateway fallback attempts: ${row.fallbackAttempts??'unknown'} · account changes: ${row.accountFallbacks??'unknown'} · same-account retries: ${row.sameAccountRetries??'unknown'}`,inspection);
     }

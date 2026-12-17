@@ -349,6 +349,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     return {id,inheritedKey,synthetic:!transcript,agent,selected:ctx?.models.current,inspection:state.history.bind(id,agent)};
   }
   let session=newSession();
+  let foregroundRevision=0;
   let createStream:((target:Session,owner:ProviderState)=>Session['stream'])|undefined;
 
   // OMP keys rows by provider + id. Move only exact speech twins to the
@@ -726,12 +727,17 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       accounting:(model,options,retention)=>{
         const {inspection}=target,signal=inspection.diagnosticSignal;
         // Exclude judges, advisors, warmers, detached requests and compactors
-        // from context calibration, even when they reuse the primary wire ID.
+        // from primary diagnostics, even when they reuse the primary wire ID.
         const primary=target.agent==='main' && options.sessionId===target.wireId && !options.parentSessionId &&
           !options.parentProviderSessionState && !!options.providerSessionState && !!options.stallSignal;
         const capture=primary?provider.activity?.capture(inspection,model,retention):undefined;
+        // Consecutive turns can share a wire and diagnostic signal.
+        const revision=foregroundRevision,host=primary?owner.routes.registry:undefined;
+        const generation=host?.authStorage?.credentials?.generation;
         return (row,key,wire)=>{
-          if(signal?.aborted===false)provider.activity?.observe(inspection,row,key,wire,capture);
+          if(signal?.aborted===false)provider.activity?.observe(inspection,row,key,wire,capture,
+            primary && revision===foregroundRevision && model.baseUrl===owner.config.baseUrl &&
+            generation===host?.authStorage?.credentials?.generation);
         };
       },
       wrapFetch:config.leases?(base,id,wire)=>wrapLeaseFetch(base,wire && target.wireId && wire!==target.wireId?
@@ -1013,7 +1019,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     },
     resetWireSession(){resetWireSession(session);},
     compacting(id){session.compactingId=id;},
-    foreground(active){session.foreground=active;session.compactingId=undefined;},
+    foreground(active){foregroundRevision++;session.foreground=active;session.compactingId=undefined;},
   };
   return provider;
 }
