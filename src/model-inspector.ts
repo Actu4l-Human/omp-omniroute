@@ -9,6 +9,7 @@ const speechPrefix='omniroute-speech/';
 const primaryPrefix=`${PROVIDER}/`;
 const pageSize=40;
 const hint='Search by name or ID, or combine filters: provider:cc kind:chat vision:yes tools:yes reasoning:high context:128k price:known';
+const kindIcons:Record<ModelMetadata['kind'],string>={chat:'model',embedding:'package',image:'camera',tts:'mic',stt:'mic',rerank:'list'};
 
 interface Target {id:string;speech:boolean}
 export interface ModelChoice extends Target {
@@ -132,9 +133,9 @@ export function modelFilters(query:string,additional:readonly string[]=[]):((cho
 export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean):Promise<Target|undefined> {
   const {ui}=ctx;
   const choices=modelChoices(catalog,diff);
-  if(!choices.length){ui.notify('No OmniRoute models to inspect. Use /omniroute-refresh first.','warning');return;}
+  if(!choices.length){ui.notify('No omniroute models to inspect. Use /omniroute-refresh first.','warning');return;}
   const page=(query:string,cursor?:string)=>{
-    const items:{label:string;description:string;value:number}[]=[];
+    const items:{label:string;description:string;icon:string;value:number}[]=[];
     const filters=modelFilters(query);
     if(!filters)return {items};
     for(let i=Number(cursor??0);i<choices.length;i++){
@@ -145,31 +146,41 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
       const description=model && details?[details.kind,model.api,details.limits?`${details.limits.contextWindow} ctx`:undefined,
         details.tools===true?'tools':details.tools===false?'no tools':undefined,model.input.includes('image')?'vision':undefined,
         `price ${details.pricingStatus}`,change].filter(Boolean).join(' · '):`Rejected: ${catalog.rejections.get(id)?.join(', ')}`;
-      items.push({label:selector,description,value:i});
+      items.push({label:selector,description,icon:details?(kindIcons[details.kind]??'model'):'warning',value:i});
     }
     return {items};
   };
-  const title='Inspect OmniRoute model';
-  if(ui.searchSelect){
-    const index=await ui.searchSelect<number>(title,{
+  const title='Inspect omniroute model';
+  // OMP's search selector currently ignores item icons; the native select sheet renders them.
+  // A normal Node adapter or an older host must keep the string-only path.
+  const structured=ctx.mode==='tui' && !!process.versions.bun && typeof ui.select==='function' && typeof ui.searchSelect==='function';
+  const search=async()=>{
+    const index=await ui.searchSelect?.<number>(title,{
       noun:'models',placeholder:hint,
       async search(query,cursor,signal){signal.throwIfAborted();return current()?page(query,cursor):{items:[]};},
     });
     return index===undefined || !current()?undefined:choices[index];
-  }
-  // 19.5.1 and non-interactive clients with dialogs have select/input but no live selector.
+  };
+  if(ui.searchSelect && !structured)return search();
+  // 19.5.1 and clients without live search use the same pages with select/input.
   let query='';
   const cursors:(string|undefined)[]=[undefined];
   while(current()){
     const {items,next}=page(query,cursors.at(-1));
-    const labels=items.map(item=>`${item.label} · ${item.description}`);
-    const options=[...labels];
-    if(next)options.push('Next page');
-    if(cursors.length>1)options.push('Previous page');
-    options.push('Search models…');
-    const answer=await ui.select(items.length?`${title} · page ${cursors.length}`:'No matches — change the filters',options);
+    const labels=items.map(item=>structured?item.label:`${item.label} · ${item.description}`);
+    const options=structured?items.map(({label,description,icon})=>({label,description,icon})):labels;
+    const actions:string[]=[];
+    if(next)actions.push('Next page');
+    if(cursors.length>1)actions.push('Previous page');
+    actions.push('Search models…');
+    const answer=await ui.select(items.length?`${title} · page ${cursors.length}`:'No matches — change the filters',[...options,...actions]);
     if(answer===undefined || !current())return;
     if(answer==='Search models…'){
+      if(structured){
+        const result=await search();
+        if(result || !current())return result;
+        continue;
+      }
       const input=await ui.input(hint);
       if(input===undefined)continue;
       query=input;cursors.length=1;
@@ -203,7 +214,7 @@ export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,cata
         select:model=>pi.setModel(model),close:done});
     },{overlay:true,signal:active});
   }catch {
-    if(!active.aborted && live())ctx.ui.notify('Could not open the OmniRoute model browser.','warning');
+    if(!active.aborted && live())ctx.ui.notify('Could not open the omniroute model browser.','warning');
   }finally{dialog.abort();}
   return mounted || !!signal?.aborted || !current();
 }
