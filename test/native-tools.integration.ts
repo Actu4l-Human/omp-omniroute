@@ -40,6 +40,8 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
     if(path==='/org/v1/rerank')return Response.json({results:[{index:0,relevance_score:.2},{index:1,relevance_score:.9}]});
     if(path==='/org/v1/moderations' && new Headers(init?.headers).get('authorization')===`Bearer ${key}`)
       return Response.json({results:[{flagged:true,categories:{violence:true,'unsafe-field':true},note:'raw upstream private body'}],usage:{cost:0.003}});
+    if(path==='/org/v1/segment' && init?.method==='POST' && new Headers(init.headers).get('authorization')===`Bearer ${key}`)
+      return Response.json({num_tokens:4,tokenizer:`cl100k_base\u0007${key}`,chunks:['Chunk intended for export'],tokens:['upstream-token']});
     return new Response(null,{status:404});
   },()=>{throw new Error('No chat request expected');});
   await provider!.fetchDynamicModels!(key);
@@ -197,7 +199,7 @@ test('the local agent receives both audio providers and never uses catalog place
 
 test('interactive approval is exact, per-action and separate from host grants; expanded native card shows actual outcome, not arguments',async()=>{
   const h=await fixture(enabled);
-  expect([...h.tools.keys()].sort()).toEqual([...local,...['classify','fetch','image_edit','map','moderate','music','ocr','sound','translate','upscale','video'].map(name=>'omniroute_'+name)].sort());
+  expect([...h.tools.keys()].sort()).toEqual([...local,...['classify','fetch','image_edit','map','moderate','music','ocr','segment','sound','translate','upscale','video'].map(name=>'omniroute_'+name)].sort());
   const tool=h.tools.get('omniroute_moderate')!;
   expect(tool.loadMode).toBe('discoverable');expect(tool.approval).not.toBe('read');
   const proposal={text};
@@ -214,6 +216,30 @@ test('interactive approval is exact, per-action and separate from host grants; e
   try{const screen=terminal.screen().join('\n');expect(screen).toMatch(/omniroute/);expect(screen).toMatch(/violence/i);expect(screen).not.toContain(text);}
   finally{terminal.dispose();}
   await h.run('moderate',proposal);expect(h.prompts).toHaveLength(2);expect(h.calls).toHaveLength(2);
+});
+
+test('approved native segmentation saves only projected JSON and returns no source or chunk text to the model',async()=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omni-segment-'));
+  try{
+    const h=await fixture(enabled);
+    Object.assign(h.ctx,{cwd});
+    const params={text:'Explicit private source',return_chunks:true,max_chunk_length:100,output:'segments.json'};
+    const approve=h.ctx.ui.approve!;
+    Object.assign(h.ctx.ui,{approve:async()=> 'deny'});
+    expect((await h.run('segment',params)).isError).toBe(true);
+    expect(h.calls).toEqual([]);
+    expect(await readdir(cwd)).toEqual([]);
+    Object.assign(h.ctx.ui,{approve});
+    const result=await h.run('segment',params);
+    expect(result.isError).toBe(false);
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]).toMatch(/23 bytes.*100 characters/);
+    expect(h.calls).toEqual([{path:'/org/v1/segment',body:{content:params.text,return_chunks:true,max_chunk_length:100}}]);
+    const content=await readFile(join(cwd,'segments.json'),'utf8');
+    expect(JSON.parse(content)).toEqual({tokens:4,tokenizer:'cl100k_base[redacted]',chunks:['Chunk intended for export']});
+    expect(JSON.stringify(result.content)).toMatch(/25 characters/);
+    expect(JSON.stringify(result)).not.toMatch(/Explicit private source|Chunk intended for export|fixture-dispatch-authority|upstream-token/);
+  }finally{await rm(cwd,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
 
 test('retrieval selects exact models, confirms each disclosure and does not give the metadata action paid authority',async()=>{

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {GatewayError} from '../src/gateway.ts';
 import {onlineActions,onlineCommands} from '../src/online-tools.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
@@ -24,6 +25,7 @@ function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occu
       assert.equal(init.method,'POST');assert.equal(approvals.length,1);assert.notEqual(options.approve,false);
       requests.push({path,body:init.body});
       if(options.stale)current=false;
+      if(payload instanceof GatewayError)throw payload;
       return payload;
     },
     hasSecret:(value:string)=>value.includes(key),
@@ -144,6 +146,140 @@ test('classify sends a single explicit text and only reports allowed prediction 
   assert.deepEqual(f.requests,[{path:'classify',body:{model:'jina-embeddings-v5-text-small',input:['private-message'],labels:['billing','support']}}]);
   assert.deepEqual(f.reports[0].rows.map(row=>row.cells),[['billing','0.92'],['support','0.08']]);
   assert.doesNotMatch(JSON.stringify(f.reports),/private-message|fixture-credential/);
+});
+
+test('segmentation sends only the reviewed explicit text and shows chunk lengths, not text',async()=>{
+  const f=fixture({num_tokens:3,tokenizer:'cl100k_base',chunks:['private','text']});
+  await f.run('online segment','--length 500 -- private text');
+  assert.deepEqual(f.requests,[{path:'segment',body:{content:'private text',return_chunks:true,max_chunk_length:500}}]);
+  assert.equal(f.approvals.length,1);
+  assert.match(f.approvals[0],/12 bytes.*gateway\.example.*500 characters/);
+  assert.doesNotMatch(f.approvals[0],/private text/);
+  assert.deepEqual(f.reports[0].rows.map(row=>row.cells),[
+    ['Tokens','3'],['Tokenizer','cl100k_base'],['Chunks','2'],['Chunk 1','7 characters'],['Chunk 2','4 characters'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(f.reports),/private/);
+  assert.equal(f.files.size,0);
+});
+
+test('segmentation without a length requests only a token count',async()=>{
+  const f=fixture({num_tokens:2});
+  await f.run('online segment','-- hello');
+  assert.deepEqual(f.requests,[{path:'segment',body:{content:'hello'}}]);
+  assert.deepEqual(f.reports[0].rows.map(row=>row.cells),[['Tokens','2']]);
+});
+
+test('segmentation exports only projected JSON and sanitizes the tokenizer before saving',async()=>{
+  const f=fixture({num_tokens:3,tokenizer:`cl\u0007_${key}`,chunks:['private','text'],tokens:['raw-token'],usage:{owner:'raw-owner'}});
+  await f.run('online segment','--length 500 --out segments.json -- private text');
+  const exported=f.files.get('segments.json')!;
+  assert.equal(exported.endsWith('\n'),true);
+  assert.deepEqual(JSON.parse(exported),{tokens:3,tokenizer:'cl_[redacted]',chunks:['private','text']});
+  assert.match(f.approvals[0],/chunk text.*segments\.json/);
+  assert.doesNotMatch(JSON.stringify(f.reports),/private|raw-token|raw-owner|fixture-credential/);
+  const count=fixture({num_tokens:0,chunks:['unexpected-chunk'],tokenizer:{label:'raw-owner'}});
+  await count.run('online segment','--out tokens.json -- hello');
+  assert.deepEqual(JSON.parse(count.files.get('tokens.json')!),{tokens:0,tokenizer:null,chunks:null});
+});
+
+test('segmentation never exposes source or chunk text through an echoed tokenizer label',async()=>{
+  for(const tokenizer of ['private-source','private-chunk']){
+    const f=fixture({num_tokens:1,tokenizer,chunks:['private-chunk']});
+    await f.run('online segment','--length 500 --out segments.json -- private-source');
+    assert.doesNotMatch(JSON.stringify(f.reports),/private-source|private-chunk/);
+    assert.deepEqual(JSON.parse(f.files.get('segments.json')!),{tokens:1,tokenizer:null,chunks:['private-chunk']});
+  }
+});
+
+test('segmentation can report and export bounded chunks without a token count',async()=>{
+  const chunks=Array.from({length:51},()=> 'x');
+  const f=fixture({chunks});
+  await f.run('online segment',`--length 100 --out chunks.json -- ${'x'.repeat(51)}`);
+  assert.deepEqual(f.reports[0].rows[0].cells,['Chunks','51']);
+  assert.deepEqual(f.reports[0].rows.at(-1)?.cells,['Chunk 50','1 characters']);
+  assert.ok(f.reports[0].notes?.includes('First 50 chunks shown.'));
+  assert.deepEqual(JSON.parse(f.files.get('chunks.json')!),{tokens:null,tokenizer:null,chunks});
+});
+
+test('segmentation rejects invalid lengths, unsafe inputs and unusable output paths before approval',async()=>{
+  const f=fixture({});
+  const cases:[string,RegExp][]=[
+    ...['50','10001','x','500.5'].map(value=>[`--length ${value} -- hello`,/integer from 100 to 10000/] as [string,RegExp]),
+    [`-- ${key}`,/credentials/],['-- hello\u0007',/control codes/],['-- \t',/non-empty/],
+    [`-- ${'é'.repeat(32769)}`,/64 KiB/],['--out result.txt -- hello',/expected extension/],
+  ];
+  for(const [args,error] of cases)await assert.rejects(f.run('online segment',args),error,JSON.stringify(args.slice(0,40)));
+  assert.deepEqual(f.approvals,[]);assert.deepEqual(f.requests,[]);
+  const occupied=fixture({},{occupied:true});
+  await assert.rejects(occupied.run('online segment','--out result.json -- hello'),/exists/);
+  assert.deepEqual(occupied.approvals,[]);assert.deepEqual(occupied.requests,[]);
+});
+
+test('segmentation never submits after approval is declined or publishes a stale result',async()=>{
+  const denied=fixture({num_tokens:2},{approve:false});
+  await denied.run('online segment','--out result.json -- hello');
+  assert.equal(denied.approvals.length,1);assert.deepEqual(denied.requests,[]);
+  assert.deepEqual(denied.reports,[]);assert.equal(denied.files.size,0);
+  const stale=fixture({num_tokens:2},{stale:true});
+  await stale.run('online segment','--out result.json -- hello');
+  assert.equal(stale.requests.length,1);assert.deepEqual(stale.reports,[]);assert.equal(stale.files.size,0);
+});
+
+test('segmentation rejects malformed or implausible results without a report or file',async()=>{
+  const cases:[unknown,string,RegExp][]=[
+    [{error:'private upstream',num_tokens:1},'',/invalid segmentation result/],
+    [{},'',/no token count or chunks/],
+    [{num_tokens:'3'},'',/no token count or chunks/],
+    [{num_tokens:1,chunks:'x'},'--length 500',/did not return text chunks/],
+    [{chunks:[42]},'--length 500',/did not return text chunks/],
+    [{chunks:Array.from({length:5001},()=> '')},'--length 500',/did not return text chunks/],
+    [{chunks:['x'.repeat(1100)]},'--length 500',/implausible chunk set/],
+  ];
+  for(const [payload,flags,message] of cases){
+    const f=fixture(payload);
+    await assert.rejects(f.run('online segment',`--out result.json ${flags} -- hello`),message);
+    assert.equal(f.requests.length,1);assert.deepEqual(f.reports,[]);assert.equal(f.files.size,0);
+  }
+});
+
+test('segmentation maps gateway refusals without exposing provider text or retrying',async()=>{
+  const upstream='private upstream';
+  const budget=new GatewayError('OmniRoute budget exhausted','http',429,'budget_exceeded');
+  const unavailable=new GatewayError('OmniRoute request failed (HTTP 503)','http',503);
+  const timeout=new GatewayError('OmniRoute request timed out','timeout');
+  const cases:[GatewayError,RegExp][]=[
+    [new GatewayError(upstream,'http',400),/prompt-injection guard/],
+    [new GatewayError(upstream,'http',401),/HTTP 401.*Jina segmenter route/],
+    [new GatewayError(upstream,'http',403),/HTTP 403.*Jina segmenter route/],
+    [new GatewayError(upstream,'http',429),/rate limited or over budget/],
+    [budget,/OmniRoute budget exhausted/], [unavailable,/HTTP 503/], [timeout,/timed out/],
+  ];
+  for(const [error,message] of cases){
+    const f=fixture(error);
+    await assert.rejects(f.run('online segment','-- hello'),(err:Error)=>{
+      assert.match(err.message,message);
+      assert.doesNotMatch(err.message,/private upstream/);
+      return true;
+    });
+    assert.equal(f.requests.length,1);assert.deepEqual(f.reports,[]);
+  }
+});
+
+test('native segmentation requires online opt-in and rejects a chunk length without chunking',async()=>{
+  const off=fixture({num_tokens:3},{tool:true,enabled:false});
+  await assert.rejects(off.run('online segment','-- hello'),/OMNIROUTE_ONLINE_TOOLS/);
+  await assert.rejects(off.call('segment',{text:'hello'}),/OMNIROUTE_ONLINE_TOOLS/);
+  assert.deepEqual(off.approvals,[]);assert.deepEqual(off.requests,[]);
+  const invalid=fixture({chunks:[]},{tool:true});
+  await assert.rejects(invalid.call('segment',{text:'x',max_chunk_length:300}),/max_chunk_length requires return_chunks/);
+  assert.deepEqual(invalid.approvals,[]);assert.deepEqual(invalid.requests,[]);
+  const f=fixture({chunks:['Explicit','only']},{tool:true});
+  await f.call('segment',{text:'Explicit only',return_chunks:true,max_chunk_length:300});
+  assert.deepEqual(f.requests,[{path:'segment',body:{content:'Explicit only',return_chunks:true,max_chunk_length:300}}]);
+  assert.doesNotMatch(JSON.stringify(f.reports),/Explicit only|"Explicit"|"only"/);
+  const defaultLength=fixture({chunks:['hello']},{tool:true});
+  await defaultLength.call('segment',{text:'hello',return_chunks:true});
+  assert.deepEqual(defaultLength.requests,[{path:'segment',body:{content:'hello',return_chunks:true,max_chunk_length:1000}}]);
 });
 
 test('moderation returns a validated summary instead of user input, raw provider fields or stale output',async()=>{
