@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import test from 'node:test';
 import {batchCommands} from '../src/batches.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
 const file='file-0123456789abcdef01234567';
@@ -379,6 +380,48 @@ test('uncertain upload never submits a batch, and uncertain creation keeps only 
     assert.doesNotMatch(f.notices.join(' '),new RegExp(secret));
     if(phase==='files')assert.equal(f.receipts(),undefined);
     else assert.match(JSON.stringify(f.receipts()),new RegExp(file));
+  }
+});
+
+test('a malformed successful batch creation is unconfirmed and keeps the uploaded file receipt without replay',async()=>{
+  const missingWindow:Record<string,unknown>=state();
+  delete missingWindow.completion_window;
+  for(const created of [state({status:secret}),missingWindow])for(const menu of [false,true]){
+    const f=fixtures({choose:menu?()=>submitBatch:undefined,input:async()=>'test.jsonl',request:async path=>{
+      if(path==='files')return upload;
+      assert.equal(path,'batches');
+      return created;
+    }});
+    await f.run(menu?'':'submit test.jsonl');
+    assert.deepEqual(f.calls.map(([path,options])=>[path,options?.method]),[['files','POST'],['batches','POST']]);
+    const notice=f.notices.join(' ');
+    assert.match(notice,/Batch creation was not confirmed/);
+    assert.match(notice,new RegExp(file));
+    assert.match(notice,/Check Batches/);
+    assert.match(notice,/Do not resubmit/);
+    assert.doesNotMatch(notice,new RegExp(`no batch creation request was sent|${secret}`,'i'));
+    await f.run('list');
+    assert.deepEqual(f.reports.at(-1)?.rows,[{cells:['—',file,endpoint,'File uploaded; check dashboard']}]);
+  }
+});
+
+test('a refused batch dispatch reports no creation request was sent after upload',async()=>{
+  for(const menu of [false,true]){
+    let catalogCurrent=true;
+    const sent:string[]=[];
+    const f=fixtures({choose:menu?()=>submitBatch:undefined,input:async()=>'test.jsonl',catalogCurrent:()=>catalogCurrent,
+      request:async(path,_options,ready)=>{
+        if(path==='batches'){
+          if(menu)f.leaveIdleScope();else catalogCurrent=false;
+          if(ready && !ready())throw new GatewayError('The operation changed before dispatch.','config');
+        }
+        sent.push(path);
+        return path==='files'?upload:state();
+      }});
+    await f.run(menu?'':'submit test.jsonl');
+    assert.deepEqual(f.calls.map(([path])=>path),['files','batches']);
+    assert.deepEqual(sent,['files']);
+    assert.match(f.notices.at(-1)!,/no batch creation request was sent\. Check Files/);
   }
 });
 

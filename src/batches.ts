@@ -147,7 +147,7 @@ function state(op:Operation,value:unknown,receipt:ReceiptFields){
   const batch=asRecord(value),status=statuses.find(status=>status===batch?.status);
   if(!batch || batch.object!=='batch' || !safeId(op,batch.id,batchId) || (receipt.id!==null && batch.id!==receipt.id) ||
     batch.input_file_id!==receipt.file || batch.endpoint!==receipt.endpoint || batch.completion_window!=='24h' || !status)
-    refuse('The gateway did not return a matching batch status.');
+    throw new GatewayError('The gateway did not return a matching batch status.','invalid-shape');
   op.checkpoint?.('batch',proof(op,{file:receipt.file,endpoint:receipt.endpoint,id:batch.id}),status);
   const counts=asRecord(batch.request_counts);
   const count=(value:unknown)=>typeof value==='number' && Number.isSafeInteger(value) && value>=0?String(value):'—';
