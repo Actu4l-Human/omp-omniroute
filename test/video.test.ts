@@ -8,6 +8,7 @@ import {homedir,tmpdir} from 'node:os';
 import {dirname,join,sep} from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {MonitorManager} from '../src/background.ts';
 import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
 import {RequestHistory} from '../src/history.ts';
 import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
@@ -33,11 +34,11 @@ const transitions=[
   {type:'session_before_branch',reason:'branch',entryId:'fixture-entry'},
 ] as const;
 
-function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
+function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
   provider==='omniroute' && id==='video-session'?key:undefined,
   options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number;catalog?:()=>Catalog;
     owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean;guard?:(ctx:ExtensionContext,key:string)=>string|undefined;
-    foreground?:(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>}={}) {
+    monitors?:boolean;foreground?:null|((ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>)}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
@@ -49,21 +50,24 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
   const marks:(string|null)[]=[];
   const notices:{message:string;type?:string}[]=[];
   const source=async()=>assert.fail('Unexpected web search');
-  const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
+  const ctx={cwd,mode:'tui',hasUI:true,isIdle:()=>true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
     modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
-  const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs};
+  const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs,backgroundJobs:options.monitors??config.backgroundJobs};
   const fetchImpl:typeof fetch=async(input,init)=>{
     const headers=new Headers(init?.headers);
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
       auth:headers.get('authorization')});
     marks.push(headers.get('idempotency-key'));
-    return serve();
+    return serve(init);
   };
-  const provider={inspection:new RequestHistory().bind('video-session','main'),ownsSource:options.owns??(()=>true),
+  const inspection=new RequestHistory().bind('video-session','main');
+  const provider={inspection,ownsSource:options.owns??(()=>true),
     ownsCatalog:options.ownsCatalog??(()=>false),wireSessionId:options.wireSessionId??((context:ExtensionContext)=>context.sessionManager.getSessionId()),
     state:{config:settings,catalog:mapCatalog({data:[]},settings)}} as unknown as Registration;
-  const foreground=options.foreground??((ctx,work)=>runOperation({ctx,provider,fetchImpl},work));
+  const monitors=options.monitors?new MonitorManager(provider):undefined;
+  if(monitors)t.after(()=>monitors.invalidate());
+  const foreground=options.foreground===null?undefined:options.foreground??((ctx,work)=>runOperation({ctx,provider,fetchImpl,monitors},work));
   const action=registerVideo({pi,add:pi.registerCommand},settings,fetchImpl,options.wireSessionId,
     options.catalog,options.owns,options.ownsCatalog,options.guard,foreground);
   const command=commands.get('media video')!;
@@ -95,7 +99,7 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute media video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,action,
+  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,action,inspection,
     transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
@@ -637,6 +641,228 @@ test('SUBMITTED without tracking retains the local reference but does not recomm
 
 const privateDetail=`private-error upstream-id ${key} ${prompt} ${media}`;
 const accepted={status:202,headers:{'X-Request-ID':job}};
+
+const cancel=`cancel ${job}`;
+const falJobPath=`${root}/v1/fal/jobs/${job}`;
+const noRefund='Cancellation is not a refund.';
+const cancelUsage=`Usage: /omniroute media video cancel <job>. Use the gateway Fal queue job ID. ${noRefund}`;
+const cancelGate=`Cancel Fal jobs from the idle main OMP terminal outside plan mode. No request sent. ${noRefund}`;
+const cancelUnknown='Fal cancellation was not confirmed. Check job status before trying again.';
+
+function deleteRequest(auth=key){
+  return {url:falJobPath,method:'DELETE',auth:`Bearer ${auth}`,body:undefined};
+}
+
+test('Fal cancellation uses the gateway-local queue ID and only sends one approved DELETE with the effective bearer',async t=>{
+  const upstream='upstream-id',cancelUrl='https://private.invalid/fal/cancel';
+  const h=harness(t,init=>init?.method==='POST'?
+    Response.json({id:job,status:'IN_QUEUE',request_id:upstream,cancel_url:cancelUrl},{status:202}):
+    Response.json({id:job,status:'CANCELLED'}),
+  async(provider,id)=>provider==='omniroute' && id==='wire-session'?'wire-key':'transcript-key',
+  {wireSessionId:()=> 'wire-session'});
+  await h.run(queue);
+  assert.ok(h.notices[0]?.message.includes(job));
+  assert.doesNotMatch(h.notices[0].message,/upstream-id|private\.invalid/);
+  const requests=h.requests.splice(0);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].method,'POST');
+  h.notices.length=0;
+  let approvals=0;
+  h.ctx.ui.confirm=async(title,description,options)=>{
+    assert.deepEqual(h.requests,[]);
+    assert.equal(title,'Cancel a Fal video job?');
+    assert.equal(description,`Ask OmniRoute to cancel Fal job ${job}. Work may already have run or incurred charges. ${noRefund}`);
+    assert.equal(options?.initialIndex,1);
+    assert.equal(options?.timeout,60_000);
+    approvals++;
+    return true;
+  };
+  for(const id of [upstream,cancelUrl,`vr:${job}`,'m1',job.toUpperCase(),job.replace('-434a-','-134a-'),
+    `${job} extra`,`${job}\u0000`,`"${job}"extra`,'']){
+    await h.run(`cancel ${id}`);
+    assert.deepEqual(h.requests,[],id);
+    assert.deepEqual(h.notices.splice(0),[{message:cancelUsage,type:'warning'}],id);
+  }
+  assert.equal(approvals,0);
+  await h.run(`cancel "${job}"`);
+  assert.deepEqual(h.requests,[deleteRequest('wire-key')]);
+  assert.deepEqual(h.notices,[{message:`Fal job cancelled. ${noRefund}`,type:'info'}]);
+  assert.equal(approvals,1);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('Fal cancellation refuses private IDs, background invocation and a missing foreground runner',async t=>{
+  const privateId=harness(t,()=>assert.fail('Unexpected DELETE'),async()=>job);
+  const noRunner=harness(t,()=>assert.fail('Unexpected DELETE'),undefined,{foreground:null});
+  for(const [h,args,message] of [
+    [privateId,cancel,cancelUsage],
+    [privateId,`--background ${cancel}`,`Use --background with generate or queue in a host with native jobs. ${noRefund}`],
+    [noRunner,cancel,`Fal commands require an active OmniRoute session. No request sent. ${noRefund}`],
+  ] as const){
+    h.ctx.ui.confirm=async()=>assert.fail('Unexpected approval prompt');
+    await h.run(args);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.notices.splice(0),[{message,type:'warning'}]);
+  }
+});
+
+test('Fal cancellation requires an idle main TUI with confirmation and no active plan',async t=>{
+  for(const mode of ['headless','rpc','busy','subagent','no confirm','plan'] as const){
+    const h=harness(t,()=>assert.fail('Unexpected DELETE'));
+    h.ctx.ui.confirm=async()=>assert.fail('Unexpected approval prompt');
+    if(mode==='rpc')Object.assign(h.ctx,{mode:'rpc'});
+    if(mode==='busy')Object.assign(h.ctx,{isIdle:()=>false});
+    if(mode==='subagent')Object.assign(h.ctx,{agent:{kind:'sub',id:'child'}});
+    if(mode==='no confirm')Object.assign(h.ctx.ui,{confirm:undefined});
+    if(mode==='plan')Object.assign(h.ctx,{sessionModes:{getState:()=>({plan:{status:'active'}})}});
+    await h.run(cancel,mode!=='headless');
+    assert.deepEqual(h.requests,[],mode);
+    assert.deepEqual(h.notices,[{message:cancelGate,type:'warning'}],mode);
+  }
+});
+
+test('Fal cancellation does not dispatch after a decline or approval invalidation',async t=>{
+  for(const change of ['decline','plan during confirmation','plan at dispatch','key','wire'] as const){
+    let activeKey=key,wire='wire-session',planned=false,rechecks=0,approvals=0;
+    const h=harness(t,()=>assert.fail('Unexpected DELETE'),async()=>{
+      if(approvals && change==='plan at dispatch' && ++rechecks===2)planned=true;
+      return activeKey;
+    },{wireSessionId:()=>wire});
+    Object.assign(h.ctx,{sessionModes:{getState:()=>({plan:{status:planned?'active':'inactive'}})}});
+    h.ctx.ui.confirm=async()=>{
+      approvals++;
+      if(change==='decline')return false;
+      if(change==='plan during confirmation')planned=true;
+      if(change==='key')activeKey='replacement-key';
+      if(change==='wire')wire='replacement-wire';
+      return true;
+    };
+    await h.run(cancel);
+    assert.equal(approvals,1,change);
+    assert.deepEqual(h.requests,[],change);
+    if(change==='decline')assert.deepEqual(h.notices,[{message:`Fal cancellation not sent. ${noRefund}`,type:'warning'}]);
+    else if(change.startsWith('plan'))assert.deepEqual(h.notices,[{message:cancelGate,type:'warning'}],change);
+    else if(change==='key')assert.deepEqual(h.notices,[{message:'Session or credential changed. Results withheld. Check the gateway before repeating any paid action.',type:'warning'}]);
+    else assert.deepEqual(h.notices,[]);
+  }
+});
+
+test('Fal cancellation reports only exact gateway acknowledgements and never replays an uncertain DELETE',async t=>{
+  for(const [detail,reply,message] of [
+    ['requested',()=>Response.json({id:job,status:'CANCELLATION_REQUESTED',request_id:privateDetail},{status:202}),'Fal cancellation requested, but not confirmed.'],
+    ['socket closed',()=>Response.json({id:job,status:'CLOSED',cancel_url:privateDetail}),'The Fal connection closed; queue cancellation was not confirmed.'],
+    ['non-pollable 202',()=>Response.json({id:job,status:'SUBMITTED',request_id:privateDetail},{status:202}),cancelUnknown],
+    ['lowercase status',()=>Response.json({id:job,status:'cancelled'}),cancelUnknown],
+    ['socket submission unknown',()=>Response.json({id:job,status:'SUBMISSION_UNKNOWN'}),cancelUnknown],
+    ['different ID',()=>Response.json({id:'b7812d73-1d3b-4f11-9a87-48c354ce3eb2',status:'CANCELLED'}),cancelUnknown],
+    ['missing ID',()=>Response.json({status:'CANCELLED'}),cancelUnknown],
+    ['wrapped error',()=>Response.json({id:job,status:'CANCELLED',error:privateDetail}),cancelUnknown],
+    ['wrapped denial',()=>Response.json({id:job,status:'CANCELLED',allowed:false}),cancelUnknown],
+    ['not supported',()=>Response.json({error:{message:privateDetail}},{status:409}),'Remote cancellation is not available for this Fal job.'],
+    ['not found',()=>Response.json({error:{message:privateDetail}},{status:404}),'Fal job not found or Fal cancellation is unavailable on this gateway.'],
+    ['unauthorized',()=>new Response(privateDetail,{status:401}),'Fal cancellation is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['forbidden',()=>new Response(privateDetail,{status:403}),'Fal cancellation is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['limited',()=>new Response(privateDetail,{status:429}),'Fal cancellation was rate limited. Check job status before trying again.'],
+    ['gateway timeout',()=>new Response(privateDetail,{status:504}),cancelUnknown],
+    ['other HTTP error',()=>new Response(privateDetail,{status:502}),cancelUnknown],
+    ['connection lost',()=>{throw new Error(privateDetail);},cancelUnknown],
+    ['redirect',()=>Response.redirect('https://private.invalid/redirect'),cancelUnknown],
+    ['invalid JSON',()=>new Response(`{"error": "${privateDetail}`),cancelUnknown],
+    ['too large',()=>Response.json({id:job,status:'CANCELLED',detail:privateDetail},{headers:{'Content-Length':'65537'}}),cancelUnknown],
+    ['too deep',()=>new Response(`{"id":"${job}","status":"CANCELLED","nested":${'['.repeat(65)}0${']'.repeat(65)}}`),cancelUnknown],
+  ] as const){
+    const h=harness(t,reply);
+    await h.run(cancel);
+    assert.deepEqual(h.requests,[deleteRequest()],detail);
+    assert.deepEqual(h.notices,[{message:`${message} ${noRefund}`,type:'warning'}],detail);
+    assert.deepEqual(h.files(),[],detail);
+  }
+});
+
+test('Fal cancellation times out a stalled response without replay or a success notice',{timeout:3000},async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const dispatched=Promise.withResolvers<void>();
+  let cancelled=false;
+  const h=harness(t,()=>{
+    dispatched.resolve();
+    return new Response(new ReadableStream({cancel(){cancelled=true;}}));
+  });
+  const running=h.run(cancel);
+  await Promise.race([dispatched.promise,running.then(()=>assert.fail('The cancellation request did not start'))]);
+  await nextTurn();
+  t.mock.timers.tick(15_000);
+  await running;
+  assert.deepEqual(h.requests,[deleteRequest()]);
+  assert.deepEqual(h.notices,[{message:`${cancelUnknown} ${noRefund}`,type:'warning'}]);
+  assert.ok(cancelled);
+});
+
+test('Fal cancellation still reports a confirmed result after dispatch if only idle or plan state changes',async t=>{
+  let planned=false;
+  const h=harness(t,()=>{planned=true;return Response.json({id:job,status:'CANCELLED'});});
+  Object.assign(h.ctx,{isIdle:()=>!planned,sessionModes:{getState:()=>({plan:{status:planned?'active':'inactive'}})}});
+  await h.run(cancel);
+  assert.deepEqual(h.requests,[deleteRequest()]);
+  assert.deepEqual(h.notices,[{message:`Fal job cancelled. ${noRefund}`,type:'info'}]);
+});
+
+test('Fal cancellation withholds a late result after the command scope is lost or aborted',async t=>{
+  for(const change of ['source retired','signal aborted'] as const){
+    let owns=true;
+    const dispatched=Promise.withResolvers<void>(),reply=Promise.withResolvers<Response>();
+    const h=harness(t,()=>{dispatched.resolve();return reply.promise;},undefined,{owns:()=>owns});
+    const running=h.run(cancel);
+    await Promise.race([dispatched.promise,running.then(()=>assert.fail('The cancellation request did not start'))]);
+    if(change==='source retired')owns=false;
+    else h.inspection.cancelDiagnostics();
+    reply.resolve(Response.json({id:job,status:'CANCELLED'}));
+    await running;
+    assert.deepEqual(h.requests,[deleteRequest()],change);
+    assert.deepEqual(h.notices,[],change);
+  }
+});
+
+test('only confirmed Fal cancellation stops a live watch and asks OMP to cancel its local job',{timeout:3000},async t=>{
+  for(const status of ['CANCELLED','CANCELLATION_REQUESTED','CLOSED','SUBMITTED'] as const){
+    const started=Promise.withResolvers<AbortSignal>(),reply=Promise.withResolvers<Response>();
+    const completed=Response.json({id:job,status:'COMPLETED'});
+    const nativeStops:string[]=[],jobId='native-fal-watch';
+    const controller=new AbortController(),native:{outcome?:Promise<string>}={};
+    const h=harness(t,init=>{
+      if(init?.method==='GET'){
+        assert.ok(init.signal);
+        started.resolve(init.signal);
+        return reply.promise;
+      }
+      return Response.json({id:job,status},{status:status==='CANCELLED'||status==='SUBMITTED'?202:200});
+    },undefined,{monitors:true});
+    h.ctx.startAsyncJob=(_label,work)=>{
+      native.outcome=work({jobId,signal:controller.signal,isShutdown:()=>false,reportProgress:async()=>{}})
+        .catch((error:Error)=>error.message);
+      return jobId;
+    };
+    h.ctx.cancelAsyncJob=id=>{nativeStops.push(id);return true;};
+    try{
+      await h.run(`watch ${job}`);
+      const finished=native.outcome;
+      assert.ok(finished,'The watch must start a native job before cancellation');
+      const watchSignal=await Promise.race([started.promise,finished.then(result=>assert.fail(`Watch did not dispatch: ${result}`))]);
+      assert.equal(watchSignal.aborted,false);
+      h.notices.length=0;
+      await h.run(cancel);
+      assert.deepEqual(h.requests,[{url:`${falJobPath}?result=false`,method:'GET',auth:`Bearer ${key}`,body:undefined},deleteRequest()],status);
+      assert.deepEqual(nativeStops,status==='CANCELLED'?[jobId]:[],status);
+      assert.equal(watchSignal.aborted,status==='CANCELLED',status);
+      reply.resolve(completed);
+      assert.match(await finished,status==='CANCELLED'?/monitoring stopped locally/:/COMPLETED/,status);
+      assert.equal(h.requests.length,2,status);
+    }finally{
+      controller.abort();
+      reply.resolve(completed);
+      await native.outcome;
+    }
+  }
+});
 
 for(const [reason,serve] of [
   ['proxy failure',()=>new Response(privateDetail,{status:502,headers:{'X-Request-ID':job}})],

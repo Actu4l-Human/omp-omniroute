@@ -115,6 +115,16 @@ test('Fal discovery completion suggests only the verbs, and only when video is e
     assert.equal(h.credentials,0);
   }
 });
+test('Fal cancellation completes with video enabled independently of background jobs',async()=>{
+  for(const composer of ['false','true'])for(const video of ['false','true']){
+    const h=await session({...environment,OMNIROUTE_COMPOSER:composer,OMNIROUTE_VIDEO:video,OMNIROUTE_BACKGROUND_JOBS:'false'});
+    const values=(prefix:string)=>h.complete(prefix).map(item=>item.value.trim());
+    assert.deepEqual(values('media video can'),video==='true'?['media video cancel']:[]);
+    assert.deepEqual(values('media video cancel 5da'),[]);
+    assert.deepEqual(h.requests,[]);
+    assert.equal(h.credentials,0);
+  }
+});
 test('unknown, unavailable and malformed commands never dispatch a nearby operation or reflect untrusted input',async()=>{
   const h=await session({...environment,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   for(const text of ['usage-live private-marker','media video private-marker','usage live private-marker',
