@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {crc32,deflateSync} from 'node:zlib';
+import {documentCommands} from '../src/documents.ts';
+import {requestOperation,type OperationOptions} from '../src/gateway.ts';
+import type {Operation,OperationReport} from '../src/operations.ts';
+
+const ocr=documentCommands.find(({name})=>name==='omniroute-ocr')!.run;
+const upscale=documentCommands.find(({name})=>name==='omniroute-upscale')!.run;
+const pngMagic=Buffer.from('89504e470d0a1a0a','hex');
+function pngChunk(name:string,data=Buffer.alloc(0)){
+  const buf=Buffer.alloc(data.length+12);
+  buf.writeUInt32BE(data.length);
+  buf.write(name,4);
+  data.copy(buf,8);
+  buf.writeUInt32BE(crc32(buf.subarray(4,-4)),buf.length-4);
+  return buf;
+}
+const png=Buffer.concat([pngMagic,
+  pngChunk('IHDR',Buffer.from([0,0,0,1,0,0,0,1,8,2,0,0,0])),
+  pngChunk('IDAT',deflateSync(Buffer.from([0,255,0,0]))),pngChunk('IEND')]);
+const webp=Buffer.from('UklGRjYAAABXRUJQVlA4ICoAAABwAQCdASoBAAEAAUAmJaACdAFAAAD+3FFB8XL/+oM//1Bn/+oM/TwAAAA=','base64');
+const jpeg=Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==','base64');
+function fourPagePdf(){
+  let body='%PDF-1.4\n';
+  const offsets=['0000000000 65535 f \n'];
+  const page='<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>';
+  const objects=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>',page,page,page,page];
+  for(const [i,object] of objects.entries()){
+    offsets.push(`${String(body.length).padStart(10,'0')} 00000 n \n`);
+    body+=`${i+1} 0 obj\n${object}\nendobj\n`;
+  }
+  return Buffer.from(`${body}xref\n0 7\n${offsets.join('')}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${body.length}\n%%EOF\n`);
+}
+const pdf=fourPagePdf();
+
+function officeFixture(){
+  const files:Buffer[]=[],directory:Buffer[]=[];
+  let offset=0,size=0;
+  const parts=[
+    ['[Content_Types].xml','<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'],
+    ['_rels/.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'],
+    ['word/document.xml','<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Fixture</w:t></w:r></w:p></w:body></w:document>'],
+  ];
+  for(const [name,xml] of parts){
+    const contents=Buffer.from(xml),local=Buffer.alloc(30+name.length),entry=Buffer.alloc(46+name.length);
+    local.writeUInt32LE(0x04034b50);
+    local.writeUInt16LE(20,4);
+    local.writeUInt32LE(crc32(contents),14);
+    local.writeUInt32LE(contents.length,18);
+    local.writeUInt32LE(contents.length,22);
+    local.writeUInt16LE(name.length,26);
+    local.write(name,30);
+    entry.writeUInt32LE(0x02014b50);
+    entry.writeUInt16LE(20,4);
+    local.copy(entry,6,4,28);
+    entry.writeUInt32LE(offset,42);
+    entry.write(name,46);
+    offset+=local.length+contents.length;
+    size+=entry.length;
+    files.push(local,contents);
+    directory.push(entry);
+  }
+  const end=Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(parts.length,8);
+  end.writeUInt16LE(parts.length,10);
+  end.writeUInt32LE(size,12);
+  end.writeUInt32LE(offset,16);
+  return Buffer.concat([...files,...directory,end]);
+}
+const upscaleRow=(id:string,owned_by:string,factors:number[],supports_prompt=false,supports_creativity=false,prompt_required=false)=>({
+  id,object:'model',owned_by,type:'image',subtype:'upscale',factors,supports_prompt,supports_creativity,prompt_required,
+  name:id,input_modalities:['image'],output_modalities:['image'],
+});
+const list={object:'list',data:[
+  upscaleRow('stability-ai/fast','stability-ai',[4]),
+  upscaleRow('stability-ai/creative','stability-ai',[4],true,true,true),
+  upscaleRow('topaz/topaz-enhance','topaz',[2,4]),
+  upscaleRow('firefly/topaz-bloom','adobe-firefly',[2,4],false,true),
+  upscaleRow('stx/ideogram/upscale','syntx',[2,4],true),
+]};
+const inline={created:1,data:[{b64_json:png.toString('base64')}],upscale:{factor:4}};
+
+function fixture(request:(path:string,options?:OperationOptions)=>Promise<unknown>,overrides:Partial<Operation>={}){
+  const events:string[]=[],saved=new Map<string,string|Uint8Array>(),reports:OperationReport[]=[];
+  const notifications:string[]=[];
+  const config={baseUrl:'https://gateway.example/mounted/proxy/v1',include:[],exclude:[],timeoutMs:5000};
+  const op={
+    config,catalog:{metadata:new Map()},signal:new AbortController().signal,current:()=>true,
+    hasSecret:(s:string)=>s.includes('private-fixture-credential'),
+    safe:(v:unknown)=>typeof v==='string'?v:'',notify:(text:string)=>notifications.push(text),
+    choose:async()=>undefined,input:async()=>undefined,
+    report:async (report:OperationReport)=>{reports.push(report);},
+    read:async (name:string)=>{events.push(`read:${name}`);return name.endsWith('.pdf')?pdf:png;},
+    checkOutput:async (name:string)=>{events.push(`check:${name}`);},
+    confirm:async (_title:string,about:string,requests=1)=>{
+      assert.equal(requests,1);
+      assert.match(about,/cost|charge/i);
+      events.push(`approve:${about}`);
+      return true;
+    },
+    request:async (path:string,opts?:OperationOptions)=>{events.push(`${opts?.method??'GET'}:${path}`);return request(path,opts);},
+    save:async (name:string,data:string|Uint8Array)=>{events.push(`save:${name}`);saved.set(name,data);},
+    ...overrides,
+  } as Operation;
+  return {op,events,saved,reports,notifications};
+}
+
+test('OCR sends the selected local PDF and zero-based page set under the mounted v1 path',async()=>{
+  const paths:string[]=[];
+  const fetcher:typeof fetch=async (url,init)=>{
+    paths.push(String(url));
+    assert.equal(init?.method,'POST');
+    assert.deepEqual(JSON.parse(String(init.body)),{
+      model:'mistral/mistral-ocr-2512',
+      document:{type:'document_url',document_url:`data:application/pdf;base64,${pdf.toString('base64')}`},
+      include_image_base64:false,pages:[0,2,3],
+    });
+    return Response.json({model:'mistral-ocr-2512',pages:[{index:3,markdown:'Last'},{index:0,markdown:'# First'},
+      {index:2,markdown:'Middle  \nline break',image_base64:'must not be saved'}],usage_info:{pages_processed:3}});
+  };
+  const f=fixture((path,options)=>requestOperation(f.op.config,'fixture-bearer',fetcher,path,options));
+  await ocr(f.op,'mistral/mistral-ocr-2512 "scans/multi page.pdf" extracted.md --pages 0,2-3');
+  assert.deepEqual(paths,['https://gateway.example/mounted/proxy/v1/ocr']);
+  assert.equal(f.saved.get('extracted.md'),'# First\n\nMiddle  \nline break\n\nLast\n');
+  assert.ok(f.events.indexOf('check:extracted.md')<f.events.findIndex(e=>e.startsWith('approve:')));
+  const disclosure=f.events.find(e=>e.startsWith('approve:'))!;
+  assert.match(disclosure,/scans\/multi page\.pdf/);
+  assert.match(disclosure,/3 selected pages/);
+  assert.match(disclosure,/mistral\/mistral-ocr-2512/);
+  assert.match(disclosure,/extracted\.md/);
+  assert.ok(f.notifications.every(n=>!n.includes('Middle')));
+});
+
+test('upscale uses GET capability metadata and submits one fully disclosed inline image',async()=>{
+  const paths:string[]=[];
+  const fetcher:typeof fetch=async (url,init)=>{
+    paths.push(`${init?.method??'GET'} ${String(url)}`);
+    if(init?.method==='GET')return Response.json(list);
+    assert.deepEqual(JSON.parse(String(init?.body)),{
+      model:'stability-ai/creative',image:`data:image/png;base64,${png.toString('base64')}`,
+      response_format:'b64_json',output_format:'png',factor:4,creativity:45,prompt:'printed line art',
+    });
+    return Response.json(inline);
+  };
+  const f=fixture((path,options)=>requestOperation(f.op.config,'fixture-bearer',fetcher,path,options));
+  await upscale(f.op,'stability-ai/creative scan.png enlarged.png --factor 4 --creativity 45 -- printed line art');
+  assert.deepEqual(paths,['GET https://gateway.example/mounted/proxy/v1/images/upscale','POST https://gateway.example/mounted/proxy/v1/images/upscale']);
+  assert.deepEqual(f.saved.get('enlarged.png'),png);
+  const disclosure=f.events.find(e=>e.startsWith('approve:'))!;
+  assert.match(disclosure,/guidance prompt/);
+  assert.match(disclosure,/4x/);
+  assert.match(disclosure,/scan\.png/);
+  assert.match(disclosure,/enlarged\.png/);
+  assert.ok(!disclosure.includes('printed line art'));
+  assert.ok(f.events.indexOf('check:enlarged.png')<f.events.indexOf(disclosure));
+  assert.ok(f.events.indexOf(disclosure)<f.events.indexOf('POST:images/upscale'));
+});
+
+test('no-argument upscale can select an inline-capable nested alias without guessing a model',async()=>{
+  const f=fixture(async(_path,options)=>options?.method==='POST'?inline:list,{
+    choose:async (_label,choices)=>{
+      assert.ok(choices.includes('stx/ideogram/upscale'));
+      assert.ok(!choices.some(id=>id.startsWith('firefly/')));
+      return 'stx/ideogram/upscale';
+    },
+    input:async label=>label.startsWith('Input')?'scan.png':'enlarged.png',
+  });
+  await upscale(f.op,'');
+  assert.deepEqual(f.saved.get('enlarged.png'),png);
+});
+
+test('OCR sends an Office document only to a model that supports the specific Office format',async()=>{
+  const docx=officeFixture();
+  const supported=fixture(async (path,options)=>{
+    assert.equal(path,'ocr');
+    assert.deepEqual(options?.body,{
+      model:'azure-document-intelligence/prebuilt-read',document:{type:'document_url',
+        document_url:`data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${docx.toString('base64')}`},
+    });
+    return {pages:[{index:0,markdown:'Office content'}],model:'prebuilt-read',usage_info:{pages_processed:1}};
+  },{read:async()=>docx});
+  await ocr(supported.op,'azure-document-intelligence/prebuilt-read notes.docx output.txt');
+  assert.equal(supported.saved.get('output.txt'),'Office content\n');
+  const invalid=fixture(async()=>assert.fail('must not upload mislabeled Office input'),{read:async()=>docx});
+  await ocr(invalid.op,'azure-document-intelligence/prebuilt-read notes.xlsx output.txt');
+  assert.equal(invalid.saved.size,0);
+  assert.ok(!invalid.events.some(event=>event.startsWith('approve:')));
+});
+
+test('upscale saves valid JPEG and WebP containers in their requested formats',async()=>{
+  for(const [extension,format,bytes] of [['jpg','jpeg',jpeg],['webp','webp',webp]] as const){
+    const f=fixture(async(_path,options)=>{
+      if(options?.method!=='POST')return list;
+      assert.deepEqual(options.body,{
+        model:'topaz/topaz-enhance',image:`data:image/${format};base64,${bytes.toString('base64')}`,
+        response_format:'b64_json',output_format:format,factor:2,
+      });
+      return {created:1,data:[{b64_json:bytes.toString('base64')}]};
+    },{read:async()=>bytes});
+    await upscale(f.op,`topaz/topaz-enhance source.${extension} result.${extension}`);
+    assert.deepEqual(f.saved.get(`result.${extension}`),bytes);
+  }
+});
+
+test('cancelling either interactive upload never submits or creates an output',async()=>{
+  for(const [command,args] of [[ocr,'mistral/mistral-ocr-latest source.png result.md'],[upscale,'topaz/topaz-enhance source.png result.png']] as const){
+    const f=fixture(async (_path,options)=>{assert.notEqual(options?.method,'POST');return list;},{confirm:async()=>false});
+    await command(f.op,args);
+    assert.equal(f.saved.size,0);
+  }
+  const f=fixture(async()=>list,{choose:async()=>undefined});
+  await upscale(f.op,'');
+  assert.deepEqual(f.events,['GET:images/upscale']);
+});
+
+test('unsafe paths, inappropriate models or formats and unhandled provider options never upload',async()=>{
+  const invalid=[
+    [ocr,'mistral/mistral-ocr-2512 https://remote.example/scan.pdf out.md'],
+    [ocr,'mistral/mistral-ocr-2512 ../private.pdf out.md'],
+    [ocr,'mistral/mistral-ocr-2512 source.pdf ../out.md'],
+    [ocr,'mistral/mistral-ocr-2512 source.pdf out.html'],
+    [ocr,'mistral/mistral-ocr-2512 source.pdf out.md --pages 1,1'],
+    [ocr,'vertex-deepseek-ocr/deployed-ocr source.pdf result.md'],
+    [ocr,'vertex-deepseek-ocr/deepseek-ocr-maas source.png result.md'],
+    [ocr,'azure-document-intelligence/prebuilt-read source.pdf result.md --pages 0'],
+    [ocr,'chat-model source.png result.md'],
+    [upscale,'firefly/topaz-bloom source.png result.png'],
+    [upscale,'topaz/topaz-enhance source.png result.jpg --format webp'],
+    [upscale,'stability-ai/fast source.png result.png --factor 2'],
+    [upscale,'stability-ai/fast source.png result.png --creativity 20'],
+    [upscale,'stability-ai/creative source.png result.png'],
+    [upscale,'stability-ai/creative source.png result.png -- private-fixture-credential'],
+  ] as const;
+  for(const [command,args] of invalid){
+    const f=fixture(async(_path,options)=>{assert.notEqual(options?.method,'POST');return list;});
+    await command(f.op,args);
+    assert.ok(f.notifications.length>0,args);
+    assert.ok(!f.events.some(e=>e.startsWith('read:')||e.startsWith('approve:')),args);
+    assert.equal(f.saved.size,0,args);
+    assert.ok(f.notifications.every(n=>!n.includes('private-fixture-credential')));
+  }
+});
+
+test('upscale rejects duplicate and non-upscale catalog IDs without uploading',async()=>{
+  const model='topaz/topaz-enhance';
+  const row=upscaleRow(model,'topaz',[2,4]);
+  for(const data of [[row,{...row,factors:[4]}],[{...row,subtype:'generation'}],[{...row,owned_by:'stability-ai'}]]){
+    const f=fixture(async(_path,options)=>{assert.notEqual(options?.method,'POST');return {object:'list',data};});
+    await upscale(f.op,`${model} scan.png output.png`);
+    assert.deepEqual(f.events,['GET:images/upscale']);
+    assert.equal(f.saved.size,0);
+  }
+});
+
+test('upscale does not retry an inconclusive paid request',async()=>{
+  const f=fixture(async(_path,options)=>{
+    if(options?.method==='POST')throw new Error('connection interrupted');
+    return list;
+  });
+  await assert.rejects(upscale(f.op,'topaz/topaz-enhance source.png out.png'),/connection interrupted/);
+  assert.equal(f.events.filter(e=>e==='POST:images/upscale').length,1);
+  assert.equal(f.saved.size,0);
+});
+
+test('local signature mismatch and an occupied output fail before paid work',async()=>{
+  const mismatch=fixture(async()=>assert.fail('must not upload'),{read:async()=>png});
+  await ocr(mismatch.op,'mistral/mistral-ocr-2512 disguised.pdf result.md');
+  assert.equal(mismatch.saved.size,0);
+  assert.ok(!mismatch.events.some(e=>e.startsWith('approve:')));
+  const conflict=fixture(async(_path,options)=>{assert.notEqual(options?.method,'POST');return list;},{
+    checkOutput:async()=>{throw new Error('occupied output');},
+  });
+  await assert.rejects(upscale(conflict.op,'topaz/topaz-enhance source.png occupied.png'),/occupied output/);
+  assert.ok(!conflict.events.some(e=>e.startsWith('approve:')));
+  assert.equal(conflict.saved.size,0);
+});
+
+test('upscale never saves or follows URL results, corrupted images or mismatched output types',async()=>{
+  const corrupt=Buffer.from(png);
+  corrupt[corrupt.length-1]^=1;
+  for(const [data,target] of [
+    [[{url:'https://untrusted.example/private-result'}],'out.png'],
+    [[{url:`data:image/png;base64,${png.toString('base64')}`}],'out.png'],
+    [[{b64_json:png.toString('base64'),url:'https://untrusted.example/ignored'}],'out.png'],
+    [[{b64_json:pngMagic.toString('base64')}],'out.png'],
+    [[{b64_json:corrupt.toString('base64')}],'out.png'],
+    [[{b64_json:png.toString('base64')}],'out.jpg'],
+    [[{b64_json:png.toString('base64')+'!'}],'out.png'],
+    [[{b64_json:png.toString('base64').slice(0,-1)+'?'}],'out.png'],
+    [[{b64_json:'A'.repeat(4*Math.ceil(32*1024*1024/3)+4)}],'out.png'],
+  ] as const){
+    const f=fixture(async(path,options)=>{
+      assert.equal(path,'images/upscale');
+      return options?.method==='POST'?{created:1,data}:list;
+    });
+    await upscale(f.op,`topaz/topaz-enhance source.png ${target}`);
+    assert.equal(f.saved.size,0);
+    assert.equal(f.events.filter(e=>e.startsWith('POST:')).length,1);
+    assert.ok(f.notifications.every(n=>!n.includes('untrusted.example')));
+  }
+});
+
+test('malformed OCR page arrays are rejected rather than partially saved',async()=>{
+  for(const response of [{url:'https://untrusted.example/result'},
+    {pages:[{index:0,markdown:'first'},{index:0,markdown:'duplicate'}]},
+    {pages:[{index:0,markdown:'first'},{index:1,text:'wrong property'}]},
+    {pages:[{index:0,markdown:'text\x1b[2J'}]},
+  ]){
+    const f=fixture(async()=>response);
+    await ocr(f.op,'ocr-space/2 scan.png result.txt');
+    assert.equal(f.saved.size,0);
+    assert.deepEqual(f.events.filter(e=>/^(GET|POST):/.test(e)),['POST:ocr']);
+    assert.ok(f.notifications.every(n=>!n.includes('untrusted.example')));
+  }
+});
+
+test('an invalidated session cannot publish a completed artifact',async()=>{
+  let current=true;
+  const f=fixture(async(_path,options)=>{
+    if(options?.method!=='POST')return list;
+    current=false;
+    return inline;
+  },{current:()=>current});
+  await upscale(f.op,'topaz/topaz-enhance source.png result.png');
+  assert.equal(f.saved.size,0);
+});
