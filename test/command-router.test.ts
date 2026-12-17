@@ -125,6 +125,20 @@ test('Fal cancellation completes with video enabled independently of background 
     assert.equal(h.credentials,0);
   }
 });
+test('remote batch and file verbs complete only with batches enabled, independently of background jobs',async()=>{
+  for(const composer of ['false','true'])for(const batches of ['false','true'])for(const background of ['false','true']){
+    const h=await session({...environment,OMNIROUTE_COMPOSER:composer,OMNIROUTE_BATCHES:batches,OMNIROUTE_BACKGROUND_JOBS:background});
+    for(const [prefix,expected] of [
+      ['jobs batches rem',['jobs batches remote']],
+      ['jobs batches f',['jobs batches files']],
+      ['jobs batches d',['jobs batches delete','jobs batches delete-file']],
+    ] as const){
+      assert.deepEqual(h.complete(prefix).map(item=>item.value.trim()),batches==='true'?expected:[],prefix);
+    }
+    assert.deepEqual(h.requests,[]);
+    assert.equal(h.credentials,0);
+  }
+});
 test('unknown, unavailable and malformed commands never dispatch a nearby operation or reflect untrusted input',async()=>{
   const h=await session({...environment,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   for(const text of ['usage-live private-marker','media video private-marker','usage live private-marker',
