@@ -1,5 +1,6 @@
 import {afterAll,afterEach,beforeAll,beforeEach,expect,test} from 'bun:test';
 import assert from 'node:assert/strict';
+import {createHmac} from 'node:crypto';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {basename,join} from 'node:path';
@@ -21,7 +22,8 @@ import type {SearchResultDetails} from '@oh-my-pi/pi-coding-agent/web/search/typ
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {readConfig} from '../src/catalog.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
-import {webSearchConfig} from '../src/web-search.ts';
+import type {Operation,OperationReport} from '../src/operations.ts';
+import {SearchMetrics,searchCommands,webSearchConfig} from '../src/web-search.ts';
 
 const webRole={modelRoles:{web:'omniroute/fixture-chat'},'retry.fallbackChains':{web:[]}};
 let settings:Settings;
@@ -129,7 +131,7 @@ test('the native web role admits only OmniRoute chat rows and searches through t
   const {details,content}=await runSearchQuery({query,limit:2,recency:'week'},context());
   expect(details.error).toBeUndefined();
   expect(requests.at(-1)).toEqual({path:'/proxy/v1/search',method:'POST',authorization:'Bearer fixture-session',override:null,
-    body:{query,max_results:2,time_range:'week'}});
+    body:{query,max_results:2,time_range:'week',filters:{include_domains:['example.test']}}});
   expect(details.response).toMatchObject({provider:'omniroute',model:'brave-search',usage:{searchRequests:2,totalTokens:17}});
   expect(details.response.sources).toEqual([
     {url:'https://docs.example.test/news',title:'Release',snippet:'First release',publishedDate:'2026-01-05T10:00:00Z'},
@@ -137,6 +139,52 @@ test('the native web role admits only OmniRoute chat rows and searches through t
   ]);
   expect(content[0].text).toContain('First release');
   expect(JSON.stringify(details)).not.toContain('private-upstream-error');
+});
+
+test('gateway domain and language filters retain raw syntax and OMP path postfilters',async()=>{
+  const query='release site:docs.example.test/news site:example.test -site:excluded.test -site:example.test/extra lang:EN-US';
+  const {details}=await runSearchQuery({query},context());
+  expect(requests.at(-1)?.body).toEqual({query,max_results:5,language:'en-us',filters:{
+    include_domains:['docs.example.test','example.test'],exclude_domains:['excluded.test'],
+  }});
+  expect(details.response.sources.map(source=>source.title)).toEqual(['Release','More']);
+});
+
+test('an oversized any-of include list is omitted, not narrowed to the first twenty domains',async()=>{
+  const query=`release ${Array.from({length:20},(_,i)=>`site:x${i}.test`).join(' ')} site:example.test -site:skip.test`;
+  const {details}=await runSearchQuery({query},context());
+  expect(requests.at(-1)?.body).toEqual({query,max_results:5,filters:{exclude_domains:['skip.test']}});
+  expect(details.response.sources.map(source=>source.title)).toEqual(['Release','More','Extra']);
+});
+
+test('search stats account for cached and billed results without retaining the query or crossing key scope',async()=>{
+  const metrics=new SearchMetrics(),config=readConfig({OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_BASE_URL:chat.baseUrl});
+  const search=webSearchConfig(config,fetch,launchKey,metrics).webSearch!;
+  registry.registerProvider('omniroute',{baseUrl:chat.baseUrl,webSearch:search},root);
+  const respond=(cached:boolean):FetchImpl=>async()=>Response.json({cached,provider:'brave-search',query:'private-query',
+    results:[{url:'https://example.test/result',title:'private-query'}],usage:cached?{queries_used:0,search_cost_usd:0}:
+      {queries_used:2,llm_tokens:17,search_cost_usd:0.005}});
+  for(const cached of [false,true])await search({...context(),model:chat,query:'private-query',systemPrompt:'',fetch:respond(cached)});
+  auth.keys.setRuntime('omniroute',alternateKey);
+  await search({...context(),model:chat,query:'alternate-private-query',systemPrompt:'',fetch:respond(true)});
+  const stats=searchCommands(metrics)[0];
+  const readStats=async(key:string)=>{
+    let report:OperationReport|undefined;
+    await stats.run({hash:(value:string)=>createHmac('sha256',key).update(JSON.stringify([config.baseUrl,value])).digest('hex'),
+      current:()=>true,report:async(value:OperationReport)=>{report=value;}} as Operation,'stats');
+    return report;
+  };
+  const report=await readStats(effectiveKey);
+  expect(report?.rows[0]?.cells).toEqual(['2','1','2','17','$0.005']);
+  expect(JSON.stringify(report)).not.toMatch(/private-query|fixture-session|brave-search/);
+  expect((await readStats(alternateKey))?.rows[0]?.cells).toEqual(['1','1','0','—','$0']);
+  const delayed:FetchImpl=async(input,init)=>{
+    metrics.clear();
+    return respond(false)(input,init);
+  };
+  await search({...context(),model:chat,query:'in flight at reset',systemPrompt:'',fetch:delayed});
+  expect((await readStats(effectiveKey))?.rows).toEqual([]);
+  expect((await readStats(alternateKey))?.rows).toEqual([]);
 });
 
 test('[PR19] a credentialed web role can return a gateway-selected keyless backend with OMP keyless services off',async()=>{
@@ -225,7 +273,7 @@ const expandedCases=[
 function expectExpandedSearch(details:SearchResultDetails,query:string,reason:RegExp|undefined,attempt:number){
   expect(requests).toHaveLength(attempt);
   expect(requests[attempt-1]).toMatchObject({path:'/proxy/v1/search',method:'POST',authorization:'Bearer fixture-session',
-    body:{query,max_results:5}});
+    body:{query,max_results:5,...(reason ? {} : {filters:{include_domains:['elsewhere.test']}})}});
   if(reason)expect(details.error).toMatch(reason);
   else expect(details.error).toBeUndefined();
   expect(details.response.sources).toEqual([]);
@@ -675,6 +723,21 @@ test('independent worker searches with host invocation IDs do not suppress each 
     await expect(search(params)).rejects.toThrow(/503/);
   }
   expect(requests.map(r=>r.body)).toEqual([{query,max_results:5},{query,max_results:5}]);
+});
+
+test('native locale and domain changes do not reuse a retry ticket for the same raw query',async()=>{
+  const search=registry.getProviderWebSearch('omniroute')!;
+  const query='unavailable',signal=AbortSignal.timeout(3000);
+  const base={...context(),model:chat,query,systemPrompt:'',signal,explicit:true,invocationId:'native-filter-fixture'};
+  const first={...base,parsedQuery:parseSearchQuery('unavailable site:one.test lang:fr')};
+  const second={...base,parsedQuery:parseSearchQuery('unavailable site:two.test lang:en')};
+  await expect(search(first)).rejects.toThrow(/503/);
+  await expect(search({...first,explicit:false})).rejects.toThrow(/already attempted/i);
+  await expect(search(second)).rejects.toThrow(/503/);
+  expect(requests.map(request=>request.body)).toEqual([
+    {query,max_results:5,language:'fr',filters:{include_domains:['one.test']}},
+    {query,max_results:5,language:'en',filters:{include_domains:['two.test']}},
+  ]);
 });
 
 for(const invocationId of [undefined,'fixture-invocation']){
