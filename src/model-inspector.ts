@@ -1,15 +1,21 @@
-import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {Model} from '@oh-my-pi/pi-ai';
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
+import type {LocalStore} from './local-store.ts';
+import {inspectedHostModel,manualCompaction,modelDiagnostics,type ModelTierInspection} from './model-diagnostics.ts';
+import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
+import type {ModelControlHost} from './model-switch.ts';
 
 const speechPrefix='omniroute-speech/';
 const primaryPrefix=`${PROVIDER}/`;
 const pageSize=40;
 const hint='Search by name or ID, or combine filters: provider:cc kind:chat vision:yes tools:yes reasoning:high context:128k price:known';
+const kindIcons:Record<ModelMetadata['kind'],string>={chat:'model',embedding:'package',image:'camera',tts:'mic',stt:'mic',rerank:'list'};
 
 interface Target {id:string;speech:boolean}
-interface Choice extends Target {
+export interface ModelChoice extends Target {
   selector:string;
   model?:OmniRouteModel;
   details?:ModelMetadata;
@@ -23,32 +29,51 @@ export function resolveModelTarget(catalog:Catalog,input:string):Target {
   return {id:input.startsWith(primaryPrefix)?input.slice(primaryPrefix.length):input,speech:false};
 }
 
-export function inspectedModel(catalog:Catalog,{id,speech}:Target) {
+export function inspectedModel(catalog:Catalog,{id,speech}:Target,registered?:Model) {
   const details=speech?catalog.speechTwins?.get(id):catalog.metadata.get(id);
   const reasons=speech?undefined:catalog.rejections.get(id);
   if(!details && !reasons)return;
   const model=details && catalog.models.find(row=>row.id===id && row.kind===details.kind);
   const selector=(speech?speechPrefix:primaryPrefix)+id;
   if(!model || !details)return {selector,reasons};
-  const {api,input,speechFormats,imageCountBudget}=model;
-  const mapping={api,input,speechFormats,imageCountBudget};
+  const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel}=model;
+  const mapping={api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,
+    ...modelDiagnostics(inspectedHostModel(registered,id,speech,api)),
+    ...(input.includes('audio')?{audioInput:true}:{}),
+    ...(model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead?{videoRead:true}:{})};
   if(details.kind!=='chat')return {selector,details,reasons,mapping};
-  const {raw,fixedEffort,alwaysReasons}=details;
+  const manual=manualCompaction(details);
+  return {selector,details,reasons,mapping:{...mapping,reasoning:reasoningEvidence(id,details,model),...(manual?{manualCompaction:manual}:{})}};
+}
+
+function reportedReasoning(caps:Record<string,unknown>|undefined): boolean|null {
+  for(const key of ['reasoning','thinking','supportsThinking']){
+    const value=caps?.[key];
+    if(typeof value==='boolean')return value;
+  }
+  return null;
+}
+
+export function visionEvidence({raw,appliedOverrides}:ModelMetadata):'override'|'reported'|'unknown' {
+  if(appliedOverrides?.input_modalities || typeof appliedOverrides?.capabilities?.vision==='boolean')return 'override';
+  return Array.isArray(raw.input_modalities) || typeof asRecord(raw.capabilities)?.vision==='boolean'?'reported':'unknown';
+}
+
+export function reasoningEvidence(id:string,{raw,fixedEffort,alwaysReasons}:ModelMetadata,model:OmniRouteModel) {
   const caps=asRecord(raw.capabilities);
   const tiers=Array.isArray(caps?.effort_tiers)?caps.effort_tiers:raw.effort_tiers;
   const advertisedEfforts=Array.isArray(tiers)?['none','minimal','low','medium','high','xhigh','max'].filter(t=>tiers.includes(t)):undefined;
-  const advertised=[caps?.reasoning,caps?.thinking,caps?.supportsThinking].find(value=>typeof value==='boolean');
   const off=fixedEffort==='none'?'fixed-off':fixedEffort||alwaysReasons?'unavailable':
     model.compat && 'reasoningDisableMode' in model.compat && model.compat.reasoningDisableMode==='none-effort'?'none-effort':'unconfirmed';
   const policy=/(?:^|\/)minimax-m3\.1-flash$/i.test(id)?
     'MINIMAX_M31_FORCE_ADAPTIVE_THINKING can force adaptive thinking and a low effort floor. Gateway setting unknown.':
     /^(?:cw|claude-web)\/claude-(?:sonnet|haiku)-5-5$/.test(id)?
       'Claude Web 5.5 uses automatic thinking on the reviewed gateway. Live policy unconfirmed.':undefined;
-  return {selector,details,reasons,mapping:{...mapping,reasoning:{advertised:advertised??null,advertisedEfforts,
-    selectableEfforts:model.thinking?.efforts??[],mode:model.thinking?.mode,fixedEffort,alwaysReasons,off,policy}}};
+  return {advertised:reportedReasoning(caps),advertisedEfforts,selectableEfforts:model.thinking?.efforts??[],
+    mode:model.thinking?.mode,fixedEffort,alwaysReasons,off,policy};
 }
 
-function filter(term:string):(choice:Choice)=>boolean {
+function filter(term:string):(choice:ModelChoice)=>boolean {
   const colon=term.indexOf(':'),value=term.slice(colon+1);
   const yes=value==='yes'||value==='true',no=value==='no'||value==='false';
   switch(colon>0 && value?term.slice(0,colon):''){
@@ -60,12 +85,16 @@ function filter(term:string):(choice:Choice)=>boolean {
     case 'status':return ({details})=>value===(details?'accepted':'rejected');
     case 'change':return ({change})=>value==='any'?!!change:change===value;
     case 'tools':return ({details})=>!!details && (yes?details.tools===true:no?details.tools===false:value==='unknown' && details.tools===null);
-    case 'vision':return ({model})=>!!model && (yes||no) && model.input.includes('image')===yes;
+    case 'vision':return ({model,details})=>!!model && (value==='unknown'?details?.kind==='chat' && !model.input.includes('image') &&
+      visionEvidence(details)==='unknown':(yes||no) && model.input.includes('image')===yes);
     case 'reasoning':return ({model,details})=>details?.kind==='chat' && (yes||no?model?.reasoning===yes:
+      value==='unknown'?!model?.reasoning && !details.fixedEffort && details.alwaysReasons!==true &&
+        reportedReasoning(asRecord(details.raw.capabilities))===null && reportedReasoning(details.appliedOverrides?.capabilities)===null:
       value==='fixed'?!!details.fixedEffort:value==='always'?details.alwaysReasons===true:
         value==='none'?details.fixedEffort==='none':!!model?.thinking?.efforts.some(e=>e===value));
     case 'price':return ({details})=>details?.pricingStatus===(value==='known'?'estimated':value);
     case 'context':{
+      if(value==='unknown')return ({details})=>!!details && !details.limits?.contextLength && !details.limits?.maxInputTokens;
       const match=/^(?:>=)?(\d+)([km]?)$/.exec(value);
       const minimum=match?Number(match[1])*(match[2]==='m'?1e6:match[2]==='k'?1e3:1):NaN;
       return ({details})=>!!details?.limits && details.limits.contextWindow>=minimum;
@@ -74,26 +103,48 @@ function filter(term:string):(choice:Choice)=>boolean {
   }
 }
 
-/** Search one immutable discovery snapshot. Cursors are local offsets, never gateway inputs. */
-export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean):Promise<Target|undefined> {
-  const {ui}=ctx;
+export function modelChoices(catalog:Catalog,diff:CatalogDiff|undefined):ModelChoice[] {
   const changes=new Map<string,'added'|'changed'>();
   if(diff)for(const category of ['added','changed'] as const){
     for(const item of diff[category])changes.set(item.selector??primaryPrefix+item.id,category);
   }
-  const choices:Choice[]=catalog.models.map(model=>{
+  const choices:ModelChoice[]=catalog.models.map(model=>{
     const {id}=model;
     const speech=model.kind==='tts' && !!catalog.speechTwins?.has(id);
     const selector=(speech?speechPrefix:primaryPrefix)+id;
     return {id,speech,selector,model,details:speech?catalog.speechTwins!.get(id):catalog.metadata.get(id),change:changes.get(selector)};
   });
   for(const id of catalog.rejections.keys())if(!catalog.metadata.has(id))choices.push({id,speech:false,selector:primaryPrefix+id});
-  if(!choices.length){ui.notify('No OmniRoute models to inspect. Use /omniroute-refresh first.','warning');return;}
+  return choices;
+}
+
+export function modelProviders(choices:readonly ModelChoice[]):string[] {
+  const providers=new Set<string>();
+  for(const {id,details} of choices){
+    const slash=id.indexOf('/');
+    const prefix=slash>0?id.slice(0,slash).toLowerCase():undefined;
+    const owner=typeof details?.raw.owned_by==='string'?details.raw.owned_by.toLowerCase():undefined;
+    for(const value of [prefix,owner])if(value && /^[a-z0-9][a-z0-9_.-]{0,63}$/.test(value))providers.add(value);
+  }
+  return Array.from(providers).sort();
+}
+
+export function modelFilters(query:string,additional:readonly string[]=[]):((choice:ModelChoice)=>boolean)[]|undefined {
+  if(query.length>512)return;
+  const terms=query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if(terms.length>32)return;
+  return terms.concat(additional).map(filter);
+}
+
+/** Search one immutable discovery snapshot. Cursors are local offsets, never gateway inputs. */
+export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean):Promise<Target|undefined> {
+  const {ui}=ctx;
+  const choices=modelChoices(catalog,diff);
+  if(!choices.length){ui.notify('No omniroute models to inspect. Use /omniroute-refresh first.','warning');return;}
   const page=(query:string,cursor?:string)=>{
-    const terms=query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const items:{label:string;description:string;value:number}[]=[];
-    if(query.length>512 || terms.length>32)return {items};
-    const filters=terms.map(filter);
+    const items:{label:string;description:string;icon:string;value:number}[]=[];
+    const filters=modelFilters(query);
+    if(!filters)return {items};
     for(let i=Number(cursor??0);i<choices.length;i++){
       const choice=choices[i];
       if(!filters.every(matches=>matches(choice)))continue;
@@ -102,31 +153,41 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
       const description=model && details?[details.kind,model.api,details.limits?`${details.limits.contextWindow} ctx`:undefined,
         details.tools===true?'tools':details.tools===false?'no tools':undefined,model.input.includes('image')?'vision':undefined,
         `price ${details.pricingStatus}`,change].filter(Boolean).join(' · '):`Rejected: ${catalog.rejections.get(id)?.join(', ')}`;
-      items.push({label:selector,description,value:i});
+      items.push({label:selector,description,icon:details?(kindIcons[details.kind]??'model'):'warning',value:i});
     }
     return {items};
   };
-  const title='Inspect OmniRoute model';
-  if(ui.searchSelect){
-    const index=await ui.searchSelect<number>(title,{
+  const title='Inspect omniroute model';
+  // OMP's search selector currently ignores item icons; the native select sheet renders them.
+  // A normal Node adapter or an older host must keep the string-only path.
+  const structured=ctx.mode==='tui' && !!process.versions.bun && typeof ui.select==='function' && typeof ui.searchSelect==='function';
+  const search=async()=>{
+    const index=await ui.searchSelect?.<number>(title,{
       noun:'models',placeholder:hint,
       async search(query,cursor,signal){signal.throwIfAborted();return current()?page(query,cursor):{items:[]};},
     });
     return index===undefined || !current()?undefined:choices[index];
-  }
-  // 19.5.1 and non-interactive clients with dialogs have select/input but no live selector.
+  };
+  if(ui.searchSelect && !structured)return search();
+  // 19.5.1 and clients without live search use the same pages with select/input.
   let query='';
   const cursors:(string|undefined)[]=[undefined];
   while(current()){
     const {items,next}=page(query,cursors.at(-1));
-    const labels=items.map(item=>`${item.label} · ${item.description}`);
-    const options=[...labels];
-    if(next)options.push('Next page');
-    if(cursors.length>1)options.push('Previous page');
-    options.push('Search models…');
-    const answer=await ui.select(items.length?`${title} · page ${cursors.length}`:'No matches — change the filters',options);
+    const labels=items.map(item=>structured?item.label:`${item.label} · ${item.description}`);
+    const options=structured?items.map(({label,description,icon})=>({label,description,icon})):labels;
+    const actions:string[]=[];
+    if(next)actions.push('Next page');
+    if(cursors.length>1)actions.push('Previous page');
+    actions.push('Search models…');
+    const answer=await ui.select(items.length?`${title} · page ${cursors.length}`:'No matches — change the filters',[...options,...actions]);
     if(answer===undefined || !current())return;
     if(answer==='Search models…'){
+      if(structured){
+        const result=await search();
+        if(result || !current())return result;
+        continue;
+      }
       const input=await ui.input(hint);
       if(input===undefined)continue;
       query=input;cursors.length=1;
@@ -137,4 +198,50 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
       return item?choices[item.value]:undefined;
     }
   }
+}
+
+export interface ModelBrowserOptions {
+  /** Return only the current owner's latest observation; it is displayed only against its exact requested ID. */
+  latestInspection?:()=>ModelTierInspection|undefined;
+  /** Recheck credential generation, discovery authority and ownership before each native change. */
+  canSwitch?:(model?:Model)=>boolean;
+}
+
+/** RPC can expose custom UI yet decline to mount its factory. Do not load pi-tui in that case. */
+export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,catalog:Catalog,diff:CatalogDiff|undefined,
+  current:(model?:Model)=>boolean,health:(id:string,signal?:AbortSignal)=>Promise<unknown>,store?:LocalStore,signal?:AbortSignal,policy?:ModelPolicyHost,
+  options?:ModelBrowserOptions):Promise<boolean> {
+  if(!ctx.hasUI || typeof ctx.ui?.custom!=='function' || ctx.mode && ctx.mode!=='tui')return false;
+  if(signal?.aborted || !current())return true;
+  const manager=ctx.sessionManager,owner=manager?.getSessionId?.(),registry=ctx.modelRegistry;
+  const credentialGeneration=registry?.authStorage?.credentials?.generation;
+  const dialog=new AbortController();
+  const active=signal?AbortSignal.any([signal,dialog.signal]):dialog.signal;
+  const live=(model?:Model)=>!active.aborted && ctx.modelRegistry===registry && ctx.sessionManager===manager && owner===manager?.getSessionId?.() && current(model);
+  const canSwitch=(model?:Model)=>live(model) && registry?.authStorage?.credentials?.generation===credentialGeneration &&
+    options?.canSwitch?.(model)!==false;
+  let mounted=false,policyId:string|undefined;
+  try {
+    await ctx.ui.custom<void>(async(ui,_theme,_keys,done)=>{
+      // pi-tui is supplied by OMP's Bun host; plain Node and RPC must never load it.
+      const {modelBrowser}=await import('./model-browser.ts');
+      mounted=true;
+      if(!live()){done();return;}
+      const controls:ModelControlHost={canSwitch,model:()=>ctx.models?.current?.()??ctx.model,
+        branch:typeof manager?.getLeafId==='function' && typeof manager.getEntry==='function'?manager:undefined,
+        thinking:typeof pi.getThinkingLevel==='function' && typeof pi.setThinkingLevel==='function'?
+          {get:()=>pi.getThinkingLevel(),set:value=>pi.setThinkingLevel(value)}:undefined,
+        tiers:typeof pi.getServiceTiers==='function' && typeof pi.setServiceTier==='function'?
+          {get:()=>pi.getServiceTiers(),set:value=>pi.setServiceTier('openai',value==='clear'?undefined:value)}:undefined};
+      return modelBrowser({choices:modelChoices(catalog,diff),rejections:catalog.rejections,size:()=>ui.size(),signal:active,current:live,store,health,
+        controls,latestInspection:options?.latestInspection,
+        registered:()=>ctx.models?.list()??[],idle:()=>!!owner && !!registry && ctx.isIdle?.()===true && !ctx.hasPendingMessages?.(),
+        configure:store?.update && policy?id=>{policyId=id;done();}:undefined,
+        select:model=>pi.setModel(model),close:done});
+    },{overlay:true,signal:active});
+    if(policyId && policy && store && live())await editModelPolicy(ctx,policyId,catalog,store,policy,active);
+  }catch {
+    if(!active.aborted && live())ctx.ui.notify('Could not open the omniroute model browser.','warning');
+  }finally{dialog.abort();}
+  return mounted || !!signal?.aborted || !current();
 }

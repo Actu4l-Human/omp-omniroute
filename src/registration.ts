@@ -6,17 +6,26 @@ import type {getCustomApi as readCustomApi,Model} from '@oh-my-pi/pi-ai';
 import type * as hookSdk from '@oh-my-pi/pi-ai/provider-hooks';
 import type * as cascadeSdk from '@oh-my-pi/pi-catalog/compat/cascade';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,fetchCatalog,mapCatalog,usesChatAdapter,type Catalog,type Config} from './catalog.ts';
+import {isAbsolute} from 'node:path';
+import {PROVIDER,fetchCatalog,mapCatalog,supportsMultimodalHost,usesChatAdapter,type Catalog,type Config} from './catalog.ts';
+import type {Activity} from './activity.ts';
+import type {LocalStore} from './local-store.ts';
+import {applyModelPolicy} from './model-policy.ts';
+import {applyVoiceDefaults} from './voices.ts';
 import type {DoctorCheck} from './doctor.ts';
 import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.ts';
 import {RequestHistory,type RequestInspection} from './history.ts';
+import type {ProfileLogin} from './login.ts';
 import {loadOverrides} from './overrides.ts';
 import {clearCliConflicts,CliOwner,cliOwners,sharedOwners,type CliHook} from './registration-owners.ts';
 import {validCredential} from './redaction.ts';
+import {sessionTag} from './telemetry.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
 import {activeRoutes,imageGateway,nativeRow,resetWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
-import {webSearchConfig} from './web-search.ts';
+import type {UsageInsights} from './usage-insights.ts';
+import {webSearchConfig,type SearchMetrics} from './web-search.ts';
+import {wrapLeaseFetch} from './leases.ts';
 
 type DiscoveryState=ReturnType<NonNullable<ExtensionContext['modelRegistry']['getProviderDiscoveryState']>>;
 
@@ -79,6 +88,10 @@ const discoveryScope=sharedOwners('discovery',()=>new AsyncLocalStorage<{
   hostResult?:Promise<boolean>;
 }>());
 const discoverySecret=sharedOwners('discovery-secret',()=>randomBytes(32));
+// Bind visibility to the exact published catalog object: a failed refresh
+// can restore a previous catalog, including one discovered with another key.
+const catalogCredentials=sharedOwners('catalog-credentials',()=>new WeakMap<Catalog,string>());
+const catalogDigest=(baseUrl:string,key:string)=>createHmac('sha256',discoverySecret).update(JSON.stringify([baseUrl,key])).digest('hex');
 
 // Release the old lifecycle caller on supersession. Its OMP manager still
 // needs to land the winner, not the cache it captured before starting.
@@ -117,6 +130,7 @@ export interface Registration {
   readonly speechProvider?:string;
   readonly inspection:RequestInspection;
   doctorChecks?:DoctorCheck[];
+  activity?:Activity;
   attach(ctx:ExtensionContext):void;
   detach(nextRegistry?:ExtensionContext['modelRegistry']):void;
   wireSessionId(ctx:ExtensionContext):string|undefined;
@@ -127,6 +141,8 @@ export interface Registration {
   syncModels(ctx:ExtensionContext,beforeTurn?:boolean):boolean;
   readiness(ctx:ExtensionContext):boolean;
   ownsSource(ctx:ExtensionContext):boolean;
+  ownsDiagnostics(ctx:ExtensionContext):boolean;
+  ownsCatalog(key:string):boolean;
 }
 
 // Task children bind fresh extension instances, replacing both the discovery
@@ -146,6 +162,9 @@ const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('regist
 // A cached legacy chat uses only the scoped adapter, but its image hook
 // still identifies this installation when another registry clears the table.
 const imageInstalls=sharedOwners('image-installs',()=>new WeakMap<ImageHook,NativeHook>());
+// Same-registry child factories can replace a live parent's callback. Recognise
+// only known callbacks bound to the identical gateway, never the provider id alone.
+const diagnosticRoots=sharedOwners('diagnostic-roots',()=>new WeakMap<object,string>());
 
 export function invalidateDiscovery(owner:ProviderState):void {
   owner.discoveryFloor=++owner.discoveryGeneration;
@@ -299,7 +318,8 @@ function nativeRequired(table?:object):boolean {
 }
 
 export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
-  env:Record<string,string|undefined>,adapter?:ProviderConfig['streamSimple']):Promise<Registration> {
+  env:Record<string,string|undefined>,adapter?:ProviderConfig['streamSimple'],login?:ProfileLogin,insights?:UsageInsights,search?:SearchMetrics,store?:LocalStore):Promise<Registration> {
+  let multimodalHost=false,hostVersion:string|undefined;
   let pair:ProviderConfig|undefined;
   let transport:Transport='scoped';
   let readAdapter:(()=>Adapter|undefined)|undefined;
@@ -375,9 +395,12 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     if(disabled.includes(PROVIDER))return retired();
   }
   const registration:ProviderConfig={
-    baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY),
+    baseUrl:config.baseUrl,authHeader:true,
+    // An unset reference can resolve to its literal name. Only offer a real fallback.
+    apiKey:env.OMNIROUTE_API_KEY?'OMNIROUTE_API_KEY':undefined,
+    usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY,insights,undefined,key=>provider.activity?.restriction(key)),
     api:'omniroute-chat',streamSimple:adapter,
-    ...webSearchConfig(config,fetchImpl,env.OMNIROUTE_API_KEY),
+    ...webSearchConfig(config,fetchImpl,env.OMNIROUTE_API_KEY,search,key=>provider.activity?.restriction(key)),
     fetchDynamicModels(key) {
       const owner=discoveryOwner();
       const pass=discoveryScope.getStore();
@@ -612,7 +635,16 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           // Never publish native rows before the hook is active. A one-shot
           // CLI may queue a late registration without ever draining it.
           const nativeChat=!!pair && (currentTransport()==='native' || resumeNative());
-          const catalog=mapCatalog(payload,owner.config,overrides,nativeChat);
+          const fresh=payload.lastGood!==true;
+          const catalog=mapCatalog(payload,owner.config,overrides,nativeChat,{
+            multimodalHost,hostVersion,trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,
+          });
+          const credential=validCredential(key);
+          if(fresh && store && credential){
+            await applyModelPolicy(catalog,store,credential,settings.baseUrl);
+            if(settings.media)await applyVoiceDefaults(catalog,store,credential,settings.baseUrl);
+            remaining();
+          }
           if(pair && !nativeChat && !usesChatAdapter(owner.config)) {
             // Even with observation and controls off, keep the redirect guard.
             for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
@@ -633,6 +665,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
             }
           }
           cli?.remember(primary);
+          if(credential)catalogCredentials.set(catalog,catalogDigest(settings.baseUrl,credential));
           owner.catalog=catalog;
           owner.lastGood=payload.lastGood===true;
           if(!owner.lastGood)owner.lastSuccess=Date.now();
@@ -677,6 +710,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     // Node lifecycle fixtures inject an adapter and cannot load OMP's Bun SDK.
     const {createOmniRouteStream}=await import('./reported-cost.ts');
     const {VERSION}=await import('@oh-my-pi/pi-coding-agent');
+    multimodalHost=supportsMultimodalHost(VERSION);
+    hostVersion=VERSION;
     const [major,minor,patch]=VERSION.split('.').map(Number);
     const nativeChat=major>19 || major===19 && (minor>4 || minor===4 && patch>=4);
     const builtins=nativeChat?await import('@oh-my-pi/pi-ai/providers/register-builtins'):undefined;
@@ -684,9 +719,23 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     createStream=(target,owner)=>createOmniRouteStream({
       getSettings:()=>owner.config,
       getSessionId:()=>target.wireId??(target.synthetic?target.id:undefined),
+      ownerTag:target.synthetic?undefined:sessionTag(target.id),
       getInheritedPromptCacheKey:()=>target.inheritedKey,
       getSecrets:()=>[target.id,target.wireId??'',env.OMNIROUTE_API_KEY??''],
       onRequest:target.inspection.record,
+      accounting:(model,options,retention)=>{
+        const {inspection}=target,signal=inspection.diagnosticSignal;
+        // Exclude judges, advisors, warmers, detached requests and compactors
+        // from context calibration, even when they reuse the primary wire ID.
+        const primary=target.agent==='main' && options.sessionId===target.wireId && !options.parentSessionId &&
+          !options.parentProviderSessionState && !!options.providerSessionState && !!options.stallSignal;
+        const capture=primary?provider.activity?.capture(inspection,model,retention):undefined;
+        return (row,key,wire)=>{
+          if(signal?.aborted===false)provider.activity?.observe(inspection,row,key,wire,capture);
+        };
+      },
+      wrapFetch:config.leases?(base,id,wire)=>wrapLeaseFetch(base,wire && target.wireId && wire!==target.wireId?
+        undefined:target.inspection.diagnosticSignal,owner.config.baseUrl,id):undefined,
     },builtins);
     session.stream=createStream(session,state);
     registration.streamSimple=routedStream();
@@ -745,12 +794,17 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }
   }
   rememberDiscovery(registration.fetchDynamicModels!,registration.webSearch!,pi,cliHook);
+  diagnosticRoots.set(registration.webSearch!,config.baseUrl);
   if(session.stream)cli=new CliOwner(session,config.baseUrl,liveSource,cached,cliHook);
   // The models CLI drains factory registrations just once. Give the projection
   // its own OMP cache, but never start discovery from it: the primary manager
   // may have a cache hit or be shadowed by models.yml.
   if(speechProvider)pi.registerProvider(speechProvider,{
     baseUrl:registration.baseUrl,apiKey:registration.apiKey,authHeader:true,api:'openai-speech',
+    // Match the primary's credential lookup policy. An overriding config key
+    // would skip OMP's login lookup and race ahead of primary discovery.
+    // The two OMP pools stay separate; never copy the primary's login key.
+    ...(login && !login.preferEnvironment?{oauth:{...login.oauth,name:`${PROVIDER} · Shared-ID speech`}}:{}),
     async fetchDynamicModels() {
       const owner=discoveryOwner(),binding=session;
       // A nested picker projection must not await its own primary callback.
@@ -782,7 +836,15 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       return rows;
     },
   });
-  pi.registerProvider(PROVIDER,transport==='native'?{...registration,...pair}:registration);
+  function registerPrimary(hooks?:ProviderConfig) {
+    // OMP treats apiKey beside oauth as a fallback. Until sign-in binds this
+    // profile, publish them separately so unrelated stored keys cannot win.
+    // Unregistering a legacy roster removes both; always restore them together.
+    if(login?.preferEnvironment)pi.registerProvider(PROVIDER,{oauth:login.oauth});
+    const oauth=login?.preferEnvironment?undefined:login?.oauth;
+    pi.registerProvider(PROVIDER,hooks || oauth?{...registration,...hooks,oauth}:registration);
+  }
+  registerPrimary(transport==='native'?pair:undefined);
 
   function currentTransport():Transport|'lost' {
     // Factory registrations drain before discovery. A separately loaded SDK
@@ -850,7 +912,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     // Only a legacy-only roster can safely use the scoped adapter alone.
     // Restore auth, usage and discovery synchronously after removing the hook.
     ctx.modelRegistry.unregisterProvider(PROVIDER);
-    pi.registerProvider(PROVIDER,registration);
+    registerPrimary();
     transport='scoped';
     return true;
   }
@@ -859,6 +921,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     cli=undefined;
     const routes=state.routes;
     const final=routes.sessions.size===1 && routes.sessions.has(session);
+    if(final && !nextRegistry)search?.clear();
     const survivor=!nextRegistry && final && pair && routes.guard.registered?nativeSurvivor(routes):undefined;
     const unregister=survivor && routes.guard.canRestore();
     if(final && registry && registry===nextRegistry) {
@@ -928,9 +991,21 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     ownsSource(ctx) {
       // The mirror can lag behind replacement. The registry's web callback is
       // installed even with search off and changes synchronously on removal.
-      return !!registry && registry===ctx.modelRegistry && state.routes.sessions.has(session) &&
-        !!registration.webSearch && registry.getProviderWebSearch?.(PROVIDER)===registration.webSearch &&
-        state.routes.guard.owns(registration.fetchDynamicModels!) && !providerDisabled(registry,PROVIDER);
+      const host=ctx.modelRegistry;
+      if(!session.inspection.binding || providerDisabled(host,PROVIDER))return false;
+      if(host.getProviderWebSearch && host.getProviderWebSearch(PROVIDER)!==registration.webSearch)return false;
+      if(!registry)return liveSource() && (!!adapter || !!host.getProviderWebSearch);
+      return registry===host && state.routes.sessions.has(session) && state.routes.guard.owns(registration.fetchDynamicModels!);
+    },
+    ownsCatalog(key) {
+      return catalogCredentials.get(state.catalog)===catalogDigest(state.config.baseUrl,key);
+    },
+    ownsDiagnostics(ctx) {
+      if(provider.ownsSource(ctx))return true;
+      if(!registry || registry!==ctx.modelRegistry || !state.routes.sessions.has(session) ||
+        !state.routes.guard.registered || providerDisabled(registry,PROVIDER))return false;
+      const current=registry.getProviderWebSearch?.(PROVIDER);
+      return !!current && diagnosticRoots.get(current)===config.baseUrl && state.config.baseUrl===config.baseUrl;
     },
     wireSessionId(ctx) {
       if(!registry)return ctx.sessionManager?.getSessionId?.();

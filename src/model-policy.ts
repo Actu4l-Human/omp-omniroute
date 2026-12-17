@@ -1,0 +1,145 @@
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {Catalog,Config,OmniRouteModel} from './catalog.ts';
+import type {ModelOverride} from './overrides.ts';
+import {reviewedResponsesRoute} from './model-metadata.ts';
+import {asRecord} from './gateway.ts';
+import type {LocalStore} from './local-store.ts';
+import {credentialDigest} from './operations.ts';
+import {containsCredential} from './redaction.ts';
+
+/** The SDK's ambient compaction fetch bypasses the chat stream hook; only a private, confirmed operation may use this. */
+export function eligibleRemoteCompaction(config:Config,id:string,original:Record<string,unknown>,
+  api:string,version:ModelOverride['remote_compaction']):ModelOverride['remote_compaction']{
+  if(config.remoteCompaction===true && version && api==='openai-responses' && !config.noLog && !config.bypassCache &&
+    !config.bypassMemory && !config.leases && config.compression===undefined && reviewedResponsesRoute(id,original))return version;
+}
+
+export interface ModelPolicyHost {
+  baseUrl:string;
+  key:(signal:AbortSignal)=>Promise<string|undefined>;
+  refresh:()=>Promise<boolean>;
+  current?:()=>boolean;
+}
+type Property='contextPromotionTarget'|'compactionModel'|'maxContextWindow';
+type Choice={id:string;field:Property;value:string|number};
+type Entry=Choice & {proof:string};
+const fields:Property[]=['contextPromotionTarget','compactionModel','maxContextWindow'];
+const exact=/^[a-z0-9][a-z0-9_.-]*(?:\/[a-z0-9][a-z0-9_.-]*)*$/i;
+const prefix='omniroute/';
+const identity=({id,field,value}:Choice)=>JSON.stringify(['model-policy',id,field,value]);
+function saved(value:unknown){
+  const entries:Entry[]=[];
+  if(Array.isArray(value))for(const raw of value.slice(0,256)){
+    const item=asRecord(raw);
+    if(!item || typeof item.id!=='string' || item.id.length>300 || !exact.test(item.id) || typeof item.proof!=='string' || !/^[a-f0-9]{64}$/.test(item.proof))continue;
+    const field=fields.find(name=>name===item.field);
+    if(!field || !(typeof item.value==='string' && item.value.length<=320 || typeof item.value==='number'))continue;
+    entries.push({id:item.id,field,value:item.value,proof:item.proof});
+  }
+  return entries;
+}
+function assignMaximum(catalog:Catalog,model:OmniRouteModel,limit:number){
+  const meta=catalog.metadata.get(model.id),ceiling=meta?.raw.max_input_tokens;
+  if(!meta?.limits || !Number.isSafeInteger(limit) || limit<=model.contextWindow || limit>2147483647 ||
+    !meta.limits.contextLength && !meta.limits.maxInputTokens || meta.limits.maxInputTokens && limit>meta.limits.maxInputTokens ||
+    typeof ceiling==='number' && limit>ceiling)return false;
+  model.maxContextWindow=limit;return true;
+}
+function eligible(source:OmniRouteModel,target:OmniRouteModel,field:Property,catalog:Catalog){
+  if(source.kind!=='chat' || target.kind!=='chat' || source.id===target.id || !exact.test(target.id) || target.id.startsWith(prefix) ||
+    target.supportsTools===false || catalog.metadata.has(prefix+target.id))return false;
+  const limits=catalog.metadata.get(target.id)?.limits;
+  if(!limits?.maxInputTokens && !limits?.contextLength)return false;
+  return field==='compactionModel' || target.contextWindow>(source.maxContextWindow??source.contextWindow) &&
+    source.input.every(kind=>target.input.includes(kind));
+}
+
+/** Project only native OMP policy. Never run a side prompt, mutate host settings,
+ * or make a rejected or missing model into a fallback. */
+export function projectModelPolicy(catalog:Catalog,choices:readonly Choice[]=[]){
+  const indexed=new Map(catalog.models.filter(row=>row.kind==='chat').map(row=>[row.id,row]));
+  const pending:Choice[]=[];
+  for(const row of indexed.values()){
+    const override=catalog.metadata.get(row.id)?.appliedOverrides;
+    if(!override)continue;
+    if(override.max_context_window!==undefined)assignMaximum(catalog,row,override.max_context_window);
+    if(override.context_promotion_target)pending.push({id:row.id,field:'contextPromotionTarget',value:override.context_promotion_target});
+    if(override.compaction_model)pending.push({id:row.id,field:'compactionModel',value:override.compaction_model});
+  }
+  for(const item of choices){
+    const source=indexed.get(item.id);if(!source)continue;
+    if(item.field==='maxContextWindow'){
+      if(!source.maxContextWindow && typeof item.value==='number')assignMaximum(catalog,source,item.value);
+    }else pending.push(item);
+  }
+  const edges=new Map<string,string[]>();
+  for(const {id,field,value} of pending){
+    if(field==='maxContextWindow' || typeof value!=='string' || !value.startsWith(prefix))continue;
+    const source=indexed.get(id),target=indexed.get(value.slice(prefix.length));
+    if(!source || !target || !eligible(source,target,field,catalog) || source[field])continue;
+    source[field]=value;
+    const outgoing=edges.get(id)??[];outgoing.push(target.id);edges.set(id,outgoing);
+  }
+  for(const [id,next] of edges){
+    const seen=new Set<string>(),stack=next.slice();
+    while(stack.length){
+      const node=stack.pop()!;
+      if(node===id){
+        const row=indexed.get(id)!;
+        delete row.contextPromotionTarget;delete row.compactionModel;break;
+      }
+      if(seen.has(node))continue;
+      seen.add(node);const children=edges.get(node);if(children)stack.push(...children);
+    }
+  }
+}
+
+export async function applyModelPolicy(catalog:Catalog,store:LocalStore,key:string,baseUrl:string){
+  const entries=saved(await store.read('model-policy').catch(()=>undefined)).filter(entry=>
+    credentialDigest(key,baseUrl,identity(entry))===entry.proof && !containsCredential(identity(entry),[key]));
+  if(!entries.length)return;
+  // Re-evaluate file targets as well: a larger saved limit can invalidate a
+  // previous promotion, and a new compact target can introduce a cycle.
+  for(const row of catalog.models){delete row.contextPromotionTarget;delete row.compactionModel;}
+  projectModelPolicy(catalog,entries);
+}
+
+export async function editModelPolicy(ctx:ExtensionContext,id:string,catalog:Catalog,store:LocalStore,host:ModelPolicyHost,signal:AbortSignal){
+  const live=()=>!signal.aborted && ctx.mode==='tui' && ctx.hasUI && ctx.agent?.kind==='main' && ctx.isIdle() && host.current?.()!==false;
+  const source=catalog.models.find(row=>row.id===id && row.kind==='chat');
+  if(!source || !store.update || !live())return;
+  const key=await host.key(signal);
+  if(!key || !live() || !exact.test(id) || containsCredential(id,[key]))return;
+  const actions=['Promotion target','Compaction model','Verified extended window','Clear browser preferences'];
+  const action=await ctx.ui.select(`Context policy · ${id}`,actions,{signal});
+  if(!action || !live() || !actions.includes(action))return;
+  const field=fields[actions.indexOf(action)];
+  let value:string|number|undefined;
+  if(field==='maxContextWindow'){
+    const answer=await ctx.ui.input('Verified maximum context (tokens)',String(source.contextWindow),{signal});
+    if(!answer || !live())return;
+    if(!/^\d+$/.test(answer) || !assignMaximum(catalog,{...source},Number(answer))){ctx.ui.notify('Choose a verified larger window within the input limit.','warning');return;}
+    value=Number(answer);
+  }else if(field){
+    const targets=catalog.models.filter(row=>eligible(source,row,field,catalog) && !containsCredential(row.id,[key])).map(row=>prefix+row.id);
+    if(!targets.length){ctx.ui.notify('No compatible target in the current catalog.','info');return;}
+    value=await ctx.ui.select(action,targets,{signal});
+    if(!value || !targets.includes(value) || !live())return;
+  }
+  const change=field && value!==undefined?{id,field,value}:undefined;
+  const details=`${id} · ${action}${value!==undefined?`: ${value}`:''}. OMP may send conversation history to these models and incur charges. `+
+    'Only this profile, gateway and key are updated. OMP caches model metadata across keys during outages. File overrides take priority; this is not access control.';
+  if(await ctx.ui.confirm('Save native context settings?',details,{initialIndex:1,timeout:60000,signal})!==true || !live() ||
+    await host.key(signal)!==key || !live())return;
+  const proof=(entry:Choice)=>credentialDigest(key,host.baseUrl,identity(entry));
+  let applied=false;
+  await store.update('model-policy',raw=>{
+    if(!live())return raw;
+    const entries=saved(raw).filter(row=>row.id!==id || change && row.field!==field || row.proof!==proof(row));
+    if(change)entries.unshift({...change,proof:proof(change)});
+    applied=true;return entries.slice(0,256);
+  });
+  if(!applied || !live())return;
+  const refreshed=await host.refresh();
+  ctx.ui.notify(refreshed?'Context preferences saved. Inspect the refreshed mapping for eligible targets.':'Preferences saved; /omniroute-refresh is still needed.',refreshed?'info':'warning');
+}

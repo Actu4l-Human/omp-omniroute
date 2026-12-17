@@ -5,7 +5,10 @@ import type * as resolverSdk from '@oh-my-pi/pi-coding-agent/config/model-resolv
 import type * as rolesSdk from '@oh-my-pi/pi-coding-agent/config/model-roles';
 import type * as modelSettingsSdk from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import type * as sessionSettingsSdk from '@oh-my-pi/pi-coding-agent/session/settings';
-import {isModelId,mapCatalog,PROVIDER,type Catalog,type CatalogSkipReason,type Config} from './catalog.ts';
+import type * as speedSdk from '@oh-my-pi/pi-coding-agent/config/service-tier';
+import type * as presetsSdk from '@oh-my-pi/pi-coding-agent/config/model-presets';
+import {normalize} from 'node:path';
+import {isModelId,mapCatalog,PROVIDER,type Catalog,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
 import {asRecord} from './gateway.ts';
 import type {ModelOverrides} from './overrides.ts';
 import {containsCredential} from './redaction.ts';
@@ -15,26 +18,40 @@ const speechProvider=`${PROVIDER}-speech`;
 const providers=[PROVIDER,speechProvider,`${PROVIDER}-systemone`,`${PROVIDER}-decisions`];
 const maxRoles=24,maxSelectors=8,maxRoleInputs=256,maxPatterns=64;
 const efforts=['inherit','off','auto','minimal','low','medium','high','xhigh','max','persistent'] as const;
-const speeds=['fast','ultrafast','slow','std'];
+const speeds=['fast','ultrafast','slow','std'] as const;
+type Speed=(typeof speeds)[number];
 const kinds=['chat','tiny','image','tts','stt','judge','search','embedding','rerank','video'] as const;
 type Kind=(typeof kinds)[number];
 type Effort=(typeof efforts)[number];
 type Secrets=readonly (string|undefined)[];
 type RoleIssue='retired-claude-web'|'cached-not-listed'|'not-in-catalog'|'catalog-absence-unconfirmed'|
- 'discovery-rejected'|'incompatible-kind'|'tools-unsupported'|'effort-unsupported'|'audio-companion-missing'|'not-available-in-omp';
+ 'discovery-rejected'|'incompatible-kind'|'vision-unsupported'|'tools-unsupported'|'effort-unsupported'|
+ 'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp';
 interface RoleTarget {provider:string;id:string;kind?:Kind}
-interface RoleSelector extends RoleTarget {effort?:Effort;issues:RoleIssue[];rejections?:CatalogSkipReason[]}
+interface RoleSelector extends RoleTarget {effort?:Effort;speed?:Speed;suggestedId?:string;issues:RoleIssue[];rejections?:CatalogSkipReason[]}
 interface RoleAssignment {
  role:string;source?:'runtime'|'overlay'|'project'|'global'|'default';selectors:RoleSelector[];
  resolved?:RoleTarget;resolution?:'omniroute'|'other-provider'|'unresolved';
- presetOverride?:'applied'|'cleared'|'shadowed';presetSelectors?:RoleTarget[];omittedSelectors?:number;
+ presetOverride?:'applied'|'cleared'|'shadowed';presetSelectors?:RoleSelector[];omittedSelectors?:number;
+ hasOtherSelectors?:boolean;
 }
 export interface RoleDiagnostics {
  settings:'effective'|'registry'|'unavailable';current?:RoleSelector;
- preset?:{name?:string;state:'selected'|'missing'|'unknown';defaultThinkingLevel?:Effort};
+ preset?:{name?:string;state:'selected'|'missing'|'unknown'|'invalid'|'matches-settings';defaultThinkingLevel?:Effort;source?:'runtime'|'overlay'|'project'|'global'};
  localCatalog:'observed'|'last-good'|'stale'|'cached'|'unconfirmed';assignments:RoleAssignment[];omittedRoles?:number;omittedRoleInputs?:number;
 }
 export interface RoleContext {ctx:ExtensionContext;provider?:Registration}
+interface RoleView {
+ catalog:Catalog;catalogCurrent:boolean;hasSecret:(value:string)=>boolean;
+ host:RoleSettings;
+}
+
+/** Only the consolidated API prefix changed. Don't guess or suggest a route that is not listed. */
+export function kimiReplacement(id:string,visible:ReadonlySet<string>):string|undefined {
+ if(!/^moonshot\/[^/]+$/.test(id) || visible.has(id))return;
+ const replacement=`kimi/${id.slice('moonshot/'.length)}`;
+ return visible.has(replacement)?replacement:undefined;
+}
 
 const retiredIds:Record<string,true>={'claude-fable-5-1':true,'claude-fable-5':true,'claude-opus-5':true,
  'claude-opus-4-8':true,'claude-opus-4-7':true,'claude-opus-4-6':true,'claude-sonnet-4-6':true,'claude-haiku-4-5-20251001':true};
@@ -44,32 +61,45 @@ export function retiredClaudeWebId(id:string):boolean {
 }
 
 export function displayModelId(value:unknown,secrets:Secrets):value is string {
- return isModelId(value) && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value) && !/\b(?:Bearer\s+\S|sk-[A-Za-z0-9_-]{8,})/i.test(value) && !containsCredential(value,secrets);
+ return isModelId(value) && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value) &&
+  !/(?:^|\/)(?:\.{1,2}|~)?\/|\\|:\/\//.test(value) && !/(?:^|\/)[a-z]:\//i.test(value) &&
+  !/\b(?:Bearer\s+\S|(?:sk-|oma_live_|olx_)[\w-]{8,})/i.test(value) && !containsCredential(value,secrets);
 }
 
 // OMP invokes commands under ExtensionRunner.runScoped. The registry settings may
 // not be those of the calling session (e.g. a child can inherit the registry).
 // Do not load Bun SDK code in Node adapters, or require private subpaths at startup.
 type HostModules=[typeof settingsSdk|undefined,typeof resolverSdk|undefined,typeof rolesSdk|undefined,
- typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined];
+ typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined,typeof speedSdk|undefined,typeof presetsSdk|undefined];
+export interface RoleSettings {settings?:settingsSdk.Settings;source:RoleDiagnostics['settings'];modules?:HostModules}
 let sdk:Promise<HostModules>|undefined;
-async function roleSettings(ctx:ExtensionContext){
+export async function roleSettings(ctx:ExtensionContext,profileDir?:string):Promise<RoleSettings> {
  const modules=process.versions.bun?await (sdk??=Promise.all([
   import('@oh-my-pi/pi-coding-agent/config/settings').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-resolver').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-roles').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-settings').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/session/settings').catch(()=>undefined),
+  import('@oh-my-pi/pi-coding-agent/config/service-tier').catch(()=>undefined),
+  import('@oh-my-pi/pi-coding-agent/config/model-presets').catch(()=>undefined),
  ])):undefined;
  let settings:settingsSdk.Settings|undefined;
  let source:RoleDiagnostics['settings']='unavailable';
  try {
   if(ctx.cwd && typeof modules?.[0]?.findScopedSettings==='function'){
-   settings=modules[0].findScopedSettings(ctx.cwd);
+   settings=modules[0].findScopedSettings(ctx.cwd,profileDir);
+   if(settings && profileDir && (settings.getAgentDir?.()!==normalize(profileDir) || settings.getCwd?.()!==normalize(ctx.cwd)))return {source,modules};
    if(settings)source='effective';
   }
-  if(!settings){settings=ctx.modelRegistry?.mirrorInputs?.().settings;if(settings)source='registry';}
- }catch { /* No unrelated/global settings fallback. */ }
+  if(!settings){
+   settings=ctx.modelRegistry?.mirrorInputs?.().settings;
+   if(settings && profileDir && (settings.getAgentDir?.()!==normalize(profileDir) || settings.getCwd?.()!==normalize(ctx.cwd)))return {source,modules};
+   if(settings)source='registry';
+  }
+ }catch {
+  // A failed ownership lookup must not expose a partial or unrelated settings instance.
+  return {source:'unavailable',modules};
+ }
  return {settings,source,modules};
 }
 
@@ -100,27 +130,46 @@ function compatibleKind(role:string,kind:Kind){
  }
 }
 
+/** Use OMP role predicates when available; apply the extension's tool/vision requirements as well. */
+export function roleModelEligible(role:string,model:Model,accepts?:((model:Model)=>boolean),details?:ModelMetadata):boolean {
+ const kind=kindOf(model.kind??'chat');
+ return !!kind && compatibleKind(role,kind) && (!accepts || accepts(model)) &&
+  (role!=='web' || kind!=='chat' || !!model.webSearch) && (role!=='vision' || model.input.includes('image')) &&
+  (nonChatRoles.includes(role) || model.supportsTools!==false && details?.tools!==false);
+}
+
 export interface RoleCatalog {payload:{data:unknown[]};ids:Set<string>;overrides?:ModelOverrides;absenceUsable:boolean}
-export async function describeRoles({ctx,provider}:RoleContext,config:Config,secrets:Secrets,live?:RoleCatalog):Promise<RoleDiagnostics> {
- const {settings,source,modules}=await roleSettings(ctx);
+export async function describeRoles({ctx,provider}:RoleContext,config:Config,secrets:Secrets,live?:RoleCatalog,view?:RoleView):Promise<RoleDiagnostics> {
+ const {settings,source,modules}=view?.host??await roleSettings(ctx);
  const report:RoleDiagnostics={settings:source,localCatalog:'unconfirmed',assignments:[]};
  const state=provider?.state;
- const local=state?.catalog;
+ const local=view?.catalog??state?.catalog;
  const registry=ctx.modelRegistry;
  const discovery=registry?.getProviderDiscoveryState?.(PROVIDER);
  report.localCatalog=state?.lastGood?'last-good':(state?.lastError && state.lastSuccess!==undefined) || discovery?.stale?'stale':
-  state?.lastSuccess!==undefined?'observed':discovery?.status==='cached'?'cached':'unconfirmed';
+  view?.catalogCurrent || state?.lastSuccess!==undefined?'observed':discovery?.status==='cached'?'cached':'unconfirmed';
  const current=ctx.models?.current?.()??ctx.model;
- const active=safeTarget(current,secrets);
+ const safeId=(id:unknown):id is string=>displayModelId(id,secrets) && !view?.hasSecret(id);
+ const currentTarget=safeTarget(current,secrets);
+ const active=currentTarget && safeId(currentTarget.id)?currentTarget:undefined;
  const effective=asRecord(settings?.getModelRoles?.())??{};
  if(typeof settings?.getModelRoles!=='function')report.settings='unavailable';
  const preset=settings?.sessionModelPreset;
  const lookup=typeof settings?.getOwnedModelPreset==='function';
- const saved=preset?settings?.getOwnedModelPreset?.(preset.preset):undefined;
+ const presetName=preset?.preset??(view && settings?(modules?.[3]?.cfgModelPreset?.get(settings)??
+  modules?.[6]?.findActiveModelPreset?.(settings)):undefined);
+ const saved=presetName?settings?.getOwnedModelPreset?.(presetName):undefined;
  const savedRoles=asRecord(asRecord(saved?.entry)?.modelRoles);
  const edited=asRecord(preset?.roles);
  const configuredRoles=modules?.[3]?.cfgModelRoles;
  const underlying=edited && configuredRoles && settings?asRecord(settings.underlyingValue?.(configuredRoles)):undefined;
+ const localIds=view?.catalogCurrent && local?new Set([...local.metadata.keys(),...local.rejections.keys()]):undefined;
+ const visible=live?.absenceUsable?live.ids:localIds;
+ function replacement(id:string){
+  if(!visible)return;
+  const candidate=kimiReplacement(id,visible);
+  if(candidate && (live || local?.metadata.has(candidate)))return candidate;
+ }
  const cached=new Map<string,Map<string,Model>>();
  for(const name of providers){
   const models=registry?.getProviderModels?.(name);
@@ -136,25 +185,25 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  // Always try the exact ID before OMP's optional routing/effort suffixes. An
  // unqualified selector is in scope only if we have evidence it names this gateway.
  function parse(pattern:string):Omit<RoleSelector,'issues'>|undefined {
+  if(!safeId(pattern))return;
   const slash=pattern.indexOf('/');
   const prefix=slash===-1?'':pattern.slice(0,slash).toLowerCase();
   const qualified=providers.includes(prefix);
   const name=qualified?prefix:PROVIDER;
   let id=qualified?pattern.slice(slash+1):pattern;
-  let effort:Effort|undefined;
-  if(!known(name,id)){
-   for(let i=0;i<2;i++){
-    const colon=id.lastIndexOf(':');
-    if(colon<=0)break;
-    const suffix=id.slice(colon+1),level=splitEffort(suffix);
-    if(level)effort??=level;
-    else if(suffix.length<2 || !speeds.some(speed=>speed.startsWith(suffix)))break;
-    id=id.slice(0,colon);
-    if(known(name,id))break;
-   }
+  let effort:Effort|undefined,speed:Speed|undefined;
+  for(let i=0;i<2 && !known(name,id) && (name!==PROVIDER || !replacement(id));i++){
+   const colon=id.lastIndexOf(':');
+   if(colon<=0)break;
+   const suffix=id.slice(colon+1),level=splitEffort(suffix);
+   const routing=suffix.length>=2?speeds.find(mode=>mode.startsWith(suffix)):undefined;
+   if(level && !effort)effort=level;
+   else if(routing && !speed)speed=routing;
+   else break;
+   id=id.slice(0,colon);
   }
-  if(!displayModelId(id,secrets) || (!qualified && !known(name,id) && !retiredClaudeWebId(id)))return;
-  return {provider:name,id,...(effort?{effort}:{})};
+  if(!safeId(id) || (!qualified && !known(name,id) && !retiredClaudeWebId(id) && !replacement(id)))return;
+  return {provider:name,id,...(effort?{effort}:{}),...(speed?{speed}:{})};
  }
  const resolver=modules?.[1];
  function patterns(value:unknown):string[]{
@@ -171,23 +220,29 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  }
  function parseTargets(patterns:string[]){
   const entries:Omit<RoleSelector,'issues'>[]=[];
+  let hasOther=false;
   for(const pattern of patterns){
    const target=parse(pattern);
-   if(target && !entries.some(({provider,id,effort})=>provider===target.provider && id===target.id && effort===target.effort))entries.push(target);
+   if(!target)hasOther=true;
+   else if(!entries.some(({provider,id,effort,speed})=>provider===target.provider && id===target.id && effort===target.effort && speed===target.speed))entries.push(target);
   }
-  return entries;
+  return {entries,hasOther};
  }
- const safeRole=(role:string)=>/^[a-z][\w-]{0,79}$/i.test(role) && displayModelId(role,secrets);
+ const safeRole=(role:string)=>/^[a-z][\w-]{0,79}$/i.test(role) && safeId(role) && !Object.hasOwn(Object.prototype,role);
  function sourceOf(role:string){
   const provenance=settings?.getModelRoleProvenance?.(role)??settings?.getModelRoleSource?.(role);
   return provenance==='runtime'||provenance==='overlay'||provenance==='project'||provenance==='global'||provenance==='default'?provenance:undefined;
  }
- const prepared:{assignment:RoleAssignment;targets:Omit<RoleSelector,'issues'>[]}[]=[];
+ const prepared:{assignment:RoleAssignment;targets:Omit<RoleSelector,'issues'>[];shadowed:Omit<RoleSelector,'issues'>[]}[]=[];
  const ids=new Set<string>();
  if(active?.provider===PROVIDER || active?.provider===speechProvider)ids.add(active.id);
  const builtInRoles:readonly string[]=settings?modules?.[2]?.MODEL_ROLE_IDS??[]:[];
  const roles=new Set(Object.keys(effective));
  for(const role of Object.keys(edited??{}))roles.add(role);
+ if(view && settings){
+  for(const role of Object.keys(savedRoles??{}))roles.add(role);
+  for(const role of modules?.[2]?.getKnownRoleIds?.(settings)??[])roles.add(role);
+ }
  for(const role of builtInRoles)roles.add(role);
  let available:Model[]|undefined;
  let omitted=0,examined=0;
@@ -199,10 +254,11 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   // A preset tombstone clears the explicit value, not the host's built-in fallbacks.
   const implicit=value===undefined && role!=='default' && builtInRoles.includes(role);
   const selectors=patterns(implicit?`@${role}`:value);
-  const routeTargets=parseTargets(selectors);
-  const previous=edit===null?(savedRoles && Object.hasOwn(savedRoles,role)?savedRoles[role]:
-   settings?.getProjectModelRole?.(role)??settings?.getGlobalModelRole?.(role)):edit;
-  const editedTargets=parseTargets(patterns(previous));
+  const {entries:routeTargets,hasOther}=parseTargets(selectors);
+  const savedValue=savedRoles && Object.hasOwn(savedRoles,role)?savedRoles[role]:undefined;
+  const previous=edit===null?(savedValue??settings?.getProjectModelRole?.(role)??settings?.getGlobalModelRole?.(role)):
+   edit??(view && preset?savedValue:undefined);
+  const {entries:editedTargets}=parseTargets(patterns(previous));
   let model:Model|undefined;
   let resolved=false;
   // Resolve against the host's eligible models, not a gateway-only pool that
@@ -215,34 +271,41 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
     {settings,roleLookup:{getModelRole:()=>undefined}}).model;
    resolved=true;
   }
-  const resolvedTarget=safeTarget(model,secrets);
-  if(!routeTargets.length && !editedTargets.length && !resolvedTarget)continue;
+  const target=safeTarget(model,secrets);
+  const resolvedTarget=target && safeId(target.id)?target:undefined;
+  if(!view && !routeTargets.length && !editedTargets.length && !resolvedTarget)continue;
   if(prepared.length===maxRoles){omitted++;continue;}
   const provenance=sourceOf(role);
   const assignment:RoleAssignment={role,selectors:[],...(provenance?{source:provenance}:{})};
+  if(view && hasOther)assignment.hasOtherSelectors=true;
   if(resolvedTarget)assignment.resolved=resolvedTarget;
   if(resolved)assignment.resolution=resolvedTarget?'omniroute':model && !providers.includes(model.provider)?'other-provider':'unresolved';
-  if((routeTargets.length || editedTargets.length) && (edit===null || typeof edit==='string')){
+  if((view || routeTargets.length || editedTargets.length) && (edit===null || typeof edit==='string')){
    const matches=(candidate:unknown)=>edit===null?candidate==null:typeof candidate==='string' && candidate.trim()===edit.trim();
    // When an overlay shadows the edit but runtime sets the same value back,
    // the effective value alone is not evidence that the preset edit applied.
    const effectiveEdit=matches(value) && (!underlying || matches(Object.hasOwn(underlying,role)?underlying[role]:undefined));
    assignment.presetOverride=!effectiveEdit || provenance==='overlay'?'shadowed':edit===null?'cleared':'applied';
-   if(assignment.presetOverride==='shadowed' && editedTargets.length)assignment.presetSelectors=editedTargets.slice(0,maxSelectors);
+  }else if(view && preset && (savedValue===null || typeof savedValue==='string') &&
+   (provenance!=='runtime' || (savedValue===null?value!=null:value!==savedValue))){
+   assignment.presetOverride='shadowed';
   }
   if(routeTargets.length>maxSelectors)assignment.omittedSelectors=routeTargets.length-maxSelectors;
   const limited=routeTargets.slice(0,maxSelectors);
-  for(const {id,provider:name} of limited)if(name===PROVIDER || name===speechProvider)ids.add(id);
-  prepared.push({assignment,targets:limited});
+  const shadowed=assignment.presetOverride==='shadowed'?editedTargets.slice(0,maxSelectors):[];
+  for(const {id,provider:name} of [...limited,...shadowed])if(name===PROVIDER || name===speechProvider)ids.add(id);
+  prepared.push({assignment,targets:limited,shadowed});
  }
  if(omitted)report.omittedRoles=omitted;
- if(preset && (prepared.length || active)){
-  const name=preset.preset;
+ if(presetName && (view || prepared.length || active)){
   const thinking=modules?.[4]?.cfgDefaultThinkingLevel;
-  const configured=thinking && settings?thinking.get(settings):preset.defaultThinkingLevel;
+  const configured=thinking && settings?thinking.get(settings):preset?.defaultThinkingLevel;
   const level=typeof configured==='string'?splitEffort(configured):undefined;
-  report.preset={state:lookup?(saved?'selected':'missing'):'unknown',
-   ...(typeof name==='string' && safeRole(name)?{name}:{}),...(level?{defaultThinkingLevel:level}:{})};
+  const presetSource=saved?.source;
+  const checked=settings && modules?.[6]?.getModelPreset?.(settings,presetName);
+  report.preset={state:checked?.kind==='invalid'?'invalid':lookup?(saved?(preset?'selected':'matches-settings'):'missing'):'unknown',
+   ...(safeRole(presetName)?{name:presetName}:{}),...(level?{defaultThinkingLevel:level}:{}),
+   ...(presetSource==='runtime'||presetSource==='overlay'||presetSource==='project'||presetSource==='global'?{source:presetSource}:{})};
  }
  const liveProjection=live && ids.size?mapCatalog({data:live.payload.data.filter(row=>{
   const id=asRecord(row)?.id;return typeof id==='string' && ids.has(id);
@@ -256,7 +319,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   byKind.set(kind,model);
  }
  function diagnose(target:Omit<RoleSelector,'issues'>,role:string,unresolved=false):RoleSelector {
-   const {provider:name,id,effort}=target;
+   const {provider:name,id,effort,speed}=target;
    const registered=cached.get(name)?.get(id)??(current?.provider===name && current.id===id?current:undefined);
    const primary=name===PROVIDER,companion=name===speechProvider;
    const byKind=liveModels.get(id);
@@ -272,15 +335,26 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    if((primary || companion) && retiredClaudeWebId(id))issues.push('retired-claude-web');
    const rejections=primary||companion?(liveProjection?.rejections.get(id)??(!live?local?.rejections.get(id):undefined)):undefined;
    if(rejections?.length && !mappedKind && (!registered || live?.ids.has(id)))issues.push('discovery-rejected');
-   if((primary||companion) && !live?.ids.has(id)){
-    issues.push(live?.absenceUsable?(registered||localCatalogKind?'cached-not-listed':'not-in-catalog'):'catalog-absence-unconfirmed');
+   const listed=live?.ids.has(id)??(primary?local?.metadata.has(id)||local?.rejections.has(id):local?.speechTwins?.has(id));
+   if((primary||companion) && !listed){
+    issues.push(visible?(registered||localCatalogKind?'cached-not-listed':'not-in-catalog'):'catalog-absence-unconfirmed');
    }else if(!primary && !companion && !registered)issues.push('catalog-absence-unconfirmed');
    if((kind && !compatibleKind(role,kind)) || (mappedKind && !compatibleKind(role,mappedKind)) ||
     (role==='web' && registered && kind==='chat' && registered.webSearch===undefined))issues.push('incompatible-kind');
+   if(role==='vision' && row && !row.input.includes('image'))issues.push('vision-unsupported');
    if(!nonChatRoles.includes(role) && (row?.supportsTools===false || mapped?.supportsTools===false || rejections?.includes('tools-required')))issues.push('tools-unsupported');
-   if(row && effort && effort!=='off' && effort!=='inherit' && effort!=='auto' &&
-    (!row.reasoning || !row.thinking?.efforts?.some(supported=>supported===effort) ||
-    (mapped && !mapped.thinking?.efforts?.some(supported=>supported===effort))))issues.push('effort-unsupported');
+   const concrete=effort && effort!=='off' && effort!=='inherit' && effort!=='auto';
+   const details=companion?(liveProjection??local)?.speechTwins?.get(id):(liveProjection??local)?.metadata.get(id);
+   if((concrete && row && (details?.fixedEffort || !row.reasoning || !row.thinking?.efforts?.some(supported=>supported===effort) ||
+    (mapped && !mapped.thinking?.efforts?.some(supported=>supported===effort)))) ||
+    (effort==='off' && details && (details.alwaysReasons || details.fixedEffort && details.fixedEffort!=='none')))issues.push('effort-unsupported');
+   if(speed){
+    const supported=registered && modules?.[5]?.supportedModelSpeeds?.(registered);
+    if(!supported && speed!=='std')issues.push('speed-unverified');
+    else if(supported && !supported.includes(speed))issues.push('speed-unsupported');
+    // CLI and /model interpret speed suffixes, but native role/preset settings don't apply them.
+    issues.push('speed-ignored-by-role');
+   }
    const expectsCompanion=companion || primary && role==='speech' && (twin || local?.speechTwins?.has(id)) && registered?.kind!=='tts';
    const companionRow=cached.get(speechProvider)?.get(id)??(current?.provider===speechProvider && current.id===id?current:undefined);
    if(expectsCompanion){
@@ -289,11 +363,14 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
      discovery?.status==='unauthenticated' || discovery?.status==='unavailable' ||
      (available && !available.some(model=>model.provider===speechProvider && model.id===id && model.kind==='tts')))issues.push('audio-companion-missing');
    }
-   if(unresolved && mappedKind && !issues.length)issues.push('not-available-in-omp');
-   return {...target,...(kind?{kind}:{}),issues,...(rejections?.length?{rejections}:{})};
+   if((unresolved || view && available && !available.some(model=>model.provider===name && model.id===id)) &&
+    (mappedKind || localCatalogKind) && !issues.includes('discovery-rejected'))issues.push('not-available-in-omp');
+   const suggestedId=primary?replacement(id):undefined;
+   return {...target,...(kind?{kind}:{}),issues,...(rejections?.length?{rejections}:{}),...(safeId(suggestedId)?{suggestedId}:{})};
  }
- for(const {assignment,targets:scoped} of prepared){
+ for(const {assignment,targets:scoped,shadowed} of prepared){
   for(const target of scoped)assignment.selectors.push(diagnose(target,assignment.role,assignment.resolution==='unresolved'));
+  if(shadowed.length)assignment.presetSelectors=shadowed.map(target=>diagnose(target,assignment.role));
   report.assignments.push(assignment);
  }
  if(active)report.current=diagnose(active,active.kind==='tts'?'speech':active.kind==='stt'?'dictation':active.kind==='image'?'image':

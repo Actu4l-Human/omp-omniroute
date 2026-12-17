@@ -2,6 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildRequestHeaders, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
 const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
+
+test('reasoning tokens follow the latest recognized usage of the final attempt without treating missing as zero',()=>{
+  for(const frame of [
+    {usage:{completion_tokens_details:{reasoning_tokens:23}}},
+    {type:'response.completed',response:{usage:{output_tokens_details:{reasoning_tokens:23}}}},
+    {type:'message_delta',usage:{output_tokens_details:{thinking_tokens:23}}},
+  ]){
+    const observer=createRequestObserver('fixture',undefined,0);
+    observer.sse(JSON.stringify(frame));
+    observer.sse('{"usage":{"output_tokens_details":{"reasoning_tokens":-1}}}');
+    assert.equal(observer.finish({},1).tokens?.reasoning,23);
+    observer.payload({});
+    assert.equal(observer.finish({},2).tokens?.reasoning,undefined);
+  }
+  const observer=createRequestObserver('fixture',undefined,0);
+  observer.sse('{"usage":{"completion_tokens_details":{"reasoning_tokens":0}}}');
+  assert.equal(observer.finish({},1).tokens?.reasoning,0);
+  assert.equal(observer.finish({},1,null).tokens?.reasoning,0);
+});
 test('request controls preserve other headers and use stable opaque session attribution',()=>{
   const a=buildRequestHeaders({...off,stickySessions:true,bypassCache:true,bypassMemory:true},'private/path/session',{Authorization:'Bearer secret','X-Test':'ok'});
   const b=buildRequestHeaders({...off,stickySessions:true},'private/path/session');
@@ -16,6 +35,11 @@ test('request controls preserve other headers and use stable opaque session attr
   assert.deepEqual(buildRequestHeaders(off,'session'),{'X-OmniRoute-Session-Id':sessionTag('session')});
   assert.deepEqual(buildRequestHeaders(off),{});
   assert.equal(buildRequestHeaders({...off,noLog:true})['x-omniroute-no-log'],'true');assert.equal(a['x-omniroute-no-log'],undefined);
+  const inherited={'X-OmniRoute-Compression':'gateway-profile'};
+  assert.deepEqual(buildRequestHeaders(off,undefined,inherited),inherited);
+  for(const override of ['off','default'] as const){
+    assert.deepEqual(buildRequestHeaders(off,undefined,inherited,override),{'x-omniroute-compression':override});
+  }
 });
 test('sticky attribution overrides every casing of caller session headers without mutating them',()=>{
   const original={'x-session-id':'private/parent','X-SESSION-ID':'private/child','x-OMNIROUTE-session-id':'private/parent'};
@@ -513,4 +537,74 @@ test('failed-attempt evidence is not counted again on discard, retry notificatio
   assert.equal(o.finish({stopReason:'error',errorStatus:400},10).failedAttempts,3);
   const neverDispatched=createRequestObserver('m','unknown',0);
   assert.equal(neverDispatched.finish({stopReason:'aborted'},10).failedAttempts,undefined);
+});
+
+test('final gateway routing and compression evidence contains only bounded aggregates and public routes',()=>{
+  const o=createRequestObserver('combo/fixture','estimated',0,['private-model'],true,128000);
+  o.payload({temperature:0,reasoning:{summary:'concise'}});
+  o.response({status:200,headers:{
+    'x-omniroute-account-fallbacks':'3','x-omniroute-account-fallback-reasons':'http_429,capacity,http_429,private-connection',
+    'x-omniroute-selected-connection-id':'private-connection','x-omniroute-selected-connection-plan':'private-plan',
+    'x-omniroute-routing-wait-ms':'27','x-omniroute-same-account-retries':'1',
+    'x-omniroute-emergency-fallback':'from=cx/requested; to=example/served','x-omniroute-context-window':'32768',
+    'x-omniroute-compression':'stacked; source=active-profile; tokens=500->320; rules: private-rulex2; tokens=999->1',
+  }});
+  o.sse('{"type":"response.reasoning_summary_text.delta","delta":"private-summary"}');
+  const r=o.finish({stopReason:'length'},80);
+  assert.equal(r.accountFallbacks,3);
+  assert.deepEqual(r.accountFallbackReasons,{http_429:2,capacity:1});
+  assert.equal(r.sameAccountRetries,1);assert.equal(r.routingWaitMs,27);
+  assert.deepEqual(r.emergencyFallback,{from:'cx/requested',to:'example/served'});
+  assert.equal(r.contextWindow,32768);assert.equal(r.contextWindowBelowRequested,true);
+  assert.deepEqual(r.compression,{mode:'stacked',source:'active-profile',beforeTokens:500,afterTokens:320});
+  assert.deepEqual(r.requestedReasoning,{summary:'concise'});assert.equal(r.reasoningSummaryObserved,true);
+  assert.doesNotMatch(JSON.stringify(r),/private-/);
+  o.payload({});
+  o.response({status:200,headers:{
+    'x-omniroute-account-fallbacks':'1000001','x-omniroute-routing-wait-ms':'-2','x-omniroute-same-account-retries':'1e2',
+    'x-omniroute-emergency-fallback':'from=cx/requested; to=private-model',
+    'x-omniroute-context-window':'9007199254740992','x-omniroute-compression':'custom-rule; source=private-source',
+  }});
+  const next=o.finish({stopReason:'stop'},90);
+  for(const field of ['accountFallbacks','accountFallbackReasons','sameAccountRetries','routingWaitMs','emergencyFallback','contextWindow',
+    'contextWindowBelowRequested','compression','reasoningSummaryObserved'] as const)assert.equal(next[field],undefined,field);
+});
+
+test('cache outcomes distinguish request exclusions and unknowns from an observed miss',()=>{
+  const o=createRequestObserver('m','estimated',0);
+  const live={'x-omniroute-cache':'MISS','x-omniroute-cache-hit':'false'};
+  for(const [body,bypass,headers,expected] of [
+    [{temperature:0},undefined,live,'miss'],
+    [{temperature:0},true,live,'bypass'],
+    [{temperature:0.2},undefined,live,'ineligible'],
+    [{},undefined,live,'ineligible'],
+    [undefined,undefined,live,'unknown'],
+    [{temperature:0},undefined,{'x-omniroute-cache-hit':'false'},'unknown'],
+    [{temperature:0.2},true,{'x-omniroute-cache':'HIT','x-omniroute-cache-hit':'true'},'hit'],
+  ] as const){
+    o.payload(body,undefined,bypass);o.response({status:200,headers:{...headers}});
+    assert.equal(o.finish({stopReason:'stop'},10).cacheStatus,expected);
+  }
+});
+
+test('zero streaming placeholders are omitted without hiding measured latency or semantic hit savings',()=>{
+  const o=createRequestObserver('m','estimated',0);
+  const common={'content-type':'text/event-stream','x-omniroute-response-cost':'0.0000000000'};
+  o.response({status:200,headers:{...common,'x-omniroute-cache':'MISS','x-omniroute-latency-ms':'0',
+    'x-omniroute-decision':'strategy=single; provider=example; latency_ms=0'}});
+  o.sse('{"usage":{"cost":0.125}}');
+  const live=o.finish({stopReason:'stop'},10);
+  assert.equal(live.gatewayCostHeaderUsd,undefined);assert.equal(live.gatewayLatencyMs,undefined);
+  assert.equal(live.routingDecision,'strategy=single; provider=example');assert.equal(live.reportedUsd,0.125);
+  o.response({status:200,headers:{...common,'x-omniroute-cache':'HIT','x-omniroute-cache-latency':'synthetic',
+    'x-omniroute-cache-similarity':'0.9810','x-omniroute-savings-tokens':'200','x-omniroute-latency-ms':'0',
+    'x-omniroute-cost-saved':'0.25'}});
+  o.sse('{"usage":{"cost":2}}');
+  const hit=o.finish({stopReason:'stop'},10);
+  assert.equal(hit.gatewayLatencyMs,0);assert.equal(hit.gatewayCostHeaderUsd,0);assert.equal(hit.reportedUsd,0);
+  assert.equal(hit.cacheSimilarity,.981);assert.equal(hit.cacheSavedTokens,200);
+  assert.equal(hit.cacheSyntheticLatency,true);assert.equal(hit.costSavedUsd,.25);
+  o.response({status:200,headers:{...common,'x-omniroute-latency-ms':'14','x-omniroute-cache-similarity':'0.5'}});
+  const uncached=o.finish({stopReason:'stop'},25);
+  assert.equal(uncached.gatewayLatencyMs,14);assert.equal(uncached.cacheSimilarity,undefined);
 });

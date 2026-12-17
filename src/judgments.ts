@@ -56,7 +56,7 @@ async function fetchJudgeRows(config:Config,key:string|undefined,fetchImpl:typeo
   return payload.data;
 }
 
-export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,envKey?:string):Promise<void> {
+export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,envKey?:string,oauth?:ProviderConfig['oauth']):Promise<void> {
   // Node adapters have no OMP dispatcher; standalone builds may omit the subpath.
   const cascade=process.versions.bun?await import('@oh-my-pi/pi-catalog/compat/cascade').catch((error:unknown)=>{
     if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
@@ -96,7 +96,8 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
     const stateHint=format==='systemone'?' [state: nonempty string or record; wrap arrays in {items}]':'';
     let generation=0;
     const registration:ProviderConfig={
-      api,baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,
+      api,baseUrl,authHeader:true,
+      ...(envKey || !oauth?{apiKey:'OMNIROUTE_API_KEY'}:{oauth:{...oauth,name:`${PROVIDER} · ${format==='systemone'?'System One':'Decisions'}`}}),
       ...(format==='decisions'?{rules:decisionRules}:{}),
       async fetchDynamicModels(key){
         // An empty return would authoritatively evict OMP's last-good roster.

@@ -25,6 +25,7 @@ const first={id:jev,object:'model',type:'decisions',api_format:'systemone',owned
 const second={id:luna,object:'model',type:'decisions',api_format:'decisions',owned_by:'openai',pricing:null};
 const drex=['nace/drex-max-v1.2','nace/drex-max-finance'];
 const mirrored='openrouter/nace/drex-max-v1.2';
+const liquid='liquid/d1.2-ultra';
 const keys=new Map([['omniroute','fixture-chat'],[systemone,'fixture-systemone'],[decisions,'fixture-decisions']]);
 const providers=new Map<string,ProviderConfig>();
 const posts:{path:string;body:unknown}[]=[];
@@ -88,6 +89,7 @@ beforeAll(()=>{
         ...drex.map(id=>({id,object:'model',owned_by:'nace',root:id.slice(5),type:'decisions',
           api_format:'systemone',supported_endpoints:['decisions']})),
         {id:mirrored,object:'model',owned_by:'openrouter',type:'decisions',api_format:'systemone'},
+        {id:liquid,object:'model',owned_by:'liquid',type:'decisions',api_format:'systemone',supported_endpoints:['decisions']},
       ]});
       const after=searchParams.get('after');
       if(!after)return Response.json({object:'list',has_more:true,last_id:jev,data:[
@@ -152,7 +154,7 @@ async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=r
     registerProvider(name:string,config:ProviderConfig){pending.push({name,config});}};
   await installOmniRoute(pi as unknown as ExtensionAPI,{
     OMNIROUTE_BASE_URL:origin+prefix,OMNIROUTE_API_KEY:'fixture-env',OMNIROUTE_JUDGMENTS:'true',
-    OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
+    OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*,liquid/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
   },loopbackFetch as typeof fetch);
   // OMP clears the path's shared aliases after the factory returns, before draining its queue.
   registry.syncExtensionSources([source]);
@@ -427,16 +429,16 @@ for(const id of drex){
   },10000);
 }
 
-test('[R24] generic and mirrored System One rows keep inline media verbatim',async()=>{
+test('Liquid, Jev and mirrored System One rows preserve the exact vendor selector and inline media',async()=>{
   status='drex';
   await host.start();
   const state={note:'Scan data:image/png;base64,AAAA here'};
   const questions={ready:{type:'noul' as const,instructions:'Ready?'}};
-  for(const id of [jev,mirrored]){
+  for(const id of [jev,mirrored,liquid]){
     const result=await nativeJudge(systemone,id).judge({state,questions},{signal:AbortSignal.timeout(3000)});
     expect(result).toMatchObject({api:'typesafe',provider:systemone,model:id,answers:{ready:{type:'noul',noul:0.875}}});
   }
-  expect(posts).toEqual([jev,mirrored].map(model=>({path:`${prefix}/systemone`,body:{model,state,questions}})));
+  expect(posts).toEqual([jev,mirrored,liquid].map(model=>({path:`${prefix}/systemone`,body:{model,state,questions}})));
 },10000);
 
 test('startup and manual refresh reapply exclusions to both freshly cached judge providers',async()=>{

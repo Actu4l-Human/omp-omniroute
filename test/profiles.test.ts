@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,mkdir,stat,readFile,readdir,realpath,rm,symlink} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
+import {readGateway} from '../src/local-store.ts';
+import {registerProfileCommands} from '../src/profiles.ts';
+
+test('profile creation needs consent and creates a new native launch scope without copying authentication',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'omni-profiles-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const profilesDir=join(root,'profiles'),agentDir=join(root,'agent');
+  const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
+  const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand(id,options){commands.set(id,options);}};
+  registerProfileCommands(pi,{agentDir,profilesDir,name:'default',broker:false});
+  let consent=false,prompts=0;
+  const output:string[]=[];
+  const ctx={hasUI:true,ui:{notify:(msg:string)=>output.push(msg),input:async()=>{prompts++;return 'https://work.invalid/team';},confirm:async()=>consent}};
+  const run=async(args:string,id='omniroute-profile')=>{
+    const handler=commands.get(id)!.handler;
+    await handler(args,ctx as unknown as Parameters<typeof handler>[1]);
+  };
+  for(const name of ['..','../owned','/outside','default','Name With Spaces','CON','a/b'])await run(`add ${name}`);
+  assert.equal(prompts,0);
+  await run('add work');assert.deepEqual(await readdir(root),[]);
+  consent=true;
+  await run('add work');
+  const work=join(profilesDir,'work','agent');
+  assert.equal(await readGateway(work),'https://work.invalid/team/v1');
+  assert.equal(await realpath(join(work,'extensions','omniroute')),await realpath(resolve(import.meta.dirname,'..')));
+  assert.deepEqual((await readdir(work)).sort(),['extensions','omniroute']);
+  assert.match(output.at(-1)!,/omp --profile work/);
+  await run('add work');assert.match(output.at(-1)!,/already exists/i);
+  await run('list');assert.match(output.at(-1)!,/work/);
+  assert.ok(!output.some(s=>s.includes('work.invalid')));
+  const elsewhere=await mkdtemp(join(tmpdir(),'unrelated-'));t.after(()=>rm(elsewhere,{recursive:true,force:true}));
+  await symlink(elsewhere,join(profilesDir,'linked'),process.platform==='win32'?'junction':'dir');
+  await run('add linked');assert.deepEqual(await readdir(elsewhere),[]);
+  await mkdir(agentDir,{recursive:true});
+  await run('export','omniroute-icon');
+  const iconFile=join(agentDir,'omniroute','omniroute.png');
+  const png=await readFile(iconFile);
+  assert.equal(png.readUInt32BE(0),0x89504e47);assert.equal(png.readUInt32BE(16),64);assert.equal(png.readUInt32BE(20),64);
+  if(process.platform!=='win32')assert.equal((await stat(iconFile)).mode&0o077,0);
+  assert.deepEqual(await readdir(agentDir),['omniroute']);
+});

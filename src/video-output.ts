@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { access, constants, link, lstat, mkdtemp, open, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
@@ -109,7 +109,7 @@ async function* downloadVideo(url:string,format:string,key:string,fetchImpl:type
   }
 }
 
-async function writeVideo(file:FileHandle,chunks:Iterable<Uint8Array>|AsyncIterable<Uint8Array>,format:string,expiresAt:number,signal?:AbortSignal):Promise<number> {
+async function writeVideo(file:FileHandle,chunks:Iterable<Uint8Array>|AsyncIterable<Uint8Array>,format:string,expiresAt:number,signal?:AbortSignal,hash?:Hash):Promise<number> {
   const check=()=>{
     if(signal?.aborted)throw cancelled();
     if(performance.now()>=expiresAt)throw timeout();
@@ -126,6 +126,7 @@ async function writeVideo(file:FileHandle,chunks:Iterable<Uint8Array>|AsyncItera
       }
     }
     await file.writeFile(chunk);
+    hash?.update(chunk);
     total+=chunk.byteLength;
   }
   check();
@@ -144,7 +145,7 @@ async function inspectDirectory(path:string,uid:number):Promise<{dev:number;prot
   return {dev:info.dev,protected:!(info.mode&0o022)||!!(info.mode&0o1000)};
 }
 
-async function stagingParent(directory:string,operation:'probe'|'save'):Promise<string> {
+export async function stagingParent(directory:string,operation:'probe'|'save'):Promise<string> {
   if(resolve(directory)!==directory)throw new Error('Expected a canonical video directory');
   // Windows mode bits do not describe ACLs. Inherit the user profile's ACL, not the workspace's.
   if(process.platform==='win32'){
@@ -203,7 +204,8 @@ export async function preflightVideoOutput(cwd:string,directory:string):Promise<
 
 // Use the reserved canonical path. Resolving it again could follow a replacement symlink.
 export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,directory:string,filename:string,
-  item:{url?:string;b64_json?:string;format?:string},signal?:AbortSignal,onCleanupWarning?:()=>void):Promise<number> {
+  item:{url?:string;b64_json?:string;format?:string},signal?:AbortSignal,onCleanupWarning?:()=>void,current?:()=>boolean,
+  onPublished?:(proof:{size:number;digest:string})=>void):Promise<number> {
   validateVideoFilename(filename);
   const format=filename.slice(filename.lastIndexOf('.')+1).toLowerCase();
   if(!item||(item.url===undefined)===(item.b64_json===undefined))throw invalid();
@@ -219,13 +221,17 @@ export async function saveVideo(config:Config,key:string,fetchImpl:typeof fetch,
       const file=await open(temp,'wx+',0o600);
       created=true;
       let total:number;
-      try {total=await writeVideo(file,chunks,format,expiresAt,signal);}
+      const hash=onPublished?createHash('sha256'):undefined;
+      try {total=await writeVideo(file,chunks,format,expiresAt,signal,hash);}
       finally {await file.close().catch(()=>{failed=true;});}
       if(failed)throw new Error('Could not close video');
-      if(signal?.aborted)throw cancelled();
+      if(signal?.aborted || current && !current())throw cancelled();
       if(performance.now()>=expiresAt)throw timeout();
       // A hard link, unlike rename, cannot overwrite an existing file or symlink.
       await link(temp,join(directory,filename));
+      if(onPublished && hash){
+        try{onPublished({size:total,digest:hash.digest('hex')});}catch{/* An observer cannot undo publication. */}
+      }
       return total;
     } finally {
       // Cleanup must not replace either the committed receipt or the original error.

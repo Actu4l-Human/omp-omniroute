@@ -6,7 +6,11 @@ import {homedir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {crc32} from 'node:zlib';
 import type {Model} from '@oh-my-pi/pi-ai';
-import type {ExtensionAPI,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
+import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type Descriptor,type MediaBackground,type MediaGuard} from './media-form.ts';
+import type {NativeAction} from './native-api.ts';
+import type {MediaObserver} from './media-receipts.ts';
+import {perform,type Operation} from './operations.ts';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
 import {containsCredential,validCredential} from './redaction.ts';
@@ -30,6 +34,21 @@ type Format='png'|'jpeg'|'webp';
 type Command={id:string;output:string;paths:string[];mask?:string;prompt:string;format:Format;options:Record<string,string|number>};
 const extensions:Readonly<Record<string,Format>>={png:'png',jpg:'jpeg',jpeg:'jpeg',webp:'webp'};
 const choices:Readonly<Record<string,readonly string[]>>={quality:['auto','low','medium','high'],background:['auto','opaque','transparent'],'input-fidelity':['low','high']};
+export const imageEditDescriptor:Descriptor={name:'omniroute_image_edit',label:'Image edit',access:'paid',background:true,
+  description:'Edit local images with a supported OpenAI GPT Image model and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
+  fields:{
+    model:{type:'string',description:'Exact OpenAI image model',enum:Object.keys(models)},
+    output:{type:'string',description:'New PNG, JPEG or WebP filename',max:255},
+    images:{type:'strings',description:'Reference images in order (1–16 workspace paths, one per line)',min:1,max:16},
+    mask:{type:'string',description:'Optional PNG alpha mask for the first reference',max:512,optional:true},
+    prompt:{type:'string',description:'Edit instructions',max:16384},
+    format:{type:'string',enum:['png','jpeg','webp'],description:'Format matching the output filename',optional:true},
+    compression:{type:'integer',description:'JPEG or WebP compression (0–100)',min:0,max:100,optional:true},
+    quality:{type:'string',description:'Output quality',enum:choices.quality,optional:true},
+    size:{type:'string',description:'Size (auto or WIDTHxHEIGHT)',max:9,optional:true},
+    background_mode:{type:'string',description:'Image background',enum:choices.background,optional:true},
+    input_fidelity:{type:'string',description:'Reference fidelity, when supported',enum:choices['input-fidelity'],optional:true},
+  }};
 const portable=/^[A-Za-z0-9_ -][A-Za-z0-9_. -]*$/;
 const reserved=/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]) *(?:\.|$)/i;
 const pngMagic=Buffer.from([137,80,78,71,13,10,26,10]);
@@ -64,6 +83,26 @@ function parseCommand(args:string):Command|undefined {
     }
     words.push(token[1]??token[2]??token[3]);
   }
+  return imageOptions(words,prompt);
+}
+
+function structuredEdit(input:Record<string,unknown>){
+  const {model,output,images,prompt}=input;
+  if(typeof model!=='string' || typeof output!=='string' || !Array.isArray(images) || images.length>16 || !mediaText(prompt))return;
+  const words=[model,output];
+  for(const name of images){
+    if(typeof name!=='string')return;
+    words.push('--image',name);
+  }
+  for(const [key,flag] of Object.entries({mask:'--mask',format:'--format',compression:'--compression',size:'--size',
+    background_mode:'--background',quality:'--quality',input_fidelity:'--input-fidelity'})){
+    const value=input[key];
+    if(value!==undefined)words.push(flag,String(value));
+  }
+  return imageOptions(words,prompt);
+}
+
+function imageOptions(words:string[],prompt:string):Command|undefined{
   const [id,output]=words;
   if(!id || !output || !prompt || !Object.hasOwn(models,id))return;
   const format=pathFormat(output,true);
@@ -306,7 +345,8 @@ async function editCredential(registry:ModelRegistry,row:Model,session:string|un
   } finally {deadline.removeEventListener('abort',abort);}
 }
 
-export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,provider:Registration):void {
+export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,provider:Registration,
+  spendGuard?:MediaGuard,background?:MediaBackground,observe?:MediaObserver):NativeAction {
   let running:AbortController|undefined;
   const invalidate=()=>{running?.abort();};
   pi.on('session_before_shutdown',invalidate);
@@ -315,16 +355,45 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
   pi.on('session_before_switch',invalidate);
   pi.on('session_before_branch',invalidate);
   pi.on('session_before_tree',invalidate);
-  pi.registerCommand('omniroute-image-edit',{description:'Edit local images with a live OpenAI GPT Image model (TUI only; --help for options)',
+  pi.registerCommand('omniroute-image-edit',{description:'Edit local images: form | [--background] <model> <output> --image <file> -- <prompt> (TUI only)',
     handler:async(args,ctx)=>{
       if(typeof ctx.ui?.notify!=='function')return;
-      if(!args.trim() || args.trim()==='--help' || args.trim()==='help')return ctx.ui.notify(help,'info');
-      if(ctx.mode!=='tui' || ctx.hasUI!==true || typeof ctx.ui.confirm!=='function')return ctx.ui.notify('Image editing requires interactive confirmation in the TUI. No request sent.','warning');
-      const command=parseCommand(args);
+      const deferred=/^--background\s+/.test(args.trim());
+      const input=deferred?args.trim().replace(/^--background\s+/,''):args.trim();
+      if(!input || input==='--help' || input==='help')return ctx.ui.notify(help,'info');
+      let command:Command|undefined;
+      if(input==='form'){
+        if(running)return ctx.ui.notify('An image edit is already in progress.','warning');
+        running=new AbortController();
+        try{
+          const values=await mediaForm(ctx,imageEditDescriptor,running.signal);
+          if(!values)return;
+          command=structuredEdit(values);
+        }finally{running=undefined;}
+      }else command=parseCommand(args.trimStart().slice(deferred?'--background'.length:0).trimStart());
       if(!command)return ctx.ui.notify(`Invalid image edit arguments. No request sent.\n${help}`,'warning');
+      if(deferred){
+        if(!background)return ctx.ui.notify('Background jobs are unavailable.','warning');
+        const request=command;
+        return background(ctx,op=>run(ctx,request,op));
+      }
+      await run(ctx,command);
+    },
+  });
+  return {...imageEditDescriptor,async run(op,input){
+    const command=structuredEdit(input);
+    if(!command){op.notify('Invalid image model, path, mask or format options. No request sent.','warning');return;}
+    await run(op.ctx,command,op);
+  }};
+
+  async function run(ctx:ExtensionContext,command:Command,op?:Operation){
+      const notify=op?op.notify:ctx.ui.notify.bind(ctx.ui);
+      if(ctx.mode!=='tui' || ctx.hasUI!==true || ctx.agent && ctx.agent.kind!=='main' || !op && typeof ctx.ui.confirm!=='function')
+        return notify('Image editing requires interactive confirmation in the TUI. No request sent.','warning');
       const registry=ctx.modelRegistry;
-      if(running || active.registries.has(registry))return ctx.ui.notify('An image edit is already in progress. No request sent.','warning');
-      const controller=new AbortController(),{signal}=controller;
+      if(running || active.registries.has(registry))return notify('An image edit is already in progress. No request sent.','warning');
+      const controller=new AbortController();
+      let signal=op?AbortSignal.any([op.signal,controller.signal]):controller.signal,adopted=false;
       running=controller;
       active.registries.add(registry);
       let outputReservation:string|undefined,staging:Workspace|undefined,stage:Entry|undefined,temp:Entry|undefined,submitted=false,saved=false;
@@ -333,7 +402,7 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
         const cwd=ctx.cwd,session=ctx.sessionManager.getSessionId(),wire=provider.wireSessionId(ctx),binding=provider.inspection.binding;
         const baseUrl=config.baseUrl;
         const matchingRow=(requireFresh:boolean)=>{
-          if(signal.aborted || !session || !binding || ctx.mode!=='tui' || ctx.hasUI!==true || config.baseUrl!==baseUrl || ctx.modelRegistry!==registry ||
+          if(signal.aborted || op && !op.current() || !session || !binding || ctx.mode!=='tui' || ctx.hasUI!==true || config.baseUrl!==baseUrl || ctx.modelRegistry!==registry ||
             ctx.cwd!==cwd || ctx.sessionManager.getCwd()!==cwd || ctx.sessionManager.getSessionId()!==session ||
             provider.inspection.binding!==binding || provider.wireSessionId(ctx)!==wire || !provider.ownsSource(ctx) || providerDisabled(registry,PROVIDER))return;
           const state=provider.state;
@@ -361,6 +430,10 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
         if(active.outputs.has(reservedPath))throw new EditRefusal('Another command reserved this image output.');
         outputReservation=reservedPath;
         active.outputs.add(reservedPath);
+        if(op?.fromTool){
+          if(!await op.confirm('Read local reference images?',`Inspect these relative paths in the current working directory: ${JSON.stringify(mask?[...paths,mask]:paths)}. This does not authorize uploading them.`))return;
+          current();
+        }
         const inputs:LocalImage[]=[];
         checkFiles(root,target);
         let remaining=32*mib;
@@ -388,20 +461,37 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
         current();
         const key=await editCredential(registry,row,wire,config.timeoutMs,signal);
         current();
-        if(!key)throw new EditRefusal('Could not resolve a live OmniRoute API key for this image model.');
+        if(!key || !mediaKeyMatches(op,key,baseUrl))throw new EditRefusal('Could not resolve a matching live OmniRoute API key for this image model.');
         if([id,prompt,output,...paths,...(mask?[mask]:[])].some(value=>containsCredential(value,[key])))throw new EditRefusal('Remove the API credential from the command arguments.');
         checkFiles(root,target,checked);
         const detail=['The gateway and its provider receive the references, mask and prompt; the gateway may log the prompt.',`Model: ${id}`,'Upload local references:',...paths.map(name=>`  ${name}`),
           `Mask: ${mask??'(none)'}`,`Save to: ${output} (current working directory)`,'You may be charged even if no image is saved.'].join('\n');
         // The native inline card has room for multiline details; older hosts
         // can ignore the presentation hint without changing the action.
-        const dialog={initialIndex:1,inline:true,signal};
-        if(await ctx.ui.confirm('Upload images for a potentially billable edit?',detail,dialog)!==true)return;
+        const title='Upload images for a potentially billable edit?',expires=Date.now()+reviewMs;
+        const dialog={initialIndex:1,inline:true,signal,timeout:reviewMs};
+        const approved=op?await op.confirm(title,detail):await ctx.ui.confirm(title,detail,dialog);
+        if(approved!==true)return;
+        const send=async()=>{
         current();
         const confirmed=await editCredential(registry,row,wire,config.timeoutMs,signal);
         current();
         if(confirmed!==key)throw new EditRefusal('The live OmniRoute API key changed after confirmation.');
+        if(Date.now()>=expires || !op?.fromTool && !op?.background && ctx.isIdle?.()===false)throw new EditRefusal('The confirmation expired or the session became busy.');
+        const blocked=spendGuard?.(ctx,key);
+        if(blocked)throw new EditRefusal(blocked);
+        const publication=observe?.(ctx,key,op);
         const body={model:id,prompt,n:1,images:inputs.map(input=>input.reference),...(maskInput?{mask:maskInput.reference.image_url}:{}),output_format:format,...options};
+        let generation=registry.authStorage?.credentials?.generation;
+        const verifyDelivery=async()=>{
+          const revision=registry.authStorage?.credentials?.generation;
+          if(revision!==generation){
+            const liveKey=await editCredential(registry,row,wire,config.timeoutMs,signal);
+            await op?.revalidate?.();
+            if(liveKey!==key || revision!==registry.authStorage?.credentials?.generation)throw new EditRefusal(stale);
+            generation=revision;
+          }
+        };
         const {payload}=await requestGateway(config,'imageEdit',key,(url,init)=>{
           current();
           checkFiles(root,target,checked);
@@ -409,7 +499,9 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           submitted=true;
           return fetchImpl(url,init);
         },{body,timeoutMs:requestTimeoutMs,signal});
+        if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
         deliverable();
+        if(publication)publication.charge(payload);else op?.recordCost?.(payload);
         const bytes=decodeResult(payload,format);
         checkFiles(root,target);
         checkStage();
@@ -419,22 +511,34 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           temp={path,stat:await file.stat(stats)};
           await file.writeFile(bytes);
         } finally {await file.close();}
+        if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
         deliverable();
         checkFiles(root,target);
         checkStage();
         if(!entryExists(temp))throw new EditRefusal('The image staging file changed.');
         linkSync(path,target); // no yield after revalidation; never overwrite, including dangling symlinks
         saved=true;
-        ctx.ui.notify(`Image saved to ${output}.`,'info');
-      } catch(error){
+        publication?.saved('image',output,bytes);
+        notify(`Image saved to ${output}.`,'info');
+        };
+        if(!op?.background)return await send();
+        await perform(op,'Image edit',async()=>{
+          signal=AbortSignal.any([op.signal,controller.signal]);
+          try{await send();}catch(error){failure(error);}finally{release();}
+        },release);
+        adopted=true;
+      }catch(error){failure(error);}finally{if(!adopted)release();}
+      function failure(error:unknown){
         if(saved)throw new Error('Image saved, but the receipt could not be displayed. Do not resubmit.');
         const message=error instanceof EditRefusal?error.message:submitted?
           error instanceof GatewayError && error.status!==undefined?`OmniRoute rejected the image edit (HTTP ${error.status}).`:
           error instanceof GatewayError && error.code==='timeout'?'Timed out waiting for the image edit.':'Could not complete or save the image edit.':
           'Could not verify image inputs, destination or authorization.';
         const notice=submitted?`${message} You may have been charged. Do not resubmit; check with the gateway operator.`:`${message} No request sent.`;
-        try {ctx.ui.notify(notice,submitted?'error':'warning');} catch {throw new Error(notice);}
-      } finally {
+        try {notify(notice,submitted?'error':'warning');} catch {throw new Error(notice);}
+      }
+      function release(){
+        if(running!==controller)return;
         if(outputReservation)active.outputs.delete(outputReservation);
         active.registries.delete(registry);
         running=undefined;
@@ -445,6 +549,5 @@ export function registerImageEdit(pi:ExtensionAPI,config:Config,fetchImpl:typeof
           }
         } catch {try {ctx.ui.notify('Could not remove private image staging files.','warning');} catch { /* Preserve the request outcome. */ }}
       }
-    },
-  });
+  }
 }

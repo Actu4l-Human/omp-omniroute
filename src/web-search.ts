@@ -3,6 +3,7 @@ import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
+import type {OperationCommand} from './operations.ts';
 import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
 import {providerDisabled} from './registry-guard.ts';
 
@@ -45,16 +46,14 @@ function count(value:unknown):value is number {
   return typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 }
 
-function searchResponse(payload:unknown,limit:number,secrets:Secrets):SearchResponse {
-  const data=asRecord(payload);
-  if(!data || data.error || !Array.isArray(data.results))throw new GatewayError('Invalid OmniRoute search response','invalid-shape');
+function searchResponse(data:Record<string,unknown>,results:unknown[],limit:number,secrets:Secrets):SearchResponse {
   const sources:SearchSource[]=[];
-  for(const item of data.results){
+  for(const item of results){
     const result=source(item,secrets);
     if(result)sources.push(result);
     if(sources.length===limit)break;
   }
-  if(!sources.length)throw new GatewayError('OmniRoute search returned no usable sources','invalid-shape');
+  if(!sources.length)throw new GatewayError('omniroute search returned no usable sources','invalid-shape');
   const response:SearchResponse={provider:searchProvider,sources};
   if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider) && !containsCredential(data.provider,secrets))response.model=data.provider;
   const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens;
@@ -67,10 +66,91 @@ function searchResponse(payload:unknown,limit:number,secrets:Secrets):SearchResp
 }
 
 type SearchParams=Parameters<NonNullable<ProviderConfig['webSearch']>>[0];
-type SearchBody={query:string;max_results:number;time_range:SearchParams['recency']};
+type SearchBody={query:string;max_results:number;time_range:SearchParams['recency'];language?:string;
+  filters?:{include_domains?:string[];exclude_domains?:string[]}};
+
+const hostnamePattern=/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
+function domains(sites:readonly string[]|undefined,include:boolean):string[]|undefined {
+  if(!sites?.length)return;
+  const values=new Set<string>();
+  for(const site of sites){
+    const slash=site.indexOf('/');
+    // A positive path can use the broader host; a negative path never can.
+    if(!include && slash!==-1)continue;
+    const host=slash===-1?site:site.slice(0,slash);
+    if(host.length>253 || !hostnamePattern.test(host)){
+      // Leaving out one of several OR alternatives would narrow the query.
+      if(include)return;
+      continue;
+    }
+    values.add(host);
+    // Leave overflow to OMP rather than applying a partial filter.
+    if(values.size>20)return;
+  }
+  if(values.size)return [...values];
+}
+
+function searchBody(query:string,limit:number,recency:SearchParams['recency'],parsed:SearchParams['parsedQuery']):SearchBody {
+  const body:SearchBody={query,max_results:limit,time_range:recency};
+  if(parsed){
+    const include=domains(parsed.sites,true),exclude=domains(parsed.excludedSites,false);
+    if(include || exclude)body.filters={...(include?{include_domains:include}:{}),...(exclude?{exclude_domains:exclude}:{})};
+    if(parsed.lang && /^(?:[a-z]{2,3}|[a-z]{2}-[a-z]{2})$/.test(parsed.lang))body.language=parsed.lang;
+  }
+  return body;
+}
+
+const metricsScope='search-metrics';
+const maxMetricScopes=128;
+const add=(a:number,b:number)=>Math.min(Number.MAX_SAFE_INTEGER,a+b);
+type SearchTotals={responses:number;cached:number;queries?:number;tokens?:number;cost?:number};
+
+/** In-memory aggregates only: no query text, fingerprints, results or upstream labels. */
+export class SearchMetrics {
+  readonly #totals=new Map<string,SearchTotals>();
+  #generation=0;
+
+  get generation():number {return this.#generation;}
+  clear():void {this.#totals.clear();this.#generation++;}
+
+  record(scope:string,data:Record<string,unknown>):void {
+    const totals=this.#totals.get(scope)??{responses:0,cached:0};
+    this.#totals.delete(scope);
+    if(this.#totals.size>=maxMetricScopes)this.#totals.delete(this.#totals.keys().next().value!);
+    this.#totals.set(scope,totals);
+    totals.responses=add(totals.responses,1);
+    const cached=data.cached===true;
+    if(cached)totals.cached=add(totals.cached,1);
+    const usage=asRecord(data.usage);
+    const queries=cached?0:usage?.queries_used,tokens=cached?undefined:usage?.llm_tokens,cost=cached?0:usage?.search_cost_usd;
+    if(count(queries))totals.queries=add(totals.queries??0,queries);
+    if(count(tokens))totals.tokens=add(totals.tokens??0,tokens);
+    if(typeof cost==='number' && Number.isFinite(cost) && cost>=0 && cost<=Number.MAX_SAFE_INTEGER)totals.cost=add(totals.cost??0,cost);
+  }
+
+  stats(scope:string):string[]|undefined {
+    const totals=this.#totals.get(scope);
+    if(!totals)return;
+    return [String(totals.responses),String(totals.cached),String(totals.queries??'—'),String(totals.tokens??'—'),
+      totals.cost===undefined?'—':`$${Number(totals.cost.toPrecision(12))}`];
+  }
+}
+
+export function searchCommands(metrics:SearchMetrics):OperationCommand[] {
+  return [{name:'omniroute-search',description:'Show local omniroute search stats',async run(op,args){
+    const action=args.trim();
+    if(action && action!=='stats')throw new GatewayError('Usage: /omniroute-search stats','config');
+    if(!op.current())return;
+    const cells=metrics.stats(op.hash(metricsScope));
+    await op.report({title:'omniroute search stats',headers:['Responses','Cached','Reported queries','Reported tokens','Reported cost'],
+      rows:cells?[{cells}]:[],empty:'No recorded search responses for this gateway and key.',
+      notes:['In-memory totals since activation or reset. Cached includes coalesced gateway responses. Missing usage is not estimated.']});
+  },complete:prefix=>'stats'.startsWith(prefix)?['stats']:[]}];
+}
+
 type HostedRetry={fingerprint:string;expires:number};
 const maxRetryTickets=256;
-const repeatedSearch=()=>new Error('OmniRoute search skipped: already attempted on this model');
+const repeatedSearch=()=>new Error('omniroute search skipped: already attempted on this model');
 
 // Stock OMP deduplicates selectors before expanding web/hosted. Its direct
 // chain shares one parsedQuery; webSearchOnMain copies that record and adds
@@ -123,7 +203,7 @@ function hostedRetryGuard(fingerprintKey:Buffer,defaultTimeoutMs:number){
 }
 
 /** `envKey` is the validated launch key: the registry can resolve a different key for a session. */
-export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:string):Pick<ProviderConfig,'rules'|'webSearch'> {
+export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:string,metrics?:SearchMetrics,guard?:(key:string)=>string|undefined):Pick<ProviderConfig,'rules'|'webSearch'> {
   // RPC loses SearchProviderError identity. Keep the five-minute window scoped
   // to this registration, chat model and effective credential, not its session ID.
   const cooldowns=new Map<string,{until:number;reason:string}>();
@@ -135,21 +215,32 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
     // Cached models retain their grounding flag. Without a hook OMP would send them to /responses.
     webSearch:async function webSearch(params){
       const {model,modelRegistry,signal,timeoutMs,recency}=params;
+      const generation=metrics?.generation;
       signal?.throwIfAborted();
-      if(!config.webSearch)throw new GatewayError('OmniRoute web search is disabled','config');
-      if(model.provider!==PROVIDER || (model.kind && model.kind!=='chat'))throw new GatewayError('OmniRoute search requires an OmniRoute chat model','config');
+      if(!config.webSearch)throw new GatewayError('omniroute web search is disabled','config');
+      if(model.provider!==PROVIDER || (model.kind && model.kind!=='chat'))throw new GatewayError('omniroute search requires an omniroute chat model','config');
       const query=params.query.trim();
       if(!query || query.length>500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(query)){
-        throw new GatewayError('OmniRoute search requires a query of 1 to 500 characters without control codes','config');
+        throw new GatewayError('omniroute search requires a query of 1 to 500 characters without control codes','config');
       }
       const requested=params.numSearchResults??params.limit??5;
       const limit=Number.isFinite(requested)?Math.min(100,Math.max(1,Math.trunc(requested))):5;
+      // Some standalone hosts omit this optional subpath. Preserve the raw
+      // query and OMP's own post-filter rather than guessing at its grammar.
+      let parsed=params.parsedQuery;
+      if(!parsed && process.versions.bun && query.includes(':')){
+        const sdk=await import('@oh-my-pi/pi-coding-agent/web/search/query').catch(error=>{
+          if(error?.code!=='ERR_MODULE_NOT_FOUND')throw error;
+        });
+        parsed=sdk?.parseSearchQuery(query);
+      }
+      signal?.throwIfAborted();
       const key=validCredential(await modelRegistry.getApiKey(model,params.sessionId,{signal}).catch(()=>undefined));
       signal?.throwIfAborted();
-      if(!key)throw new GatewayError('OmniRoute search credentials unavailable','config');
+      if(!key)throw new GatewayError('omniroute search credentials unavailable','config');
       // The key lookup can outlive this registration, including on a worker.
       if(providerDisabled(modelRegistry,PROVIDER) || modelRegistry.getProviderWebSearch(PROVIDER)!==webSearch){
-        throw new GatewayError('OmniRoute web search is no longer active','cancelled');
+        throw new GatewayError('omniroute web search is no longer active','cancelled');
       }
       const scope=createHmac('sha256',fingerprintKey).update(JSON.stringify([config.baseUrl,model.id,key])).digest('hex');
       // OMP also marks configured roles and fallbacks explicit. Only sessionless
@@ -158,17 +249,26 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
         const cooldown=cooldowns.get(scope);
         if(cooldown){
           // This is a local skip, not another gateway response.
-          if(cooldown.until>Date.now())throw new Error(`OmniRoute search skipped: ${cooldown.reason}`);
+          if(cooldown.until>Date.now())throw new Error(`omniroute search skipped: ${cooldown.reason}`);
           cooldowns.delete(scope);
         }
       }
-      // Gateway model names would select search combos, not the chat model that chose this hook.
-      const body={query,max_results:limit,time_range:recency};
+      // Keep raw query syntax and let OMP post-filter, even if the chosen backend ignores native filters.
+      // The fingerprint uses the whole wire body; the gateway also keys its cache on locale and filters.
+      const body=searchBody(query,limit,recency,parsed);
+      const blocked=guard?.(key);
+      if(blocked)throw new GatewayError(blocked,'config');
       const remember=checkHostedRetry(params,body,scope);
       try{
         const {payload}=await requestGateway(config,'search',key,(params.fetch??fetchImpl) as typeof fetch,{body,signal,timeoutMs});
         signal?.throwIfAborted();
-        const response=searchResponse(payload,limit,[key,envKey]);
+        const data=asRecord(payload);
+        if(!data || data.error || !Array.isArray(data.results))throw new GatewayError('Invalid omniroute search response','invalid-shape');
+        if(metrics && generation===metrics.generation && !providerDisabled(modelRegistry,PROVIDER)
+          && modelRegistry.getProviderWebSearch(PROVIDER)===webSearch){
+          metrics.record(createHmac('sha256',key).update(JSON.stringify([config.baseUrl,metricsScope])).digest('hex'),data);
+        }
+        const response=searchResponse(data,data.results,limit,[key,envKey]);
         // The host retries a valid response if its scope filter removes every source.
         if(remember && params.parsedQuery?.hasConstraints){
           // Load OMP's Bun-only SDK inside the hook, not at Node adapter startup.

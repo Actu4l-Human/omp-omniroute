@@ -13,7 +13,31 @@ tsconfig.json               Strict runtime checking: index.ts and src/**/*.ts
 overrides.example.json      Exact-ID override example
 src/
   extension.ts              Factory, capability opt-ins, inspection and control commands
-  model-inspector.ts        Local paged search, exact selectors and reasoning diagnostics
+  command-menu.ts           First-login command menu and capability gates
+  setup.ts                  Provider conflict checks and migration preview
+  setup-config.ts           Bounded profile reads, YAML edits and private backup
+  operations.ts             Session checks, confirmations and gateway commands
+  operation-files.ts        Explicit input and exclusive output handling
+  report-panel.ts           Keyboard and terminal report viewer
+  explorer.ts               Combo, candidate and recent routing views
+  roles.ts                  Effective role comparison and reviewed changes
+  online-tools.ts           Token preflight, web, moderation and classification
+  jobs.ts                   Background Responses job lifecycle
+  batches.ts                File-backed batch submission and receipts
+  leases.ts                 Fenced exclusive sessions and release
+  documents.ts              OCR and image upscaling
+  document-formats.ts       Bounded document and still-image checks
+  audio-tools.ts            Translation, voices, music and sound
+  audio-formats.ts          Audio container checks and inline decoding
+  login.ts                  Provider sign-in and key-scope validation
+  profiles.ts               Gateway bootstrap and isolated named OMP profiles
+  local-store.ts            Private provider preferences and gateway binding
+  provider-icon.ts          Tern-compatible mark and profile icon controls
+  dashboard-ui.ts           Shared pi-tui controls
+  model-inspector.ts        Local search, exact selectors and reasoning diagnostics
+  model-browser.ts          Native browsing, comparison and chat selection
+  request-tools.ts          Request inspection and passive widget lifecycle
+  request-dashboard.ts      Interactive request detail and summaries
   image-edit.ts             Confirmed multi-reference edits and optional PNG masks
   registration.ts           Main and speech providers, discovery and chat dispatch
   registration-owners.ts    Sessionless registration and model ownership
@@ -27,7 +51,7 @@ src/
   cost.ts                   Reported USD parsing and additive accounting
   doctor.ts                 Local override and read-only gateway diagnostics
   role-diagnostics.ts       Effective roles, presets, stale selections and capability diagnostics
-  gateway.ts                Bounded authenticated gateway GETs and POSTs, errors and URLs
+  gateway.ts                Bounded authenticated gateway requests, errors and URLs
   history.ts                Session inspection and bounded registry request history
   judgments.ts              System One and Decisions companion judge providers
   overrides.ts              Bounded file loading, strict validation and ID auditing
@@ -39,9 +63,12 @@ src/
   spend.ts                  Key-scoped usage/cost totals (OmniRoute release/v3.8.55 line)
   telemetry.ts              Request-control headers and sanitized request metadata
   usage.ts                  Optional key-scoped usage fetching and normalization
+  usage-insights.ts         Quota observations, aliases and warning policy
   usage-view.ts             Account, limit, spend and session presentation
   usage-dashboard.ts        Interactive usage overlay and per-dialog reads
+  usage-pools.ts            Confirmed read-only pool allocation reports
   video.ts                  Video command, confirmation, Fal jobs and receipts
+  video-input.ts            Catalog generation options and structured Fal input
   video-output.ts           Gateway media downloads, staging and exclusive publication
   video-container.ts        Bounded MP4 and WebM track and media checks
   web-search.ts             Native provider webSearch hook for gateway queries
@@ -55,6 +82,14 @@ test/
   profile-trust.integration.ts       Disposable project, profile and launcher environments
   role-doctor.integration.ts         Scoped settings and effective role diagnostics
   usage-dashboard.integration.ts     Interactive report navigation on OMP's terminal renderer
+  login.integration.ts               Actual provider picker, setup conflicts, sign-in and logout
+  setup.integration.ts               OMP's native YAML/JSONC parsers, conflict checks and safe migration
+  roles.integration.ts               Scoped roles, editing guards and preset behavior
+  report-panel.integration.ts        Table order, compact view and detail scrolling
+  served-model.integration.ts        Native attribution, signed reasoning and final attempts
+  operation-wire.test.ts             Local HTTP submissions, credential rotation and recovery
+  model-browser.integration.ts       Model filtering, inspection and selection
+  request-tools.integration.ts       Interactive request inspection and status
   sdk-metadata.ts            Trusted release-metadata update for grouped SDK PRs
   judgment.integration.ts            Native judge loopback cases
   search.integration.ts              Web role, worker RPC and per-model cooldown
@@ -75,9 +110,9 @@ Root `index.ts` only re-exports the default factory from `src/extension.ts`. Kee
 
 Development requires **Node 24.15+ (24.x) or Node 26+**, npm **12.2.2**, and the package-local **Bun 1.4.4**. The extension's runtime declaration remains Node >=24; the stricter development prerequisite comes from [npm 12.2.2's engine range](https://registry.npmjs.org/npm/12.2.2). TypeScript is pinned to **7.0.2**.
 
-`@oh-my-pi/pi-ai` and `@oh-my-pi/pi-coding-agent` are pinned together at **19.7.0**. Both must track the published stable npm `latest` dist-tags, including major/breaking releases. Migrate to changed public APIs rather than downgrading or adding compatibility shims. The **minimum host remains 19.5.1**; a development pin update does not by itself change that contract. Update Bun and its version-specific installer approval only if the SDK engine requirements demand it. Do not use an older globally installed Bun or change the user's host installation/profile.
+`@oh-my-pi/pi-ai` and `@oh-my-pi/pi-coding-agent` are pinned together at **19.7.1**. Both must track the published stable npm `latest` dist-tags, including major/breaking releases. Migrate to changed public APIs rather than downgrading or adding compatibility shims. The **minimum host remains 19.5.1**; a development pin update does not by itself change that contract. Update Bun and its version-specific installer approval only if the SDK engine requirements demand it. Do not use an older globally installed Bun or change the user's host installation/profile.
 
-OMP SDK 19.7.0 specifies Puppeteer Core 25.18.1. When refreshing the lockfile, check its Chromium BiDi and Zod dependencies with `npm ls puppeteer-core chromium-bidi zod --all` against the [earlier advisory findings](compatibility.md#remaining-findings-and-rejected-workarounds). The former SDK-scoped Puppeteer override was removed with the 18.18.6 pin because it could not match another SDK version. Do not add an override that forces a Zod major into a consumer declaring another. npm ignores dependency-owned overrides when users install this extension, and runtime dependencies are supplied by their host, so this does not repair or modify an installed OMP host.
+OMP SDK 19.7.1 specifies Puppeteer Core 25.18.1. When refreshing the lockfile, check its Chromium BiDi and Zod dependencies with `npm ls puppeteer-core chromium-bidi zod --all` against the [earlier advisory findings](compatibility.md#remaining-findings-and-rejected-workarounds). The former SDK-scoped Puppeteer override was removed with the 18.18.6 pin because it could not match another SDK version. Do not add an override that forces a Zod major into a consumer declaring another. npm ignores dependency-owned overrides when users install this extension, and runtime dependencies are supplied by their host, so this does not repair or modify an installed OMP host.
 
 From the repository root on Windows:
 
@@ -91,7 +126,11 @@ npm.cmd run test:cli
 
 Use `npm` instead of `npm.cmd` on POSIX. On the reviewed Windows host the Bash-resolved `npm` launcher failed, so verification used `npm.cmd`. npm scripts resolve package-local executables first.
 
-CI verifies the [19.5.1 minimum](https://github.com/can1357/oh-my-pi/tree/1260b67459232c47a4bfacc979d95c929f6e3525) separately from the [19.7.0 pin](https://github.com/can1357/oh-my-pi/tree/3f8bb10314a384db288cd724e52bcb93b590217c). To reproduce `minimum-host`, keep the [canonical tarball](#local-packaging-smoke) and use a disposable checkout. After `npm ci`, run `npm install --no-save --package-lock=false @oh-my-pi/pi-ai@19.5.1 @oh-my-pi/pi-coding-agent@19.5.1`, then `npm run test:integration` and `npm run test:cli -- <tarball>` without an external CLI override. Record the installed SDK pair and CLI version. Do not repack or change the development pins.
+For focused checks, `node --test test/profiles.test.ts test/login.test.ts` exercises disposable profiles. `node --test test/operations.test.ts test/operation-wire.test.ts test/jobs.test.ts test/batches.test.ts test/leases.test.ts` covers charge boundaries and receipt handling. Use `node test/run-bun.ts test ./test/setup.integration.ts ./test/login.integration.ts ./test/roles.integration.ts ./test/usage-dashboard.integration.ts ./test/report-panel.integration.ts` for native configuration, UI and status reporting. These paths use synthetic credentials and a local fixture or injected transport; do not point the smoke at a real gateway.
+
+CI verifies the [19.5.1 minimum](https://github.com/can1357/oh-my-pi/tree/1260b67459232c47a4bfacc979d95c929f6e3525) separately from the [19.7.1 pin](https://github.com/can1357/oh-my-pi/tree/e79d8af59aee0a1b441c2d7f725d0681f1780918). To reproduce `minimum-host`, keep the [canonical tarball](#local-packaging-smoke) and use a disposable checkout. After `npm ci`, run `npm install --no-save --package-lock=false @oh-my-pi/pi-ai@19.5.1 @oh-my-pi/pi-coding-agent@19.5.1`, then `npm run test:integration` and `npm run test:cli -- <tarball>` without an external CLI override. Record the installed SDK pair and CLI version. Do not repack or change the development pins.
+
+The CLI smoke drives [native auth-gateway stdio](configuration.md#native-auth-gateway-stdio) with stored, distinct synthetic credentials. It checks both the returned data and which loopback endpoint received each request. For targeted native history, preview and memory checks run `node test/run-bun.ts test ./test/compact-command.integration.ts ./test/remote-compaction.integration.ts ./test/receipts.integration.ts ./test/memory.integration.ts`. These exercise local files and a disposable bank, not an installed profile.
 
 The integration and CLI scripts enter through the Node launcher `test/run-bun.ts`, not a bare Bun command. Before Bun starts, it disables automatic dotenv loading with `--no-env-file`, crash-report uploads with `DO_NOT_TRACK=1`, and the runtime transpiler cache with `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`. These are [native Bun controls](https://bun.com/docs/runtime/environment-variables). The launcher inherits only executable lookup and OS essentials (`PATH`, `SystemRoot`, `WINDIR`, `COMSPEC`, `PATHEXT`, case-insensitively), plus the explicit test-only CLI selection below. It does not forward credentials, proxy settings, `BUN_OPTIONS`, or `NODE_OPTIONS`.
 
@@ -136,7 +175,7 @@ Bash on Linux or macOS:
 
 Before executing even `--version`, the smoke resolves links and checks for a regular file with a native executable header (Linux ELF64, Windows PE or macOS Mach-O). It rejects the SDK's `dist/cli.js`, links to it, script shims and Windows Bun launchers with a matching `.bunx` sidecar. The smoke checks the `omp/<version>` output and prints the resolved path and version. These checks distinguish launchers; they do not authenticate a binary.
 
-This selects the executable, not the user's profile: both modes use fixture credentials, disposable agent directories and loopback inference. Both accept `-- <tarball>` after `test:cli`. The smoke checks the selected CLI version against the **staged** manifest's `>=19.5.1` range, not equality with the development SDK. Exercise both matching pairs and each mixed direction (19.5.1 SDK with 19.7.0 standalone, then the reverse) to cover [cache inspection](#warm-cache-checks). Native transport and speed controls in 19.4.4 are not installation support: registration requires the [project dotenv filter](configuration.md#environment), and sessionless dispatch must recognize native rows even when warm discovery never calls the extension.
+This selects the executable, not the user's profile: both modes use fixture credentials, disposable agent directories and loopback inference. Both accept `-- <tarball>` after `test:cli`. The smoke checks the selected CLI version against the **staged** manifest's `>=19.5.1` range, not equality with the development SDK. Exercise both matching pairs and each mixed direction (19.5.1 SDK with 19.7.1 standalone, then the reverse) to cover [cache inspection](#warm-cache-checks). Native transport and speed controls in 19.4.4 are not installation support: registration requires the [project dotenv filter](configuration.md#environment), and sessionless dispatch must recognize native rows even when warm discovery never calls the extension.
 
 npm 12 initially blocked Bun's required installer. The manifest now contains a version-specific `allowScripts` entry for `bun@1.4.4`. During setup it was approved with `npm.cmd install-scripts approve bun@1.4.4`, followed by `npm.cmd rebuild bun`. Do not bypass all installation-script checks or silently fall back to a different Bun. If installation fails, report the exact unavailable dependency/check while retaining the pins.
 
@@ -155,6 +194,7 @@ npm 12 initially blocked Bun's required installer. The manifest now contains a v
   - Construct a Decisions judge **after** a neighboring registry unloads, including before `session_start`. Require a 400+1 split and removal of the rule on final clear. Verify the 512+1 split and inline media substitution for Drex, generic System One controls and independent refresh failures.
   - Exercise translated Responses refusals, aborts and a complete translated custom-tool loop. Distinguish protocol changes from upstream retry policy: check `x-should-retry: false`, credit exhaustion and the exact wording of a judge's model rejection. Compare stepped versus exact image eviction on 19.7.0 and retain the minimum host's previous behavior.
   - Use active command settings distinct from the registry's defaults to verify role resolution. Test session edits and runtime precedence where the host supports session presets.
+  - Exercise native tool approvals during a busy turn, blocked UI contexts, cancelled requests, credential rotation, actual model-policy projection and speech voice precedence. Check both host versions, narrower terminal layouts and untrusted project options. The CLI fixture also drives a real `omniroute_models` tool round trip. Keep all media and external-agent requests synthetic.
   - Test direct and worker RPC searches with explicit `web` and the default `web/hosted` fallback. Count one POST per independent call in the repeated HTTP 503, empty and out-of-scope fixtures. Check concurrency, separate 429 cooldowns by model and a gateway-selected keyless backend with OMP keyless services off. These are specific cases, not a general exactly-once guarantee.
 - `test:cli`: starts the package CLI with package-local Bun (or the selected standalone binary) against an authenticated loopback fixture. The staged profile contains `agent/extensions/omniroute/{index.ts,package.json,src/}` and no extension-local dependencies. Automatic discovery runs before a catalog cache exists. Later commands exercise native personal usage fractions, explicit loading, Chat Completions, Responses and Messages, gateway path prefixes, built-in `read` loops, native Codex speed controls, request controls and overrides. A separate opt-in profile checks both judge providers, the `web_search` tool and video and image-edit command registration.
 - CI has five required `verify` lanes: Ubuntu/Node 26/locked, Windows/Node 26/locked, Ubuntu/Node 24/locked, Ubuntu/Node 26/latest, and Windows/Node 26/latest, plus a `host-binary` job that runs after them. Each Node major resolves its latest patch. Every lane starts with `npm ci`; latest lanes then install both SDK `@latest` tags without saving or changing the lockfile and print the installed versions. Windows uses `npm.cmd`; package validation uses explicit Bash on each runner. Every lane runs unit, typecheck, integration, allowlist and packed-CLI checks. Only locked Ubuntu/26 uploads the canonical `npm-package` artifact. `host-binary` downloads the official OMP linux-x64 release binary whose version equals the manifest's SDK pin, verifies it against the release asset digest and `SHA256SUMS.txt`, and runs the packed-extension CLI smoke with it.

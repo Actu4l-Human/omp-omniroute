@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.7.0**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
+**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.7.1**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
@@ -27,9 +27,21 @@ Use a working latest stable OMP installation with the Bun version required by th
 
 Place this source folder at a permanent location, such as `$HOME/omp-extensions/omp-omniroute`. Root `index.ts` is the only entry point; do not load files under `src/` individually.
 
-**Set `OMNIROUTE_BASE_URL` and `OMNIROUTE_API_KEY` together in a trusted launcher** on the machine running OMP. Use the reachable HTTPS API root, optionally ending in `/v1`, and an inference API key rather than a dashboard password. Discovery can send the bearer before you run any command.
+### Sign in from OMP
 
-OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes the URL, key, chat privacy controls, live quota setting or [switches for insecure HTTP, web search, judgments, video or image editing](docs/configuration.md#environment). A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
+Start `omp` with [automatic loading](#automatic-loading), or run `omp --no-extensions -e /path/to/omp-omniroute/index.ts`. Open **`/login` → `omniroute`**, or enter `/login omniroute`. No environment key is required. The command menu is available on first sign-in.
+
+Confirm the gateway's HTTPS API root, including any proxy prefix, and enter an inference key in the masked prompt. OMP stores the credential; the extension remembers the approved API root in this profile. A catalog can be public. If a protected report can't verify the key, OMP asks before saving it unverified. Use `/logout omniroute` to remove a stored login. An explicitly configured environment pair can still authenticate after logout.
+
+Use `/omniroute-profile add work` to create a separate gateway profile and `/omniroute-icon` to set a Tern provider icon. See [sign-in, profiles and branding](docs/configuration.md#sign-in-profiles-and-branding) for security and storage details.
+
+**Already used the gateway's `setup-omp` or dashboard role editor?** Run `/omniroute-setup check` first. OMP gives configured discovery precedence. Use only one integration for this provider. `/omniroute-setup migrate` previews eligible changes and requires confirmation; it does not import keys. A gateway-managed temporary launch is not a permanent login.
+
+### Environment authentication
+
+Alternatively, **set `OMNIROUTE_BASE_URL` and `OMNIROUTE_API_KEY` together in a trusted launcher** on the machine running OMP. Use the reachable HTTPS API root, optionally ending in `/v1`, and an inference API key rather than a dashboard password. Discovery can send the bearer before you run any command.
+
+OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes [protected launch settings](docs/configuration.md#environment), including credentials, privacy, compression and paid-feature switches. A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
 
 **After a project conflict, remove project overrides, quit OMP and relaunch from a clean trusted shell. Do not use `/restart`.** It inherits the merged environment and the refusal, even after the project file disappears. Reloading the extension or switching branches does not reset the decision.
 
@@ -52,7 +64,7 @@ omp models find omniroute --kind all --json --no-extensions -e "$HOME/omp-extens
 
 These prompts keep the key out of shell history, not the process environment. For persistence, use a secret manager or put **both** settings in the trusted active profile's `agent/.env`. Remove conflicting shell exports and project dotenv entries before launching. Existing nonempty process variables take precedence. Set unwanted optional features explicitly to `false` in the trusted configuration. [.env.example](.env.example) is a reference, not a project `.env` to copy. See [environment precedence](docs/configuration.md#environment).
 
-A missing or blank key, `N/A`, the literal `OMNIROUTE_API_KEY` or a key containing ASCII control characters disables registration. `/omniroute-doctor` explains local configuration failures. Passing these checks does not prove that the gateway accepts the key.
+An omitted key allows native sign-in. A supplied key containing only whitespace, `N/A`, the literal `OMNIROUTE_API_KEY` or ASCII control characters disables registration. `/omniroute-doctor` explains local configuration failures. Passing these checks does not prove that the gateway accepts the key.
 
 ### Automatic loading
 
@@ -81,19 +93,25 @@ In the session:
 /omniroute-refresh
 ```
 
+Open **`/omniroute`** in the idle main terminal (or **Ctrl+Alt+O** when free) for the control center. `/omniroute-widget expanded` shows local context, routing, cache and current quota observations. `/omniroute-tokens local` estimates context and input cost without sending a prompt.
+
+Use `/omniroute-receipts` to review recent operations and preview verified output files. For status updates **without waking the model**, use `OMNIROUTE_MONITOR_MODE=silent` with `OMNIROUTE_BACKGROUND_JOBS=true` and the relevant job service. This changes `watch`, not the delivery of `--background` jobs or Agent Hub results.
+
+For [native agent tools and job tracking](docs/configuration.md#native-omp-integrations), start with `OMNIROUTE_AGENT_TOOLS=read`. This enables model discovery, route inspection and context preflight. `approved` adds only the operations enabled individually below. It **does not** approve a charge. An operator must review each proposed request in the main TUI. Set `OMNIROUTE_BACKGROUND_JOBS=true` for `/jobs` tracking, or `OMNIROUTE_REMOTE_AGENTS=true` with `OMNIROUTE_JOBS=true` to start a confirmed remote assignment in Agent Hub.
+
 **A public catalog can list models without verifying your key.** `/omniroute-doctor` validates overrides and checks the catalog, model health, sessions, spend and legacy usage. It reports identity separately from catalog access. An unavailable range-spend endpoint does not rule out session or project reports. These checks do not establish that your selected model works.
 
-**Live quota refresh can cost money.** By default, doctor, `/omniroute-usage` and automatic OMP usage polling use stored quota snapshots only. Doctor reports `self-status` as unavailable, not denied. Setting `OMNIROUTE_LIVE_QUOTA_REFRESH=true` in trusted launch settings enables `GET /v1/me/status` for **all three**. On the [reviewed gateway](docs/configuration.md#usage-permission-and-reverse-proxies), refreshing stale or missing shared quotas can trigger upstream inference even without a chat turn.
+**Live quota refresh can cost money.** By default, doctor, `/omniroute-usage` and native OMP polling use stored snapshots. For one confirmed read, use `/omniroute-usage live`. `OMNIROUTE_LIVE_QUOTA_REFRESH=true` allows doctor and manual usage to check `/v1/me/status`; on OMP 19.6+ native checks can also run on demand or after turns, not on idle polls. On the [reviewed gateway](docs/configuration.md#usage-permission-and-reverse-proxies), a stale shared quota can trigger upstream inference.
 
 `/omniroute-status` shows the last doctor checks, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. The [catalog timestamp](docs/configuration.md#reading-status-and-refreshing-models) records the last successful GET without a reported fallback. **Upstream cache age is unconfirmed:** the gateway can serve an expired snapshot while refreshing it.
 
 Refresh updates a selection only for the **same provider and exact ID**. It defers metadata changes for non-default roles and active fallbacks to preserve retry routing. If a model disappears or OMP resolves a variant to a different ID, review the warning and reselect explicitly. Enabled judge providers refresh separately; a judge failure does not mean chat discovery failed. Cached rows can survive discovery errors, so filters are not access controls.
 
-Run `/omniroute-model` in the TUI to [search the cached catalog](docs/configuration.md#inspecting-catalog-rows), including skipped rows. Try `kind:chat vision:yes tools:yes context:128k`. Selecting a result inspects it without switching models. Use `/omniroute-model <gateway-id>` for a direct lookup, or `omniroute-speech/<gateway-id>` to inspect the speech side of a shared audio ID. Large raw metadata may be omitted; missing observations are not failures.
+Run `/omniroute-model` in the TUI to [search the cached catalog](docs/configuration.md#inspecting-catalog-rows), including skipped rows. Try `kind:chat vision:yes tools:yes context:128k`. Inspect, favourite or compare models without switching. Press **S** to review a switch, **E** for eligible thinking efforts, **T** for eligible service tiers, then **Enter** to apply or **Esc** to cancel. These are OMP's native controls. Use `/omniroute-model <gateway-id>` for a direct lookup, or `omniroute-speech/<gateway-id>` to inspect the speech side of a shared audio ID.
 
 Upgrading from 1.8.1? OMP's standard profile cache can use legacy Chat Completions during a discovery outage. For [mixed selections or custom caches](docs/configuration.md#cache-limitations-and-troubleshooting), refresh online and reselect a current model before relying on native controls.
 
-### Optional judgments, web search, video and advanced image editing
+### Optional gateway features
 
 These features are **off by default**. Set only the environment variables you need before starting OMP. Use `/model` → **Roles** for the first two:
 
@@ -101,8 +119,20 @@ These features are **off by default**. Set only the environment variables you ne
 | --- | --- |
 | `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays; OMP splits batches above 400 questions). Review fallback judges before sharing inputs. |
 | `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. After a 429 or recognized budget denial, session-bound searches skip that model and credential for five minutes. |
-| `OMNIROUTE_VIDEO=true` | Run `/omniroute-video` for limits **before paying**. Generation, Fal submission and optional [queue receipt recovery](docs/configuration.md#queue-receipt-recovery) require confirmation in the interactive OMP TUI. Recovery can submit a new paid job. Keep any receipt. |
+| `OMNIROUTE_VIDEO=true` | Run `/omniroute-video models` to browse models. [Generation and structured Fal submissions](docs/configuration.md#video) require TUI confirmation. [Queue receipt recovery](docs/configuration.md#queue-receipt-recovery) can submit a new paid job. Keep any receipt. |
 | `OMNIROUTE_IMAGE_EDIT=true` | Run [`/omniroute-image-edit`](docs/configuration.md#advanced-image-editing) for multiple local references, optional PNG masks and output options. Review the upload and cost warning before confirming. Native image generation does not require this switch. |
+| `OMNIROUTE_MEDIA=true` | OCR, image upscaling, audio translation, voice selection, music and sound effects |
+| `OMNIROUTE_ONLINE_TOOLS=true` | Gateway web fetch and mapping, moderation, classification and upstream token counting |
+| `OMNIROUTE_JOBS=true` | Submit and manage background Responses jobs. This is not OMP's built-in Persistent mode. |
+| `OMNIROUTE_BATCHES=true` | Submit a reviewed JSONL file, monitor a batch and retrieve results |
+| `OMNIROUTE_LEASES=true` | Reserve an upstream connection for the active session using a key with `lease:exclusive` |
+| `OMNIROUTE_COMPOSER=true` | Add an optional editor shape and contextual command suggestions |
+| `OMNIROUTE_SESSION_RECOVERY=true` | Restore [observed spending and operation references](docs/configuration.md#session-recovery-and-receipts) from the active branch |
+| `OMNIROUTE_REMOTE_COMPACTION=true` | Review a [manual native Responses compaction](docs/configuration.md#manual-remote-compaction) on an individually verified route |
+| `OMNIROUTE_RETRIEVAL=true` | [Search selected text](docs/configuration.md#semantic-search-and-memory) with embeddings. Approved tools can also compare models and rerank documents. |
+| `OMNIROUTE_MEMORY_SETUP=true` | Prepare a separately launched native Mnemopi configuration without copying a key or starting a migration |
+
+See [optional operations](docs/configuration.md#optional-operations) for the commands and their data, cost and recovery boundaries. **Do not repeat an uncertain submission** just because a request timed out or a local save failed.
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Chat controls do not cover these operations. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
@@ -119,9 +149,20 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 | Command | Scope |
 | --- | --- |
 | `/omniroute-last` | Latest inspected chat request in this OMP session, including available timing, retries and cost savings |
-| `/omniroute-requests [last N\|failed\|current]` | In-memory history shared by sessions using this registry; newest 10 by default, up to 50. Use `current` to restrict it to this conversation |
+| `/omniroute-requests [json\|last N\|failed\|current]` | Open the interactive request inspector, or use a filter for JSON. History is shared across sessions using this registry; `current` restricts it to this conversation |
+| `/omniroute-cache` | Inspect cache, compression and provider changes from retained metadata without making requests |
+| `/omniroute-combos [name]` and `/omniroute-routing [auto/channel]` | Explore candidates or recent routing evidence; these are not billing records |
+| `/omniroute-roles [validate\|compare]` | Inspect effective role and preset selections, compare capabilities and preview a change |
+| `/omniroute-tokens` | Count input and check context fit for a selected model. Review where the text goes before confirming. |
+| `/omniroute-widget [on\|off\|compact\|standard\|expanded]` | Show, hide or resize the passive composer display |
+| `/omniroute-subagents [role]` | Inspect permitted native role candidates without changing an assignment |
+| `/omniroute-performance` and `/omniroute-timeline` | Review measured latency, retries, fallback and recovery |
+| `/omniroute-budget` and `/omniroute-reconcile` | Inspect observed costs and thresholds, or compare the current tagged session with the gateway |
 | `/omniroute-requests summary [current]` | Cache hits, token counts, provider changes, retries and costs in the retained history. `current` excludes other conversations. No extra gateway requests. |
-| `/omniroute-usage [overview\|accounts\|budgets\|spend\|sessions]` | Open the [usage dashboard](docs/configuration.md#usage-dashboard) at Overview or the named tab |
+| `/omniroute-usage [overview\|accounts\|budgets\|spend\|sessions\|history\|resets]` | Open the [usage dashboard](docs/configuration.md#usage-dashboard) or a specific view |
+| `/omniroute-usage alias` | Set or clear a private display name for an upstream account |
+| `/omniroute-usage live` | Request one live refresh after confirmation; this can incur inference charges |
+| `/omniroute-usage pools [provider]` or `/omniroute-quota [provider]` | Inspect your share of a provider pool, after a separate billing confirmation |
 | `/omniroute-usage json` | Show the detailed quota snapshot as JSON, including scoped readings and caveats |
 | `/omniroute-sessions [id\|current]` | Open Sessions, or supply an ID, `current` or [filters](docs/configuration.md#gateway-sessions-and-scoped-spend) for JSON |
 | `/omniroute-spend [1d\|7d\|30d\|90d]` | Open Spend (default `30d`), or specify a range for JSON; requires `self:usage` and `QUOTA_SELF_PANEL` |
@@ -130,6 +171,7 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 Run `/omniroute-controls` while idle to check settings and interception readiness. Changes affect subsequent chat requests across conversations sharing the **same registry**. Reloading restores the launch defaults. Even with all controls off, chat sent through the extension rejects redirects. [Sessionless CLI and worker requests](docs/configuration.md#cache-limitations-and-troubleshooting) can be refused if the extension cannot establish which live registry owns the request.
 
 - `/omniroute-controls private on` requests `no-log`, `memory-bypass` and `cache-bypass` together. The gateway may ignore these headers. This does **not** enable sticky mode or turn off local inspection.
+- `/omniroute-controls compression off` requests no gateway compression. `default` requests the gateway default; `inherit` removes the override. These settings do not force a prompt-cache hit.
 - `/omniroute-controls inspect off` stops future inspection. Inspection is on by default and records metadata, not prompts or replies. It does not erase existing history. Use `/omniroute-controls alerts off` to silence catalog alerts.
 - `/omniroute-controls sticky on` masks recognized OMP session headers, session-derived Responses cache keys (including inherited affinity) and session identifiers in automatic Messages metadata. With sticky off, raw IDs can travel in those fields. Opaque tags remain linkable; unrelated caller keys and prompt text are not scrubbed. See [retention and privacy limits](docs/configuration.md#inspector-alerts-and-request-controls).
 

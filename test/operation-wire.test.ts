@@ -1,0 +1,89 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
+import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {installOmniRoute} from '../src/extension.ts';
+
+const model='openai/gpt-6.2-sol',key='fixture-wire-only',secret='fixture private content';
+const responseId='resp_example1234567',batch='batch_000000000000000000000001';
+const file='file-000000000000000000000002',result='file-000000000000000000000003';
+const input=JSON.stringify({custom_id:'fixture',method:'POST',url:'/v1/responses',body:{model,input:secret}})+'\n';
+const output=JSON.stringify({custom_id:'fixture',response:{status_code:200,body:{output_text:'fixture answer'}}})+'\n';
+
+test('profile operations preserve the approved file, key, gateway prefix and recovery boundary over HTTP',{timeout:15000},async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omni-op-wire-'));
+  t.after(()=>rm(cwd,{recursive:true,force:true}));
+  const paths:string[]=[],bodies:unknown[]=[];
+  const server=createServer(async(req,res)=>{
+    const route=req.method+' '+req.url;
+    paths.push(route);
+    if(req.headers.authorization!==`Bearer ${key}`){res.writeHead(401);res.end();return;}
+    res.setHeader('Content-Type','application/json');
+    const body:Buffer[]=[];
+    for await(const bytes of req)body.push(bytes);
+    const bytes=Buffer.concat(body);
+    const send=(value:unknown)=>res.end(JSON.stringify(value));
+    if(route==='GET /team/v1/models?limit=500')return send({data:[{id:model,root:model.split('/')[1],owned_by:'openai',type:'chat',api_format:'responses'}]});
+    if(route==='POST /team/v1/files'){
+      const form=await new Response(bytes,{headers:{'content-type':req.headers['content-type']!}}).formData();
+      const data=form.get('file') as File;
+      bodies.push({purpose:form.get('purpose'),name:data.name,content:await data.text()});
+      return send({object:'file',id:file,purpose:'batch',filename:data.name,bytes:data.size});
+    }
+    if(bytes.length)bodies.push(JSON.parse(bytes.toString()));
+    if(route==='GET /team/v1/me/quota/codex'){res.statusCode=403;return send({message:secret});}
+    if(route==='POST /team/v1/responses')return send({id:responseId,object:'response',model,background:true,status:'queued'});
+    if(route===`GET /team/v1/responses/${responseId}`)return send({id:responseId,object:'response',model,status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'job answer'}]}]});
+    if(route==='POST /team/v1/batches'||route===`GET /team/v1/batches/${batch}`)return send({id:batch,object:'batch',input_file_id:file,completion_window:'24h',status:'completed',endpoint:'/v1/responses',output_file_id:result});
+    if(route===`GET /team/v1/files/${result}/content`){res.setHeader('Content-Type','application/jsonl');res.end(output);return;}
+    res.writeHead(404);res.end();
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close();});
+  const address=server.address();assert.ok(address && typeof address!=='string');
+  const profile={agentDir:join(cwd,'profile'),profilesDir:join(cwd,'profiles'),name:'default',broker:false};
+  const settings={OMNIROUTE_API_KEY:key,OMNIROUTE_BASE_URL:`http://127.0.0.1:${address.port}/team/v1`,OMNIROUTE_JOBS:'true',OMNIROUTE_BATCHES:'true'};
+  let active=key,approve=false;
+  const notices:string[]=[],confirmations:string[]=[];
+  async function connect(){
+    let registration:ProviderConfig|undefined;
+    const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
+    const pi:Pick<ExtensionAPI,'on'|'registerCommand'|'registerProvider'>={on(){},registerCommand(name,c){commands.set(name,c);},registerProvider(id,config){if(id==='omniroute')registration=config;}};
+    await installOmniRoute(pi as ExtensionAPI,settings,fetch,()=>{throw new Error('Unexpected chat');},profile);
+    assert.ok(registration?.fetchDynamicModels);await registration.fetchDynamicModels(key);
+    const ctx={mode:'tui',cwd,hasUI:true,sessionManager:{getSessionId:()=> 'operation-owner'},agent:{kind:'main'},isIdle:()=>true,
+      modelRegistry:{getApiKeyForProvider:async()=>active,getProviderWebSearch:()=>registration!.webSearch},
+      ui:{input:async()=>secret,notify:(msg:string)=>notices.push(msg),confirm:async(title:string,info:string,options:{initialIndex:number})=>{
+        assert.equal(options.initialIndex,1);confirmations.push(`${title}: ${info}`);return approve;
+      }}} as unknown as ExtensionCommandContext;
+    return async(name:string,args:string)=>commands.get(`omniroute-${name}`)!.handler(args,ctx);
+  }
+  await writeFile(join(cwd,'work.jsonl'),input);
+  const run=await connect();
+  await run('jobs','start '+model);await run('batches','submit work.jsonl');
+  assert.equal(confirmations.length,2);assert.deepEqual(paths,['GET /team/v1/models?limit=500']);
+  approve=true;await run('jobs','start '+model);await run('batches','submit work.jsonl');
+  assert.deepEqual(paths.slice(1),['POST /team/v1/responses','POST /team/v1/files','POST /team/v1/batches']);
+  assert.partialDeepStrictEqual(bodies[0],{input:secret,model,background:true,stream:false,store:true});
+  assert.deepEqual(bodies[1],{purpose:'batch',name:'work.jsonl',content:input});
+  assert.deepEqual(bodies[2],{endpoint:'/v1/responses',input_file_id:file,completion_window:'24h'});
+  const reopened=await connect(),count=paths.length;
+  active='different-key';await reopened('jobs',`status ${responseId}`);await reopened('batches',`status ${batch}`);
+  assert.equal(paths.length,count);
+  active=key;await reopened('jobs',`result ${responseId} job.txt`);await reopened('batches',`result ${batch} results.jsonl`);
+  assert.equal(await readFile(join(cwd,'job.txt'),'utf8'),'job answer');assert.equal(await readFile(join(cwd,'results.jsonl'),'utf8'),output);
+  assert.deepEqual(paths.slice(count),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`,`GET /team/v1/files/${result}/content`]);
+  await reopened('batches',`result ${batch} results.jsonl`);assert.equal(paths.length,count+3);
+  await reopened('usage','pools codex');
+  assert.match(notices.at(-1)!,/self:usage.*403/);assert.equal(paths.at(-1),'GET /team/v1/me/quota/codex');
+  const prefs=join(profile.agentDir,'omniroute');
+  const saved=await Promise.all((await readdir(prefs)).map(path=>readFile(join(prefs,path),'utf8')));
+  for(const value of [...notices,...confirmations,...saved]){
+    assert.doesNotMatch(value,/fixture-wire-only|fixture private content|fixture answer|job answer/);
+  }
+  assert.ok(saved.every(value=>!value.includes(responseId)));
+});

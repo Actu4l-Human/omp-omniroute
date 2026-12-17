@@ -17,7 +17,9 @@ const scenarios={
 };
 type Scenario=keyof typeof scenarios;
 
-const launchPolicies=['OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO','OMNIROUTE_IMAGE_EDIT'] as const;
+const launchPolicies=['OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO','OMNIROUTE_IMAGE_EDIT',
+  'OMNIROUTE_USAGE_HISTORY','OMNIROUTE_QUOTA_ALERTS','OMNIROUTE_STATUS_WIDGET','OMNIROUTE_JOBS','OMNIROUTE_BATCHES',
+  'OMNIROUTE_MEDIA','OMNIROUTE_ONLINE_TOOLS','OMNIROUTE_LEASES'] as const;
 type LaunchPolicy=typeof launchPolicies[number];
 // Still loopback, but not one of readConfig's automatic HTTP exceptions.
 const restrictedUrl='http://127.0.0.2:20128/v1';
@@ -48,6 +50,26 @@ const layeredCases:Record<string,LayeredCase>={
   },
   'layered-inspection':{
     profile:privateFlags,launcher:{OMNIROUTE_INSPECT_REQUESTS:''},project:{OMNIROUTE_INSPECT_REQUESTS:'true'},local:{OMNIROUTE_INSPECT_REQUESTS:'false'},
+  },
+  'layered-native-operations':{
+    launcher:{OMNIROUTE_RETRIEVAL:'',OMNIROUTE_REMOTE_COMPACTION:'',OMNIROUTE_SESSION_RECOVERY:''},
+    project:{OMNIROUTE_RETRIEVAL:'true',OMNIROUTE_REMOTE_COMPACTION:'true',OMNIROUTE_SESSION_RECOVERY:'true'},
+    local:{OMNIROUTE_RETRIEVAL:'false',OMNIROUTE_REMOTE_COMPACTION:'false',OMNIROUTE_SESSION_RECOVERY:'false'},
+  },
+  'layered-paid-tools':{
+    launcher:{OMNIROUTE_AGENT_TOOLS:''},project:{OMNIROUTE_AGENT_TOOLS:'approved'},local:{OMNIROUTE_AGENT_TOOLS:'off'},
+  },
+  'layered-model-routing':{
+    launcher:{OMNIROUTE_ROUTING_MODELS:''},project:{OMNIROUTE_ROUTING_MODELS:'{"task":["untrusted/chat"]}'},local:{OMNIROUTE_ROUTING_MODELS:'{}'},
+  },
+  'layered-background-jobs':{
+    launcher:{OMNIROUTE_BACKGROUND_JOBS:''},project:{OMNIROUTE_BACKGROUND_JOBS:'true'},local:{OMNIROUTE_BACKGROUND_JOBS:'false'},
+  },
+  'layered-capability-path':{
+    launcher:{OMNIROUTE_OVERRIDES_FILE:''},project:{OMNIROUTE_OVERRIDES_FILE:'/untrusted'},local:{OMNIROUTE_OVERRIDES_FILE:'/untrusted-local'},
+  },
+  'layered-compression':{
+    launcher:{OMNIROUTE_COMPRESSION:''},project:{OMNIROUTE_COMPRESSION:'default'},local:{OMNIROUTE_COMPRESSION:'off'},
   },
   'layered-url':{
     launcher:{OMNIROUTE_BASE_URL:''},project:{OMNIROUTE_BASE_URL:projectUrl},local:{OMNIROUTE_BASE_URL:profileUrl},
@@ -157,6 +179,10 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
       if(policy){
         const video=handlers.has('omniroute-video'),search=registry.getProviderWebSearch('omniroute');
         assert.equal(handlers.has('omniroute-image-edit'),trusted && policy==='OMNIROUTE_IMAGE_EDIT');
+        for(const [flag,command] of [['OMNIROUTE_JOBS','jobs'],['OMNIROUTE_BATCHES','batches'],['OMNIROUTE_LEASES','lease'],
+          ['OMNIROUTE_MEDIA','music'],['OMNIROUTE_MEDIA','ocr'],['OMNIROUTE_ONLINE_TOOLS','fetch']]){
+          assert.equal(handlers.has(`omniroute-${command}`),trusted && policy===flag,command);
+        }
         const judges=['omniroute-systemone','omniroute-decisions'].map(id=>registry.hasProvider(id));
         if(!trusted && phase!=='clean'){
           const startupNotice=notice;

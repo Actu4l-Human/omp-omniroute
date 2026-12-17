@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import test from 'node:test';
+import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {asRecord,GatewayError,type OperationOptions} from '../src/gateway.ts';
+import type {Operation,OperationReport} from '../src/operations.ts';
+import {retrievalActions,retrievalCommands,RetrievalStore} from '../src/retrieval.ts';
+
+const model='fixture/embedding',ranker='fixture/rerank',alt='fixture/alternate',responsesOnly='fixture/responses-only';
+const chats=['fixture/alpha','fixture/beta','fixture/gamma'];
+const key='fixture-private-credential',docs=['How to bake sourdough','Export a quarterly invoice','Back up PostgreSQL'];
+const config={...readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/tenant/v1',OMNIROUTE_REQUIRE_TOOLS:'false'}),retrieval:true};
+const catalog=mapCatalog({data:[
+  {id:model,type:'embedding',supported_endpoints:['embeddings']},{id:alt,type:'embedding'},
+  {id:ranker,type:'rerank',supported_endpoints:['rerank']},
+  ...chats.map(id=>({id,type:'chat',input_modalities:['text'],supported_endpoints:['chat'],owned_by:'fixture'})),
+  {id:responsesOnly,type:'chat',supported_endpoints:['responses']},
+  {id:'combo/dynamic',type:'chat',supported_endpoints:['chat'],owned_by:'combo'},
+]},config);
+const embeddings=(...vectors:number[][])=>({object:'list',model,data:vectors.map((embedding,index)=>({object:'embedding',index,embedding})).reverse(),usage:{prompt_tokens:5,total_tokens:5}});
+const chat=(id:string,content:string,finish_reason='stop')=>({object:'chat.completion',model:id,choices:[{index:0,message:{role:'assistant',content},finish_reason}],usage:{prompt_tokens:3,completion_tokens:3,total_tokens:6}});
+
+type Transport=(path:string,options:OperationOptions)=>unknown;
+function fixture(transport:Transport,settings:{store?:RetrievalStore;owner?:AbortController;enable?:boolean;tag?:string;branch?:number}={}){
+  const store=settings.store??new RetrievalStore(),owner=settings.owner??new AbortController(),invocation=new AbortController();
+  const approvals:{title:string;details:string}[]=[],reports:OperationReport[]=[],calls:{path:string;options:OperationOptions}[]=[],notices:string[]=[];
+  const prompts:string[]=[],selections:string[]=[],decisions:(boolean|(()=>boolean))[]=[];
+  let credential=key,current=true,approved=false,liveCatalog=true;
+  const sessionManager={branchNavigationRevision:settings.branch??0,getSessionId:()=>settings.tag??'fixture-session'};
+  const credentials={generation:0};
+  const op={
+    ctx:{sessionManager,modelRegistry:{authStorage:{credentials}}},config:{...config,retrieval:settings.enable??true},catalog,
+    sessionTag:settings.tag??'fixture-session-tag',retrieval:{store,lifetime:owner.signal},
+    signal:AbortSignal.any([owner.signal,invocation.signal]),current:()=>current,
+    catalogCurrent:()=>liveCatalog,hash:(value:string)=>createHash('sha256').update(credential+value).digest('hex'),
+    hasSecret:(value:string)=>value.includes(key),
+    confirm:async(title:string,details:string)=>{
+      approvals.push({title,details});const answer=decisions.shift()??true;
+      return approved=typeof answer==='function'?answer():answer;
+    },
+    input:async()=>prompts.shift(),choose:async()=>selections.shift(),
+    request:async(path:string,options:OperationOptions={})=>{
+      if(options.method==='POST'){assert.ok(approved,'a billable request requires its own preceding approval');approved=false;}
+      calls.push({path,options});return transport(path,options);
+    },
+    report:async(report:OperationReport)=>{reports.push(report);},
+    notify:(text:string)=>{notices.push(text);},
+  } as unknown as Operation;
+  const run=(name:string,args='')=>retrievalCommands.find(entry=>entry.name===`omniroute-semantic-${name}`)!.run(op,args);
+  const call=(name:string,input:Record<string,unknown>)=>retrievalActions.find(entry=>entry.name===`omniroute_${name}`)!.run({...op,fromTool:true,
+    confirm:(title,description,requests)=>op.confirm(title,`${description}\nExact agent proposal (data only):\n${JSON.stringify(input,null,2)}`,requests),
+  },input);
+  const select=(collection=docs)=>{prompts.push(model,JSON.stringify(collection));};
+  return {approvals,reports,calls,notices,prompts,selections,decisions,run,call,select,op,store,owner,invocation,
+    stale:()=>{current=false;},expireCatalog:()=>{liveCatalog=false;},
+    rotate:()=>{credential='rotated-fixture-key';credentials.generation++;},
+    branch:()=>{sessionManager.branchNavigationRevision++;},
+  };
+}
+
+test('never sends retrieval data when disabled, denied, stale or not an exact catalog capability',async()=>{
+  const disabled=fixture(()=>assert.fail('disabled request'),{enable:false});
+  await assert.rejects(disabled.call('embed',{model,text:'hello'}),/disabled/i);
+  const f=fixture(()=>assert.fail('unapproved request'));
+  await assert.rejects(f.call('embed',{model:'embedding',text:'hello'}),/exact/i);
+  await assert.rejects(f.call('rerank',{model,query:'hello',documents:docs}),/rerank/i);
+  await assert.rejects(f.call('compare_models',{models:[chats[0],responsesOnly],prompt:'hello'}),/chat/i);
+  await assert.rejects(f.call('compare_models',{models:[chats[0],'combo/dynamic'],prompt:'hello'}),/exact/i);
+  assert.equal(f.approvals.length,0);
+  f.decisions.push(false);
+  await f.call('embed',{model,text:'hello'});
+  f.expireCatalog();
+  await assert.rejects(f.call('embed',{model,text:'hello'}),/catalog/i);
+  assert.equal(f.approvals.length,1);
+  assert.equal(f.calls.length,0);
+});
+
+test('embedding sends only the approved text and returns the actual finite coordinates',async()=>{
+  const f=fixture(()=>embeddings([0.75,-0.5,1]));
+  await f.call('embed',{model,text:'plain text'});
+  assert.equal(f.calls[0]?.path,'embeddings');
+  assert.deepEqual(f.calls[0]?.options.body,{model,input:['plain text'],encoding_format:'float'});
+  assert.match(JSON.stringify(f.reports[0]),/0\.75,-0\.5,1/);
+  assert.doesNotMatch(JSON.stringify(f.reports),/plain text|fixture-private-credential/);
+});
+
+test('semantic lookup uses cosine similarity over the approved document order and sends only the query',async()=>{
+  const f=fixture((_path,options)=>{
+    const input=asRecord(options.body)?.input;
+    assert.ok(Array.isArray(input));
+    return input.length===1?embeddings([20,0]):embeddings([100,200],[0.5,0],[0,-3]);
+  });
+  f.select();await f.run('index');
+  await f.call('semantic_search',{query:'find billing',top_k:2});
+  assert.deepEqual(f.calls.map(call=>asRecord(call.options.body)?.input),[docs,['find billing']]);
+  assert.deepEqual(f.reports.at(-1)?.rows.map(row=>row.cells[0]),['Document 2','Document 1']);
+  assert.match(JSON.stringify(f.reports.at(-1)),/untrusted/i);
+  assert.match(JSON.stringify(f.reports.at(-1)),/quarterly invoice/);
+  assert.doesNotMatch(JSON.stringify(f.reports[0]),/sourdough|PostgreSQL/);
+  f.prompts.push('find billing');await f.run('search');
+  assert.equal(f.reports.at(-1)?.rows[0].cells[0],'Document 2');
+});
+
+test('a collection can be selected before the first chat and stays available when OMP assigns its first wire ID',async()=>{
+  const h=fixture(()=>h.calls.length===1?embeddings([0,1],[1,0],[1,1]):embeddings([1,0]));
+  Object.assign(h.op,{sessionTag:undefined});
+  h.select();await h.run('index');
+  Object.assign(h.op,{sessionTag:'new-wire'});
+  await h.call('semantic_search',{query:'billing'});
+  assert.equal(h.reports.at(-1)?.rows[0].cells[0],'Document 2');
+});
+test('mismatched dimensions and incomplete embedding batches cannot produce a ranking or replace the last good index',async()=>{
+  let phase=0;
+  const f=fixture(()=>[embeddings([0,1],[1,0],[1,1]),embeddings([1,0,0]),embeddings([0,1],[1,0]),embeddings([1,0])][phase]);
+  f.select();await f.run('index');
+  phase=1;await assert.rejects(f.call('semantic_search',{query:'billing'}),/dimension/i);
+  phase=2;f.selections.push('Re-embed current documents');
+  await assert.rejects(f.run('reindex'),/incomplete|invalid/i);
+  assert.equal(f.reports.length,1);
+  phase=3;await f.call('semantic_search',{query:'billing'});
+  assert.equal(f.reports.at(-1)?.rows[0].cells[0],'Document 2');
+  f.decisions.push(false);await f.run('forget');
+  await f.call('semantic_search',{query:'billing'});
+  await f.run('forget');
+  await assert.rejects(f.call('semantic_search',{query:'billing'}),/approved.*index/i);
+});
+
+test('index never crosses branch changes, key rotations, session tags or owner lifetimes',async()=>{
+  for(const transition of ['branch','key','session','owner'] as const){
+    const f=fixture(()=>embeddings([0,1],[1,0],[1,1]));
+    f.select();await f.run('index');
+    const other=transition==='session'?fixture(()=>assert.fail('cross-session request'),{store:f.store,owner:f.owner,tag:'other-tag'}):f;
+    if(transition==='branch')f.branch();
+    if(transition==='key')f.rotate();
+    if(transition==='owner')f.owner.abort();
+    await assert.rejects(other.call('semantic_search',{query:'billing'}),/approved.*index|changed/i);
+    assert.equal(f.calls.length,1);
+  }
+});
+
+test('credential-bearing inputs are blocked before review and late gateway responses are discarded',async()=>{
+  const f=fixture(()=>assert.fail('secret request'));
+  f.select([`Authorization: Bearer ${key}`]);
+  await assert.rejects(f.run('index'),/credential/i);
+  await assert.rejects(f.call('compare_models',{models:chats.slice(0,2),prompt:'-----BEGIN PRIVATE KEY-----'}),/credential/i);
+  await assert.rejects(f.call('rerank',{model:ranker,documents:docs,query:'Bearer fake-token-for-this-test'}),/credential/i);
+  await assert.rejects(f.call('embed',{model,text:'a document at /home/operator/private.txt'}),/path/i);
+  assert.equal(f.approvals.length,0);
+  const late=fixture(()=>{late.invocation.abort();return embeddings([0.25,1]);});
+  await assert.rejects(late.call('embed',{model,text:'question'}),/changed|cancel/i);
+  assert.equal(late.reports.length,0);
+  const rotated=fixture(()=>embeddings([1,1]));
+  rotated.decisions.push(()=>{rotated.stale();return true;});
+  await assert.rejects(rotated.call('embed',{model,text:'question'}),/changed|cancel/i);
+  assert.equal(rotated.calls.length,0);
+});
+
+test('rerank requires a complete set of distinct indices and never copies provider-supplied documents',async()=>{
+  const rows=[{index:1,relevance_score:0.89,document:{text:key}},{index:2,relevance_score:0.04},{index:0,relevance_score:0.1}];
+  const f=fixture((_path,{onServedModel})=>{
+    onServedModel?.('rerank');
+    return {results:rows,meta:{secret:key}};
+  });
+  await f.call('rerank',{model:ranker,query:'billing',documents:docs,top_k:2});
+  assert.equal(f.calls[0]?.path,'rerank');
+  assert.deepEqual(f.calls[0]?.options.body,{model:ranker,query:'billing',documents:docs,top_n:3,return_documents:false});
+  assert.deepEqual(f.reports[0]?.rows.map(row=>row.cells[0]),['Document 2','Document 1']);
+  assert.doesNotMatch(JSON.stringify(f.reports),/fixture-private-credential|sourdough|invoice|PostgreSQL/);
+  for(const malformed of [rows.slice(0,2),[rows[0],rows[0],rows[2]],[...rows.slice(1),{index:1,relevance_score:Infinity}]]){
+    const h=fixture(()=>({results:malformed}));
+    await assert.rejects(h.call('rerank',{model:ranker,query:'billing',documents:docs}),/incomplete|invalid/i);
+    assert.equal(h.reports.length,0);
+  }
+});
+
+test('comparison shares the same disclosed prompt once per exact model and isolates failures without ranking',async()=>{
+  const prompt='Write a short greeting';
+  const f=fixture((_path,{body})=>{
+    const id=asRecord(body)?.model;
+    assert.ok(typeof id==='string');
+    if(id===chats[1])throw new GatewayError(`upstream echoed ${key}`,'http',500);
+    return chat(id,id===chats[0]?'Hello!':`Bearer ${key}`);
+  });
+  await f.call('compare_models',{models:chats,prompt});
+  assert.deepEqual(f.calls.map(call=>call.path),['chat/completions','chat/completions','chat/completions']);
+  assert.deepEqual(f.calls.map(call=>call.options.body),chats.map(id=>({model:id,messages:[{role:'user',content:prompt}],stream:false,max_completion_tokens:512})));
+  assert.equal(f.approvals.length,3);
+  for(const [i,approval] of f.approvals.entries()){
+    assert.ok(approval.details.includes(chats[i]));assert.ok(approval.details.includes(prompt));
+  }
+  const report=JSON.stringify(f.reports);
+  assert.match(report,/Hello!/);assert.match(report,/failed|unavailable/i);assert.match(report,/withheld/i);
+  assert.doesNotMatch(report,/upstream echoed|fixture-private-credential|Write a short greeting/);
+});
+
+test('comparison dispatch stops on a refusal or an ownership change, never retries a submitted model',async()=>{
+  const f=fixture(()=>chat(chats[0],'ok'));
+  f.decisions.push(true,false);
+  await f.call('compare_models',{models:chats,prompt:'hello'});
+  assert.equal(f.calls.length,1);
+  const h=fixture(()=>{h.branch();return chat(chats[0],'must not publish');});
+  await assert.rejects(h.call('compare_models',{models:chats,prompt:'hello'}),/changed|cancel/i);
+  assert.equal(h.calls.length,1);
+  assert.equal(h.reports.length,0);
+});
+
+test('an index revoked during query review prevents dispatch, and stale catalog metadata cannot block local forget',async()=>{
+  const f=fixture(()=>embeddings([0,1],[1,0],[1,1]));
+  f.select();await f.run('index');
+  const sameOwnerDifferentKey=fixture(()=>assert.fail('wrong-key query'),{owner:f.owner,store:f.store});
+  sameOwnerDifferentKey.rotate();
+  let revocation:Promise<void>|undefined;
+  f.decisions.push(()=>{
+    revocation=assert.rejects(sameOwnerDifferentKey.call('semantic_search',{query:'billing'}),/approved.*index/i);
+    return true;
+  });
+  await assert.rejects(f.call('semantic_search',{query:'billing'}),/changed|expired/i);
+  assert.ok(revocation);await revocation;
+  assert.equal(f.calls.length,1);
+  f.select();await f.run('index');
+  f.expireCatalog();
+  await f.run('forget');
+  assert.match(f.notices.at(-1)??'',/forgot/i);
+  assert.equal(f.calls.length,2);
+});
+
+test('comparison never attributes a fallback or unsafe served identity to a requested model',async()=>{
+  const f=fixture((_path,{body,onServedModel})=>{
+    const id=asRecord(body)?.model;
+    assert.ok(typeof id==='string');
+    onServedModel?.(id===chats[0]?chats[1]:id===chats[1]?'':id);
+    return chat(id.slice(id.indexOf('/')+1),id===chats[2]?'Verified route reply':'Unattributable reply');
+  });
+  await f.call('compare_models',{models:chats,prompt:'hello'});
+  assert.equal(f.calls.length,3);
+  assert.equal(f.reports[0]?.rows.filter(row=>row.cells[1].includes('withheld')).length,2);
+  assert.match(JSON.stringify(f.reports),/gateway route matched/);
+  assert.match(JSON.stringify(f.reports),/Verified route reply/);
+  assert.doesNotMatch(JSON.stringify(f.reports),/Unattributable reply/);
+});
+
+test('a bare model header can show a compatible reply without claiming its provider was verified',async()=>{
+  const f=fixture((_path,{body,onServedModel})=>{
+    const id=asRecord(body)?.model;
+    assert.ok(typeof id==='string');
+    const bare=id.slice(id.indexOf('/')+1);
+    onServedModel?.(bare);
+    return chat(bare,'A reply from an unverified route.');
+  });
+  await f.call('compare_models',{models:chats.slice(0,2),prompt:'hello'});
+  assert.match(JSON.stringify(f.reports),/A reply from an unverified route/);
+  for(const row of f.reports[0]?.rows??[])assert.match(row.cells[1],/served identity unverified/);
+});
+
+test('health fetches only key-scoped metadata for an exact ID and projects allowlisted observations',async()=>{
+  const f=fixture(()=>({data:[{id:chats[1],state:'ok',details:key},
+    {id:chats[0],state:'cooling',retry_after:12,observed_at:'2026-12-17T00:00:00.000Z',error:key}]}));
+  await f.call('health',{model:chats[0]});
+  assert.equal(f.approvals.length,0);
+  assert.equal(f.calls[0]?.path,'models/health');
+  assert.equal(f.calls[0]?.options.method,'GET');
+  assert.deepEqual(f.calls[0]?.options.query,{ids:chats[0]});
+  assert.match(JSON.stringify(f.reports),/cooling/);
+  assert.doesNotMatch(JSON.stringify(f.reports),/fixture\/beta|fixture-private-credential/);
+  await assert.rejects(f.call('health',{model:'unknown'}),/exact/i);
+  assert.equal(f.calls.length,1);
+});

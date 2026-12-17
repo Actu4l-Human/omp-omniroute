@@ -11,9 +11,9 @@ const addCounts=(target:Record<string,number>,source:Record<string,number|undefi
 
 /** Roll up only caller-selected local records; never treat retry notifications, estimates, or savings as extra charges. */
 export function summarizeRequests(rows:readonly RequestRecord[]) {
-  const cache:{hits:number;misses:number;unknown:number;readTokens:number;readObservations:number;
-    writeTokens:number;writeObservations:number;savedUsd?:number;savingsObservations:number}=
-    {hits:0,misses:0,unknown:0,readTokens:0,readObservations:0,writeTokens:0,writeObservations:0,savingsObservations:0};
+  const cache:{hits:number;misses:number;bypassed:number;ineligible:number;unknown:number;readTokens:number;readObservations:number;
+    writeTokens:number;writeObservations:number;savedUsd?:number;savingsObservations:number;savedTokens?:number;syntheticLatency?:number}=
+    {hits:0,misses:0,bypassed:0,ineligible:0,unknown:0,readTokens:0,readObservations:0,writeTokens:0,writeObservations:0,savingsObservations:0};
   const providerLatches:Record<string,number>={};
   const retries={count:0,requests:0,delayMs:0,reasons:{} as Record<string,number>};
   const delivered:CostBreakdown={reported:{count:0},estimated:{count:0},unknown:0};
@@ -33,8 +33,13 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
       bucket.count++;
       bucket.usd=(bucket.usd??0)+usd;
     }
-    if(row.cacheHit===true)cache.hits++;
-    else if(row.cacheHit===false)cache.misses++;
+    if(row.cacheStatus==='hit'||row.cacheHit===true){
+      cache.hits++;
+      if(row.cacheSavedTokens!==undefined)cache.savedTokens=(cache.savedTokens??0)+row.cacheSavedTokens;
+      if(row.cacheSyntheticLatency)cache.syntheticLatency=(cache.syntheticLatency??0)+1;
+    }else if(row.cacheStatus==='bypass')cache.bypassed++;
+    else if(row.cacheStatus==='ineligible')cache.ineligible++;
+    else if(row.cacheStatus==='miss'||row.cacheHit===false)cache.misses++;
     else cache.unknown++;
     // Semantic cache hits replay prior token counters; do not count them as
     // fresh upstream prompt-cache reads/writes. Unknown gateway status can
@@ -86,13 +91,19 @@ export interface RequestInspection {
 // metadata; even allowlisted rate-limit headers belong to the session's /last.
 function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry {
   const {requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,gatewayVersion,
-    status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,reportedUsd,
+    status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,reportedUsd,
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
-    retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning}=record;
+    retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
+    accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
+    gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
+    ...(record.measurement?{measurement:record.measurement}:{}),
     gatewayVersion,status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,
+    ...(fallbackAttempts!==undefined?{fallbackAttempts}:{}),
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,
-    discardedAttempts,retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning};
+    discardedAttempts,retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
+    accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
+    gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency};
 }
 
 export class RequestHistory {

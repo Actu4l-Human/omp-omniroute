@@ -1,0 +1,341 @@
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {asRecord,classifyGatewayError,GatewayError} from './gateway.ts';
+import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import type {Registration} from './registration.ts';
+
+export const statusTimeoutMs=15000;
+const monitorDuration=30*60_000;
+const stopNote='No remote cancellation was sent.';
+const monitorStatusKey='omniroute-monitors';
+const silentChoice='Silent · terminal only (no model turn)';
+const nativeChoice='Native · OMP /jobs (may start a paid model turn)';
+export interface MonitorStatus {status:string;phase:'waiting'|'completed'|'failed';detail?:string}
+type StatusReader=(op:Operation)=>Promise<MonitorStatus>;
+type Resume=NonNullable<Operation['resume']>;
+type Progress=(text:string)=>void|Promise<void>;
+type Delivery='native'|'silent';
+type Schedule=(callback:()=>void,ms:number)=>()=>void;
+type Credentials=NonNullable<ExtensionContext['modelRegistry']['authStorage']>['credentials'];
+
+function pause(ms:number,signal:AbortSignal,schedule:Schedule){
+  if(signal.aborted)return;
+  const {promise,resolve}=Promise.withResolvers<void>();
+  const cancel=schedule(done,ms);
+  function done(){cancel();signal.removeEventListener('abort',done);resolve();}
+  signal.addEventListener('abort',done,{once:true});
+  return promise;
+}
+
+class MonitorFailure extends Error {
+  readonly lostScope:boolean;
+  constructor(message:string,lostScope:boolean){super(message);this.lostScope=lostScope;}
+}
+
+/** Only the status reader is retried. Neither admission nor submission occurs here. */
+export function monitorRemote(resume:Resume,signal:AbortSignal,reference:string,read:StatusReader,progress:Progress){
+  return pollRemote(resume,signal,reference,read,progress,(callback,ms)=>{
+    const timer=setTimeout(callback,ms);
+    return ()=>clearTimeout(timer);
+  });
+}
+
+async function pollRemote(resume:Resume,signal:AbortSignal,reference:string,read:StatusReader,progress:Progress,schedule:Schedule){
+  if(signal.aborted)throw new MonitorFailure(`${reference}: monitoring stopped locally. ${stopNote}`,false);
+  const deadline=new AbortController(),cancel=schedule(()=>deadline.abort(),monitorDuration);
+  const bounded=AbortSignal.any([signal,deadline.signal]);
+  signal.addEventListener('abort',cancel,{once:true});
+  const failure=(reason:string,lostScope=false)=>new MonitorFailure(`${reference}: ${reason}. ${stopNote}`,lostScope);
+  const stop=()=>{
+    if(signal.aborted)throw failure('monitoring stopped locally');
+    if(deadline.signal.aborted)throw failure('local monitoring deadline reached; use watch again');
+  };
+  let backoff=1000,failures=0;
+  try{
+    while(true){
+      stop();
+      let result:MonitorStatus|undefined;
+      try{
+        result=await resume(bounded,read);
+        stop();
+        if(!result)throw new GatewayError('Lost scope','cancelled');
+        failures=0;
+      }catch(error){
+        stop();
+        if(error instanceof GatewayError && error.code==='cancelled')throw failure('the session, key or gateway changed',true);
+        if(classifyGatewayError(error)!=='unreachable')throw failure('no matching, readable remote status; check ownership and retention');
+        if(++failures>=3)throw failure('remote status unavailable after three consecutive attempts');
+      }
+      const message=result?`${reference}: ${result.status}${result.detail?` · ${result.detail}`:''}`:`${reference}: remote status unavailable; retrying`;
+      try{await progress(message);}catch{stop();throw failure('the local monitor closed');}
+      stop();
+      if(result?.phase==='completed')return message;
+      if(result?.phase==='failed')throw failure(result.status+(result.detail?` · ${result.detail}`:''));
+      await pause(backoff,bounded,schedule);backoff=Math.min(30000,backoff*2);
+    }
+  }finally{signal.removeEventListener('abort',cancel);cancel();}
+}
+
+interface MonitorScope {
+  readonly ctx:ExtensionContext;
+  readonly signal:AbortSignal;
+  readonly proof:string;
+  readonly credentials?:Credentials;
+  attached():boolean;
+  live():boolean;
+  owns(other:MonitorScope):boolean;
+}
+interface MonitorEntry {
+  readonly scope:MonitorScope;
+  readonly label:string;
+  readonly delivery:Delivery;
+  readonly controller:AbortController;
+  status:string;
+  nativeId?:string;
+  unsubscribe?:()=>void;
+}
+
+export class MonitorManager {
+  readonly #entries=new Map<string,MonitorEntry>();
+  #epoch=0;
+  #next=0;
+  readonly #provider:Registration;
+
+  constructor(provider:Registration){this.#provider=provider;}
+
+  capture(ctx:ExtensionContext,signal:AbortSignal,proof:string):MonitorScope|undefined {
+    const provider=this.#provider,{inspection,state}=provider,{baseUrl}=state.config;
+    const binding=inspection.binding,owner=inspection.diagnosticSignal,epoch=this.#epoch;
+    const {modelRegistry:registry,sessionManager:session,cwd,agent}=ctx;
+    const sessionId=session.getSessionId(),wire=provider.wireSessionId(ctx);
+    const credentials=registry.authStorage?.credentials,generation=credentials?.generation;
+    if(!binding || !owner || !sessionId)return;
+    const attached=()=>registry===ctx.modelRegistry && session===ctx.sessionManager && sessionId===session.getSessionId() &&
+      agent?.id===ctx.agent?.id;
+    const live=()=>attached() && epoch===this.#epoch && !signal.aborted && !owner.aborted &&
+      inspection===provider.inspection && binding===inspection.binding && state===provider.state && baseUrl===state.config.baseUrl &&
+      cwd===ctx.cwd && (!session.getCwd || session.getCwd()===cwd) && wire===provider.wireSessionId(ctx) &&
+      credentials===registry.authStorage?.credentials && generation===credentials?.generation && provider.ownsSource(ctx);
+    return live()?{ctx,signal:owner===signal?signal:AbortSignal.any([signal,owner]),proof,credentials,attached,live,
+      owns:other=>other.ctx.sessionManager===session && other.ctx.agent?.id===agent?.id && other.proof===proof}:undefined;
+  }
+
+  invalidate(){
+    this.#epoch++;
+    for(const [id,entry] of this.#entries)this.#remove(id,entry,true);
+  }
+
+  #remove(id:string,entry:MonitorEntry,cancel:boolean){
+    if(!this.#entries.delete(id))return;
+    entry.unsubscribe?.();
+    if(cancel){
+      if(entry.nativeId && entry.scope.attached())entry.scope.ctx.cancelAsyncJob?.(entry.nativeId);
+      entry.controller.abort();
+    }
+    if(entry.delivery==='silent')this.#updateStatus(entry.scope.ctx);
+  }
+
+  #updateStatus(ctx:ExtensionContext){
+    let count=0;
+    for(const entry of this.#entries.values())if(entry.delivery==='silent' && entry.scope.live())count++;
+    ctx.ui.setStatus(monitorStatusKey,count?`${count} silent monitor${count===1?'':'s'} · /omniroute-monitors`:undefined);
+  }
+
+  #prune(){
+    for(const [id,entry] of this.#entries)if(!entry.scope.live())this.#remove(id,entry,true);
+  }
+
+  rows(scope:MonitorScope):OperationReport['rows'] {
+    this.#prune();
+    const rows:OperationReport['rows']=[];
+    if(scope.live())for(const [id,entry] of this.#entries)if(scope.owns(entry.scope)){
+      rows.push({cells:[id,entry.label,entry.delivery,entry.status]});
+    }
+    return rows;
+  }
+
+  stop(scope:MonitorScope,id:string):boolean {
+    this.#prune();
+    const entry=this.#entries.get(id);
+    if(!scope.live() || !entry || !scope.owns(entry.scope))return false;
+    this.#remove(id,entry,true);
+    return true;
+  }
+
+  start(scope:MonitorScope,label:string,delivery:Delivery,resume:Resume,read:StatusReader):
+    {id:string;nativeId?:string}|undefined {
+    this.#prune();
+    if(!scope.live())return;
+    if(this.#entries.size>=8)return;
+    for(const entry of this.#entries.values())if(scope.owns(entry.scope) && entry.label===label)return;
+    const {ctx}=scope,id=`m${++this.#next}`;
+    const controller=new AbortController(),entry:MonitorEntry={scope,label,delivery,controller,status:'Checking status'};
+    this.#entries.set(id,entry);
+    const cancel=()=>this.#remove(id,entry,true);
+    // A generation can cover several providers. Stop conservatively rather than
+    // keep a watch alive across a possible credential rotation.
+    const unsubscribe=scope.credentials?.onGeneration?.(cancel);
+    scope.signal.addEventListener('abort',cancel,{once:true});
+    entry.unsubscribe=()=>{unsubscribe?.();scope.signal.removeEventListener('abort',cancel);};
+    const scopedResume:Resume=async(signal,work)=>{
+      if(!scope.live() || signal.aborted)return;
+      const result=await resume(signal,async fresh=>{
+        if(!scope.live() || signal.aborted || !fresh.current())throw new GatewayError('Lost monitor scope','cancelled');
+        return work(fresh);
+      });
+      return scope.live() && !signal.aborted?result:undefined;
+    };
+    const progress=(text:string)=>{entry.status=text.slice(label.length+2);};
+    try {
+      if(delivery==='silent'){
+        this.#updateStatus(ctx);
+        const schedule:Schedule=(callback,ms)=>{
+          const timer=ctx.setTimeout(callback,ms);
+          return ()=>ctx.clearTimer(timer);
+        };
+        void pollRemote(scopedResume,controller.signal,label,read,progress,schedule).then(
+          result=>{if(scope.live() && !controller.signal.aborted)ctx.ui.notify(result,'info');},
+          (error:unknown)=>{
+            if(scope.live() && !controller.signal.aborted && !(error instanceof MonitorFailure && error.lostScope))
+              ctx.ui.notify(error instanceof MonitorFailure?error.message:`Monitoring stopped locally. ${stopNote}`,'warning');
+          },
+        ).finally(()=>this.#remove(id,entry,false)).catch(()=>{
+          // The terminal surface may already be torn down; never deliver this via OMP jobs.
+        });
+      }else{
+        entry.nativeId=ctx.startAsyncJob!(`omniroute · ${label}`,async job=>{
+          const signal=AbortSignal.any([job.signal,controller.signal]);
+          try {
+            const result=await monitorRemote(scopedResume,signal,label,read,text=>{
+              progress(text);return job.reportProgress(text);
+            });
+            if(!scope.live())cancel();
+            return result;
+          } catch(error) {
+            if(!scope.live() || error instanceof MonitorFailure && error.lostScope)cancel();
+            throw error;
+          } finally {this.#remove(id,entry,false);}
+        },{intent:'Status only. Local cancellation does not stop remote work.'});
+      }
+    }catch{cancel();return;}
+    return {id,nativeId:entry.nativeId};
+  }
+}
+
+/** One manager per extension instance, also installed when the first login activates it. */
+export function registerMonitors(pi:ExtensionAPI,provider:Registration):MonitorManager {
+  const manager=new MonitorManager(provider),reset=()=>manager.invalidate();
+  pi.on('session_before_switch',reset);
+  pi.on('session_before_branch',reset);
+  pi.on('session_before_tree',reset);
+  pi.on('session_before_shutdown',reset);
+  pi.on('session_switch',reset);
+  pi.on('session_branch',reset);
+  pi.on('session_tree',reset);
+  pi.on('session_clear',reset);
+  pi.on('session_shutdown',reset);
+  pi.on('resources_discover',event=>{if(event.reason==='reload')reset();});
+  // OMP 19.7.1's built-in /reload keeps the extension runner attached.
+  pi.on('input',event=>{
+    if(event.source==='interactive' && /^\/reload(?:\s+(?:tree|keep))*\s*$/i.test(event.text.trim()))reset();
+  });
+  pi.on('message_end',(event,ctx)=>{
+    if(ctx.agent?.kind!=='sub' && event.message.role==='assistant' && event.message.stopReason==='aborted')reset();
+  });
+  return manager;
+}
+
+const monitorUsage='Usage: /omniroute-monitors [list | stop [<local monitor ID>]]. Stopping a monitor does not cancel remote work.';
+export const monitorCommand:OperationCommand={
+  name:'omniroute-monitors',description:'List or stop OmniRoute status monitors in this session. Remote work is not cancelled.',
+  complete:prefix=>['list','stop'].filter(verb=>verb.startsWith(prefix)),
+  async run(op,args){
+    if(!op.current() || op.signal.aborted || op.fromTool || op.ctx.agent?.kind==='sub')return;
+    const manager=op.monitors,scope=manager?.capture(op.ctx,op.signal,op.hash('status-monitors'));
+    if(!manager || !scope){op.notify('No status monitor manager for this session.','warning');return;}
+    const [verb,id,...extra]=args.trim().split(/\s+/);
+    if(!verb || verb==='list' && !id){
+      await op.report({title:'OmniRoute status monitors',headers:['Local ID','Monitor','Delivery','Status'],rows:manager.rows(scope),
+        empty:'No active monitors for this session and credential.',notes:[monitorUsage]});return;
+    }
+    if(verb!=='stop' || extra.length || id && !/^m[1-9]\d{0,15}$/.test(id)){op.notify(monitorUsage,'warning');return;}
+    let target:string|undefined=id;
+    if(!target){
+      const rows=manager.rows(scope);
+      if(!rows.length){op.notify('No active monitors for this session and credential.');return;}
+      const choices=rows.map(({cells})=>`${cells[0]} · ${cells[1]} · ${cells[2]}`);
+      const choice=await op.choose('Stop which local monitor? Remote work is not cancelled.',choices);
+      if(choice===undefined)return;
+      target=rows[choices.indexOf(choice)]?.cells[0];
+    }
+    if(!op.current() || !scope.live())return;
+    if(!target || !manager.stop(scope,target)){op.notify('No matching active local monitor for this session and credential.','warning');return;}
+    op.notify(`Monitor ${target} stopped locally. ${stopNote}`);
+  },
+};
+
+export async function watchRemote(op:Operation,label:string,read:StatusReader){
+  if(!op.current() || op.signal.aborted)return;
+  if(!op.config.backgroundJobs){op.notify('Set OMNIROUTE_BACKGROUND_JOBS=true to use watch.','warning');return;}
+  const {resume,ctx,signal,monitors}=op;
+  if(!resume){op.notify('Open watch in the main interactive terminal or use a one-time status command.','warning');return;}
+  const scope=monitors?.capture(ctx,signal,op.hash('status-monitors'));
+  if(monitors && !scope)return;
+  const mode=op.config.monitorMode??'native';
+  let delivery:Delivery;
+  if(mode==='ask'){
+    const choice=await op.choose('How should this status monitor deliver updates?',ctx.startAsyncJob?[silentChoice,nativeChoice]:[silentChoice]);
+    if(choice!==silentChoice && choice!==nativeChoice)return;
+    delivery=choice===silentChoice?'silent':'native';
+  }else delivery=mode;
+  if(!op.current() || signal.aborted || scope?.live()===false)return;
+  if(delivery==='native' && !ctx.startAsyncJob){op.notify('No OMP job manager; use a one-time status command.','warning');return;}
+  if(delivery==='silent' && (!scope || !ctx.hasUI || ctx.mode!=='tui' || ctx.agent?.kind==='sub' ||
+    typeof ctx.setTimeout!=='function' || typeof ctx.clearTimer!=='function' || typeof ctx.ui.setStatus!=='function')){
+    op.notify('Silent monitoring is unavailable in this terminal; use a one-time status command. No native job was started.','warning');return;
+  }
+  const reference=op.safe(label,96);
+  const outcome=delivery==='native'?'OMP delivers the outcome to the main agent and may automatically start a new paid model turn.':
+    'The terminal shows progress and notifies you when monitoring ends. This does not start a model turn or send the result to the agent.';
+  if(!await op.confirm(delivery==='native'?'Start an OMP status monitor?':'Start a silent status monitor?',
+    `${reference}. Read remote status for up to 30 minutes. ${outcome} Stopping the monitor does not cancel remote work.`) ||
+    !op.current() || signal.aborted || scope?.live()===false)return;
+  const status:StatusReader=async fresh=>{
+    const result=await read(fresh);
+    if(!fresh.current() || fresh.signal.aborted)throw new GatewayError('Lost monitor scope','cancelled');
+    return {phase:result.phase,status:fresh.safe(result.status,64),detail:result.detail?fresh.safe(result.detail,256):undefined};
+  };
+  if(monitors && scope){
+    const entry=monitors.start(scope,reference,delivery,resume,status);
+    if(!entry){op.notify('Could not start the monitor. Use /omniroute-monitors to check for an existing watch or stop one.','warning');return;}
+    const target=entry.nativeId?`proc://${op.safe(entry.nativeId)} (monitor ${entry.id})`:`monitor ${entry.id}`;
+    op.notify(`Watching ${reference} in ${target}. Use /omniroute-monitors to view or stop status checks; remote work is not cancelled.`);
+    return;
+  }
+  try {
+    const id=ctx.startAsyncJob!(`omniroute · ${reference}`,job=>monitorRemote(resume,AbortSignal.any([signal,job.signal]),reference,status,text=>job.reportProgress(text)),
+      {intent:'Status only. Local cancellation does not stop remote work.'});
+    op.notify(`Watching ${reference} in proc://${op.safe(id)}. Local cancellation stops status checks only.`);
+  }catch{op.notify('OMP could not start the status monitor. Check /jobs or use a one-time status check.','warning');}
+}
+
+const waiting=['SUBMITTING','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
+export async function watchFal(op:Operation,id:string):Promise<void>{
+  if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id) || op.hasSecret(id)){
+    op.notify('Use the gateway Fal queue job ID, not a provider request ID.','warning');return;
+  }
+  await watchRemote(op,`Fal video ${op.hash(id).slice(0,12)}`,async fresh=>{
+    const value=asRecord(await fresh.request(`fal/jobs/${id}`,{query:{result:'false'},timeoutMs:statusTimeoutMs,maxBytes:64*1024}));
+    if(value?.id!==id || typeof value.status!=='string' || value.error)throw new GatewayError('Invalid video status','invalid-shape');
+    if(!fresh.current() || fresh.signal.aborted)throw new GatewayError('Lost monitor scope','cancelled');
+    const status=value.status.toUpperCase();
+    const incomplete=status==='SUBMITTED'||status==='SUBMISSION_UNKNOWN';
+    const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'].includes(status);
+    if(status!=='COMPLETED' && !incomplete && !failed && !waiting.includes(status))throw new GatewayError('Unsupported status','invalid-shape');
+    fresh.checkpoint?.('video',fresh.hash('video:id:'+id),status);
+    if(status==='COMPLETED')return {status,phase:'completed',detail:'Use /omniroute-video poll to save the result.'};
+    if(incomplete)return {status,phase:'failed',detail:'Tracking is incomplete. Do not resubmit.'};
+    if(failed)return {status,phase:'failed'};
+    const position=value.queue_position;
+    return {status,phase:'waiting',detail:typeof position==='number' && Number.isSafeInteger(position) && position>=0?`queue position ${position}`:undefined};
+  });
+}

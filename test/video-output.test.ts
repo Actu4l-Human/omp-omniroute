@@ -21,6 +21,12 @@ async function directory(t:TestContext){
   return realpath(cwd);
 }
 
+test('the final video publication requires a still-valid session even after obtaining valid video bytes',async t=>{
+  const cwd=await directory(t);
+  await assert.rejects(saveVideo(config,key,offline,cwd,'video.mp4',inline,undefined,undefined,()=>false));
+  assert.deepEqual(await readdir(cwd),[]);
+});
+
 test('video filenames reject paths, devices, hidden names and unsafe extensions before retrieval',async t=>{
   const cwd=await directory(t);
   let sent=false;

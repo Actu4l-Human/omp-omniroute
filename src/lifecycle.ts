@@ -8,6 +8,15 @@ import {judgmentProviders} from './judgments.ts';
 import {invalidateDiscovery,refreshPrimary,refreshSpeech,type DiscoveryIntent,type Registration} from './registration.ts';
 import {sharedOwners} from './registration-owners.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,settingsWarning} from './registry-guard.ts';
+import {updateUsageWidget} from './request-tools.ts';
+import type {sessionAccess} from './session-access.ts';
+
+// 19.7.1 authors a sparse output-limit flag on extension rows with maxTokens.
+// Compare against the host's projection, never a partial match on cache fields.
+const modelPatch=process.versions.bun?await import('@oh-my-pi/pi-coding-agent/config/model-patch').catch(()=>undefined):undefined;
+function installedCompat(model:Catalog['models'][number]){
+  return modelPatch?.authoredPatchCompat?modelPatch.authoredPatchCompat(model):model.compat;
+}
 
 function isChat(model:{kind?:Model['kind']}):boolean {
   return (model.kind??'chat')==='chat';
@@ -132,7 +141,7 @@ function attachPeriodic(owner:Owner,registry:ExtensionContext['modelRegistry'],b
   };
 }
 
-export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Show) {
+export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Show,access?:ReturnType<typeof sessionAccess>) {
   let alertBaseline:Catalog|undefined;
   let lastChanges:{at:string;changes:CatalogDiff}|undefined;
   let pending:{work:ReturnType<Observe>;generation:number;revision:number;source:ReturnType<typeof discoverySource>;intent:DiscoveryIntent}|undefined;
@@ -196,7 +205,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       .map(([kind,counts])=>`${kind}: ${counts.contextWindow} context, ${counts.maxTokens} output`).join('; ');
     const unmatched=catalog.diagnostics.overrides.unmatched.length;
     const update=currentModelUpdate(ctx);
-    const hint=lastFailure==='unauthorized'?' The gateway rejected the API key; check OMNIROUTE_API_KEY and its permissions.':lastFailure==='unreachable'?' The gateway was unreachable or overloaded; this is usually transient.':'';
+    const hint=lastFailure==='unauthorized'?' The gateway rejected the API key; check /login omniroute or OMNIROUTE_API_KEY and its permissions.':lastFailure==='unreachable'?' The gateway was unreachable or overloaded; this is usually transient.':'';
     const failure=lastError && !provider.state.settingsUnreadable?`Refresh failed: ${lastError}.${hint}${!lastGood && lastSuccess!==undefined?' Retaining last successful catalog.':''}`:'';
     return [
       discoverySummary(provider.state,discoverySkipped()),
@@ -223,13 +232,14 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     const {catalog,lastError,lastFailure,lastGood}=provider.state;
     const update=currentModelUpdate(ctx);
     const unmatched=catalog.diagnostics.overrides.unmatched.length;
-    const stale=lastFailure==='unauthorized'?'OmniRoute: credentials rejected':lastFailure==='unreachable'?'OmniRoute: gateway unreachable':'OmniRoute: catalog stale';
     if(!ctx.hasUI)return;
-    const status=provider.state.settingsUnreadable?'OmniRoute: OMP provider settings unreadable; discovery skipped':
-      lastError?stale:discoverySkipped()?'OmniRoute: extension discovery not invoked':
-      `OmniRoute: ${catalog.models.length} models${lastGood?'; reachable, last-good catalog':''}${unmatched?`; ${unmatched} unmatched overrides`:''}${update?`; selected model ${update.state}`:''}`;
-    const primary=failedJudgments.length?`${status}; refresh failed: ${failedJudgments.join(', ')}`:status;
-    ctx.ui.setStatus('omniroute',provider.state.speechRefreshFailed?`${primary}; speech catalog unconfirmed`:primary);
+    const stale=lastFailure==='unauthorized'?'credentials rejected':lastFailure==='unreachable'?'gateway unreachable':'catalog stale';
+    const status=provider.state.settingsUnreadable?'OMP provider settings unreadable; discovery skipped':
+      lastError?stale:discoverySkipped()?'extension discovery not invoked':
+      `${catalog.models.length} models${lastGood?'; reachable, last-good catalog':''}${unmatched?`; ${unmatched} unmatched overrides`:''}${update?`; selected model ${update.state}`:''}`;
+    const primary=`${PROVIDER}: ${status}${failedJudgments.length?`; refresh failed: ${failedJudgments.join(', ')}`:''}`;
+    ctx.ui.setStatus(PROVIDER,provider.state.speechRefreshFailed?`${primary}; speech catalog unconfirmed`:primary);
+    updateUsageWidget(provider,ctx);
   }
   function setModelUpdate(ctx:ExtensionContext,id:string,state:ModelUpdateState):ModelUpdate {
     const previous=modelUpdate;
@@ -289,7 +299,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       !Number.isFinite(fetchedAt) || !(fetchedAt>=lastSuccess && fetchedAt<=Date.now()))return 'invalid';
     const discovered=owner.catalog.models.find(model=>model.id===id),row=registry.find(PROVIDER,id);
     if(!discovered || !row || row.provider!==PROVIDER || row.id!==id || !isChat(row) || !isChat(discovered) ||
-      !isDeepStrictEqual(discovered.compat,row.compatConfig))return 'invalid';
+      !isDeepStrictEqual(installedCompat(discovered),row.compatConfig))return 'invalid';
     for(const key in discovered) {
       if(key==='compat' || key==='name')continue; // OMP can normalize display names independently of identity.
       const field=key as keyof typeof discovered & keyof Model;
@@ -519,7 +529,7 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
         const changes=diffCatalog(alertBaseline,owner.catalog);alertBaseline=owner.catalog;
         if(changes) {
           lastChanges={at:new Date().toISOString(),changes};
-          if(owner.config.catalogAlerts)show(ctx,`OmniRoute catalog changed: ${changes.added.length} added, ${changes.removed.length} removed, ${changes.changed.length} changed. Use /omniroute-changes for details.`);
+          if(owner.config.catalogAlerts)show(ctx,`${PROVIDER} catalog changed: ${changes.added.length} added, ${changes.removed.length} removed, ${changes.changed.length} changed. Use /omniroute-changes for details.`);
         }
       }
       updateStatus(ctx);
@@ -527,19 +537,26 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
     })();
     pending={work,generation,revision,source,intent};
     try {const observed=await work;return live() && observed?.generation===owner.discoveryGeneration?observed:undefined;}
-    finally {pending=undefined;}
+    finally {
+      pending=undefined;
+      if(live())await access?.update(ctx);
+    }
   }
   function stop(next?:ExtensionContext):void {
     sessionGeneration++;clearIdleRebind();modelUpdate=undefined;
     cancelInterval?.();cancelInterval=undefined;
+    access?.retire();
+    provider.activity?.release();
     provider.detach(next?.modelRegistry);
   }
   function start(ctx:ExtensionContext):boolean {
     stop(ctx);
     const previous=provider.state;
     provider.attach(ctx);
+    provider.activity?.bind(ctx);
     if(previous!==provider.state){skippedAt=undefined;failedJudgments=[];alertBaseline=undefined;lastChanges=undefined;}
     const needsRefresh=provider.syncModels(ctx);
+    updateUsageWidget(provider,ctx,'reset');
     const owner=provider.state;
     cancelInterval=attachPeriodic(owner,ctx.modelRegistry,{
       arm(tick){
@@ -557,13 +574,26 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   });
   async function transition(_event:unknown,ctx:ExtensionContext):Promise<void> {
     if(start(ctx))await refresh(ctx);
-    else updateStatus(ctx);
+    else {updateStatus(ctx);await access?.update(ctx);}
   }
   pi.on('session_switch',transition);
   pi.on('session_branch',transition);
+  pi.on('session_tree',async(_event,ctx)=>{
+    // A tree selection can keep both transcript and wire IDs. Retire every
+    // pending approval, monitor and selected private collection from the old leaf.
+    provider.inspection.cancelDiagnostics();
+    access?.retire();
+    provider.activity?.navigate(ctx);
+    updateUsageWidget(provider,ctx,'reset');
+    await access?.update(ctx);
+  });
   // /clear rotates the provider session without changing the transcript binding.
   pi.on('session_clear',(_event,ctx)=>{
     provider.resetWireSession();
+    if(ctx){
+      updateUsageWidget(provider,ctx,'reset');
+      void access?.update(ctx);
+    }
     clearIdleRebind();
     if(modelUpdate?.state==='pending') {
       modelUpdate=undefined;
@@ -575,16 +605,25 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.on('session.compacting',event=>provider.compacting(event.sessionId));
   pi.on('session_compact',()=>provider.compacting());
   pi.on('auto_compaction_end',()=>provider.compacting());
-  pi.on('session_shutdown',()=>stop());
-  pi.on('agent_end',()=>provider.foreground(false));
+  pi.on('session_shutdown',(_event,ctx)=>{
+    if(ctx)updateUsageWidget(provider,ctx,'shutdown');
+    stop();
+  });
+  pi.on('agent_end',async(_event,ctx)=>{
+    provider.foreground(false);
+    if(ctx){updateUsageWidget(provider,ctx);await access?.update(ctx);}
+  });
   async function prepareTurn(event:{type:string},ctx:ExtensionContext):Promise<void> {
     const generation=sessionGeneration;
     // A picker can replace a cached selection, or a different registry can
     // clear the provider-wide hook without changing this session's roster.
     if(provider.syncModels(ctx,true))await rehydrate(ctx,()=>generation===sessionGeneration);
     if(generation!==sessionGeneration)return;
+    if(event.type==='before_agent_start')await access?.update(ctx);
+    if(generation!==sessionGeneration)return;
     const selected=ctx.models.current();
     provider.foreground(!selected || selected.provider===PROVIDER);
+    updateUsageWidget(provider,ctx);
     if(event.type!=='agent_start' && selected?.provider===PROVIDER && selected.api==='omniroute-chat' && !provider.readiness(ctx)) {
       show(ctx,'This legacy OmniRoute selection cannot use the active native chat hook. Select a current chat model before retrying.','warning');
     }
@@ -603,12 +642,12 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
       return (wireId??=wire)===wire;
     };
   }
-  pi.registerCommand('omniroute-refresh',{description:'Refresh only the OmniRoute model catalog now',handler:async(_args,ctx)=>{
+  pi.registerCommand('omniroute-refresh',{description:'Refresh only the omniroute model catalog now',handler:async(_args,ctx)=>{
     const live=commandLive(ctx);
     const refreshed=await refresh(ctx);
     if(!live())return;
     if(refreshed)show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
-    else show(ctx,'OmniRoute catalog refresh was superseded. Use /omniroute-status to check the current catalog.','warning');
+    else show(ctx,'omniroute catalog refresh was superseded. Use /omniroute-status to check the current catalog.','warning');
   }});
   pi.registerCommand('omniroute-status',{description:'Show discovery, selected model, chat interception and last doctor checks without network requests',handler:async(_args,ctx)=>{
     updateStatus(ctx);show(ctx,summary(ctx),hasWarning(ctx)?'warning':'info');
@@ -616,5 +655,5 @@ export function registerLifecycle(pi:ExtensionAPI,provider:Registration,show:Sho
   pi.registerCommand('omniroute-changes',{description:'Show the latest meaningful catalog change',handler:async(_args,ctx)=>{
     show(ctx,lastChanges??'No catalog changes observed after the initial successful discovery.');
   }});
-  return {refresh:async(ctx:ExtensionContext)=>!!await refresh(ctx),commandLive,get changes(){return lastChanges?.changes;}};
+  return {start,refresh:async(ctx:ExtensionContext)=>!!await refresh(ctx),commandLive,get changes(){return lastChanges?.changes;}};
 }
