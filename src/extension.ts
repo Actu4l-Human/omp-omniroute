@@ -18,7 +18,7 @@ import {registerOmniRouteComposer} from './composer.ts';
 import {registerCompaction} from './compact-command.ts';
 import {observeMedia} from './media-receipts.ts';
 import {Activity,registerActivity} from './activity.ts';
-import {registerMonitors,watchFal} from './background.ts';
+import {registerMonitors} from './background.ts';
 import {registerControlCenter} from './control-center.ts';
 import {registerControls} from './controls.ts';
 import type {NativeAction} from './native-api.ts';
@@ -254,7 +254,7 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
     const state=provider.state;
     return state.lastSuccess!==undefined && !state.lastError && !state.lastGood && !state.settingsUnreadable?state.catalog:undefined;
   },ctx=>provider.ownsSource(ctx),key=>provider.ownsCatalog(key),guard,
-    (ctx,id)=>runOperation({...host,ctx},op=>watchFal(op,id)),background,publication));
+    (ctx,work)=>runOperation({...host,ctx},work),background,publication));
   if(config.imageEdit)media.push(registerImageEdit(menu,config,fetchImpl,provider,guard,background,publication));
   const lifecycle=registerLifecycle(menu,provider,show,access);
   host.refresh=lifecycle.refresh;

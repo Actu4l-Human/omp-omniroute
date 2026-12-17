@@ -3,9 +3,11 @@ import {lstatSync} from 'node:fs';
 import {lstat,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {watchFal} from './background.ts';
+import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,isModelId,type Catalog,type Config} from './catalog.ts';
-import {asRecord,FalSubmissionError,GatewayError,localFalId,requestGateway} from './gateway.ts';
+import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,requestGateway} from './gateway.ts';
 import {redactCredentials} from './redaction.ts';
 import {sharedOwners} from './registration-owners.ts';
 import {operatorKey,providerDisabled} from './registry-guard.ts';
@@ -15,7 +17,7 @@ import {generationFlags,generationOptions,privateVideoText,readFalInput,videoCap
 import {mediaForm,mediaKeyMatches,mediaText,type Descriptor,type MediaBackground,type MediaGuard} from './media-form.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaDelivery,MediaObserver} from './media-receipts.ts';
-import {perform,type Operation} from './operations.ts';
+import {perform,type Operation,type OperationReport} from './operations.ts';
 
 // Independent OMP registrations can submit concurrently, even across an extension reload.
 const outputs=sharedOwners('video-output',()=>new Set<string>());
@@ -28,7 +30,20 @@ const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'];
-const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','--background'];
+const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','--background'];
+const falDiscoveryUsage={
+  endpoints:'endpoints [--category <c>] [--limit <n>] [--cursor <c>] [query...]',
+  endpoint:'endpoint <endpoint_id>',
+} as const;
+const falCategory=/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const falCursor=/^[A-Za-z0-9._~+/-]+={0,2}$/;
+const falFieldName=/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+const falTransports=['direct','queue','stream','realtime','http-websocket'] as const;
+const falFieldTypes:readonly string[]=['null','boolean','object','array','number','integer','string'];
+const invalidFalDiscovery='The gateway returned an invalid or oversized Fal discovery response.';
+type FalDiscovery=
+  | {action:'endpoints';q?:string;category?:string;limit:number;cursor?:string}
+  | {action:'endpoint';id:string};
 type SourceInput={prompt:string}|{file:string};
 type OptionTokens=Partial<Record<typeof generationFlags[keyof typeof generationFlags],string>>;
 type QueueCommand={action:'queue';id:string;connection?:string;input:FalInput;fromFile:boolean};
@@ -79,6 +94,159 @@ export const videoDescriptor:Descriptor={name:'omniroute_video',label:'Video gen
 
 function validEndpoint(id:unknown):id is string{
   return typeof id==='string' && id.length<=300 && /^[\w-]+(?:\/[\w.-]+)+$/.test(id) && !id.split('/').some(part=>part==='.' || part==='..');
+}
+
+function validFalCursor(value:unknown):value is string{
+  return typeof value==='string' && value.length<=512 && falCursor.test(value);
+}
+
+function parseFalDiscovery(args:string):FalDiscovery|undefined{
+  const words=commandWords(args);
+  if(!words)return;
+  const action=words[0];
+  if(action==='endpoint')return words.length===2 && validEndpoint(words[1])?{action,id:words[1]}:undefined;
+  if(action!=='endpoints')return;
+  let category:string|undefined,cursor:string|undefined,limit:number|undefined,options=true;
+  const query:string[]=[];
+  for(let i=1;i<words.length;i++){
+    const word=words[i];
+    if(!word)return;
+    if(options && word==='--'){options=false;continue;}
+    if(!options || !word.startsWith('--')){query.push(word);continue;}
+    if(query.length)return;
+    const value=words[++i];
+    if(!value)return;
+    switch(word){
+      case '--category':
+        if(category!==undefined || !falCategory.test(value))return;
+        category=value;break;
+      case '--limit':
+        if(limit!==undefined || !/^[1-9]\d?$/.test(value) || Number(value)>50)return;
+        limit=Number(value);break;
+      case '--cursor':
+        if(cursor!==undefined || !validFalCursor(value))return;
+        cursor=value;break;
+      default:return;
+    }
+  }
+  const q=query.length?query.join(' ').trim():undefined;
+  if(q!==undefined && (!q || q.length>256))return;
+  return {action,q,category,limit:limit??20,cursor};
+}
+
+function privateFalValue(op:Operation,value:string):boolean{
+  return privateVideoText(value,[]) || op.hasSecret(value);
+}
+
+function safeFalValue(op:Operation,value:string,max:number):boolean{
+  return !privateFalValue(op,value) && op.safe(value,max)===value;
+}
+
+function falMetadataCells(op:Operation,metadata:Record<string,unknown>|undefined):[string,string]{
+  const category=metadata?.category,kind=metadata?.kind;
+  return [typeof category==='string' && falCategory.test(category) && safeFalValue(op,category,64)?category:'—',
+    (kind==='inference' || kind==='training') && safeFalValue(op,kind,9)?kind:'—'];
+}
+
+function falFieldType(schema:unknown):string{
+  const type=asRecord(schema)?.type;
+  if(typeof type==='string' && falFieldTypes.includes(type))return type;
+  if(Array.isArray(type) && type.length && type.every(item=>typeof item==='string' && falFieldTypes.includes(item)))
+    return falFieldTypes.filter(item=>type.includes(item)).join(' | ');
+  return 'unknown';
+}
+
+function appendFalFields(op:Operation,details:string[],transport:string,inputs:Record<string,unknown>):void{
+  const heading=details.length;
+  details.push(`Input fields (${transport}):`);
+  for(const name in inputs){
+    if(!Object.hasOwn(inputs,name) || !falFieldName.test(name) || !safeFalValue(op,name,64))continue;
+    if(details.length-heading>20){details[heading]=`Input fields (${transport}; first 20 shown):`;return;}
+    details.push(`${name}: ${falFieldType(inputs[name])}`);
+  }
+  if(details.length===heading+1)details[heading]+=' none listed';
+}
+
+function falDiscoveryReport(op:Operation,command:FalDiscovery,payload:unknown):OperationReport{
+  const root=asRecord(payload);
+  const invalid=()=>new GatewayError(invalidFalDiscovery,'invalid-shape');
+  if(!root || Object.hasOwn(root,'error') || root.allowed===false)throw invalid();
+  if(command.action==='endpoints'){
+    const {models,has_more:hasMore,next_cursor:cursor}=root;
+    if(!Array.isArray(models) || models.length>command.limit || typeof hasMore!=='boolean' || hasMore && typeof cursor!=='string')throw invalid();
+    const rows:OperationReport['rows']=[],seen=new Set<string>();
+    for(const item of models){
+      const model=asRecord(item);
+      if(!model)continue;
+      const id=model.endpoint_id;
+      if(!validEndpoint(id) || seen.has(id) || !safeFalValue(op,id,300))continue;
+      seen.add(id);
+      rows.push({cells:[id,...falMetadataCells(op,asRecord(model.metadata))]});
+    }
+    if(models.length && !rows.length)throw invalid();
+    const report:OperationReport={title:'Fal endpoints',headers:['Endpoint ID','Category','Kind'],rows,empty:'No matching Fal endpoints.'};
+    if(hasMore)report.notes=[validFalCursor(cursor) && safeFalValue(op,cursor,512)
+      ?`Next page: use --cursor ${cursor} with the same filters and limit.`
+      :'More endpoints are available, but the gateway cursor cannot be displayed safely.'];
+    return report;
+  }
+  const capabilities=asRecord(root.capabilities),inputs=asRecord(capabilities?.inputs),transports=asRecord(capabilities?.transports);
+  if(root.endpoint_id!==command.id || !safeFalValue(op,command.id,300) || !capabilities || !inputs || !transports ||
+    capabilities.verification!=='schema-validated' || falTransports.some(transport=>typeof transports[transport]!=='boolean'))throw invalid();
+  const details:string[]=[];
+  appendFalFields(op,details,'direct',inputs);
+  const transportInputs=asRecord(capabilities.transport_inputs);
+  for(const transport of ['stream','realtime'] as const){
+    const fields=asRecord(asRecord(transportInputs?.[transport])?.inputs);
+    if(transports[transport] && fields)appendFalFields(op,details,transport,fields);
+  }
+  return {title:'Fal endpoint',headers:['Endpoint ID','Category','Kind','Transports','Verification'],rows:[{
+    cells:[command.id,...falMetadataCells(op,capabilities),falTransports.filter(transport=>transports[transport]).join(', ')||'—','schema-validated'],details,
+  }]};
+}
+
+function falDiscoveryFailure(command:FalDiscovery,error:unknown):string|undefined{
+  if(error instanceof GatewayError){
+    if(error.code==='cancelled')return;
+    if(error.code==='timeout' || error.status===408 || error.status===504)return 'Fal discovery timed out.';
+    switch(error.status){
+      case 400:case 422:return 'Fal discovery rejected the query or endpoint definition.';
+      case 401:case 403:return 'Fal discovery is not authorized. Check the OmniRoute key and Fal connection.';
+      case 404:return command.action==='endpoints'?'Fal endpoint discovery is unavailable on this gateway.':
+        'Fal endpoint not found, or Fal endpoint discovery is unavailable.';
+      case 429:return 'Fal discovery is rate limited. Try again later.';
+    }
+    switch(error.code){
+      case 'too-large':case 'too-deep':case 'invalid-json':case 'invalid-shape':return invalidFalDiscovery;
+      case 'config':return 'Fal discovery could not be sent. Check the OmniRoute configuration.';
+    }
+  }
+  return 'Fal discovery failed. Check the gateway and Fal connection.';
+}
+
+async function discoverFal(op:Operation,command:FalDiscovery):Promise<void>{
+  const detail=command.action==='endpoint';
+  const query:Record<string,string>=detail?{endpoint_id:command.id}:{
+    ...(command.q!==undefined?{q:command.q}:{}),...(command.category!==undefined?{category:command.category}:{}),
+    limit:String(command.limit),...(command.cursor!==undefined?{cursor:command.cursor}:{}),
+  };
+  if(!op.current() || op.signal.aborted)return;
+  if(Object.values(query).some(value=>privateFalValue(op,value))){
+    op.notify('Remove private identifiers or secrets from the Fal discovery arguments. No request sent.','warning');return;
+  }
+  let report:OperationReport;
+  try{
+    const payload=await op.request('fal/models',{query,maxBytes:(detail?2:1)*1024*1024});
+    if(!op.current() || op.signal.aborted)return;
+    report=falDiscoveryReport(op,command,payload);
+  }catch(error){
+    if(op.current() && !op.signal.aborted){
+      const message=falDiscoveryFailure(command,error);
+      if(message)op.notify(message,'warning');
+    }
+    return;
+  }
+  await op.report(report);
 }
 function structuredVideo(input:Record<string,unknown>):Parsed|undefined{
   const {action,model,output,endpoint,prompt,input_file:file}=input;
@@ -384,9 +552,11 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
 export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof fetch,
   wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId(),
   catalog?:()=>Catalog|undefined,owns?:(ctx:ExtensionContext)=>boolean,ownsCatalog?:(key:string)=>boolean,
-  spendGuard?:MediaGuard,watch?:(ctx:ExtensionContext,id:string)=>Promise<void>,background?:MediaBackground,observe?:MediaObserver):NativeAction {
+  spendGuard?:MediaGuard,foreground?:(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>,
+  background?:MediaBackground,observe?:MediaObserver):NativeAction {
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
-  const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input>. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
+  const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input> | watch <job> | ${falDiscoveryUsage.endpoints} | ${falDiscoveryUsage.endpoint}. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
+  const foregroundOnly='Use --background with generate or queue in a host with native jobs.';
   const receipts=new Map<string,LostReceipt>();
   let form:AbortController|undefined;
   const unavailable='Recovery reference unavailable, expired or not valid for this request. No request sent. Check with the gateway operator.';
@@ -409,13 +579,22 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
   pi.on('session_before_switch',guard);
   pi.on('session_before_branch',guard);
   pi.on('session_before_tree',guard);
-  add('media video',{description:'Video form, model list, generation and Fal queue operations',getArgumentCompletions:completeVideo,
+  add('media video',{description:'Browse Fal endpoints, generate video, or manage Fal queue jobs',getArgumentCompletions:completeVideo,
     handler:async(args,ctx)=>{
       if(typeof ctx.ui?.notify!=='function')return;
-      const target=/^watch\s+([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(args.trim());
-      if(target && watch && (!ctx.agent || ctx.agent.kind==='main'))return watch(ctx,target[1]);
+      const target=/^watch\s+(\S+)$/.exec(args.trim())?.[1];
+      if(isFalJobId(target) && foreground && (!ctx.agent || ctx.agent.kind==='main'))return foreground(ctx,op=>watchFal(op,target));
       const deferred=/^--background\s+/.test(args.trim());
       const input=deferred?args.trim().replace(/^--background\s+/,''):args;
+      const discovery=/^(endpoints|endpoint)(?=\s|$)/.exec(input.trimStart())?.[1];
+      if(discovery==='endpoints' || discovery==='endpoint'){
+        if(deferred)return ctx.ui.notify(foregroundOnly,'warning');
+        const selected=parseFalDiscovery(input);
+        if(!selected)return ctx.ui.notify(`Usage: /omniroute media video ${falDiscoveryUsage[discovery]}`,'warning');
+        if(!foreground)return ctx.ui.notify('Fal commands require an active OmniRoute session. No request sent.','warning');
+        if(ctx.agent && ctx.agent.kind!=='main')return ctx.ui.notify('Video commands require the main OMP session. No request sent.','warning');
+        return foreground(ctx,op=>discoverFal(op,selected));
+      }
       let parsed:Parsed|undefined;
       if(input.trim()==='form'){
         if(form)return ctx.ui.notify('A video form is already open.','warning');
@@ -428,7 +607,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
       }else parsed=parseCommand(input);
       if(!parsed)return ctx.ui.notify(usage,'warning');
       if(deferred){
-        if(!background || parsed.action!=='generate' && parsed.action!=='queue')return ctx.ui.notify('Use --background with generate or queue in a host with native jobs.','warning');
+        if(!background || parsed.action!=='generate' && parsed.action!=='queue')return ctx.ui.notify(foregroundOnly,'warning');
         const selected=parsed;
         return background(ctx,op=>run(ctx,selected,op));
       }
