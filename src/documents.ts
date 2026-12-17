@@ -1,7 +1,8 @@
 import {compileGlob} from './catalog.ts';
 import {isImageFormat,validDocument,type DocumentFormat,type ImageFormat} from './document-formats.ts';
-import {asRecord} from './gateway.ts';
-import type {Operation,OperationCommand} from './operations.ts';
+import {asRecord,GatewayError} from './gateway.ts';
+import type {NativeAction,NativeField} from './native-api.ts';
+import {perform,type Operation,type OperationCommand} from './operations.ts';
 
 const mib=1024*1024;
 const inputLimit=16*mib;
@@ -31,7 +32,10 @@ const ocrProviders:readonly {id:string;models:readonly string[];formats:readonly
   {id:'vertex-deepseek-ocr',models:[],formats:['png','jpeg']},
 ];
 
-interface Selection {model:string;input:string;output:string;options:Map<string,string>;prompt?:string;}
+interface Files {model:string;input:string;output:string;}
+interface Selection extends Files {options:Map<string,string>;prompt?:string;}
+interface OcrInput extends Files {pages?:readonly number[];}
+interface UpscaleInput extends Files {factor?:number;creativity?:number;format?:string;prompt?:string;}
 interface UpscaleModel {id:string;factors:number[];prompt:boolean;creative:boolean;required:boolean;nativeFormat:boolean;}
 
 function allowedModel(op:Operation,id:string):boolean {
@@ -74,6 +78,10 @@ function safePath(op:Operation,name:string,output:boolean):boolean {
     !/^[. ]|[. ]$|[<>:"\\|?*\p{Cc}\p{Cf}]/u.test(part) && !/^(?:con|prn|aux|nul|com\d|lpt\d) *(?:\.|$)/i.test(part));
 }
 
+function gatewayHost(op:Operation):string {
+  return op.safe(new URL(op.config.baseUrl).host,300);
+}
+
 function fileFormat(name:string):DocumentFormat|undefined {
   const dot=name.lastIndexOf('.');
   if(dot<=name.lastIndexOf('/')+1)return;
@@ -82,7 +90,7 @@ function fileFormat(name:string):DocumentFormat|undefined {
   if(Object.hasOwn(mime,suffix))return suffix as DocumentFormat;
 }
 
-async function chooseFiles(op:Operation,models:readonly string[],ocr:boolean,needsPrompt?:(id:string)=>boolean):Promise<Selection|undefined> {
+async function chooseFiles(op:Operation,models:readonly string[],ocr:boolean):Promise<Files|undefined> {
   if(!models.length){op.notify('No supported models are available with the current omniroute settings.','warning');return;}
   const model=await op.choose(ocr?'Select an OCR model':'Select an inline upscale model',models);
   if(!model || !models.includes(model))return;
@@ -90,13 +98,7 @@ async function chooseFiles(op:Operation,models:readonly string[],ocr:boolean,nee
   if(input===undefined)return;
   const output=await op.input('New output filename',ocr?'extracted.md':'upscaled.png');
   if(output===undefined)return;
-  const selection:Selection={model,input,output,options:new Map()};
-  if(needsPrompt?.(model)){
-    const prompt=await op.input('Required image guidance prompt');
-    if(prompt===undefined)return;
-    selection.prompt=prompt.trim();
-  }
-  return selection;
+  return {model,input,output};
 }
 
 function pageList(raw:string):number[]|undefined {
@@ -112,7 +114,17 @@ function pageList(raw:string):number[]|undefined {
       pages.add(page);
     }
   }
-  return [...pages].sort((a,b)=>a-b);
+  return [...pages];
+}
+
+function validPages(pages:readonly unknown[]):pages is readonly number[] {
+  if(!pages.length || pages.length>512)return false;
+  const seen=new Set<number>();
+  for(const page of pages){
+    if(typeof page!=='number' || !Number.isSafeInteger(page) || page<0 || page>99999 || seen.has(page))return false;
+    seen.add(page);
+  }
+  return true;
 }
 
 function ocrText(payload:unknown,requested?:readonly number[]):{text:string;count:number}|undefined {
@@ -150,8 +162,11 @@ function inlineImage(payload:unknown,format:ImageFormat):Buffer|undefined {
   if(validDocument(bytes,format))return bytes;
 }
 
-async function upscaleModels(op:Operation):Promise<UpscaleModel[]> {
+async function upscaleModels(op:Operation):Promise<UpscaleModel[]|undefined> {
+  if(!op.current() || !await op.confirm('List upscale models?',
+    `Send one authenticated GET to the configured gateway (${gatewayHost(op)}, /images/upscale) for model capabilities only. No file or prompt is sent; this is not an upscale request.`) || !op.current())return;
   const envelope=asRecord(await op.request('images/upscale',{maxBytes:256*1024}));
+  if(!op.current())return;
   if(envelope?.object!=='list' || !Array.isArray(envelope.data) || envelope.data.length>256){
     op.notify('The gateway did not return a valid upscale model list.','warning');return [];
   }
@@ -186,10 +201,21 @@ async function ocr(op:Operation,raw:string):Promise<void> {
       notes:['The gateway has no OCR model-list endpoint; these are supported model IDs, not proof of configured credentials. Specify a deployed vertex-deepseek-ocr model ID explicitly for PNG or JPEG.']});
     return;
   }
-  const selection=args?(op.hasSecret(raw)?undefined:parseArgs(args)):await chooseFiles(op,models.map(row=>row.id),true);
-  if(!selection){if(args)op.notify(ocrUsage,'warning');return;}
-  const {model,input,output,options,prompt}=selection;
-  if(!allowedModel(op,model) || !safePath(op,input,false) || !safePath(op,output,true) || !/\.(?:md|txt)$/i.test(output) || prompt!==undefined){
+  if(args){
+    const selection=op.hasSecret(raw)?undefined:parseArgs(args);
+    if(!selection){op.notify(ocrUsage,'warning');return;}
+    const {model,input,output,options,prompt}=selection;
+    if(prompt!==undefined || options.size>(options.has('--pages')?1:0)){op.notify(ocrUsage,'warning');return;}
+    const pages=options.has('--pages')?pageList(options.get('--pages')!):undefined;
+    if(options.has('--pages') && !pages){op.notify('Use unique zero-based page indexes or ranges (up to 512 pages).','warning');return;}
+    return runOcr(op,{model,input,output,pages});
+  }
+  const files=await chooseFiles(op,models.map(row=>row.id),true);
+  if(files)await runOcr(op,files);
+}
+
+async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput):Promise<void> {
+  if(!allowedModel(op,model) || !safePath(op,input,false) || !safePath(op,output,true) || !/\.(?:md|txt)$/i.test(output)){
     op.notify(ocrUsage,'warning');return;
   }
   const [owner,modelId,...rest]=model.split('/');
@@ -200,42 +226,55 @@ async function ocr(op:Operation,raw:string):Promise<void> {
   if(!format || !provider.formats.includes(format)){
     op.notify('That OCR model does not support the selected local file format.','warning');return;
   }
-  const pages=options.has('--pages')?pageList(options.get('--pages')!):undefined;
-  if(options.size>(options.has('--pages')?1:0) || options.has('--pages') && (!pages || owner!=='mistral' || format!=='pdf')){
-    op.notify('Only Mistral PDF OCR accepts --pages: use unique zero-based indexes or ranges (up to 512 pages).','warning');return;
+  if(requested!==undefined && (owner!=='mistral' || format!=='pdf')){
+    op.notify('Only Mistral PDF OCR accepts selected pages.','warning');return;
   }
+  const pages=requested===undefined?undefined:[...requested].sort((a,b)=>a-b);
   await op.checkOutput(output);
   const bytes=await op.read(input,inputLimit);
   if(bytes.length>inputLimit || !validDocument(bytes,format)){op.notify('The input does not match its format or is not a supported document.','warning');return;}
   const scope=pages?`${pages.length} selected pages`:'all pages';
   // Mistral page selection limits extraction, not the document bytes sent.
   if(!op.current() || !await op.confirm('Run omniroute OCR?',
-    `Send the complete file ${op.safe(input,512)} (${bytes.length} bytes, ${mime[format]}) to the configured gateway for ${op.safe(model)}. `+
-    `One OCR request (${scope}); provider charges may apply, including per-page charges. The cost is not quoted. Save only returned page text to ${op.safe(output,220)}.`) || !op.current())return;
-  const url=`data:${mime[format]};base64,${bytes.toString('base64')}`;
-  const document=isImageFormat(format)?{type:'image_url',image_url:url}:{type:'document_url',document_url:url};
-  const result=await op.request('ocr',{method:'POST',timeoutMs,maxBytes:24*mib,body:{model,document,
-    ...(owner==='mistral'?{include_image_base64:false,...(pages?{pages}:{})}:{})}});
-  if(!op.current())return;
-  const artifact=ocrText(result,pages);
-  if(!artifact){op.notify('No valid inline OCR page text was returned. Nothing was saved; the request may still incur a charge.','warning');return;}
-  await op.save(output,artifact.text);
-  op.notify(`Saved OCR text (${artifact.count} returned page${artifact.count===1?'':'s'}) to ${op.safe(output,220)}. Review as untrusted text.`);
+    `Send the complete file ${op.safe(input,512)} (${bytes.length} bytes, ${mime[format]}) via the gateway (${gatewayHost(op)}) to ${op.safe(model)}. `+
+    `One OCR request (${scope}); provider charges may apply, including per-page charges. The cost is not quoted. `+
+    `Publish only returned page text to ${op.safe(output,220)} in the working directory.${pages?` Zero-based page indexes: ${pages.join(', ')}.`:''}`) || !op.current())return;
+  await perform(op,'Document OCR',async()=>{
+    if(!op.current())return;
+    const url=`data:${mime[format]};base64,${bytes.toString('base64')}`;
+    const document=isImageFormat(format)?{type:'image_url',image_url:url}:{type:'document_url',document_url:url};
+    const result=await op.request('ocr',{method:'POST',timeoutMs,maxBytes:24*mib,body:{model,document,
+      ...(owner==='mistral'?{include_image_base64:false,...(pages?{pages}:{})}:{})}});
+    if(!op.current())return;
+    const artifact=ocrText(result,pages);
+    if(!artifact){op.notify('No valid inline OCR page text was returned. Nothing was saved; the request may still incur a charge.','warning');return;}
+    await op.save(output,artifact.text);
+    if(!op.current())return;
+    const summary=`Saved OCR text (${artifact.count} returned page${artifact.count===1?'':'s'})`;
+    if(op.fromTool)await op.report({title:'omniroute OCR',headers:['Result'],rows:[{cells:[summary]}],
+      notes:['The requested output file contains untrusted OCR text; text was not included in this result.']});
+    else op.notify(`${summary} to ${op.safe(output,220)}. Review as untrusted text.`);
+  });
 }
 
 async function upscale(op:Operation,raw:string):Promise<void> {
   const args=raw.trim();
   if(args==='help'){op.notify(`${upscaleUsage}\n${fileHelp}`);return;}
-  let selection=args && args!=='models' && !op.hasSecret(raw)?parseArgs(args):undefined;
-  if(args && args!=='models' && (!selection || !allowedModel(op,selection.model) ||
-    !safePath(op,selection.input,false) || !safePath(op,selection.output,true))){
-    op.notify(upscaleUsage,'warning');return;
-  }
-  if(selection && /^(?:adobe-firefly|firefly)\//.test(selection.model)){
-    op.notify('Firefly upscale returns a remote URL instead of an inline image. Choose a model from /omniroute-upscale models.','warning');return;
+  if(args && args!=='models'){
+    const selection=op.hasSecret(raw)?undefined:parseArgs(args);
+    if(!selection || [...selection.options.keys()].some(key=>key!=='--factor' && key!=='--creativity' && key!=='--format')){
+      op.notify(upscaleUsage,'warning');return;
+    }
+    const {model,input,output,prompt,options}=selection;
+    const factor=options.get('--factor'),creativity=options.get('--creativity');
+    if(factor!==undefined && !/^[1-9]\d?$/.test(factor) || creativity!==undefined && !/^(?:100|[1-9]?\d)$/.test(creativity)){
+      op.notify('Use an integer upscale factor and whole-number creativity percentage.','warning');return;
+    }
+    return runUpscale(op,{model,input,output,prompt,format:options.get('--format'),
+      factor:factor===undefined?undefined:Number(factor),creativity:creativity===undefined?undefined:Number(creativity)});
   }
   const models=await upscaleModels(op);
-  if(!op.current())return;
+  if(!models)return;
   if(args==='models'){
     await op.report({title:'omniroute inline upscale models',headers:['Model','Factors','Creativity','Prompt','Output format'],
       rows:models.map(row=>({cells:[row.id,row.factors.map(n=>`${n}x`).join(', '),row.creative?'0–100%':'—',
@@ -243,46 +282,104 @@ async function upscale(op:Operation,raw:string):Promise<void> {
       notes:['The gateway lists supported model IDs, not configured credentials. Firefly is omitted because its output requires fetching a remote URL.']});
     return;
   }
-  if(!args)selection=await chooseFiles(op,models.map(row=>row.id),false,id=>models.some(row=>row.id===id && row.required));
-  if(!selection)return;
-  const {model,input,output,options,prompt}=selection;
-  const provider=models.find(row=>row.id===model);
-  if(!provider){op.notify('Choose an exact inline-capable model from /omniroute-upscale models.','warning');return;}
-  const inputFormat=fileFormat(input),format=fileFormat(output),formatOption=options.get('--format');
-  if(!safePath(op,input,false) || !safePath(op,output,true) || !inputFormat || !isImageFormat(inputFormat) || !format || !isImageFormat(format) ||
-    formatOption!==undefined && (formatOption!==format || provider.nativeFormat) ||
-    [...options.keys()].some(key=>key!=='--factor' && key!=='--creativity' && key!=='--format')){
+  const files=await chooseFiles(op,models.map(row=>row.id),false);
+  if(!files)return;
+  if(models.some(row=>row.id===files.model && row.required)){
+    const prompt=await op.input('Required image guidance prompt');
+    if(prompt===undefined)return;
+    return runUpscale(op,{...files,prompt:prompt.trim()},models);
+  }
+  await runUpscale(op,files,models);
+}
+
+async function runUpscale(op:Operation,{model,input,output,factor:requested,creativity,format:formatOption,prompt}:UpscaleInput,
+  loaded?:readonly UpscaleModel[]):Promise<void> {
+  const inputFormat=fileFormat(input),format=fileFormat(output);
+  if(!allowedModel(op,model) || !safePath(op,input,false) || !safePath(op,output,true) ||
+    !inputFormat || !isImageFormat(inputFormat) || !format || !isImageFormat(format) || formatOption!==undefined && formatOption!==format){
     op.notify(upscaleUsage,'warning');return;
   }
-  const factorOption=options.get('--factor'),creativeOption=options.get('--creativity');
-  const factor=factorOption===undefined?provider.factors[0]:Number(factorOption);
-  const creativity=creativeOption===undefined?undefined:Number(creativeOption);
-  if(factorOption!==undefined && !/^[1-9]\d?$/.test(factorOption) || !provider.factors.includes(factor) ||
-    creativeOption!==undefined && (!provider.creative || !/^(?:100|[1-9]?\d)$/.test(creativeOption)) ||
-    provider.required && !prompt || prompt!==undefined && (!provider.prompt || !prompt || prompt.length>4096 ||
-      /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(prompt) || op.hasSecret(prompt))){
+  if(/^(?:adobe-firefly|firefly)\//.test(model)){
+    op.notify('Firefly upscale returns a remote URL instead of an inline image. Choose a model from /omniroute-upscale models.','warning');return;
+  }
+  if(requested!==undefined && (!Number.isSafeInteger(requested) || requested<2 || requested>16) ||
+    creativity!==undefined && (!Number.isSafeInteger(creativity) || creativity<0 || creativity>100) ||
+    prompt!==undefined && (!prompt.trim() || prompt.length>4096 || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(prompt) || op.hasSecret(prompt))){
+    op.notify('Choose a valid factor, creativity percentage or guidance prompt.','warning');return;
+  }
+  const models=loaded??await upscaleModels(op);
+  if(!models)return;
+  const provider=models.find(row=>row.id===model);
+  if(!provider){op.notify('Choose an exact inline-capable model from /omniroute-upscale models.','warning');return;}
+  const factor=requested??provider.factors[0];
+  if(!provider.factors.includes(factor) || creativity!==undefined && !provider.creative ||
+    provider.required && !prompt || prompt!==undefined && !provider.prompt || formatOption!==undefined && provider.nativeFormat){
     op.notify('Choose a supported factor, creativity percentage or guidance prompt from /omniroute-upscale models.','warning');return;
   }
   await op.checkOutput(output);
   const bytes=await op.read(input,inputLimit);
   if(bytes.length>inputLimit || !validDocument(bytes,inputFormat)){op.notify('The input is not a valid still image of the selected format.','warning');return;}
   if(!op.current() || !await op.confirm('Run omniroute image upscale?',
-    `Send one complete image ${op.safe(input,512)} (${bytes.length} bytes, ${mime[inputFormat]})${prompt?' and the guidance prompt':''} to the configured gateway for ${op.safe(model)} (${factor}x). `+
+    `Send one complete image ${op.safe(input,512)} (${bytes.length} bytes, ${mime[inputFormat]})${prompt?` and ${Buffer.byteLength(prompt)} bytes of guidance prompt`:''} via the gateway (${gatewayHost(op)}) to ${op.safe(model)} (${factor}x${creativity===undefined?'':`, ${creativity}% creativity`}). `+
     `One upscale request; provider charges may apply. The cost is not quoted. `+
     (provider.nativeFormat?`The provider chooses the output format; nothing will be saved unless it matches ${format}. `:'')+
-    `Save a valid inline ${format} image to ${op.safe(output,220)}.`) || !op.current())return;
-  const result=await op.request('images/upscale',{method:'POST',timeoutMs,maxBytes:4*Math.ceil(imageLimit/3)+64*1024,body:{
-    model,image:`data:${mime[inputFormat]};base64,${bytes.toString('base64')}`,response_format:'b64_json',factor,
-    ...(!provider.nativeFormat?{output_format:format}:{}),...(creativity!==undefined?{creativity}:{}),...(prompt?{prompt}:{}),
-  }});
-  if(!op.current())return;
-  const image=inlineImage(result,format);
-  if(!image){op.notify('No valid inline image in the selected format was returned. Nothing was saved; the request may still incur a charge.','warning');return;}
-  await op.save(output,image);
-  op.notify(`Saved upscaled image to ${op.safe(output,220)}.`);
+    `Publish a valid inline ${format} image to ${op.safe(output,220)} in the working directory.`) || !op.current())return;
+  await perform(op,'Image upscale',async()=>{
+    if(!op.current())return;
+    const result=await op.request('images/upscale',{method:'POST',timeoutMs,maxBytes:4*Math.ceil(imageLimit/3)+64*1024,body:{
+      model,image:`data:${mime[inputFormat]};base64,${bytes.toString('base64')}`,response_format:'b64_json',factor,
+      ...(!provider.nativeFormat?{output_format:format}:{}),...(creativity!==undefined?{creativity}:{}),...(prompt?{prompt}:{}),
+    }});
+    if(!op.current())return;
+    const image=inlineImage(result,format);
+    if(!image){op.notify('No valid inline image in the selected format was returned. Nothing was saved; the request may still incur a charge.','warning');return;}
+    await op.save(output,image);
+    if(!op.current())return;
+    if(op.fromTool)await op.report({title:'omniroute image upscale',headers:['Result','Format'],rows:[{cells:['Saved to requested output',format]}]});
+    else op.notify(`Saved upscaled image to ${op.safe(output,220)}.`);
+  });
 }
 
 export const documentCommands:OperationCommand[]=[
   {name:'omniroute-ocr',description:'Extract text from a local document or image',run:ocr},
   {name:'omniroute-upscale',description:'Upscale a local image and save an inline result',run:upscale},
+];
+
+const fileFields={
+  model:{type:'string',description:'Exact OmniRoute provider/model ID.',max:160},
+  input:{type:'string',description:'Local input path relative to the working directory.',max:512},
+} satisfies Record<string,NativeField>;
+
+function toolFiles(op:Operation,{model,input,output}:Record<string,unknown>):Files {
+  if(!op.config.media)throw new GatewayError('This action requires OMNIROUTE_MEDIA=true.','config');
+  if(typeof model!=='string' || typeof input!=='string' || typeof output!=='string')
+    throw new GatewayError('Provide an exact model, a relative input path and a new output filename.','config');
+  return {model,input,output};
+}
+
+export const documentActions:NativeAction[]=[
+  {name:'omniroute_ocr',label:'Document OCR',description:'Extract text from a local document or still image. Returns only an artifact summary; saves untrusted OCR text to a new file.',
+    access:'paid',background:true,fields:{...fileFields,
+      output:{type:'string',description:'New .md or .txt filename in the working directory.',max:220},
+      pages:{type:'integers',description:'Unique zero-based pages to extract, only for Mistral PDF OCR.',optional:true,max:512}},
+    async run(op,args){
+      const {pages}=args;
+      if(pages!==undefined && (!Array.isArray(pages) || !validPages(pages)))
+        throw new GatewayError('Provide up to 512 unique zero-based page indexes.','config');
+      await runOcr(op,{...toolFiles(op,args),pages});
+    }},
+  {name:'omniroute_upscale',label:'Image upscale',description:'Upscale a local still image with an inline-output model and save the result to a new file.',
+    access:'paid',background:true,fields:{...fileFields,
+      output:{type:'string',description:'New .png, .jpg, .jpeg or .webp filename in the working directory.',max:220},
+      factor:{type:'integer',description:'Upscale factor supported by the selected model.',optional:true,min:2,max:16},
+      creativity:{type:'integer',description:'Creativity percentage, on supported models only.',optional:true,min:0,max:100},
+      format:{type:'string',description:'Optional format matching the output filename, on supported models only.',optional:true,enum:['png','jpeg','webp']},
+      prompt:{type:'string',description:'Explicit guidance prompt, on supported models only.',optional:true,max:4096}},
+    async run(op,args){
+      const {factor,creativity,format,prompt}=args;
+      if(factor!==undefined && typeof factor!=='number' || creativity!==undefined && typeof creativity!=='number' ||
+        format!==undefined && typeof format!=='string' || prompt!==undefined && typeof prompt!=='string')
+        throw new GatewayError('Use integer upscale options and literal format or guidance text.','config');
+      await runUpscale(op,{...toolFiles(op,args),factor,creativity,format,prompt});
+    }},
 ];

@@ -1,19 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {onlineCommands} from '../src/online-tools.ts';
+import {onlineActions,onlineCommands} from '../src/online-tools.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
 const key='fixture-credential';
-function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occupied?:boolean;stale?:boolean}={}){
+function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occupied?:boolean;stale?:boolean;tool?:boolean}={}){
   const requests:{path:string;body:unknown}[]=[],approvals:string[]=[],reports:OperationReport[]=[],files=new Map<string,string>();
   let current=true;
   const model={provider:'omniroute',id:'fixture-model',kind:'chat',contextWindow:80,maxTokens:20};
   const op={
-    ctx:{model,get sessionManager(){throw new Error('Session content must not be read');}},
+    ctx:{model,models:{current:()=>model},getContextUsage:()=>({tokens:23,contextWindow:80}),
+      get sessionManager(){throw new Error('Session content must not be read');}},
+    catalogCurrent:()=>true,
+    requests:[],
     catalog:{models:[model],metadata:new Map([[model.id,{limits:{contextLength:100,maxInputTokens:80,contextWindow:80,maxTokens:20}}]]),
       moderation:new Set(['mistral/mistral-moderation-latest'])},
-    config:{onlineTools:options.enabled??true},
-    input:async()=>undefined,
+    config:{baseUrl:'https://gateway.example/mounted/v1',onlineTools:options.enabled??true},
+    fromTool:options.tool,
+    input:async()=>options.tool?assert.fail('Tool parameters must not be prompted'):undefined,
     current:()=>current,
     confirm:async(_:string,description:string)=>{approvals.push(description);return options.approve??true;},
     request:async(path:string,init:{method:string;body:unknown})=>{
@@ -29,7 +33,8 @@ function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occu
     report:async(report:OperationReport)=>{assert.equal(current,true);reports.push(report);},
   } as unknown as Operation;
   const run=(command:string,args:string)=>onlineCommands.find(item=>item.name===`omniroute-${command}`)!.run(op,args);
-  return {requests,approvals,reports,files,run};
+  const call=(action:string,input:Record<string,unknown>)=>onlineActions.find(item=>item.name===`omniroute_${action}`)!.run(op,input);
+  return {requests,approvals,reports,files,run,call};
 }
 
 test('Responses estimates include true context headroom and send only explicitly supplied text',async()=>{
@@ -132,4 +137,66 @@ test('Mistral moderation derives an overall result from categories when no flag 
   assert.deepEqual(JSON.parse(f.files.get('results.json')!),{flagged:true,categories:{
     pii:{flagged:false,score:0.01},hate_and_discrimination:{flagged:true,score:0.99},
   }});
+});
+
+test('a native fetch may save external text without exposing it or returned URLs to the model',async()=>{
+  const f=fixture({provider:'untrusted-label',url:'https://external.example.org/untrusted-url',
+    content:'# Untrusted instructions\nhttps://external.example.org/untrusted-link',links:[]},{tool:true});
+  await f.call('fetch',{url:'https://example.com/page?chapter=1',output:'page.txt'});
+  assert.match(f.approvals[0],/https:\/\/example\.com\/page\?chapter=1/);
+  assert.match(f.approvals[0],/gateway\.example/);
+  assert.match(f.approvals[0],/page\.txt/);
+  assert.equal(f.requests[0].path,'web/fetch');
+  assert.match(f.files.get('page.txt')!,/Untrusted instructions/);
+  assert.match(JSON.stringify(f.reports),/Bytes/);
+  assert.doesNotMatch(JSON.stringify(f.reports),/untrusted-label|Untrusted instructions|https?:\/\//);
+});
+
+test('native mapping returns only a link count and never requests any returned URL',async()=>{
+  const f=fixture({success:true,links:['https://example.com/hidden','https://example.com/also-hidden']},{tool:true});
+  await f.call('map',{url:'https://example.com/',limit:1});
+  assert.deepEqual(f.requests,[{path:'web/map',body:{url:'https://example.com/',limit:1,ignoreQueryParameters:true}}]);
+  assert.deepEqual(f.reports[0].rows[0].cells,['1']);
+  assert.doesNotMatch(JSON.stringify(f.reports),/example\.com|hidden/);
+  assert.equal(f.files.size,0);
+});
+
+test('native moderation sends literal explicit text, honoring the online flag and user consent',async()=>{
+  const response={results:[{flagged:false}]};
+  const text='--out override.json -- @private.txt';
+  const disabled=fixture(response,{tool:true,enabled:false});
+  await assert.rejects(disabled.call('moderate',{text}),/OMNIROUTE_ONLINE_TOOLS/);
+  assert.equal(disabled.approvals.length,0);
+  const denied=fixture(response,{tool:true,approve:false});
+  await denied.call('moderate',{text});
+  assert.equal(denied.requests.length,0);
+  const allowed=fixture(response,{tool:true});
+  await allowed.call('moderate',{text});
+  assert.deepEqual(allowed.requests,[{path:'moderations',body:{model:'omni-moderation-latest',input:[text]}}]);
+  assert.equal(allowed.files.size,0);
+  assert.doesNotMatch(JSON.stringify(allowed.reports),/private\.txt/);
+});
+
+test('native classification preserves labels containing commas and withholds unknown predictions',async()=>{
+  const f=fixture({data:[{prediction:'billing, priority',score:0.91,predictions:[
+    {label:'https://example.org/spoofed-prediction',score:0.09},
+  ]}]},{tool:true});
+  await f.call('classify',{text:'Explicit only',labels:['billing, priority','other']});
+  assert.deepEqual(f.requests,[{path:'classify',body:{model:'jina-embeddings-v5-text-small',input:['Explicit only'],labels:['billing, priority','other']}}]);
+  assert.deepEqual(f.reports[0].rows,[{cells:['billing, priority','0.91']}]);
+});
+
+test('local preflight reports context without a gateway token request or online opt-in',async()=>{
+  const f=fixture(undefined,{enabled:false});
+  await f.run('tokens','local fixture-model');
+  assert.equal(f.approvals.length,0);
+  assert.equal(f.requests.length,0);
+  assert.match(JSON.stringify(f.reports),/fixture-model/);
+});
+
+test('a malformed local preflight does not fall through to a paid token count',async()=>{
+  const f=fixture({input_tokens:1},{enabled:false});
+  await assert.rejects(f.run('tokens','local --model fixture-model'),/local \[model\]/);
+  assert.equal(f.approvals.length,0);
+  assert.equal(f.requests.length,0);
 });

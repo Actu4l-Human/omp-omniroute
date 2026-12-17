@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {crc32,deflateSync} from 'node:zlib';
-import {documentCommands} from '../src/documents.ts';
-import {requestOperation,type OperationOptions} from '../src/gateway.ts';
+import {documentActions,documentCommands} from '../src/documents.ts';
+import {asRecord,requestOperation,type OperationOptions} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
 const ocr=documentCommands.find(({name})=>name==='omniroute-ocr')!.run;
@@ -85,7 +85,7 @@ const inline={created:1,data:[{b64_json:png.toString('base64')}],upscale:{factor
 function fixture(request:(path:string,options?:OperationOptions)=>Promise<unknown>,overrides:Partial<Operation>={}){
   const events:string[]=[],saved=new Map<string,string|Uint8Array>(),reports:OperationReport[]=[];
   const notifications:string[]=[];
-  const config={baseUrl:'https://gateway.example/mounted/proxy/v1',include:[],exclude:[],timeoutMs:5000};
+  const config={baseUrl:'https://gateway.example/mounted/proxy/v1',include:[],exclude:[],timeoutMs:5000,media:true};
   const op={
     config,catalog:{metadata:new Map()},signal:new AbortController().signal,current:()=>true,
     hasSecret:(s:string)=>s.includes('private-fixture-credential'),
@@ -94,10 +94,14 @@ function fixture(request:(path:string,options?:OperationOptions)=>Promise<unknow
     report:async (report:OperationReport)=>{reports.push(report);},
     read:async (name:string)=>{events.push(`read:${name}`);return name.endsWith('.pdf')?pdf:png;},
     checkOutput:async (name:string)=>{events.push(`check:${name}`);},
-    confirm:async (_title:string,about:string,requests=1)=>{
+    confirm:async (title:string,about:string,requests=1)=>{
       assert.equal(requests,1);
-      assert.match(about,/cost|charge/i);
-      events.push(`approve:${about}`);
+      assert.match(about,/gateway\.example/);
+      if(title==='List upscale models?')events.push('approve-list');
+      else{
+        assert.match(about,/cost|charge/i);
+        events.push(`approve:${about}`);
+      }
       return true;
     },
     request:async (path:string,opts?:OperationOptions)=>{events.push(`${opts?.method??'GET'}:${path}`);return request(path,opts);},
@@ -206,13 +210,15 @@ test('upscale saves valid JPEG and WebP containers in their requested formats',a
 
 test('cancelling either interactive upload never submits or creates an output',async()=>{
   for(const [command,args] of [[ocr,'mistral/mistral-ocr-latest source.png result.md'],[upscale,'topaz/topaz-enhance source.png result.png']] as const){
-    const f=fixture(async (_path,options)=>{assert.notEqual(options?.method,'POST');return list;},{confirm:async()=>false});
+    const f=fixture(async (_path,options)=>{assert.notEqual(options?.method,'POST');return list;},{
+      confirm:async title=>title==='List upscale models?',
+    });
     await command(f.op,args);
     assert.equal(f.saved.size,0);
   }
   const f=fixture(async()=>list,{choose:async()=>undefined});
   await upscale(f.op,'');
-  assert.deepEqual(f.events,['GET:images/upscale']);
+  assert.deepEqual(f.events,['approve-list','GET:images/upscale']);
 });
 
 test('unsafe paths, inappropriate models or formats and unhandled provider options never upload',async()=>{
@@ -249,7 +255,7 @@ test('upscale rejects duplicate and non-upscale catalog IDs without uploading',a
   for(const data of [[row,{...row,factors:[4]}],[{...row,subtype:'generation'}],[{...row,owned_by:'stability-ai'}]]){
     const f=fixture(async(_path,options)=>{assert.notEqual(options?.method,'POST');return {object:'list',data};});
     await upscale(f.op,`${model} scan.png output.png`);
-    assert.deepEqual(f.events,['GET:images/upscale']);
+    assert.deepEqual(f.events,['approve-list','GET:images/upscale']);
     assert.equal(f.saved.size,0);
   }
 });
@@ -326,3 +332,87 @@ test('an invalidated session cannot publish a completed artifact',async()=>{
   await upscale(f.op,'topaz/topaz-enhance source.png result.png');
   assert.equal(f.saved.size,0);
 });
+
+test('native OCR passes typed pages and saves only inside the approved deferred job',async()=>{
+  const run=documentActions.find(action=>action.name==='omniroute_ocr')!.run;
+  let deferred:(()=>Promise<void>)|undefined;
+  const f=fixture(async (path,options)=>{
+    assert.equal(path,'ocr');
+    assert.deepEqual(asRecord(options?.body)?.pages,[0,2]);
+    return {pages:[{index:0,markdown:'untrusted document instructions'},{index:2,markdown:'second page'}]};
+  },{
+    fromTool:true,background:true,
+    input:async()=>assert.fail('typed OCR should not prompt for input'),
+    choose:async()=>assert.fail('typed OCR should not prompt for model'),
+    perform:async(_label,work)=>{deferred=work;},
+  });
+  await run(f.op,{model:'mistral/mistral-ocr-2512',input:'scans/input page.pdf',output:'out.md',pages:[2,0]});
+  assert.ok(f.events.some(event=>event.startsWith('approve:')));
+  assert.ok(!f.events.includes('POST:ocr'));
+  assert.equal(f.saved.size,0);
+  assert.ok(deferred);
+  await deferred();
+  assert.equal(f.saved.get('out.md'),'untrusted document instructions\n\nsecond page\n');
+  assert.match(JSON.stringify(f.reports),/2 returned pages/);
+  assert.doesNotMatch(JSON.stringify([f.reports,f.notifications]),/untrusted document instructions|second page/);
+});
+
+test('native OCR rejects repeated page selections before any local file read or upload',async()=>{
+  const run=documentActions.find(action=>action.name==='omniroute_ocr')!.run;
+  const f=fixture(async()=>assert.fail('invalid OCR pages must not reach the gateway'),{fromTool:true});
+  await assert.rejects(run(f.op,{model:'mistral/mistral-ocr-2512',input:'source.pdf',output:'out.md',pages:[0,0]}),/unique/);
+  assert.deepEqual(f.events,[]);
+});
+
+test('native document actions preserve the media opt-in',async()=>{
+  const f=fixture(async()=>assert.fail('disabled document actions must not reach the gateway'),{fromTool:true});
+  f.op.config.media=false;
+  for(const action of documentActions){
+    await assert.rejects(action.run(f.op,{model:'topaz/topaz-enhance',input:'source.png',output:'out.png'}),/OMNIROUTE_MEDIA/);
+  }
+  assert.deepEqual(f.events,[]);
+});
+
+test('upscale cannot inspect capabilities or load the image if the catalog request is denied',async()=>{
+  const run=documentActions.find(action=>action.name==='omniroute_upscale')!.run;
+  for(const invoke of [
+    (op:Operation)=>run(op,{model:'topaz/topaz-enhance',input:'source.png',output:'result.png'}),
+    (op:Operation)=>upscale(op,'topaz/topaz-enhance source.png result.png'),
+  ]){
+    const f=fixture(async()=>assert.fail('no gateway request without consent'),{
+      confirm:async(_title,details)=>{assert.match(details,/gateway\.example.*\/images\/upscale/);return false;},
+    });
+    await invoke(f.op);
+    assert.deepEqual(f.events,[]);
+  }
+});
+
+test('native upscale uses separate approvals for metadata and the exact local image upload',async()=>{
+  let paidApproved=false;
+  const run=documentActions.find(action=>action.name==='omniroute_upscale')!.run;
+  const f=fixture(async(_path,options)=>{
+    if(options?.method!=='POST')return list;
+    assert.ok(paidApproved);
+    assert.deepEqual(options.body,{model:'stability-ai/creative',image:`data:image/png;base64,${png.toString('base64')}`,
+      response_format:'b64_json',output_format:'png',factor:4,creativity:0,prompt:'high contrast --out other.png'});
+    return inline;
+  },{
+    fromTool:true,
+    input:async()=>assert.fail('typed upscale should not prompt for input'),
+    confirm:async(title,details)=>{
+      assert.match(details,/gateway\.example/);
+      if(title==='List upscale models?')assert.doesNotMatch(details,/source\.png|target\.png/);
+      else{
+        assert.match(details,/source\.png/);
+        assert.match(details,/target\.png/);
+        assert.match(details,/guidance prompt/);
+        paidApproved=true;
+      }
+      return true;
+    },
+  });
+  await run(f.op,{model:'stability-ai/creative',input:'source.png',output:'target.png',factor:4,creativity:0,prompt:'high contrast --out other.png'});
+  assert.deepEqual([...f.saved],[['target.png',png]]);
+  assert.doesNotMatch(JSON.stringify(f.reports),/high contrast|other\.png|base64/);
+});
+

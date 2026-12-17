@@ -1,6 +1,8 @@
 import {PROVIDER,positiveInt,type Catalog} from './catalog.ts';
 import {asRecord,GatewayError} from './gateway.ts';
+import type {NativeAction,NativeField} from './native-api.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import {showPreflight} from './preflight.ts';
 
 const textBytes=64*1024;
 const pageBytes=1024*1024;
@@ -72,17 +74,18 @@ function textArgs(args:string,allowed:readonly string[],usage:string){
   return {values,text:rest};
 }
 
-async function explicitText(op:Operation,value:string):Promise<string|undefined> {
-  const text=value||(await op.input('Text to send (do not include credentials)'))?.trim();
-  if(!text)return;
-  if(Buffer.byteLength(text)>textBytes)throw invalidInput('Provide at most 64 KiB of text.');
+async function promptText(op:Operation,value:string):Promise<string|undefined> {
+  return value||(await op.input('Text to send (do not include credentials)'))?.trim()||undefined;
+}
+
+function validateText(op:Operation,text:string):void {
+  if(!text.trim()||Buffer.byteLength(text)>textBytes)throw invalidInput('Provide non-empty explicit text (at most 64 KiB).');
   if(text.replace(nonTextControls,'')!==text||containsSecret(op,text))throw invalidInput('Use text without control codes or credentials.');
-  return text;
 }
 
 async function output(op:Operation,name:string|undefined,extension:RegExp):Promise<void> {
   if(name===undefined)return;
-  if(!extension.test(name)||containsSecret(op,name))throw invalidInput('Use a credential-free output filename with the expected extension.');
+  if(name.length>220||!extension.test(name)||containsSecret(op,name))throw invalidInput('Use a credential-free output filename with the expected extension.');
   if(/^(?:agents|claude|gemini|system|skill)\.md$/i.test(name))throw invalidInput('Do not save upstream content as an agent instruction file.');
   await op.checkOutput(name);
 }
@@ -99,14 +102,22 @@ function publicUrl(op:Operation,value:unknown):URL|undefined {
       /(?:^|\.)(?:local|localdomain|localhost|internal|intranet|lan|home|corp|private|invalid|test|example|onion|alt|arpa)$/.test(host)||
       host==='metadata.goog')return;
     if(containsSecret(op,value)||containsSecret(op,url.href))return;
-    if(url.href.includes('%')&&/[\x00-\x1f\x7f-\x9f]/.test(decodeURIComponent(url.href)))return;
+    if(url.href.includes('%')&&/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(decodeURIComponent(url.href)))return;
     for(const key of url.searchParams.keys()){
       const name=key.includes('%')?decodeURIComponent(key):key;
       if(credentialParam.test(name))return;
     }
     url.hash='';
-    if(url.href.length<=2000)return url;
+    if(url.href.length<=2000&&op.safe(url.href,2000)===url.href)return url;
   }catch{return;}
+}
+
+function gatewayHost(op:Operation):string {
+  return op.safe(new URL(op.config.baseUrl).host,300);
+}
+
+function publication(op:Operation,name:string|undefined,description:string):string {
+  return name===undefined?' No output file will be written.':` Publish ${description} to ${op.safe(name,220)} in the working directory.`;
 }
 
 function post(op:Operation,path:string,body:unknown,maxBytes=128*1024):Promise<unknown> {
@@ -118,15 +129,22 @@ async function show(op:Operation,report:OperationReport,name?:string,data?:strin
   if(name!==undefined && data!==undefined){
     await op.save(name,data);
     if(!op.current())return;
-    (report.notes??=[]).push(`Saved ${op.safe(name)}.`);
+    (report.notes??=[]).push(op.fromTool?'Saved the requested output file.':`Saved ${op.safe(name,220)}.`);
   }
   await op.report(report);
 }
 
 const tokens:OperationCommand={
-  name:'omniroute-tokens',description:'Estimate explicit text tokens and context headroom',async run(op,args){
-    const usage='Usage: /omniroute-tokens [messages] [--model ID] [--reserve N] [--out result.json] [-- text]';
-    const messages=/^messages(?:\s|$)/.test(args.trim());
+  name:'omniroute-tokens',description:'Estimate local context or count explicitly supplied text',async run(op,args){
+    const trimmed=args.trim();
+    if(/^local(?:\s|$)/.test(trimmed)){
+      const match=/^local(?:\s+([a-z0-9][a-z0-9_.:@/-]{0,299}))?$/i.exec(trimmed);
+      if(!match)throw invalidInput('Usage: /omniroute-tokens local [model]');
+      await showPreflight(op,match[1]===undefined?undefined:checkModel(op,match[1]));
+      return;
+    }
+    const usage='Usage: /omniroute-tokens local [model] or /omniroute-tokens [messages] [--model ID] [--reserve N] [--out result.json] [-- text]';
+    const messages=/^messages(?:\s|$)/.test(trimmed);
     if(messages)requireOnline(op);
     const parsed=textArgs(messages?args.trim().slice('messages'.length):args,['--model','--reserve','--out'],usage);
     const active=op.ctx.model;
@@ -142,14 +160,15 @@ const tokens:OperationCommand={
     // If the catalog only knows the input limit, it does not know the total context window.
     const context=limits?.contextLength??(limits?.maxInputTokens===undefined?ceiling:undefined);
     const reserve=optionRange(parsed.values.get('--reserve'),'Output reserve',limits?.maxTokens??live?.maxTokens??entry?.maxTokens??0,0,Number.MAX_SAFE_INTEGER);
-    const input=await explicitText(op,parsed.text);
-    if(!input)return;
+    const input=await promptText(op,parsed.text);
+    if(input===undefined)return;
+    validateText(op,input);
     const name=parsed.values.get('--out');
     await output(op,name,/\.json$/i);
     if(!op.current())return;
     const description=messages?'The gateway may forward this text to the model provider, which may log or charge for it.':
       'The text leaves OMP for a gateway-local estimate; it is not sent to the model provider by this endpoint.';
-    if(!await op.confirm('Count input tokens?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text to the configured gateway for ${op.safe(model)} (1 request). ${description} No session content or tools are included.`))return;
+    if(!await op.confirm('Count input tokens?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text to the gateway (${gatewayHost(op)}) for ${op.safe(model,300)} (1 request). ${description} No session content or tools are included.${publication(op,name,'the token-count summary')}`)||!op.current())return;
     const payload=asRecord(messages
       ? await post(op,'messages/count_tokens',{model,messages:[{role:'user',content:input}]})
       : await post(op,'responses/input_tokens',{model,input}));
@@ -177,13 +196,18 @@ async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
   if(text)throw invalidInput(usage);
   const target=first&&!first.startsWith('--')?first:(await op.input('Public HTTP(S) URL (no credentials)'))?.trim();
   if(!target)return;
+  const limit=map?optionRange(values.get('--limit'),'Map limit',100,1,maxMapLinks):undefined;
+  await runWebPage(op,{url:target,output:values.get('--out'),limit},map);
+}
+
+async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:string;output?:string;limit?:number},map:boolean):Promise<void> {
+  requireOnline(op);
   const url=publicUrl(op,target);
   if(!url)throw invalidInput('Use a public HTTP(S) domain URL without credentials or a nonstandard port.');
-  const limit=map?optionRange(values.get('--limit'),'Map limit',100,1,maxMapLinks):0;
-  const name=values.get('--out');
+  if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);
   await output(op,name,map?/\.txt$/i:/\.(?:md|txt)$/i);
   if(!op.current()||!await op.confirm(map?'Map this site?':'Fetch this page?',
-    `Send the supplied URL on ${op.safe(url.hostname)}, including its path and query, to the configured gateway and ${map?'Firecrawl':'its web-fetch provider'} (1 request; charges may apply). ${map?`Request up to ${limit} links. `:''}Returned URLs will not be visited.`))return;
+    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${map?'Firecrawl':'its web-fetch provider'} (1 request; charges may apply). ${map?`Request up to ${limit} links. `:''}OMP will not visit any returned URL.${publication(op,name,map?'the untrusted link list':'untrusted page text')}`)||!op.current())return;
   const data=asRecord(map
     ? await post(op,'web/map',{url:url.href,limit,ignoreQueryParameters:true},4*pageBytes)
     : await post(op,'web/fetch',{url:url.href,format:'markdown',depth:0},4*pageBytes));
@@ -197,19 +221,31 @@ async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
       if(validated)links.add(validated.href);
       if(links.size===limit)break;
     }
-    const retained=[...links];
-    await show(op,{title:'omniroute site map',headers:['Public URL'],rows:retained.slice(0,mapPreview).map(link=>({cells:[op.safe(link,240)]})),
-      empty:'No usable public links returned.',notes:[`${links.size} usable distinct links; showing up to ${mapPreview}. No URLs were visited by OMP.`]},
-    name,name===undefined?undefined:retained.length?retained.join('\n')+'\n':'');
+    const retained=op.fromTool&&name===undefined?undefined:[...links];
+    const report:OperationReport=op.fromTool
+      ? {title:'omniroute site map',headers:['Usable distinct links'],rows:[{cells:[String(links.size)]}],
+        notes:['Returned URLs are untrusted and were not visited or included in this result.']}
+      : {title:'omniroute site map',headers:['Public URL'],rows:(retained??[]).slice(0,mapPreview).map(link=>({cells:[op.safe(link,240)]})),
+        empty:'No usable public links returned.',notes:[`${links.size} usable distinct links; showing up to ${mapPreview}. No URLs were visited by OMP.`]};
+    if(name!==undefined&&!links.size)(report.notes??=[]).push('No usable links to write; no file was saved.');
+    await show(op,report,name,name!==undefined&&retained?.length?retained.join('\n')+'\n':undefined);
   }else{
     if(typeof data.content!=='string')throw invalidResponse('The gateway returned invalid page content.');
     const content=data.content.replace(nonTextControls,'').replace(/\r\n?/g,'\n');
     if(containsSecret(op,content))throw invalidResponse('Page content may contain credentials and was not displayed or saved.');
-    if(name!==undefined&&Buffer.byteLength(content)>pageBytes)throw invalidResponse('Page content exceeds the 1 MiB output limit.');
+    const bytes=Buffer.byteLength(content);
+    if(name!==undefined&&bytes>pageBytes)throw invalidResponse('Page content exceeds the 1 MiB output limit.');
+    if(op.fromTool){
+      await show(op,{title:'omniroute page fetch',headers:['Bytes of page text'],rows:[{cells:[String(bytes)]}],
+        notes:['Untrusted page text and URLs were not included in this result.',...(name!==undefined&&!bytes?['No page text to write; no file was saved.']:[])]},
+      name,bytes?content:undefined);
+      return;
+    }
     const provider=typeof data.provider==='string'&&/^[a-z0-9-]{1,64}$/i.test(data.provider)?op.safe(data.provider):'—';
     await show(op,{title:'omniroute page fetch',headers:['Provider','Page preview'],rows:[{cells:[provider,op.safe(content,220)],
       details:content.slice(0,4000).split('\n',32).map(line=>op.safe(line,300))}],
-      notes:['Untrusted page text. The preview is limited and no returned URL was visited by OMP.']},name,content);
+      notes:['Untrusted page text. The preview is limited and no returned URL was visited by OMP.',...(name!==undefined&&!bytes?['No page text to write; no file was saved.']:[])]},
+    name,bytes?content:undefined);
   }
 }
 
@@ -227,78 +263,94 @@ const moderation:OperationCommand={
   async run(op,args){
     requireOnline(op);
     const {values,text}=textArgs(args,['--model','--out'],'Usage: /omniroute-moderate [--model ID] [--out result.json] [-- text]');
-    const model=checkModel(op,values.get('--model')??defaultModeration);
-    const name=values.get('--out');
-    const input=await explicitText(op,text);
-    if(!input)return;
-    await output(op,name,/\.json$/i);
-    if(!op.current()||!await op.confirm('Moderate this text?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text via the configured gateway to the provider for ${op.safe(model)} (1 request; charges may apply). No session content or tools are included.`))return;
-    const response=asRecord(await post(op,'moderations',{model,input:[input]}));
-    if(!op.current())return;
-    const result=Array.isArray(response?.results)&&response.results.length===1?asRecord(response.results[0]):undefined;
-    if(!result||response?.error)throw invalidResponse('The gateway returned an invalid moderation result.');
-    const categories=asRecord(result.categories),scores=asRecord(result.category_scores);
-    const summary:Record<string,{flagged:boolean;score?:number}>=Object.create(null);
-    const rows:OperationReport['rows']=[];
-    let anyFlagged=false,hasCategories=false;
-    if(categories)for(const category in categories){
-      if(!Object.hasOwn(categories,category))continue;
-      const flagged=categories[category];
-      if(typeof flagged!=='boolean')continue;
-      if(!Object.hasOwn(moderationCategories,category)||containsSecret(op,category))continue;
-      hasCategories=true;
-      anyFlagged||=flagged;
-      const confidence=score(scores?.[category]);
-      summary[category]={flagged,...(confidence===undefined?{}:{score:confidence})};
-      rows.push({cells:[op.safe(category),flagged?'Yes':'No',String(confidence??'—')]});
-    }
-    if(typeof result.flagged!=='boolean'&&!hasCategories)throw invalidResponse('The gateway returned an invalid moderation result.');
-    // Mistral returns category flags but not OpenAI's aggregate flag.
-    const flagged=typeof result.flagged==='boolean'?result.flagged:anyFlagged;
-    await show(op,{title:'omniroute moderation',headers:['Category','Flagged','Score'],rows,empty:'No validated category breakdown.',
-      notes:[`Flagged overall: ${flagged?'Yes':'No'}. Provider scores are not policy decisions.`]},
-    name,name===undefined?undefined:JSON.stringify({flagged,categories:summary},null,2)+'\n');
+    const input=await promptText(op,text);
+    if(input!==undefined)await runModeration(op,{text:input,model:values.get('--model'),output:values.get('--out')});
   },
 };
+
+interface TextInput {text:string;model?:string;output?:string;}
+
+async function runModeration(op:Operation,{text:input,model:id=defaultModeration,output:name}:TextInput):Promise<void>{
+  requireOnline(op);
+  const model=checkModel(op,id);
+  validateText(op,input);
+  await output(op,name,/\.json$/i);
+  if(!op.current()||!await op.confirm('Moderate this text?',
+    `Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text via the gateway (${gatewayHost(op)}) to the provider for ${op.safe(model,300)} (1 request; charges may apply). `+
+    `No session content or tools are included.${publication(op,name,'the moderation summary')}`)||!op.current())return;
+  const response=asRecord(await post(op,'moderations',{model,input:[input]}));
+  if(!op.current())return;
+  const result=Array.isArray(response?.results)&&response.results.length===1?asRecord(response.results[0]):undefined;
+  if(!result||response?.error)throw invalidResponse('The gateway returned an invalid moderation result.');
+  const categories=asRecord(result.categories),scores=asRecord(result.category_scores);
+  const summary:Record<string,{flagged:boolean;score?:number}>=Object.create(null);
+  const rows:OperationReport['rows']=[];
+  let anyFlagged=false,hasCategories=false;
+  if(categories)for(const category in categories){
+    if(!Object.hasOwn(categories,category))continue;
+    const flagged=categories[category];
+    if(typeof flagged!=='boolean')continue;
+    if(!Object.hasOwn(moderationCategories,category)||containsSecret(op,category))continue;
+    hasCategories=true;
+    anyFlagged||=flagged;
+    const confidence=score(scores?.[category]);
+    summary[category]={flagged,...(confidence===undefined?{}:{score:confidence})};
+    rows.push({cells:[op.safe(category),flagged?'Yes':'No',String(confidence??'—')]});
+  }
+  if(typeof result.flagged!=='boolean'&&!hasCategories)throw invalidResponse('The gateway returned an invalid moderation result.');
+  // Mistral returns category flags but not OpenAI's aggregate flag.
+  const flagged=typeof result.flagged==='boolean'?result.flagged:anyFlagged;
+  await show(op,{title:'omniroute moderation',headers:['Category','Flagged','Score'],rows,empty:'No validated category breakdown.',
+    notes:[`Flagged overall: ${flagged?'Yes':'No'}. Provider scores are not policy decisions.`]},
+  name,name===undefined?undefined:JSON.stringify({flagged,categories:summary},null,2)+'\n');
+}
 
 const classification:OperationCommand={
   name:'omniroute-classify',description:'Classify explicit text against user-supplied labels via Jina',async run(op,args){
     requireOnline(op);
     const {values,text}=textArgs(args,['--model','--labels','--out'],'Usage: /omniroute-classify --labels A,B [--model ID] [--out result.json] [-- text]');
-    const model=checkModel(op,values.get('--model')??defaultClassification);
     const labelText=values.get('--labels')??await op.input('Comma-separated labels (at least two)');
     if(labelText===undefined)return;
     if(labelText.length>2000)throw invalidInput('Use 2–20 distinct, short labels without credentials.');
-    const labels=labelText.split(',').map(label=>label.trim());
-    const eligible=new Set(labels);
-    if(labels.length<2||labels.length>20||eligible.size!==labels.length||labels.some(label=>!label||label.length>80||
-      /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(label)||containsSecret(op,label)))throw invalidInput('Use 2–20 distinct, short labels without credentials.');
-    const name=values.get('--out');
-    const input=await explicitText(op,text);
-    if(!input)return;
-    await output(op,name,/\.json$/i);
-    if(!op.current()||!await op.confirm('Classify this text?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text and ${labels.length} labels via the configured gateway to Jina for ${op.safe(model)} (1 request; charges may apply). No session content or tools are included.`))return;
-    const response=asRecord(await post(op,'classify',{model,input:[input],labels}));
-    if(!op.current())return;
-    const result=Array.isArray(response?.data)&&response.data.length===1?asRecord(response.data[0]):undefined;
-    if(!result||response?.error)throw invalidResponse('The gateway returned an invalid classification result.');
-    const predictions=new Map<string,number|undefined>();
-    function collect(label:unknown,confidence:unknown):void {
-      if(typeof label!=='string'||!eligible.has(label))return;
-      const n=score(confidence);
-      if(n!==undefined||!predictions.has(label))predictions.set(label,n);
-    }
-    collect(result.prediction??result.label,result.score);
-    if(Array.isArray(result.predictions))for(const item of result.predictions){
-      const prediction=asRecord(item);
-      collect(prediction?.label,prediction?.score);
-    }
-    if(!predictions.size)throw invalidResponse('The gateway did not return a prediction for any supplied label.');
-    const ranked=[...predictions].sort((a,b)=>(b[1]??-1)-(a[1]??-1));
-    await show(op,{title:'omniroute classification',headers:['Label','Score'],rows:ranked.map(([label,n])=>({cells:[op.safe(label),String(n??'—')]}))},
-    name,name===undefined?undefined:JSON.stringify(ranked.map(([label,n])=>({label,score:n??null})),null,2)+'\n');
+    const input=await promptText(op,text);
+    if(input!==undefined)await runClassification(op,{text:input,labels:labelText.split(','),model:values.get('--model'),output:values.get('--out')});
   },
 };
+
+async function runClassification(op:Operation,{text:input,labels:provided,model:id=defaultClassification,output:name}:TextInput & {labels:readonly string[]}):Promise<void>{
+  requireOnline(op);
+  const model=checkModel(op,id);
+  validateText(op,input);
+  if(provided.length<2||provided.length>20)throw invalidInput('Use 2–20 distinct, short labels without credentials.');
+  const labels=provided.map(label=>label.trim());
+  const eligible=new Set(labels);
+  if(eligible.size!==labels.length||labels.some(label=>!label||label.length>80||
+    /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(label)||containsSecret(op,label)))throw invalidInput('Use 2–20 distinct, short labels without credentials.');
+  await output(op,name,/\.json$/i);
+  const labelBytes=labels.reduce((total,label)=>total+Buffer.byteLength(label),0);
+  if(!op.current()||!await op.confirm('Classify this text?',
+    `Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text and ${labels.length} supplied labels (${labelBytes} bytes) via the gateway (${gatewayHost(op)}) to Jina for ${op.safe(model,300)} (1 request; charges may apply). `+
+    `No session content or tools are included.${publication(op,name,'the classification summary')}`)||!op.current())return;
+  const response=asRecord(await post(op,'classify',{model,input:[input],labels}));
+  if(!op.current())return;
+  const result=Array.isArray(response?.data)&&response.data.length===1?asRecord(response.data[0]):undefined;
+  if(!result||response?.error)throw invalidResponse('The gateway returned an invalid classification result.');
+  const predictions=new Map<string,number|undefined>();
+  function collect(label:unknown,confidence:unknown):void {
+    if(typeof label!=='string'||!eligible.has(label))return;
+    const n=score(confidence);
+    if(n!==undefined||!predictions.has(label))predictions.set(label,n);
+  }
+  collect(result.prediction??result.label,result.score);
+  if(Array.isArray(result.predictions))for(const item of result.predictions){
+    const prediction=asRecord(item);
+    collect(prediction?.label,prediction?.score);
+  }
+  if(!predictions.size)throw invalidResponse('The gateway did not return a prediction for any supplied label.');
+  const ranked=[...predictions].sort((a,b)=>(b[1]??-1)-(a[1]??-1));
+  await show(op,{title:'omniroute classification',headers:['Label','Score'],rows:ranked.map(([label,n])=>({cells:[op.safe(label),String(n??'—')]}))},
+  name,name===undefined?undefined:JSON.stringify(ranked.map(([label,n])=>({label,score:n??null})),null,2)+'\n');
+}
 
 export const onlineCommands:OperationCommand[]=[
   tokens,
@@ -306,4 +358,49 @@ export const onlineCommands:OperationCommand[]=[
   {name:'omniroute-map',description:'Map a public site without visiting returned links',run:(op,args)=>webPage(op,args,true)},
   moderation,
   classification,
+];
+
+const textFields={
+  text:{type:'string',description:'Non-empty explicit text. Do not include credentials or session content.',max:textBytes},
+  model:{type:'string',description:'Optional exact model ID.',optional:true,max:300},
+  output:{type:'string',description:'Optional new .json filename for the validated summary.',optional:true,max:220},
+} satisfies Record<string,NativeField>;
+const webFields={
+  url:{type:'string',description:'Public HTTP(S) domain URL without credentials.',max:2000},
+} satisfies Record<string,NativeField>;
+
+function optionalString(value:unknown):string|undefined {
+  if(value===undefined||typeof value==='string')return value;
+  throw invalidInput('Use strings for model and output options.');
+}
+
+function toolText({text,model,output}:Record<string,unknown>):TextInput {
+  if(typeof text!=='string')throw invalidInput('Provide explicit text.');
+  return {text,model:optionalString(model),output:optionalString(output)};
+}
+
+export const onlineActions:NativeAction[]=[
+  {name:'omniroute_fetch',label:'Fetch public page',description:'Fetch a public page with the gateway. Returns a byte count, not the page; optionally saves untrusted text.',
+    access:'paid',fields:{...webFields,output:{type:'string',description:'Optional new .md or .txt filename for untrusted page text.',optional:true,max:220}},
+    async run(op,{url,output}){
+      if(typeof url!=='string')throw invalidInput('Provide an explicit public HTTP(S) URL.');
+      await runWebPage(op,{url,output:optionalString(output)},false);
+    }},
+  {name:'omniroute_map',label:'Map public site',description:'Ask the gateway for public site links. Returns a link count; optionally saves the untrusted links without visiting them.',
+    access:'paid',fields:{...webFields,
+      limit:{type:'integer',description:'Maximum number of links to request (default: 100).',optional:true,min:1,max:maxMapLinks},
+      output:{type:'string',description:'Optional new .txt filename for the untrusted links.',optional:true,max:220}},
+    async run(op,{url,limit,output}){
+      if(typeof url!=='string'||limit!==undefined&&typeof limit!=='number')throw invalidInput('Provide an explicit public URL and an optional integer link limit.');
+      await runWebPage(op,{url,limit,output:optionalString(output)},true);
+    }},
+  {name:'omniroute_moderate',label:'Moderate explicit text',description:'Send explicit text for moderation and return validated category flags and scores, without returning the input.',
+    access:'paid',fields:textFields,async run(op,args){await runModeration(op,toolText(args));}},
+  {name:'omniroute_classify',label:'Classify explicit text',description:'Send explicit text and candidate labels to classify it. Returns scores for supplied labels only.',
+    access:'paid',fields:{...textFields,labels:{type:'strings',description:'2–20 distinct candidate labels, each at most 80 characters.',max:20}},
+    async run(op,args){
+      const {labels}=args;
+      if(!Array.isArray(labels)||!labels.every((label:unknown)=>typeof label==='string'))throw invalidInput('Provide explicit classification labels as strings.');
+      await runClassification(op,{...toolText(args),labels});
+    }},
 ];
