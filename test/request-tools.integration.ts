@@ -102,6 +102,56 @@ test('local inspector scopes history, distinguishes evidence, and never serializ
   });
 });
 
+test('the inspector distinguishes in-stream errors from HTTP errors in retained history, details and compact rows',async()=>{
+  const active=new RequestHistory().bind('stream-fixture','main');
+  const outcomes=[
+    ['stream-unknown',undefined,'{"error":"private-error"}','Error · in-stream'],
+    ['stream-201',201,'{"error":{"code":"private-service-code"}}','Error · in-stream (HTTP 201)'],
+    ['stream-200',200,'{"error":{"code":"bad_request","message":"private-error","status":400,"retry_after":5}}','Error · in-stream (HTTP 200) · bad_request'],
+  ] as const;
+  active.record(observed('ordinary-success'));
+  active.record(observed('ordinary-http-error',true));
+  for(const [model,status,frame] of outcomes){
+    const o=createRequestObserver(model,'unknown',0);
+    o.payload({});
+    if(status!==undefined)o.response({status,headers:{'content-type':'text/event-stream'}});
+    o.sse(frame);
+    active.record(o.finish({stopReason:'error',errorStatus:400,errorMessage:'private-host-error'},10));
+  }
+  const failed=active.select('failed')!;
+  expect(failed.map(row=>row.requestedModel)).toEqual(['stream-200','stream-201','stream-unknown','ordinary-http-error']);
+  expect(failed[0]).toMatchObject({status:200,inStreamFailure:true,streamErrorCode:'bad_request',failedAttempts:1});
+  expect(failed[1]).not.toHaveProperty('streamErrorCode');
+  expect(failed[2].status).toBeUndefined();
+  expect(failed[3]).not.toHaveProperty('inStreamFailure');
+  expect(JSON.stringify(failed)).not.toMatch(/private-|retry_after/);
+
+  await display(active,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);
+    term.press('left'); // Recent → Failed
+    const wide=screen();
+    expect(wide).not.toMatch(/ordinary-success|private-/);
+    expect(wide).toMatch(/ordinary-http-error[^\n]*Error · HTTP 503/);
+    expect(wide).toMatch(/stream-200[^\n]*Error · in-stream \(HTTP 200\) · bad_request/);
+    expect(wide).toMatch(/stream-201[^\n]*Error · in-stream \(HTTP 201\)\s+·\s+10 ms/);
+    expect(wide).toMatch(/stream-unknown[^\n]*Error · in-stream\s+·\s+10 ms/);
+    for(const [index,[, , ,label]] of [...outcomes].reverse().entries()){
+      if(index)term.press('down');
+      term.press('enter');
+      const outcome=screen().split('\n').find(line=>line.includes('Outcome'));
+      expect(outcome?.match(/Error · in-stream(?: \(HTTP \d+\)(?: · [a-z_]+)?)?/)?.[0]).toBe(label);
+      term.press('escape');
+    }
+    size.set({columns:68,rows:18});term.resize(68,18);
+    const narrow=screen();
+    expect(narrow).toMatch(/stream-200[^\n]*Error · in-stream/);
+    const httpRow=narrow.split('\n').find(line=>line.includes('ordinary-http-error'));
+    expect(httpRow).toContain('Error');
+    expect(httpRow).not.toContain('in-stream');
+    expect(narrow).not.toMatch(/HTTP 200|bad_request|private-/);
+  });
+});
+
 test('the inspector identifies header-only counters as hints without presenting a price as final',async()=>{
   const active=new RequestHistory().bind('fixture','main');
   const observer=createRequestObserver('example/chat','unknown',0);

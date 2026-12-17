@@ -599,6 +599,119 @@ test('failed-attempt evidence is not counted again on discard, retry notificatio
   assert.equal(neverDispatched.finish({stopReason:'aborted'},10).failedAttempts,undefined);
 });
 
+test('late Chat, Messages and Responses errors retain only the first allowlisted stream code',()=>{
+  const nested={code:'rate_limit_exceeded',message:'PRIVATE',status:429,retry_after:45,reset_at:'PRIVATE-RESET'};
+  const cases:[string,unknown,string?][]=[
+    ['Chat',{error:nested}],
+    ['Messages',{type:'error',code:'bad_request',error:nested},'error'],
+    ['named Messages',{code:'rate_limit_exceeded',message:'PRIVATE'},'error'],
+    ['Messages outer code fallback',{type:'error',code:'rate_limit_exceeded',error:{message:'PRIVATE'}}],
+    ['Responses failure',{type:'response.failed',response:{error:nested,last_error:{code:'bad_request'}},error:{code:'internal_server_error'}}],
+    ['Responses completed/failed',{type:'response.completed',response:{status:'failed',error:{},last_error:nested},error:{code:'bad_request'}}],
+    ['Responses top-level fallback',{type:'response.failed',response:{},error:nested}],
+  ];
+  for(const [name,frame,event] of cases){
+    const o=createRequestObserver('m','unknown',0);
+    o.payload({});
+    o.response({status:200,headers:{'content-type':'text/event-stream'}});
+    o.sse(JSON.stringify({choices:[{delta:{content:'PRIVATE-CONTENT'}}]}));
+    o.sse('{"error":{"code":"PRIVATE-CODE"}}');
+    o.sse(JSON.stringify(frame),event);
+    o.sse('{"error":{"code":"service_unavailable"}}');
+    const record=o.finish({stopReason:'error',errorStatus:429,errorMessage:'PRIVATE-HOST-ERROR'},10);
+    assert.equal(record.outcome,'error',name);
+    assert.equal(record.status,200,name);
+    assert.equal(record.inStreamFailure,true,name);
+    assert.equal(record.streamErrorCode,'rate_limit_exceeded',name);
+    assert.equal(record.failedAttempts,1,name);
+    assert.equal(record.retries,undefined,name);
+    assert.doesNotMatch(JSON.stringify(record),/PRIVATE|retry_after|reset_at/,name);
+  }
+});
+
+test('an event can prove an in-stream failure without a public error code',()=>{
+  for(const frame of [
+    {error:{code:'429'}},{error:{code:429}},{error:{code:'private_code'}},{error:{code:'BAD_REQUEST'}},
+    {error:{type:'bad_request',message:'bad_request'}},{error:'bad_request'},
+    {type:'error',code:'bad_request',error:{code:429}},
+    {type:'response.failed',response:{error:{message:'PRIVATE'},last_error:{code:'bad_request'}}},
+    {type:'response.failed',response:{}},{type:'response.completed',response:{status:'failed'}},
+  ]){
+    const o=createRequestObserver('m','unknown',0);
+    o.response({status:201,headers:{}});
+    o.sse(JSON.stringify(frame));
+    const record=o.finish({stopReason:'error'},10);
+    assert.equal(record.status,201);
+    assert.equal(record.inStreamFailure,true,JSON.stringify(frame));
+    assert.equal(Object.hasOwn(record,'streamErrorCode'),false,JSON.stringify(frame));
+    assert.equal(record.failedAttempts,1);
+  }
+});
+
+test('ordinary or malformed frames and transport errors do not look like in-stream failures',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({});
+  o.response({status:200,headers:{'content-type':'text/event-stream'}});
+  for(const data of ['[DONE]',': comment','{"error":','{"error":null}','{"error":{}}','{"error":""}',
+    '{"error":429}','{"choices":[{"delta":{"content":"bad_request"}}]}',
+    '{"type":"response.completed","response":{"status":"completed"}}',
+    '{"type":"response.output_text.delta","response":{"error":{"code":"bad_request"}}}'])o.sse(data);
+  o.failedTransport();
+  const record=o.finish({stopReason:'error',errorMessage:'bad_request'},10);
+  assert.equal(record.status,200);
+  assert.equal(record.failedAttempts,1);
+  assert.equal(Object.hasOwn(record,'inStreamFailure'),false);
+  assert.equal(Object.hasOwn(record,'streamErrorCode'),false);
+});
+
+test('stream failure is final-attempt evidence and is shown only for an SDK error after a successful HTTP response',()=>{
+  const frame='{"error":{"code":"bad_request","status":400}}';
+  for(const stopReason of ['stop','aborted'] as const){
+    const o=createRequestObserver('m','unknown',0);
+    o.payload({});o.response({status:200,headers:{}});o.sse(frame);
+    const record=o.finish({stopReason},10);
+    assert.equal(record.outcome,stopReason);
+    assert.equal(record.failedAttempts,stopReason==='aborted'?1:undefined);
+    assert.equal(Object.hasOwn(record,'inStreamFailure'),false);
+    assert.equal(Object.hasOwn(record,'streamErrorCode'),false);
+  }
+  for(const reset of ['discarded','payload','response'] as const){
+    const o=createRequestObserver('m','unknown',0);
+    o.payload({});o.response({status:200,headers:{}});o.sse(frame);
+    if(reset==='discarded')o.discarded({usage:{totalTokens:5}},'provider-error');
+    else if(reset==='payload')o.payload({});
+    else o.response({status:202,headers:{}});
+    const record=o.finish({stopReason:'error'},10);
+    assert.equal(Object.hasOwn(record,'inStreamFailure'),false,reset);
+    assert.equal(Object.hasOwn(record,'streamErrorCode'),false,reset);
+    if(reset==='discarded'){
+      assert.equal(record.discardedAttempts?.tokens,5);
+      assert.equal(record.failedAttempts,1);
+      o.payload({});o.response({status:200,headers:{}});
+      const success=o.finish({stopReason:'stop'},11);
+      assert.equal(success.outcome,'stop');
+      assert.equal(success.failedAttempts,1);
+      assert.equal(success.inStreamFailure,undefined);
+      assert.equal(success.streamErrorCode,undefined);
+    }
+  }
+  for(const [status,sawErrorFrame,inspect,wantStatus,wantStream] of [
+    [undefined,true,true,undefined,true],
+    [undefined,false,true,400,undefined],
+    [503,true,true,503,undefined],
+    [200,true,false,400,undefined],
+  ] as const){
+    const o=createRequestObserver('m','unknown',0,[],inspect);
+    if(status!==undefined)o.response({status,headers:{}});
+    if(sawErrorFrame)o.sse(frame);
+    const record=o.finish({stopReason:'error',errorStatus:400},10);
+    assert.equal(record.status,wantStatus);
+    assert.equal(record.inStreamFailure,wantStream);
+    assert.equal(record.streamErrorCode,wantStream?'bad_request':undefined);
+    if(wantStream)assert.equal(record.failedAttempts,1);
+  }
+});
+
 test('final gateway routing and compression evidence contains only bounded aggregates and public routes',()=>{
   const o=createRequestObserver('combo/fixture','estimated',0,['private-model'],true,128000);
   o.payload({temperature:0,reasoning:{summary:'concise'}});
