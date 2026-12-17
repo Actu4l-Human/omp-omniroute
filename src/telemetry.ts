@@ -68,6 +68,8 @@ export interface RequestRecord extends GatewayHints {
   /** The final failed attempt included an error frame, not an HTTP error response. */
   inStreamFailure?:true;
   streamErrorCode?:StreamErrorCode;
+  /** Exact gateway model rejection, distinguished from a generic HTTP 400 or 406. */
+  gatewayErrorCode?:'model_not_supported';
   /** Provider waits, including unbilled HTTP retries. Delay is scheduled, not measured. */
   retries?:{count:number;reasons:Record<string,number>;delayMs:number};
   /** Observed failed or interrupted attempts; excludes successful empty completions and does not count retry notices as attempts. */
@@ -112,10 +114,18 @@ function readStreamFailure(frame:Record<string,unknown>,type:string):{code?:Stre
   const response=type==='response.failed'||type==='response.completed'?obj(frame.response):undefined;
   const responseFailed=type==='response.failed'||response?.status==='failed';
   if(!responseFailed&&type!=='error'&&!top&&!(typeof frame.error==='string'&&frame.error.length))return;
-  const error=responseFailed?nonemptyError(response?.error)??nonemptyError(response?.last_error)??top:top;
-  let code=error?.code;
-  if(type==='error'&&code===undefined)code=frame.code;
-  return literal(code,STREAM_ERROR_CODES)?{code}:{};
+  const error=responseFailed?nonemptyError(response?.error)??nonemptyError(response?.last_error)??top:top??(type==='error'?frame:undefined);
+  const code=error?.code===undefined&&type==='error'?frame.code:error?.code;
+  if(!literal(code,STREAM_ERROR_CODES))return {};
+  if(error?.code==='model_not_supported'){
+    const {status,status_code:statusCode}=error;
+    const outerStatus=frame.type==='error'&&error!==frame?frame.status_code:undefined;
+    if((status??statusCode??outerStatus)===400&&
+      (status===undefined||status===400)&&(statusCode===undefined||statusCode===400)&&(outerStatus===undefined||outerStatus===400)){
+      return {code,modelUnavailable:true};
+    }
+  }
+  return {code};
 }
 function headerInteger(value:unknown,min=0,max=Number.MAX_SAFE_INTEGER):number|undefined {
   if(typeof value==='string'&&/^\d{1,16}$/.test(value)){
@@ -295,10 +305,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   let cacheEligibility:'eligible'|'ineligible'|'bypass'|undefined;
   let requestedCompression:RequestRecord['requestedCompression'];
   let retries:RequestRecord['retries'];
-  let emptyRetry=false,streamFailure=false;
+  let emptyRetry=false,streamFailure=false,modelUnavailable=false;
   let streamErrorCode:StreamErrorCode|undefined;
   const resetAttempt=()=>{
-    info={};served=reasoningTokens=streamErrorCode=undefined;emptyRetry=streamFailure=false;
+    info={};served=reasoningTokens=streamErrorCode=undefined;emptyRetry=streamFailure=modelUnavailable=false;
   };
   const retireFailure=()=>{
     if(failed||streamFailure)priorFailures++;
@@ -412,8 +422,13 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     failedResponse(status:number) {
       if(!inspect||!httpStatus(status))return;
       info.status=status;
+      modelUnavailable=false;
       if(status>=300)failed=true;
     },
+    noteModelUnavailable():void {
+      if(inspect&&info.status===400)modelUnavailable=true;
+    },
+    get modelUnavailable():boolean{return modelUnavailable;},
     failedTransport() {
       if(inspect)failed=true;
     },
@@ -453,7 +468,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
         const failure=readStreamFailure(frame,type);
-        if(failure){streamFailure=true;streamErrorCode??=failure.code;}
+        if(failure){
+          streamFailure=true;streamErrorCode??=failure.code;
+          if(failure.modelUnavailable&&(info.status===undefined||info.status>=200&&info.status<300))modelUnavailable=true;
+        }
         if((type==='response.reasoning_summary_text.delta'&&typeof frame.delta==='string'&&frame.delta.length)||
           (type==='response.reasoning_summary_text.done'&&typeof frame.text==='string'&&frame.text.length)||
           (type==='response.reasoning_summary_part.done'&&obj(frame.part).type==='summary_text'&&typeof obj(frame.part).text==='string'&&obj(frame.part).text)){
@@ -521,6 +539,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const ttl=obj(usage.cttl),short=(nonnegative(ttl.ephemeral5m)??0)>0,long=(nonnegative(ttl.ephemeral1h)??0)>0;
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
         ...(inStreamFailure?{inStreamFailure:true,...(streamErrorCode?{streamErrorCode}:{})}:{}),
+        ...(modelUnavailable&&m.stopReason==='error'?{gatewayErrorCode:'model_not_supported'}:{}),
         ...(!streamFailure&&info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
         ...(requestedCompression!==undefined?{requestedCompression}:{}),
         ...(ttftMs!==undefined?{ttftMs}:{}),

@@ -99,7 +99,7 @@ export interface RequestInspection {
 // metadata; even allowlisted rate-limit headers belong to the session's /last.
 function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry {
   const {requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,gatewayVersion,
-    status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,tokens,cost,estimatedUsd,reportedUsd,
+    status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,gatewayErrorCode,tokens,cost,estimatedUsd,reportedUsd,
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
@@ -110,6 +110,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     ...(fallbackAttempts!==undefined?{fallbackAttempts}:{}),
     ...(inStreamFailure?{inStreamFailure}:{}),
     ...(streamErrorCode?{streamErrorCode}:{}),
+    ...(gatewayErrorCode?{gatewayErrorCode}:{}),
     ...(droppedFields?{droppedFields}:{}),
     ...(record.gatewayTokenHeaders?{gatewayTokenHeaders:record.gatewayTokenHeaders}:{}),
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,

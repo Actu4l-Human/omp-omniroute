@@ -4,6 +4,7 @@ import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
+import {MODEL_UNAVAILABLE_MESSAGE,readChatModelRejection} from './gateway.ts';
 import {buildRequestHeaders,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
 export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;compression?:CompressionRequest;}
@@ -27,7 +28,7 @@ type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
 const STEP_SUMMARY_SUFFIX='-step-summary';
 type ChatFetchObserver={
   dispatch(input:Parameters<FetchImpl>[0],init?:RequestInit):void;
-  response(response:Response,input:Parameters<FetchImpl>[0],init?:RequestInit):void;
+  response(response:Response,input:Parameters<FetchImpl>[0],init?:RequestInit):void|Promise<void>;
 };
 /** Refuse to follow redirects on chat requests: the API key must only reach the configured gateway origin. */
 export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe?:ChatFetchObserver):FetchImpl {
@@ -45,7 +46,10 @@ export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe
       void response.body?.cancel().catch(()=>{});
       throw new Error('omniroute chat request was redirected; refusing to follow redirects');
     }
-    if(post)observe?.response(response,input,init);
+    if(post){
+      const observation=observe?.response(response,input,init);
+      if(observation)await observation;
+    }
     return response;
   };
   if(base.preconnect)guarded.preconnect=base.preconnect;
@@ -137,7 +141,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const account=settings.inspectRequests?deps.accounting?.(model,options,
       model.promptCache?resolveCacheRetention(options.cacheRetention,'short'):undefined):undefined;
     let authority:string|undefined,mixedAuthority=false;
-    const origin=URL.parse(model.baseUrl)?.origin;
+    const base=URL.parse(model.baseUrl),origin=base?.origin;
     function noteAuth(headers:Headers):void {
       const bearer=headers.get('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1];
       const apiKey=headers.get('x-api-key');
@@ -166,10 +170,20 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         }
       },
       response(response,input,init){
-        const requestUrl=input instanceof Request?input.url:input;
-        if(!origin||URL.parse(requestUrl)?.origin!==origin||response.redirected||(response.url&&URL.parse(response.url)?.origin!==origin))return;
+        const requestUrl=URL.parse(input instanceof Request?input.url:input);
+        const responseUrl=response.url?URL.parse(response.url):undefined;
+        if(!base||requestUrl?.origin!==base.origin||response.redirected||(response.url&&responseUrl?.origin!==base.origin))return;
         if(!response.ok){
           observer?.failedRouting(response.headers);
+          if(settings.inspectRequests&&observer&&response.status===400&&(!responseUrl||responseUrl.pathname===requestUrl.pathname)){
+            const root=base.pathname.replace(/\/+$/,'');
+            const path=requestUrl.pathname;
+            if(path===`${root}/chat/completions`||path===`${root}/responses`||path===`${root}/messages`){
+              return readChatModelRejection(response,init?.signal??(input instanceof Request?input.signal:undefined)).then(code=>{
+                if(code==='model_not_supported')observer.noteModelUnavailable();
+              });
+            }
+          }
           return;
         }
         const rawModel=response.headers.get('x-omniroute-model'),rawProvider=response.headers.get('x-omniroute-provider');
@@ -193,6 +207,11 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         deps.onRequest?.(record,sessionId,parentSessionId);
       }catch{/* Observability must not break inference. */}
     };
+    function describeFailure(message:AssistantMessage):AssistantMessage {
+      return message.stopReason==='error'&&observer?.modelUnavailable?{...message,
+        errorMessage:MODEL_UNAVAILABLE_MESSAGE,errorClassificationMessage:MODEL_UNAVAILABLE_MESSAGE,errorId:400,
+      }:message;
+    }
     function attribute(message:AssistantMessage):AssistantMessage {
       if(message.stopReason==='error'||message.stopReason==='aborted'||options.signal?.aborted)return message;
       const served=message.upstreamModel===undefined&&message.model===model.id&&upstreamModel!==message.model?upstreamModel:undefined;
@@ -229,13 +248,13 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
           if(event.type==='done'){
             const message=attribute(event.message);
             finish(message);output.push(message===event.message?event:{...event,message});
-          }else{
-            if(event.type==='error')finish(event.error);
-            output.push(event);
-          }
+          }else if(event.type==='error'){
+            const error=describeFailure(event.error);
+            finish(error);output.push(error===event.error?event:{...event,error});
+          }else output.push(event);
         }
         if(!output.done) {
-          const result=attribute(await inner.result());
+          const result=describeFailure(attribute(await inner.result()));
           finish(result);output.end(result);
         }
       }catch(error){finish({stopReason:options?.signal?.aborted?'aborted':'error'});output.fail(error);}

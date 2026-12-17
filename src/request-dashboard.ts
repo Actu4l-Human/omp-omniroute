@@ -1,6 +1,7 @@
 import {signal,type JSXNode} from '@oh-my-pi/pi-tui';
 import {cacheLifetime} from './context-metrics.ts';
 import {button,node,tabs,text} from './dashboard-ui.ts';
+import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import {summarizeRequests,type RequestInspection} from './history.ts';
 import {measurement,reportedTier,tierLabel,usd} from './request-tools.ts';
 import {routeLabel,type RequestRecord} from './telemetry.ts';
@@ -36,6 +37,7 @@ function requestDetails(row:RequestRecord):Details {
   }else add('Actual model','Not reported');
   add('Upstream provider',routeLabel(row.upstreamProvider)??'Not reported');
   add('Outcome',outcome(row));
+  if(row.gatewayErrorCode==='model_not_supported')add('Failure',MODEL_UNAVAILABLE_MESSAGE);
   add('Completed (UTC)',time(row.finishedAt));
   add('Elapsed',duration(row.elapsedMs));
   add('TTFT',row.ttftMs===undefined?'Not observed':duration(row.ttftMs));

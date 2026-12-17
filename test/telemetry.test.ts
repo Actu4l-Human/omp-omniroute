@@ -712,6 +712,73 @@ test('stream failure is final-attempt evidence and is shown only for an SDK erro
   }
 });
 
+test('model rejection requires an exact stream code and unambiguous numeric 400 on the same failure',()=>{
+  const code='model_not_supported';
+  const cases:[string,unknown,boolean,string?][]=[
+    ['Chat',{error:{code,status:400}},true],
+    ['Responses failure',{type:'response.failed',response:{error:{code,status_code:400}}},true],
+    ['Responses fallback',{type:'response.completed',response:{status:'failed',last_error:{code,status:400}}},true],
+    ['flat Responses error',{type:'error',code,status_code:400},true],
+    ['outer Responses status',{type:'error',error:{code},status_code:400},true],
+    ['406',{error:{code,status:406}},false],
+    ['string status',{error:{code,status:'400'}},false],
+    ['missing status',{error:{code}},false],
+    ['conflicting nested statuses',{error:{code,status:400,status_code:406}},false],
+    ['conflicting outer status',{type:'error',error:{code,status:406},status_code:400},false],
+    ['conflicting nested status',{type:'error',error:{code,status:400},status_code:406},false],
+    ['event name alone does not establish the outer JSON form',{error:{code},status_code:400},false,'error'],
+    ['code and status split across errors',{type:'response.failed',response:{error:{code},last_error:{status:400}}},false],
+    ['outer code is not proof for a nested error',{type:'error',code,error:{status:400}},false],
+  ];
+  for(const [name,frame,verified,event] of cases){
+    const o=createRequestObserver('m','unknown',0);
+    o.payload({});o.response({status:200,headers:{}});o.sse(JSON.stringify(frame),event);
+    const result=o.finish({stopReason:'error',errorStatus:400,errorMessage:'PRIVATE'},10);
+    assert.equal(result.status,200,name);
+    assert.equal(result.streamErrorCode,code,name);
+    assert.equal(result.inStreamFailure,true,name);
+    assert.equal(result.gatewayErrorCode,verified?code:undefined,name);
+    assert.doesNotMatch(JSON.stringify(result),/PRIVATE/,name);
+  }
+});
+
+test('model rejection proof belongs to the final failed attempt, not a host status or earlier response',()=>{
+  const frame='{"error":{"code":"model_not_supported","status":400}}';
+  for(const via of ['http','sse'] as const){
+    const proved=(inspect=true)=>{
+      const o=createRequestObserver('m','unknown',0,[],inspect);
+      o.payload({});
+      if(via==='http'){o.failedResponse(400);o.noteModelUnavailable();}
+      else{o.response({status:200,headers:{}});o.sse(frame);}
+      return o;
+    };
+    const o=proved();
+    assert.equal(o.finish({stopReason:'error'},10).gatewayErrorCode,'model_not_supported',via);
+    for(const stopReason of ['stop','aborted'])assert.equal(o.finish({stopReason},10).gatewayErrorCode,undefined,`${via} ${stopReason}`);
+    for(const reset of ['payload','response','discarded']){
+      const o=proved();
+      if(reset==='payload')o.payload({});
+      else if(reset==='response')o.response({status:200,headers:{}});
+      else o.discarded({},'provider-error');
+      assert.equal(o.finish({stopReason:'error',errorStatus:400},10).gatewayErrorCode,undefined,`${via} ${reset}`);
+    }
+    assert.equal(proved(false).finish({stopReason:'error',errorStatus:400},10).gatewayErrorCode,undefined,via);
+  }
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({});o.failedResponse(400);
+  assert.equal(o.finish({stopReason:'error',errorStatus:400},10).gatewayErrorCode,undefined,'HTTP 400 alone is not proof');
+  o.noteModelUnavailable();o.failedResponse(406);
+  assert.equal(o.finish({stopReason:'error',errorStatus:406},10).gatewayErrorCode,undefined,'HTTP proof cannot survive a conflicting status');
+  o.noteModelUnavailable();
+  assert.equal(o.finish({stopReason:'error',errorStatus:406},10).gatewayErrorCode,undefined,'HTTP 406 cannot establish the rejection');
+  o.failedResponse(503);o.sse(frame);
+  assert.equal(o.finish({stopReason:'error'},10).gatewayErrorCode,undefined,'HTTP status conflicts with SSE evidence');
+  o.payload({});o.response({status:200,headers:{}});
+  o.sse('{"error":{"code":"model_not_supported","status":406}}');
+  o.sse('{"error":{"code":"bad_request","status":400}}');
+  assert.equal(o.finish({stopReason:'error'},10).gatewayErrorCode,undefined,'evidence from separate frames cannot combine');
+});
+
 test('final gateway routing and compression evidence contains only bounded aggregates and public routes',()=>{
   const o=createRequestObserver('combo/fixture','estimated',0,['private-model'],true,128000);
   o.payload({temperature:0,reasoning:{summary:'concise'}});
