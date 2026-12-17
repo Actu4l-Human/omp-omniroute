@@ -12,7 +12,7 @@ import { DEFAULT_CACHE_TTL_MS } from '@oh-my-pi/pi-catalog/model-manager';
 import { RpcClient } from '@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client';
 import { VERSION as sdkVersion } from '@oh-my-pi/pi-utils';
 import { createStdioSpecialtyFixture } from './cli-stdio-specialties.ts';
-import { smokeCliPath, testEnvironment } from './run-bun.ts';
+import { cliSmokeSuccess, smokeCliPath, testEnvironment } from './run-bun.ts';
 
 // The SDK launcher also prints omp/<version>. Check the resolved file before even running --version.
 async function standaloneCli(path:string){
@@ -50,12 +50,11 @@ async function standaloneCli(path:string){
 const repo=fileURLToPath(new URL('../',import.meta.url));
 const externalCli=smokeCliPath();
 const cliCommand=externalCli===undefined?[process.execPath,'--no-env-file',join(repo,'node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js')]:[await standaloneCli(externalCli)];
-const root=await mkdtemp(join(tmpdir(),'omp-omniroute-smoke-'));
 const calls:string[]=[];const chatRequests:{headers:Headers;model:unknown}[]=[];
 let failModels=false;let failedDiscoveries=0;
 const codexId='cx/gpt-6.1-sol';
 const codexRequests:{model:unknown;tier:unknown;tag:string|null}[]=[];
-const fixturePath=join(root,'tool-fixture.txt');const marker='OMNIROUTE_TOOL_FIXTURE_7b42';
+const marker='OMNIROUTE_TOOL_FIXTURE_7b42';
 const searchQuery='loopback catalog fixture';const searchMarker='OMNIROUTE_SEARCH_FIXTURE_9a37';
 const inlineImage='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 let toolScenario:{name:'read'|'web_search'|'omniroute_models';requests:number;followUp:boolean;failure?:unknown}|undefined;
@@ -97,7 +96,7 @@ function satisfiesHost(version:string,host:string){
 }
 let gatewayPrefix='/v1';let nativeFailure:unknown;let fastRequested=false;
 const stdioSpecialties=createStdioSpecialtyFixture();
-const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)=>{
+async function gatewayResponse(request:Request){
   // A configured gateway prefix precedes /v1 on the wire; strip it so each route asserts the full path once.
   const pathname=new URL(request.url).pathname;calls.push(pathname);
   const specialty=stdioSpecialties.handle(request,pathname);
@@ -273,11 +272,11 @@ const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:async(request:Request)
       ],'end_turn',9,messagesCost),sse);
     }catch(error){nativeFailure=error;return new Response('Invalid native scenario request',{status:400});}
   }
-}});
+}
 // Observe HTTP and HTTPS CONNECT attempts even if discovery swallows the error.
 let blockedConnections=0;
 const blockedHosts=new Set<string>();
-const denyProxy=Bun.listen({hostname:'127.0.0.1',port:0,socket:{
+const denyProxySocket={
   open(){blockedConnections++;},
   data(socket:{end(response:string):void},data:Uint8Array){
     // Keep only an unambiguous proxy target host, never userinfo, paths, queries or headers.
@@ -286,12 +285,11 @@ const denyProxy=Bun.listen({hostname:'127.0.0.1',port:0,socket:{
     if(host)blockedHosts.add(host);
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   },
-}});
-const proxy=`http://127.0.0.1:${denyProxy.port}`;
-const proxyEnv={HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,NO_PROXY:`127.0.0.1:${server.port}`};
+};
+let gatewayUrl:string,proxyEnv:Record<string,string>;
 const assertIsolated=()=>assert.equal(blockedConnections,0,'Unexpected HTTP(S) egress from the OMP smoke child'+
   (blockedHosts.size?`: ${[...blockedHosts].join(', ')}`:''));
-const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`http://127.0.0.1:${server.port}/v1`):Record<string,string>=>({...cliEnv,
+const cliEnvironment=(reported:boolean,extra:Record<string,string>={},baseUrl=`${gatewayUrl}/v1`):Record<string,string>=>({...cliEnv,
   OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_REPORTED_COST:String(reported),OMNIROUTE_INSPECT_REQUESTS:String(reported),...extra,...proxyEnv,
 });
 function run(args:string[],reported:boolean,extraEnv:Record<string,string>={},baseUrl?:string,input?:Record<string,unknown>):Promise<string> {
@@ -426,7 +424,7 @@ async function checkWarmChat(env:Record<string,string>,version:string,api:'opena
   assert.deepEqual(readWarmCache(path,version),snapshot,`Sessionless dispatch must not rewrite the ${api} cache or refresh its timestamp`);
 }
 let cliEnv:Record<string,string>;
-try {
+async function exerciseCli(){
   cliEnv=await testEnvironment(root);
   const version=(await run(['--version'],false)).trim();
   assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
@@ -450,7 +448,7 @@ try {
   // Use OMP's local credential store only: no inherited or fixture launch key.
   const stdioEnv={...await testEnvironment(join(root,'stdio-specialties')),...proxyEnv,OMNIROUTE_JUDGMENTS:'true'};
   await cp(extensionDir,join(stdioEnv.PI_CODING_AGENT_DIR,'extensions','omniroute'),{recursive:true});
-  await stdioSpecialties.seed(stdioEnv.PI_CODING_AGENT_DIR,`http://127.0.0.1:${server.port}`);
+  await stdioSpecialties.seed(stdioEnv.PI_CODING_AGENT_DIR,gatewayUrl);
   stdioSpecialties.assertReplies(await runChild(['auth-gateway','stdio'],stdioEnv,stdioSpecialties.frames),version);
   console.log('CLI stdio specialties: stored profile credentials served embedding, rerank, speech, transcription and both judgment formats; no broker snapshot route.');
 
@@ -532,7 +530,7 @@ try {
   }
   // A configured gateway prefix precedes /v1 on every native route; alias rows keep their exact IDs too.
   gatewayPrefix='/gateway/v1';
-  const prefixedBase=`http://127.0.0.1:${server.port}/gateway/v1`;
+  const prefixedBase=`${gatewayUrl}/gateway/v1`;
   for(const [model,route] of [[responsesAliasId,'/gateway/v1/responses'],[anthropicId,'/gateway/v1/messages']] as const) {
     nativeFailure=undefined;nativeRequests.length=0;fastRequested=model===responsesAliasId;
     const response=await run(nativeArgs(fastRequested?`${model}:fast`:model),true,{},prefixedBase);
@@ -625,7 +623,7 @@ try {
   const audioRoot=join(root,'audio');
   const audioEnv=await testEnvironment(audioRoot);
   await cp(extensionDir,join(audioRoot,'agent','extensions','omniroute'),{recursive:true});
-  const audioBase=`http://127.0.0.1:${server.port}/audio/v1`;
+  const audioBase=`${gatewayUrl}/audio/v1`;
   for(const phase of ['first','cached']){
     const before=calls.length;
     // `models omniroute` prefers an exact provider match and would hide the speech companion.
@@ -667,5 +665,25 @@ try {
   } finally {toolScenario=undefined;await optRpc.stop();}
   assertIsolated();
   await checkMenu(headlessArgs,cliEnvironment(false,optEnv),true);
-  console.log('CLI smoke test passed: automatic/explicit loading, chat, native Responses/Messages read-tool round trips, controls, reported cost, cached fallback, both judge providers, web search, video and image-edit commands.');
-} finally {denyProxy.stop(true);server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+}
+
+const launched=process.env.OMNIROUTE_SMOKE_LAUNCHED==='1';
+const root=await mkdtemp(join(tmpdir(),'omp-omniroute-smoke-'));
+const fixturePath=join(root,'tool-fixture.txt');
+try{
+  const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch:gatewayResponse});
+  try{
+    const denyProxy=Bun.listen({hostname:'127.0.0.1',port:0,socket:denyProxySocket});
+    try{
+      const proxy=`http://127.0.0.1:${denyProxy.port}`;
+      const address=`127.0.0.1:${server.port}`;
+      gatewayUrl=`http://${address}`;
+      proxyEnv={HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,NO_PROXY:address};
+      await exerciseCli();
+    }finally{await denyProxy.stop(true);}
+  }finally{await server.stop(true);}
+}finally{
+  // Under run-bun.ts, tmpdir() is inside its private root; Node cleans it after Bun releases its handles.
+  if(!launched)await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+}
+if(!launched)console.log(cliSmokeSuccess);

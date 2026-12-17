@@ -45,7 +45,7 @@ test('A linked Bun launcher runs a relative script, preserves path arguments and
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
 
-test('[R35] smoke aliases resolve a caller-relative tarball without rewriting arbitrary arguments',{timeout:40000},async()=>{
+test('[R35] smoke aliases preserve caller-relative archives and report completed cleanup',{timeout:40000},async()=>{
   const root=await mkdtemp(join(tmpdir(),'omp-bun-alias-'));
   try{
     const env=await testEnvironment(root);
@@ -65,19 +65,31 @@ test('[R35] smoke aliases resolve a caller-relative tarball without rewriting ar
     await writeFile(join(root,tarball),'caller archive');
     await writeFile(probe,`
       import assert from 'node:assert/strict';
-      import { isAbsolute } from 'node:path';
-      assert.ok(isAbsolute(process.argv[2]),process.argv[2]);
-      assert.equal(await Bun.file(process.argv[2]).text(),'caller archive');
-      assert.deepEqual(process.argv.slice(3),${JSON.stringify(args)});
+      import { mkdtemp } from 'node:fs/promises';
+      import { tmpdir } from 'node:os';
+      import { isAbsolute, join } from 'node:path';
+      if(process.argv[2]!==undefined){
+        assert.ok(isAbsolute(process.argv[2]),process.argv[2]);
+        assert.equal(await Bun.file(process.argv[2]).text(),'caller archive');
+        assert.deepEqual(process.argv.slice(3),${JSON.stringify(args)});
+      }
+      console.log('WORKSPACE='+JSON.stringify(await mkdtemp(join(tmpdir(),'smoke-probe-'))));
     `);
     // A different program with the same basename owns even its first argument.
     await writeFile(join(root,'cli-smoke.ts'),`
       import assert from 'node:assert/strict';
       assert.deepEqual(process.argv.slice(2),${JSON.stringify([tarball,...args])});
     `);
-    for(const script of ['./cli-smoke.ts',...aliases]){
-      const result=await launch(root,env,[script,tarball,...args],entry);
-      assert.equal(result.code,0,`${script}: ${result.stderr}`);
+    const ordinary=await launch(root,env,['./cli-smoke.ts',tarball,...args],entry);
+    assert.equal(ordinary.code,0,ordinary.stderr);
+    assert.doesNotMatch(ordinary.stdout,/^CLI smoke test passed:/m);
+    for(const argv of [...aliases.map(script=>[script,tarball,...args]),[aliases[0]]]){
+      const result=await launch(root,env,argv,entry);
+      assert.equal(result.code,0,result.stderr);
+      const workspace=/^WORKSPACE=(.+)$/m.exec(result.stdout);
+      assert.ok(workspace,result.stdout);
+      await assert.rejects(access(JSON.parse(workspace[1])),{code:'ENOENT'});
+      assert.match(result.stdout,/^CLI smoke test passed:/m);
     }
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
@@ -226,6 +238,7 @@ process.exit(42);
       await assert.rejects(access(marker),{code:'ENOENT'});
       assert.equal(result.code,1,result.stderr);
       assert.match(result.stderr,/standalone|native executable|SDK launcher/i);
+      assert.doesNotMatch(result.stdout,/^CLI smoke test passed:/m);
     }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
   });
 }
