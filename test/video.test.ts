@@ -8,7 +8,7 @@ import {homedir,tmpdir} from 'node:os';
 import {dirname,join,sep} from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {readConfig} from '../src/catalog.ts';
+import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
 import {registerVideo} from '../src/video.ts';
 import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
@@ -31,7 +31,8 @@ const transitions=[
 
 function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
   provider==='omniroute' && id==='video-session'?key:undefined,
-  options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number}={}) {
+  options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number;catalog?:()=>Catalog;
+    owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
@@ -53,8 +54,9 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
       auth:headers.get('authorization')});
     marks.push(headers.get('idempotency-key'));
     return serve();
-  },options.wireSessionId);
-  const run=(args:string,hasUI=true)=>commands.get('omniroute-video')!.handler(args,{...ctx,hasUI});
+  },options.wireSessionId,options.catalog,options.owns,options.ownsCatalog);
+  const command=commands.get('omniroute-video')!;
+  const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
     const result=await handlers.get(event.type)?.(event,ctx);
     return result?.cancel===true;
@@ -82,7 +84,8 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute-video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,requests,marks,notices,settings,cwd,transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
+  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,
+    transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
 
@@ -1114,6 +1117,178 @@ const recoveryCommand=(message:string,original=prompt)=>{
   assert.ok(handle,'a lost recoverable receipt should offer a local reference');
   return `recover ${handle} ${original}`;
 };
+
+const videoModel='runwayml/gen4.5';
+const videoCatalog=()=>mapCatalog({data:[
+  {id:videoModel,type:'video',supported_sizes:['1280x720','720x1280']},
+  {id:'vertex/veo-3.1-generate-001',type:'video'},
+  {id:'syntx/grok_video/grok_t2v',type:'video',media_capabilities:{supported_durations:[5,10],supported_resolutions:['480p','720p']}},
+  {id:'private/sk-do-not-show-credential',type:'video'},
+  {id:`private/${key}`,type:'video'},
+  {id:'chat/unrelated',type:'chat'},
+]},config);
+
+test('video completions fill verbs and flags without exposing unauthenticated catalog contents',t=>{
+  const h=harness(t,hit,undefined,{catalog:videoCatalog});
+  const values=(prefix:string)=>h.complete(prefix)?.map(item=>item.value)??[];
+  assert.deepEqual(values('mo'),['models']);
+  assert.deepEqual(values('generate r'),[]);
+  assert.deepEqual(values(`generate ${videoModel} clip.mp4 --du`),[`generate ${videoModel} clip.mp4 --duration`]);
+  assert.deepEqual(values(`generate ${videoModel} clip.mp4 --duration 8 --du`),[]);
+  assert.deepEqual(values(`generate ${videoModel} clip.mp4 a private prompt --du`),[]);
+  assert.deepEqual(values('queue fal-ai/clip --in'),['queue fal-ai/clip --input']);
+});
+
+test('browsing only shows owned video rows and cannot reuse a selection after catalog authority is lost',async t=>{
+  const catalog=videoCatalog();
+  let ownsCatalog=true;
+  const h=harness(t,hit,undefined,{catalog:()=>catalog,ownsCatalog:resolved=>resolved===key && ownsCatalog});
+  h.ctx.ui.select=async(_title,models)=>{
+    const labels=models.map(item=>typeof item==='string'?item:item.label);
+    assert.ok(labels.includes(videoModel));
+    assert.ok(!labels.some(label=>label.includes('unrelated')||label.includes('credential')||label.includes(key)));
+    return videoModel;
+  };
+  let reads=0;
+  h.ctx.ui.input=async()=>++reads===1?'browse.mp4':prompt;
+  h.ctx.ui.confirm=async()=>{ownsCatalog=false;return true;};
+  await h.run('models');
+  assert.equal(reads,2);
+  assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.files(),[]);
+  h.ctx.ui.select=async()=>assert.fail('a stale catalog cannot be displayed');
+  await h.run('models');
+  assert.deepEqual(h.requests,[]);
+});
+
+test('browsing uses a refreshed catalog and submits the selected exact model after confirmation',async t=>{
+  let catalog=videoCatalog();
+  const h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog,ownsCatalog:resolved=>resolved===key});
+  catalog=mapCatalog({data:[{id:'syntx/grok_video/grok_t2v',type:'video',media_capabilities:{supported_durations:[5,10]}}]},config);
+  h.ctx.ui.select=async(title,models)=>{
+    assert.match(title,/omniroute video models/);
+    assert.equal(models.length,1);
+    const item=models[0];
+    assert.ok(typeof item!=='string' && item.description?.includes('5|10'));
+    return item.label;
+  };
+  const answers=['browse.mp4',`--duration 10 -- ${prompt}`];
+  h.ctx.ui.input=async()=>answers.shift();
+  await h.run('');
+  assert.deepEqual(h.requests.map(r=>r.body),[{model:'syntx/grok_video/grok_t2v',prompt,response_format:'b64_json',duration:10}]);
+  assert.deepEqual(h.clip('browse.mp4'),video);
+});
+
+test('generation forwards supported options with the exact typed prompt and discloses parameters without text',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:videoCatalog});
+  let approval='';
+  h.ctx.ui.confirm=async(_title,message)=>{approval=message;return true;};
+  await h.run(`generate ${videoModel} clip.mp4 --size 720x1280 --duration 8 --aspect-ratio 9:16 --seed 0 -- ${prompt}`);
+  assert.deepEqual(h.requests.map(r=>r.body),[{model:videoModel,prompt,response_format:'b64_json',size:'720x1280',duration:8,aspect_ratio:'9:16',seed:0}]);
+  assert.match(approval,/runwayml\/gen4\.5.*720x1280.*8 s.*9:16/is);
+  assert.doesNotMatch(approval,/private-prompt|fixture-effective/);
+  await h.run(`generate vertex/veo-3.1-generate-001 veo.mp4 --negative-prompt "private exclusions" ${prompt}`);
+  assert.deepEqual(h.requests[1]?.body,{model:'vertex/veo-3.1-generate-001',prompt,response_format:'b64_json',negative_prompt:'private exclusions'});
+  assert.doesNotMatch(approval,/private exclusions|private-prompt|fixture-effective/);
+  h.ctx.ui.confirm=async()=>assert.fail('unsupported controls must fail before presenting consent');
+  await h.run(`generate ${videoModel} bad.mp4 --negative-prompt "private exclusions" ${prompt}`);
+  await h.run(`generate syntx/grok_video/grok_t2v bad.mp4 --duration 7 ${prompt}`);
+  await h.run(`generate vertex/veo-3.1-generate-001 bad.mp4 --negative-prompt --duration 8 ${prompt}`);
+  assert.equal(h.requests.length,2);
+});
+
+test('Fal file recovery requires the same validated body and one explicit, newly confirmed attempt',async t=>{
+  const path='render-input.json',name=`--input ${path}`;
+  const original={prompt:'private file prompt',duration:'8',aspect_ratio:'9:16',resolution:'720p',generate_audio:false};
+  const h=harness(t,()=>h.requests.length===1?lost():hit());
+  const approvals:string[]=[];
+  h.ctx.ui.confirm=async(_title,message)=>{approvals.push(message);return true;};
+  writeFileSync(join(h.cwd,path),JSON.stringify(original));
+  await h.run(`queue-recoverable ${connection} ${endpoint} ${name}`);
+  const retry=recoveryCommand(h.notices.at(-1)!.message,name);
+  assert.match(h.notices.at(-1)!.message,/--input/);
+  assert.deepEqual(h.requests[0].body,{endpoint_id:endpoint,connection_id:connection,transport:'queue',input:original});
+  writeFileSync(join(h.cwd,path),JSON.stringify({...original,duration:'12'}));
+  await h.run(retry);
+  assert.equal(approvals.length,1);
+  assert.equal(h.requests.length,1);
+  writeFileSync(join(h.cwd,path),JSON.stringify({resolution:'720p',aspect_ratio:'9:16',duration:'8',generate_audio:false,prompt:'private file prompt'},null,2));
+  await h.run(retry);
+  await h.run(retry);
+  assert.equal(h.requests.length,2);
+  assert.deepEqual(h.requests[1].body,h.requests[0].body);
+  assert.ok(h.marks[0]);
+  assert.equal(h.marks[1],h.marks[0]);
+  assert.match(approvals[0],/seedance-2\.5.*8 s.*9:16.*720p.*audio/is);
+  assert.doesNotMatch(JSON.stringify([...approvals,...h.notices]),/private file prompt|fixture-effective|render-input\.json/);
+});
+
+test('a plain Fal JSON queue keeps the endpoint-specific duration type and never sets a recovery key',async t=>{
+  const h=harness(t,hit);
+  writeFileSync(join(h.cwd,'queue settings.json'),JSON.stringify({prompt:'rain over a lake',duration:6,seed:0}));
+  await h.run('queue fal-ai/wan/text-to-video --input "queue settings.json"');
+  assert.deepEqual(h.requests.map(r=>r.body),[{endpoint_id:'fal-ai/wan/text-to-video',transport:'queue',
+    input:{prompt:'rain over a lake',duration:6,seed:0}}]);
+  assert.deepEqual(h.marks,[null]);
+  assert.match(h.notices[0].message,/omniroute-video poll/);
+});
+
+test('Fal JSON queue rejects unsafe data, paths, and a file changed while awaiting consent',async t=>{
+  const h=harness(t,hit);
+  const path=join(h.cwd,'input.json');
+  h.ctx.ui.confirm=async()=>assert.fail('unsafe input must fail before confirmation');
+  for(const contents of ['{"prompt":','null','[]','{"prompt":"valid","duration":"5","duration":"8"}',
+    JSON.stringify({prompt:'private file prompt',image_url:'https://example.test/ref.png'}),
+    JSON.stringify({prompt:'private file prompt',duration:{value:6}}),
+    JSON.stringify({prompt:'private file prompt',negative_prompt:'https://example.test/ref.png'}),
+    JSON.stringify({prompt:'private file prompt',negative_prompt:'https:%2f%2fexample.test/ref.png'}),
+    JSON.stringify({prompt:`private file prompt ${key}`}),JSON.stringify({prompt:'sk-do-not-show-this-key'}),
+    '{"prompt":"raw file prompt","__proto__":"unexpected"}',
+    JSON.stringify({prompt:'x'.repeat(70_000)})]){
+    writeFileSync(path,contents);
+    await h.run('queue fal-ai/clip --input input.json');
+  }
+  for(const input of ['../input.json','.env.json','input.json extra'])await h.run(`queue fal-ai/clip --input ${input}`);
+  if(process.platform!=='win32'){
+    symlinkSync(path,join(h.cwd,'link.json'));
+    await h.run('queue fal-ai/clip --input link.json');
+  }
+  assert.deepEqual(h.requests,[]);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private file prompt|fixture-effective|example\.test|sk-do-not-show-this-key|\.env\.json/);
+  writeFileSync(path,JSON.stringify({prompt:'private file prompt',duration:6}));
+  h.ctx.ui.confirm=async()=>{
+    writeFileSync(path,JSON.stringify({prompt:'private file prompt',duration:8}));
+    return true;
+  };
+  await h.run('queue fal-ai/clip --input input.json');
+  assert.deepEqual(h.requests,[]);
+  assert.match(h.notices.at(-1)!.message,/changed.*no request sent/i);
+});
+
+test('changing provider ownership before dispatch blocks paid submissions and even read-only Fal polling',async t=>{
+  for(const args of [queue,poll]){
+    let owns=true;
+    const h=harness(t,hit,async()=>{if(args===poll)owns=false;return key;},{owns:()=>owns});
+    h.ctx.ui.confirm=async()=>{owns=false;return true;};
+    await h.run(args);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+test('an authenticated media download cannot reuse the key after source ownership or credentials change',async t=>{
+  for(const change of ['owner','credential']){
+    let owned=true,activeKey=key;
+    const h=harness(t,()=>{
+      if(change==='owner')owned=false;
+      else activeKey='replacement-key';
+      return Response.json({id:job,status:'COMPLETED',output:{video:{url:media,format:'mp4'}}});
+    },async()=>activeKey,{owns:()=>owned});
+    await h.run(poll);
+    assert.deepEqual(h.requests.map(r=>r.url),[`${root}/v1/fal/jobs/${job}?result=true`]);
+    assert.deepEqual(h.files(),[]);
+  }
+});
 
 test('paid commands refuse changed, missing or failed credentials after confirmation',async t=>{
   for(const args of [generate,queue,recoverable])for(const replacement of ['rotated-key',undefined,'N/A',new Error('private-resolver')]){

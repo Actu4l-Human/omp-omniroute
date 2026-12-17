@@ -3,12 +3,14 @@ import {lstatSync} from 'node:fs';
 import {lstat,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,isModelId,type Config} from './catalog.ts';
+import {PROVIDER,isModelId,type Catalog,type Config} from './catalog.ts';
 import {asRecord,FalSubmissionError,GatewayError,localFalId,requestGateway} from './gateway.ts';
-import {validCredential} from './redaction.ts';
+import {redactCredentials,validCredential} from './redaction.ts';
 import {sharedOwners} from './registration-owners.ts';
 import {providerDisabled} from './registry-guard.ts';
 import {preflightVideoOutput,saveVideo,UnsupportedVideoUrl,validateVideoFilename} from './video-output.ts';
+import {generationFlags,generationOptions,privateVideoText,readFalInput,videoCapabilities,videoChargeDetails,videoOptionHint,
+  type FalInput,type VideoOptions} from './video-input.ts';
 
 // Independent OMP registrations can submit concurrently, even across an extension reload.
 const outputs=sharedOwners('video-output',()=>new Set<string>());
@@ -21,17 +23,22 @@ const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'];
-type QueueCommand={action:'queue';id:string;prompt:string;connection?:string};
-type Command=
-  | {action:'generate';id:string;filename:string;prompt:string}
-  | QueueCommand
-  | {action:'poll';id:string;filename:string};
+const videoVerbs=['models','generate','queue','queue-recoverable','recover','poll'];
+type SourceInput={prompt:string}|{file:string};
+type OptionTokens=Partial<Record<typeof generationFlags[keyof typeof generationFlags],string>>;
+type QueueCommand={action:'queue';id:string;connection?:string;input:FalInput;fromFile:boolean};
+type Generation={action:'generate';id:string;filename:string;prompt:string;options?:VideoOptions};
+type Command=Generation|QueueCommand|{action:'poll';id:string;filename:string};
+type Parsed=Exclude<Command,QueueCommand|Generation>|
+  (Generation & {tokens?:OptionTokens})|{action:'queue';id:string;connection?:string;source:SourceInput}|
+  {action:'recover';id:string;source:SourceInput}|{action:'models'};
 interface LostReceipt {
   source:WeakRef<NonNullable<ProviderConfig['webSearch']>>;
   endpoint:string;
   connection:string;
   idempotencyKey:string;
   binding:Buffer;
+  fromFile:boolean;
   expires:number;
   requestId?:string;
   busy:boolean;
@@ -44,13 +51,48 @@ interface Submission {
 type VideoItem=Parameters<typeof saveVideo>[5];
 type Notice=[message:string,type:'info'|'warning'|'error',outcome?:'recovery-budget-denied'];
 
-function parseCommand(args:string):Command|{action:'recover';id:string;prompt:string}|undefined {
+function videoModelId(value:unknown):value is string {
+  return isModelId(value) && /^[\w-][\w.@:+-]*(?:\/[\w-][\w.@:+-]*)*$/.test(value);
+}
+
+function parseSource(rest:string):SourceInput|undefined {
+  if(/^--(?:\s|$)/.test(rest)){
+    const prompt=rest.slice(2).trimStart();
+    return prompt?{prompt}:undefined;
+  }
+  if(!/^--input(?:\s|=|$)/.test(rest))return {prompt:rest};
+  const value=/^--input\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))$/.exec(rest);
+  if(value)return {file:value[1]??value[2]??value[3]};
+}
+
+function parseGeneration(id:string,filename:string,rest:string):Parsed|undefined {
+  const tokens:OptionTokens={};
+  while(rest.startsWith('--')){
+    if(/^--(?:\s|$)/.test(rest)){rest=rest.slice(2).trimStart();break;}
+    const flag=/^(--[\w-]+)(?:\s+|=)/.exec(rest);
+    if(!flag || !Object.hasOwn(generationFlags,flag[1]))return;
+    const field=generationFlags[flag[1] as keyof typeof generationFlags];
+    if(tokens[field]!==undefined)return;
+    const value=/^(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?=\s|$)/.exec(rest.slice(flag[0].length));
+    if(!value || value[3]?.startsWith('--'))return;
+    tokens[field]=value[1]??value[2]??value[3];
+    rest=rest.slice(flag[0].length+value[0].length).trimStart();
+  }
+  if(rest)return {action:'generate',id,filename,prompt:rest,...(Object.keys(tokens).length?{tokens}:{})};
+}
+
+function parseCommand(args:string):Parsed|undefined {
   // A recovery handle can be longer than the original connection and endpoint.
   if(args.length>maxCommandLength+recoveryPrefixLength || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(args))return;
-  const match=/^(generate|queue|queue-recoverable|recover|poll)\s+(\S+)\s+(.+)$/s.exec(args.trim());
+  const line=args.trim();
+  if(!line || line==='models')return {action:'models'};
+  const match=/^(generate|queue|queue-recoverable|recover|poll)\s+(\S+)\s+(.+)$/s.exec(line);
   if(!match)return;
   const [,action,id,rest]=match;
-  if(action==='recover')return /^vr:[0-9a-f-]{36}$/.test(id)?{action,id,prompt:rest}:undefined;
+  if(action==='recover'){
+    const source=parseSource(rest);
+    return /^vr:[0-9a-f-]{36}$/.test(id) && source?{action,id,source}:undefined;
+  }
   if(args.length>maxCommandLength)return;
   if(action==='poll')return jobId.test(id) && !/\s/.test(rest)?{action,id,filename:rest}:undefined;
   if(action==='queue' || action==='queue-recoverable'){
@@ -58,11 +100,29 @@ function parseCommand(args:string):Command|{action:'recover';id:string;prompt:st
     if(action==='queue-recoverable' && (!pinned || !/^[\w-]{1,100}$/.test(id)))return;
     const endpoint=pinned?.[1]??id;
     if(endpoint.length>300 || !/^[\w-]+(?:\/[\w.-]+)+$/.test(endpoint) || endpoint.split('/').some(part=>part==='.' || part==='..'))return;
-    return {action:'queue',id:endpoint,prompt:pinned?.[2]??rest,connection:pinned?id:undefined};
+    const source=parseSource(pinned?.[2]??rest);
+    if(source)return {action:'queue',id:endpoint,source,connection:pinned?id:undefined};
+    return;
   }
   const output=/^(\S+)\s+(.+)$/s.exec(rest);
-  if(!output || !isModelId(id) || !/^[\w-][\w.@:+-]*(?:\/[\w-][\w.@:+-]*)*$/.test(id))return;
-  return {action:'generate',id,filename:output[1],prompt:output[2]};
+  if(output && videoModelId(id))return parseGeneration(id,output[1],output[2]);
+}
+
+function completeVideo(prefix:string) {
+  const input=prefix.trimStart();
+  if(input.length>maxCommandLength || /[\p{Cc}\p{Cf}]/u.test(input) || privateVideoText(input,[]))return null;
+  const args=input.split(/\s+/),partial=args.pop()!;
+  const head=input.slice(0,input.length-partial.length);
+  let choices:readonly string[];
+  if(!args.length)choices=videoVerbs;
+  else if((args[0]==='queue' || args[0]==='recover') && args.length===2 || args[0]==='queue-recoverable' && args.length===3)choices=['--input'];
+  else if(args[0]==='generate' && args.length>=3 && !args.slice(3).includes('--')){
+    const remaining=head.replace(/^generate\s+\S+\s+\S+\s+/, '');
+    if(!/^(?:(?:--[\w-]+)(?:\s+|=)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"']+)\s+)*$/.test(remaining))return null;
+    choices=Object.keys(generationFlags).filter(flag=>!args.some(token=>token===flag || token.startsWith(`${flag}=`)));
+  }else return null;
+  const matches=choices.filter(choice=>choice.startsWith(partial)).map(choice=>({label:choice,value:head+choice}));
+  return matches.length?matches:null;
 }
 
 function videoItem(value:unknown):VideoItem|undefined {
@@ -70,14 +130,14 @@ function videoItem(value:unknown):VideoItem|undefined {
   if(!item || (item.b64_json===undefined && item.url===undefined))return;
   const {b64_json,url,format}=item;
   if((b64_json!==undefined && url!==undefined) || (format!==undefined && typeof format!=='string')){
-    throw new GatewayError('Invalid OmniRoute video source','invalid-shape');
+    throw new GatewayError('Invalid omniroute video source','invalid-shape');
   }
   if(typeof b64_json==='string' && b64_json)return {b64_json,format};
-  if(typeof url!=='string' || !url)throw new GatewayError('Missing OmniRoute video source','invalid-shape');
+  if(typeof url!=='string' || !url)throw new GatewayError('Missing omniroute video source','invalid-shape');
   const match=embeddedVideo.exec(url);
   if(!match)return {url,format};
   const mimeFormat=match[1].toLowerCase();
-  if(format!==undefined && format!==mimeFormat)throw new GatewayError('Inconsistent OmniRoute video format','invalid-shape');
+  if(format!==undefined && format!==mimeFormat)throw new GatewayError('Inconsistent omniroute video format','invalid-shape');
   return {b64_json:url.slice(match[0].length),format:mimeFormat};
 }
 
@@ -106,6 +166,11 @@ function safeReference(value:unknown,key:string,prompt:string):value is string {
     !prompt.includes(value) && !(prompt.length>=8 && value.includes(prompt));
 }
 
+function safeFalReference(value:unknown,key:string,input:string,secrets:readonly (string|undefined)[]):string|undefined {
+  const id=localFalId(value,key,input);
+  if(id && !privateVideoText(id,secrets))return id;
+}
+
 function uncertainSubmission({receipt,requestId,status}:{receipt?:string;requestId?:string;status?:number},submission?:Submission):Notice {
   const http=status?` (HTTP ${status})`:'';
   const body=receipt?` (receipt ID: ${receipt})`:'';
@@ -125,16 +190,16 @@ function failedDelivery(reason:string,reference?:string):string {
 function failure(error:unknown,saving:boolean,action:Command['action']):string {
   if(error instanceof UnsupportedVideoUrl)return 'Unsupported video URL. External results cannot be downloaded.';
   if(error instanceof GatewayError){
-    if(error.code==='timeout')return saving?'OmniRoute video download or save timed out.':'OmniRoute video request timed out.';
-    if(error.code==='too-large')return 'The OmniRoute video response exceeded the size limit.';
+    if(error.code==='timeout')return saving?'omniroute video download or save timed out.':'omniroute video request timed out.';
+    if(error.code==='too-large')return 'The omniroute video response exceeded the size limit.';
     if(error.code==='http'){
-      if(error.policyCode)return `${error.message}.`;
-      if(error.status===401 || error.status===403)return 'OmniRoute denied the video request. Check the session API key and permissions.';
+      if(error.policyCode)return `${error.message.replace(/^OmniRoute\b/,'omniroute')}.`;
+      if(error.status===401 || error.status===403)return 'omniroute denied the video request. Check the session API key and permissions.';
       if(!saving && error.status===404 && action!=='generate')return 'Fal job or route not found. Check the job ID and whether the gateway enables native Fal.';
-      return `OmniRoute video request failed (HTTP ${error.status}).`;
+      return `omniroute video request failed (HTTP ${error.status}).`;
     }
   }
-  if(!saving)return 'OmniRoute video request failed.';
+  if(!saving)return 'omniroute video request failed.';
   return action==='poll'?'Could not save the video. Repeat the poll with a new filename matching the MP4 or WebM result.':
     'Could not save the generated video.';
 }
@@ -167,10 +232,11 @@ async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{acti
   return false;
 }
 
-async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,directory:string,current:()=>boolean,
-  submission?:Submission):Promise<Notice|undefined> {
+async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,downloadFetch:typeof fetch,
+  directory:string,current:()=>boolean,secrets:readonly (string|undefined)[],submission?:Submission):Promise<Notice|undefined> {
   let saving=false,cleanupWarning=false,dispatched=false;
   let reference:string|undefined;
+  const falInput=command.action==='queue'?(command.fromFile?JSON.stringify(command.input):command.input.prompt):'';
   try {
     // Ordinary generation polls at the gateway; its provider request_id is not a native Fal job.
     const {payload,falRequestId}=command.action==='generate'?
@@ -178,10 +244,10 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         // Only the transport boundary is past all local preflight checks.
         dispatched=true;
         return fetchImpl(input,init);
-      },{body:{model:command.id,prompt:command.prompt,response_format:'b64_json'},timeoutMs:generationMinutes*60_000}):
+      },{body:{model:command.id,prompt:command.prompt,response_format:'b64_json',...command.options},timeoutMs:generationMinutes*60_000}):
       command.action==='queue'?
         await requestGateway(config,'falSubmit',key,fetchImpl,{idempotencyKey:submission?.idempotencyKey,
-          body:{endpoint_id:command.id,connection_id:command.connection,transport:'queue',input:{prompt:command.prompt}}}):
+          body:{endpoint_id:command.id,connection_id:command.connection,transport:'queue',input:command.input}}):
         await requestGateway(config,'falStatus',key,fetchImpl,{jobId:command.id});
     const result=asRecord(payload);
     let item:VideoItem|undefined;
@@ -192,7 +258,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       saving=true;
       item=videoItem(first);
       const requestId=first?.request_id;
-      if(safeReference(requestId,key,command.prompt))reference=requestId;
+      if(safeReference(requestId,key,command.prompt) && !privateVideoText(requestId,secrets) &&
+        !command.options?.negative_prompt?.includes(requestId))reference=requestId;
       if(!item && (!status || pending.includes(status)) && reference){
         return [`Video pending (callback-only request_id: ${reference}). Check with the provider; this is not a pollable Fal job.`,'warning'];
       }
@@ -200,8 +267,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       const status=typeof result?.status==='string'?result.status.toUpperCase():'';
       let id:string;
       if(command.action==='queue'){
-        const requestId=localFalId(falRequestId,key,command.prompt);
-        const candidate=localFalId(result?.id,key,command.prompt);
+        const requestId=safeFalReference(falRequestId,key,falInput,secrets);
+        const candidate=safeFalReference(result?.id,key,falInput,secrets);
         const receipt=candidate===command.connection || candidate===submission?.idempotencyKey.slice(4)?undefined:candidate;
         if(result?.allowed===false || failed.includes(status) && !receipt)return uncertainSubmission({receipt,requestId});
         const previous=submission?.recovery?.previousId;
@@ -228,16 +295,17 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       if(result)item=falVideo(result);
       saving=true;
     }
+    if(!current())return command.action==='generate'?[failedDelivery('Video delivery was cancelled because the session or provider changed.'),'warning']:undefined;
     if(!item){
-      const reason='OmniRoute returned no usable video.';
+      const reason='omniroute returned no usable video.';
       return [command.action==='generate'?failedDelivery(reason,reference):`${reason} Check the Fal job with the gateway operator.`,'error'];
     }
-    const bytes=await saveVideo(config,key,fetchImpl,directory,command.filename,item,undefined,()=>{cleanupWarning=true;});
+    const bytes=await saveVideo(config,key,downloadFetch,directory,command.filename,item,undefined,()=>{cleanupWarning=true;});
     const saved=`Saved ${command.filename.includes(key)?'video':command.filename} (${bytes} bytes).`;
     return cleanupWarning?[`${saved} Temporary file cleanup was incomplete. Do not resubmit.`,'warning']:[saved,'info'];
   } catch(error){
     if(command.action==='queue' && error instanceof FalSubmissionError){
-      return uncertainSubmission({requestId:localFalId(error.requestId,key,command.prompt),status:error.status},submission);
+      return uncertainSubmission({requestId:safeFalReference(error.requestId,key,falInput,secrets),status:error.status},submission);
     }
     let message=failure(error,saving,command.action);
     // A download refusal is not a generation refusal. A proxy error or a
@@ -261,12 +329,14 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
 }
 
 export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
-  wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId()):void {
+  wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId(),
+  catalog?:()=>Catalog|undefined,owns?:(ctx:ExtensionContext)=>boolean,ownsCatalog?:(key:string)=>boolean):void {
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
-  const usage=`Usage: /omniroute-video generate <model-id> ${filenameHint} <prompt> | queue <fal-endpoint> <prompt> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt> | recover <recovery-reference> <prompt>. All except poll require confirmation in the TUI and may incur charges. Recovery can submit a new paid job. ${limits}`;
+  const usage=`Usage: /omniroute-video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input>. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
   const receipts=new Map<string,LostReceipt>();
   const unavailable='Recovery reference unavailable, expired or not valid for this request. No request sent. Check with the gateway operator.';
-  const unverified='Could not verify the OmniRoute provider and key. No request sent.';
+  const unverified='Could not verify the omniroute provider and key. No request sent.';
+  const staleCatalog='The current video model catalog is unavailable for this credential. Refresh omniroute and try again. No request sent.';
   let outstanding=0,transition=0;
   function invalidate(){
     // OMP can spend time tearing down the old session before either ID changes.
@@ -280,100 +350,196 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
   pi.on('session_shutdown',invalidate);
   pi.on('session_before_switch',guard);
   pi.on('session_before_branch',guard);
-  pi.registerCommand('omniroute-video',{description:usage,
+  pi.on('session_before_tree',guard);
+  pi.registerCommand('omniroute-video',{description:usage,getArgumentCompletions:completeVideo,
     handler:async(args,ctx)=>{
+      if(typeof ctx.ui?.notify!=='function')return;
       const parsed=parseCommand(args);
       if(!parsed)return ctx.ui.notify(usage,'warning');
       const paid=parsed.action!=='poll';
+      if(ctx.agent && ctx.agent.kind!=='main')return ctx.ui.notify('Video commands require the main OMP session. No request sent.','warning');
+      if(parsed.action==='models' && !catalog)return ctx.ui.notify(usage,'info');
       if(paid){
-        if(typeof ctx.ui?.notify!=='function')return;
         // ACP can confirm via RPC but sends notifications only to its debug log.
         if(ctx.mode!=='tui' || ctx.hasUI!==true || typeof ctx.ui.confirm!=='function'){
-          return ctx.ui.notify('Video generation and queue submission require the TUI for confirmation and delivery of the receipt. No request sent.','warning');
+          return ctx.ui.notify('Open the main TUI to browse or submit video requests. Paid requests require confirmation and a visible receipt. No request sent.','warning');
         }
       }
-      let command:Command;
-      let recovery:{handle:string;ticket:LostReceipt}|undefined;
-      if(parsed.action==='recover'){
-        const ticket=receipts.get(parsed.id);
-        if(!ticket || ticket.busy || Date.now()>=ticket.expires)return ctx.ui.notify(unavailable,'warning');
-        recovery={handle:parsed.id,ticket};
-        command={action:'queue',id:ticket.endpoint,connection:ticket.connection,prompt:parsed.prompt};
-      }else command=parsed;
-      const cwd=ctx.cwd,baseUrl=config.baseUrl;
-      const started=transition;
-      const session=ctx.sessionManager.getSessionId();
+      const cwd=ctx.cwd,baseUrl=config.baseUrl,registry=ctx.modelRegistry;
+      const started=transition,session=ctx.sessionManager.getSessionId();
+      const generation=registry.authStorage?.credentials?.generation;
       // A resolver returning undefined means provider-wide auth, never a transcript pin.
-      const wireId=wireSessionId(ctx);
-      const source=paid?videoSource(ctx):undefined;
-      if(paid && (!source || recovery && recovery.ticket.source.deref()!==source)){
-        return ctx.ui.notify(recovery?unavailable:unverified,'warning');
-      }
+      const wireId=wireSessionId(ctx),source=videoSource(ctx);
+      const candidate=parsed.action==='recover'?receipts.get(parsed.id):undefined;
+      if(parsed.action==='recover' && (!candidate || candidate.busy || Date.now()>=candidate.expires ||
+        candidate.source.deref()!==source || candidate.fromFile!==('file' in parsed.source)))return ctx.ui.notify(unavailable,'warning');
+      const recovery=parsed.action==='recover' && candidate?{handle:parsed.id,ticket:candidate}:undefined;
       // OMP snapshots ctx.cwd when creating the command context; /move updates the session manager.
-      const current=()=>started===transition && config.baseUrl===baseUrl && session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
+      const current=()=>started===transition && config.baseUrl===baseUrl && registry===ctx.modelRegistry &&
+        session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
         (typeof ctx.sessionManager.getCwd!=='function' || cwd===ctx.sessionManager.getCwd());
+      const authorized=()=>current() && (!ctx.agent || ctx.agent.kind==='main') &&
+        (!paid || !!source && ctx.mode==='tui' && ctx.hasUI===true) && videoSource(ctx)===source &&
+        generation===registry.authStorage?.credentials?.generation && (owns?.(ctx)??true) && !providerDisabled(registry,PROVIDER);
       const canContinue=()=>{
         if(!current())return false;
-        if(!paid || videoSource(ctx)===source)return true;
+        if(authorized())return true;
         ctx.ui.notify(recovery?unavailable:unverified,'warning');
         return false;
       };
-      let directory=cwd,reservation:string|undefined,approved=false;
-      if(command.action!=='queue'){
-        try {validateVideoFilename(command.filename);}
-        catch {return ctx.ui.notify('Choose a plain .mp4 or .webm filename in the current directory, not a path.','warning');}
-        try {directory=await realpath(cwd);}
-        catch {
-          if(current())ctx.ui.notify('Could not check the video output directory. No request sent.','error');
-          return;
+      if(!canContinue())return;
+      if(paid && ctx.isIdle?.()===false)return ctx.ui.notify('Wait for an idle session before opening video controls. No request sent.','warning');
+      const resolveKey=async()=>{
+        try {
+          const signal=AbortSignal.timeout(config.timeoutMs);
+          const key=validCredential(await registry.getApiKeyForProvider(PROVIDER,wireId,{signal,recordAffinity:false}));
+          if(!signal.aborted)return key;
+        }catch { /* A failed lookup does not authorize a request. */ }
+      };
+      const key=await resolveKey();
+      if(!canContinue())return;
+      if(!key)return ctx.ui.notify('Check the omniroute API key for this session.','error');
+      const secrets=[key,session,wireId];
+      let modelCatalog:Catalog|undefined;
+      const catalogCurrent=()=>!modelCatalog || ownsCatalog?.(key)!==false && catalog?.()===modelCatalog;
+      let selected:Generation & {tokens?:OptionTokens}|undefined;
+      if(parsed.action==='models' || parsed.action==='generate' && parsed.tokens && catalog){
+        if(ownsCatalog?.(key)===false || !(modelCatalog=catalog?.()))return ctx.ui.notify(staleCatalog,'warning');
+        if(parsed.action==='models'){
+          if(typeof ctx.ui.select!=='function' || typeof ctx.ui.input!=='function')return ctx.ui.notify(usage,'info');
+          const options=[];
+          for(const [id,row] of modelCatalog.video??[]){
+            if(!videoModelId(id) || privateVideoText(id,secrets))continue;
+            const hint=videoOptionHint(videoCapabilities(id,row));
+            options.push({label:id,description:hint && !privateVideoText(hint,secrets)?hint:undefined});
+          }
+          if(!options.length)return ctx.ui.notify('No video models are available in the current omniroute catalog.','info');
+          const id=await ctx.ui.select('omniroute video models',options);
+          if(!id || !canContinue())return;
+          const picked=options.find(option=>option.label===id);
+          if(!picked)return;
+          if(!catalogCurrent())return ctx.ui.notify(staleCatalog,'warning');
+          const filename=(await ctx.ui.input('Save video in the current directory','clip.mp4'))?.trim();
+          if(!filename || !canContinue())return;
+          try {validateVideoFilename(filename);}
+          catch {return ctx.ui.notify('Choose a plain .mp4 or .webm filename in the current directory, not a path.','warning');}
+          const sameKey=await resolveKey()===key;
+          if(!canContinue())return;
+          if(!sameKey || !catalogCurrent())return ctx.ui.notify(staleCatalog,'warning');
+          const hint=picked.description;
+          const input=await ctx.ui.input('Video prompt (optional flags before the prompt)',hint?`${hint} · -- <prompt>`:undefined);
+          if(!input || !canContinue())return;
+          if(!catalogCurrent())return ctx.ui.notify(staleCatalog,'warning');
+          const choice=parseCommand(`generate ${id} ${filename} ${input}`);
+          if(!choice || choice.action!=='generate')return ctx.ui.notify(usage,'warning');
+          selected=choice;
         }
-        if(!current())return;
-        const path=join(directory,command.filename);
-        reservation=process.platform==='win32' || process.platform==='darwin'?path.toLowerCase():path;
-        if(outputs.has(reservation))return ctx.ui.notify('Video output is already reserved by another command. No request sent.','warning');
-        outputs.add(reservation);
       }
-      if(recovery)recovery.ticket.busy=true;
+      let command:Command,inputFile:string|undefined;
+      const generate=selected??(parsed.action==='generate'?parsed:undefined);
+      if(generate){
+        const row=modelCatalog?.video?.get(generate.id);
+        if(modelCatalog && !row)return ctx.ui.notify('Video model is not listed in the current catalog. No request sent.','warning');
+        const options=generate.tokens?generationOptions(generate.tokens,videoCapabilities(generate.id,row)):undefined;
+        if(generate.tokens && !options)return ctx.ui.notify('Unsupported video option or value for this model. Use /omniroute-video models to check supported options. No request sent.','warning');
+        command={action:'generate',id:generate.id,filename:generate.filename,prompt:generate.prompt,options};
+      }else if(parsed.action==='poll'){
+        if(!safeReference(parsed.id,key,'') || [parsed.id,parsed.filename].some(value=>privateVideoText(value,secrets)))return ctx.ui.notify('Invalid Fal job ID or output filename.','error');
+        command=parsed;
+      }else if(parsed.action==='queue' || parsed.action==='recover'){
+        const id=recovery?.ticket.endpoint??parsed.id;
+        const connection=recovery?.ticket.connection??(parsed.action==='queue'?parsed.connection:undefined);
+        if(privateVideoText(id,secrets) || connection && privateVideoText(connection,secrets))return ctx.ui.notify(recovery?unavailable:unverified,'warning');
+        // Acquire the recovery claim before reading a potentially slow file, then release on refusal.
+        if('file' in parsed.source)inputFile=parsed.source.file;
+        const fromFile=inputFile!==undefined;
+        const input={prompt:'prompt' in parsed.source?parsed.source.prompt:''};
+        command={action:'queue',id,connection,input,fromFile};
+      }else return;
+      if((command.action==='generate' && [command.id,command.filename,command.prompt,...Object.values(command.options??{}).map(String)].some(value=>privateVideoText(value,secrets))) ||
+        (command.action==='queue' && !inputFile && privateVideoText(command.input.prompt,secrets))){
+        return ctx.ui.notify('Remove private identifiers or secrets from the video arguments. No request sent.','warning');
+      }
+      let directory=cwd,reservation:string|undefined,approved=false;
+      if(recovery){
+        if(recovery.ticket.busy || receipts.get(recovery.handle)!==recovery.ticket)return ctx.ui.notify(unavailable,'warning');
+        recovery.ticket.busy=true;
+      }
       try {
-        if(command.action!=='queue' && (!await readyForOutput(ctx,command,directory,current) || !canContinue()))return;
-        let key:string|undefined;
-        try {key=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wireId));}
-        catch {
-          if(current())ctx.ui.notify('Could not resolve the OmniRoute API key for this session.','error');
-          return;
+        if(command.action!=='queue'){
+          try {validateVideoFilename(command.filename);}
+          catch {return ctx.ui.notify('Choose a plain .mp4 or .webm filename in the current directory, not a path.','warning');}
+          try {directory=await realpath(cwd);}
+          catch {
+            if(authorized())ctx.ui.notify('Could not check the video output directory. No request sent.','error');
+            return;
+          }
+          if(!canContinue())return;
+          const path=join(directory,command.filename);
+          const slot=process.platform==='win32' || process.platform==='darwin'?path.toLowerCase():path;
+          if(outputs.has(slot))return ctx.ui.notify('Video output is already reserved by another command. No request sent.','warning');
+          outputs.add(slot);
+          reservation=slot;
+          if(!await readyForOutput(ctx,command,directory,authorized) || !canContinue())return;
         }
-        if(!canContinue())return;
-        if(!key)return ctx.ui.notify('Check the OmniRoute API key for this session.','error');
-        if(command.action==='poll' && !safeReference(command.id,key,''))return ctx.ui.notify('Invalid Fal job ID.','error');
-        let submission:Submission|undefined;
-        if(command.action==='queue' && command.connection){
-          const {id:endpoint,connection,prompt}=command;
-          const idempotencyKey=recovery?.ticket.idempotencyKey??`omp-${randomUUID()}`;
-          // Bind this action, not all identical prompts. Never retain a prompt, session ID or credential.
-          const binding=createHmac('sha256',key).update(JSON.stringify([idempotencyKey,baseUrl,session,wireId,cwd,connection,endpoint,prompt])).digest();
-          if(!source || !session || connection.includes(key) || endpoint.includes(key) ||
-            recovery && !timingSafeEqual(binding,recovery.ticket.binding))return ctx.ui.notify(unavailable,'warning');
-          submission=recovery?{idempotencyKey,recovery:{previousId:recovery.ticket.requestId}}:{idempotencyKey,offer(requestId){
-            const handle=`vr:${randomUUID()}`;
-            if(receipts.size>=16)receipts.delete(receipts.keys().next().value!);
-            receipts.set(handle,{source:new WeakRef(source),endpoint,connection,idempotencyKey,binding,requestId,expires:Date.now()+600_000,busy:false});
-            return ` After checking with the operator, you have 10 minutes to use /omniroute-video recover ${handle} <same-prompt>. This may submit and charge again.`;
-          }};
+        let serializedInput:string|undefined,submission:Submission|undefined;
+        if(command.action==='queue'){
+          if(inputFile){
+            try {command.input=await readFalInput(cwd,inputFile,secrets);}
+            catch(error){
+              if(canContinue())ctx.ui.notify(error instanceof GatewayError && error.code==='config'?error.message:
+                'Cannot read the selected JSON input. No request sent.','warning');
+              return;
+            }
+            if(!canContinue())return;
+            serializedInput=JSON.stringify(command.input);
+          }
+          const {id:endpoint,connection,fromFile}=command;
+          if(connection){
+            const idempotencyKey=recovery?.ticket.idempotencyKey??`omp-${randomUUID()}`;
+            // Bind the canonical wire input plus destination and scope. Retain no input, path or credential.
+            const binding=createHmac('sha256',key).update(JSON.stringify([idempotencyKey,baseUrl,session,wireId,cwd,connection,endpoint,fromFile,serializedInput??command.input.prompt])).digest();
+            if(!source || !session || recovery && !timingSafeEqual(binding,recovery.ticket.binding))return ctx.ui.notify(unavailable,'warning');
+            submission=recovery?{idempotencyKey,recovery:{previousId:recovery.ticket.requestId}}:{idempotencyKey,offer(requestId){
+              if(!authorized())return '';
+              const handle=`vr:${randomUUID()}`;
+              if(receipts.size>=16)receipts.delete(receipts.keys().next().value!);
+              receipts.set(handle,{source:new WeakRef(source),endpoint,connection,idempotencyKey,binding,fromFile,requestId,expires:Date.now()+600_000,busy:false});
+              return ` After checking with the operator, you have 10 minutes to use /omniroute-video recover ${handle} ${fromFile?'--input <same-input.json>':'<same-prompt>'}. This may submit and charge again.`;
+            }};
+          }
         }
-        if(paid){
+        if(command.action!=='poll'){
+          if(modelCatalog){
+            const sameKey=await resolveKey()===key;
+            if(!canContinue())return;
+            if(!sameKey || !catalogCurrent())return ctx.ui.notify(staleCatalog,'warning');
+          }
           const warning=recovery?'This is not a lookup. The gateway may submit a new job and charge again if the key is ignored or the reservation expired. ':
             submission?'Confirm the operator supports queue Idempotency-Key and the specified Fal connection. Recovery may charge again. ':'';
-          if(await ctx.ui.confirm(recovery?'Attempt potentially billable queue recovery?':'Submit a potentially billable video request?',warning+limits)!==true || !canContinue())return;
+          const target=command.action==='generate'?`Model: ${command.id}. Save in the current directory. `:
+            `Fal endpoint: ${command.id}. ${command.connection?`Connection: ${command.connection}. `:''}`;
+          const fields=command.action==='generate'?command.options??{}:command.input;
+          const scope=inputFile?'One request sends the validated text and options from the selected local JSON file to the gateway and Fal.':'One request sends your prompt and selected options to the gateway and its provider.';
+          const details=redactCredentials(`${target}${videoChargeDetails(fields)} ${scope} Charges depend on the model and settings.`,secrets);
+          const confirmationMs=60_000,expires=Date.now()+confirmationMs;
+          if(await ctx.ui.confirm(recovery?'Attempt potentially billable queue recovery?':'Submit a potentially billable video request?',
+            `${warning}${details}\n${limits}`,{initialIndex:1,timeout:confirmationMs})!==true || !canContinue())return;
           approved=true;
           outstanding++;
-          if(command.action==='generate' && (!await readyForOutput(ctx,command,directory,current) || !canContinue()))return;
-
+          if(command.action==='generate' && (!await readyForOutput(ctx,command,directory,authorized) || !canContinue()))return;
+          if(inputFile){
+            let unchanged=false;
+            try {unchanged=JSON.stringify(await readFalInput(cwd,inputFile,secrets))===serializedInput;}catch{ /* Invalid or unreadable replacement. */ }
+            if(!canContinue())return;
+            if(!unchanged)return ctx.ui.notify('Fal input changed after it was reviewed. No request sent.','warning');
+          }
           // Consent binds the original key. Check live settings after the last await.
-          let confirmed:string|undefined;
-          try {confirmed=validCredential(await ctx.modelRegistry.getApiKeyForProvider(PROVIDER,wireId));}
-          catch { /* A failed recheck cannot authorize a paid request. */ }
+          const confirmed=await resolveKey();
           if(!canContinue())return;
-          if(confirmed!==key || providerDisabled(ctx.modelRegistry,PROVIDER))return ctx.ui.notify(recovery?unavailable:unverified,'warning');
+          if(confirmed!==key)return ctx.ui.notify(recovery?unavailable:unverified,'warning');
+          if(!catalogCurrent())return ctx.ui.notify(staleCatalog,'warning');
+          if(Date.now()>=expires || ctx.isIdle?.()===false)return ctx.ui.notify('Video confirmation expired or the session became busy. No request sent.','warning');
           if(command.action==='generate'){
             // The key lookup can outlast the destination check. Do not yield
             // again before dispatch, and do not follow a dangling symlink.
@@ -390,9 +556,24 @@ export function registerVideo(pi:ExtensionAPI,config:Config,fetchImpl:typeof fet
             receipts.delete(recovery.handle);
           }
         }
-        const notice=await runVideo(command,config,key,fetchImpl,directory,current,submission);
-        if(notice && (paid || current())){
+        const cancelled=()=>new GatewayError('omniroute video request cancelled','cancelled');
+        const guardedFetch:typeof fetch=(input,init)=>{
+          if(!authorized() || !catalogCurrent())throw cancelled();
+          return fetchImpl(input,init);
+        };
+        const downloadFetch:typeof fetch=async(input,init)=>{
+          if(!authorized() || await resolveKey()!==key || !authorized() || init?.signal?.aborted)throw cancelled();
+          return fetchImpl(input,init);
+        };
+        if(!canContinue())return;
+        const notice=await runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission);
+        if(notice && (paid || authorized())){
           let [message,type,outcome]=notice;
+          if(!authorized()){
+            if(!current())return;
+            message=failedDelivery('The video request was interrupted by a provider or credential change.');
+            type='warning';
+          }
           if(recovery && outcome!=='recovery-budget-denied'){
             message=`Recovery may have submitted a new paid job. ${message}`;
             if(type==='info')type='warning';
