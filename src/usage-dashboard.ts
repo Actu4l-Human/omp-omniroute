@@ -1,24 +1,7 @@
-import {UiNode,nativeRendering,nativeSupports,signal,type JSX,type JSXNode} from '@oh-my-pi/pi-tui';
+import {nativeRendering,signal,type JSXNode} from '@oh-my-pi/pi-tui';
+import {button,node,tabs,text} from './dashboard-ui.ts';
 import {SPEND_RANGES,type SpendRange} from './spend.ts';
-import {usageTabs,reportSource,usageView,type DashboardReport,type ReportSource,type UsageTab,type UsageView} from './usage-view.ts';
-
-// Keep the extension loadable as plain .ts, with the same typed props as pi-tui JSX.
-function node<K extends keyof JSX.IntrinsicElements>(kind:K,props:JSX.IntrinsicElements[K] & Record<string,unknown>) {
-  return new UiNode(kind,props);
-}
-function text(t:string,s='muted',grow=0) {
-  return node('text',{spans:[{t,s}],truncate:'end',title:t,grow});
-}
-function button(id:string,label:string,disabled=false) {
-  const title=id==='up'?'Previous row':id==='down'?'Next row':label;
-  const attrs={key:id,role:'omp.btn',title,aria:title,actions:disabled?undefined:{click:id}};
-  if(nativeRendering() && !nativeSupports('button'))return node('row',{...attrs,tone:disabled?'muted':undefined,children:label});
-  return node('button',{...attrs,text:label,disabled});
-}
-function tabs(items:readonly string[],active:string,select:(id:string)=>void) {
-  return node('tabs',{key:'tabs',variant:'segmented',active,onActivate:select,onSelect:select,
-    items:items.map(id=>({id,label:id[0].toUpperCase()+id.slice(1)}))});
-}
+import {usageTabs,reportSource,usageView,type DashboardContent,type ReportSource,type UsageTab,type UsageView} from './usage-view.ts';
 
 function summary(stats:NonNullable<UsageView['stats']>) {
   return node('row',{role:'omp.usage.stats',gap:'md',wrap:true,children:stats.map(([label,value,tone])=>
@@ -40,13 +23,13 @@ function results(view:UsageView,tab:UsageTab,start:number,index:number,limit:num
           title:label,truncate:'end',grow:1,basis:0,shrink:1}),
         !narrow && node('meter',{value:fraction??null,style:'bar',size:'md',tone,aria:`${label} · ${left}`}),
         node('text',{role:'omp.usage.pct',spans:[{t:nativeRendering()?left:left.padStart(leftWidth),s:tone}]}),
-        !narrow && node('text',{role:'omp.usage.reset',spans:[{t:reset==='—'?'No reset known':`${reset} UTC`,s:'muted'}]}),
+        !narrow && node('text',{role:'omp.usage.reset',spans:[{t:reset==='—'?'No reset known':/^\d/.test(reset)?`${reset} UTC`:reset,s:'muted'}]}),
       ]});
     })});
   }
   // Preserve complete amounts on small terminals. Enter still exposes every column.
-  const columns=narrow?(tab==='spend'||tab==='sessions'?[0,3,4]:[0,1,3]):[0,1,2,3,4];
-  const cols=columns.map(i=>({id:String(i),head:view.headers[i],priority:i===0?4:i===3?3:i===2?2:1,
+  const columns=narrow?(tab==='history'||tab==='resets'||tab==='spend'||tab==='sessions'?[0,3,4]:[0,1,3]):[0,1,2,3,4];
+  const cols=columns.map(i=>({id:String(i),head:view.headers[i],priority:i===0?4:i===3?3:i===4 && tab==='resets'?2:i===2?2:1,
     grow:i===0?1:0,align:i<2?'start' as const:'end' as const}));
   return node('table',{role:'omp.usage.limits',cols,rows:rows.map((row,i)=>{
     const active=start+i===index;
@@ -63,15 +46,15 @@ function results(view:UsageView,tab:UsageTab,start:number,index:number,limit:num
 interface DashboardOptions {
   tab:UsageTab;
   size:()=>{columns:number;rows:number};
-  load:(source:ReportSource)=>Promise<DashboardReport|string|undefined>;
+  load:(source:ReportSource)=>Promise<DashboardContent|string|undefined>;
   signal:AbortSignal;
   close:()=>void;
 }
 
-/** A dialog owns its reads. The three quota tabs share one potentially billable snapshot. */
+/** A dialog owns its reads. All quota tabs share one potentially billable snapshot. */
 export function usageDashboard(options:DashboardOptions) {
   const revision=signal(0);
-  const reports=new Map<ReportSource,DashboardReport|string|null>(); // null: pending, string: sanitized failure
+  const reports=new Map<ReportSource,DashboardContent|string|null>(); // null: pending, string: sanitized failure
   let tab=options.tab,range:SpendRange='30d',current=false;
   let view:UsageView|undefined,index=0,detail=false;
   const source=()=>reportSource(tab,range,current);
@@ -79,7 +62,7 @@ export function usageDashboard(options:DashboardOptions) {
   const pageSize=()=>Math.min(12,Math.max(1,options.size().rows-15));
   function present(){
     const data=reports.get(source());
-    view=data && typeof data!=='string'?usageView(data,tab):undefined;
+    view=data && typeof data!=='string'?usageView(data.report,tab,data.context):undefined;
     update();
   }
   function show(refresh=false){
@@ -120,10 +103,12 @@ export function usageDashboard(options:DashboardOptions) {
       case 'pageDown':move(index+pageSize());break;
       case 'home':move(0);break;
       case 'end':move(Infinity);break;
-      case 'enter':if(view){detail=!detail;update();}break;
-      case 'escape':if(detail){detail=false;update();break;}options.close();break;
+      case 'enter':if(view){detail=!detail;present();}break;
+      case 'escape':if(detail){detail=false;present();break;}options.close();break;
       case 'close':case 'q':options.close();break;
       case 'r':case 'refresh':show(true);break;
+      case 'h':select('history');break;
+      case 't':select('resets');break;
       case 'c':if(tab!=='sessions')return false;select(current?'recent':'current');break;
       case '1':case '2':case '3':case '4':if(tab!=='spend')return false;select(SPEND_RANGES[Number(id)-1]);break;
       default:return false;
@@ -137,20 +122,23 @@ export function usageDashboard(options:DashboardOptions) {
     const limit=pageSize(),start=Math.floor(index/limit)*limit;
     const total=view?.rows.length??0,selected=view?.rows[index];
     const choices=tab==='spend'?tabs(SPEND_RANGES,range,select):tab==='sessions'?tabs(['recent','current'],current?'current':'recent',select):undefined;
+    const at=usageTabs.indexOf(tab);
     const head=node('row',{key:'head',role:'omp.usage.head',align:'center',gap:'sm',children:[
-      tabs(usageTabs,tab,select),node('spacer',{grow:1}),!compact && button('refresh','Refresh',data===null),
+      narrow?node('row',{grow:1,align:'center',gap:'sm',children:[button('left','‹'),text(`Tab: ${tab[0].toUpperCase()+tab.slice(1)} (${at+1}/${usageTabs.length})`,'strong',1),button('right','›')]}):tabs(usageTabs,tab,select),
+      node('spacer',{grow:1}),!compact && button('refresh','Refresh',data===null),
     ]});
     const footer=node('row',{key:'actions',role:'omp.actions',align:'center',gap:'sm',children:[
-      text(compact?'←→ Tabs  ↑↓ Rows  Enter Info  R  Esc':`← → Tabs   ↑ ↓ Rows   ${tab==='spend'?'1–4 Range   ':tab==='sessions'?'C Current   ':''}R Refresh   Esc ${detail?'Back':'Close'}`,'muted',1),
+      text(compact?'←→ Tabs ↑↓ Rows Enter Info R Esc':`←→ Tabs  ↑↓ Rows  ${tab==='spend'?'1–4 Range  ':tab==='sessions'?'C Current  ':''}H History  T Resets  R Refresh  Esc ${detail?'Back':'Close'}`,'muted',1),
       !compact && total>1 && button('up','↑',index===0),!compact && total>1 && button('down','↓',index+1===total),
       !compact && !!view && button('enter',detail?'Back':'Details'),!compact && button('close','Close'),
     ]});
     let body:JSXNode;
     if(!view)body=typeof data==='string'?node('text',{spans:[{t:data,s:'warning'}],wrap:'word'}):text('Loading…');
     else if(detail){
-      const {headers}=view;
+      const {headers,section}=view;
       const items=selected?.cells.map((v,i)=>({k:headers[i],v}))??[];
       body=[items.length>0 && node('kv',{layout:'grid',items}),...(selected?.details??[]).map(t=>node('text',{text:t,wrap:'word'})),
+        section && text(section.title,'strong'),...(section?.lines??[]).map(t=>node('text',{text:t,wrap:'word'})),
         ...view.notes.map(t=>node('text',{spans:[{t,s:'muted'}],wrap:'word'}))];
     }else{
       const stats=compact && columns<70 && view.stats
@@ -159,6 +147,7 @@ export function usageDashboard(options:DashboardOptions) {
         node('row',{justify:'between',children:[text(view.title,'strong',1),total>0 && text(`${index+1} / ${total}`)]}),
         results(view,tab,start,index,limit,narrow),
         ...view.notes.slice(0,2).map(t=>text(t)),
+        view.section && text(`${view.section.title} · Enter for details`),
       ];
     }
     return [head,choices,node('col',{key:tab,gap:compact?'none':'xs',children:body}),footer];

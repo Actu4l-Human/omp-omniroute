@@ -7,6 +7,9 @@ import {bubbleEvent,pathTo} from '@oh-my-pi/pi-tui/dispatch';
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
+import {UsageInsights} from '../src/usage-insights.ts';
+import {RequestHistory} from '../src/history.ts';
+import type {Registration} from '../src/registration.ts';
 
 const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'env-secret'};
 const usage='/api/usage/om-usage?format=json';
@@ -18,7 +21,7 @@ const snapshot={allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8},provider
 
 async function display(command:string,args:string,respond:(url:URL,signal:AbortSignal)=>Response|Promise<Response>,
   exercise:(term:TestTerminal,screen:()=>string,paths:string[],resize:(width:number,height:number)=>void)=>Promise<void>,
-  options:{resolveKey?:()=>Promise<string|undefined>;warning?:RegExp;live?:boolean}={}){
+  options:{resolveKey?:()=>Promise<string|undefined>;warning?:RegExp;live?:boolean;history?:boolean;requests?:RequestHistory;confirm?:()=>Promise<boolean>}={}){
   type Command=Parameters<ExtensionAPI['registerCommand']>[1]['handler'];
   const commands=new Map<string,Command>(),paths:string[]=[],notices:unknown[]=[];
   const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,options)=>{commands.set(name,options.handler);}};
@@ -27,11 +30,14 @@ async function display(command:string,args:string,respond:(url:URL,signal:AbortS
     const url=new URL(String(input));paths.push(url.pathname+url.search);
     return respond(url,init.signal!);
   };
-  const config=readConfig({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:String(!!options.live)});
-  registerDiagnosticCommands(pi as ExtensionAPI,config,fetchImpl as typeof fetch,env,(_ctx,msg)=>notices.push(msg),()=>{});
+  const config=readConfig({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:String(!!options.live),OMNIROUTE_USAGE_HISTORY:String(!!options.history)});
+  const inspection=options.requests?.bind('test-session','main');
+  const provider=inspection?{state:{config},inspection,wireSessionId:()=> 'test-session'} as unknown as Registration:undefined;
+  registerDiagnosticCommands(pi as ExtensionAPI,config,fetchImpl as typeof fetch,env,(_ctx,msg)=>notices.push(msg),()=>{},undefined,provider,new UsageInsights(config));
   const size=signal({columns:108,rows:32});
   let opened=false;
-  const ctx={hasUI:true,sessionManager:{getSessionId:()=> 'test-session'},modelRegistry:{getApiKeyForProvider:options.resolveKey??(async()=> 'effective-secret')},ui:{
+  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=> 'test-session'},modelRegistry:{getApiKeyForProvider:options.resolveKey??(async()=> 'effective-secret')},ui:{
+    confirm:options.confirm,
     custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{
       const {promise,resolve}=Promise.withResolvers<void>();
       const root:UiNode=await factory({size},undefined,undefined,resolve);
@@ -142,6 +148,45 @@ test('spend and sessions open independently; range changes refetch, and denied t
   });
 });
 
+test('spend model breakdown keeps gateway and bounded local cache observations distinct',async()=>{
+  const requests=new RequestHistory();
+  const current=requests.bind('test-session','main'),other=requests.bind('elsewhere','main');
+  const common={requestedModel:'model-x',observedResponses:1,startedAt:'2026-12-17T08:00:00Z',finishedAt:'2026-12-17T08:00:01Z',elapsedMs:1000,outcome:'done',cost:{source:'unknown' as const}};
+  current.record({...common,cacheHit:true,costSavedUsd:0.25,tokens:{cacheRead:9999}});
+  current.record({...common,cacheHit:false,tokens:{cacheRead:45,cacheWrite:9}});
+  current.record(common);
+  other.record({...common,cacheHit:true,costSavedUsd:123});
+  await display('spend','',()=>Response.json({range:'30d',summary:{costUsd:5},byProvider:[{provider:'vendor',costUsd:5}],
+    byModel:[{provider:'vendor',model:'model-x',costUsd:4.25,listPriceUsd:7.99},{model:'model-y'}]}),async(term,screen)=>{
+    expect(screen()).toMatch(/model-x.*\$4\.25.*\$7\.99/);
+    expect(screen()).toContain('Local session cache');
+    term.press('end');term.press('enter');
+    expect(screen()).toMatch(/Billed.*—/);
+    expect(screen()).toMatch(/semantic cache.*1 hit.*1 miss.*1 unknown/i);
+    expect(screen()).toMatch(/45 read.*9 write/i);
+    expect(screen()).toMatch(/reported.*\$0\.25.*not.*bill/i);
+    expect(screen()).not.toMatch(/9,999|\$123/);
+  },{requests});
+});
+
+test('history chart uses recorded provider snapshots and does not fetch when switching quota tabs',async()=>{
+  let calls=0;
+  await display('usage','history',()=>{
+    const call=++calls;
+    return Response.json({allowed:true,provider:{provider:'claude',connectionId:'private-account',
+      fetchedAt:new Date(Date.now()-(call===1?4000:1000)).toISOString(),quotas:{weekly:{usedPercentage:call===1?15:85}}}});
+  },async(term,screen,paths)=>{
+    expect(screen()).toMatch(/insufficient/i);
+    term.press('r');await setImmediate();
+    expect(screen()).toContain('Claude');
+    expect(screen()).toMatch(/2 obs/);
+    term.press('enter');
+    expect(screen()).toMatch(/15%.*85%/s);
+    term.press('escape');term.press('left');term.press('right');
+    expect(paths).toEqual([usage,usage]);
+  },{history:true});
+});
+
 test('current sessions use only the scoped attribution tag and switching back preserves the recent list',async()=>{
   await display('usage','sessions',url=>{
     const tag=url.searchParams.get('clientSessionId');
@@ -184,6 +229,21 @@ test('live quotas are shared between tabs; rounded counters are not reported exh
       term.press('left');term.press('left');
       expect(paths.toSorted()).toEqual([usage,'/v1/me/status']);
     },{live:true});
+});
+
+test('an approved one-time live dashboard does not repeat the live check on tab changes or refresh',async()=>{
+  let confirmations=0;
+  await display('usage','live',url=>url.pathname==='/v1/me/status'?Response.json({limits:[]}):Response.json(snapshot),async(term,screen,paths)=>{
+    expect(paths.toSorted()).toEqual([usage,'/v1/me/status']);
+    expect(screen()).toMatch(/one-time live check.*R reads cached/i);
+    term.press('t');term.press('h');
+    expect(paths).toHaveLength(2);
+    term.press('r');await setImmediate();
+    expect(paths).toHaveLength(3);
+    expect(paths.filter(path=>path==='/v1/me/status')).toHaveLength(1);
+    expect(screen()).toMatch(/live refresh off/i);
+  },{confirm:async()=>{confirmations++;return true;}});
+  expect(confirmations).toBe(1);
 });
 
 test('a pending spend request cannot replace a newer range or a different tab',async()=>{

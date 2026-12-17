@@ -1,0 +1,241 @@
+import {createHmac} from 'node:crypto';
+import type {UsageReport} from '@oh-my-pi/pi-ai';
+import type {Config} from './catalog.ts';
+import {asRecord} from './gateway.ts';
+import type {LocalStore} from './local-store.ts';
+import {containsCredential} from './redaction.ts';
+import {accountProvider,aliasAccountId,matchesPrivateAccountId,upstreamSampleTimes,usageFreshness} from './usage.ts';
+
+export interface QuotaPoint {readonly at:number;readonly fraction:number;readonly cached?:true}
+export type QuotaHistory=ReadonlyMap<string,readonly QuotaPoint[]>;
+type HistoryFile=Record<string,QuotaPoint[]>;
+type Listener=(key:string,summary:string,warning?:string)=>void;
+type QuotaSummary=Readonly<{text:string;expiresAt:number}>;
+const retainedMs=30*24*60*60_000,summaryMs=5*60_000,maxSeries=128,maxPoints=32,maxAliases=128;
+const digestPattern=/^[0-9a-f]{64}$/;
+const aliasPattern=/^[\p{L}\p{N}][\p{L}\p{N} -]{0,31}$/u;
+const isStoredAlias=(value:unknown):value is string=>typeof value==='string' && aliasPattern.test(value) && !/\b(?:sk-|bearer\b)/i.test(value);
+const isSample=(value:unknown):value is QuotaPoint=>{
+ const r=asRecord(value);
+ return !!r && typeof r.at==='number' && Number.isSafeInteger(r.at) && typeof r.fraction==='number' && r.fraction>=0 && r.fraction<=1;
+};
+
+function retainPoints(points:QuotaPoint[],now:number) {
+ const observed:QuotaPoint[]=[];
+ for(const {at,fraction,cached} of points.sort((a,b)=>a.at-b.at || Number(!!a.cached)-Number(!!b.cached))){
+  if(at<now-retainedMs || at>now)continue;
+  const previous=observed.at(-1);
+  if(previous?.at===at || cached && previous?.fraction===fraction)continue;
+  observed.push({at,fraction,...(cached===true?{cached}:{})});
+ }
+ return observed.slice(-maxPoints);
+}
+function readHistory(value:unknown,now:number):HistoryFile {
+ const file:HistoryFile={};
+ for(const [id,points] of Object.entries(asRecord(value)??{})){
+  if(!digestPattern.test(id)||!Array.isArray(points))continue;
+  const valid=retainPoints(points.filter(isSample),now);
+  if(valid.length)file[id]=valid;
+ }
+ return Object.fromEntries(Object.entries(file).sort((a,b)=>b[1].at(-1)!.at-a[1].at(-1)!.at).slice(0,maxSeries));
+}
+function mergeHistory(file:HistoryFile,additions:HistoryFile,now:number):HistoryFile{
+ const result={...file};
+ let changed=false;
+ for(const [id,points] of Object.entries(additions)){
+  const old=file[id];
+  const combined=old?retainPoints([...old,...points],now):retainPoints(points,now);
+  if(combined.length && (!old || combined.length!==old.length || combined.some((point,i)=>point.at!==old[i].at || point.cached!==old[i].cached))){
+   result[id]=combined;changed=true;
+  }
+ }
+ if(!changed)return file;
+ const rows=Object.entries(result);
+ return rows.length<=maxSeries?result:Object.fromEntries(rows.sort((a,b)=>b[1].at(-1)!.at-a[1].at(-1)!.at).slice(0,maxSeries));
+}
+
+/** Local quota observations: no polling, no credentials or private display labels in history. */
+export class UsageInsights {
+ readonly #listeners=new Set<Listener>();
+ readonly #summaries=new Map<string,QuotaSummary>();
+ readonly #pressure=new Map<string,{at:number;high:boolean;reset?:number;cached:boolean}>();
+ #samples:HistoryFile={};
+ #pending:HistoryFile={};
+ #flush:Promise<void>|undefined;
+ #aliases:Record<string,string>={};
+ #aliasWrite=Promise.resolve();
+ readonly #config:Config;
+ readonly #store?:LocalStore;
+ constructor(config:Config,store?:LocalStore){
+  this.#config=config;
+  this.#store=store;
+ }
+
+ #selector(key:string,category:string,id=''):string {
+  return createHmac('sha256',key).update(JSON.stringify(['usage',category,this.#config.baseUrl,id])).digest('hex');
+ }
+ subscribe(callback:Listener):()=>void {
+  this.#listeners.add(callback);
+  return ()=>{this.#listeners.delete(callback);};
+ }
+ hasCachedSummary():boolean {
+  const now=Date.now();
+  for(const reading of this.#summaries.values())if(reading.expiresAt>now)return true;
+  return false;
+ }
+ cachedSummary(key:string):QuotaSummary|undefined {
+  const id=this.#selector(key,'summary');
+  const reading=this.#summaries.get(id);
+  if(reading && reading.expiresAt>Date.now())return reading;
+  this.#summaries.delete(id);
+ }
+ observe(key:string,report:UsageReport):void {
+  const history=this.#config.usageHistory,alerts=this.#config.quotaAlerts;
+  const summary=this.#config.statusWidget || this.#listeners.size>0;
+  if(!history && !alerts && !summary)return;
+  const now=Date.now(),threshold=this.#config.quotaWarningPercent/100;
+  let newlyHigh=0;
+  const leading=summary?new Map<string,{fraction:number;expiresAt:number}>():undefined;
+  const additions:HistoryFile={};
+  for(const row of report.limits){
+   const id=row.scope.accountId,fraction=row.amount.usedFraction;
+   if(!id || fraction===undefined || !(fraction>=0 && fraction<=1) || usageFreshness(row,now))continue;
+   const at=upstreamSampleTimes.get(row),reset=row.window?.resetsAt;
+   const observed=at??report.fetchedAt;
+   const stable=aliasAccountId(id);
+   if(history && stable && at!==undefined && observed>=now-retainedMs && observed<=now){
+    additions[this.#selector(key,'window',row.id)]=[{at:observed,fraction,...(at===null?{cached:true}:{})}];
+   }
+   // Legacy cache has no timestamp. A changed reading can still show pressure
+   // within the same identified reset window, but never across a rollover.
+   const cached=at===null;
+   if(alerts && stable && at!==undefined && observed>now-summaryMs && observed<=now &&
+    (!cached || (reset!==undefined && reset>now))){
+    const selector=this.#selector(key,'pressure',row.id),previous=this.#pressure.get(selector);
+    const high=fraction>=threshold;
+    const sameSource=previous?.cached===cached,sameWindow=previous?.reset===reset;
+    // When switching evidence sources, establish a new baseline rather than
+    // infer ordering. Do not replace a dated reading with an undated repeat.
+    if(!previous || (sameSource?observed>previous.at && (!cached || !sameWindow || high!==previous.high):!cached || !sameWindow)){
+     this.#pressure.delete(selector);
+     this.#pressure.set(selector,{at:observed,high,reset,cached});
+     if(this.#pressure.size>maxSeries)this.#pressure.delete(this.#pressure.keys().next().value!);
+     if(previous && sameSource && sameWindow && !previous.high && high)newlyHigh++;
+    }
+   }
+   const expiresAt=Math.min(observed+summaryMs,reset??Infinity);
+   if(!leading || at===undefined || observed>now || expiresAt<=now)continue;
+   const name=accountProvider(row).slice(0,26);
+   const prior=leading.get(name);
+   if(!prior || prior.fraction<fraction)leading.set(name,{fraction,expiresAt});
+  }
+  if(Object.keys(additions).length){
+   this.#samples=mergeHistory(this.#samples,additions,now);
+   if(this.#store){
+    this.#pending=mergeHistory(this.#pending,additions,now);
+    this.#scheduleHistory();
+   }
+  }
+  if(!leading)return;
+  const readings=[...leading].sort((a,b)=>b[1].fraction-a[1].fraction).slice(0,3);
+  const selector=this.#selector(key,'summary');
+  const text=readings.map(([name,{fraction}])=>{
+   const percent=(1-fraction)*100;
+   return `${name} ${percent>0 && percent<.1?'<0.1':Number(percent.toFixed(1))}% left`;
+  }).join(' · ');
+  this.#summaries.delete(selector);
+  if(text){
+   this.#summaries.set(selector,Object.freeze({text,expiresAt:Math.min(...readings.map(([,r])=>r.expiresAt))}));
+   if(this.#summaries.size>16)this.#summaries.delete(this.#summaries.keys().next().value!);
+  }
+  const warning=newlyHigh?`Cached upstream quota: ${newlyHigh} ${newlyHigh===1?'window reached':'windows reached'} ${this.#config.quotaWarningPercent}% used. See /omniroute-usage.`:undefined;
+  for(const callback of this.#listeners){
+   try {callback(key,text,warning);} catch { /* Notification/rendering cannot fail usage polling. */ }
+  }
+ }
+ #scheduleHistory():void {
+  if(this.#flush || !Object.keys(this.#pending).length)return;
+  this.#flush=this.#persistHistory().finally(()=>{this.#flush=undefined;this.#scheduleHistory();});
+ }
+ async #persistHistory():Promise<void> {
+  const store=this.#store!;
+  while(Object.keys(this.#pending).length){
+   const additions=this.#pending;
+   this.#pending={};
+   const update=(input:unknown)=>{
+    const now=Date.now();
+    const file=readHistory(input,now),next=mergeHistory(file,additions,now);
+    const stored=asRecord(input);
+    const clean=!stored || (Object.keys(stored).length===Object.keys(file).length &&
+      Object.entries(file).every(([id,points])=>{
+       const existing=stored[id];
+       return Array.isArray(existing) && existing.length===points.length;
+      }));
+    return next===file && clean?input:next;
+   };
+   try {
+    if(store.update)await store.update('history',update);
+    else {
+     const current=await store.read('history'),next=update(current);
+     if(next!==current)await store.write('history',next);
+    }
+   } catch { /* Session observations remain in memory when local storage is inaccessible. */ }
+  }
+ }
+ async history(key:string,report:UsageReport):Promise<QuotaHistory|undefined> {
+  if(!this.#config.usageHistory)return;
+  while(this.#flush)await this.#flush;
+  const now=Date.now();
+  const stored=this.#store?await this.#store.read('history').catch(()=>undefined):undefined;
+  const file=mergeHistory(readHistory(stored,now),readHistory(this.#samples,now),now);
+  const output=new Map<string,readonly QuotaPoint[]>();
+  for(const row of report.limits){
+   if(!aliasAccountId(row.scope.accountId))continue;
+   const points=file[this.#selector(key,'window',row.id)];
+   if(points?.length)output.set(row.id,points);
+  }
+  return output;
+ }
+ async aliases(key:string,report:UsageReport,envKey?:string):Promise<ReadonlyMap<string,string>> {
+  await this.#aliasWrite;
+  const value=this.#store?await this.#store.read('aliases').catch(()=>undefined):this.#aliases;
+  const stored=asRecord(value),shown=new Map<string,string>(),checked=new Set<string>();
+  for(const row of report.limits){
+   const id=row.scope.accountId;
+   if(!aliasAccountId(id)||checked.has(id))continue;
+   checked.add(id);
+   const alias=stored?.[this.#selector(key,'alias',id)];
+   if(isStoredAlias(alias) && !containsCredential(alias,[key,envKey]) && !matchesPrivateAccountId(report,alias))shown.set(id,alias);
+  }
+  return shown;
+ }
+ async setAlias(key:string,report:UsageReport,id:string,value:string,envKey?:string,current?:()=>boolean):Promise<boolean> {
+  const alias=value.trim();
+  if(!aliasAccountId(id) || !report.limits.some(row=>row.scope.accountId===id) ||
+   (alias && (!isStoredAlias(alias) || containsCredential(alias,[key,envKey]) || matchesPrivateAccountId(report,alias))))return false;
+  const selector=this.#selector(key,'alias',id),store=this.#store;
+  // The queued operation and persisted record contain only the selector and the alias.
+  const write=async()=>{
+   let applied=false;
+   const update=(input:unknown)=>{
+    if(current && !current())return input;
+    const previous=asRecord(input);
+    applied=true;
+    if((alias||undefined)===previous?.[selector])return input;
+    const valid=Object.entries(previous??{}).filter(([entry,name])=>entry!==selector && digestPattern.test(entry) && isStoredAlias(name));
+    const next=Object.fromEntries(valid.slice(-(alias?maxAliases-1:maxAliases)));
+    if(alias)next[selector]=alias;
+    return next;
+   };
+   if(store?.update)await store.update('aliases',update);
+   else if(store){
+    const input=await store.read('aliases'),next=update(input);
+    if(next!==input)await store.write('aliases',next);
+   }else this.#aliases=update(this.#aliases) as Record<string,string>;
+   return applied;
+  };
+  const result=this.#aliasWrite.then(write).catch(()=>false);
+  this.#aliasWrite=result.then(()=>{});
+  return result;
+ }
+}

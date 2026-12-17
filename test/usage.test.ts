@@ -1,6 +1,8 @@
 import {test} from 'node:test'; import assert from 'node:assert/strict';
 import {usageView} from '../src/usage-view.ts';
 import {readConfig} from '../src/catalog.ts'; import {accountProvider,fetchUsageSnapshot,createUsageProvider,usageFreshness} from '../src/usage.ts';
+import {registerDiagnosticCommands} from '../src/commands.ts';
+import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
 const liveConfig=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
 const response=(data:unknown)=> (async()=>Response.json(data)) as typeof fetch;
@@ -1096,4 +1098,89 @@ test('stored and live quota caches cannot reuse verbose native reports',()=>{
  const versions=[createUsageProvider(config).cacheVersion,createUsageProvider(liveConfig).cacheVersion];
  assert.notEqual(versions[0],versions[1]);
  for(const version of versions)assert.ok(version!==undefined && version>22);
+});
+
+function liveUsageCommand(settings=config){
+ let handler:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
+ let apiKey='fixture-key',sessionId='fixture-session';
+ const paths:string[]=[],notices:unknown[]=[],confirmations:string[]=[];
+ let approve:()=>boolean=()=>true;
+ const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,command)=>{if(name==='omniroute-usage')handler=command.handler;}};
+ const fetchImpl:typeof fetch=async(input,init)=>{
+  assert.equal(new Headers(init?.headers).get('authorization'),'Bearer fixture-key');
+  paths.push(new URL(String(input)).pathname);
+  return Response.json({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:5}});
+ };
+ registerDiagnosticCommands(pi as ExtensionAPI,settings,fetchImpl,{},(_ctx,message)=>notices.push(message),()=>{});
+ const run=(args='live',mode:ExtensionCommandContext['mode']='tui')=>handler!(args,{
+  hasUI:true,mode,sessionManager:{getSessionId:()=>sessionId},modelRegistry:{getApiKeyForProvider:async()=>apiKey},
+  ui:{confirm:async(_title:string,message:string)=>{confirmations.push(message);return approve();}},
+ } as unknown as ExtensionCommandContext);
+ return {run,paths,notices,confirmations,approval:(fn:()=>boolean)=>{approve=fn;},
+  setKey:(key:string)=>{apiKey=key;},setSession:(id:string)=>{sessionId=id;}};
+}
+test('explicit live usage requires one TUI billing confirmation per invocation; its opt-in is not sticky',async()=>{
+ const command=liveUsageCommand();
+ await command.run();await command.run();await command.run('json');
+ assert.equal(command.confirmations.length,2);
+ for(const prompt of command.confirmations)assert.match(prompt,/billable inference/i);
+ assert.deepEqual(command.paths,Array(2).fill(['/api/usage/om-usage','/v1/me/status']).flat().concat('/api/usage/om-usage'));
+});
+test('explicit live usage cannot turn an independent live setting or an RPC dialog into approval',async()=>{
+ const command=liveUsageCommand(liveConfig);
+ for(const mode of ['rpc','print','json'] as const)await command.run('live',mode);
+ assert.deepEqual(command.confirmations,[]);
+ command.approval(()=>false);
+ await command.run();
+ assert.deepEqual(command.paths,[]);
+ assert.match(String(command.notices.at(-1)),/cancel/i);
+});
+test('explicit live usage discards stale approvals when the session or effective key has changed',async()=>{
+ for(const change of ['session','key']){
+  const command=liveUsageCommand();
+  command.approval(()=>{
+   if(change==='key')command.setKey('other-key');else command.setSession('other-session');
+   return true;
+  });
+  await command.run();
+  assert.equal(command.confirmations.length,1);
+  assert.deepEqual(command.paths,[]);
+ }
+});
+
+test('an expired live approval cannot authorize the probe even if the host returns Yes',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-17T08:00:00Z')});
+ const command=liveUsageCommand();
+ command.approval(()=>{t.mock.timers.tick(60_001);return true;});
+ await command.run();
+ assert.deepEqual(command.paths,[]);
+ assert.match(String(command.notices.at(-1)),/timed out/i);
+});
+
+test('reset timeline distinguishes fixed resets, rolling expiries, sliding edges and stale readings',async t=>{
+ const now=Date.parse('2026-12-17T08:00:00Z');
+ t.mock.timers.enable({apis:['Date'],now});
+ const stamp=(mins:number)=>new Date(now+mins*60_000).toISOString();
+ const report=await usageReport(false,'secret',{allowed:true,
+  personal:{dailySpentUsd:5,dailyLimitUsd:5,dailyResetAtIso:stamp(10),fiveHourSpentUsd:3,fiveHourLimitUsd:3,fiveHourResetAtIso:stamp(15)},
+  providers:[{provider:'stale-upstream',connectionId:'private',stale:true,quotas:{week:{usedPercentage:90,resetAt:stamp(5)}}},
+   {provider:'expired-upstream',connectionId:'private2',quotas:{day:{usedPercentage:100,resetAt:stamp(-5)}}}],
+ },{limits:[{id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',used:10,limit:10,resetAt:stamp(1)}]});
+ const rows=usageView(report,'resets').rows;
+ assert.match(rows[0].cells.join(' '),/sliding/i);
+ assert.match(rows[1].cells.join(' '),/Personal daily.*fixed/i);
+ assert.match(rows[2].cells.join(' '),/rolling/i);
+ assert.match(rows[0].details.join(' '),/not an unblock/i);
+ assert.match(rows[2].details.join(' '),/not.*(?:unblock|restore)/i);
+ assert.deepEqual(rows[3].cells.slice(3),['—','Stale']);
+ assert.deepEqual(rows[4].cells.slice(3),['—','Expired']);
+ t.mock.timers.tick(2*60_000);
+ assert.match(usageView(report,'resets').rows.find(row=>row.cells.join(' ').includes('Sliding'))?.cells.join(' ')??'',/edge passed/i);
+});
+
+test('upstream warning percentage changes account status without changing budget warnings',async()=>{
+ const settings=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_QUOTA_WARNING_PERCENT:'65'});
+ const r=await fetchUsageSnapshot(settings,'fixture',response({allowed:true,personal:{dailySpentUsd:7,dailyLimitUsd:10},
+  provider:{provider:'example',connectionId:'private',quotas:{notice:{remainingPercentage:35},under:{usedPercentage:64},full:{usedPercentage:100}}}}));
+ assert.deepEqual(r.limits.map(row=>row.status),['ok','warning','ok','exhausted']);
 });

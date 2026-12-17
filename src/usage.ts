@@ -3,6 +3,7 @@ import type {UsageProvider,UsageReport,UsageLimit,UsageAmount} from '@oh-my-pi/p
 import {PROVIDER,type Config} from './catalog.ts';
 import {getGatewayJson,GatewayError,asRecord,safeLabel} from './gateway.ts';
 import {redactCredentials} from './redaction.ts';
+import type {UsageInsights} from './usage-insights.ts';
 export const SELF_STATUS_SKIPPED='Self-status not checked: OMNIROUTE_LIVE_QUOTA_REFRESH is disabled. A live quota refresh can trigger billable inference.';
 const numeric=(v:unknown):number|undefined=>typeof v==='number' && Number.isFinite(v) && v>=0?v:typeof v==='string' && /^\d+(\.\d+)?$/.test(v) && Number.isFinite(Number(v))?Number(v):undefined;
 const reset=(v:unknown):number|undefined=>typeof v==='string' && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v))?Date.parse(v):undefined;
@@ -10,9 +11,9 @@ const reset=(v:unknown):number|undefined=>typeof v==='string' && /^\d{4}-\d\d-\d
 const usedFraction=(used:number,limit:number):number=>used>=limit?1:used/limit;
 // Hash raw, domain-separated identity tuples, never lossy display labels.
 const opaqueId=(namespace:'account'|'anonymous'|'quota',...identity:(string|number|null)[]):string=>`${namespace}:${createHash('sha256').update(JSON.stringify([namespace,...identity])).digest('hex')}`;
-function status(amount:UsageAmount):UsageLimit['status']{
+function status(amount:UsageAmount,warning=.8):UsageLimit['status']{
  const ratio=amount.usedFraction ?? (amount.used!==undefined && amount.limit!==undefined && amount.limit>0?usedFraction(amount.used,amount.limit):undefined);
- if(ratio!==undefined)return ratio>=1?'exhausted':ratio>=.8?'warning':'ok';
+ if(ratio!==undefined)return ratio>=1?'exhausted':ratio>=warning?'warning':'ok';
  return amount.used!==undefined && amount.limit===0?'exhausted':'unknown';
 }
 type UsageLabeler=(value:unknown,fallback:string,privateId?:string)=>string;
@@ -48,19 +49,41 @@ function mapPersonal(report:Report,personal:Record<string,unknown>):void{
   const reason=personal[key+'PricingFailure']===true?'pricing failure':personal[key+'HasUnpricedUsage']===true?'unpriced usage':undefined;
   // Only self-service can confirm the enforcement window for provider-based weekly resets.
   report.limits.push({id:`personal:${period}`,label:`Personal ${period}`,scope:{provider:PROVIDER,windowId:period,shared:key!=='weekly'},
-   window:{id:period,label:period,...(resetsAt!==undefined?{resetsAt}:{}),...(key==='fiveHour' && resetsAt!==undefined?{resetLabel:oldestSpend}:{})},
+   window:{id:period,label:period,...(resetsAt!==undefined?{resetsAt}:{}),...(key==='fiveHour'?{resetLabel:oldestSpend}:{})},
    ...allowance('usd',used,limit,exceeded,reason)});
  }
 }
 type Freshness={fetchedAt:number;stale:boolean};
 type AccountReadings=Map<string,{latest:Freshness;windows:Map<string,{row:UsageLimit;snapshot:Freshness}>}>;
-function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:UsageLabeler,source:string):void{
+// Private provenance follows original rows only. Keep neither raw IDs nor
+// provenance in reports projected to native usage, JSON, or the Tern wire.
+export const upstreamSampleTimes=new WeakMap<UsageLimit,number|null>(); // null: legacy cache has no source timestamp
+export const aliasAccountId=(id:string|undefined):id is string=>!!id && /^account:[0-9a-f]{64}$/.test(id);
+const privateAccountParts=new WeakMap<UsageReport,Map<number,Set<string>>>();
+export function matchesPrivateAccountId(report:UsageReport,alias:string):boolean{
+ for(const [length,part] of privateAccountParts.get(report)??[]){
+  if(length<8 && alias.length!==length)continue;
+  for(let i=0;i+length<=alias.length;i++){
+   if(part.has(opaqueId('account',alias.slice(i,i+length))))return true;
+  }
+ }
+ return false;
+}
+function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:UsageLabeler,source:string,warning:number,privateParts:Map<number,Set<string>>):void{
  for(const [i,candidate] of snapshots.entries()){
   const snapshot=asRecord(candidate);if(!snapshot)continue;
   // Dated snapshots win over undated ones; self-service wins ties.
   const current={fetchedAt:reset(snapshot.fetchedAt)??-Infinity,stale:snapshot.stale===true};
   const rawProvider=typeof snapshot.provider==='string'?snapshot.provider:null;
   const rawAccount=typeof snapshot.connectionId==='string' && snapshot.connectionId.trim()?snapshot.connectionId:undefined;
+  if(rawAccount){
+   const trimmed=rawAccount.replace(/[\p{Cc}\p{Cf}]/gu,'').trim();
+   if(trimmed && trimmed.length<=32){
+    let parts=privateParts.get(trimmed.length);
+    if(!parts){parts=new Set();privateParts.set(trimmed.length,parts);}
+    parts.add(opaqueId('account',trimmed));
+   }
+  }
   // Missing connection IDs have only snapshot-local identity, separate from real account names.
   const account=rawAccount!==undefined?opaqueId('account',rawProvider,rawAccount):opaqueId('anonymous',source,rawProvider,i);
   // Self-service may omit every normalized window but still report account freshness.
@@ -68,16 +91,16 @@ function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:Usag
   if(!group){group={latest:current,windows:new Map()};readings.set(account,group);}
   else if(current.fetchedAt>=group.latest.fetchedAt)group.latest=current;
   const quotas=asRecord(snapshot.quotas);if(!quotas || snapshot.available===false)continue;
-  const provider=labelText(snapshot.provider,'Provider');
+  const provider=labelText(snapshot.provider,'Provider',rawAccount);
   for(const [name,value] of Object.entries(quotas)){
-   const q=asRecord(value);if(!q)continue;const label=labelText(name,'Quota'),quota=opaqueId('quota',account,name);
+   const q=asRecord(value);if(!q)continue;const label=labelText(name,'Quota',rawAccount),quota=opaqueId('quota',account,name);
    const prior=group.windows.get(quota);
    if(prior && prior.snapshot.fetchedAt>current.fetchedAt)continue;
    const used=numeric(q.used),total=numeric(q.total),usedPercent=numeric(q.usedPercentage),remainingPercent=numeric(q.remainingPercentage);
    let amount:UsageAmount={unit:'unknown'};
    if(usedPercent!==undefined){amount.unit='percent';amount.used=usedPercent;amount.limit=100;amount.usedFraction=usedFraction(usedPercent,100);}
    else if(used!==undefined && total!==undefined && total>0){amount.used=used;amount.limit=total;amount.usedFraction=usedFraction(used,total);}
-   else if(remainingPercent!==undefined && remainingPercent<=100){amount.unit='percent';amount.remaining=remainingPercent;amount.limit=100;amount.remainingFraction=remainingPercent/100;amount.usedFraction=1-remainingPercent/100;}
+   else if(remainingPercent!==undefined && remainingPercent<=100){amount.unit='percent';amount.remaining=remainingPercent;amount.limit=100;amount.remainingFraction=remainingPercent/100;amount.usedFraction=(100-remainingPercent)/100;}
    // A bare used/remaining value has no reliable unit; do not guess a percentage.
    const resetsAt=reset(q.resetAt);
    // Self-service refreshes the legacy cache, but clamps percentages to 100
@@ -88,7 +111,7 @@ function mapAccounts(readings:AccountReadings,snapshots:unknown[],labelText:Usag
     if(raw.window?.resetsAt===resetsAt && Number((raw.amount.usedFraction*100).toFixed(2))===usedPercent)amount=raw.amount;
    }
    group.windows.set(quota,{snapshot:current,row:{id:quota,label:`${provider} ${label} (raw)`,scope:{provider:PROVIDER,accountId:account,windowId:quota},
-    window:{id:quota,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount)}});
+    window:{id:quota,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount,warning)}});
   }
  }
 }
@@ -210,7 +233,7 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,labelText:Usa
  if(unpriced)parts.push(`partial list-price: ${unpriced} unpriced request${unpriced===1?'':'s'}`);
  if(parts.length)report.notes.push(totalsPrefix+parts.join(', '));
 }
-export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string):Promise<UsageReport>{
+export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string,mode?:'live'|'stored'):Promise<UsageReport>{
  async function probe(endpoint:'usage'|'meStatus'):Promise<{data?:Record<string,unknown>;error?:string}>{
   const legacy=endpoint==='usage',name=legacy?'OmniRoute usage':'OmniRoute self-service status';
   const permission=legacy?'allowUsageCommand permission':'self:usage scope';
@@ -228,25 +251,34 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  }
  // These permissions are independent. Neither a refusal nor a missing proxy
  // route on one endpoint should hide measurements from the other.
- const [legacy,self]=await Promise.all([probe('usage'),config.liveQuotaRefresh===true?probe('meStatus'):undefined]);
+ const live=mode===undefined?config.liveQuotaRefresh===true:mode==='live';
+ const [legacy,self]=await Promise.all([probe('usage'),live?probe('meStatus'):undefined]);
  if(signal?.aborted)throw new GatewayError('OmniRoute request cancelled','cancelled');
  const report:Report={provider:PROVIDER,fetchedAt:Date.now(),limits:[],notes:[]};
- const secrets=[key,envKey],readings:AccountReadings=new Map();
- const labelText:UsageLabeler=(value,fallback,privateId)=>safeLabel(typeof value==='string'?redactCredentials(value,privateId?[...secrets,privateId]:secrets):value,fallback);
+ const secrets=[key,envKey],readings:AccountReadings=new Map(),privateParts=new Map<number,Set<string>>();
+ const labelText:UsageLabeler=(value,fallback,privateId)=>{
+  if(typeof value!=='string')return fallback;
+  // Real identifiers can be embedded in labels; a one-letter fixture or ID
+  // is not leaked merely by occurring inside an unrelated provider name.
+  const withId=privateId && (privateId.length>=8 || value.trim()===privateId.trim());
+  return safeLabel(redactCredentials(value,withId?[...secrets,privateId]:secrets),fallback);
+ };
+ const warning=config.quotaWarningPercent/100;
  const personal=asRecord(legacy.data?.personal);
  if(personal)mapPersonal(report,personal);
  const weekly=report.limits.find(row=>row.id==='personal:weekly');
  const providers=legacy.data?.providers,provider=legacy.data?.provider;
- mapAccounts(readings,Array.isArray(providers)&&providers.length?providers:provider?[provider]:[],labelText,'usage');
+ mapAccounts(readings,Array.isArray(providers)&&providers.length?providers:provider?[provider]:[],labelText,'usage',warning,privateParts);
  if(self?.data){
   const accounts=self.data.accountQuotas,account=self.data.accountQuota;
-  mapAccounts(readings,Array.isArray(accounts)&&accounts.length?accounts:account?[account]:[],labelText,'meStatus');
+  mapAccounts(readings,Array.isArray(accounts)&&accounts.length?accounts:account?[account]:[],labelText,'meStatus',warning,privateParts);
  }
  const personalCount=report.limits.length;
  for(const {latest,windows} of readings.values()){
   for(const {row,snapshot} of windows.values()){
    if(snapshot!==latest)row.notes=[accountUnconfirmed];
    if(snapshot.stale || latest.stale)(row.notes??=[]).push(accountStale);
+   if(snapshot.fetchedAt<=report.fetchedAt)upstreamSampleTimes.set(row,Number.isFinite(snapshot.fetchedAt)?snapshot.fetchedAt:null);
    report.limits.push(row);
   }
  }
@@ -268,6 +300,7 @@ export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetc
  if(hasReadings)report.notes.push(CACHED_QUOTA_CONTEXT);
  else if(legacy.data)report.notes.push(missingQuotaContext);
  if(!usable)report.notes.push('No usable usage data is available; this does not mean zero usage.');
+ if(privateParts.size)privateAccountParts.set(report,privateParts);
  return report;
 }
 function accountLabel(value:string|undefined,fallback:string):string{
@@ -293,8 +326,9 @@ export function accountProvider(row:UsageLimit):string{
 }
 
 /** Why a row cannot describe a current window as of the snapshot's fetch time. */
-export function usageFreshness(row:UsageLimit):'stale'|'unconfirmed'|'expired'|undefined{
- if(row.notes?.includes(windowExpired))return 'expired';
+export function usageFreshness(row:UsageLimit,now?:number):'stale'|'unconfirmed'|'expired'|undefined{
+ const {resetsAt,resetLabel}=row.window??{};
+ if(row.notes?.includes(windowExpired) || (now!==undefined && !resetLabel && resetsAt!==undefined && resetsAt<=now))return 'expired';
  if(row.notes?.includes(accountStale))return 'stale';
  if(row.notes?.includes(accountUnconfirmed) || row.notes?.includes(weeklyUnconfirmed))return 'unconfirmed';
  return undefined;
@@ -388,9 +422,15 @@ function nativeReport(report:UsageReport):UsageReport{
  report.notes=notes;
  return report;
 }
-export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string):UsageProvider{
- // Only live reports include self-service budgets.
- return {id:PROVIDER,cacheVersion:config.liveQuotaRefresh===true?24:23,retainLastGoodOnFailure:false,validatesCredentials:false,
+export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string,insights?:UsageInsights):UsageProvider{
+ // Stored and live reports and differing warning percentages cannot share a native cache.
+ const cacheVersion=25+2*(config.quotaWarningPercent-1)+Number(config.liveQuotaRefresh===true);
+ return {id:PROVIDER,cacheVersion,retainLastGoodOnFailure:false,validatesCredentials:false,
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
- fetchUsage:async(params,ctx)=>nativeReport(await fetchUsageSnapshot(config,params.credential.apiKey,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey))};
+ fetchUsage:async(params,ctx)=>{
+  const key=params.credential.apiKey;
+  const report=await fetchUsageSnapshot(config,key,fetchImpl ?? ctx.fetch as typeof fetch,params.signal,envKey);
+  insights?.observe(key,report);
+  return nativeReport(report);
+ }};
 }
