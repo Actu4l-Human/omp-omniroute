@@ -3,6 +3,7 @@ import type {ContextMeasurement} from './context-metrics.ts';
 import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
 import { containsCredential, redactCredentials } from './redaction.ts';
+import {parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 
 /** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
@@ -56,6 +57,7 @@ export interface RequestRecord extends GatewayHints {
   measurement?:ContextMeasurement;
   cacheWriteTier?:'short'|'long';
   gatewayLatencyMs?:number;
+  requestedCompression?:CompressionSetting|'other';
   compression?:{mode:typeof COMPRESSION_MODES[number];source:typeof COMPRESSION_SOURCES[number];beforeTokens?:number;afterTokens?:number};
   startedAt:string; finishedAt:string; elapsedMs:number; ttftMs?:number; outcome:string;
   /** Provider waits, including unbilled HTTP retries. Delay is scheduled, not measured. */
@@ -199,7 +201,7 @@ export function redactText(s:string,secrets:string[]=[]):string {
 export function sessionTag(sessionId:string):string {
   return 'omp-'+createHash('sha256').update('omp-omniroute/session/'+sessionId).digest('hex').slice(0,32);
 }
-export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={},compression?:'off'|'default'):Record<string,string> {
+export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={},compression?:CompressionRequest):Record<string,string> {
   const result={...headers};
   const set=(name:string,value:string)=>{for(const old of Object.keys(result))if(old.toLowerCase()===name.toLowerCase())delete result[old];result[name]=value;};
   if(sessionId) {
@@ -269,6 +271,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   };
   let served:Tier|undefined;
   let cacheEligibility:'eligible'|'ineligible'|'bypass'|undefined;
+  let requestedCompression:RequestRecord['requestedCompression'];
   let retries:RequestRecord['retries'];
   let emptyRetry=false;
   const resetAttempt=()=>{info={};served=reasoningTokens=undefined;emptyRetry=false;};
@@ -357,6 +360,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     /** Actual dispatch, with either a fresh payload or the last staged selection. */
     payload(payload?:unknown,serializedBody?:string,bypassCache=false) {
       resetAttempt();
+      requestedCompression=undefined;
       if(!inspect)return;
       retireFailure();
       dispatched=true;
@@ -371,6 +375,13 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     cacheBypassed() {
       cacheEligibility='bypass';
+    },
+    compressionRequest(value:string|null):void {
+      if(!inspect)return;
+      if(value===null){requestedCompression='inherit';return;}
+      const setting=parseCompressionSetting(value);
+      requestedCompression=setting&&setting!=='inherit'&&!containsCredential(value,secrets)&&
+        (value===setting||!containsCredential(setting,secrets))?setting:'other';
     },
     /** Non-2xx responses can bypass OMP's response hook. Don't count them as hook observations. */
     failedResponse(status:number) {
@@ -453,6 +464,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     /** Host-discarded attempt (empty completion / provider error). Keeps only a count, a bounded reason, tokens and reported cost. */
     discarded(message:unknown,reason:unknown):void {
+      requestedCompression=undefined;
       if(!inspect){resetAttempt();return;}
       discardedCount++;
       const bucket=reason==='empty-completion'||reason==='provider-error'?reason:'other';
@@ -482,6 +494,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const ttl=obj(usage.cttl),short=(nonnegative(ttl.ephemeral5m)??0)>0,long=(nonnegative(ttl.ephemeral1h)??0)>0;
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
         ...(info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
+        ...(requestedCompression!==undefined?{requestedCompression}:{}),
         ...(ttftMs!==undefined?{ttftMs}:{}),
         ...(originalTotal!==null && short!==long?{cacheWriteTier:long?'long':'short'}:{}),
         ...(retries?{retries:{...retries,reasons:{...retries.reasons}}}:{}),

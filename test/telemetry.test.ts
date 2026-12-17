@@ -35,9 +35,9 @@ test('request controls preserve other headers and use stable opaque session attr
   assert.deepEqual(buildRequestHeaders(off,'session'),{'X-OmniRoute-Session-Id':sessionTag('session')});
   assert.deepEqual(buildRequestHeaders(off),{});
   assert.equal(buildRequestHeaders({...off,noLog:true})['x-omniroute-no-log'],'true');assert.equal(a['x-omniroute-no-log'],undefined);
-  const inherited={'X-OmniRoute-Compression':'gateway-profile'};
+  const inherited={'X-OmniRoute-Compression':'gateway-profile','x-omniroute-COMPRESSION':'off'};
   assert.deepEqual(buildRequestHeaders(off,undefined,inherited),inherited);
-  for(const override of ['off','default'] as const){
+  for(const override of ['off','default','safe','allow-lossy','engine:rtk'] as const){
     assert.deepEqual(buildRequestHeaders(off,undefined,inherited,override),{'x-omniroute-compression':override});
   }
 });
@@ -602,6 +602,7 @@ test('failed-attempt evidence is not counted again on discard, retry notificatio
 test('final gateway routing and compression evidence contains only bounded aggregates and public routes',()=>{
   const o=createRequestObserver('combo/fixture','estimated',0,['private-model'],true,128000);
   o.payload({temperature:0,reasoning:{summary:'concise'}});
+  o.compressionRequest('EnGiNe: RTK');
   o.response({status:200,headers:{
     'x-omniroute-account-fallbacks':'3','x-omniroute-account-fallback-reasons':'http_429,capacity,http_429,private-connection',
     'x-omniroute-selected-connection-id':'private-connection','x-omniroute-selected-connection-plan':'private-plan',
@@ -616,6 +617,7 @@ test('final gateway routing and compression evidence contains only bounded aggre
   assert.equal(r.sameAccountRetries,1);assert.equal(r.routingWaitMs,27);
   assert.deepEqual(r.emergencyFallback,{from:'cx/requested',to:'example/served'});
   assert.equal(r.contextWindow,32768);assert.equal(r.contextWindowBelowRequested,true);
+  assert.equal(r.requestedCompression,'engine:rtk');
   assert.deepEqual(r.compression,{mode:'stacked',source:'active-profile',beforeTokens:500,afterTokens:320});
   assert.deepEqual(r.requestedReasoning,{summary:'concise'});assert.equal(r.reasoningSummaryObserved,true);
   assert.doesNotMatch(JSON.stringify(r),/private-/);
@@ -627,7 +629,21 @@ test('final gateway routing and compression evidence contains only bounded aggre
   }});
   const next=o.finish({stopReason:'stop'},90);
   for(const field of ['accountFallbacks','accountFallbackReasons','sameAccountRetries','routingWaitMs','emergencyFallback','contextWindow',
-    'contextWindowBelowRequested','compression','reasoningSummaryObserved'] as const)assert.equal(next[field],undefined,field);
+    'contextWindowBelowRequested','requestedCompression','compression','reasoningSummaryObserved'] as const)assert.equal(next[field],undefined,field);
+});
+
+test('compression inspection distinguishes an absent header, unknown directives and credential echoes',()=>{
+  const o=createRequestObserver('fixture','estimated',0,['engine:rtk']);
+  for(const [header,expected] of [[null,'inherit'],['inherit','other'],['private-profile','other'],
+    ['engine:rtk','other'],['EnGiNe: RTK','other'],['allow-lossy','allow-lossy']] as const){
+    o.payload({});
+    o.compressionRequest(header);
+    const r=o.finish({stopReason:'stop'},1);
+    assert.equal(r.requestedCompression,expected);
+    assert.doesNotMatch(JSON.stringify(r),/private-profile|engine:rtk/);
+  }
+  o.discarded({usage:{totalTokens:1}},'provider-error');
+  assert.equal(Object.hasOwn(o.finish({stopReason:'error'},2),'requestedCompression'),false);
 });
 
 test('cache outcomes distinguish request exclusions and unknowns from an observed miss',()=>{

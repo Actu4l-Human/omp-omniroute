@@ -103,7 +103,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
-    gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
+    gatewayLatencyMs,requestedCompression,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
     ...(record.measurement?{measurement:record.measurement}:{}),
     gatewayVersion,status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,
@@ -113,6 +113,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,
     discardedAttempts,retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
+    ...(requestedCompression!==undefined?{requestedCompression}:{}),
     gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency};
 }
 

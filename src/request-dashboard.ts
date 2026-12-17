@@ -130,10 +130,15 @@ function cacheDetails(row:RequestRecord):Details {
   const {cacheRead,cacheWrite}=row.tokens??{};
   if(cacheRead!==undefined)items.push(['Provider prompt cache · read',`${measurement(cacheRead)} tokens${row.cacheHit?' · may be replayed':''}`]);
   if(cacheWrite!==undefined)items.push(['Provider prompt cache · write',`${measurement(cacheWrite)} tokens${row.cacheHit?' · may be replayed':''}`]);
-  if(row.compression){
-    const {mode,source,beforeTokens,afterTokens}=row.compression;
-    items.push(['Compression',`${mode} · ${source}`]);
-    if(beforeTokens!==undefined&&afterTokens!==undefined)items.push(['Compression token change',`${measurement(beforeTokens)} → ${measurement(afterTokens)} (${measurement(afterTokens-beforeTokens)})`]);
+  const {requestedCompression,compression}=row;
+  if(requestedCompression!==undefined||compression){
+    const requested=requestedCompression==='inherit'?'inherit · no override':requestedCompression==='other'?'Unrecognized header':requestedCompression??'Not observed';
+    items.push(['Compression requested',requested],
+      ['Compression applied (gateway report)',compression?`${compression.mode} · ${compression.source}`:'Not reported']);
+    if(compression){
+      const {beforeTokens,afterTokens}=compression;
+      if(beforeTokens!==undefined&&afterTokens!==undefined)items.push(['Compression token change',`${measurement(beforeTokens)} → ${measurement(afterTokens)} (${measurement(afterTokens-beforeTokens)})`]);
+    }
   }
   return items;
 }

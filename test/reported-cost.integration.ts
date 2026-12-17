@@ -1,6 +1,7 @@
 import { test, expect } from 'bun:test';
 import {createHash} from 'node:crypto';
 import type {RequestRecord} from '../src/telemetry.ts';
+import {RequestHistory} from '../src/history.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
 import type { Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
@@ -178,6 +179,38 @@ test('adapter sends optional controls and records sanitized routing/cost metadat
   expect(inspection.cost).toEqual({source:'reported',usd:0.0123});expect(inspection.requestId).toBe('req1');
   expect(JSON.stringify(inspection)).not.toContain('hello');expect(JSON.stringify(inspection)).not.toContain('test-key');
 });
+
+test('compression inspection records the dispatched header separately from the final gateway report',async()=>{
+  const history=new RequestHistory().bind('compression-session','main');
+  const wire:(string|null)[]=[];
+  const target={...model,baseUrl:'http://127.0.0.1:20128/v1'};
+  let compression:'engine:rtk'|undefined='engine:rtk';
+  const chat=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:true,compression}),
+    onRequest:r=>history.record(r)});
+  const fetchImpl:typeof fetch=async(_url,init)=>{
+    const headers=new Headers(init?.headers);
+    wire.push(headers.get('x-omniroute-compression'));
+    const response=billingReply('chatcmpl-compression','ok',{prompt_tokens:1,completion_tokens:1,total_tokens:2});
+    if(wire.length===1)response.headers.set('X-OmniRoute-Compression','stacked; source=active-profile; tokens=700->500; rules: private-rule');
+    return response;
+  };
+  for(const headers of [{'X-OmniRoute-CoMpReSsIoN':'off'},{'X-OmniRoute-Compression':'private-profile'},{}] as Record<string,string>[]){
+    const events=chat(target,context,{apiKey:'fixture-key',fetch:fetchImpl,headers});
+    for await(const _ of events){}
+    expect((await events.result()).stopReason).toBe('stop');
+    compression=undefined;
+  }
+  expect(wire).toEqual(['engine:rtk','private-profile',null]);
+  const [absent,unknown,engine]=history.select('current')!;
+  expect(engine?.requestedCompression).toBe('engine:rtk');
+  expect(engine?.compression).toEqual({mode:'stacked',source:'active-profile',beforeTokens:700,afterTokens:500});
+  expect(unknown?.requestedCompression).toBe('other');
+  expect(unknown?.compression).toBeUndefined();
+  expect(absent?.requestedCompression).toBe('inherit');
+  expect(absent?.compression).toBeUndefined();
+  expect(JSON.stringify(history.select('current'))).not.toMatch(/private-profile|private-rule/);
+});
+
 for(const explicit of [false,true]) {
   test(`legacy stream attributes inspection and wire headers to the same ${explicit?'explicit':'fallback'} session`,async()=>{
     const fallback='fixture-fallback';const child='fixture-child';const parent='fixture-parent';

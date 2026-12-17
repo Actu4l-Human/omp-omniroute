@@ -3,9 +3,10 @@ import {guardRemoteCompactionReplay} from './compaction.ts';
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
+import type {CompressionRequest} from './compression.ts';
 import {buildRequestHeaders,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
-export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;compression?:'off'|'default';}
+export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;compression?:CompressionRequest;}
 export interface AdapterDependencies {
   getSettings():AdapterSettings;
   getPricingStatus?(modelId:string):string|undefined;
@@ -152,11 +153,13 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         if(settings.inspectRequests){
           const actual=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
           noteAuth(actual);
+          const url=input instanceof Request?input.url:input;
+          const sameOrigin=origin!==undefined&&URL.parse(url)?.origin===origin;
+          if(sameOrigin)observer?.compressionRequest(actual.get('x-omniroute-compression'));
           if(account){
-            const url=input instanceof Request?input.url:input;
             const bearer=actual.get('authorization')?.match(/^Bearer ([^\s,]+)$/i)?.[1];
             const candidate=actual.get('x-api-key') || bearer;
-            if(!candidate || !origin || URL.parse(url)?.origin!==origin || bearer && bearer!==candidate || authority && authority!==candidate)mixedAuthority=true;
+            if(!candidate || !sameOrigin || bearer && bearer!==candidate || authority && authority!==candidate)mixedAuthority=true;
             else authority=candidate;
           }
           if(actual.get('x-omniroute-no-cache')?.toLowerCase()==='true'||actual.get('cache-control')?.toLowerCase().includes('no-cache'))observer?.cacheBypassed();
