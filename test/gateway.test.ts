@@ -12,6 +12,13 @@ test('derived endpoints preserve proxy prefix and refuse arbitrary destinations'
  assert.throws(()=>gatewayUrl(config,'sessions','/../../admin'),/Invalid OmniRoute session id/);
  for(const suffix of ['/..','/.','/%2e%2e'])assert.throws(()=>gatewayUrl(config,'sessions',suffix),/Invalid OmniRoute session id/);
  assert.equal(gatewayUrl(config,'sessions','/key%3Aabc'),'https://example.test/prefix/v1/me/sessions/key%3Aabc');
+ assert.equal(gatewayUrl(config,'sessions','/as_abc'),'https://example.test/prefix/v1/me/sessions/as_abc');
+ assert.equal(gatewayUrl(config,'sessionMessages','/as_abc','limit=2&order=desc'),
+   'https://example.test/prefix/v1/me/sessions/as_abc/messages?limit=2&order=desc');
+ assert.equal(gatewayUrl(config,'sessionMessages','/key%3Aabc'),'https://example.test/prefix/v1/me/sessions/key%3Aabc/messages');
+ for(const suffix of ['','/','/..','/.','/%2e%2e','/a/b','a','/a?x','/a#x']){
+  assert.throws(()=>gatewayUrl(config,'sessionMessages',suffix),/Invalid OmniRoute session id/,JSON.stringify(suffix));
+ }
  assert.throws(()=>gatewayUrl(config,'https://evil.test' as any));
 });
 test('GET uses bearer, no redirects, bounds and sanitizes failures',async()=>{

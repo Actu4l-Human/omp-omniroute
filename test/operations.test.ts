@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig,mapCatalog} from '../src/catalog.ts';
-import {requestOperation,GatewayError} from '../src/gateway.ts';
+import {requestOperation,GatewayError,type OperationOptions} from '../src/gateway.ts';
 import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
 import {createReceipts} from '../src/receipts.ts';
@@ -324,6 +324,162 @@ test('an approval authorizes a single bounded request, never a retry or an unrel
     await assert.rejects(requestOperation(config,key,async()=>{throw new Error('must never fetch');},target),{code:'config'});
   }
 });
+
+const falJob='12345678-1234-4abc-8def-1234567890ab';
+const batch='batch_0123456789abcdef01234567';
+const file='file-0123456789abcdef01234567';
+const pool='qpr_0123456789abcdef0123456789abcdef';
+
+test('metadata reads and exact item deletes stay on the mounted gateway with no request body',async()=>{
+  const cases:readonly [string,OperationOptions,string][]=[
+    ['fal/models',{},'fal/models'],
+    ['fal/models',{query:{q:'wind & rain',category:'image-to-video',limit:'2',cursor:'Mg=='}},'fal/models?q=wind+%26+rain&category=image-to-video&limit=2&cursor=Mg%3D%3D'],
+    ['fal/models',{query:{endpoint_id:'fal-ai/example/video'}},'fal/models?endpoint_id=fal-ai%2Fexample%2Fvideo'],
+    ['batches',{},'batches'],
+    ['files',{},'files'],
+    ['batches',{query:{limit:'2',after:batch}},`batches?limit=2&after=${batch}`],
+    ['files',{query:{limit:'2',after:file,purpose:'batch_output'}},`files?limit=2&after=${file}&purpose=batch_output`],
+    ['search',{method:'GET'},'search'],
+    ['models/cw/new-model',{method:'GET'},'models/cw/new-model'],
+    ['models/health',{query:{ids:'x'}},'models/health?ids=x'],
+    [`fal/jobs/${falJob}`,{method:'DELETE'},`fal/jobs/${falJob}`],
+    [`batches/${batch}`,{method:'DELETE'},`batches/${batch}`],
+    [`files/${file}`,{method:'DELETE'},`files/${file}`],
+  ];
+  const sent:Request[]=[];
+  for(const [path,options] of cases){
+    await requestOperation(config,key,async(url,init)=>{sent.push(new Request(url,init));return Response.json({});},path,options);
+  }
+  assert.deepEqual(sent.map(r=>[r.url,r.method,r.headers.get('authorization'),r.redirect,r.body]),
+    cases.map(([,options,path])=>[`https://example.invalid/team/v1/${path}`,options.method??'GET',`Bearer ${key}`,'error',null]));
+});
+
+test('transport rejects unsupported metadata queries, methods and paths before fetch',async()=>{
+  const cases:readonly [string,OperationOptions][]=[
+    ...['refresh','connection_id','expand','status','q[]'].map((name):[string,OperationOptions]=>['fal/models',{query:{[name]:'x'}}]),
+    ['fal/models',{query:{endpoint_id:'fal-ai/example',q:'x'}}],
+    ['fal/models',{query:{limit:''}}],
+    ['fal/models',{query:{limit:2} as unknown as Record<string,string>}],
+    ['fal/models?endpoint_id=x',{}],
+    ['fal/models',{method:'POST'}],
+    ['fal/models',{method:'DELETE'}],
+    ['files',{query:{order:'asc'}}],
+    ['files',{query:{unknown:'x'}}],
+    ['batches',{query:{purpose:'batch'}}],
+    ['batches',{query:{limit:''}}],
+    [`batches/${batch}`,{query:{}}],
+    [`files/${file}`,{query:{purpose:'batch'}}],
+    [`files/${file}/content`,{query:{limit:'2'}}],
+    ['search',{query:{}}],
+    ['search',{query:{q:'x'}}],
+    ['search',{method:'POST'}],
+    ...['search/../x','search?x=1','searches','models','models/','models/health','models//x','models/../combos',
+      'models/a b','models/a%2Fb','models/.x','models/x/.','models/x?y=1'].map((path):[string,OperationOptions]=>[path,{}]),
+    ['models/cw/new-model',{query:{}}],
+    ['models/cw/new-model',{query:{ids:'x'}}],
+    ['segment',{}],
+    ['segment/x',{method:'POST',body:{content:'x'}}],
+    ['segments',{method:'POST',body:{content:'x'}}],
+  ];
+  let sent=0;
+  for(const [path,options] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>{sent++;return Response.json({});},path,options),
+      {code:'config'},`${options.method??'GET'} ${path} ${JSON.stringify(options.query)}`);
+  }
+  assert.equal(sent,0);
+});
+
+test('transport refuses bulk batch deletion, malformed item IDs and query or body on DELETE',async()=>{
+  const cases:readonly [string,OperationOptions][]=[
+    ['batches/delete-completed',{method:'DELETE'}],
+    ['files/arbitrary',{method:'DELETE'}],
+    [`batches/${batch}/cancel`,{method:'DELETE'}],
+    [`files/${file}/content`,{method:'DELETE'}],
+    ['fal/jobs/12345678-1234-1abc-8def-1234567890ab',{method:'DELETE'}],
+    ['fal/jobs/12345678-1234-4ABC-8DEF-1234567890AB',{method:'DELETE'}],
+    [`fal/jobs/${falJob}/result`,{method:'DELETE'}],
+    [`fal/jobs/${falJob}`,{method:'POST'}],
+    [`fal/jobs/${falJob}`,{method:'DELETE',query:{result:'false'}}],
+    [`fal/jobs/${falJob}`,{method:'DELETE',query:{}}],
+    [`batches/${batch}`,{method:'DELETE',query:{}}],
+    [`files/${file}`,{method:'DELETE',query:{after:file}}],
+    [`fal/jobs/${falJob}`,{method:'DELETE',body:{reason:'test'}}],
+    [`batches/${batch}`,{method:'DELETE',body:{}}],
+    [`files/${file}`,{method:'DELETE',body:{}}],
+  ];
+  let sent=0;
+  for(const [path,options] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>{sent++;return Response.json({});},path,options),
+      {code:'config'},`${path} ${JSON.stringify(options)}`);
+  }
+  assert.equal(sent,0);
+});
+
+test('Jina segmentation and quota lending send JSON to their exact mounted routes',async()=>{
+  const sent:Request[]=[];
+  const dispatch:typeof fetch=async(url,init)=>{sent.push(new Request(url,init));return Response.json({});};
+  await requestOperation(config,key,dispatch,'segment',{method:'POST',body:{content:'x'}});
+  await requestOperation(config,key,dispatch,'me/quota/codex',{method:'PATCH',body:{pool,lendingPercent:5}});
+  assert.deepEqual(await Promise.all(sent.map(async r=>[r.method,r.url,r.headers.get('authorization'),r.headers.get('content-type'),await r.json()])),[
+    ['POST','https://example.invalid/team/v1/segment',`Bearer ${key}`,'application/json',{content:'x'}],
+    ['PATCH','https://example.invalid/team/v1/me/quota/codex',`Bearer ${key}`,'application/json',{pool,lendingPercent:5}],
+  ]);
+});
+
+test('quota transport rejects PATCH outside lending and refuses malformed consent before fetch',async()=>{
+  const body={pool,lendingPercent:5};
+  const path='me/quota/codex';
+  const cases:readonly [string,OperationOptions][]=[
+    ...['combos','me/quota/../x','me/quota/Codex','files'].map((target):[string,OperationOptions]=>[target,{method:'PATCH',body}]),
+    [path,{method:'GET',body}],
+    [path,{method:'POST',body}],
+    [path,{method:'PATCH',query:{},body}],
+    [path,{method:'PATCH',query:{pool},body}],
+    [path,{method:'PATCH'}],
+    ...[{...body,extra:true},{pool},{lendingPercent:5},{...body,pool:'x'},
+      ...[101,-1,1.5,'5'].map(lendingPercent=>({...body,lendingPercent})),
+      {...body,lendingPercent:0,lendingUntil:4070908800000},
+      ...[5,1.5,8_640_000_000_000_001].map(lendingUntil=>({...body,lendingUntil})),
+    ].map((invalid):[string,OperationOptions]=>[path,{method:'PATCH',body:invalid}]),
+  ];
+  let sent=0;
+  for(const [target,options] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>{sent++;return Response.json({});},target,options),
+      {code:'config'},`${target} ${JSON.stringify(options)}`);
+  }
+  assert.equal(sent,0);
+});
+
+test('PATCH rate-limit failures expose only bounded integer Retry-After seconds',async()=>{
+  const cases=[['42',42],['abc',undefined],['0',undefined],['999999',undefined],['86401',undefined]] as const;
+  for(const [header,seconds] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>Response.json({},{status:429,headers:{'retry-after':header}}),
+      'me/quota/codex',{method:'PATCH',body:{pool,lendingPercent:5}}),
+      error=>error instanceof GatewayError && error.code==='http' && error.status===429 && error.retryAfterSeconds===seconds,
+      `Retry-After: ${header}`);
+  }
+});
+
+for(const [name,path,options] of [
+  ['Fal cancellation',`fal/jobs/${falJob}`,{method:'DELETE'}],
+  ['quota lending','me/quota/codex',{method:'PATCH',body:{pool,lendingPercent:0}}],
+] as const){
+  test(`${name} cannot dispatch without a fresh one-use approval`,async()=>{
+    const h=fixture();
+    await h.run(async op=>{await op.request(path,options);});
+    assert.deepEqual(h.calls,[]);
+    assert.match(h.notices.pop()??'',/new interactive confirmation/i);
+    let first:unknown;
+    await h.run(async op=>{
+      if(!await op.confirm('Review change?','Apply one remote change.'))return;
+      first=await op.request(path,options);
+      await op.request(path,options);
+    });
+    assert.deepEqual(first,{success:true});
+    assert.deepEqual(h.calls,[`https://example.invalid/team/v1/${path}`]);
+    assert.match(h.notices.pop()??'',/new interactive confirmation/i);
+  });
+}
 
 test('no post or live quota probe survives lost consent, credential, session or owner',async()=>{
   for(const before of ['cancel','rpc','rotate','retire','branch','move']){
