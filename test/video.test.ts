@@ -9,8 +9,10 @@ import {dirname,join,sep} from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
+import {RequestHistory} from '../src/history.ts';
+import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
+import type {Registration} from '../src/registration.ts';
 import {registerVideo} from '../src/video.ts';
-import type {Operation} from '../src/operations.ts';
 import {credentialDigest} from '../src/redaction.ts';
 import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
@@ -35,7 +37,7 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
   provider==='omniroute' && id==='video-session'?key:undefined,
   options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number;catalog?:()=>Catalog;
     owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean;guard?:(ctx:ExtensionContext,key:string)=>string|undefined;
-    watch?:(ctx:ExtensionContext,id:string)=>Promise<void>}={}) {
+    foreground?:(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
@@ -51,13 +53,19 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs};
-  const action=registerVideo({pi,add:pi.registerCommand},settings,async(input,init)=>{
+  const fetchImpl:typeof fetch=async(input,init)=>{
     const headers=new Headers(init?.headers);
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
       auth:headers.get('authorization')});
     marks.push(headers.get('idempotency-key'));
     return serve();
-  },options.wireSessionId,options.catalog,options.owns,options.ownsCatalog,options.guard,options.watch);
+  };
+  const provider={inspection:new RequestHistory().bind('video-session','main'),ownsSource:options.owns??(()=>true),
+    ownsCatalog:options.ownsCatalog??(()=>false),wireSessionId:options.wireSessionId??((context:ExtensionContext)=>context.sessionManager.getSessionId()),
+    state:{config:settings,catalog:mapCatalog({data:[]},settings)}} as unknown as Registration;
+  const foreground=options.foreground??((ctx,work)=>runOperation({ctx,provider,fetchImpl},work));
+  const action=registerVideo({pi,add:pi.registerCommand},settings,fetchImpl,options.wireSessionId,
+    options.catalog,options.owns,options.ownsCatalog,options.guard,foreground);
   const command=commands.get('media video')!;
   const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
@@ -91,6 +99,176 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
+
+const falEndpoint='bytedance/seedance-2.5/text-to-video';
+const discoveryPath=`${root}/v1/fal/models`;
+const invalidDiscovery='The gateway returned an invalid or oversized Fal discovery response.';
+const privateDiscovery='Remove private identifiers or secrets from the Fal discovery arguments. No request sent.';
+function discoveryReport(notices:readonly {message:string;type?:string}[]):OperationReport {
+  assert.equal(notices.length,1);
+  assert.equal(notices[0].type,'info');
+  return JSON.parse(notices[0].message) as OperationReport;
+}
+
+test('Fal endpoint discovery sends one scoped metadata GET and projects only safe catalog fields',async t=>{
+  const h=harness(t,()=>Response.json({
+    models:[{endpoint_id:falEndpoint,metadata:{category:'image-to-video',kind:'inference',description:'private-metadata'},
+      url:'https://private.invalid/model'}, {endpoint_id:'fal-ai/../bad-id'}],has_more:true,next_cursor:'Mw==',
+  }),async(provider,id)=>provider==='omniroute' && id==='wire-session'?'wire-key':'transcript-key',
+  {wireSessionId:ctx=>ctx.sessionManager.getSessionId()==='video-session'?'wire-session':undefined});
+  h.ctx.ui.confirm=async()=>assert.fail('Fal metadata reads do not ask for paid approval');
+  h.ctx.isIdle=()=>false;
+  await h.run('endpoints --limit 2 --category image-to-video --cursor Mg== "wind & rain"',false);
+  assert.deepEqual(h.requests,[{url:`${discoveryPath}?q=wind+%26+rain&category=image-to-video&limit=2&cursor=Mg%3D%3D`,
+    method:'GET',body:undefined,auth:'Bearer wire-key'}]);
+  const report=discoveryReport(h.notices);
+  assert.equal(report.title,'Fal endpoints');
+  assert.deepEqual(report.headers,['Endpoint ID','Category','Kind']);
+  assert.deepEqual(report.rows,[{cells:[falEndpoint,'image-to-video','inference']}]);
+  assert.deepEqual(report.notes,['Next page: use --cursor Mw== with the same filters and limit.']);
+  assert.doesNotMatch(h.notices[0].message,/private-metadata|private\.invalid|bad-id|wind & rain|wire-key|transcript-key/);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('Fal endpoint listing defaults to 20 and will not expose unsafe cursors or duplicate IDs',async t=>{
+  const h=harness(t,()=>Response.json({models:[{endpoint_id:falEndpoint},{endpoint_id:falEndpoint,metadata:{kind:'training'}},
+    {endpoint_id:`fal-ai/${key}`},{endpoint_id:'fal-ai/sample',metadata:{category:'bad category',kind:'unknown'}}],
+    has_more:true,next_cursor:key}));
+  await h.run('endpoints');
+  assert.deepEqual(h.requests.map(r=>r.url),[`${discoveryPath}?limit=20`]);
+  const report=discoveryReport(h.notices);
+  assert.deepEqual(report.rows,[{cells:[falEndpoint,'—','—']},{cells:['fal-ai/sample','—','—']}]);
+  assert.deepEqual(report.notes,['More endpoints are available, but the gateway cursor cannot be displayed safely.']);
+  assert.doesNotMatch(h.notices[0].message,/fixture-effective|bad category|training/);
+});
+
+test('Fal endpoint listing treats a quoted option-looking phrase as query after the option delimiter',async t=>{
+  const h=harness(t,()=>Response.json({models:[],has_more:false}));
+  await h.run("endpoints --limit 1 -- '--limit 51'");
+  assert.deepEqual(h.requests.map(r=>r.url),[`${discoveryPath}?q=--limit+51&limit=1`]);
+  const report=discoveryReport(h.notices);
+  assert.deepEqual(report.rows,[]);
+  assert.equal(report.empty,'No matching Fal endpoints.');
+  assert.deepEqual(report.notes,[]);
+});
+
+test('invalid Fal discovery syntax and private arguments never trigger a request',async t=>{
+  const h=harness(t,()=>assert.fail('Invalid Fal discovery request reached fetch'));
+  h.ctx.ui.confirm=async()=>assert.fail('Invalid Fal discovery request reached confirmation');
+  const listUsage='Usage: /omniroute media video endpoints [--category <c>] [--limit <n>] [--cursor <c>] [query...]';
+  const detailUsage='Usage: /omniroute media video endpoint <endpoint_id>';
+  for(const args of ['endpoints --limit 51','endpoints --limit 2 --limit 3','endpoints --category','endpoints --cursor ""',
+    'endpoints --category=image-to-video','endpoints --expand models','endpoints rain --limit 2',
+    'endpoints wind"rain"','endpoints "unclosed','endpoints ""','endpoints "   "','endpoints bad\u001btext',
+    'endpoints --cursor abc=def',`endpoints ${'x'.repeat(257)}`,`endpoints '${'x'.repeat(2048)}'`,
+    'endpoint fal-ai/../x','endpoint x',`endpoint ${falEndpoint} extra`]){
+    h.notices.length=0;
+    await h.run(args);
+    assert.deepEqual(h.notices,[{type:'warning',message:args.startsWith('endpoints ')?listUsage:detailUsage}],args);
+  }
+  for(const args of [`endpoints ${key}`,`endpoints --category ${key}`,`endpoints --cursor ${key}`,
+    `endpoint fal-ai/${key}`,'endpoints "Bearer private-token"']){
+    h.notices.length=0;
+    await h.run(args);
+    assert.deepEqual(h.notices,[{type:'warning',message:privateDiscovery}]);
+  }
+  assert.deepEqual(h.requests,[]);
+});
+
+test('Fal endpoint detail renders bounded field types without exposing schema values',async t=>{
+  const h=harness(t,()=>Response.json({endpoint_id:falEndpoint,openapi:{private_schema:'private-schema'},capabilities:{
+    category:'text-to-video',kind:'inference',verification:'schema-validated',
+    transports:{direct:false,queue:true,stream:true,realtime:false,'http-websocket':true},
+    required:['private-required'],reasoning:'private-reasoning',
+    inputs:{prompt:{type:'string',description:'private-description',default:'private-default'},reference:{$ref:'#/private-reference'},
+      mixed:{type:['string','number','string','null']},[key]:{type:'object'},'invalid field':{type:'string'},
+      ...Object.fromEntries(Array.from({length:20},(_,i)=>[`field${i}`,{type:'integer'}]))},
+    transport_inputs:{stream:{inputs:{seed:{type:'integer'}}},realtime:{inputs:{hidden:{type:'array'}}}},
+  }}));
+  let confirms=0;
+  h.ctx.isIdle=()=>true;
+  h.ctx.ui.confirm=async()=>{confirms++;return false;};
+  await h.run(`endpoint "${falEndpoint}"`);
+  assert.equal(confirms,0);
+  assert.deepEqual(h.requests,[{url:`${discoveryPath}?endpoint_id=bytedance%2Fseedance-2.5%2Ftext-to-video`,
+    method:'GET',body:undefined,auth:`Bearer ${key}`}]);
+  const report=discoveryReport(h.notices);
+  assert.equal(report.title,'Fal endpoint');
+  assert.deepEqual(report.headers,['Endpoint ID','Category','Kind','Transports','Verification']);
+  assert.deepEqual(report.rows,[{cells:[falEndpoint,'text-to-video','inference','queue, stream, http-websocket','schema-validated'],details:[
+    'Input fields (direct; first 20 shown):','prompt: string','reference: unknown','mixed: null | number | string',
+    ...Array.from({length:17},(_,i)=>`field${i}: integer`),'Input fields (stream):','seed: integer',
+  ]}]);
+  assert.doesNotMatch(h.notices[0].message,/private-|fixture-effective|invalid field|hidden/);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('Fal discovery declines malformed, oversized or mismatched responses without exposing upstream text',async t=>{
+  const cases:[string,()=>Response][]=[
+    [`endpoint ${falEndpoint}`,()=>Response.json({endpoint_id:'fal-ai/other-endpoint',capabilities:{
+      verification:'schema-validated',transports:{direct:true,queue:true,stream:false,realtime:false,'http-websocket':false},inputs:{}}})],
+    ['endpoints',()=>Response.json({models:[{endpoint_id:'fal-ai/../bad-id'}],has_more:false})],
+    ['endpoints',()=>Response.json({models:[],has_more:true,next_cursor:23})],
+    ['endpoints --limit 1',()=>Response.json({models:[{endpoint_id:falEndpoint},{endpoint_id:'fal-ai/sample'}],has_more:false})],
+    ['endpoints',()=>Response.json({models:[],has_more:false,error:{message:'private-error'}})],
+    ['endpoints',()=>Response.json({models:[],has_more:false,allowed:false})],
+    ['endpoints',()=>new Response('{"models":["private-error"', {headers:{'content-type':'application/json'}})],
+    ['endpoints',()=>new Response(`{"models":[],"has_more":false,"payload":${'['.repeat(200)}"private-error"${']'.repeat(200)}}`,
+      {headers:{'content-type':'application/json'}})],
+    ['endpoints',()=>Response.json({models:[],has_more:false,payload:'private-error'.repeat(100_000)})],
+  ];
+  for(const [args,response] of cases){
+    const h=harness(t,response);
+    await h.run(args);
+    assert.equal(h.requests.length,1,args);
+    assert.deepEqual(h.notices,[{type:'warning',message:invalidDiscovery}],args);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+test('Fal endpoint discovery maps failed gateway reads to fixed notices without replay',async t=>{
+  for(const [args,status,message] of [
+    ['endpoints',400,'Fal discovery rejected the query or endpoint definition.'],
+    ['endpoints',422,'Fal discovery rejected the query or endpoint definition.'],
+    ['endpoints',401,'Fal discovery is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['endpoints',403,'Fal discovery is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['endpoints',404,'Fal endpoint discovery is unavailable on this gateway.'],
+    [`endpoint ${falEndpoint}`,404,'Fal endpoint not found, or Fal endpoint discovery is unavailable.'],
+    ['endpoints',429,'Fal discovery is rate limited. Try again later.'],
+    ['endpoints',408,'Fal discovery timed out.'],
+    ['endpoints',504,'Fal discovery timed out.'],
+    ['endpoints',503,'Fal discovery failed. Check the gateway and Fal connection.'],
+  ] as const){
+    const h=harness(t,()=>Response.json({error:{message:'private-error'}},{status}));
+    await h.run(args);
+    assert.equal(h.requests.length,1,`${status} ${args}`);
+    assert.deepEqual(h.notices,[{type:'warning',message}],`${status} ${args}`);
+  }
+  for(const serve of [()=>{throw new Error('private-network-error');},()=>Response.redirect('https://private.invalid/redirect')]){
+    const h=harness(t,serve);
+    await h.run('endpoints');
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.notices,[{type:'warning',message:'Fal discovery failed. Check the gateway and Fal connection.'}]);
+  }
+});
+
+test('Fal discovery is foreground-only and discards a response after source retirement',async t=>{
+  let ownsSource=true;
+  const started=Promise.withResolvers<void>(),reply=Promise.withResolvers<Response>();
+  const h=harness(t,()=>{started.resolve();return reply.promise;},undefined,{owns:()=>ownsSource});
+  for(const args of ['--background endpoints',`--background endpoint ${falEndpoint}`]){
+    await h.run(args);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.notices.splice(0),[{type:'warning',message:'Use --background with generate or queue in a host with native jobs.'}]);
+  }
+  const running=h.run('endpoints');
+  await Promise.race([started.promise,running.then(()=>assert.fail('The discovery request did not start'))]);
+  ownsSource=false;
+  reply.resolve(Response.json({models:[{endpoint_id:falEndpoint}],has_more:false}));
+  await running;
+  assert.deepEqual(h.notices,[]);
+  assert.deepEqual(h.files(),[]);
+});
 
 function paidCommand(t:TestContext,args:string) {
   return harness(t,()=>args===queue?Response.json({id:job,status:'IN_QUEUE'},{status:202}):Response.json({data:[item]}));
@@ -1133,16 +1311,18 @@ const videoCatalog=()=>mapCatalog({data:[
 
 const queueInput={action:'queue',endpoint:'bytedance/seedance-2.5/text-to-video'};
 test('a video form never treats timeout or cancellation as approval, and watch accepts only gateway Fal job IDs',async t=>{
-  const watched:string[]=[];
-  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE'},{status:202}),undefined,{watch:async(_ctx,id)=>{watched.push(id);}});
+  let foregroundCalls=0;
+  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE'},{status:202}),undefined,{foreground:async()=>{foregroundCalls++;}});
   let result:unknown,approvals=0;
   Object.assign(h.ctx.ui,{formDialog:async()=>result,confirm:async()=>{approvals++;return true;}});
   await h.run('form');result={data:{...queueInput,prompt},timedOut:true};await h.run('form');
   assert.equal(approvals,0);assert.deepEqual(h.requests,[]);
   result={data:{...queueInput,prompt}};await h.run('form');assert.equal(approvals,1);
   assert.deepEqual(h.requests.map(r=>r.body),[{endpoint_id:queueInput.endpoint,transport:'queue',input:{prompt}}]);
-  await h.run('watch upstream-123');await h.run(`watch ${job} extra`);await h.run(`watch ${job}`);
-  assert.deepEqual(watched,[job]);assert.equal(h.requests.length,1);
+  await h.run('watch upstream-123');await h.run(`watch ${job} extra`);
+  assert.equal(foregroundCalls,0);
+  await h.run(`watch ${job}`);
+  assert.equal(foregroundCalls,1);assert.equal(h.requests.length,1);
 });
 
 function videoOperation(h:ReturnType<typeof harness>,overrides:Partial<Operation>={}):Operation {

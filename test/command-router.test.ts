@@ -104,6 +104,17 @@ test('leaf suggestions do not advertise unavailable background, remote-agent or 
     assert.ok(enabled.complete(value).some(item=>item.value.trim()===value),value);
   }
 });
+test('Fal discovery completion suggests only the verbs, and only when video is enabled',async()=>{
+  for(const composer of ['false','true'])for(const video of ['false','true']){
+    const h=await session({...environment,OMNIROUTE_COMPOSER:composer,OMNIROUTE_VIDEO:video});
+    const values=(prefix:string)=>h.complete(prefix).map(item=>item.value.trim());
+    assert.deepEqual(values('media video end'),video==='true'?['media video endpoints','media video endpoint']:[]);
+    for(const prefix of ['media video endpoints --l','media video endpoint bytedance/','media video --background end'])
+      assert.deepEqual(values(prefix),[]);
+    assert.deepEqual(h.requests,[]);
+    assert.equal(h.credentials,0);
+  }
+});
 test('unknown, unavailable and malformed commands never dispatch a nearby operation or reflect untrusted input',async()=>{
   const h=await session({...environment,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   for(const text of ['usage-live private-marker','media video private-marker','usage live private-marker',
