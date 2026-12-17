@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {buildRequestHeaders} from '../src/telemetry.ts';
-import {browseSessions,fetchSessions,fetchSessionDetail,mapSessions,sessionPage} from '../src/sessions.ts';
+import {browseSessions,fetchSessions,fetchSessionDetail,fetchSessionMessages,mapSessions,mapTranscript,sessionPage} from '../src/sessions.ts';
 import {querySessions} from '../src/session-query.ts';
 import {readConfig} from '../src/catalog.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/proxy/v1'});
@@ -317,4 +317,100 @@ test('session browsing stops a pending request on caller cancellation or the con
   await assert.rejects(browseSessions(short,'fixture-key',{id:session.id},pending,new AbortController().signal),{code:'timeout'});
   assert.equal(sent?.aborted,true);
   assert.equal(calls,2);
+});
+
+const transcriptId='as_abc';
+const transcriptRow=(id:number)=>({id,sessionId:transcriptId,apiKeyId:'private-key-id',
+  timestamp:'2026-11-10T00:00:00Z',provider:'codex',model:'gpt-example',success:true,truncated:false,
+  user:null,assistant:null,tools:[]});
+const transcriptPayload=(messages:unknown[],nextCursor:unknown=null)=>({sessionId:transcriptId,capturing:true,messages,nextCursor});
+
+test('transcripts read one exact key-scoped page and project only safe viewer fields',async()=>{
+  const calls:string[]=[];
+  const fetchImpl=(async(url,init)=>{
+    calls.push(String(url));
+    assert.equal(init?.method,'GET');
+    assert.equal(new Headers(init?.headers).get('authorization'),'Bearer secret');
+    return Response.json(transcriptPayload([
+      {...transcriptRow(6),user:'hi \u001b[31mred\u001b[0m\u001b]0;title\u0007 there',assistant:'ok\r\nline2\ttext\u2028\u2029\u202e\n',
+        tools:['search','secret','env-key'],upstreamDetails:'private-metadata'},
+      {...transcriptRow(5),user:'the secret and env-key',success:false,truncated:true},
+    ],5));
+  }) as typeof fetch;
+  const page=await fetchSessionMessages(config,'secret',transcriptId,{limit:2,cursor:7,order:'desc'},fetchImpl,undefined,'env-key');
+  assert.deepEqual(calls,[`${config.baseUrl}/me/sessions/as_abc/messages?limit=2&cursor=7&order=desc`]);
+  assert.deepEqual(page,{capturing:true,nextCursor:5,omitted:0,turns:[
+    {id:6,at:'2026-11-10T00:00:00Z',provider:'codex',model:'gpt-example',ok:true,truncated:false,
+      user:'hi red there',assistant:'ok\nline2\ttext',tools:['search','[redacted]','[redacted]']},
+    {id:5,at:'2026-11-10T00:00:00Z',provider:'codex',model:'gpt-example',ok:false,truncated:true,
+      user:'the [redacted] and [redacted]',assistant:undefined,tools:[]},
+  ]});
+  assert.doesNotMatch(JSON.stringify(page),/private-|sessionId|apiKeyId|secret|env-key|\\u001b/);
+});
+
+test('transcripts reject a wrong session, invalid rows, and unreliable cursor boundaries',()=>{
+  const first=transcriptRow(6),second=transcriptRow(5);
+  const query={limit:2,cursor:7,order:'desc'} as const;
+  for(const payload of [
+    {...transcriptPayload([first]),sessionId:'other'},
+    {...transcriptPayload([first]),capturing:undefined},
+    transcriptPayload([first,second,transcriptRow(4)]),
+    transcriptPayload([second,first]),transcriptPayload([first,first]),
+    transcriptPayload([transcriptRow(7)]),transcriptPayload([transcriptRow(Number.MAX_SAFE_INTEGER+1)]),
+    transcriptPayload([{...first,sessionId:'other'}]),transcriptPayload([{...first,user:{}}]),
+    transcriptPayload([{...first,assistant:undefined}]),transcriptPayload([{...first,tools:'search'}]),
+    ...[0,1.5,'5',4].map(cursor=>transcriptPayload([first,second],cursor)),transcriptPayload([],5),
+  ])assert.throws(()=>mapTranscript(payload,transcriptId,query,[]),/invalid shape/);
+  const ascending=mapTranscript(transcriptPayload([second,first]),transcriptId,{cursor:4},[]);
+  assert.deepEqual(ascending.turns.map(turn=>turn.id),[5,6]);
+  assert.throws(()=>mapTranscript(transcriptPayload([second,first]),transcriptId,{cursor:5},[]),/invalid shape/);
+  assert.throws(()=>mapTranscript({...transcriptPayload([]),error:'private-error'},transcriptId,{},[]),
+    e=>/refused or failed/.test(String(e))&&!String(e).includes('private-error'));
+});
+
+test('transcripts clip individual fields and page by displayed UTF-8 bytes without skipping turns',()=>{
+  const messages=Array.from({length:20},(_,i)=>({...transcriptRow(i+1),user:'é'.repeat(6000),assistant:'あ'.repeat(4000),
+    tools:Array.from({length:21},(_,i)=>`tool-${i}`)}));
+  const page=mapTranscript(transcriptPayload(messages,20),transcriptId,{},[]);
+  assert.equal(page.turns[0].user?.length,4000);
+  assert.equal(page.turns[0].tools.length,20);
+  assert.equal(page.turns.length,13); // 20,000 UTF-8 bytes per displayed turn.
+  assert.equal(page.omitted,7);
+  assert.equal(page.nextCursor,13);
+  const next=mapTranscript(transcriptPayload(messages.slice(13)),transcriptId,{cursor:page.nextCursor},[]);
+  assert.deepEqual(next.turns.map(turn=>turn.id),[14,15,16,17,18,19,20]);
+  assert.equal(next.nextCursor,undefined);
+  assert.equal(mapTranscript(transcriptPayload(messages),transcriptId,{},[]).nextCursor,13);
+  assert.throws(()=>mapTranscript(transcriptPayload([...messages.slice(0,19),{...messages[19],sessionId:'other'}],20),
+    transcriptId,{},[]),/invalid shape/);
+  const disabled=mapTranscript({...transcriptPayload([transcriptRow(1)]),capturing:false},transcriptId,{},[]);
+  assert.equal(disabled.capturing,false);
+  assert.deepEqual(disabled.turns.map(turn=>turn.id),[1]);
+});
+
+test('transcript fetch rejects private and unsafe IDs locally and reports fixed gateway failures',async()=>{
+  const calls:string[]=[];
+  const fetchImpl=(async(input)=>{calls.push(String(input));return Response.json(transcriptPayload([]));}) as typeof fetch;
+  for(const id of ['bad id','..','.','a%2Fb','as_secret','as_env-key','a\n'])
+    await assert.rejects(fetchSessionMessages(config,'secret',id,{},fetchImpl,undefined,'env-key'),/Invalid session id/);
+  const aborted=AbortSignal.abort();
+  await assert.rejects(fetchSessionMessages(config,'secret',transcriptId,{},fetchImpl,aborted),{code:'cancelled'});
+  assert.deepEqual(calls,[]);
+  for(const [status,message] of [[401,/authentication failed/],[403,/require the self:usage key scope/],
+    [404,/gateway does not offer session transcripts/],[400,/request failed \(HTTP 400\)/],[503,/request failed \(HTTP 503\)/]] as const){
+    const fetchError=(async(input)=>{calls.push(String(input));return new Response('private-gateway-text',{status});}) as typeof fetch;
+    await assert.rejects(fetchSessionMessages(config,'secret',transcriptId,{},fetchError),
+      e=>message.test(String(e))&&!String(e).includes('private-gateway-text'));
+  }
+  assert.deepEqual(calls,Array(5).fill(`${config.baseUrl}/me/sessions/as_abc/messages`));
+});
+
+test('transcript fetch preserves encoded session IDs and the gateway response byte cap',async()=>{
+  const calls:string[]=[];
+  const fetchImpl=(async(input)=>{
+    calls.push(String(input));
+    return new Response('private transcript body',{headers:{'content-length':String(5*1024*1024+1)}});
+  }) as typeof fetch;
+  await assert.rejects(fetchSessionMessages(config,'secret','key:abc',{limit:1},fetchImpl),{code:'too-large'});
+  assert.deepEqual(calls,[`${config.baseUrl}/me/sessions/key%3Aabc/messages?limit=1`]);
 });

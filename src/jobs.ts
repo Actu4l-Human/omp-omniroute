@@ -1,4 +1,3 @@
-import {stripVTControlCharacters} from 'node:util';
 import type {AssistantMessage} from '@oh-my-pi/pi-ai';
 import type {ExtensionAgentIncomingMessage,ExtensionAgentRunContext} from '@oh-my-pi/pi-coding-agent';
 import {canWatch,monitorRemote,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
@@ -6,6 +5,7 @@ import type {Catalog} from './catalog.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import {stripTerminalText} from './redaction.ts';
 
 const actions=['start','agent','reattach','watch','status','cancel','steer','result','recover'] as const;
 type LifecycleAction=Exclude<typeof actions[number],'start'|'agent'|'reattach'>;
@@ -287,11 +287,7 @@ function assistantText(response:Record<string,unknown>,completedOnly=false) {
       if(content?.type==='output_text' && typeof content.text==='string')parts.push(content.text);
     }
   }
-  return cleanAssistantText(parts.join('\n'));
-}
-
-function cleanAssistantText(text:string){
-  return stripVTControlCharacters(text).replace(/\r\n/g,'\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,'');
+  return stripTerminalText(parts.join('\n'));
 }
 
 async function snapshot(op:Operation,id:string,record:Receipt){
@@ -344,7 +340,7 @@ function sharedText(op:Operation,response:Record<string,unknown>,id:string,input
     /\b(?:resp|thread|turn|msg|rs|fc|req)_[\w-]{3,}\b/i.test(text) ||
     [id,metadata?.thread_id,metadata?.turn_id].some(value=>typeof value==='string' && value.length>=3 && text.includes(value)) ||
     inputs.some(input=>{
-      const clean=cleanAssistantText(input).replace(/[\p{Cf}\p{Cs}]/gu,'').trim().replace(/\s+/gu,' ');
+      const clean=stripTerminalText(input).replace(/[\p{Cf}\p{Cs}]/gu,'').trim().replace(/\s+/gu,' ');
       return clean!=='' && folded.includes(clean);
     }))return;
   const clipped=Buffer.byteLength(text)>maxPreview;

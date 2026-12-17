@@ -1,7 +1,7 @@
 import type {Config} from './catalog.ts';
 import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,safeLabel} from './gateway.ts';
-import {containsCredential,redactCredentials} from './redaction.ts';
+import {containsCredential,redactCredentials,stripTerminalText} from './redaction.ts';
 
 /** OmniRoute GET /v1/me/sessions (key-scoped, requires the self:usage scope). */
 interface SessionTokens {input?:number;output?:number;cacheRead?:number;cacheCreation?:number;uncachedInput?:number;reasoning?:number;}
@@ -17,8 +17,14 @@ export interface AgentSessionRequest {
 }
 export interface AgentSessionDetail {session:AgentSessionSummary; recentRequests:AgentSessionRequest[];}
 export type SessionRead={offset:number;limit:number}|{id:string};
+export interface TranscriptTurn {
+  id:number;at?:string;provider?:string;model?:string;ok:boolean;tools:string[];truncated:boolean;user?:string;assistant?:string;
+}
+export interface TranscriptPage {capturing:boolean;turns:TranscriptTurn[];nextCursor?:number;omitted:number;}
+export interface TranscriptQuery {limit?:number;cursor?:number;order?:'asc'|'desc';}
+export const TRANSCRIPT_FIELD_CHARS=4000,TRANSCRIPT_PAGE_BYTES=256*1024;
 const count=(v:unknown)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0?v:undefined;
-const sessionIdPattern=/^[\w.:-]{1,256}$/;
+export const sessionIdPattern=/^[\w.:-]{1,256}$/;
 const sessionTagPattern=/^omp-[a-f0-9]{32}$/;
 const invalidShape=()=>new Error('OmniRoute sessions response has an invalid shape');
 type Secrets=readonly (string|undefined)[];
@@ -91,12 +97,14 @@ export function mapSessions(payload:unknown,filters?:URLSearchParams,secrets:Sec
 }
 
 type SessionBudget=Parameters<typeof getGatewayJson>[7];
-async function sessionPayload(config:Config,key:string|undefined,fetchImpl:typeof fetch,signal:AbortSignal|undefined,suffix:string,query?:string,budget?:SessionBudget):Promise<unknown> {
-  try {return (await getGatewayJson(config,'sessions',key,fetchImpl,signal,suffix,query,budget)).payload;}
+async function sessionPayload(config:Config,key:string|undefined,fetchImpl:typeof fetch,signal:AbortSignal|undefined,suffix:string,query?:string,budget?:SessionBudget,endpoint:'sessions'|'sessionMessages'='sessions'):Promise<unknown> {
+  try {return (await getGatewayJson(config,endpoint,key,fetchImpl,signal,suffix,query,budget)).payload;}
   catch(error){
     if(error instanceof GatewayError && error.status===403)throw new Error('OmniRoute sessions require the self:usage key scope (HTTP 403); ask your gateway administrator to enable it if desired');
     if(error instanceof GatewayError && error.status===401)throw new Error('OmniRoute sessions authentication failed (HTTP 401); check your API key');
-    if(error instanceof GatewayError && error.status===404)throw new Error(suffix?'OmniRoute session not found for this API key (HTTP 404)':'OmniRoute sessions endpoint not found (HTTP 404); it requires OmniRoute 3.8.54 or later');
+    if(error instanceof GatewayError && error.status===404)throw new Error(
+      endpoint==='sessionMessages'?'OmniRoute session not found for this API key, or the gateway does not offer session transcripts (HTTP 404)':
+      suffix?'OmniRoute session not found for this API key (HTTP 404)':'OmniRoute sessions endpoint not found (HTTP 404); it requires OmniRoute 3.8.54 or later');
     throw error;
   }
 }
@@ -120,6 +128,56 @@ export async function fetchSessionDetail(config:Config,key:string|undefined,id:s
     throw new Error('OmniRoute session detail does not match the requested filters');
   const mapped=mapSessions({sessions:[raw]},undefined,secrets);
   return {session:mapped.sessions[0],recentRequests:mapRecentRequests(root.recentRequests,secrets)};
+}
+
+/** Project a private viewer page; no raw rows or account identifiers leave this mapper. */
+export function mapTranscript(payload:unknown,id:string,query:TranscriptQuery,secrets:Secrets):TranscriptPage {
+  const root=sessionEnvelope(payload);
+  if(!root || root.sessionId!==id || typeof root.capturing!=='boolean' || !Array.isArray(root.messages) || root.messages.length>(query.limit??50))
+    throw invalidShape();
+  const ascending=query.order!=='desc',turns:TranscriptTurn[]=[];
+  let previous=query.cursor,bytes=0,clipped=false;
+  const text=(v:string|null)=>v===null?undefined:
+    redactCredentials(stripTerminalText(v.slice(0,TRANSCRIPT_FIELD_CHARS)),secrets).replace(/^\n+|\s+$/g,'')||undefined;
+  for(const candidate of root.messages){
+    const row=asRecord(candidate),turnId=count(row?.id);
+    if(!row || turnId===undefined || turnId<1 || (previous!==undefined&&(ascending?turnId<=previous:turnId>=previous)) ||
+      (row.sessionId!==undefined&&row.sessionId!==id) || (row.user!==null&&typeof row.user!=='string') ||
+      (row.assistant!==null&&typeof row.assistant!=='string') || !Array.isArray(row.tools))throw invalidShape();
+    previous=turnId;
+    // Validate the remaining cursor chain even when no more text fits on screen.
+    if(clipped)continue;
+    const user=text(row.user),assistant=text(row.assistant);
+    bytes+=Buffer.byteLength(user??'')+Buffer.byteLength(assistant??'');
+    if(bytes>TRANSCRIPT_PAGE_BYTES){clipped=true;continue;}
+    const tools:string[]=[];
+    for(let i=0;i<Math.min(row.tools.length,20);i++){
+      const label=reportLabel(row.tools[i],60,secrets);
+      if(label)tools.push(label);
+    }
+    turns.push({id:turnId,at:reportLabel(row.timestamp,40,secrets),provider:reportLabel(row.provider,120,secrets),
+      model:reportLabel(row.model,120,secrets),ok:row.success===true,tools,truncated:row.truncated===true,user,assistant});
+  }
+  let nextCursor:number|undefined;
+  if(root.nextCursor!==null&&root.nextCursor!==undefined){
+    nextCursor=count(root.nextCursor);
+    if(nextCursor===undefined || !root.messages.length || nextCursor!==previous)throw invalidShape();
+  }
+  const omitted=root.messages.length-turns.length;
+  if(omitted)nextCursor=turns.at(-1)?.id;
+  return {capturing:root.capturing,turns,nextCursor,omitted};
+}
+
+export async function fetchSessionMessages(config:Config,key:string,id:string,query:TranscriptQuery,fetchImpl:typeof fetch=fetch,
+  signal?:AbortSignal,envKey?:string):Promise<TranscriptPage> {
+  const secrets=[key,envKey];
+  if(!sessionIdPattern.test(id)||id==='.'||id==='..'||containsCredential(id,secrets))throw new Error('Invalid session id');
+  const {limit,cursor,order}=query,params=new URLSearchParams();
+  if(limit!==undefined)params.set('limit',String(limit));
+  if(cursor!==undefined)params.set('cursor',String(cursor));
+  if(order!==undefined)params.set('order',order);
+  const payload=await sessionPayload(config,key,fetchImpl,signal,'/'+encodeURIComponent(id),params.toString(),undefined,'sessionMessages');
+  return mapTranscript(payload,id,query,secrets);
 }
 
 /** Advance only from a complete, nonempty page whose rows and metadata agree. */
