@@ -6,7 +6,7 @@ Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` pro
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
-Package version: **3.3.0**. <!-- x-release-please-version -->
+Package version: **4.0.0**. <!-- x-release-please-version -->
 
 **Upgrading from 3.x?** This checkout replaces the separate `/omniroute-*` commands with one entry, `/omniroute`. Update shortcuts and automation **before** upgrading. Use `/omniroute help` for enabled topics or see the [migration guide](docs/configuration.md#commands). Old names are not aliases; a client that skips input hooks can send an unknown slash command to a model.
 
