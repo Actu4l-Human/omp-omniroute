@@ -122,6 +122,7 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
   const o=createRequestObserver('fixture-combo','estimated',0,[],true,128000);
   o.payload({temperature:0,reasoning:{summary:'concise'}});
   o.latch({name:'cache-control'});
+  o.compressionRequest('safe');
   o.response({status:200,headers:{'x-omniroute-cache':'HIT','x-omniroute-cache-latency':'synthetic',
     'x-omniroute-cache-similarity':'0.9810','x-omniroute-savings-tokens':'200','x-omniroute-response-cost':'0',
     'x-omniroute-compression':'stacked; source=active-profile; tokens=700->500; rules: private-rule',
@@ -130,10 +131,18 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
   o.sse('{"type":"response.reasoning_summary_text.delta","delta":"private-summary"}');
   active.record(o.finish({stopReason:'length'},40));
   registry.bind('another','sub').record(observed('other-model'));
-  await display(active,(term,screen)=>{
-    expect(screen()).toMatch(/omniroute[\s\S]*Cache[\s\S]*Current session/);
-    expect(screen()).toMatch(/Hit[\s\S]*0\.981[\s\S]*200[\s\S]*Synthetic/i);
-    expect(screen()).not.toMatch(/other-model|private-/);
+  await display(active,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);
+    const initial=screen();
+    expect(initial).toMatch(/omniroute[\s\S]*Cache[\s\S]*Current session/);
+    expect(initial).toMatch(/Hit[\s\S]*0\.981[\s\S]*200[\s\S]*Synthetic/i);
+    expect(initial).not.toMatch(/other-model|private-/);
+    term.press('end');
+    const cache=screen();
+    expect(cache).toMatch(/Compression requested\s+safe/);
+    expect(cache).toMatch(/Compression applied \(gateway report\)\s+stacked · active-profile/);
+    expect(cache).toMatch(/Compression token change\s+700 → 500 \(-200\)/);
+    expect(cache).not.toMatch(/other-model|private-/);
     term.press('r');
     expect(screen()).toMatch(/Account fallbacks[\s\S]*capacity[\s\S]*p\/requested.*q\/served/);
     expect(screen()).toMatch(/32,768[\s\S]*smaller/i);
@@ -143,6 +152,29 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
     term.press('s');
     expect(screen()).toMatch(/Summary[\s\S]*1 hits/);
   },'cache');
+});
+
+test('cache panel distinguishes an absent request witness, inheritance, and unrecognized headers',async()=>{
+  for(const [wire,echo,requested,applied] of [
+    [undefined,'off; source=off','Not observed','off · off'],
+    [null,undefined,'inherit · no override','Not reported'],
+    ['private-gateway-profile',undefined,'Unrecognized header','Not reported'],
+    ['off','off; source=request-header','off','off · request-header'],
+  ] as const){
+    const inspection=new RequestHistory().bind('fixture','main');
+    const o=createRequestObserver('fixture-model','estimated',0,[]);
+    o.payload({});
+    if(wire!==undefined)o.compressionRequest(wire);
+    o.response({status:200,headers:echo?{'x-omniroute-compression':echo}:{}});
+    inspection.record(o.finish({stopReason:'stop'},40));
+    await display(inspection,(term,screen,size)=>{
+      size.set({columns:156,rows:34});term.resize(156,34);
+      const cache=screen();
+      expect(cache).toMatch(new RegExp(`Compression requested\\s+${requested}`));
+      expect(cache).toMatch(new RegExp(`Compression applied \\(gateway report\\)\\s+${applied}`));
+      expect(cache).not.toContain('private-gateway-profile');
+    },'cache');
+  }
 });
 
 test('terminal route and reasoning panels show final gateway field evidence, scoped to the selected requests',async()=>{

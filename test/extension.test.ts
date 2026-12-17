@@ -773,11 +773,22 @@ test('compression changes do not enable paid features or accept arbitrary gatewa
   const h=harness(async()=>Response.json({data:[{id:'m'}]}));
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
   const command=h.commands.get('omniroute');
-  for(const value of ['off','default','inherit']){
+  for(const value of ['off','default','safe','inherit']){
     await command.handler('setup controls compression '+value,h.ctx);
     assert.equal(JSON.parse(h.notices.at(-1)!).compression,value);
   }
-  await command.handler('setup controls compression allow-lossy',h.ctx);assert.match(h.notices.at(-1)!,/usage/i);
+  for(const value of ['allow-lossy','engine:rtk']){
+    await command.handler('setup controls compression '+value,h.ctx);
+    assert.equal(h.noticeTypes.at(-1),'warning');
+    assert.equal(h.notices.at(-1),'Changing to a lossy compression option requires confirmation in the main terminal. To configure it without a prompt, set OMNIROUTE_COMPRESSION in your trusted launch environment.');
+  }
+  for(const value of ['engine:unknown','engine: rtk']){
+    await command.handler('setup controls compression '+value,h.ctx);
+    assert.equal(h.noticeTypes.at(-1),'warning');
+    assert.equal(h.notices.at(-1),'Usage: /omniroute setup controls [json] or [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts] [on|off] or compression [inherit|default|off|safe|allow-lossy|engine:<id>]');
+  }
+  await command.handler('setup controls json',h.ctx);
+  assert.equal(JSON.parse(h.notices.at(-1)!).compression,'inherit');
   for(const prefix of ['jobs','route lease','media','online'])assert.equal(command.getArgumentCompletions(prefix),null,prefix);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
