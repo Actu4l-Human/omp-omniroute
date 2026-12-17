@@ -15,8 +15,12 @@ const cacheLabels={hit:'Hit · token counters may be replayed',miss:'Miss · eli
 const duration=(ms:number)=>`${measurement(ms)} ms`;
 const time=(when:string)=>when.length===24?when.slice(11,19):'—';
 const failed=(row:RequestRecord)=>row.outcome==='error'||row.outcome==='aborted'||(row.status??0)>=400;
-const outcome=(row:RequestRecord)=>`${row.outcome==='stop'?'Done':row.outcome==='toolUse'?'Tool use':row.outcome==='length'?'Length limit':
-  row.outcome==='aborted'?'Aborted':row.outcome==='error'?'Error':'Unknown'}${row.status===undefined?'':` · HTTP ${row.status}`}`;
+const streamFailureLabel='Error · in-stream';
+function outcome(row:RequestRecord):string {
+  if(row.inStreamFailure)return `${streamFailureLabel}${row.status===undefined?'':` (HTTP ${row.status})`}${row.streamErrorCode?` · ${row.streamErrorCode}`:''}`;
+  return `${row.outcome==='stop'?'Done':row.outcome==='toolUse'?'Tool use':row.outcome==='length'?'Length limit':
+    row.outcome==='aborted'?'Aborted':row.outcome==='error'?'Error':'Unknown'}${row.status===undefined?'':` · HTTP ${row.status}`}`;
+}
 
 function requestDetails(row:RequestRecord):Details {
   const items:Details=[];
@@ -205,9 +209,10 @@ function records(rows:readonly RequestRecord[],start:number,limit:number,index:n
     children:rows.slice(start,start+limit).map((row,i)=>{
       const model=routeLabel(row.requestedModel)??'Unavailable model';
       const route=routeLabel(row.upstreamProvider)??routeLabel(row.servedModel)??routeLabel(row.responseModel);
-      const status=outcome(row);
+      const status=narrow?(row.inStreamFailure?streamFailureLabel:outcome(row).split(' · ')[0]):
+        `${time(row.finishedAt)}  ·  ${outcome(row)}  ·  ${duration(row.elapsedMs)}`;
       return node('item',{key:`row-${start+i}`,label:[{t:model,s:start+i===index?'strong':''},
-        ...(!narrow&&route?[{t:`  →  ${route}`,s:'muted'}]:[])],value:[{t:narrow?status.split(' · ')[0]:`${time(row.finishedAt)}  ·  ${status}  ·  ${duration(row.elapsedMs)}`,s:failed(row)?'warning':'muted'}]});
+        ...(!narrow&&route?[{t:`  →  ${route}`,s:'muted'}]:[])],value:[{t:status,s:failed(row)?'warning':'muted'}]});
     })});
 }
 
