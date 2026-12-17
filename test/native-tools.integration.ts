@@ -66,6 +66,20 @@ test('the native OMP tokenizer counts only supplied text, without a paid fallbac
   expect(h.notices.join(' ')).not.toMatch(/Hello world|private-fixture-session|fixture-dispatch-authority/);
   expect(h.calls).toEqual([]);expect(h.prompts).toEqual([]);expect(h.tools.size).toBe(0);
 });
+test('local count preserves the same indentation and trailing whitespace as the input dialog',async()=>{
+  const h=await fixture({});
+  h.ctx.models.current()!.tokenizer='o200k';
+  const snippet='    return 1\n\t';
+  let prompts=0;
+  Object.assign(h.ctx.ui,{input:async()=>{prompts++;return snippet;}});
+  await h.dispatch('context count');
+  await h.dispatch(`context count --reserve 0 -- ${snippet}`);
+  await h.dispatch('context count -- return 1');
+  const counts=h.notices.map(note=>JSON.parse(note).rows[0].cells[2]);
+  expect(counts[1]).toBe(counts[0]);
+  expect(Number(counts[0])).toBeGreaterThan(Number(counts[2]));
+  expect(prompts).toBe(1);expect(h.calls).toEqual([]);expect(h.prompts).toEqual([]);
+});
 test('exporting a local estimate saves only the reviewed numbers and checks cancellation before publication',async()=>{
   const cwd=await mkdtemp(join(tmpdir(),'omni-text-count-'));
   try{

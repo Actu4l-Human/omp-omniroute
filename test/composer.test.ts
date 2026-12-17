@@ -40,6 +40,22 @@ test('model completions are exact and private or stale values never appear',()=>
   assert.deepEqual(values('context count','-- never-complete --m'),[]);
 });
 
+test('model suggestions respect local preflight, remote count and moderation ID rules',()=>{
+  const longest='v/'.concat('x'.repeat(298));
+  const ids=['vendor/chat','vendor/chat+v2','vendor/chat(fast)',longest,longest+'x','_invalid','home/model','CX/private-owner'];
+  const snap={...snapshot,catalog:{...snapshot.catalog,models:ids.map(id=>model(id,'chat')),
+    moderation:new Set(['vendor/mod','vendor/mod+v2','_invalid',longest+'x','CX/private-owner'])}};
+  const labels=(command:string,prefix:string)=>complete(command,prefix,snap)?.map(item=>item.label);
+  const local=['vendor/chat','vendor/chat+v2','vendor/chat(fast)',longest];
+  assert.deepEqual(labels('context local',''),local);
+  assert.deepEqual(labels('context count','--reserve 10 --model '),local);
+  for(const mode of ['gateway','messages']){
+    assert.deepEqual(labels('context count',`${mode} --model `),['vendor/chat',longest]);
+  }
+  assert.deepEqual(labels('online moderate','--model '),['vendor/mod']);
+  assert.deepEqual(labels('model','vendor/chat+'),['vendor/chat+v2']);
+});
+
 test('completion only changes the active structured argument, never prompt text or paths',()=>{
   assert.deepEqual(values('media video','generate openai/s'),['generate openai/sora-2']);
   assert.deepEqual(values('media video','generate openai/sora-2 x.mp4 --size='),['generate openai/sora-2 x.mp4 --size=720x1280']);

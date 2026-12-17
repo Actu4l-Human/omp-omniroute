@@ -32,6 +32,7 @@ export interface OperationCommand {
   run:(op:Operation,args:string)=>Promise<void>;
   complete?:(prefix:string)=>string[];
   noArguments?:true;
+  literalText?:true;
 }
 type Level='info'|'warning'|'error';
 export interface Operation {
@@ -511,7 +512,7 @@ export function registerOperations({add}:ActionHost,host:OperationHost,commands:
           ctx.ui.notify(`Usage: /omniroute ${command.name}`,'warning');return;
         }
         const background=/^media (ocr|upscale|music|sound|translate)$/.test(command.name) && /^--background(?:\s|$)/.test(args.trim());
-        const input=background?args.trim().slice('--background'.length).trim():args.trim();
+        const input=background?args.trim().slice('--background'.length).trim():command.literalText?args:args.trim();
         await runOperation({...host,ctx},op=>command.run(op,input),{background});
       },
     });

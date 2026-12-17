@@ -1,6 +1,8 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import {skipDescriptions,type Catalog} from './catalog.ts';
 import {imageEditDescriptor} from './image-edit.ts';
+import {acceptsTextModel} from './online-tools.ts';
+import {isPreflightModelId} from './preflight.ts';
 import {displayModelId} from './role-diagnostics.ts';
 import {generationFlags,privateVideoText,videoCapabilities} from './video-input.ts';
 
@@ -135,6 +137,12 @@ function* filterIds(values:Iterable<string>,accept:(value:string)=>boolean) {
   for(const value of values)if(accept(value))yield value;
 }
 
+function* chatIds(snapshot:ComposerSnapshot,remote:boolean){
+  for(const {id,kind} of snapshot.catalog.models){
+    if(kind==='chat' && isPreflightModelId(id) && acceptsTextModel(id,remote) && safeModel(id,snapshot))yield id;
+  }
+}
+
 function imageEdit(words:string[],partial:string,snapshot?:ComposerSnapshot):Options {
   const offset=words[0]==='--background'?1:0;
   if(words.length===offset){
@@ -171,16 +179,16 @@ export function completeOmniRouteArguments(command:string,prefix:string,snapshot
       words.length===1 && ['pick','default','favourite'].includes(words[0])?voices.slice(0,2):[]};break;
     case 'jobs':result={choices:words.length?[]:jobActions};break;
     case 'context local':
-      result={choices:!words.length && catalog && snapshot?filterIds(catalog.models.flatMap(row=>row.kind==='chat'?[row.id]:[]),
-        id=>safeModel(id,snapshot)):[]};break;
+      result={choices:!words.length && snapshot?chatIds(snapshot,false):[]};break;
     case 'context count':{
-      const ids=catalog?.models.flatMap(row=>row.kind==='chat' && snapshot && safeModel(row.id,snapshot)?[row.id]:[])??[];
-      result=options(words[0]==='messages'||words[0]==='gateway'?words.slice(1):words,partial,{'--model':ids,'--reserve':true,'--out':true});
+      const remote=words[0]==='messages'||words[0]==='gateway';
+      const ids=snapshot && words.at(-1)==='--model'?[...chatIds(snapshot,remote)]:[];
+      result=options(remote?words.slice(1):words,partial,{'--model':ids,'--reserve':true,'--out':true});
       if(!words.length)result={choices:['gateway','messages',...result.choices]};
       break;
     }
     case 'online moderate':
-      result=options(words,partial,{'--model':catalog && snapshot?[...(catalog.moderation??[])].filter(id=>safeModel(id,snapshot)):[],'--out':true});break;
+      result=options(words,partial,{'--model':catalog && snapshot?[...(catalog.moderation??[])].filter(id=>acceptsTextModel(id,true) && safeModel(id,snapshot)):[],'--out':true});break;
     default:return null;
   }
   const items:Item[]=[];

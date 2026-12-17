@@ -10,8 +10,11 @@ import {inspectRole} from './subagent-routing.ts';
 const categories={systemPrompt:'System prompt',systemContext:'System context',systemTools:'Tool schemas',instructionFiles:'Instructions',skills:'Skills',messages:'Messages'};
 const count=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 const amount=(n:number)=>Number.isFinite(n)?`$${Number(n.toPrecision(8))}`:'not available';
+export function isPreflightModelId(id:string){
+  return /^[a-z0-9][a-z0-9_.:@/+()-]{0,299}$/i.test(id) && !/(?:^|\/)\.\.?\/|:\/|\/\/|^(?:users|home|tmp|var)\//i.test(id);
+}
 function modelId(op:Operation,id:string){
-  return /^[a-z0-9][a-z0-9_.:@/+()-]{0,299}$/i.test(id) && !/(?:^|\/)\.\.?\/|:\/|\/\/|^(?:users|home|tmp|var)\//i.test(id) && op.safe(id,300)===id && !op.hasSecret(id);
+  return isPreflightModelId(id) && op.safe(id,300)===id && !op.hasSecret(id);
 }
 
 function rates({pricingStatus,creditMetered,cost}:ModelMetadata,inputTokens:number){

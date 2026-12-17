@@ -48,6 +48,22 @@ test('Responses estimates include true context headroom and send only explicitly
     reserve:40,inputHeadroom:17,afterReserve:-3});
 });
 
+test('remote counts preserve literal whitespace and review the exact bytes sent',async()=>{
+  const input='    return 1\r\n\t--out not-a-flag  \n';
+  for(const mode of ['gateway','messages']){
+    const f=fixture({input_tokens:9});
+    await f.run('context count',`${mode} --reserve 0 -- ${input}`);
+    const model='fixture-model';
+    assert.deepEqual(f.requests,[mode==='gateway'?{path:'responses/input_tokens',body:{model,input}}:
+      {path:'messages/count_tokens',body:{model,messages:[{role:'user',content:input}]}}]);
+    assert.match(f.approvals[0],new RegExp(`\\b${Buffer.byteLength(input)} bytes\\b`));
+    assert.doesNotMatch(f.approvals[0],/not-a-flag/);
+  }
+  const over=fixture({input_tokens:1});
+  await assert.rejects(over.run('context count','gateway -- x'+' '.repeat(65536)),/64 KiB/);
+  assert.deepEqual(over.approvals,[]);assert.deepEqual(over.requests,[]);
+});
+
 test('an unavailable local tokenizer, unknown mode or private input never becomes a remote count',async()=>{
   const f=fixture({input_tokens:99});
   await assert.rejects(f.run('context count','-- sample'),/local tokenizer.*not sent/i);

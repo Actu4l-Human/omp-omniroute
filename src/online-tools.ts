@@ -44,8 +44,13 @@ function requireOnline(op:Operation):void {
   if(!op.config.onlineTools)throw invalidInput('This command requires OMNIROUTE_ONLINE_TOOLS=true.');
 }
 
-function checkModel(op:Operation,value:string):string {
-  if(!modelId.test(value)||containsSecret(op,value))throw invalidInput('Use a valid, credential-free model ID.');
+// Counts already require a visible preflight ID. Only remote calls need the narrower wire grammar.
+export function acceptsTextModel(id:string,remote:boolean):boolean {
+  return (!remote || modelId.test(id)) && !credentialText.test(id);
+}
+
+function checkModel(op:Operation,value:string,remote=true):string {
+  if(!acceptsTextModel(value,remote)||op.hasSecret(value))throw invalidInput('Use a valid, credential-free model ID.');
   return value;
 }
 
@@ -58,11 +63,12 @@ function optionRange(value:string|undefined,label:string,fallback:number,min:num
 
 // Text after `--` is taken literally, never parsed as command flags or an @file.
 function textArgs(args:string,allowed:readonly string[],usage:string){
-  let rest=args.trim();
+  let rest=args.trimStart();
   const values=new Map<string,string>();
   if(rest.length>textBytes+4096)throw invalidInput(usage);
   while(rest.startsWith('--')){
-    if(/^--(?:\s|$)/.test(rest))return {values,text:rest.slice(2).trim()};
+    const delimiter=/^--(?:\r\n|\s|$)/.exec(rest);
+    if(delimiter)return {values,text:rest.slice(delimiter[0].length)};
     const flag=/^(--[a-z]+)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?=\s|$)/.exec(rest);
     if(!flag||!allowed.includes(flag[1])||values.has(flag[1]))throw invalidInput(usage);
     const value=flag[2]??flag[3]??flag[4];
@@ -71,11 +77,11 @@ function textArgs(args:string,allowed:readonly string[],usage:string){
     rest=rest.slice(flag[0].length).trimStart();
   }
   if(values.size&&rest)throw invalidInput(usage);
-  return {values,text:rest};
+  return {values,text:rest.trimEnd()};
 }
 
 async function promptText(op:Operation,value:string):Promise<string|undefined> {
-  return value||(await op.input('Text to send (do not include credentials)'))?.trim()||undefined;
+  return value||await op.input('Text to send (do not include credentials)')||undefined;
 }
 
 function validateText(op:Operation,text:string):void {
@@ -141,11 +147,11 @@ const localContext:OperationCommand={
 };
 
 const tokens:OperationCommand={
-  name:'context count',description:'Count supplied text in OMP locally; gateway or messages requires confirmation',
+  name:'context count',literalText:true,description:'Count supplied text in OMP locally; gateway or messages requires confirmation',
   complete:prefix=>['gateway','messages','--model','--reserve','--out'].filter(value=>value.startsWith(prefix)),
   async run(op,args){
     const usage='Usage: /omniroute context count [gateway|messages] [--model ID] [--reserve N] [--out result.json] [-- text]';
-    const trimmed=args.trim(),mode=/^(gateway|messages)(?=\s|$)/.exec(trimmed)?.[1];
+    const trimmed=args.trimStart(),mode=/^(gateway|messages)(?=\s|$)/.exec(trimmed)?.[1];
     if(mode==='messages')requireOnline(op);
     const rest=mode?trimmed.slice(mode.length).trimStart():trimmed;
     if(rest && !rest.startsWith('--'))throw invalidInput(usage);
@@ -155,8 +161,7 @@ const tokens:OperationCommand={
       (await op.input('omniroute chat model ID (from the model catalog)'))?.trim();
     if(!id)return;
     const {exact:model,meta,selected,current}=preflightTarget(op,id);
-    if(mode)checkModel(op,model);
-    else if(containsSecret(op,model))throw invalidInput('Use a valid, credential-free model ID.');
+    checkModel(op,model,mode!==undefined);
     const entry=op.catalog.models.find(row=>row.id===model && row.kind==='chat');
     const candidate=current?selected:op.ctx.modelRegistry?.find?.(PROVIDER,model);
     const live=candidate?.provider===PROVIDER && candidate.id===model && candidate.baseUrl===op.config.baseUrl?candidate:undefined;
@@ -270,7 +275,7 @@ function score(value:unknown):number|undefined {
 }
 
 const moderation:OperationCommand={
-  name:'online moderate',description:'Moderate explicit text via the gateway',
+  name:'online moderate',literalText:true,description:'Moderate explicit text via the gateway',
   async run(op,args){
     requireOnline(op);
     const {values,text}=textArgs(args,['--model','--out'],'Usage: /omniroute online moderate [--model ID] [--out result.json] [-- text]');
@@ -317,7 +322,7 @@ async function runModeration(op:Operation,{text:input,model:id=defaultModeration
 }
 
 const classification:OperationCommand={
-  name:'online classify',description:'Classify explicit text against user-supplied labels via Jina',async run(op,args){
+  name:'online classify',literalText:true,description:'Classify explicit text against user-supplied labels via Jina',async run(op,args){
     requireOnline(op);
     const {values,text}=textArgs(args,['--model','--labels','--out'],'Usage: /omniroute online classify --labels A,B [--model ID] [--out result.json] [-- text]');
     const labelText=values.get('--labels')??await op.input('Comma-separated labels (at least two)');
