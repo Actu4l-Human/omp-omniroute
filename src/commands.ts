@@ -5,10 +5,10 @@ import {fetchModelHealth,runDoctor,type DoctorReport} from './doctor.ts';
 import {summarizeRequests} from './history.ts';
 import {providerDisabled,stableOperatorKey} from './registry-guard.ts';
 import {branchRevision} from './recovery.ts';
-import {credentialDigest,redactCredentials} from './redaction.ts';
+import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import type {Registration} from './registration.ts';
-import {querySessions,scopedSpend} from './session-query.ts';
-import {browseSessions,fetchSessions} from './sessions.ts';
+import {MESSAGES_USAGE,parseMessageArgs,querySessions,scopedSpend,type MessageArgs} from './session-query.ts';
+import {browseSessions,fetchSessionMessages,fetchSessions,type AgentSessionsReport} from './sessions.ts';
 import {fetchSpend,SPEND_RANGES} from './spend.ts';
 import {redactText,sessionTag} from './telemetry.ts';
 import {fetchUsageSnapshot} from './usage.ts';
@@ -25,6 +25,8 @@ interface DiagnosticOwner {
 }
 const sessionFlags=['--sort','--limit','--offset','--order','--from','--to','--project','--client'];
 const sessionSorts=['lastSeen','firstSeen','requests','tokens','cost'];
+const transcriptFlags=['--limit','--cursor','--order'];
+const transcriptRefusal='Session transcripts are shown only in the interactive OMP terminal. No request sent.';
 const spendChoices=[...SPEND_RANGES,'session','project'];
 const spendUsage=`/omniroute usage spend [${SPEND_RANGES.join('|')}|session|project [name]]`;
 const quotaWarning='With OMNIROUTE_LIVE_QUOTA_REFRESH=true, the gateway may run billable inference.';
@@ -39,11 +41,18 @@ function completions(prefix:string,choices:readonly string[],head='') {
 function sessionCompletions(prefix:string) {
   const input=prefix.trimStart();
   const args=input.split(/\s+/),partial=args.pop()!;
-  if(!args.length)return completions(partial,['current',...sessionFlags]);
-  if(args[0]!=='current' && !args[0].startsWith('--'))return null;
+  if(!args.length)return completions(partial,['current','messages',...sessionFlags]);
   // OMP replaces the entire argument prefix, not just the token under the cursor.
   const head=input.slice(0,input.length-partial.length);
   const previous=args.at(-1)!;
+  if(args[0]==='messages'){
+    if(args.length===1)return completions(partial,['current'],head);
+    if(previous==='--order')return completions(partial,['asc','desc'],head);
+    if(previous.startsWith('--')&&!previous.includes('='))return null;
+    const used=args.slice(2).map(arg=>arg.split('=',1)[0]);
+    return completions(partial,transcriptFlags.filter(flag=>!used.includes(flag)),head);
+  }
+  if(args[0]!=='current' && !args[0].startsWith('--'))return null;
   if(previous==='--sort')return completions(partial,sessionSorts,head);
   if(previous==='--order')return completions(partial,['asc','desc'],head);
   if(previous.startsWith('--'))return null;
@@ -286,6 +295,118 @@ export function registerDiagnosticCommands(
       if(liveAttempt===attempt)liveAttempt=undefined;
     }
   }
+  let transcriptAttempt:AbortController|undefined;
+  async function sessionMessages(ctx:ExtensionContext,args:string):Promise<void> {
+    let parsed:MessageArgs;
+    try{parsed=parseMessageArgs(args);}
+    catch{show(ctx,MESSAGES_USAGE,'warning');return;}
+    if(ctx.mode!=='tui'||!ctx.hasUI||ctx.agent?.kind==='sub'||typeof ctx.ui?.confirm!=='function'||typeof ctx.ui.custom!=='function'||!process.versions.bun){
+      show(ctx,transcriptRefusal,'warning');return;
+    }
+    const owner=session(ctx),config=settings(),baseUrl=config.baseUrl;
+    const transcript=ctx.sessionManager?.getSessionId?.();
+    if(!transcript?.trim()||!trusted(ctx,owner,baseUrl)){
+      show(ctx,'Active OmniRoute session could not be verified. No request sent.','warning');return;
+    }
+    transcriptAttempt?.abort();
+    const attempt=transcriptAttempt=new AbortController();
+    const signal=owner.signal?AbortSignal.any([owner.signal,attempt.signal]):attempt.signal;
+    const current=()=>!signal.aborted && transcript===ctx.sessionManager.getSessionId() && trusted(ctx,owner,baseUrl);
+    const {target,query}=parsed;
+    try{
+      const key=await owner.resolveKey(signal);
+      if(!current())return;
+      if(!key){show(ctx,'OMP could not verify omniroute credentials. No request sent.','warning');return;}
+      const envKey=env.OMNIROUTE_API_KEY,secrets=[key,envKey];
+      let id=target;
+      if(target==='current'){
+        if(!owner.sessionId?.trim()){show(ctx,'The current OMP session ID is unavailable.','warning');return;}
+        const params=new URLSearchParams({clientSessionId:sessionTag(owner.sessionId),limit:'1'});
+        let list:AgentSessionsReport;
+        try{list=await fetchSessions(config,key,guardedFetch(current,signal),signal,params.toString(),undefined,envKey);}
+        catch(error){if(current())show(ctx,lookupError(error,key),'warning',key);return;}
+        if(!current())return;
+        if(list.sessions.length!==1||list.total!==1||(list.offset??0)!==0||list.incomplete){
+          show(ctx,'Cannot resolve a unique gateway session for the current OMP session. Use /omniroute usage sessions to find its ID. No transcript requested.','warning');return;
+        }
+        id=list.sessions[0].id;
+      }
+      if(containsCredential(id,secrets)){show(ctx,'Invalid session id. No request sent.','warning');return;}
+      const host=new URL(baseUrl).host;
+      const subject=target==='current'?'the current OMP session':`gateway session ${id}`;
+      const title=redactCredentials('Show conversation text from the gateway?',secrets);
+      const description=redactCredentials(
+        `Fetch up to ${query.limit??50} stored turns (prompt and reply text) of ${subject} from ${host} and show them in a viewer on this terminal only. Paging in the viewer fetches more of the same session until you close it. The text is not saved, shared with collaboration guests, sent to the model, or written to receipts, notifications or session history. It may contain sensitive content, and gateway-side redaction is optional and can be incomplete. This approval expires in 60 seconds.`,
+        secrets);
+      const deadline=Date.now()+consentMs;
+      let approved:boolean;
+      try{
+        approved=await ctx.ui.confirm(title,description,{signal,timeout:consentMs,initialIndex:1});
+      }catch{
+        if(current())show(ctx,'Confirmation unavailable. No request sent.','warning');
+        return;
+      }
+      if(signal.aborted||transcript!==ctx.sessionManager.getSessionId())return;
+      if(approved!==true){if(current())show(ctx,'Transcript request cancelled. No request sent.','info');return;}
+      const active=await owner.resolveKey(signal);
+      if(!current())return;
+      if(active!==key||Date.now()>=deadline){
+        show(ctx,'Approval no longer matches the active OmniRoute session or has timed out. No request sent.','warning');return;
+      }
+      const viewer=new AbortController(),lifetime=AbortSignal.any([signal,viewer.signal]);
+      const unopened='The transcript viewer could not be opened. Nothing was requested or saved.';
+      function requireCurrent(page:AbortSignal):void {
+        page.throwIfAborted();
+        if(!current()){
+          viewer.abort();
+          throw new Error('OmniRoute session changed. Transcript closed.');
+        }
+      }
+      async function verifyPage(page:AbortSignal):Promise<void> {
+        page.throwIfAborted();
+        const again=await owner.resolveKey(page);
+        requireCurrent(page);
+        if(again!==key){
+          const warning='omniroute credentials changed. Transcript closed.';
+          viewer.abort();
+          show(ctx,warning,'warning');
+          throw new Error(warning);
+        }
+      }
+      const load=async(cursor:number|undefined,page:AbortSignal)=>{
+        const reading=AbortSignal.any([lifetime,page]);
+        await verifyPage(reading);
+        requireCurrent(reading);
+        try{
+          return await fetchSessionMessages(config,key,id,{...query,cursor},guardedFetch(current,reading),reading,envKey);
+        }finally{
+          // Transport may settle after the host closes the modal or auth changes.
+          await verifyPage(reading);
+          requireCurrent(reading);
+        }
+      };
+      let mounted=false;
+      try{
+        await ctx.ui.custom<void>(async(ui,_theme,_keys,done)=>{
+          if(lifetime.aborted||!current()){done();return;}
+          // The viewer imports pi-tui, which is supplied only by the Bun host.
+          const {transcriptPanel}=await import('./transcript-panel.ts');
+          if(lifetime.aborted||!current()){done();return;}
+          const panel=transcriptPanel({title:'Session transcript · local only',order:query.order??'asc',cursor:query.cursor,
+            size:()=>ui.size(),load,signal:lifetime,close:done});
+          mounted=true;
+          return panel;
+        },{overlay:true,signal:lifetime});
+        if(!mounted&&!lifetime.aborted&&current())show(ctx,unopened,'warning');
+      }catch{
+        if(!lifetime.aborted&&current())show(ctx,mounted?'The transcript viewer closed unexpectedly.':unopened,'warning');
+      }finally{viewer.abort();}
+    }finally{
+      attempt.abort();
+      if(transcriptAttempt===attempt)transcriptAttempt=undefined;
+    }
+  }
+
   function canNameAccount(ctx:ExtensionContext){
     return !!insights && ctx.mode==='tui' && ctx.agent?.kind!=='sub' && ctx.hasUI &&
       typeof ctx.ui?.select==='function' && typeof ctx.ui.input==='function';
@@ -351,11 +472,14 @@ export function registerDiagnosticCommands(
       await lookup(ctx,reportRequest(reportSource(choice)),false,choice);
     },
   });
-  add('usage sessions',{description:`Inspect by id or list sessions: [id | [current] [--sort ${sessionSorts.join('|')}] [--limit 1-100] [--offset N] [--order asc|desc] [--from ISO] [--to ISO] [--project name] [--client name]]`,
+  add('usage sessions',{description:`Inspect by id or list sessions: [id | [current] [--sort ${sessionSorts.join('|')}] [--limit 1-100] [--offset N] [--order asc|desc] [--from ISO] [--to ISO] [--project name] [--client name] | messages <id|current> [--limit 1-100] [--cursor n] [--order asc|desc]]`,
     getArgumentCompletions:sessionCompletions,
-    handler:(args,ctx)=>args.trim()
-      ?lookup(ctx,(key,id,requestFetch)=>querySessions(settings(),key,args,id,requestFetch,env.OMNIROUTE_API_KEY),/^current(?:\s|$)/.test(args.trimStart()))
-      :lookup(ctx,reportRequest('sessions'),false,'sessions'),
+    handler:(args,ctx)=>{
+      const input=args.trimStart();
+      if(/^messages(?:\s|$)/.test(input))return sessionMessages(ctx,input.slice(8));
+      return input?lookup(ctx,(key,id,requestFetch)=>querySessions(settings(),key,args,id,requestFetch,env.OMNIROUTE_API_KEY),/^current(?:\s|$)/.test(input))
+        :lookup(ctx,reportRequest('sessions'),false,'sessions');
+    },
   });
   add('usage spend',{description:`Show key, session or project usage and cost: ${spendUsage}`,
     getArgumentCompletions:prefix=>completions(prefix.trimStart(),spendChoices),
