@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.3.0...v4.0.0) (2026-12-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* Replace /omniroute-* commands with /omniroute subcommands. Update shortcuts and automation before upgrading; see docs/configuration.md#commands.
+
+### Features
+
+* unify OmniRoute commands and extend native OMP workflows ([#32](https://github.com/Actu4l-Human/omp-omniroute/issues/32)) ([c11b9d8](https://github.com/Actu4l-Human/omp-omniroute/commit/c11b9d81aeb0c5ded99a0d5ae90413966e93106d))
+
 ## [3.3.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.2.0...v3.3.0) (2026-12-17)
 
 
