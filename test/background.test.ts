@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {canWatch,monitorCommand,registerMonitors,watchFal,watchRemote} from '../src/background.ts';
+import {canWatch,monitorCommand,registerMonitors,stopFalMonitor,watchFal,watchRemote} from '../src/background.ts';
 import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import type {AsyncJobSnapshot,AsyncJobSnapshotItem,ExtensionAPI,ExtensionAsyncJobRunContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {Registration} from '../src/registration.ts';
 
 const id='11111111-1111-4111-8111-111111111111';
+const otherId='22222222-2222-4222-8222-222222222222';
 const pending={id,status:'IN_QUEUE',queue_position:4,request_id:'upstream-reference',logs:['private log']};
 function fixture(get:()=>unknown){
   const controller=new AbortController(),progress:string[]=[],calls:Parameters<Operation['request']>[]=[];
@@ -72,9 +73,9 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runN
   const config={backgroundJobs:true,monitorMode:mode,baseUrl:'https://fixture.invalid/v1'};
   const inspection={binding:Symbol(),diagnosticSignal:controller.signal};
   let wire='wire-1',session='session-1',sameSource=true,lookUp=()=> 'credential-1',select=(choices:readonly string[])=>choices[0];
-  let response:()=>unknown=()=>pending,review=async()=>approved,readSnapshot:ExtensionContext['getAsyncJobSnapshot']=()=>null;
-  const jobController=new AbortController(),requestSignals:AbortSignal[]=[],jobProgress:string[]=[],settled:string[]=[];
-  let stopNative=()=>{jobController.abort();return true;};
+  let response:(path:string)=>unknown=()=>pending,review=async()=>approved,readSnapshot:ExtensionContext['getAsyncJobSnapshot']=()=>null;
+  const jobs=new Map<string,AbortController>(),requestSignals:AbortSignal[]=[],jobProgress:string[]=[],settled:string[]=[];
+  let stopNative=(job:string)=>{jobs.get(job)?.abort();return true;};
   const ctx={mode:'tui',hasUI:true,agent:{kind,id:'agent-1'},cwd:'/workspace',
     sessionManager:{getSessionId:()=>session,getCwd:()=>'/workspace'},modelRegistry:{authStorage:{credentials}},
     isIdle:()=>true,setTimeout:hasManagedTimers?setTimeout:undefined,clearTimer:hasManagedTimers?clearTimeout:undefined,
@@ -82,13 +83,18 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runN
     getAsyncJobSnapshot:()=>readSnapshot(),
     startAsyncJob(label:string,run:(job:ExtensionAsyncJobRunContext)=>Promise<string>){
       jobLabels.push(label);
-      if(runNative)void run({jobId,signal:jobController.signal,isShutdown:()=>false,
-        reportProgress:async(text:string)=>{jobProgress.push(text);}}).then(
-        value=>{settled.push(value);},(error:Error)=>{settled.push(error.message);},
-      );
-      return jobId;
+      const nativeJob=jobLabels.length===1?jobId:`${jobId}-${jobLabels.length}`;
+      if(runNative){
+        const jobController=new AbortController();
+        jobs.set(nativeJob,jobController);
+        void run({jobId:nativeJob,signal:jobController.signal,isShutdown:()=>false,
+          reportProgress:async(text:string)=>{jobProgress.push(text);}}).then(
+          value=>{settled.push(value);},(error:Error)=>{settled.push(error.message);},
+        );
+      }
+      return nativeJob;
     },
-    cancelAsyncJob:(value:string)=>{nativeStops.push(value);return stopNative();},
+    cancelAsyncJob:(value:string)=>{nativeStops.push(value);return stopNative(value);},
   } as unknown as ExtensionContext;
   const provider={inspection,state:{config},wireSessionId:()=>wire,ownsSource:()=>sameSource} as unknown as Registration;
   const pi={on:(name:string,fn:(event:unknown,ctx:ExtensionContext)=>unknown)=>events.set(name,fn)} as unknown as ExtensionAPI;
@@ -96,12 +102,12 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runN
   const operation=():Operation=>{
     const proof=lookUp();
     const op={config,monitors,signal:controller.signal,ctx,current:()=>!controller.signal.aborted && sameSource,
-      hash:(value:string)=>value===id?'1234567890ab':`${proof}:${value.replaceAll(id,'digest')}`,hasSecret:()=>false,safe:String,
+      hash:(value:string)=>value===id||value===otherId?'1234567890ab':`${proof}:${value.replace(id,'digest').replace(otherId,'other-digest')}`,hasSecret:()=>false,safe:String,
       notify:(message:string)=>notices.push(message),report:async(report:OperationReport)=>{reports.push(report);},
       choose:async(_title:string,choices:string[])=>select(choices),
       confirm:async(_title:string,scope:string)=>{reviews.push(scope);return review();},
       checkpoint:(...parts:string[])=>checkpoints.push(parts),
-      request:async(...args:Parameters<Operation['request']>)=>{calls.push(args);return response();},
+      request:async(...args:Parameters<Operation['request']>)=>{calls.push(args);return response(args[0]);},
       resume:async(signal:AbortSignal,read:(fresh:Operation)=>Promise<unknown>)=>{
         if(!signal.aborted && proof===lookUp()){
           requestSignals.push(signal);
@@ -112,11 +118,11 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runN
     return op;
   };
   return {notices,reviews,reports,calls,statuses,checkpoints,jobLabels,nativeStops,requestSignals,jobProgress,settled,operation,
-    watch:()=>watchFal(operation(),id),manage:(args='')=>monitorCommand.run(operation(),args),
+    watch:(target=id)=>watchFal(operation(),target),manage:(args='')=>monitorCommand.run(operation(),args),
     snapshot:(read:ExtensionContext['getAsyncJobSnapshot'])=>{readSnapshot=read;},
-    cancelJob:()=>jobController.abort(),
+    cancelJob:()=>jobs.get(jobId)?.abort(),
     failNativeStop:()=>{stopNative=()=>{throw new Error('private host error');};},
-    respond:(get:()=>unknown)=>{response=get;},review:(confirm:()=>Promise<boolean>)=>{review=confirm;},
+    respond:(get:(path:string)=>unknown)=>{response=get;},review:(confirm:()=>Promise<boolean>)=>{review=confirm;},
     choose:(pick:(choices:readonly string[])=>string)=>{select=pick;},
     emit:(name:string,event?:unknown)=>events.get(name)?.(event??{type:name},ctx),
     cancel:()=>controller.abort(),changeAuthority:()=>{sameSource=false;},changeWire:()=>{wire='wire-2';},
@@ -217,6 +223,73 @@ test('monitor stop only accepts a local monitor ID and cancels a pending read wi
   assert.equal(f.statuses.at(-1),undefined);
   assert.equal(f.calls.length,1);assert.equal(f.checkpoints.length,0);
   assert.doesNotMatch(uiOutput(f),/COMPLETED/);
+});
+
+test('confirmed Fal cancellation stops only the exact watch even when the display tags collide',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture(),late=Promise.withResolvers<unknown>();
+  const target=`fal/jobs/${id}`,other=`fal/jobs/${otherId}`;
+  f.respond(path=>path===target?late.promise:{id:otherId,status:'IN_QUEUE'});
+  await f.watch();await drain();
+  await f.watch(otherId);await drain();
+  await f.watch();await drain();
+  assert.deepEqual(f.calls.map(([path])=>path),[target,other]);
+  assert.equal(stopFalMonitor(f.operation(),id),true);
+  assert.equal(stopFalMonitor(f.operation(),id),false);
+  assert.deepEqual(f.requestSignals.map(signal=>signal.aborted),[true,false]);
+  late.resolve({id,status:'COMPLETED'});
+  await drain();t.mock.timers.tick(1000);await drain();
+  await f.manage('list');
+  assert.equal(f.reports.at(-1)?.rows.length,1);
+  assert.deepEqual(f.calls.map(([path])=>path),[target,other,other]);
+  for(const [,options] of f.calls){
+    assert.equal(options?.method??'GET','GET');
+    assert.deepEqual(options?.query,{result:'false'});
+  }
+  assert.doesNotMatch(uiOutput(f),/COMPLETED/);
+  f.cancel();await drain();
+});
+
+test('a targeted Fal watch and an untargeted watch may share a display label',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture();
+  await f.watch();await drain();
+  const label='Fal video 1234567890ab';
+  const read=async()=>({phase:'waiting' as const,status:'unrelated'});
+  await watchRemote(f.operation(),label,read);await drain();
+  await watchRemote(f.operation(),label,read);await drain();
+  assert.equal(stopFalMonitor(f.operation(),id),true);
+  await f.manage('list');
+  const rows=f.reports.at(-1)?.rows;
+  assert.deepEqual(rows?.map(row=>row.cells.at(-1)),['unrelated']);
+  f.cancel();await drain();
+});
+
+test('a different session or credential cannot stop an owned Fal watch',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture(),owner=f.operation();
+  await f.watch();await drain();
+  const otherSession={...owner,ctx:{...owner.ctx,sessionManager:{...owner.ctx.sessionManager,getSessionId:()=> 'session-2'}}};
+  assert.equal(stopFalMonitor(otherSession,id),false);
+  f.replaceKey();
+  assert.equal(stopFalMonitor(f.operation(),id),false);
+  assert.equal(f.requestSignals[0].aborted,false);
+  f.cancel();await drain();
+});
+
+test('a closing terminal cannot interrupt local Fal monitor removal',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture(),late=Promise.withResolvers<unknown>(),op=f.operation();
+  f.respond(()=>late.promise);
+  await f.watch();await drain();
+  op.ctx.ui.setStatus=()=>{throw new Error('private terminal error');};
+  assert.equal(stopFalMonitor(op,id),true);
+  assert.equal(f.requestSignals[0].aborted,true);
+  late.resolve({id,status:'COMPLETED'});await drain();
+  await f.manage('list');
+  assert.equal(f.reports.at(-1)?.rows.length,0);
+  assert.doesNotMatch(uiOutput(f),/COMPLETED|private terminal error/);
+  f.cancel();
 });
 
 test('scope changes abort active monitors and block unconfirmed launches completing after a transition',async t=>{
@@ -383,6 +456,26 @@ test('stopping native monitoring aborts local requests even when OMP cannot canc
   assert.match(f.notices.at(-1)??'',/stopped locally/i);
   late.resolve({id,status:'COMPLETED'});await drain();
   assert.doesNotMatch([uiOutput(f),...f.settled].join(' '),/private host error|COMPLETED/);
+});
+
+test('confirmed Fal cancellation stops only its native job, even if host cancellation throws',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const throws of [false,true]){
+    const f=terminalFixture({mode:'native',runNative:true}),late=Promise.withResolvers<unknown>();
+    f.respond(path=>path===`fal/jobs/${id}`?late.promise:{id:otherId,status:'IN_QUEUE'});
+    if(throws)f.failNativeStop();
+    await f.watch();await drain();
+    await f.watch(otherId);await drain();
+    assert.equal(stopFalMonitor(f.operation(),id),true);
+    assert.deepEqual(f.nativeStops,[nativeId]);
+    assert.deepEqual(f.requestSignals.map(signal=>signal.aborted),[true,false]);
+    late.resolve({id,status:'COMPLETED'});await drain();
+    assert.match(f.settled[0]??'',/monitoring stopped locally/i);
+    assert.doesNotMatch([uiOutput(f),...f.jobProgress,...f.settled].join(' '),/private host error|COMPLETED/);
+    await f.manage('list');
+    assert.deepEqual(f.reports.at(-1)?.rows.map(row=>row.cells[3]),['native-1-2']);
+    f.cancel();await drain();
+  }
 });
 
 test('an invalid native job reference is not echoed in the monitor list or startup notice',async()=>{

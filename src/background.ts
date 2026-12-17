@@ -1,5 +1,5 @@
 import type {AsyncJobSnapshot,AsyncJobSnapshotItem,ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {asRecord,classifyGatewayError,GatewayError} from './gateway.ts';
+import {asRecord,classifyGatewayError,GatewayError,isFalJobId} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import type {Registration} from './registration.ts';
 
@@ -108,6 +108,7 @@ interface MonitorScope {
 interface MonitorEntry {
   readonly scope:MonitorScope;
   readonly label:string;
+  readonly target?:string;
   readonly delivery:Delivery;
   readonly controller:AbortController;
   status:string;
@@ -154,7 +155,10 @@ export class MonitorManager {
       try{entry.scope.ctx.cancelAsyncJob?.(entry.nativeId);}
       catch{/* The local poller has stopped even if the OMP job manager is closing. */}
     }
-    if(entry.delivery==='silent')this.#updateStatus(entry.scope.ctx);
+    if(entry.delivery==='silent'){
+      try{this.#updateStatus(entry.scope.ctx);}
+      catch{/* A closing terminal cannot undo local monitor removal. */}
+    }
   }
 
   #updateStatus(ctx:ExtensionContext){
@@ -193,14 +197,25 @@ export class MonitorManager {
     return true;
   }
 
-  start(scope:MonitorScope,label:string,delivery:Delivery,resume:Resume,read:StatusReader):
+  stopTarget(scope:MonitorScope,target:string):boolean {
+    if(!scope.live())return false;
+    for(const [id,entry] of this.#entries){
+      if(entry.target!==target || !scope.owns(entry.scope) || !entry.scope.live())continue;
+      this.#remove(id,entry,true);
+      return true;
+    }
+    return false;
+  }
+
+  start(scope:MonitorScope,label:string,delivery:Delivery,resume:Resume,read:StatusReader,target?:string):
     {id:string;nativeId?:string}|undefined {
     this.#prune(scope);
     if(!scope.live())return;
     if(this.#entries.size>=8)return;
-    for(const entry of this.#entries.values())if(scope.owns(entry.scope) && entry.label===label)return;
+    for(const entry of this.#entries.values())if(scope.owns(entry.scope) &&
+      (target!==undefined?entry.target===target:entry.target===undefined && entry.label===label))return;
     const {ctx}=scope,id=`m${++this.#next}`;
-    const controller=new AbortController(),entry:MonitorEntry={scope,label,delivery,controller,status:'Checking status'};
+    const controller=new AbortController(),entry:MonitorEntry={scope,label,target,delivery,controller,status:'Checking status'};
     this.#entries.set(id,entry);
     const cancel=()=>this.#remove(id,entry,true);
     // A generation can cover several providers. Stop conservatively rather than
@@ -336,7 +351,7 @@ export function canWatch(op:Operation):boolean{
   return mode!=='silent' && !!op.ctx.startAsyncJob || mode!=='native' && silentAvailable(op);
 }
 
-export async function watchRemote(op:Operation,label:string,read:StatusReader,ready?:()=>Promise<boolean>){
+export async function watchRemote(op:Operation,label:string,read:StatusReader,ready?:()=>Promise<boolean>,target?:string):Promise<void>{
   if(!op.current() || op.signal.aborted || op.fromTool || op.ctx.agent?.kind==='sub')return;
   if(!op.config.backgroundJobs){op.notify('Set OMNIROUTE_BACKGROUND_JOBS=true to use watch.','warning');return;}
   const {resume,ctx,signal,monitors}=op;
@@ -370,11 +385,11 @@ export async function watchRemote(op:Operation,label:string,read:StatusReader,re
     return {phase:result.phase,status:fresh.safe(result.status,64),detail:result.detail?fresh.safe(result.detail,256):undefined};
   };
   if(monitors && scope){
-    const entry=monitors.start(scope,reference,delivery,resume,status);
+    const entry=monitors.start(scope,reference,delivery,resume,status,target);
     if(!entry){op.notify(`Could not start the monitor. Use ${monitorPath} to check for an existing watch or stop one.`,'warning');return;}
     const jobId=displayJobId(entry.nativeId);
-    const target=jobId?`proc://${jobId} (monitor ${entry.id})`:`monitor ${entry.id}`;
-    op.notify(`Watching ${reference} in ${target}. Use ${monitorPath} to view or stop status checks; remote work is not cancelled.`);
+    const location=jobId?`proc://${jobId} (monitor ${entry.id})`:`monitor ${entry.id}`;
+    op.notify(`Watching ${reference} in ${location}. Use ${monitorPath} to view or stop status checks; remote work is not cancelled.`);
     return;
   }
   try {
@@ -385,9 +400,20 @@ export async function watchRemote(op:Operation,label:string,read:StatusReader,re
   }catch{op.notify('OMP could not start the status monitor. Check /jobs or use a one-time status check.','warning');}
 }
 
+function falMonitorTarget(op:Operation,id:string):string {
+  return op.hash('video:id:'+id);
+}
+
+export function stopFalMonitor(op:Operation,id:string):boolean {
+  const {monitors,ctx,signal}=op;
+  if(!monitors || !op.current() || signal.aborted)return false;
+  const scope=monitors.capture(ctx,signal,op.hash('status-monitors'));
+  return scope?monitors.stopTarget(scope,falMonitorTarget(op,id)):false;
+}
+
 const waiting=['SUBMITTING','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 export async function watchFal(op:Operation,id:string):Promise<void>{
-  if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id) || op.hasSecret(id)){
+  if(!isFalJobId(id) || op.hasSecret(id)){
     op.notify('Use the gateway Fal queue job ID, not a provider request ID.','warning');return;
   }
   await watchRemote(op,`Fal video ${op.hash(id).slice(0,12)}`,async fresh=>{
@@ -398,11 +424,11 @@ export async function watchFal(op:Operation,id:string):Promise<void>{
     const incomplete=status==='SUBMITTED'||status==='SUBMISSION_UNKNOWN';
     const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'].includes(status);
     if(status!=='COMPLETED' && !incomplete && !failed && !waiting.includes(status))throw new GatewayError('Unsupported status','invalid-shape');
-    fresh.checkpoint?.('video',fresh.hash('video:id:'+id),status);
+    fresh.checkpoint?.('video',falMonitorTarget(fresh,id),status);
     if(status==='COMPLETED')return {status,phase:'completed',detail:'Use /omniroute media video poll to save the result.'};
     if(incomplete)return {status,phase:'failed',detail:'Tracking is incomplete. Do not resubmit.'};
     if(failed)return {status,phase:'failed'};
     const position=value.queue_position;
     return {status,phase:'waiting',detail:typeof position==='number' && Number.isSafeInteger(position) && position>=0?`queue position ${position}`:undefined};
-  });
+  },undefined,falMonitorTarget(op,id));
 }
