@@ -3,11 +3,13 @@ import {asRecord,GatewayError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
+import {stripDisplayControls} from './redaction.ts';
 
 const textBytes=64*1024;
 const pageBytes=1024*1024;
 const maxMapLinks=1000;
 const mapPreview=50;
+const minChunk=100,maxChunk=10000,defaultChunk=1000,maxChunks=5000,chunkRows=50;
 const nonTextControls=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 const credentialText=/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+|\bbearer\s+[a-z0-9._~+/-]{12,}=*|\b(?:sk-[a-z0-9_-]{16,}|oma_live_[a-z0-9_-]{8,}|olx_[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[a-z0-9]{16})(?![a-z0-9_])/i;
 const credentialParam=/^(?:key|api[_-]?key|access[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|password|passwd|secret|signature|session|session[_-]?id|sig|code|x-amz-.+|x-goog-.+)$/i;
@@ -368,12 +370,79 @@ async function runClassification(op:Operation,{text:input,labels:provided,model:
   name,name===undefined?undefined:JSON.stringify(ranked.map(([label,n])=>({label,score:n??null})),null,2)+'\n');
 }
 
+const segmentation:OperationCommand={
+  name:'online segment',literalText:true,description:'Count tokens or split explicit text into chunks via Jina segmenter',async run(op,args){
+    requireOnline(op);
+    const usage='Usage: /omniroute online segment [--length 100-10000] [--out result.json] [-- text]';
+    const {values,text}=textArgs(args,['--length','--out'],usage);
+    const length=values.has('--length')?optionRange(values.get('--length'),'--length',defaultChunk,minChunk,maxChunk):undefined;
+    const input=await promptText(op,text);
+    if(input!==undefined)await runSegmentation(op,{text:input,returnChunks:length!==undefined,maxChunkLength:length,output:values.get('--out')});
+  },
+};
+
+interface SegmentInput {text:string;returnChunks:boolean;maxChunkLength?:number;output?:string;}
+
+function segmentError(error:unknown):unknown {
+  if(!(error instanceof GatewayError)||error.status===undefined||error.policyCode)return error;
+  if(error.status===400)return new GatewayError('omniroute segmentation was rejected (HTTP 400): the gateway refused this body, possibly its prompt-injection guard, or Jina credentials are missing. Nothing was segmented.','http',400);
+  if(error.status===401||error.status===403)return new GatewayError(`omniroute segmentation refused (HTTP ${error.status}): this key may not use the Jina segmenter route (endpoint category, model allow-list or connection scope).`,'http',error.status);
+  if(error.status===429)return new GatewayError('omniroute segmentation was rate limited or over budget (HTTP 429). Try again later.','http',429);
+  return error;
+}
+
+async function runSegmentation(op:Operation,{text:input,returnChunks,maxChunkLength,output:name}:SegmentInput):Promise<void>{
+  requireOnline(op);
+  if(!returnChunks&&maxChunkLength!==undefined)throw invalidInput('max_chunk_length requires return_chunks.');
+  if(maxChunkLength!==undefined&&(!Number.isSafeInteger(maxChunkLength)||maxChunkLength<minChunk||maxChunkLength>maxChunk))throw invalidInput(`Chunk length must be an integer from ${minChunk} to ${maxChunk}.`);
+  validateText(op,input);
+  await output(op,name,/\.json$/i);
+  const length=returnChunks?(maxChunkLength??defaultChunk):undefined;
+  if(!op.current()||!await op.confirm('Segment this text?',
+    `Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text via the gateway (${gatewayHost(op)}) to Jina's segmenter ${returnChunks?`to split it into chunks of at most ${length} characters`:'to count its tokens'} (1 request; charges may apply). `+
+    `No session content or tools are included.${publication(op,name,'the segmentation result, including chunk text')}`)||!op.current())return;
+  let response:Record<string,unknown>|undefined;
+  try{response=asRecord(await post(op,'segment',{content:input,...(returnChunks?{return_chunks:true,max_chunk_length:length}:{})},256*1024));}
+  catch(error){throw segmentError(error);}
+  if(!op.current())return;
+  if(!response||Object.hasOwn(response,'error'))throw invalidResponse('The gateway returned an invalid segmentation result.');
+  const count=response.num_tokens;
+  const tokens=typeof count==='number'&&Number.isSafeInteger(count)&&count>=0?count:undefined;
+  let chunks:string[]|undefined;
+  if(returnChunks){
+    const raw=response.chunks;
+    if(!Array.isArray(raw)||raw.length>maxChunks||!raw.every(c=>typeof c==='string'))throw invalidResponse('The gateway did not return text chunks.');
+    if(raw.reduce((n,c)=>n+c.length,0)>input.length*2+1024)throw invalidResponse('The gateway returned an implausible chunk set.');
+    chunks=raw;
+  }
+  if(tokens===undefined&&!chunks)throw invalidResponse('The gateway returned no token count or chunks.');
+
+  // A tokenizer label is untrusted metadata, not a place to echo text.
+  const label=typeof response.tokenizer==='string'?op.safe(stripDisplayControls(response.tokenizer),60).trim():'';
+  const echoesLabel=(text:string)=>{
+    const candidate=stripDisplayControls(text).trim();
+    return !!candidate&&(candidate.includes(label)||label.includes(candidate));
+  };
+  const tokenizer=label&&!containsSecret(op,label)&&!echoesLabel(input)&&!chunks?.some(echoesLabel)?label:undefined;
+  const rows=[...(tokens!==undefined?[{cells:['Tokens',String(tokens)]}]:[]),...(tokenizer?[{cells:['Tokenizer',tokenizer]}]:[])];
+  const notes:string[]=[];
+  if(chunks){
+    rows.push({cells:['Chunks',String(chunks.length)]});
+    for(let i=0;i<chunks.length&&i<chunkRows;i++)rows.push({cells:[`Chunk ${i+1}`,`${chunks[i].length} characters`]});
+    notes.push('Chunk text is not displayed. Save it with --out.');
+    if(chunks.length>chunkRows)notes.push(`First ${chunkRows} chunks shown.`);
+  }
+  await show(op,{title:'omniroute segmentation',headers:['Item','Value'],rows,notes},
+    name,name===undefined?undefined:JSON.stringify({tokens:tokens??null,tokenizer:tokenizer??null,chunks:chunks??null},null,2)+'\n');
+}
+
 export const onlineCommands:OperationCommand[]=[
   localContext,tokens,
   {name:'online fetch',description:'Fetch a public page through the gateway',run:(op,args)=>webPage(op,args,false)},
   {name:'online map',description:'Map a public site without visiting returned links',run:(op,args)=>webPage(op,args,true)},
   moderation,
   classification,
+  segmentation,
 ];
 
 const textFields={
@@ -418,5 +487,16 @@ export const onlineActions:NativeAction[]=[
       const {labels}=args;
       if(!Array.isArray(labels)||!labels.every((label:unknown)=>typeof label==='string'))throw invalidInput('Provide explicit classification labels as strings.');
       await runClassification(op,{...toolText(args),labels});
+    }},
+  {name:'omniroute_segment',label:'Segment explicit text',description:'Send explicit text to Jina segmenter. Returns a token count and, if requested, chunk counts and lengths, never the text.',
+    access:'paid',fields:{
+      text:textFields.text,
+      return_chunks:{type:'boolean',description:'Also split into chunks (default false: token count only).',optional:true},
+      max_chunk_length:{type:'integer',description:'Maximum characters per chunk, 100–10000 (requires return_chunks).',optional:true,min:minChunk,max:maxChunk},
+      output:{...textFields.output,description:'Optional new .json filename for the result, including any chunk text.'}},
+    async run(op,args){
+      const {text,return_chunks,max_chunk_length,output}=args;
+      if(typeof text!=='string'||return_chunks!==undefined&&typeof return_chunks!=='boolean'||max_chunk_length!==undefined&&typeof max_chunk_length!=='number')throw invalidInput('Provide explicit text and valid segmentation options.');
+      await runSegmentation(op,{text,returnChunks:return_chunks===true,maxChunkLength:max_chunk_length,output:optionalString(output)});
     }},
 ];

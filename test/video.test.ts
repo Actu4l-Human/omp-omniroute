@@ -8,10 +8,14 @@ import {homedir,tmpdir} from 'node:os';
 import {dirname,join,sep} from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {MonitorManager} from '../src/background.ts';
 import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
+import {RequestHistory} from '../src/history.ts';
+import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
+import type {Registration} from '../src/registration.ts';
 import {registerVideo} from '../src/video.ts';
-import type {Operation} from '../src/operations.ts';
 import {credentialDigest} from '../src/redaction.ts';
+import {projectResultCard,type ResultCardDetails,type ResultCardEmitter} from '../src/result-cards.ts';
 import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
 
@@ -31,11 +35,12 @@ const transitions=[
   {type:'session_before_branch',reason:'branch',entryId:'fixture-entry'},
 ] as const;
 
-function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
+function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Response>,resolve=async(provider:string,id?:string):Promise<string|undefined>=>
   provider==='omniroute' && id==='video-session'?key:undefined,
   options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number;catalog?:()=>Catalog;
     owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean;guard?:(ctx:ExtensionContext,key:string)=>string|undefined;
-    watch?:(ctx:ExtensionContext,id:string)=>Promise<void>}={}) {
+    monitors?:boolean;foreground?:null|((ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>);
+    cards?:'off'|'on';noLog?:boolean;beforeCard?:()=>void;background?:boolean}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
@@ -46,18 +51,42 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
   const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
   const marks:(string|null)[]=[];
   const notices:{message:string;type?:string}[]=[];
+  const progress:unknown[][]=[];
   const source=async()=>assert.fail('Unexpected web search');
-  const ctx={cwd,mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
+  const ctx={cwd,mode:'tui',hasUI:true,isIdle:()=>true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
     modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
-    ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
-  const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs};
-  const action=registerVideo({pi,add:pi.registerCommand},settings,async(input,init)=>{
+    ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type}),
+      setWorkingMessage:(...args:unknown[])=>progress.push(['working',...args]),
+      setStatus:(...args:unknown[])=>progress.push(['status',...args])}} as unknown as ExtensionCommandContext;
+  const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs,backgroundJobs:!!(options.monitors || options.background),
+    resultCards:options.cards??config.resultCards,noLog:options.noLog??config.noLog};
+  const cards:ResultCardDetails[]=[];
+  const fetchImpl:typeof fetch=async(input,init)=>{
     const headers=new Headers(init?.headers);
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
       auth:headers.get('authorization')});
     marks.push(headers.get('idempotency-key'));
-    return serve();
-  },options.wireSessionId,options.catalog,options.owns,options.ownsCatalog,options.guard,options.watch);
+    return serve(init);
+  };
+  const inspection=new RequestHistory().bind('video-session','main');
+  const provider={inspection,ownsSource:options.owns??(()=>true),
+    ownsCatalog:options.ownsCatalog??(()=>false),wireSessionId:options.wireSessionId??((context:ExtensionContext)=>context.sessionManager.getSessionId()),
+    state:{config:settings,catalog:mapCatalog({data:[]},settings)}} as unknown as Registration;
+  const monitors=options.monitors?new MonitorManager(provider):undefined;
+  if(monitors)t.after(()=>monitors.invalidate());
+  const foreground=options.foreground===null?undefined:options.foreground??((ctx,work)=>runOperation({ctx,provider,fetchImpl,monitors},work));
+  const resultCards:ResultCardEmitter=async(_ctx,details,current,isPrivate)=>{
+    options.beforeCard?.();
+    if(!current())return false;
+    const card=projectResultCard(details,isPrivate);
+    if(!card)return false;
+    cards.push(card);
+    return details.path===card.path;
+  };
+  const action=registerVideo({pi,add:pi.registerCommand},settings,fetchImpl,options.wireSessionId,
+    options.catalog,options.owns,options.ownsCatalog,options.guard,foreground,
+    options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
+    undefined,resultCards);
   const command=commands.get('media video')!;
   const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
@@ -87,10 +116,180 @@ function harness(t:TestContext,serve:()=>Response|Promise<Response>,resolve=asyn
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute media video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,action,
+  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,progress,cards,settings,cwd,action,inspection,
     transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
+
+const falEndpoint='bytedance/seedance-2.5/text-to-video';
+const discoveryPath=`${root}/v1/fal/models`;
+const invalidDiscovery='The gateway returned an invalid or oversized Fal discovery response.';
+const privateDiscovery='Remove private identifiers or secrets from the Fal discovery arguments. No request sent.';
+function discoveryReport(notices:readonly {message:string;type?:string}[]):OperationReport {
+  assert.equal(notices.length,1);
+  assert.equal(notices[0].type,'info');
+  return JSON.parse(notices[0].message) as OperationReport;
+}
+
+test('Fal endpoint discovery sends one scoped metadata GET and projects only safe catalog fields',async t=>{
+  const h=harness(t,()=>Response.json({
+    models:[{endpoint_id:falEndpoint,metadata:{category:'image-to-video',kind:'inference',description:'private-metadata'},
+      url:'https://private.invalid/model'}, {endpoint_id:'fal-ai/../bad-id'}],has_more:true,next_cursor:'Mw==',
+  }),async(provider,id)=>provider==='omniroute' && id==='wire-session'?'wire-key':'transcript-key',
+  {wireSessionId:ctx=>ctx.sessionManager.getSessionId()==='video-session'?'wire-session':undefined});
+  h.ctx.ui.confirm=async()=>assert.fail('Fal metadata reads do not ask for paid approval');
+  h.ctx.isIdle=()=>false;
+  await h.run('endpoints --limit 2 --category image-to-video --cursor Mg== "wind & rain"',false);
+  assert.deepEqual(h.requests,[{url:`${discoveryPath}?q=wind+%26+rain&category=image-to-video&limit=2&cursor=Mg%3D%3D`,
+    method:'GET',body:undefined,auth:'Bearer wire-key'}]);
+  const report=discoveryReport(h.notices);
+  assert.equal(report.title,'Fal endpoints');
+  assert.deepEqual(report.headers,['Endpoint ID','Category','Kind']);
+  assert.deepEqual(report.rows,[{cells:[falEndpoint,'image-to-video','inference']}]);
+  assert.deepEqual(report.notes,['Next page: use --cursor Mw== with the same filters and limit.']);
+  assert.doesNotMatch(h.notices[0].message,/private-metadata|private\.invalid|bad-id|wind & rain|wire-key|transcript-key/);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('Fal endpoint listing defaults to 20 and will not expose unsafe cursors or duplicate IDs',async t=>{
+  const h=harness(t,()=>Response.json({models:[{endpoint_id:falEndpoint},{endpoint_id:falEndpoint,metadata:{kind:'training'}},
+    {endpoint_id:`fal-ai/${key}`},{endpoint_id:'fal-ai/sample',metadata:{category:'bad category',kind:'unknown'}}],
+    has_more:true,next_cursor:key}));
+  await h.run('endpoints');
+  assert.deepEqual(h.requests.map(r=>r.url),[`${discoveryPath}?limit=20`]);
+  const report=discoveryReport(h.notices);
+  assert.deepEqual(report.rows,[{cells:[falEndpoint,'—','—']},{cells:['fal-ai/sample','—','—']}]);
+  assert.deepEqual(report.notes,['More endpoints are available, but the gateway cursor cannot be displayed safely.']);
+  assert.doesNotMatch(h.notices[0].message,/fixture-effective|bad category|training/);
+});
+
+test('Fal endpoint listing treats a quoted option-looking phrase as query after the option delimiter',async t=>{
+  const h=harness(t,()=>Response.json({models:[],has_more:false}));
+  await h.run("endpoints --limit 1 -- '--limit 51'");
+  assert.deepEqual(h.requests.map(r=>r.url),[`${discoveryPath}?q=--limit+51&limit=1`]);
+  const report=discoveryReport(h.notices);
+  assert.deepEqual(report.rows,[]);
+  assert.equal(report.empty,'No matching Fal endpoints.');
+  assert.deepEqual(report.notes,[]);
+});
+
+test('invalid Fal discovery syntax and private arguments never trigger a request',async t=>{
+  const h=harness(t,()=>assert.fail('Invalid Fal discovery request reached fetch'));
+  h.ctx.ui.confirm=async()=>assert.fail('Invalid Fal discovery request reached confirmation');
+  const listUsage='Usage: /omniroute media video endpoints [--category <c>] [--limit <n>] [--cursor <c>] [query...]';
+  const detailUsage='Usage: /omniroute media video endpoint <endpoint_id>';
+  for(const args of ['endpoints --limit 51','endpoints --limit 2 --limit 3','endpoints --category','endpoints --cursor ""',
+    'endpoints --category=image-to-video','endpoints --expand models','endpoints rain --limit 2',
+    'endpoints wind"rain"','endpoints "unclosed','endpoints ""','endpoints "   "','endpoints bad\u001btext',
+    'endpoints --cursor abc=def',`endpoints ${'x'.repeat(257)}`,`endpoints '${'x'.repeat(2048)}'`,
+    'endpoint fal-ai/../x','endpoint x',`endpoint ${falEndpoint} extra`]){
+    h.notices.length=0;
+    await h.run(args);
+    assert.deepEqual(h.notices,[{type:'warning',message:args.startsWith('endpoints ')?listUsage:detailUsage}],args);
+  }
+  for(const args of [`endpoints ${key}`,`endpoints --category ${key}`,`endpoints --cursor ${key}`,
+    `endpoint fal-ai/${key}`,'endpoints "Bearer private-token"']){
+    h.notices.length=0;
+    await h.run(args);
+    assert.deepEqual(h.notices,[{type:'warning',message:privateDiscovery}]);
+  }
+  assert.deepEqual(h.requests,[]);
+});
+
+test('Fal endpoint detail renders bounded field types without exposing schema values',async t=>{
+  const h=harness(t,()=>Response.json({endpoint_id:falEndpoint,openapi:{private_schema:'private-schema'},capabilities:{
+    category:'text-to-video',kind:'inference',verification:'schema-validated',
+    transports:{direct:false,queue:true,stream:true,realtime:false,'http-websocket':true},
+    required:['private-required'],reasoning:'private-reasoning',
+    inputs:{prompt:{type:'string',description:'private-description',default:'private-default'},reference:{$ref:'#/private-reference'},
+      mixed:{type:['string','number','string','null']},[key]:{type:'object'},'invalid field':{type:'string'},
+      ...Object.fromEntries(Array.from({length:20},(_,i)=>[`field${i}`,{type:'integer'}]))},
+    transport_inputs:{stream:{inputs:{seed:{type:'integer'}}},realtime:{inputs:{hidden:{type:'array'}}}},
+  }}));
+  let confirms=0;
+  h.ctx.isIdle=()=>true;
+  h.ctx.ui.confirm=async()=>{confirms++;return false;};
+  await h.run(`endpoint "${falEndpoint}"`);
+  assert.equal(confirms,0);
+  assert.deepEqual(h.requests,[{url:`${discoveryPath}?endpoint_id=bytedance%2Fseedance-2.5%2Ftext-to-video`,
+    method:'GET',body:undefined,auth:`Bearer ${key}`}]);
+  const report=discoveryReport(h.notices);
+  assert.equal(report.title,'Fal endpoint');
+  assert.deepEqual(report.headers,['Endpoint ID','Category','Kind','Transports','Verification']);
+  assert.deepEqual(report.rows,[{cells:[falEndpoint,'text-to-video','inference','queue, stream, http-websocket','schema-validated'],details:[
+    'Input fields (direct; first 20 shown):','prompt: string','reference: unknown','mixed: null | number | string',
+    ...Array.from({length:17},(_,i)=>`field${i}: integer`),'Input fields (stream):','seed: integer',
+  ]}]);
+  assert.doesNotMatch(h.notices[0].message,/private-|fixture-effective|invalid field|hidden/);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('Fal discovery declines malformed, oversized or mismatched responses without exposing upstream text',async t=>{
+  const cases:[string,()=>Response][]=[
+    [`endpoint ${falEndpoint}`,()=>Response.json({endpoint_id:'fal-ai/other-endpoint',capabilities:{
+      verification:'schema-validated',transports:{direct:true,queue:true,stream:false,realtime:false,'http-websocket':false},inputs:{}}})],
+    ['endpoints',()=>Response.json({models:[{endpoint_id:'fal-ai/../bad-id'}],has_more:false})],
+    ['endpoints',()=>Response.json({models:[],has_more:true,next_cursor:23})],
+    ['endpoints --limit 1',()=>Response.json({models:[{endpoint_id:falEndpoint},{endpoint_id:'fal-ai/sample'}],has_more:false})],
+    ['endpoints',()=>Response.json({models:[],has_more:false,error:{message:'private-error'}})],
+    ['endpoints',()=>Response.json({models:[],has_more:false,allowed:false})],
+    ['endpoints',()=>new Response('{"models":["private-error"', {headers:{'content-type':'application/json'}})],
+    ['endpoints',()=>new Response(`{"models":[],"has_more":false,"payload":${'['.repeat(200)}"private-error"${']'.repeat(200)}}`,
+      {headers:{'content-type':'application/json'}})],
+    ['endpoints',()=>Response.json({models:[],has_more:false,payload:'private-error'.repeat(100_000)})],
+  ];
+  for(const [args,response] of cases){
+    const h=harness(t,response);
+    await h.run(args);
+    assert.equal(h.requests.length,1,args);
+    assert.deepEqual(h.notices,[{type:'warning',message:invalidDiscovery}],args);
+    assert.deepEqual(h.files(),[]);
+  }
+});
+
+test('Fal endpoint discovery maps failed gateway reads to fixed notices without replay',async t=>{
+  for(const [args,status,message] of [
+    ['endpoints',400,'Fal discovery rejected the query or endpoint definition.'],
+    ['endpoints',422,'Fal discovery rejected the query or endpoint definition.'],
+    ['endpoints',401,'Fal discovery is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['endpoints',403,'Fal discovery is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['endpoints',404,'Fal endpoint discovery is unavailable on this gateway.'],
+    [`endpoint ${falEndpoint}`,404,'Fal endpoint not found, or Fal endpoint discovery is unavailable.'],
+    ['endpoints',429,'Fal discovery is rate limited. Try again later.'],
+    ['endpoints',408,'Fal discovery timed out.'],
+    ['endpoints',504,'Fal discovery timed out.'],
+    ['endpoints',503,'Fal discovery failed. Check the gateway and Fal connection.'],
+  ] as const){
+    const h=harness(t,()=>Response.json({error:{message:'private-error'}},{status}));
+    await h.run(args);
+    assert.equal(h.requests.length,1,`${status} ${args}`);
+    assert.deepEqual(h.notices,[{type:'warning',message}],`${status} ${args}`);
+  }
+  for(const serve of [()=>{throw new Error('private-network-error');},()=>Response.redirect('https://private.invalid/redirect')]){
+    const h=harness(t,serve);
+    await h.run('endpoints');
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.notices,[{type:'warning',message:'Fal discovery failed. Check the gateway and Fal connection.'}]);
+  }
+});
+
+test('Fal discovery is foreground-only and discards a response after source retirement',async t=>{
+  let ownsSource=true;
+  const started=Promise.withResolvers<void>(),reply=Promise.withResolvers<Response>();
+  const h=harness(t,()=>{started.resolve();return reply.promise;},undefined,{owns:()=>ownsSource});
+  for(const args of ['--background endpoints',`--background endpoint ${falEndpoint}`]){
+    await h.run(args);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.notices.splice(0),[{type:'warning',message:'Use --background with generate or queue in a host with native jobs.'}]);
+  }
+  const running=h.run('endpoints');
+  await Promise.race([started.promise,running.then(()=>assert.fail('The discovery request did not start'))]);
+  ownsSource=false;
+  reply.resolve(Response.json({models:[{endpoint_id:falEndpoint}],has_more:false}));
+  await running;
+  assert.deepEqual(h.notices,[]);
+  assert.deepEqual(h.files(),[]);
+});
 
 function paidCommand(t:TestContext,args:string) {
   return harness(t,()=>args===queue?Response.json({id:job,status:'IN_QUEUE'},{status:202}):Response.json({data:[item]}));
@@ -138,7 +337,7 @@ test('video usage discloses JSON, inline, download and timeout limits before any
 
 test('declining generation or queue after seeing delivery limits sends no request and produces no video or receipt',async t=>{
   for(const args of [generate,queue]){
-    const h=paidCommand(t,args);
+    const h=harness(t,()=>assert.fail('Video approval was declined'),undefined,{cards:'on'});
     let confirmations=0;
     h.ctx.ui.confirm=async(title,message)=>{
       assert.deepEqual(h.requests,[]);
@@ -153,6 +352,7 @@ test('declining generation or queue after seeing delivery limits sends no reques
     assert.deepEqual(h.requests,[]);
     assert.deepEqual(h.files(),[]);
     assert.deepEqual(h.notices,[]);
+    assert.deepEqual(h.cards,[]);
   }
 });
 
@@ -354,14 +554,88 @@ test('oversized inline JSON envelopes are refused before publishing generation o
 });
 
 test('video generation preserves the gateway model and prompt and writes only the requested MP4 with the session credential',async t=>{
-  const h=harness(t,()=>Response.json({created:123,data:[{...item,file_name:'other.mp4'}]}));
-  await h.run(generate);
+  const dispatched=Promise.withResolvers<void>(),reply=Promise.withResolvers<Response>();
+  const h=harness(t,()=>{h.progress.push(['POST']);dispatched.resolve();return reply.promise;});
+  h.ctx.ui.confirm=async()=>{h.progress.push(['confirm']);return true;};
+  const notify=h.ctx.ui.notify;
+  h.ctx.ui.notify=(message,type)=>{h.progress.push(['notify']);notify(message,type);};
+  const work=h.run(generate);
+  const pending=[['confirm'],['working','OmniRoute: Video generation …'],
+    ['status','omniroute-foreground','OmniRoute: Video generation …'],['POST']];
+  try{
+    await Promise.race([dispatched.promise,work.then(()=>assert.fail('Video generation ended before dispatch'))]);
+    assert.deepEqual(h.progress,pending);
+    assert.deepEqual(h.files(),[]);
+  }finally{
+    reply.resolve(Response.json({created:123,data:[{...item,file_name:'other.mp4'}]}));
+    await work;
+  }
+  assert.deepEqual(h.progress,[...pending,['working'],['status','omniroute-foreground',undefined],['notify']]);
   assert.deepEqual(h.requests,[{url:`${root}/v1/videos/generations`,method:'POST',auth:`Bearer ${key}`,
     body:{model:'provider/family/model-v1.1',prompt,response_format:'b64_json'}}]);
   assert.deepEqual(h.files(),['clip.mp4']);
   assert.deepEqual(h.clip(),video);
+  assert.deepEqual(h.cards,[]);
   assert.match(h.notices[0].message,/clip\.mp4/);
   assert.doesNotMatch(JSON.stringify(h.notices),/private-prompt|fixture-effective|other\.mp4/);
+});
+
+test('command video cards replace only clean saves and omit filenames containing a response identifier',async t=>{
+  const h=harness(t,()=>Response.json({data:[{...item,request_id:'short-id',private:prompt}]}),undefined,{
+    cards:'on',beforeCard:()=>{
+      assert.deepEqual(h.clip(h.cards.length?'clip-short-id.mp4':'clip.mp4'),video);
+      h.progress.push(['card']);
+    },
+  });
+  await h.run(generate);
+  await h.run(generate.replace('clip.mp4','clip-short-id.mp4'));
+  assert.deepEqual(h.clip(),video);
+  assert.deepEqual(h.clip('clip-short-id.mp4'),video);
+  assert.deepEqual(h.cards.map(({elapsedMs,...details})=>{
+    assert.ok(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0);
+    return details;
+  }),[
+    {kind:'video',status:'completed',modelId:'provider/family/model-v1.1',path:'./clip.mp4',bytes:video.byteLength},
+    {kind:'video',status:'completed',modelId:'provider/family/model-v1.1'},
+  ]);
+  const delivery=[['working','OmniRoute: Video generation …'],['status','omniroute-foreground','OmniRoute: Video generation …'],
+    ['working'],['status','omniroute-foreground',undefined],['card']];
+  assert.deepEqual(h.progress,[...delivery,...delivery]);
+  assert.deepEqual(h.notices,[{message:`Saved clip-short-id.mp4 (${video.byteLength} bytes).`,type:'info'}]);
+});
+
+test('declining video generation does not open a working label or dispatch',async t=>{
+  const h=harness(t,()=>assert.fail('Declined video generation reached fetch'));
+  h.ctx.ui.confirm=async()=>{h.progress.push(['confirm']);return false;};
+  await h.run(generate);
+  assert.deepEqual(h.progress,[['confirm']]);
+  assert.deepEqual(h.requests,[]);
+});
+
+test('video keeps its save notice without a terminal card for a pending or unknown generation status',async t=>{
+  for(const status of ['PENDING','UNKNOWN'] as const){
+    const h=harness(t,()=>Response.json({data:[{...item,status}]}),undefined,{cards:'on'});
+    await h.run(generate);
+    assert.deepEqual(h.clip(),video);
+    assert.deepEqual(h.cards,[]);
+    assert.match(h.notices[0].message,/Saved clip\.mp4/);
+  }
+});
+
+test('video cards respect initial settings, current key and the original branch at send time',async t=>{
+  for(const stop of ['off','no-log','rotation','branch'] as const)await t.test(stop,async t=>{
+    let effectiveKey=key;
+    const h=harness(t,()=>{
+      if(stop==='rotation')effectiveKey='different-key';
+      return Response.json({data:[item]});
+    },async()=>effectiveKey,{cards:stop==='off'?'off':'on',noLog:stop==='no-log',beforeCard:()=>{
+      if(stop==='branch')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+    }});
+    Object.assign(h.ctx.sessionManager,{branchNavigationRevision:1});
+    await h.run(generate);
+    assert.deepEqual(h.clip(),video);
+    assert.deepEqual(h.cards,[]);
+  });
 });
 
 test('a gateway media URL returned instead of requested base64 is downloaded without exposing the URL',async t=>{
@@ -417,10 +691,11 @@ test('[R31] external video recovery suppresses secret, prompt-derived and malfor
 });
 
 test('callback-only generation returns a request reference but never starts a made-up poll or claims a file',async t=>{
-  const h=harness(t,()=>Response.json({created:123,data:[{status:'pending',request_id:'callback-42',format:'mp4'}]}));
+  const h=harness(t,()=>Response.json({created:123,data:[{status:'pending',request_id:'callback-42',format:'mp4'}]}),undefined,{cards:'on'});
   await h.run(generate);
   assert.equal(h.requests.length,1);
   assert.deepEqual(h.files(),[]);
+  assert.deepEqual(h.cards,[]);
   assert.match(h.notices[0].message,/callback-42/);
   assert.match(h.notices[0].message,/callback.only/i);
   assert.doesNotMatch(h.notices[0].message,/omniroute media video poll|saved|private-prompt/i);
@@ -432,8 +707,9 @@ test('native Fal receipts give the local job ID to poll, not the upstream reques
       response_url:`/v1/fal/jobs/${job}?result=true`,cancel_url:null},
     {id:job,status:'QUEUED',request_id:'upstream-id'},
   ]){
-    const h=harness(t,()=>Response.json(receipt,{status:202}));
+    const h=harness(t,()=>Response.json(receipt,{status:202}),undefined,{cards:'on'});
     await h.run(queue);
+    assert.deepEqual(h.cards,[]);
     assert.deepEqual(h.requests,[{url:`${root}/v1/fal/run`,method:'POST',auth:`Bearer ${key}`,
       body:{endpoint_id:'bytedance/seedance-2.5/text-to-video',transport:'queue',input:{prompt}}}]);
     assert.ok(h.notices[0].message.includes(`/omniroute media video poll ${job} `));
@@ -459,6 +735,229 @@ test('SUBMITTED without tracking retains the local reference but does not recomm
 
 const privateDetail=`private-error upstream-id ${key} ${prompt} ${media}`;
 const accepted={status:202,headers:{'X-Request-ID':job}};
+
+const cancel=`cancel ${job}`;
+const falJobPath=`${root}/v1/fal/jobs/${job}`;
+const noRefund='Cancellation is not a refund.';
+const cancelUsage=`Usage: /omniroute media video cancel <job>. Use the gateway Fal queue job ID. ${noRefund}`;
+const cancelGate=`Cancel Fal jobs from the idle main OMP terminal outside plan mode. No request sent. ${noRefund}`;
+const cancelUnknown='Fal cancellation was not confirmed. Check job status before trying again.';
+
+function deleteRequest(auth=key){
+  return {url:falJobPath,method:'DELETE',auth:`Bearer ${auth}`,body:undefined};
+}
+
+test('Fal cancellation uses the gateway-local queue ID and only sends one approved DELETE with the effective bearer',async t=>{
+  const upstream='upstream-id',cancelUrl='https://private.invalid/fal/cancel';
+  const h=harness(t,init=>init?.method==='POST'?
+    Response.json({id:job,status:'IN_QUEUE',request_id:upstream,cancel_url:cancelUrl},{status:202}):
+    Response.json({id:job,status:'CANCELLED'}),
+  async(provider,id)=>provider==='omniroute' && id==='wire-session'?'wire-key':'transcript-key',
+  {wireSessionId:()=> 'wire-session'});
+  await h.run(queue);
+  assert.ok(h.notices[0]?.message.includes(job));
+  assert.doesNotMatch(h.notices[0].message,/upstream-id|private\.invalid/);
+  const requests=h.requests.splice(0);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].method,'POST');
+  h.notices.length=0;
+  let approvals=0;
+  h.ctx.ui.confirm=async(title,description,options)=>{
+    assert.deepEqual(h.requests,[]);
+    assert.equal(title,'Cancel a Fal video job?');
+    assert.equal(description,`Ask OmniRoute to cancel Fal job ${job}. Work may already have run or incurred charges. ${noRefund}`);
+    assert.equal(options?.initialIndex,1);
+    assert.equal(options?.timeout,60_000);
+    approvals++;
+    return true;
+  };
+  for(const id of [upstream,cancelUrl,`vr:${job}`,'m1',job.toUpperCase(),job.replace('-434a-','-134a-'),
+    `${job} extra`,`${job}\u0000`,`"${job}"extra`,'']){
+    await h.run(`cancel ${id}`);
+    assert.deepEqual(h.requests,[],id);
+    assert.deepEqual(h.notices.splice(0),[{message:cancelUsage,type:'warning'}],id);
+  }
+  assert.equal(approvals,0);
+  await h.run(`cancel "${job}"`);
+  assert.deepEqual(h.requests,[deleteRequest('wire-key')]);
+  assert.deepEqual(h.notices,[{message:`Fal job cancelled. ${noRefund}`,type:'info'}]);
+  assert.equal(approvals,1);
+  assert.deepEqual(h.files(),[]);
+});
+
+test('Fal cancellation refuses private IDs, background invocation and a missing foreground runner',async t=>{
+  const privateId=harness(t,()=>assert.fail('Unexpected DELETE'),async()=>job);
+  const noRunner=harness(t,()=>assert.fail('Unexpected DELETE'),undefined,{foreground:null});
+  for(const [h,args,message] of [
+    [privateId,cancel,cancelUsage],
+    [privateId,`--background ${cancel}`,`Use --background with generate or queue in a host with native jobs. ${noRefund}`],
+    [noRunner,cancel,`Fal commands require an active OmniRoute session. No request sent. ${noRefund}`],
+  ] as const){
+    h.ctx.ui.confirm=async()=>assert.fail('Unexpected approval prompt');
+    await h.run(args);
+    assert.deepEqual(h.requests,[]);
+    assert.deepEqual(h.notices.splice(0),[{message,type:'warning'}]);
+  }
+});
+
+test('Fal cancellation requires an idle main TUI with confirmation and no active plan',async t=>{
+  for(const mode of ['headless','rpc','busy','subagent','no confirm','plan'] as const){
+    const h=harness(t,()=>assert.fail('Unexpected DELETE'));
+    h.ctx.ui.confirm=async()=>assert.fail('Unexpected approval prompt');
+    if(mode==='rpc')Object.assign(h.ctx,{mode:'rpc'});
+    if(mode==='busy')Object.assign(h.ctx,{isIdle:()=>false});
+    if(mode==='subagent')Object.assign(h.ctx,{agent:{kind:'sub',id:'child'}});
+    if(mode==='no confirm')Object.assign(h.ctx.ui,{confirm:undefined});
+    if(mode==='plan')Object.assign(h.ctx,{sessionModes:{getState:()=>({plan:{status:'active'}})}});
+    await h.run(cancel,mode!=='headless');
+    assert.deepEqual(h.requests,[],mode);
+    assert.deepEqual(h.notices,[{message:cancelGate,type:'warning'}],mode);
+  }
+});
+
+test('Fal cancellation does not dispatch after a decline or approval invalidation',async t=>{
+  for(const change of ['decline','plan during confirmation','plan at dispatch','key','wire'] as const){
+    let activeKey=key,wire='wire-session',planned=false,rechecks=0,approvals=0;
+    const h=harness(t,()=>assert.fail('Unexpected DELETE'),async()=>{
+      if(approvals && change==='plan at dispatch' && ++rechecks===2)planned=true;
+      return activeKey;
+    },{wireSessionId:()=>wire});
+    Object.assign(h.ctx,{sessionModes:{getState:()=>({plan:{status:planned?'active':'inactive'}})}});
+    h.ctx.ui.confirm=async()=>{
+      approvals++;
+      if(change==='decline')return false;
+      if(change==='plan during confirmation')planned=true;
+      if(change==='key')activeKey='replacement-key';
+      if(change==='wire')wire='replacement-wire';
+      return true;
+    };
+    await h.run(cancel);
+    assert.equal(approvals,1,change);
+    assert.deepEqual(h.requests,[],change);
+    if(change==='decline')assert.deepEqual(h.notices,[{message:`Fal cancellation not sent. ${noRefund}`,type:'warning'}]);
+    else if(change.startsWith('plan'))assert.deepEqual(h.notices,[{message:cancelGate,type:'warning'}],change);
+    else if(change==='key')assert.deepEqual(h.notices,[{message:'Session or credential changed. Results withheld. Check the gateway before repeating any paid action.',type:'warning'}]);
+    else assert.deepEqual(h.notices,[]);
+  }
+});
+
+test('Fal cancellation reports only exact gateway acknowledgements and never replays an uncertain DELETE',async t=>{
+  for(const [detail,reply,message] of [
+    ['requested',()=>Response.json({id:job,status:'CANCELLATION_REQUESTED',request_id:privateDetail},{status:202}),'Fal cancellation requested, but not confirmed.'],
+    ['socket closed',()=>Response.json({id:job,status:'CLOSED',cancel_url:privateDetail}),'The Fal connection closed; queue cancellation was not confirmed.'],
+    ['non-pollable 202',()=>Response.json({id:job,status:'SUBMITTED',request_id:privateDetail},{status:202}),cancelUnknown],
+    ['lowercase status',()=>Response.json({id:job,status:'cancelled'}),cancelUnknown],
+    ['socket submission unknown',()=>Response.json({id:job,status:'SUBMISSION_UNKNOWN'}),cancelUnknown],
+    ['different ID',()=>Response.json({id:'b7812d73-1d3b-4f11-9a87-48c354ce3eb2',status:'CANCELLED'}),cancelUnknown],
+    ['missing ID',()=>Response.json({status:'CANCELLED'}),cancelUnknown],
+    ['wrapped error',()=>Response.json({id:job,status:'CANCELLED',error:privateDetail}),cancelUnknown],
+    ['wrapped denial',()=>Response.json({id:job,status:'CANCELLED',allowed:false}),cancelUnknown],
+    ['not supported',()=>Response.json({error:{message:privateDetail}},{status:409}),'Remote cancellation is not available for this Fal job.'],
+    ['not found',()=>Response.json({error:{message:privateDetail}},{status:404}),'Fal job not found or Fal cancellation is unavailable on this gateway.'],
+    ['unauthorized',()=>new Response(privateDetail,{status:401}),'Fal cancellation is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['forbidden',()=>new Response(privateDetail,{status:403}),'Fal cancellation is not authorized. Check the OmniRoute key and Fal connection.'],
+    ['limited',()=>new Response(privateDetail,{status:429}),'Fal cancellation was rate limited. Check job status before trying again.'],
+    ['gateway timeout',()=>new Response(privateDetail,{status:504}),cancelUnknown],
+    ['other HTTP error',()=>new Response(privateDetail,{status:502}),cancelUnknown],
+    ['connection lost',()=>{throw new Error(privateDetail);},cancelUnknown],
+    ['redirect',()=>Response.redirect('https://private.invalid/redirect'),cancelUnknown],
+    ['invalid JSON',()=>new Response(`{"error": "${privateDetail}`),cancelUnknown],
+    ['too large',()=>Response.json({id:job,status:'CANCELLED',detail:privateDetail},{headers:{'Content-Length':'65537'}}),cancelUnknown],
+    ['too deep',()=>new Response(`{"id":"${job}","status":"CANCELLED","nested":${'['.repeat(65)}0${']'.repeat(65)}}`),cancelUnknown],
+  ] as const){
+    const h=harness(t,reply);
+    await h.run(cancel);
+    assert.deepEqual(h.requests,[deleteRequest()],detail);
+    assert.deepEqual(h.notices,[{message:`${message} ${noRefund}`,type:'warning'}],detail);
+    assert.deepEqual(h.files(),[],detail);
+  }
+});
+
+test('Fal cancellation times out a stalled response without replay or a success notice',{timeout:3000},async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const dispatched=Promise.withResolvers<void>();
+  let cancelled=false;
+  const h=harness(t,()=>{
+    dispatched.resolve();
+    return new Response(new ReadableStream({cancel(){cancelled=true;}}));
+  });
+  const running=h.run(cancel);
+  await Promise.race([dispatched.promise,running.then(()=>assert.fail('The cancellation request did not start'))]);
+  await nextTurn();
+  t.mock.timers.tick(15_000);
+  await running;
+  assert.deepEqual(h.requests,[deleteRequest()]);
+  assert.deepEqual(h.notices,[{message:`${cancelUnknown} ${noRefund}`,type:'warning'}]);
+  assert.ok(cancelled);
+});
+
+test('Fal cancellation still reports a confirmed result after dispatch if only idle or plan state changes',async t=>{
+  let planned=false;
+  const h=harness(t,()=>{planned=true;return Response.json({id:job,status:'CANCELLED'});});
+  Object.assign(h.ctx,{isIdle:()=>!planned,sessionModes:{getState:()=>({plan:{status:planned?'active':'inactive'}})}});
+  await h.run(cancel);
+  assert.deepEqual(h.requests,[deleteRequest()]);
+  assert.deepEqual(h.notices,[{message:`Fal job cancelled. ${noRefund}`,type:'info'}]);
+});
+
+test('Fal cancellation withholds a late result after the command scope is lost or aborted',async t=>{
+  for(const change of ['source retired','signal aborted'] as const){
+    let owns=true;
+    const dispatched=Promise.withResolvers<void>(),reply=Promise.withResolvers<Response>();
+    const h=harness(t,()=>{dispatched.resolve();return reply.promise;},undefined,{owns:()=>owns});
+    const running=h.run(cancel);
+    await Promise.race([dispatched.promise,running.then(()=>assert.fail('The cancellation request did not start'))]);
+    if(change==='source retired')owns=false;
+    else h.inspection.cancelDiagnostics();
+    reply.resolve(Response.json({id:job,status:'CANCELLED'}));
+    await running;
+    assert.deepEqual(h.requests,[deleteRequest()],change);
+    assert.deepEqual(h.notices,[],change);
+  }
+});
+
+test('only confirmed Fal cancellation stops a live watch and asks OMP to cancel its local job',{timeout:3000},async t=>{
+  for(const status of ['CANCELLED','CANCELLATION_REQUESTED','CLOSED','SUBMITTED'] as const){
+    const started=Promise.withResolvers<AbortSignal>(),reply=Promise.withResolvers<Response>();
+    const completed=Response.json({id:job,status:'COMPLETED'});
+    const nativeStops:string[]=[],jobId='native-fal-watch';
+    const controller=new AbortController(),native:{outcome?:Promise<string>}={};
+    const h=harness(t,init=>{
+      if(init?.method==='GET'){
+        assert.ok(init.signal);
+        started.resolve(init.signal);
+        return reply.promise;
+      }
+      return Response.json({id:job,status},{status:status==='CANCELLED'||status==='SUBMITTED'?202:200});
+    },undefined,{monitors:true});
+    h.ctx.startAsyncJob=(_label,work)=>{
+      native.outcome=work({jobId,signal:controller.signal,isShutdown:()=>false,reportProgress:async()=>{}})
+        .catch((error:Error)=>error.message);
+      return jobId;
+    };
+    h.ctx.cancelAsyncJob=id=>{nativeStops.push(id);return true;};
+    try{
+      await h.run(`watch ${job}`);
+      const finished=native.outcome;
+      assert.ok(finished,'The watch must start a native job before cancellation');
+      const watchSignal=await Promise.race([started.promise,finished.then(result=>assert.fail(`Watch did not dispatch: ${result}`))]);
+      assert.equal(watchSignal.aborted,false);
+      h.notices.length=0;
+      await h.run(cancel);
+      assert.deepEqual(h.requests,[{url:`${falJobPath}?result=false`,method:'GET',auth:`Bearer ${key}`,body:undefined},deleteRequest()],status);
+      assert.deepEqual(nativeStops,status==='CANCELLED'?[jobId]:[],status);
+      assert.equal(watchSignal.aborted,status==='CANCELLED',status);
+      reply.resolve(completed);
+      assert.match(await finished,status==='CANCELLED'?/monitoring stopped locally/:/COMPLETED/,status);
+      assert.equal(h.requests.length,2,status);
+      assert.deepEqual(h.progress,[]);
+    }finally{
+      controller.abort();
+      reply.resolve(completed);
+      await native.outcome;
+    }
+  }
+});
 
 for(const [reason,serve] of [
   ['proxy failure',()=>new Response(privateDetail,{status:502,headers:{'X-Request-ID':job}})],
@@ -499,12 +998,18 @@ test('[S-7] a stalled generation body is cancelled at the deadline without sugge
 
 test('[S-7] a preflight collision and a denied generation are not indeterminate charges',async t=>{
   const h=harness(t,()=>new Response(privateDetail,{status:403}));
+  const notify=h.ctx.ui.notify;
+  h.ctx.ui.notify=(message,type)=>{h.progress.push(['notify']);notify(message,type);};
   writeFileSync(join(h.cwd,'clip.mp4'),'keep');
   await h.run(generate);
   assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.progress,[['notify']]);
   assert.match(h.notices.at(-1)!.message,/already exists/i);
+  h.progress.length=0;
   await h.run(generate.replace('clip.mp4','other.mp4'));
   assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+  assert.deepEqual(h.progress,[['working','OmniRoute: Video generation …'],['status','omniroute-foreground','OmniRoute: Video generation …'],
+    ['working'],['status','omniroute-foreground',undefined],['notify']]);
   assert.match(h.notices.at(-1)!.message,/denied/i);
   assert.doesNotMatch(JSON.stringify(h.notices),/charged|resubmit|private-error|fixture-effective/i);
   assert.deepEqual(h.files(),['clip.mp4']);
@@ -620,10 +1125,29 @@ test('completed Fal output selects the video artifact, not a thumbnail, and sign
 });
 
 test('completed native output also supports inline video bytes not indexed as Fal URL artifacts',async t=>{
-  const h=harness(t,()=>Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]}));
+  const h=harness(t,()=>Response.json({id:job,status:'COMPLETED',model:'unknown/provider',output:{video:item},artifacts:[]}),undefined,{cards:'on'});
   await h.run(poll);
   assert.equal(h.requests.length,1);
   assert.deepEqual(h.clip(),video);
+  assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'falVideo',status:'completed',
+    receiptId:credentialDigest(key,config.baseUrl,job).slice(0,12),path:'./clip.mp4',bytes:video.byteLength}]);
+  assert.deepEqual(h.notices,[]);
+});
+
+test('terminal direct and Fal video cards keep operational directions and failure notices',async t=>{
+  for(const [args,body,kind,status,notice] of [
+    [generate,{data:[{status:'CANCELED'}]},'video','cancelled',/failed or was cancelled/],
+    [queue,{id:job,status:'COMPLETED'},'falVideo','completed',new RegExp(`media video poll ${job}`)],
+    [poll,{id:job,status:'FAILED',error:'private diagnostics'},'falVideo','failed',/failed or was cancelled/],
+  ] as const)await t.test(`${args.split(' ')[0]} ${status}`,async t=>{
+    const h=harness(t,()=>Response.json(body),undefined,{cards:'on'});
+    await h.run(args);
+    assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[kind==='video'?
+      {kind,status,modelId:'provider/family/model-v1.1'}:
+      {kind,status,receiptId:credentialDigest(key,config.baseUrl,job).slice(0,12),...(args===queue?{modelId:falEndpoint}:{})}]);
+    assert.match(h.notices[0].message,notice);
+  });
 });
 
 test('generation and Fal data URLs decode locally without exposing or fetching the embedded video',async t=>{
@@ -670,10 +1194,11 @@ test('ambiguous video sources and malformed or mismatched data URLs never fall b
     {data:[{url:`data:video/mp4;base64,${webm.toString('base64')}`}]},
     {id:job,status:'COMPLETED',output:{video:{...item,url:media}},artifacts:[{path:'$.video',url:media}]},
   ]){
-    const h=harness(t,()=>Response.json(result));
+    const h=harness(t,()=>Response.json(result),undefined,{cards:'on'});
     await h.run('id' in result?poll:generate);
     assert.equal(h.requests.length,1);
     assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.cards,[]);
     assert.equal(h.notices[0].type,'error');
     assert.doesNotMatch(JSON.stringify(h.notices),/do-not-report|https:|data:|base64|fixture-effective|private-prompt/i);
   }
@@ -1046,10 +1571,11 @@ test('[PR19] a completed Fal poll can recover a save collision with a new filena
   const h=harness(t,()=>{
     if(h.requests.length===1)writeFileSync(join(h.cwd,'clip.mp4'),'keep',{flag:'wx'});
     return Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]});
-  });
+  },undefined,{cards:'on'});
   const lookup=['GET',`${root}/v1/fal/jobs/${job}?result=true`];
   await h.run(poll);
   assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[lookup]);
+  assert.deepEqual(h.cards,[]);
   assert.equal(h.notices[0].type,'error');
   assert.match(h.notices[0].message,/(?:new|different|another|unused) file\s*name/i);
   assert.deepEqual(h.files(),['clip.mp4']);
@@ -1059,7 +1585,8 @@ test('[PR19] a completed Fal poll can recover a save collision with a new filena
   assert.equal(h.clip().toString(),'keep');
   assert.deepEqual(h.clip('recovered.mp4'),video);
   assert.deepEqual(h.files().sort(),['clip.mp4','recovered.mp4']);
-  assert.match(h.notices.at(-1)?.message??'',/recovered\.mp4/);
+  assert.equal(h.cards[0].path,'./recovered.mp4');
+  assert.equal(h.notices.length,1);
 });
 
 test('invalid model, endpoint, prompt, job and output paths fail before any paid request',async t=>{
@@ -1133,17 +1660,47 @@ const videoCatalog=()=>mapCatalog({data:[
 
 const queueInput={action:'queue',endpoint:'bytedance/seedance-2.5/text-to-video'};
 test('a video form never treats timeout or cancellation as approval, and watch accepts only gateway Fal job IDs',async t=>{
-  const watched:string[]=[];
-  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE'},{status:202}),undefined,{watch:async(_ctx,id)=>{watched.push(id);}});
+  let foregroundCalls=0;
+  const h=harness(t,()=>Response.json({id:job,status:'IN_QUEUE'},{status:202}),undefined,{foreground:async()=>{foregroundCalls++;}});
   let result:unknown,approvals=0;
   Object.assign(h.ctx.ui,{formDialog:async()=>result,confirm:async()=>{approvals++;return true;}});
   await h.run('form');result={data:{...queueInput,prompt},timedOut:true};await h.run('form');
   assert.equal(approvals,0);assert.deepEqual(h.requests,[]);
   result={data:{...queueInput,prompt}};await h.run('form');assert.equal(approvals,1);
   assert.deepEqual(h.requests.map(r=>r.body),[{endpoint_id:queueInput.endpoint,transport:'queue',input:{prompt}}]);
-  await h.run('watch upstream-123');await h.run(`watch ${job} extra`);await h.run(`watch ${job}`);
-  assert.deepEqual(watched,[job]);assert.equal(h.requests.length,1);
+  await h.run('watch upstream-123');await h.run(`watch ${job} extra`);
+  assert.equal(foregroundCalls,0);
+  await h.run(`watch ${job}`);
+  assert.equal(foregroundCalls,1);assert.equal(h.requests.length,1);
 });
+
+for(const action of ['generate','queue'] as const){
+  test(`native video ${action} delivers one result card without changing the job outcome`,async t=>{
+    const catalog=videoCatalog();
+    const h=harness(t,()=>Response.json(action==='generate'?{data:[item]}:{id:job,status:'COMPLETED'}),undefined,
+      {catalog:()=>catalog,cards:'on',background:true});
+    let outcome:Promise<string>|undefined;
+    const controller=new AbortController();
+    Object.assign(h.ctx,{startAsyncJob:(_name:string,start:Function)=>{
+      outcome=start({signal:controller.signal,reportProgress:async()=>{}});
+      return 'native-card-job';
+    }});
+    await h.run(`--background ${action==='generate'?`generate ${videoModel} clip.mp4 ${prompt}`:queue}`);
+    assert.ok(outcome);
+    assert.match(await outcome,/completed\. See the local receipt for details\./);
+    assert.equal(h.requests.length,1);
+    assert.deepEqual(h.progress,[]);
+    assert.equal(h.cards.length,1);
+    if(action==='generate'){
+      assert.deepEqual(h.clip(),video);
+      assert.equal(h.cards[0].path,'./clip.mp4');
+      assert.doesNotMatch(JSON.stringify(h.notices),/Saved clip\.mp4/);
+    }else{
+      assert.equal(h.cards[0].receiptId,credentialDigest(key,config.baseUrl,job).slice(0,12));
+      assert.match(h.notices.at(-1)!.message,/media video poll/);
+    }
+  });
+}
 
 function videoOperation(h:ReturnType<typeof harness>,overrides:Partial<Operation>={}):Operation {
   h.ctx.isIdle=()=>false;
@@ -1152,10 +1709,13 @@ function videoOperation(h:ReturnType<typeof harness>,overrides:Partial<Operation
     hash:(value:string)=>credentialDigest(key,h.settings.baseUrl,value),...overrides} as Operation;
 }
 test('video tools use typed generation fields and keep prompt flags inert in an active turn',async t=>{
-  const catalog=videoCatalog(),h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog});
+  const catalog=videoCatalog(),h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog,cards:'on'});
   const text='--seed 35 is part of the description';
-  await h.action.run(videoOperation(h),{action:'generate',model:videoModel,output:'clip.mp4',prompt:text,duration:8});
+  await h.action.run(videoOperation(h,{resultCard:async details=>{h.cards.push(details);return true;}}),
+    {action:'generate',model:videoModel,output:'clip.mp4',prompt:text,duration:8});
+  assert.deepEqual(h.cards,[]);
   assert.deepEqual(h.requests.map(r=>r.body),[{model:videoModel,prompt:text,response_format:'b64_json',duration:8}]);
+  assert.deepEqual(h.progress,[]);
   assert.deepEqual(h.clip(),video);
   assert.doesNotMatch(JSON.stringify(h.notices),/--seed|fixture-effective/);
 });
@@ -1408,6 +1968,20 @@ test('a same-key replacement cannot inherit an outstanding recovery reference',a
   assert.match(h.notices.at(-1)!.message,/unavailable|no request sent/i);
 });
 
+test('recovering a terminal Fal receipt emits one opaque card and preserves the billing warning',async t=>{
+  const h=harness(t,()=>h.requests.length===1?lost():Response.json({id:job,status:'COMPLETED'},accepted),
+    undefined,{cards:'on'});
+  await h.run(recoverable);
+  assert.deepEqual(h.cards,[]);
+  await h.run(recoveryCommand(h.notices[0].message));
+  assert.equal(h.requests.length,2);
+  assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'falVideo',status:'completed',modelId:endpoint,
+    receiptId:credentialDigest(key,config.baseUrl,job).slice(0,12)}]);
+  assert.deepEqual(h.progress,[]);
+  assert.match(h.notices.at(-1)!.message,/Recovery may have submitted a new paid job/);
+  assert.ok(h.notices.at(-1)!.message.includes(`media video poll ${job}`));
+});
+
 test('a maximum-length recoverable command can repeat its whole prompt behind a longer handle',async t=>{
   const prefix='queue-recoverable c fal/m ';
   const original='x'.repeat(16_384-prefix.length);
@@ -1430,6 +2004,7 @@ test('plain queue, generation and polling never carry a reservation key or pinne
   for(const args of [generate,queue,poll]){
     const h=harness(t,()=>args===generate?Response.json({data:[item]}):Response.json({id:job,status:'IN_QUEUE'}));
     await h.run(args);
+    if(args!==generate)assert.deepEqual(h.progress,[]);
     assert.deepEqual(h.marks,[null]);
     const {body}=h.requests[0];
     assert.ok(body===undefined || typeof body==='object' && body!==null && !('connection_id' in body));

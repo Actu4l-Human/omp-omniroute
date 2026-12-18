@@ -9,6 +9,9 @@ const base={OMNIROUTE_BASE_URL:'https://fixture.invalid'};
 test('new disclosure and persistence settings require exact trusted values; silent monitoring alone cannot authorize work',()=>{
   const config=readConfig({...base,OMNIROUTE_MONITOR_MODE:'silent'});
   assert.equal(config.monitorMode,'silent');
+  for(const value of [undefined,'','off','on'])assert.equal(readConfig({...base,OMNIROUTE_RESULT_CARDS:value}).resultCards,value||'off');
+  for(const value of ['true','ON','private-input'])assert.throws(()=>readConfig({...base,OMNIROUTE_RESULT_CARDS:value}),
+    {message:'OMNIROUTE_RESULT_CARDS must be one of off, on'});
   assert.equal(config.backgroundJobs,false);
   for(const [name,field] of [['SESSION_RECOVERY','sessionRecovery'],['RETRIEVAL','retrieval'],['MEMORY_SETUP','memorySetup'],
     ['REMOTE_COMPACTION','remoteCompaction'],['COMPOSER','composer']] as const){

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fetchCatalog, mapCatalog, readConfig } from '../src/catalog.ts';
 import { getCatalogPages } from '../src/catalog-pages.ts';
-import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, requestGateway } from '../src/gateway.ts';
+import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, readChatModelRejection, requestGateway, requestOperation } from '../src/gateway.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
 test('derived endpoints preserve proxy prefix and refuse arbitrary destinations',()=>{
  assert.equal(gatewayUrl(config,'usage'),'https://example.test/prefix/api/usage/om-usage?format=json');
@@ -12,6 +12,13 @@ test('derived endpoints preserve proxy prefix and refuse arbitrary destinations'
  assert.throws(()=>gatewayUrl(config,'sessions','/../../admin'),/Invalid OmniRoute session id/);
  for(const suffix of ['/..','/.','/%2e%2e'])assert.throws(()=>gatewayUrl(config,'sessions',suffix),/Invalid OmniRoute session id/);
  assert.equal(gatewayUrl(config,'sessions','/key%3Aabc'),'https://example.test/prefix/v1/me/sessions/key%3Aabc');
+ assert.equal(gatewayUrl(config,'sessions','/as_abc'),'https://example.test/prefix/v1/me/sessions/as_abc');
+ assert.equal(gatewayUrl(config,'sessionMessages','/as_abc','limit=2&order=desc'),
+   'https://example.test/prefix/v1/me/sessions/as_abc/messages?limit=2&order=desc');
+ assert.equal(gatewayUrl(config,'sessionMessages','/key%3Aabc'),'https://example.test/prefix/v1/me/sessions/key%3Aabc/messages');
+ for(const suffix of ['','/','/..','/.','/%2e%2e','/a/b','a','/a?x','/a#x']){
+  assert.throws(()=>gatewayUrl(config,'sessionMessages',suffix),/Invalid OmniRoute session id/,JSON.stringify(suffix));
+ }
  assert.throws(()=>gatewayUrl(config,'https://evil.test' as any));
 });
 test('GET uses bearer, no redirects, bounds and sanitizes failures',async()=>{
@@ -560,4 +567,96 @@ test('gateway failures classify into credential, availability and shape problems
  assert.equal(classifyGatewayError(e('timeout')),'unreachable');assert.equal(classifyGatewayError(e('network')),'unreachable');
  assert.equal(classifyGatewayError(e('http',404)),'invalid');assert.equal(classifyGatewayError(e('too-deep')),'invalid');assert.equal(classifyGatewayError(e('invalid-json')),'invalid');
  assert.equal(classifyGatewayError(e('cancelled')),undefined);assert.equal(classifyGatewayError(new Error('x')),undefined);
+});
+
+const modelRejectionBody={error:{type:'invalid_request_error',code:'model_not_supported',message:'PRIVATE provider text'}};
+
+test('only Chat Completions HTTP 400 exposes a proven model rejection',async()=>{
+ const calls:string[]=[];
+ const transport=(status:number,payload:unknown=modelRejectionBody)=>(async input=>{
+   calls.push(new URL(String(input)).pathname);
+   return Response.json(payload,{status});
+ }) as typeof fetch;
+ await assert.rejects(requestOperation(config,'test-key',transport(400),'chat/completions',{method:'POST'}),error=>{
+   assert.ok(error instanceof GatewayError);
+   assert.equal(error.message,'Model unavailable on this gateway route (model_not_supported)');
+   assert.equal(error.status,400);
+   assert.equal(error.serviceCode,'model_not_supported');
+   assert.equal(classifyGatewayError(error),'model-unavailable');
+   return true;
+ });
+ for(const [status,path,payload] of [
+   [406,'chat/completions',modelRejectionBody],
+   [400,'chat/completions',{code:'model_not_supported'}],
+   [400,'embeddings',modelRejectionBody],
+ ] as const){
+   await assert.rejects(requestOperation(config,'test-key',transport(status,payload),path,{method:'POST'}),error=>{
+     assert.ok(error instanceof GatewayError);
+     assert.equal(error.message,`OmniRoute request failed (HTTP ${status})`);
+     assert.equal(error.serviceCode,undefined);
+     assert.equal(classifyGatewayError(error),'invalid');
+     return true;
+   });
+ }
+ await assert.rejects(getGatewayJson(config,'models','test-key',transport(400)),{message:'OmniRoute request failed (HTTP 400)'});
+ for(const [code,status] of [['http',406],['config',400]] as const){
+   const error=new GatewayError('fixture',code,status,undefined,'model_not_supported');
+   assert.equal(error.serviceCode,undefined);
+   assert.equal(classifyGatewayError(error),'invalid');
+ }
+ assert.deepEqual(calls,['/prefix/v1/chat/completions','/prefix/v1/chat/completions','/prefix/v1/chat/completions','/prefix/v1/embeddings','/prefix/v1/models']);
+});
+
+test('the chat probe requires exact, bounded JSON evidence and leaves the original body readable',async()=>{
+ const json=JSON.stringify(modelRejectionBody);
+ const nested='['.repeat(65)+'0'+']'.repeat(65);
+ const invalidUtf8=new TextEncoder().encode(json);
+ invalidUtf8[invalidUtf8.indexOf(80)]=0xff; // Invalid UTF-8 inside the ignored message field.
+ const cases:{body:string|typeof invalidUtf8|null;status?:number;headers?:HeadersInit;want?:string}[]=[
+   {body:json,headers:{'content-type':'Application/JSON; charset=utf-8'},want:'model_not_supported'},
+   {body:json,status:406},
+   {body:json,headers:{'content-type':'text/plain'}},
+   {body:json,headers:{'content-type':'application/json','content-length':'8193'}},
+   {body:' '.repeat(8192)+json},
+   {body:`{"error":${JSON.stringify(modelRejectionBody.error)},"extra":${nested}}`},
+   {body:invalidUtf8},
+   {body:json.slice(0,-1)},
+   {body:'{"code":"model_not_supported"}'},
+   {body:'{"error":{"code":"MODEL_NOT_SUPPORTED","message":"model_not_supported"}}'},
+   {body:null},
+ ];
+ for(const {body,status=400,headers={'content-type':'application/json'},want} of cases){
+   const response=new Response(body,{status,headers});
+   assert.equal(await readChatModelRejection(response),want);
+   assert.equal(response.bodyUsed,false);
+   assert.equal(await response.text(),typeof body==='string'?body:body?new TextDecoder().decode(body):'');
+ }
+});
+
+test('the chat probe stops on its own deadline or caller abort without waiting on the original branch',{timeout:1000},async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const abort of [false,true]){
+   const part='{"error":{"code":"model_not_supported"';
+   const encoder=new TextEncoder();
+   let source!:ReadableStreamDefaultController<Uint8Array>;
+   const response=new Response(new ReadableStream<Uint8Array>({start(controller){
+     source=controller;
+     source.enqueue(encoder.encode(part));
+   }}),{status:400,headers:{'content-type':'application/json'}});
+   const caller=new AbortController();
+   let evidence:unknown;
+   try{
+     const pending=readChatModelRejection(response,caller.signal);
+     await nextTurn();
+     if(abort)caller.abort();
+     else t.mock.timers.tick(250);
+     evidence=await Promise.race([pending,nextTurn('probe stalled')]);
+   }finally{
+     source.enqueue(encoder.encode('}}'));
+     source.close();
+   }
+   assert.equal(evidence,undefined);
+   assert.equal(response.bodyUsed,false);
+   assert.equal(await response.text(),part+'}}');
+ }
 });

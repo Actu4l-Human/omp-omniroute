@@ -1,12 +1,34 @@
 import type {Config} from './catalog.ts';
-import {fetchSessionDetail,fetchSessions,sessionName} from './sessions.ts';
+import {fetchSessionDetail,fetchSessions,sessionIdPattern,sessionName,type TranscriptQuery} from './sessions.ts';
 import type {SpendTotals} from './spend.ts';
 import {sessionTag} from './telemetry.ts';
 
 const SESSION_USAGE='Usage: /omniroute usage sessions [id | current] [--limit 1..100] [--offset n] [--sort lastSeen|firstSeen|requests|tokens|cost] [--order asc|desc] [--project name] [--client name] [--from ISO] [--to ISO]';
+export const MESSAGES_USAGE='Usage: /omniroute usage sessions messages <session-id|current> [--limit 1-100] [--cursor n] [--order asc|desc]';
 const SPEND_USAGE='Usage: /omniroute usage spend session | project [name]';
 const MAX_PAGES=10;
 const unsafe=/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
+
+export interface MessageArgs {target:string;query:TranscriptQuery;}
+
+export function parseMessageArgs(args:string):MessageArgs {
+  if(args.length>512||unsafe.test(args))throw new Error(MESSAGES_USAGE);
+  const tokens=args.trim().split(/\s+/),target=tokens[0];
+  if(!sessionIdPattern.test(target)||target==='.'||target==='..')throw new Error(MESSAGES_USAGE);
+  const query:TranscriptQuery={};
+  for(let i=1;i<tokens.length;i++){
+    const token=tokens[i],equals=token.indexOf('=');
+    const flag=equals<0?token:token.slice(0,equals);
+    const value=equals<0?tokens[++i]:token.slice(equals+1);
+    if(flag==='--order'&&query.order===undefined&&(value==='asc'||value==='desc'))query.order=value;
+    else if(flag==='--limit'||flag==='--cursor'){
+      const field=flag==='--limit'?'limit':'cursor',n=Number(value);
+      if(query[field]!==undefined||value===undefined||!/^\d+$/.test(value)||!Number.isSafeInteger(n)||n<1||(field==='limit'&&n>100))throw new Error(MESSAGES_USAGE);
+      query[field]=n;
+    }else throw new Error(MESSAGES_USAGE);
+  }
+  return {target,query};
+}
 
 function currentTag(sessionId:string|undefined):string {
   if(!sessionId?.trim())throw new Error('The current OMP session ID is unavailable.');

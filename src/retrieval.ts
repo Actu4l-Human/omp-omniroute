@@ -1,5 +1,5 @@
 import type {Catalog,ModelMetadata,OmniRouteModel} from './catalog.ts';
-import {asRecord,GatewayError,type OperationOptions} from './gateway.ts';
+import {asRecord,classifyGatewayError,GatewayError,MODEL_UNAVAILABLE_MESSAGE,type OperationOptions} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {displayModelId} from './role-diagnostics.ts';
@@ -287,7 +287,8 @@ async function compareAction(op:Operation,input:Record<string,unknown>){
     }catch(error){
       check();
       if(error instanceof GatewayError && (error.code==='cancelled' || error.code==='config'))throw error;
-      rows.push({cells:[id,error instanceof GatewayError && error.code==='invalid-shape'?'Invalid response; withheld':'Request failed or completion unavailable']});
+      rows.push({cells:[id,classifyGatewayError(error)==='model-unavailable'?MODEL_UNAVAILABLE_MESSAGE:
+        error instanceof GatewayError && error.code==='invalid-shape'?'Invalid response; withheld':'Request failed or completion unavailable']});
     }
   }
   if(rows.length)await op.report({title:'OmniRoute comparison',headers:['Requested model','Result'],rows,notes});

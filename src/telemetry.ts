@@ -3,6 +3,7 @@ import type {ContextMeasurement} from './context-metrics.ts';
 import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
 import { containsCredential, redactCredentials } from './redaction.ts';
+import {parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 
 /** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
@@ -30,6 +31,11 @@ type ProviderLatchName=typeof PROVIDER_LATCHES[number];
 type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REASONING_EFFORTS[number];summary?:typeof REASONING_SUMMARIES[number];};
 /** Responses API events whose `response` envelope reports the served tier and usage. */
 const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.failed','response.done'] as const;
+const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','permission_denied','model_not_found',
+  'model_not_supported','model_shutdown','rate_limit_exceeded','client_disconnected','internal_server_error',
+  'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error',
+  'context_length_exceeded'] as const;
+export type StreamErrorCode=typeof STREAM_ERROR_CODES[number];
 const RATE_LIMIT=/^anthropic-ratelimit-(?:requests|(?:input-|output-)?tokens)-(?:limit|remaining|reset)$/;
 const UNIFIED_LIMIT=/^anthropic-ratelimit-unified-(?:(?:(?:grace-)?(?:5h|7d)|overage|slow(?:-budget)?)-)?(?:status|reset|utilization|in-use|offer|retry-after|max-wait)$/;
 /** Protocol literals kept distinct: a Claude speed is never reported as an OpenAI tier. */
@@ -56,8 +62,14 @@ export interface RequestRecord extends GatewayHints {
   measurement?:ContextMeasurement;
   cacheWriteTier?:'short'|'long';
   gatewayLatencyMs?:number;
+  requestedCompression?:CompressionSetting|'other';
   compression?:{mode:typeof COMPRESSION_MODES[number];source:typeof COMPRESSION_SOURCES[number];beforeTokens?:number;afterTokens?:number};
   startedAt:string; finishedAt:string; elapsedMs:number; ttftMs?:number; outcome:string;
+  /** The final failed attempt included an error frame, not an HTTP error response. */
+  inStreamFailure?:true;
+  streamErrorCode?:StreamErrorCode;
+  /** Exact gateway model rejection, distinguished from a generic HTTP 400 or 406. */
+  gatewayErrorCode?:'model_not_supported';
   /** Provider waits, including unbilled HTTP retries. Delay is scheduled, not measured. */
   retries?:{count:number;reasons:Record<string,number>;delayMs:number};
   /** Observed failed or interrupted attempts; excludes successful empty completions and does not count retry notices as attempts. */
@@ -93,6 +105,28 @@ function headerUsd(value:unknown):number|undefined {
   return usd===0&&/[1-9]/.test(value)?undefined:nonnegative(usd);
 }
 const literal=<T extends string>(v:unknown,allow:readonly T[]):v is T=>typeof v==='string'&&(allow as readonly string[]).includes(v);
+function nonemptyError(value:unknown):Record<string,unknown>|undefined {
+  if(!value||typeof value!=='object'||Array.isArray(value))return;
+  for(const key in value)if(Object.hasOwn(value,key))return value as Record<string,unknown>;
+}
+function readStreamFailure(frame:Record<string,unknown>,type:string):{code?:StreamErrorCode;modelUnavailable?:true}|undefined {
+  const top=nonemptyError(frame.error);
+  const response=type==='response.failed'||type==='response.completed'?obj(frame.response):undefined;
+  const responseFailed=type==='response.failed'||response?.status==='failed';
+  if(!responseFailed&&type!=='error'&&!top&&!(typeof frame.error==='string'&&frame.error.length))return;
+  const error=responseFailed?nonemptyError(response?.error)??nonemptyError(response?.last_error)??top:top??(type==='error'?frame:undefined);
+  const code=error?.code===undefined&&type==='error'?frame.code:error?.code;
+  if(!literal(code,STREAM_ERROR_CODES))return {};
+  if(error?.code==='model_not_supported'){
+    const {status,status_code:statusCode}=error;
+    const outerStatus=frame.type==='error'&&error!==frame?frame.status_code:undefined;
+    if((status??statusCode??outerStatus)===400&&
+      (status===undefined||status===400)&&(statusCode===undefined||statusCode===400)&&(outerStatus===undefined||outerStatus===400)){
+      return {code,modelUnavailable:true};
+    }
+  }
+  return {code};
+}
 function headerInteger(value:unknown,min=0,max=Number.MAX_SAFE_INTEGER):number|undefined {
   if(typeof value==='string'&&/^\d{1,16}$/.test(value)){
     const n=Number(value);
@@ -199,7 +233,7 @@ export function redactText(s:string,secrets:string[]=[]):string {
 export function sessionTag(sessionId:string):string {
   return 'omp-'+createHash('sha256').update('omp-omniroute/session/'+sessionId).digest('hex').slice(0,32);
 }
-export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={},compression?:'off'|'default'):Record<string,string> {
+export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={},compression?:CompressionRequest):Record<string,string> {
   const result={...headers};
   const set=(name:string,value:string)=>{for(const old of Object.keys(result))if(old.toLowerCase()===name.toLowerCase())delete result[old];result[name]=value;};
   if(sessionId) {
@@ -269,11 +303,15 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   };
   let served:Tier|undefined;
   let cacheEligibility:'eligible'|'ineligible'|'bypass'|undefined;
+  let requestedCompression:RequestRecord['requestedCompression'];
   let retries:RequestRecord['retries'];
-  let emptyRetry=false;
-  const resetAttempt=()=>{info={};served=reasoningTokens=undefined;emptyRetry=false;};
+  let emptyRetry=false,streamFailure=false,modelUnavailable=false;
+  let streamErrorCode:StreamErrorCode|undefined;
+  const resetAttempt=()=>{
+    info={};served=reasoningTokens=streamErrorCode=undefined;emptyRetry=streamFailure=modelUnavailable=false;
+  };
   const retireFailure=()=>{
-    if(failed)priorFailures++;
+    if(failed||streamFailure)priorFailures++;
     dispatched=failed=false;
   };
   const noteServed=<T extends Tier>(v:unknown,allow:readonly T[])=>{if(literal(v,allow))served=v;};
@@ -356,9 +394,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     prepare,
     /** Actual dispatch, with either a fresh payload or the last staged selection. */
     payload(payload?:unknown,serializedBody?:string,bypassCache=false) {
+      if(inspect)retireFailure();
       resetAttempt();
+      requestedCompression=undefined;
       if(!inspect)return;
-      retireFailure();
       dispatched=true;
       if(payload!==undefined)prepare(payload);
       requested=prepared;
@@ -372,12 +411,24 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     cacheBypassed() {
       cacheEligibility='bypass';
     },
+    compressionRequest(value:string|null):void {
+      if(!inspect)return;
+      if(value===null){requestedCompression='inherit';return;}
+      const setting=parseCompressionSetting(value);
+      requestedCompression=setting&&setting!=='inherit'&&!containsCredential(value,secrets)&&
+        (value===setting||!containsCredential(setting,secrets))?setting:'other';
+    },
     /** Non-2xx responses can bypass OMP's response hook. Don't count them as hook observations. */
     failedResponse(status:number) {
       if(!inspect||!httpStatus(status))return;
       info.status=status;
+      modelUnavailable=false;
       if(status>=300)failed=true;
     },
+    noteModelUnavailable():void {
+      if(inspect&&info.status===400)modelUnavailable=true;
+    },
+    get modelUnavailable():boolean{return modelUnavailable;},
     failedTransport() {
       if(inspect)failed=true;
     },
@@ -395,7 +446,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     /** One SSE frame; `event` is the frame's `event:` name when the transport supplies one. */
     sse(data:string,event?:string|null,observe?:ObserveUsage) {
-      // Read only routing identifiers, the served tier and usage cost. Never retain prompt/content bytes.
+      // Read only bounded metadata and usage. Never retain content or error prose.
       try {
         const payload:unknown=JSON.parse(data);
         const frame=obj(payload);
@@ -416,7 +467,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         if(envelope!==frame.usage)noteUsage(envelope,type,observe);
         noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
-        if(type==='response.failed'||type==='error'||frame.error)failed=true;
+        const failure=readStreamFailure(frame,type);
+        if(failure){
+          streamFailure=true;streamErrorCode??=failure.code;
+          if(failure.modelUnavailable&&(info.status===undefined||info.status>=200&&info.status<300))modelUnavailable=true;
+        }
         if((type==='response.reasoning_summary_text.delta'&&typeof frame.delta==='string'&&frame.delta.length)||
           (type==='response.reasoning_summary_text.done'&&typeof frame.text==='string'&&frame.text.length)||
           (type==='response.reasoning_summary_part.done'&&obj(frame.part).type==='summary_text'&&typeof obj(frame.part).text==='string'&&obj(frame.part).text)){
@@ -453,6 +508,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     /** Host-discarded attempt (empty completion / provider error). Keeps only a count, a bounded reason, tokens and reported cost. */
     discarded(message:unknown,reason:unknown):void {
+      requestedCompression=undefined;
       if(!inspect){resetAttempt();return;}
       discardedCount++;
       const bucket=reason==='empty-completion'||reason==='provider-error'?reason:'other';
@@ -478,10 +534,14 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const source=info.reportedUsd!==undefined?'reported':estimatedUsd!==undefined?'estimated':'unknown';
       const ttftMs=info.ttftMs??nonnegative(m.ttft);
       const interrupted=dispatched&&!emptyRetry&&(m.stopReason==='error'||m.stopReason==='aborted');
-      const failedAttempts=priorFailures+(failed||interrupted?1:0);
+      const inStreamFailure=streamFailure&&m.stopReason==='error'&&(info.status===undefined||info.status>=200&&info.status<300);
+      const failedAttempts=priorFailures+(failed||interrupted||inStreamFailure?1:0);
       const ttl=obj(usage.cttl),short=(nonnegative(ttl.ephemeral5m)??0)>0,long=(nonnegative(ttl.ephemeral1h)??0)>0;
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
-        ...(info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
+        ...(inStreamFailure?{inStreamFailure:true,...(streamErrorCode?{streamErrorCode}:{})}:{}),
+        ...(modelUnavailable&&m.stopReason==='error'?{gatewayErrorCode:'model_not_supported'}:{}),
+        ...(!streamFailure&&info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
+        ...(requestedCompression!==undefined?{requestedCompression}:{}),
         ...(ttftMs!==undefined?{ttftMs}:{}),
         ...(originalTotal!==null && short!==long?{cacheWriteTier:long?'long':'short'}:{}),
         ...(retries?{retries:{...retries,reasons:{...retries.reasons}}}:{}),

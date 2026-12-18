@@ -3,6 +3,7 @@ import type { Effort, Model, ModelCost } from '@oh-my-pi/pi-ai';
 import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
 import {GatewayError} from './gateway.ts';
 import {catalogAvailability,getCatalogPages} from './catalog-pages.ts';
+import {parseCompressionSetting,type CompressionRequest} from './compression.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';
 import {eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
 import {isFixedChatRow,reviewedMessagesRoute,reviewedTokenizer,supportsModelMetadata} from './model-metadata.ts';
@@ -34,7 +35,7 @@ export interface Config extends FeatureOptions {
   quotaWarningPercent: number;
   statusWidget: boolean;
   judgments: boolean;
-  compression?:'off'|'default';
+  compression?:CompressionRequest;
   inspectRequests: boolean;
   catalogAlerts: boolean;
   stickySessions: boolean;
@@ -131,9 +132,9 @@ export function readConfig(env: Record<string, string | undefined>): Config {
   let path = url.pathname.replace(/\/+$/, '');
   if (!path.endsWith('/v1')) path += '/v1';
   url.pathname = path;
-  const compression=env.OMNIROUTE_COMPRESSION || 'inherit';
-  if(compression!=='inherit' && compression!=='off' && compression!=='default')
-    throw new Error('OMNIROUTE_COMPRESSION must be inherit, default or off');
+  const compression=parseCompressionSetting(env.OMNIROUTE_COMPRESSION?.trim()||'inherit');
+  if(compression===undefined)
+    throw new Error('OMNIROUTE_COMPRESSION must be inherit, default, off, safe, allow-lossy or engine:<id> with a recognized engine ID');
   return {
     baseUrl: url.toString().replace(/\/$/, ''),
     ...readFeatureOptions(env),

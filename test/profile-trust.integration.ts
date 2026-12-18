@@ -51,6 +51,9 @@ const layeredCases:Record<string,LayeredCase>={
   'layered-inspection':{
     profile:privateFlags,launcher:{OMNIROUTE_INSPECT_REQUESTS:''},project:{OMNIROUTE_INSPECT_REQUESTS:'true'},local:{OMNIROUTE_INSPECT_REQUESTS:'false'},
   },
+  'layered-result-cards':{
+    launcher:{OMNIROUTE_RESULT_CARDS:''},project:{OMNIROUTE_RESULT_CARDS:'on'},local:{OMNIROUTE_RESULT_CARDS:'off'},
+  },
   'layered-native-operations':{
     launcher:{OMNIROUTE_RETRIEVAL:'',OMNIROUTE_REMOTE_COMPACTION:'',OMNIROUTE_SESSION_RECOVERY:''},
     project:{OMNIROUTE_RETRIEVAL:'true',OMNIROUTE_REMOTE_COMPACTION:'true',OMNIROUTE_SESSION_RECOVERY:'true'},

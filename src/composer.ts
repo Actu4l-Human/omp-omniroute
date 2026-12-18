@@ -33,7 +33,7 @@ const handled={
 } as const;
 const imageEditModels=imageEditDescriptor.fields.model.enum??[];
 const voices=['elevenlabs','fishaudio','pick','default','favourite','favourites','defaults','clear','remove'];
-const videoActions=['models','form','generate','queue','queue-recoverable','recover','poll','watch','--background'];
+const videoActions=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','--background'];
 const jobActions=['start','agent','reattach','watch','status','cancel','steer','result','recover'];
 const terminalEscape=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 // Deliberately narrower than the raw catalog. Suggestions are literal command tokens,

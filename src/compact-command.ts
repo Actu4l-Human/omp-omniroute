@@ -4,7 +4,7 @@ import type {ActionHost} from './command-router.ts';
 import {PROVIDER} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
 import type {runRemoteCompaction as runNative} from './compaction.ts';
-import {runOperation,type OperationHost} from './operations.ts';
+import {runOperation,withWorkingMessage,type OperationHost} from './operations.ts';
 import {containsCredential,credentialDigest} from './redaction.ts';
 import {roleSettings} from './role-diagnostics.ts';
 import {currentAuthority} from './session-access.ts';
@@ -115,8 +115,8 @@ export function registerCompaction({pi,add}:ActionHost,host:OperationHost){
         armed=ticket;
         // Force the foreground path that asks extensions for a result. The
         // built-in "remote" mode instead requires ambient provider eligibility.
-        await scope.run(ticket,()=>ctx.compact({mode:'soft',signal:deadline,suppressContinuation:true,
-          onComplete:saved=>{completed=!!result && saved.preserveData?.openaiRemoteCompaction===result.compaction.preserveData?.openaiRemoteCompaction;}}));
+        await withWorkingMessage(ctx,'Remote compaction',()=>scope.run(ticket,()=>ctx.compact({mode:'soft',signal:deadline,suppressContinuation:true,
+          onComplete:saved=>{completed=!!result && saved.preserveData?.openaiRemoteCompaction===result.compaction.preserveData?.openaiRemoteCompaction;}})));
       }catch{/* No raw provider/SDK error reaches the terminal. */}
       finally{armed=undefined;}
       if(revoked)throw revoked;

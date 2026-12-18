@@ -16,12 +16,14 @@ function fixture(){
   const catalog=mapCatalog({data:['slow','fast'].map(id=>({id,context_length:32000,pricing:{input:1,output:2},capabilities:{tool_calling:true}}))},config);
   const inspection=new RequestHistory().bind(session,'main'),notices:string[]=[];
   let evidence:ReturnType<UsageInsights['signals']>;
-  const model={...catalog.models[0],provider:'omniroute',baseUrl};
+  const model={...catalog.models[0],provider:'omniroute',baseUrl},credentials={generation:1};
+  const authority={wire:session,owns:true},state={config,catalog,settingsUnreadable:false};
   const ctx={sessionManager:{getSessionId:()=>session},model,models:{current:()=>model},hasUI:true,mode:'tui',agent:{kind:'main'},
-    ui:{notify:(message:string)=>notices.push(message)}} as unknown as ExtensionContext;
-  const provider={inspection,state:{config,catalog},ownsSource:()=>true,ownsDiagnostics:()=>true,
-    ownsCatalog:(value:string)=>value===key,wireSessionId:()=>session} as unknown as Registration;
+    modelRegistry:{authStorage:{credentials}},ui:{notify:(message:string)=>notices.push(message)}} as unknown as ExtensionContext;
+  const provider={inspection,state,ownsSource:()=>authority.owns,ownsDiagnostics:()=>true,
+    ownsCatalog:(value:string)=>value===key,wireSessionId:()=>authority.wire} as unknown as Registration;
   const activity=new Activity(provider,{signals:(value:string)=>value===key?evidence:undefined} as UsageInsights);
+  activity.bind(ctx);
   const handlers=new Map<string,(event:unknown,ctx:ExtensionContext)=>unknown>();
   registerActivity({on:handlers.set.bind(handlers)} as unknown as ExtensionAPI,provider,activity);
   const emit=(name:string,event:Record<string,unknown>={})=>handlers.get(name)!({type:name,...event},ctx);
@@ -31,7 +33,7 @@ function fixture(){
       hasSecret:()=>false,current:()=>true,report:async(report:OperationReport)=>{value=report;},...extra} as Operation;
     await activityCommands.find(row=>row.name===name)!.run(op,'');assert.ok(value);return value;
   }
-  return {activity,ctx,notices,inspection,emit,report,config,setEvidence:(value:typeof evidence)=>{evidence=value;}};
+  return {activity,ctx,notices,inspection,emit,report,config,model,state,authority,credentials,setEvidence:(value:typeof evidence)=>{evidence=value;}};
 }
 const sample=(extra:Partial<RequestRecord>={}):RequestRecord=>({requestedModel:'slow',elapsedMs:1000,ttftMs:200,
   tokens:{output:80,cacheRead:120},cost:{source:'unknown'},outcome:'stop',observedResponses:1,
@@ -97,6 +99,52 @@ test('event timeline excludes raw data and duplicated host outcomes; clearing th
   assert.match(rendered,/503/);assert.match(rendered,/goal/);assert.match(rendered,/read.*ms/);assert.match(rendered,/retry_fallback_succeeded/);
   assert.equal(f.notices.filter(text=>text.includes('Session summary')).length,1);
   f.inspection.cancelDiagnostics();assert.doesNotMatch(JSON.stringify(await f.report('requests timeline')),/credential_disabled/);
+});
+
+const rejected=(extra:Partial<RequestRecord>={})=>sample({outcome:'error',status:400,gatewayErrorCode:'model_not_supported',...extra});
+
+test('verified model rejections produce one fixed timeline event per row without credential warnings',async()=>{
+  const f=fixture(),secret='private-route-fixture';
+  const row=rejected({requestedModel:secret,requestId:secret,routingDecision:secret});
+  f.activity.observe(f.inspection,row,key,session);
+  f.activity.observe(f.inspection,row,key,session);
+  f.activity.observe(f.inspection,rejected(),undefined,'side-wire');
+  f.activity.observe(f.inspection,sample({outcome:'error',status:400}),key,session);
+  const report=await f.report('requests timeline');
+  assert.deepEqual(report.rows.map(({cells})=>cells.slice(1)),[
+    ['chat_failure','Model unavailable on this gateway route (model_not_supported)'],
+    ['chat_failure','Model unavailable on this gateway route (model_not_supported)'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(report)+f.notices.join(),/credential_disabled|credential disabled|private-route-fixture/);
+});
+
+test('only a current primary rejection can warn about the selected gateway route',()=>{
+  const f=fixture(),{activity,inspection,ctx,model,config,state,authority,credentials}=f;
+  const hint=()=>activity.modelUnavailable(ctx);
+  const reject=(primary:boolean,wire?:string)=>activity.observe(inspection,rejected(),key,wire,undefined,primary);
+  reject(false,session);reject(true);
+  assert.equal(hint(),false);
+  reject(true,'other-wire');
+  assert.equal(hint(),false);
+  reject(true,session);
+  activity.observe(inspection,sample({requestedModel:'fast'}),key,session);
+  assert.equal(hint(),true,'a side success cannot replace the primary rejection');
+  model.id='fast';assert.equal(hint(),false);model.id='slow';
+  model.baseUrl='https://elsewhere.invalid/v1';assert.equal(hint(),false);model.baseUrl=baseUrl;
+  model.provider='elsewhere';assert.equal(hint(),false);model.provider='omniroute';
+  assert.equal(activity.modelUnavailable({...ctx,agent:{...ctx.agent,kind:'sub'}}),false);
+  config.inspectRequests=false;assert.equal(hint(),false);config.inspectRequests=true;
+  authority.owns=false;assert.equal(hint(),false);authority.owns=true;
+  state.settingsUnreadable=true;assert.equal(hint(),false);state.settingsUnreadable=false;
+  authority.wire='after-clear';assert.equal(hint(),false);authority.wire=session;
+  credentials.generation++;assert.equal(hint(),false);
+  reject(true,session);assert.equal(hint(),true);
+  activity.observe(inspection,sample(),key,session,undefined,true);
+  assert.equal(hint(),false,'the next primary completion clears the hint');
+  reject(true,session);assert.equal(hint(),true);
+  activity.clearModelRejection();assert.equal(hint(),false);
+  reject(true,session);assert.equal(hint(),true);
+  inspection.cancelDiagnostics();assert.equal(hint(),false);
 });
 
 test('only the fallback destination that actually runs gets a receipt marker, never advisor arrivals or subsequent primary turns',()=>{

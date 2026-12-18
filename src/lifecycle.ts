@@ -4,7 +4,7 @@ import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
-import {classifyGatewayError} from './gateway.ts';
+import {classifyGatewayError,MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import {judgmentProviders} from './judgments.ts';
 import {invalidateDiscovery,refreshPrimary,refreshSpeech,type DiscoveryIntent,type Registration} from './registration.ts';
 import {sharedOwners} from './registration-owners.ts';
@@ -153,6 +153,7 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
   let cancelInterval:(()=>void)|undefined;
   let modelUpdate:ModelUpdate|undefined;
   let skippedAt:number|undefined;
+  let modelRejectionPainted=false;
   const discoverySkipped=()=>skippedAt===provider.state.discoveryAttempts;
 
   function chatRow(ctx:ExtensionContext,selected:Model):Model|'missing'|'incompatible'|'alias'|'unknown' {
@@ -197,7 +198,8 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     const {lastError,lastGood,catalog,settingsUnreadable,speechRefreshFailed}=provider.state;
     const update=ctx && currentModelUpdate(ctx);
     return !!lastError || lastGood || settingsUnreadable || speechRefreshFailed || discoverySkipped() ||
-      failedJudgments.length>0 || catalog.diagnostics.overrides.unmatched.length>0 || (!!update && update.state!=='pending');
+      failedJudgments.length>0 || catalog.diagnostics.overrides.unmatched.length>0 || (!!update && update.state!=='pending') ||
+      (!!ctx && provider.activity?.modelUnavailable(ctx)===true);
   };
   const summary=(ctx:ExtensionContext)=>{
     const {catalog,lastSuccess,lastError,lastFailure,lastGood}=provider.state;
@@ -215,6 +217,7 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       ...failedJudgments.map(id=>`Judgment refresh failed for ${id}. OMP may be using cached models.`),
       provider.state.speechRefreshFailed?`Speech catalog unconfirmed: ${provider.speechProvider} may have cached or missing speech rows. Retry /omniroute status refresh.`:'',
       `Chat interception: ${provider.readiness(ctx)?'ready':'not ready'}. Selected model: ${selectionSummary(ctx)}.${update?` ${modelUpdateMessages[update.state]}`:''}`,
+      provider.activity?.modelUnavailable(ctx)?MODEL_UNAVAILABLE_MESSAGE:'',
       permissionSummary(provider),
       fallbacks?`Fallback limits (${fallbacks}). Use /omniroute model <id> and exact-ID overrides to supply verified limits.`:'',
       unmatched?`${unmatched} override key(s) matched no gateway model. Use /omniroute doctor for exact IDs and suggestions.`:'',
@@ -239,7 +242,9 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       lastError?stale:discoverySkipped()?'extension discovery not invoked':
       `${catalog.models.length} models${lastGood?'; reachable, last-good catalog':''}${unmatched?`; ${unmatched} unmatched overrides`:''}${update?`; selected model ${update.state}`:''}`;
     const primary=`${PROVIDER}: ${status}${failedJudgments.length?`; refresh failed: ${failedJudgments.join(', ')}`:''}`;
-    ctx.ui.setStatus(PROVIDER,provider.state.speechRefreshFailed?`${primary}; speech catalog unconfirmed`:primary);
+    const rejected=provider.activity?.modelUnavailable(ctx)===true;
+    ctx.ui.setStatus(PROVIDER,`${primary}${provider.state.speechRefreshFailed?'; speech catalog unconfirmed':''}${rejected?`; ${MODEL_UNAVAILABLE_MESSAGE}`:''}`);
+    modelRejectionPainted=rejected;
     updateUsageWidget(provider,ctx);
   }
   function setModelUpdate(ctx:ExtensionContext,id:string,state:ModelUpdateState):ModelUpdate {
@@ -570,12 +575,15 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
   }
   pi.on('session_start',async(_event,ctx)=>{
     start(ctx);
+    if(modelRejectionPainted)updateStatus(ctx);
     // Only an accepted recent GET with the actual discovery authority is reusable.
     if(await refresh(ctx,true) && hasWarning())show(ctx,summary(ctx),'warning');
   });
   async function transition(_event:unknown,ctx:ExtensionContext):Promise<void> {
-    if(start(ctx))await refresh(ctx);
-    else {updateStatus(ctx);await access?.update(ctx);}
+    if(start(ctx)){
+      if(modelRejectionPainted)updateStatus(ctx);
+      await refresh(ctx);
+    }else {updateStatus(ctx);await access?.update(ctx);}
   }
   pi.on('session_switch',transition);
   pi.on('session_branch',transition);
@@ -586,6 +594,7 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     access?.retire();
     provider.activity?.navigate(ctx);
     updateUsageWidget(provider,ctx,'reset');
+    if(modelRejectionPainted)updateStatus(ctx);
     await access?.update(ctx);
   });
   // /clear rotates the provider session without changing the transcript binding.
@@ -596,10 +605,9 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       void access?.update(ctx);
     }
     clearIdleRebind();
-    if(modelUpdate?.state==='pending') {
-      modelUpdate=undefined;
-      if(ctx)updateStatus(ctx);
-    }
+    const wasPending=modelUpdate?.state==='pending';
+    if(wasPending)modelUpdate=undefined;
+    if(ctx && (wasPending || modelRejectionPainted))updateStatus(ctx);
   });
   // session.compacting carries the wire ID. The earlier session_before_compact
   // veto hook carries none and subscribing to it disables background compaction.
@@ -610,9 +618,13 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     if(ctx)updateUsageWidget(provider,ctx,'shutdown');
     stop();
   });
-  pi.on('agent_end',async(_event,ctx)=>{
+  pi.on('agent_end',async(event,ctx)=>{
     provider.foreground(false);
-    if(ctx){updateUsageWidget(provider,ctx);await access?.update(ctx);}
+    if(ctx){
+      if(event.willContinue!==true && (modelRejectionPainted || provider.activity?.modelUnavailable(ctx)))updateStatus(ctx);
+      else updateUsageWidget(provider,ctx);
+      await access?.update(ctx);
+    }
   });
   async function prepareTurn(event:{type:string},ctx:ExtensionContext):Promise<void> {
     const generation=sessionGeneration;
@@ -631,7 +643,11 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
   }
   pi.on('before_agent_start',prepareTurn);
   // Bare resume and manual retry can bypass before_agent_start.
-  pi.on('agent_start',prepareTurn);
+  pi.on('agent_start',(event,ctx)=>{
+    provider.activity?.clearModelRejection();
+    if(modelRejectionPainted)updateStatus(ctx);
+    return prepareTurn(event,ctx);
+  });
   function commandLive(ctx:ExtensionContext):()=>boolean {
     const generation=sessionGeneration;
     const registry=ctx.modelRegistry,source=discoverySource(registry);

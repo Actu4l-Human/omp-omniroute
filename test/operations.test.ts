@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
+import {existsSync} from 'node:fs';
 import {mkdir,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig,mapCatalog} from '../src/catalog.ts';
-import {requestOperation,GatewayError} from '../src/gateway.ts';
+import {requestOperation,GatewayError,type OperationOptions} from '../src/gateway.ts';
 import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
 import {createReceipts} from '../src/receipts.ts';
+import {documentActions,documentCommands} from '../src/documents.ts';
 import {readOperationFile,saveOperationFile} from '../src/operation-files.ts';
-import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
+import {perform,runOperation,withWorkingMessage,type Operation,type OperationReport} from '../src/operations.ts';
 import type {Registration} from '../src/registration.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid/team/v1'}),key='synthetic-operation-key';
@@ -31,6 +33,189 @@ function fixture(response?:(path:string)=>Response){
     calls.push(String(url));return response?.(new URL(String(url)).pathname)??Response.json({success:true});
   }},action);
   return {ctx,provider,credentials,notices,calls,run,retire:()=>{active=false;},rotate:()=>{credential='different-key';},branch:()=>{session='other-session';},decline:()=>{answer=false;}};
+}
+
+const ocrCommand=documentCommands.find(({name})=>name==='media ocr')!.run;
+const ocrTool=documentActions.find(({name})=>name==='omniroute_ocr')!.run;
+const ocrModel='mistral/mistral-ocr-2512';
+const ocrSource='UklGRjYAAABXRUJQVlA4ICoAAABwAQCdASoBAAEAAUAmJaACdAFAAAD+3FFB8XL/+oM//1Bn/+oM/TwAAAA=';
+const ocrReply=()=>Response.json({model:'mistral-ocr-2512',pages:[{index:0,markdown:'# Extracted'}]});
+const paintLabel=(label:string)=>[['working',label],['status','omniroute-foreground',label]];
+const clearLabel=[['working'],['status','omniroute-foreground',undefined]];
+
+function watchWorkingUi(ctx:ExtensionCommandContext,options:{omitted?:'working'|'status';broken?:'working'|'status';output?:string}={}){
+  const calls:unknown[][]=[],receivers:boolean[]=[],published:boolean[]=[];
+  const {omitted,broken,output}=options;
+  const record=(receiver:unknown,slot:'working'|'status',args:unknown[])=>{
+    calls.push([slot,...args]);receivers.push(receiver===ctx.ui);
+    if(output)published.push(existsSync(output));
+    if(slot===broken)throw new Error('UI setter unavailable');
+  };
+  Object.assign(ctx.ui,{
+    ...(omitted==='working'?{}:{setWorkingMessage(this:unknown,...args:[]|[string|undefined]){record(this,'working',args);}}),
+    ...(omitted==='status'?{}:{setStatus(this:unknown,...args:[string,string|undefined]){record(this,'status',args);}}),
+  });
+  return {calls,receivers,published};
+}
+
+for(const outcome of ['saved','chosen inputs','HTTP 503','aborted','session switched','branch switched','declined',
+  'missing working setter','missing footer setter','throwing working setter','throwing footer setter'] as const){
+  test(`foreground OCR scopes its working label to approved dispatch and save: ${outcome}`,{timeout:2000},async t=>{
+    const h=fixture(),cwd=await temp(t),controller=new AbortController(),output=join(cwd,'extract.md');
+    Object.assign(h.ctx,{cwd});
+    h.provider.state.config={...config,media:true};
+    await writeFile(join(cwd,'scan.webp'),Buffer.from(ocrSource,'base64'));
+    const omitted=outcome==='missing working setter'?'working':outcome==='missing footer setter'?'status':undefined;
+    const broken=outcome==='throwing working setter'?'working':outcome==='throwing footer setter'?'status':undefined;
+    const ui=watchWorkingUi(h.ctx,{omitted,broken,output});
+    const expectedSet=paintLabel('OmniRoute: Document OCR …').filter(([slot])=>slot!==omitted);
+    const expectedReset=clearLabel.filter(([slot])=>slot!==omitted);
+    const expected=[...expectedSet,...expectedReset];
+    const approvals:unknown[][][]=[],notices:{text:string;level:string;paints:unknown[][]}[]=[];
+    const selected:unknown[][][]=[],inputs=['scan.webp','extract.md'];
+    Object.assign(h.ctx.ui,{
+      select:async(_title:string,options:string[])=>{selected.push(ui.calls.slice());return options.find(id=>id===ocrModel);},
+      input:async()=>{selected.push(ui.calls.slice());return inputs.shift();},
+      confirm:async()=>{approvals.push(ui.calls.slice());return outcome!=='declined';},
+      notify:(text:string,level:string)=>{notices.push({text,level,paints:ui.calls.slice()});},
+    });
+    const started=Promise.withResolvers<void>(),release=Promise.withResolvers<Response|undefined>();
+    const requests:{url:string;method?:string;paints:unknown[][];signal?:AbortSignal|null}[]=[];
+    const running=runOperation({ctx:h.ctx,provider:h.provider,fetchImpl:async(url,init)=>{
+      requests.push({url:String(url),method:init?.method,paints:ui.calls.slice(),signal:init?.signal});
+      started.resolve();return await release.promise??ocrReply();
+    }},op=>ocrCommand(op,outcome==='chosen inputs'?'':`${ocrModel} scan.webp extract.md`),{signal:controller.signal});
+    try{
+      await Promise.race([started.promise,running]);
+      assert.deepEqual(selected,outcome==='chosen inputs'?[[],[],[]]:[]);
+      assert.deepEqual(approvals,[[]],JSON.stringify(notices));
+      if(outcome==='declined'){
+        assert.deepEqual(requests,[]);assert.deepEqual(ui.calls,[]);assert.deepEqual(notices,[]);
+        await assert.rejects(readFile(output),{code:'ENOENT'});
+        return;
+      }
+      assert.equal(requests.length,1,JSON.stringify(notices));
+      const [request]=requests;
+      assert.equal(request.url,'https://example.invalid/team/v1/ocr');assert.equal(request.method,'POST');
+      assert.deepEqual(request.paints,expectedSet);
+      assert.deepEqual(ui.calls,expectedSet);assert.deepEqual(notices,[]);
+      await assert.rejects(readFile(output),{code:'ENOENT'});
+      const stale=outcome==='aborted'||outcome==='session switched'||outcome==='branch switched';
+      if(outcome==='session switched')h.branch();
+      if(outcome==='branch switched')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+      if(outcome==='aborted')controller.abort();
+      else release.resolve(outcome==='HTTP 503'?Response.json({error:{message:'private upstream diagnostic'}},{status:503}):undefined);
+      await running;
+      release.resolve(undefined);
+      assert.equal(requests.length,1);assert.deepEqual(ui.calls,expected);
+      assert.deepEqual(ui.receivers,expected.map(()=>true));
+      const saved=!stale && outcome!=='HTTP 503';
+      assert.deepEqual(ui.published,[...expectedSet.map(()=>false),...expectedReset.map(()=>saved)]);
+      if(stale){
+        if(outcome==='aborted')assert.equal(request.signal?.aborted,true);
+        assert.deepEqual(notices,[]);
+        await assert.rejects(readFile(output),{code:'ENOENT'});
+      }else if(outcome==='HTTP 503'){
+        assert.deepEqual(notices,[{text:'OmniRoute request failed (HTTP 503)',level:'warning',paints:expected}]);
+        await assert.rejects(readFile(output),{code:'ENOENT'});
+      }else{
+        assert.deepEqual(notices,[{text:'Saved OCR text (1 returned page) to extract.md. Review as untrusted text.',level:'info',paints:expected}]);
+        assert.equal(await readFile(output,'utf8'),'# Extracted\n');
+      }
+    }finally{
+      controller.abort();release.resolve(undefined);await running;
+    }
+  });
+}
+
+for(const mode of ['background','tool','headless'] as const){
+  test(`OCR leaves the foreground label alone for ${mode} work`,async t=>{
+    const h=fixture(),cwd=await temp(t),ui=watchWorkingUi(h.ctx);
+    type Job=Parameters<NonNullable<ExtensionCommandContext['startAsyncJob']>>[1];
+    let job:Job|undefined;
+    const reports:OperationReport[]=[];
+    Object.assign(h.ctx,{cwd,agent:{kind:'main'},toolContext:{hasUI:true},startAsyncJob:(_label:string,work:Job)=>{job=work;return 'local-job';}});
+    Object.assign(h.provider.state,{lastSuccess:Date.now(),config:{...config,media:true,nativeTools:'approved',backgroundJobs:true}});
+    if(mode==='headless')Object.assign(h.ctx,{hasUI:false,mode:'print'});
+    await writeFile(join(cwd,'scan.webp'),Buffer.from(ocrSource,'base64'));
+    let requests=0;
+    const tool=mode==='tool'?{access:'paid' as const,proposal:'Read scan.webp and publish extract.md',notify:()=>{},
+      report:(report:OperationReport)=>reports.push(report),progress:()=>{},queued:()=>{},charge:()=>{}}:undefined;
+    await runOperation({ctx:h.ctx,provider:h.provider,fetchImpl:async()=>{requests++;return ocrReply();}},op=>tool
+      ?ocrTool(op,{model:ocrModel,input:'scan.webp',output:'extract.md'})
+      :ocrCommand(op,`${ocrModel} scan.webp extract.md`),{background:mode==='background',tool});
+    if(mode==='background'){
+      assert.equal(requests,0);assert.ok(job);
+      assert.match(await job({jobId:'local-job',signal:AbortSignal.timeout(2000),isShutdown:()=>false,
+        reportProgress:async()=>{}} as Parameters<Job>[0]),/Document OCR completed/);
+    }
+    assert.deepEqual(ui.calls,[]);
+    if(mode==='headless'){
+      assert.equal(requests,0);assert.match(h.notices.join('\n'),/main interactive OMP terminal/);
+      await assert.rejects(readFile(join(cwd,'extract.md')),{code:'ENOENT'});
+    }else{
+      assert.equal(requests,1);
+      assert.equal(await readFile(join(cwd,'extract.md'),'utf8'),'# Extracted\n');
+      if(mode==='tool')assert.match(reports[0]?.title??'',/OCR/);
+    }
+  });
+}
+
+for(const order of ['older first','newer first','session switched','branch switched','branch changes while held'] as const){
+  test(`overlapping working labels restore only a live owner: ${order}`,async()=>{
+    const h=fixture(),ui=watchWorkingUi(h.ctx);
+    const older=Promise.withResolvers<number>(),newer=Promise.withResolvers<number>();
+    const first=paintLabel('OmniRoute: Document OCR …'),second=paintLabel('OmniRoute: Remote compaction …');
+    Object.assign(h.ctx,{isIdle:()=>false});
+    Object.assign(h.ctx.sessionManager,{branchNavigationRevision:1});
+    const a=withWorkingMessage(h.ctx,'Document OCR',()=>older.promise);
+    if(order==='session switched')h.branch();
+    if(order==='branch switched')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+    const b=withWorkingMessage(h.ctx,'Remote compaction',()=>newer.promise);
+    if(order==='branch changes while held')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+    try{
+      assert.deepEqual(ui.calls,[...first,...second]);
+      if(order==='older first'){
+        older.resolve(1);assert.equal(await a,1);assert.deepEqual(ui.calls,[...first,...second]);
+        newer.resolve(2);assert.equal(await b,2);assert.deepEqual(ui.calls,[...first,...second,...clearLabel]);
+      }else{
+        newer.resolve(2);assert.equal(await b,2);
+        const restore=order==='newer first'?first:clearLabel;
+        assert.deepEqual(ui.calls,[...first,...second,...restore]);
+        older.resolve(1);assert.equal(await a,1);
+        assert.deepEqual(ui.calls,[...first,...second,...restore,...(order==='newer first'?clearLabel:[])]);
+      }
+    }finally{
+      older.resolve(1);newer.resolve(2);await Promise.all([a,b]);
+    }
+  });
+}
+
+test('working-label cleanup preserves the original error even when both UI slots throw',async()=>{
+  const h=fixture(),events:string[]=[];
+  Object.assign(h.ctx.ui,{
+    setWorkingMessage(...args:[]|[string]){events.push(args.length?'working set':'working reset');throw new Error('working slot closed');},
+    setStatus(_key:string,value?:string){events.push(value?'footer set':'footer reset');throw new Error('footer closed');},
+  });
+  const error=new Error('compaction rejected');
+  await assert.rejects(withWorkingMessage(h.ctx,'Remote compaction',()=>{events.push('dispatch');throw error;}),
+    actual=>actual===error);
+  assert.deepEqual(events,['working set','footer set','dispatch','working reset','footer reset']);
+});
+
+for(const unavailable of ['abort','stale branch','print mode','no UI','subagent'] as const){
+  test(`perform delegates without painting when the foreground label is unavailable: ${unavailable}`,async()=>{
+    const h=fixture(),ui=watchWorkingUi(h.ctx),controller=new AbortController();
+    Object.assign(h.ctx,unavailable==='print mode'?{mode:'print'}:unavailable==='no UI'?{hasUI:false}:
+      unavailable==='subagent'?{agent:{kind:'sub'}}:{});
+    let handled=false;
+    await runOperation({ctx:h.ctx,provider:h.provider,fetchImpl:async()=>assert.fail('unexpected request')},async op=>{
+      if(unavailable==='abort')controller.abort();
+      if(unavailable==='stale branch')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+      await perform(op,'Document OCR',async()=>{handled=true;},{working:'Document OCR'});
+    },{signal:controller.signal});
+    assert.equal(handled,true);assert.deepEqual(ui.calls,[]);
+  });
 }
 
 test('cancelling an operation during a stalled key lookup releases it without an approval or dispatch',{timeout:1500},async()=>{
@@ -223,11 +408,11 @@ test('handing an approved operation to OMP preserves output ownership, limits pr
     await runOperation(host,async op=>{
       await op.checkOutput(path);
       assert.equal(await op.confirm('Continue?','Process a document'),true);
-      await op.perform!('Document OCR',async()=>{
+      await perform(op,'Document OCR',async()=>{
         await op.request('ocr',{method:'POST',body:{}});
         await op.save(path,'private OCR result');
         op.notify('Document saved.');
-      },()=>{skipped++;});
+      },{working:'Document OCR',onSkipped:()=>{skipped++;}});
     },{background:true});
     assert.equal(requests,0);
     if(transition!=='refuse'){
@@ -253,6 +438,39 @@ test('handing an approved operation to OMP preserves output ownership, limits pr
   }
 });
 
+test('command result cards can acknowledge a job without a duplicate notice; tools and no-log cannot publish cards',async t=>{
+  const cwd=await temp(t);
+  for(const mode of ['command','tool','no-log','aborted','missing'] as const){
+    const h=fixture(),controller=new AbortController(),sent:unknown[]=[],path=mode+'.txt';
+    let start:((task:any)=>Promise<string>)|undefined;
+    Object.assign(h.ctx,{cwd,agent:{kind:'main'},toolContext:{hasUI:true},
+      startAsyncJob:(_name:string,work:typeof start)=>{start=work;return 'local-job';}});
+    Object.assign(h.provider.state,{lastSuccess:Date.now(),config:{...config,nativeTools:'approved',inspectRequests:false,
+      backgroundJobs:true,resultCards:'on',noLog:mode==='no-log'}});
+    const tool=mode==='tool'?{access:'paid' as const,proposal:'explicit',notify:()=>{},report:()=>{},progress:()=>{},queued:()=>{},charge:()=>{}}:undefined;
+    await runOperation({ctx:h.ctx,provider:h.provider,envKey:'env-key',fetchImpl:async()=>Response.json({}),
+      resultCards:async(_ctx,details,current,isPrivate)=>{
+        assert.ok(current());
+        for(const secret of [key,'test-session','env-key','resp_short'])assert.ok(isPrivate(`output-${secret}.txt`));
+        assert.equal(isPrivate('safe.txt'),false);sent.push(details);return true;
+      }},async op=>{
+      await op.confirm('Approve?','Work');
+      await op.perform!('Operation',async()=>{
+        if(mode==='missing')return;
+        await op.request('ocr',{method:'POST',body:{}});
+        if(mode==='tool'||mode==='no-log')await op.save(path,'Approved output');
+        if(!await op.resultCard?.({kind:'ocr',status:'completed'},['resp_short']))op.notify('Legacy completion.');
+      });
+    },{background:true,tool});
+    assert.ok(start);
+    if(mode==='aborted')controller.abort();
+    const job=start({signal:controller.signal,reportProgress:async()=>{}});
+    if(mode==='missing'||mode==='aborted')await assert.rejects(job,/did not confirm completion/);
+    else assert.equal(await job,'omniroute · Operation completed. See the local receipt for details.');
+    assert.deepEqual(sent,mode==='command'?[{kind:'ocr',status:'completed'}]:[]);
+    assert.equal(h.notices.includes('Legacy completion.'),mode==='tool'||mode==='no-log');
+  }
+});
 test('accepted background work outlives the foreground turn and cannot report completion without a receipt',async()=>{
   for(const receipt of [true,false]){
     const h=fixture(),turn=new AbortController(),job=new AbortController();
@@ -324,6 +542,162 @@ test('an approval authorizes a single bounded request, never a retry or an unrel
     await assert.rejects(requestOperation(config,key,async()=>{throw new Error('must never fetch');},target),{code:'config'});
   }
 });
+
+const falJob='12345678-1234-4abc-8def-1234567890ab';
+const batch='batch_0123456789abcdef01234567';
+const file='file-0123456789abcdef01234567';
+const pool='qpr_0123456789abcdef0123456789abcdef';
+
+test('metadata reads and exact item deletes stay on the mounted gateway with no request body',async()=>{
+  const cases:readonly [string,OperationOptions,string][]=[
+    ['fal/models',{},'fal/models'],
+    ['fal/models',{query:{q:'wind & rain',category:'image-to-video',limit:'2',cursor:'Mg=='}},'fal/models?q=wind+%26+rain&category=image-to-video&limit=2&cursor=Mg%3D%3D'],
+    ['fal/models',{query:{endpoint_id:'fal-ai/example/video'}},'fal/models?endpoint_id=fal-ai%2Fexample%2Fvideo'],
+    ['batches',{},'batches'],
+    ['files',{},'files'],
+    ['batches',{query:{limit:'2',after:batch}},`batches?limit=2&after=${batch}`],
+    ['files',{query:{limit:'2',after:file,purpose:'batch_output'}},`files?limit=2&after=${file}&purpose=batch_output`],
+    ['search',{method:'GET'},'search'],
+    ['models/cw/new-model',{method:'GET'},'models/cw/new-model'],
+    ['models/health',{query:{ids:'x'}},'models/health?ids=x'],
+    [`fal/jobs/${falJob}`,{method:'DELETE'},`fal/jobs/${falJob}`],
+    [`batches/${batch}`,{method:'DELETE'},`batches/${batch}`],
+    [`files/${file}`,{method:'DELETE'},`files/${file}`],
+  ];
+  const sent:Request[]=[];
+  for(const [path,options] of cases){
+    await requestOperation(config,key,async(url,init)=>{sent.push(new Request(url,init));return Response.json({});},path,options);
+  }
+  assert.deepEqual(sent.map(r=>[r.url,r.method,r.headers.get('authorization'),r.redirect,r.body]),
+    cases.map(([,options,path])=>[`https://example.invalid/team/v1/${path}`,options.method??'GET',`Bearer ${key}`,'error',null]));
+});
+
+test('transport rejects unsupported metadata queries, methods and paths before fetch',async()=>{
+  const cases:readonly [string,OperationOptions][]=[
+    ...['refresh','connection_id','expand','status','q[]'].map((name):[string,OperationOptions]=>['fal/models',{query:{[name]:'x'}}]),
+    ['fal/models',{query:{endpoint_id:'fal-ai/example',q:'x'}}],
+    ['fal/models',{query:{limit:''}}],
+    ['fal/models',{query:{limit:2} as unknown as Record<string,string>}],
+    ['fal/models?endpoint_id=x',{}],
+    ['fal/models',{method:'POST'}],
+    ['fal/models',{method:'DELETE'}],
+    ['files',{query:{order:'asc'}}],
+    ['files',{query:{unknown:'x'}}],
+    ['batches',{query:{purpose:'batch'}}],
+    ['batches',{query:{limit:''}}],
+    [`batches/${batch}`,{query:{}}],
+    [`files/${file}`,{query:{purpose:'batch'}}],
+    [`files/${file}/content`,{query:{limit:'2'}}],
+    ['search',{query:{}}],
+    ['search',{query:{q:'x'}}],
+    ['search',{method:'POST'}],
+    ...['search/../x','search?x=1','searches','models','models/','models/health','models//x','models/../combos',
+      'models/a b','models/a%2Fb','models/.x','models/x/.','models/x?y=1'].map((path):[string,OperationOptions]=>[path,{}]),
+    ['models/cw/new-model',{query:{}}],
+    ['models/cw/new-model',{query:{ids:'x'}}],
+    ['segment',{}],
+    ['segment/x',{method:'POST',body:{content:'x'}}],
+    ['segments',{method:'POST',body:{content:'x'}}],
+  ];
+  let sent=0;
+  for(const [path,options] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>{sent++;return Response.json({});},path,options),
+      {code:'config'},`${options.method??'GET'} ${path} ${JSON.stringify(options.query)}`);
+  }
+  assert.equal(sent,0);
+});
+
+test('transport refuses bulk batch deletion, malformed item IDs and query or body on DELETE',async()=>{
+  const cases:readonly [string,OperationOptions][]=[
+    ['batches/delete-completed',{method:'DELETE'}],
+    ['files/arbitrary',{method:'DELETE'}],
+    [`batches/${batch}/cancel`,{method:'DELETE'}],
+    [`files/${file}/content`,{method:'DELETE'}],
+    ['fal/jobs/12345678-1234-1abc-8def-1234567890ab',{method:'DELETE'}],
+    ['fal/jobs/12345678-1234-4ABC-8DEF-1234567890AB',{method:'DELETE'}],
+    [`fal/jobs/${falJob}/result`,{method:'DELETE'}],
+    [`fal/jobs/${falJob}`,{method:'POST'}],
+    [`fal/jobs/${falJob}`,{method:'DELETE',query:{result:'false'}}],
+    [`fal/jobs/${falJob}`,{method:'DELETE',query:{}}],
+    [`batches/${batch}`,{method:'DELETE',query:{}}],
+    [`files/${file}`,{method:'DELETE',query:{after:file}}],
+    [`fal/jobs/${falJob}`,{method:'DELETE',body:{reason:'test'}}],
+    [`batches/${batch}`,{method:'DELETE',body:{}}],
+    [`files/${file}`,{method:'DELETE',body:{}}],
+  ];
+  let sent=0;
+  for(const [path,options] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>{sent++;return Response.json({});},path,options),
+      {code:'config'},`${path} ${JSON.stringify(options)}`);
+  }
+  assert.equal(sent,0);
+});
+
+test('Jina segmentation and quota lending send JSON to their exact mounted routes',async()=>{
+  const sent:Request[]=[];
+  const dispatch:typeof fetch=async(url,init)=>{sent.push(new Request(url,init));return Response.json({});};
+  await requestOperation(config,key,dispatch,'segment',{method:'POST',body:{content:'x'}});
+  await requestOperation(config,key,dispatch,'me/quota/codex',{method:'PATCH',body:{pool,lendingPercent:5}});
+  assert.deepEqual(await Promise.all(sent.map(async r=>[r.method,r.url,r.headers.get('authorization'),r.headers.get('content-type'),await r.json()])),[
+    ['POST','https://example.invalid/team/v1/segment',`Bearer ${key}`,'application/json',{content:'x'}],
+    ['PATCH','https://example.invalid/team/v1/me/quota/codex',`Bearer ${key}`,'application/json',{pool,lendingPercent:5}],
+  ]);
+});
+
+test('quota transport rejects PATCH outside lending and refuses malformed consent before fetch',async()=>{
+  const body={pool,lendingPercent:5};
+  const path='me/quota/codex';
+  const cases:readonly [string,OperationOptions][]=[
+    ...['combos','me/quota/../x','me/quota/Codex','files'].map((target):[string,OperationOptions]=>[target,{method:'PATCH',body}]),
+    [path,{method:'GET',body}],
+    [path,{method:'POST',body}],
+    [path,{method:'PATCH',query:{},body}],
+    [path,{method:'PATCH',query:{pool},body}],
+    [path,{method:'PATCH'}],
+    ...[{...body,extra:true},{pool},{lendingPercent:5},{...body,pool:'x'},
+      ...[101,-1,1.5,'5'].map(lendingPercent=>({...body,lendingPercent})),
+      {...body,lendingPercent:0,lendingUntil:4070908800000},
+      ...[5,1.5,8_640_000_000_000_001].map(lendingUntil=>({...body,lendingUntil})),
+    ].map((invalid):[string,OperationOptions]=>[path,{method:'PATCH',body:invalid}]),
+  ];
+  let sent=0;
+  for(const [target,options] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>{sent++;return Response.json({});},target,options),
+      {code:'config'},`${target} ${JSON.stringify(options)}`);
+  }
+  assert.equal(sent,0);
+});
+
+test('PATCH rate-limit failures expose only bounded integer Retry-After seconds',async()=>{
+  const cases=[['42',42],['abc',undefined],['0',undefined],['999999',undefined],['86401',undefined]] as const;
+  for(const [header,seconds] of cases){
+    await assert.rejects(requestOperation(config,key,async()=>Response.json({},{status:429,headers:{'retry-after':header}}),
+      'me/quota/codex',{method:'PATCH',body:{pool,lendingPercent:5}}),
+      error=>error instanceof GatewayError && error.code==='http' && error.status===429 && error.retryAfterSeconds===seconds,
+      `Retry-After: ${header}`);
+  }
+});
+
+for(const [name,path,options] of [
+  ['Fal cancellation',`fal/jobs/${falJob}`,{method:'DELETE'}],
+  ['quota lending','me/quota/codex',{method:'PATCH',body:{pool,lendingPercent:0}}],
+] as const){
+  test(`${name} cannot dispatch without a fresh one-use approval`,async()=>{
+    const h=fixture();
+    await h.run(async op=>{await op.request(path,options);});
+    assert.deepEqual(h.calls,[]);
+    assert.match(h.notices.pop()??'',/new interactive confirmation/i);
+    let first:unknown;
+    await h.run(async op=>{
+      if(!await op.confirm('Review change?','Apply one remote change.'))return;
+      first=await op.request(path,options);
+      await op.request(path,options);
+    });
+    assert.deepEqual(first,{success:true});
+    assert.deepEqual(h.calls,[`https://example.invalid/team/v1/${path}`]);
+    assert.match(h.notices.pop()??'',/new interactive confirmation/i);
+  });
+}
 
 test('no post or live quota probe survives lost consent, credential, session or owner',async()=>{
   for(const before of ['cancel','rpc','rotate','retire','branch','move']){

@@ -1,6 +1,7 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Config} from './catalog.ts';
 import type {ActionHost} from './command-router.ts';
+import {compressionEngines,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 import type {Show} from './lifecycle.ts';
 import {branchRevision} from './recovery.ts';
 import type {Registration} from './registration.ts';
@@ -17,19 +18,20 @@ const controls={
 } as const;
 type Toggle=keyof typeof controls;
 type Control=Toggle|'compression';
-const compression={label:'Compression',hint:'Inherit sends no override; Default requests normal gateway compression; Off requests no compression.'};
+const compression={label:'Compression',hint:'Inherit sends no override; Default requests the gateway default; Off requests no compression; Safe requests non-lossy compression; Allow lossy permits the gateway’s lossy plan; an engine requests that specific engine.'};
 const toggles=Object.keys(controls) as Toggle[];
 const choices=[...toggles,'compression'] as const;
-const values={on:'On',off:'Off',inherit:'Inherit',default:'Default'} as const;
-type Value=keyof typeof values;
-type Change={control:Control;value:Value};
-const completions=[...toggles.flatMap(name=>[`${name} on`,`${name} off`]),'compression off','compression default','compression inherit','json'];
-const usage='Usage: /omniroute setup controls [json] or [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts] [on|off] or compression [inherit|default|off]';
+const values={on:'On',off:'Off',inherit:'Inherit',default:'Default',safe:'Safe','allow-lossy':'Allow lossy'} as const;
+const compressionChoices=['inherit','default','off','safe','allow-lossy'] as const;
+type ToggleValue='on'|'off';
+type Change={control:Toggle;value:ToggleValue}|{control:'compression';value:CompressionSetting};
+const completions=[...toggles.flatMap(name=>[`${name} on`,`${name} off`]),...compressionChoices.map(value=>`compression ${value}`),
+  ...compressionEngines.map(id=>`compression engine:${id}`),'json'];
+const usage='Usage: /omniroute setup controls [json] or [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts] [on|off] or compression [inherit|default|off|safe|allow-lossy|engine:<id>]';
 const gatewayCaveat='Headers request gateway behavior, not guaranteed enforcement.';
 const reportScope=`Chat requests sharing this OMP registry only; reload restores environment defaults. ${gatewayCaveat}`;
-const cancel='Cancel';
-
-function active(config:Config,control:Control):Value|'mixed' {
+const cancel='Cancel',chooseEngine='Choose engine…';
+function active(config:Config,control:Control):CompressionSetting|ToggleValue|'mixed' {
   if(control==='compression')return config.compression??'inherit';
   const {fields}=controls[control],first=config[fields[0]];
   return fields.every(field=>config[field]===first)?first?'on':'off':'mixed';
@@ -38,32 +40,62 @@ function active(config:Config,control:Control):Value|'mixed' {
 function changed(config:Config,{control,value}:Change):Config|undefined {
   if(active(config,control)===value)return;
   const next={...config};
-  if(control==='compression')next.compression=value==='off'||value==='default'?value:undefined;
-  else for(const field of controls[control].fields)next[field]=value==='on';
+  if(control==='compression'){
+    if(value==='inherit')delete next.compression;
+    else next.compression=value;
+  }else for(const field of controls[control].fields)next[field]=value==='on';
   return next;
 }
 
-async function choose(ctx:ExtensionContext,config:Config,signal:AbortSignal,current:()=>boolean){
-  const rows=choices.map(control=>{
-    const info=control==='compression'?compression:controls[control],status=active(config,control);
-    return {control,info,status,label:`${info.label} · ${status==='mixed'?'Mixed':values[status]}`,description:info.hint};
-  });
+function valueLabel(value:CompressionSetting|ToggleValue|'mixed'):string {
+  if(value==='mixed')return 'Mixed';
+  return Object.hasOwn(values,value)?values[value as keyof typeof values]:value;
+}
+
+function describe(config:Config,control:Control){
+  const {label,hint}=control==='compression'?compression:controls[control];
+  return {label:`${label} · ${valueLabel(active(config,control))}`,description:hint};
+}
+
+async function choose(ctx:ExtensionContext,config:Config,signal:AbortSignal,current:()=>boolean):Promise<Change|undefined>{
+  const rows=choices.map(control=>({control,...describe(config,control)}));
   const selected=await ctx.ui.select('OmniRoute request controls · this OMP registry',
     [{label:cancel},...rows.map(({label,description})=>({label,description}))],{signal});
   if(!current())return;
   const row=rows.find(({label})=>label===selected);
   if(!row)return;
-  const {control,info,status}=row;
-  const allowed:Value[]=control==='compression'?['inherit','default','off']:control==='private'?['on']:['on','off'];
-  const answer=await ctx.ui.select(`${row.label} · choose a value`,[cancel,...allowed.map(value=>values[value])],{signal});
+  const {control,label}=row,title=`${label} · choose a value`;
+  if(control==='compression'){
+    const answer=await ctx.ui.select(title,[cancel,...compressionChoices.map(value=>values[value]),chooseEngine],{signal});
+    if(!current())return;
+    if(answer===chooseEngine){
+      const wanted=await ctx.ui.select('Compression · choose an engine',[cancel,...compressionEngines],{signal});
+      if(!current())return;
+      const engine=compressionEngines.find(id=>id===wanted);
+      if(engine!==undefined)return {control,value:`engine:${engine}`};
+    }else{
+      const value=compressionChoices.find(choice=>values[choice]===answer);
+      if(value!==undefined)return {control,value};
+    }
+    return;
+  }
+  const allowed:readonly ToggleValue[]=control==='private'?['on']:['on','off'];
+  const answer=await ctx.ui.select(title,[cancel,...allowed.map(value=>values[value])],{signal});
   if(!current())return;
   const value=allowed.find(choice=>values[choice]===answer);
-  if(!value || value===status)return;
-  const inspect=control==='inspect'?value==='on':config.inspectRequests;
-  const details=`${row.label} → ${values[value]}. Applies across this OMP registry until reload. ${info.hint}\n`+
+  if(value!==undefined)return {control,value};
+}
+
+function requiresLossyConsent(value:CompressionSetting):value is Extract<CompressionRequest,'allow-lossy'|`engine:${string}`> {
+  return value==='allow-lossy'||value.startsWith('engine:');
+}
+
+function reviewText(config:Config,{control,value}:Change):string {
+  const {label,description}=describe(config,control),inspect=control==='inspect'?value==='on':config.inspectRequests;
+  return `${label} → ${valueLabel(value)}. Applies across this OMP registry until reload. ${description}\n`+
     `${gatewayCaveat} Local request inspection will be ${inspect?'on':'off'}. OMP transcripts are unaffected.`+
-    (control!=='alerts'?' Applying this change refreshes the catalog.':'');
-  if(await ctx.ui.confirm('Apply this request control change?',details,{signal,initialIndex:1})===true)return {control,value};
+    (control!=='alerts'?' Applying this change refreshes the catalog.':'')+
+    (control==='compression'&&requiresLossyConsent(value)?'\nTool results and conversation history may be altered.':'');
 }
 
 export function registerControls(add:ActionHost['add'],provider:Registration,
@@ -101,8 +133,11 @@ export function registerControls(add:ActionHost['add'],provider:Registration,
     }
     report(ctx,owner,refreshed);
   }
-  async function interactive(ctx:ExtensionContext){
+  async function interactive(ctx:ExtensionContext,explicit?:{control:'compression';value:CompressionRequest}):Promise<void>{
+    if(explicit && provider.state.config.compression===explicit.value)return report(ctx,provider.state);
     if(selecting)return;
+    if(explicit && (ctx.mode!=='tui'||!ctx.hasUI||typeof ctx.ui.confirm!=='function'))
+      return show(ctx,'Changing to a lossy compression option requires confirmation in the main terminal. To configure it without a prompt, set OMNIROUTE_COMPRESSION in your trusted launch environment.','warning');
     if(ctx.agent?.kind!=='main')return show(ctx,'Open request controls in the main terminal. Use /omniroute setup controls json for a text report.','warning');
     if(!ctx.isIdle() || ctx.hasPendingMessages?.())return show(ctx,'Change request controls when the current turn is idle.','warning');
     const {modelRegistry,sessionManager,agent}=ctx,{inspection,state:owner}=provider;
@@ -120,8 +155,11 @@ export function registerControls(add:ActionHost['add'],provider:Registration,
     const current=()=>!signal.aborted && attached() && owner.controlRevision===controlRevision && owner.config===config;
     let selected:Change|undefined;
     selecting=true;
-    try{selected=await choose(ctx,config,signal,current);}
-    finally{selecting=false;}
+    try{
+      const change=explicit??await choose(ctx,config,signal,current);
+      if(!change || !current() || active(config,change.control)===change.value)return;
+      if(await ctx.ui.confirm('Apply this request control change?',reviewText(config,change),{signal,initialIndex:1})===true)selected=change;
+    }finally{selecting=false;}
     if(selected && current())await apply(ctx,owner,selected,attached);
   }
 
@@ -138,9 +176,18 @@ export function registerControls(add:ActionHost['add'],provider:Registration,
       }
       const [control,value]=parts;
       if(parts.length===1 && control==='json')return report(ctx,owner);
-      if(parts.length!==2 || !(control==='compression'?['inherit','off','default'].includes(value):Object.hasOwn(controls,control) && ['on','off'].includes(value)))
-        return show(ctx,usage,'warning');
+      if(parts.length!==2)return show(ctx,usage,'warning');
+      let change:Change;
+      if(control==='compression'){
+        const setting=parseCompressionSetting(value);
+        if(setting===undefined)return show(ctx,usage,'warning');
+        if(requiresLossyConsent(setting))return interactive(ctx,{control,value:setting});
+        change={control,value:setting};
+      }else{
+        if(!Object.hasOwn(controls,control) || (value!=='on' && value!=='off'))return show(ctx,usage,'warning');
+        change={control:control as Toggle,value};
+      }
       if(!ctx.isIdle())return show(ctx,'Change request controls when the current turn is idle.','warning');
-      await apply(ctx,owner,{control:control as Control,value:value as Value});
+      await apply(ctx,owner,change);
     }});
 }

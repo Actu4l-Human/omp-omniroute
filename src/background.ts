@@ -1,7 +1,8 @@
 import type {AsyncJobSnapshot,AsyncJobSnapshotItem,ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {asRecord,classifyGatewayError,GatewayError} from './gateway.ts';
+import {asRecord,classifyGatewayError,GatewayError,isFalJobId} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import type {Registration} from './registration.ts';
+import type {ResultCardDetails} from './result-cards.ts';
 
 export const statusTimeoutMs=15000;
 const monitorDuration=30*60_000;
@@ -10,10 +11,11 @@ const monitorStatusKey='omniroute-monitors';
 const monitorPath='/omniroute jobs monitors';
 const silentChoice='Silent · terminal only (no model turn)';
 const nativeChoice='Native · OMP /jobs (may start a paid model turn)';
-export interface MonitorStatus {status:string;phase:'waiting'|'completed'|'failed';detail?:string}
+export interface MonitorStatus {status:string;phase:'waiting'|'completed'|'failed';detail?:string;resultCard?:ResultCardDetails}
 type StatusReader=(op:Operation)=>Promise<MonitorStatus>;
 type Resume=NonNullable<Operation['resume']>;
 type Progress=(text:string)=>void|Promise<void>;
+type TerminalDelivery=(result:MonitorStatus,elapsedMs:number,signal:AbortSignal)=>Promise<boolean>;
 type Delivery='native'|'silent';
 type Schedule=(callback:()=>void,ms:number)=>()=>void;
 type Credentials=NonNullable<ExtensionContext['modelRegistry']['authStorage']>['credentials'];
@@ -33,15 +35,18 @@ class MonitorFailure extends Error {
 }
 
 /** Only the status reader is retried. Neither admission nor submission occurs here. */
-export function monitorRemote(resume:Resume,signal:AbortSignal,reference:string,read:StatusReader,progress:Progress){
+export function monitorRemote(resume:Resume,signal:AbortSignal,reference:string,read:StatusReader,progress:Progress,
+  onTerminal?:TerminalDelivery):Promise<string>{
   return pollRemote(resume,signal,reference,read,progress,(callback,ms)=>{
     const timer=setTimeout(callback,ms);
     return ()=>clearTimeout(timer);
-  });
+  },onTerminal);
 }
 
-async function pollRemote(resume:Resume,signal:AbortSignal,reference:string,read:StatusReader,progress:Progress,schedule:Schedule){
+async function pollRemote(resume:Resume,signal:AbortSignal,reference:string,read:StatusReader,progress:Progress,schedule:Schedule,
+  onTerminal?:TerminalDelivery):Promise<string>{
   if(signal.aborted)throw new MonitorFailure(`${reference}: monitoring stopped locally. ${stopNote}`,false);
+  const startedAt=onTerminal?performance.now():0;
   const deadline=new AbortController(),cancel=schedule(()=>deadline.abort(),monitorDuration);
   const bounded=AbortSignal.any([signal,deadline.signal]);
   signal.addEventListener('abort',cancel,{once:true});
@@ -69,6 +74,11 @@ async function pollRemote(resume:Resume,signal:AbortSignal,reference:string,read
       const message=result?`${reference}: ${result.status}${result.detail?` · ${result.detail}`:''}`:`${reference}: remote status unavailable; retrying`;
       try{await progress(message);}catch{stop();throw failure('the local monitor closed');}
       stop();
+      if(onTerminal && result?.resultCard && result.phase!=='waiting'){
+        try{await onTerminal(result,Math.max(0,Math.round(performance.now()-startedAt)),bounded);}
+        catch{/* Presentation cannot change the remote outcome or cause another status read. */}
+        stop();
+      }
       if(result?.phase==='completed')return message;
       if(result?.phase==='failed')throw failure(result.status+(result.detail?` · ${result.detail}`:''));
       await pause(backoff,bounded,schedule);backoff=Math.min(30000,backoff*2);
@@ -108,6 +118,7 @@ interface MonitorScope {
 interface MonitorEntry {
   readonly scope:MonitorScope;
   readonly label:string;
+  readonly target?:string;
   readonly delivery:Delivery;
   readonly controller:AbortController;
   status:string;
@@ -154,7 +165,10 @@ export class MonitorManager {
       try{entry.scope.ctx.cancelAsyncJob?.(entry.nativeId);}
       catch{/* The local poller has stopped even if the OMP job manager is closing. */}
     }
-    if(entry.delivery==='silent')this.#updateStatus(entry.scope.ctx);
+    if(entry.delivery==='silent'){
+      try{this.#updateStatus(entry.scope.ctx);}
+      catch{/* A closing terminal cannot undo local monitor removal. */}
+    }
   }
 
   #updateStatus(ctx:ExtensionContext){
@@ -193,14 +207,25 @@ export class MonitorManager {
     return true;
   }
 
-  start(scope:MonitorScope,label:string,delivery:Delivery,resume:Resume,read:StatusReader):
+  stopTarget(scope:MonitorScope,target:string):boolean {
+    if(!scope.live())return false;
+    for(const [id,entry] of this.#entries){
+      if(entry.target!==target || !scope.owns(entry.scope) || !entry.scope.live())continue;
+      this.#remove(id,entry,true);
+      return true;
+    }
+    return false;
+  }
+
+  start(scope:MonitorScope,label:string,delivery:Delivery,resume:Resume,read:StatusReader,target?:string,onTerminal?:TerminalDelivery):
     {id:string;nativeId?:string}|undefined {
     this.#prune(scope);
     if(!scope.live())return;
     if(this.#entries.size>=8)return;
-    for(const entry of this.#entries.values())if(scope.owns(entry.scope) && entry.label===label)return;
+    for(const entry of this.#entries.values())if(scope.owns(entry.scope) &&
+      (target!==undefined?entry.target===target:entry.target===undefined && entry.label===label))return;
     const {ctx}=scope,id=`m${++this.#next}`;
-    const controller=new AbortController(),entry:MonitorEntry={scope,label,delivery,controller,status:'Checking status'};
+    const controller=new AbortController(),entry:MonitorEntry={scope,label,target,delivery,controller,status:'Checking status'};
     this.#entries.set(id,entry);
     const cancel=()=>this.#remove(id,entry,true);
     // A generation can cover several providers. Stop conservatively rather than
@@ -227,6 +252,18 @@ export class MonitorManager {
       return scope.live() && !signal.aborted?result:undefined;
     };
     const progress=(text:string)=>{entry.status=text.slice(label.length+2);};
+    let delivered=false;
+    const deliver:TerminalDelivery|undefined=onTerminal?async(result,elapsedMs,signal)=>{
+      if(!scope.live() || signal.aborted)return false;
+      reconcileNative();
+      if(signal.aborted)return false;
+      try{delivered=await onTerminal(result,elapsedMs,signal);}
+      finally{
+        if(!scope.live())cancel();
+        else if(!signal.aborted)reconcileNative();
+      }
+      return delivered && !signal.aborted;
+    }:undefined;
     try {
       if(delivery==='silent'){
         this.#updateStatus(ctx);
@@ -234,8 +271,8 @@ export class MonitorManager {
           const timer=ctx.setTimeout(callback,ms);
           return ()=>ctx.clearTimer(timer);
         };
-        void pollRemote(scopedResume,controller.signal,label,read,progress,schedule).then(
-          result=>{if(scope.live() && !controller.signal.aborted)ctx.ui.notify(result,'info');},
+        void pollRemote(scopedResume,controller.signal,label,read,progress,schedule,deliver).then(
+          result=>{if(!delivered && scope.live() && !controller.signal.aborted)ctx.ui.notify(result,'info');},
           (error:unknown)=>{
             if(scope.live() && !controller.signal.aborted && !(error instanceof MonitorFailure && error.lostScope))
               ctx.ui.notify(error instanceof MonitorFailure?error.message:`Monitoring stopped locally. ${stopNote}`,'warning');
@@ -253,7 +290,7 @@ export class MonitorManager {
           try {
             const result=await monitorRemote(scopedResume,signal,label,read,text=>{
               progress(text);return job.reportProgress(text);
-            });
+            },deliver);
             if(!scope.live())cancel();
             return result;
           } catch(error) {
@@ -336,7 +373,7 @@ export function canWatch(op:Operation):boolean{
   return mode!=='silent' && !!op.ctx.startAsyncJob || mode!=='native' && silentAvailable(op);
 }
 
-export async function watchRemote(op:Operation,label:string,read:StatusReader,ready?:()=>Promise<boolean>){
+export async function watchRemote(op:Operation,label:string,read:StatusReader,ready?:()=>Promise<boolean>,target?:string):Promise<void>{
   if(!op.current() || op.signal.aborted || op.fromTool || op.ctx.agent?.kind==='sub')return;
   if(!op.config.backgroundJobs){op.notify('Set OMNIROUTE_BACKGROUND_JOBS=true to use watch.','warning');return;}
   const {resume,ctx,signal,monitors}=op;
@@ -367,30 +404,53 @@ export async function watchRemote(op:Operation,label:string,read:StatusReader,re
   const status:StatusReader=async fresh=>{
     const result=await read(fresh);
     if(!fresh.current() || fresh.signal.aborted)throw new GatewayError('Lost monitor scope','cancelled');
-    return {phase:result.phase,status:fresh.safe(result.status,64),detail:result.detail?fresh.safe(result.detail,256):undefined};
+    return {phase:result.phase,status:fresh.safe(result.status,64),detail:result.detail?fresh.safe(result.detail,256):undefined,
+      resultCard:result.resultCard};
   };
+  // The initiating operation is closed by the time a watch finishes.
+  const onTerminal:TerminalDelivery|undefined=op.resultCard?async({resultCard},elapsedMs,bounded)=>{
+    if(!resultCard || bounded.aborted || scope?.live()===false)return false;
+    const delivered=await resume(bounded,async fresh=>{
+      if(!fresh.current() || fresh.signal.aborted || scope?.live()===false)return false;
+      return fresh.resultCard?.({...resultCard,elapsedMs})??false;
+    });
+    return delivered===true && !bounded.aborted && scope?.live()!==false;
+  }:undefined;
   if(monitors && scope){
-    const entry=monitors.start(scope,reference,delivery,resume,status);
+    const entry=monitors.start(scope,reference,delivery,resume,status,target,onTerminal);
     if(!entry){op.notify(`Could not start the monitor. Use ${monitorPath} to check for an existing watch or stop one.`,'warning');return;}
     const jobId=displayJobId(entry.nativeId);
-    const target=jobId?`proc://${jobId} (monitor ${entry.id})`:`monitor ${entry.id}`;
-    op.notify(`Watching ${reference} in ${target}. Use ${monitorPath} to view or stop status checks; remote work is not cancelled.`);
+    const location=jobId?`proc://${jobId} (monitor ${entry.id})`:`monitor ${entry.id}`;
+    op.notify(`Watching ${reference} in ${location}. Use ${monitorPath} to view or stop status checks; remote work is not cancelled.`);
     return;
   }
   try {
-    const id=ctx.startAsyncJob!(`omniroute · ${reference}`,job=>monitorRemote(resume,AbortSignal.any([signal,job.signal]),reference,status,text=>job.reportProgress(text)),
+    const id=ctx.startAsyncJob!(`omniroute · ${reference}`,job=>monitorRemote(resume,AbortSignal.any([signal,job.signal]),reference,status,
+      text=>job.reportProgress(text),onTerminal),
       {intent:'Status only. Local cancellation does not stop remote work.'});
     const jobId=displayJobId(id);
     op.notify(`Watching ${reference}${jobId?` in proc://${jobId}`:''}. Local cancellation stops status checks only.`);
   }catch{op.notify('OMP could not start the status monitor. Check /jobs or use a one-time status check.','warning');}
 }
 
+function falMonitorTarget(op:Operation,id:string):string {
+  return op.hash('video:id:'+id);
+}
+
+export function stopFalMonitor(op:Operation,id:string):boolean {
+  const {monitors,ctx,signal}=op;
+  if(!monitors || !op.current() || signal.aborted)return false;
+  const scope=monitors.capture(ctx,signal,op.hash('status-monitors'));
+  return scope?monitors.stopTarget(scope,falMonitorTarget(op,id)):false;
+}
+
 const waiting=['SUBMITTING','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 export async function watchFal(op:Operation,id:string):Promise<void>{
-  if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id) || op.hasSecret(id)){
+  if(!isFalJobId(id) || op.hasSecret(id)){
     op.notify('Use the gateway Fal queue job ID, not a provider request ID.','warning');return;
   }
-  await watchRemote(op,`Fal video ${op.hash(id).slice(0,12)}`,async fresh=>{
+  const receiptId=op.hash(id).slice(0,12);
+  await watchRemote(op,`Fal video ${receiptId}`,async fresh=>{
     const value=asRecord(await fresh.request(`fal/jobs/${id}`,{query:{result:'false'},timeoutMs:statusTimeoutMs,maxBytes:64*1024}));
     if(value?.id!==id || typeof value.status!=='string' || value.error)throw new GatewayError('Invalid video status','invalid-shape');
     if(!fresh.current() || fresh.signal.aborted)throw new GatewayError('Lost monitor scope','cancelled');
@@ -398,11 +458,18 @@ export async function watchFal(op:Operation,id:string):Promise<void>{
     const incomplete=status==='SUBMITTED'||status==='SUBMISSION_UNKNOWN';
     const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'].includes(status);
     if(status!=='COMPLETED' && !incomplete && !failed && !waiting.includes(status))throw new GatewayError('Unsupported status','invalid-shape');
-    fresh.checkpoint?.('video',fresh.hash('video:id:'+id),status);
-    if(status==='COMPLETED')return {status,phase:'completed',detail:'Use /omniroute media video poll to save the result.'};
+    fresh.checkpoint?.('video',falMonitorTarget(fresh,id),status);
+    if(status==='COMPLETED' || failed){
+      const upstream=value.request_id;
+      const resultCard:ResultCardDetails|undefined=fresh.resultCard && value.allowed!==false?{
+        kind:'falVideo',status:status==='COMPLETED'?'completed':status==='CANCELLED'||status==='CANCELED'?'cancelled':'failed',
+        ...(typeof upstream==='string' && upstream && receiptId.includes(upstream)?{}:{receiptId}),
+      }:undefined;
+      return status==='COMPLETED'?{status,phase:'completed',detail:'Use /omniroute media video poll to save the result.',resultCard}:
+        {status,phase:'failed',resultCard};
+    }
     if(incomplete)return {status,phase:'failed',detail:'Tracking is incomplete. Do not resubmit.'};
-    if(failed)return {status,phase:'failed'};
     const position=value.queue_position;
     return {status,phase:'waiting',detail:typeof position==='number' && Number.isSafeInteger(position) && position>=0?`queue position ${position}`:undefined};
-  });
+  },undefined,falMonitorTarget(op,id));
 }

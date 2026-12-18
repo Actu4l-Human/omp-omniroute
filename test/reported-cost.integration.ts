@@ -1,11 +1,13 @@
 import { test, expect } from 'bun:test';
 import {createHash} from 'node:crypto';
 import type {RequestRecord} from '../src/telemetry.ts';
+import {RequestHistory} from '../src/history.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
-import type { Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
+import type { AssistantMessage, Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
-import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {pinGateway} from '../src/local-store.ts';
+import {createAgentSession,type ExtensionAPI,type ExtensionContext,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {AuthStorage,generateImage,getOAuthProviders} from '@oh-my-pi/pi-ai';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Agent} from '@oh-my-pi/pi-agent-core';
@@ -178,6 +180,38 @@ test('adapter sends optional controls and records sanitized routing/cost metadat
   expect(inspection.cost).toEqual({source:'reported',usd:0.0123});expect(inspection.requestId).toBe('req1');
   expect(JSON.stringify(inspection)).not.toContain('hello');expect(JSON.stringify(inspection)).not.toContain('test-key');
 });
+
+test('compression inspection records the dispatched header separately from the final gateway report',async()=>{
+  const history=new RequestHistory().bind('compression-session','main');
+  const wire:(string|null)[]=[];
+  const target={...model,baseUrl:'http://127.0.0.1:20128/v1'};
+  let compression:'engine:rtk'|undefined='engine:rtk';
+  const chat=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:true,compression}),
+    onRequest:r=>history.record(r)});
+  const fetchImpl:typeof fetch=async(_url,init)=>{
+    const headers=new Headers(init?.headers);
+    wire.push(headers.get('x-omniroute-compression'));
+    const response=billingReply('chatcmpl-compression','ok',{prompt_tokens:1,completion_tokens:1,total_tokens:2});
+    if(wire.length===1)response.headers.set('X-OmniRoute-Compression','stacked; source=active-profile; tokens=700->500; rules: private-rule');
+    return response;
+  };
+  for(const headers of [{'X-OmniRoute-CoMpReSsIoN':'off'},{'X-OmniRoute-Compression':'private-profile'},{}] as Record<string,string>[]){
+    const events=chat(target,context,{apiKey:'fixture-key',fetch:fetchImpl,headers});
+    for await(const _ of events){}
+    expect((await events.result()).stopReason).toBe('stop');
+    compression=undefined;
+  }
+  expect(wire).toEqual(['engine:rtk','private-profile',null]);
+  const [absent,unknown,engine]=history.select('current')!;
+  expect(engine?.requestedCompression).toBe('engine:rtk');
+  expect(engine?.compression).toEqual({mode:'stacked',source:'active-profile',beforeTokens:700,afterTokens:500});
+  expect(unknown?.requestedCompression).toBe('other');
+  expect(unknown?.compression).toBeUndefined();
+  expect(absent?.requestedCompression).toBe('inherit');
+  expect(absent?.compression).toBeUndefined();
+  expect(JSON.stringify(history.select('current'))).not.toMatch(/private-profile|private-rule/);
+});
+
 for(const explicit of [false,true]) {
   test(`legacy stream attributes inspection and wire headers to the same ${explicit?'explicit':'fallback'} session`,async()=>{
     const fallback='fixture-fallback';const child='fixture-child';const parent='fixture-parent';
@@ -247,6 +281,74 @@ test('the redirect guard refuses 3xx responses without following them or naming 
   const ok=await rejectRedirects((async()=>new Response('fine')) as typeof fetch)('https://router.example/x');
   expect(await ok.text()).toBe('fine');
 });
+
+const policyRefusalEnvelope={
+  error:{type:'invalid_request_error',code:'cyber_policy',message:'private-refusal-fixture'},
+  upstream_details:{message:'private-upstream-fixture'},
+};
+const policyRefusalBody=JSON.stringify(policyRefusalEnvelope);
+const policyRefusalBase='https://router.example/tenant/v1';
+const policyRefusalUrl=`${policyRefusalBase}/chat/completions?fixture=1`;
+const jsonType='application/json';
+
+test('redirect guard leaves unqualified request-scoped OmniRoute refusal responses readable',async()=>{
+  const oversized=JSON.stringify({...policyRefusalEnvelope,padding:' '.repeat(8192)});
+  const encoder=new TextEncoder();
+  const invalidUtf8=encoder.encode(policyRefusalBody);
+  invalidUtf8[policyRefusalBody.indexOf('private-refusal-fixture')]=0xff;
+  const cases=[
+    {label:'another code',body:JSON.stringify({error:{type:'invalid_request_error',code:'permission_denied'}})},
+    {label:'another type',body:JSON.stringify({error:{type:'permission_error',code:'cyber_policy'}})},
+    {label:'unauthorized status',status:401},
+    {label:'bad request status',status:400},
+    {label:'committed stream',status:200,body:frame(policyRefusalEnvelope),contentType:'text/event-stream'},
+    {label:'truncated JSON',body:policyRefusalBody.slice(0,-1)},
+    {label:'invalid UTF-8 in a message field',body:invalidUtf8},
+    {label:'oversized stream',body:oversized},
+    {label:'oversized declared length',contentLength:'8193'},
+    {label:'non-JSON',contentType:'text/plain'},
+    {label:'non-chat path',url:`${policyRefusalBase}/files`},
+    {label:'different mount',url:'https://router.example/v1/chat/completions'},
+    {label:'different origin',url:'https://other.example/tenant/v1/chat/completions'},
+    {label:'different response path',responseUrl:`${policyRefusalBase}/files`},
+    {label:'different response origin',responseUrl:'https://other.example/tenant/v1/chat/completions'},
+    {label:'redirected response',responseUrl:policyRefusalUrl,redirected:true},
+    {label:'not a POST',method:'GET'},
+  ];
+  for(const {label,status=403,body=policyRefusalBody,contentType=jsonType,contentLength,url=policyRefusalUrl,
+    method='POST',responseUrl,redirected} of cases){
+    const headers=new Headers({'content-type':contentType});
+    if(contentLength)headers.set('content-length',contentLength);
+    const response=new Response(body,{status,headers});
+    if(responseUrl)Object.defineProperty(response,'url',{value:responseUrl});
+    if(redirected)Object.defineProperty(response,'redirected',{value:true});
+    const guarded=rejectRedirects(async()=>response,undefined,undefined,policyRefusalBase);
+    const returned=await guarded(url,{method});
+    expect(returned.status,label).toBe(status);
+    expect(new Uint8Array(await returned.arrayBuffer()),label).toEqual(typeof body==='string'?encoder.encode(body):body);
+  }
+});
+
+test('redirect guard propagates caller abort during a request-scoped OmniRoute refusal probe',async()=>{
+  const caller=new AbortController();
+  const reason=new DOMException('Fixture call cancelled','AbortError');
+  const pulled=Promise.withResolvers<void>();
+  let body!:ReadableStreamDefaultController<Uint8Array>,cancelled=false;
+  const response=new Response(new ReadableStream<Uint8Array>({
+    start(controller){body=controller;},pull(){pulled.resolve();},cancel(){cancelled=true;},
+  },{highWaterMark:0}),{status:403,headers:{'content-type':jsonType}});
+  const guarded=rejectRedirects(async()=>response,undefined,undefined,policyRefusalBase);
+  const pending=guarded(new Request(policyRefusalUrl,{method:'POST',signal:caller.signal}));
+  try{
+    await Promise.race([pulled.promise,pending.then(()=>{throw new Error('Expected a pending refusal probe');})]);
+    caller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+  }finally{
+    caller.abort(reason);
+    if(!cancelled)body.close();
+  }
+});
+
 test('chat requests stay on the gateway host with redirects set to manual',async()=>{
   const calls:{url:string;redirect?:RequestRedirect}[]=[];const abort=new AbortController();
   const stream=createOmniRouteStream({getSettings:()=>({reportedCost:true,inspectRequests:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false})});
@@ -373,6 +475,7 @@ type BoundSession={
   readonly selected:Model|undefined;
   readonly nativeHook:ProviderConfig['stream'];
   readonly noticeType:string|undefined;
+  readonly footer:string|undefined;
   readonly uiWrites:number;
   readonly notifications:number;
   readonly intervalActive:boolean;
@@ -380,15 +483,19 @@ type BoundSession={
   runTimeouts:()=>Promise<void>;
   command:(name:string,args?:string)=>Promise<string>;
   beginTurn:()=>Promise<void>;
+  traceTurn:<T>(wireId:string,send:(target:Model,options:SimpleStreamOptions)=>Promise<T>)=>Promise<T>;
+  endTurn:(willContinue?:boolean)=>Promise<void>;
   completeTurn:(requestId:string,wireId:string)=>Promise<Headers>;
   fresh:()=>void;
   clear:()=>Promise<void>;
   branch:(nextId:string)=>Promise<void>;
+  tree:()=>Promise<void>;
+  switchTo:(nextId:string)=>Promise<void>;
   start:()=>Promise<void>;
   shutdown:()=>Promise<void>;
 };
 type SelectionHost={sessionManager:SessionManager;current:()=>Model|undefined;setModel:(next:Model)=>Promise<boolean>};
-type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean;confirm?:()=>Promise<boolean>};
+type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean;confirm?:()=>Promise<boolean>;storedAuth?:boolean};
 type DiscoveryFetch=(...args:Parameters<typeof fetch>)=>ReturnType<typeof fetch>;
 type BindFactory=(sessionId?:string,settings?:Record<string,string>,discover?:DiscoveryFetch,
   kind?:ExtensionContext['agent']['kind'],restore?:string|SelectionHost,options?:BindingOptions)=>Promise<BoundSession>;
@@ -430,7 +537,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       const selection=typeof restore==='object'?restore:undefined;
       const handlers=new Map<string,Function>();const commands=new Map<string,any>();
       const pending:{name:string;config:ProviderConfig}[]=[];
-      let notice='';let noticeType:string|undefined;let selected:Model|undefined;
+      let notice='';let noticeType:string|undefined;let selected:Model|undefined;let footer:string|undefined;
       let uiWrites=0,notifications=0,nextTimerId=0;
       const intervals=new Map<number,()=>Promise<unknown>>();
       const timeouts=new Map<number,()=>Promise<unknown>>();
@@ -439,7 +546,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         :{kind,id:'Main',name:'main',depth:0};
       const ctx={modelRegistry:registry,models:{current:selection?.current??(()=>selected)},isIdle:options.isIdle??(()=>true),hasUI:options.ui??false,
         agent,sessionManager:selection?.sessionManager??{getSessionId:()=>sessionId},mode:options.confirm?'tui':'print',
-        ui:{confirm:options.confirm,notify:(message:string,type?:string)=>{uiWrites++;notifications++;notice=message;noticeType=type;},setStatus:()=>{uiWrites++;}},
+        ui:{confirm:options.confirm,notify:(message:string,type?:string)=>{uiWrites++;notifications++;notice=message;noticeType=type;},
+          setStatus:(key:string,text:string|undefined)=>{uiWrites++;if(key==='omniroute')footer=text;}},
         setTimeout:(callback:()=>Promise<unknown>)=>{
           timeouts.set(++nextTimerId,callback);return nextTimerId;
         },
@@ -453,7 +561,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         setModel:selection?.setModel??(async(next:Model)=>{selected=next;return true;}),
       };
       await install(pi as unknown as ExtensionAPI,{
-        OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-key',
+        OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',...(options.storedAuth?{}:{OMNIROUTE_API_KEY:'fixture-key'}),
         OMNIROUTE_REPORTED_COST:'true',OMNIROUTE_INSPECT_REQUESTS:'true',OMNIROUTE_TIMEOUT_MS:'1000',...settings,
       },discover as typeof fetch);
       let nativeHook:ProviderConfig['stream'];
@@ -477,7 +585,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       };
       const binding:BoundSession={
         sourceId,get nativeHook(){return nativeHook;},get selected(){return ctx.models.current();},
-        get noticeType(){return noticeType;},get uiWrites(){return uiWrites;},get notifications(){return notifications;},
+        get noticeType(){return noticeType;},get footer(){return footer;},get uiWrites(){return uiWrites;},get notifications(){return notifications;},
         get intervalActive(){return intervals.size>0;},
         periodic:async()=>{await Promise.all([...intervals.values()].map(callback=>callback()));},
         runTimeouts:async()=>{
@@ -488,16 +596,20 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
           await handlers.get('before_agent_start')?.({type:'before_agent_start',reason:'prompt',prompt:'Hello',systemPrompt:[]},ctx);
           await handlers.get('agent_start')?.({type:'agent_start'},ctx);
         },
-        completeTurn:async(requestId,wireId)=>{
+        traceTurn:async(wireId,send)=>{
           const target=registry.find('omniroute',chatRow.id);
           expect(target?.api).toBe('openai-completions');
           const options={sessionId:wireId,providerSessionState};
           const trace=RequestTrace.forModel(target!);
-          let headers:Headers;
-          try {
-            headers=(await nativeExchange(target!,requestId,{...options,...trace.instrument(options)})).headers;
-          } finally {trace.end();}
-          await handlers.get('agent_end')?.({type:'agent_end',messages:[]},ctx);
+          try{return await send(target!,{...options,...trace.instrument(options)});}
+          finally{trace.end();}
+        },
+        endTurn:async(willContinue)=>{
+          await handlers.get('agent_end')?.({type:'agent_end',messages:[],willContinue},ctx);
+        },
+        completeTurn:async(requestId,wireId)=>{
+          const {headers}=await binding.traceTurn(wireId,(target,options)=>nativeExchange(target,requestId,options));
+          await binding.endTurn();
           return headers;
         },
         fresh:closeProviderSessions,
@@ -508,6 +620,11 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         branch:async(nextId)=>{
           sessionId=nextId;
           await handlers.get('session_branch')?.({type:'session_branch',reason:'branch',previousSessionFile:undefined},ctx);
+        },
+        tree:async()=>{await handlers.get('session_tree')!({type:'session_tree'},ctx);},
+        switchTo:async(nextId)=>{
+          closeProviderSessions();sessionId=nextId;
+          await handlers.get('session_switch')!({type:'session_switch',reason:'resume'},ctx);
         },
         start:async()=>{
           active.add(binding);
@@ -741,6 +858,314 @@ test('native OMP reports each billed attempt once, correcting the empty completi
     expect(record.ttftMs).toBeLessThanOrEqual(record.elapsedMs);
     expect(record.cost).toEqual({source:'reported',usd:0.0123});
     expect(record.ompTotalUsd).toBe(0.0123);
+  });
+},10000);
+
+test('late Chat SSE error keeps HTTP 200 and only the allowlisted error code in request history',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='late-chat-sse-error';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id);
+    expect(target?.api).toBe('openai-completions');
+    const requests:{method:string|undefined;path:string}[]=[];
+    const chunk={id:'chatcmpl-late-error',object:'chat.completion.chunk',model:chatRow.id};
+    const events=streamSimple(target!,context,{apiKey:'fixture-key',sessionId,signal:AbortSignal.timeout(3500),
+      fetch:async(input,init)=>{
+        const url=input instanceof Request?input.url:String(input);
+        requests.push({method:init?.method??(input instanceof Request?input.method:undefined),path:new URL(url).pathname});
+        return new Response(frame({...chunk,choices:[{index:0,delta:{role:'assistant',content:'PRIVATE text delta'},finish_reason:null}]})+
+          frame({error:{code:'bad_request',type:'invalid_request_error',message:'PRIVATE gateway error',status:400,retry_after:17}})+
+          'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
+      },
+    });
+    let terminalErrors=0;
+    for await(const event of events)if(event.type==='error')terminalErrors++;
+    expect((await events.result()).stopReason).toBe('error');
+    expect(terminalErrors).toBe(1);
+    expect(requests).toEqual([{method:'POST',path:'/v1/chat/completions'}]);
+
+    const latest=await session.command('requests latest');
+    const failed=await session.command('requests','failed');
+    const record=JSON.parse(latest);
+    const expected={outcome:'error',status:200,observedResponses:1,inStreamFailure:true,streamErrorCode:'bad_request',failedAttempts:1};
+    expect(record).toMatchObject(expected);
+    expect(JSON.parse(failed).requests).toEqual([expect.objectContaining(expected)]);
+    expect(latest+failed).not.toMatch(/PRIVATE|retry_after|invalid_request_error/);
+    expect(record).not.toHaveProperty('retries');
+  });
+},10000);
+
+const unavailableMessage='Model unavailable on this gateway route (model_not_supported)';
+const privateRejection='PRIVATE upstream route diagnostic';
+const rejectionEnvelope={error:{code:'model_not_supported',type:'invalid_request_error',message:privateRejection}};
+
+async function rejectNativeModel(target:Model,options:SimpleStreamOptions,respond:()=>Response|Promise<Response>){
+  const requests:{method:string|undefined;path:string}[]=[];
+  const statuses:number[]=[];
+  const events=streamSimple(target,context,{
+    apiKey:'fixture-key',signal:AbortSignal.timeout(2500),...options,
+    onResponse:async(response,...args)=>{statuses.push(response.status);await options.onResponse?.(response,...args);},
+    fetch:async(input,init)=>{
+      const url=input instanceof Request?input.url:String(input);
+      requests.push({method:init?.method??(input instanceof Request?input.method:undefined),path:new URL(url).pathname});
+      return respond();
+    },
+  });
+  const errors=[];
+  for await(const event of events)if(event.type==='error')errors.push(event.error);
+  expect(requests).toEqual([{method:'POST',path:'/v1/chat/completions'}]);
+  expect(errors).toHaveLength(1);
+  return {result:await events.result(),event:errors[0]!,statuses};
+}
+
+test('model_not_supported: a proven HTTP 400 is explained without exposing the upstream error',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='http-model-rejection';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    expect(target.api).toBe('openai-completions');
+    const {result,event,statuses}=await rejectNativeModel(target,{sessionId},()=>Response.json(rejectionEnvelope,{status:400}));
+    for(const terminal of [event,result]){
+      expect(terminal).toMatchObject({stopReason:'error',errorStatus:400,errorMessage:unavailableMessage,errorClassificationMessage:unavailableMessage});
+      expect(JSON.stringify(terminal)).not.toContain(privateRejection);
+    }
+    expect(statuses).toEqual([]);
+    const latest=await session.command('requests latest');
+    const history=await session.command('requests','failed');
+    const receipts=await session.command('requests receipts');
+    const expected={outcome:'error',status:400,observedResponses:0,failedAttempts:1,gatewayErrorCode:'model_not_supported'};
+    expect(JSON.parse(latest)).toMatchObject(expected);
+    expect(JSON.parse(latest)).not.toHaveProperty('inStreamFailure');
+    expect(JSON.parse(history).requests).toEqual([expect.objectContaining(expected)]);
+    expect(JSON.parse(receipts).rows).toContainEqual(expect.objectContaining({cells:['Chat','Failed','Unknown']}));
+    expect(latest+history+receipts).not.toMatch(/PRIVATE|invalid_request_error/);
+  });
+},10000);
+
+test('model_not_supported: generic HTTP errors do not become a learned model rejection without bounded proof',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='unproven-http-model-rejection';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    const largeBody=JSON.stringify({...rejectionEnvelope,padding:' '.repeat(8192)});
+    const cases:[label:string,status:number,reply:()=>Response][]=[
+      ['false envelope',400,()=>Response.json({error:false,message:privateRejection},{status:400})],
+      ['flat code',400,()=>Response.json({code:'model_not_supported',message:privateRejection},{status:400})],
+      ['unknown code',400,()=>Response.json({error:{code:'fixture_unknown',message:privateRejection}},{status:400})],
+      ['invalid JSON',400,()=>new Response('{"error":{"code":"model_not_supported"',{status:400,headers:{'content-type':'application/json'}})],
+      ['non-JSON media type',400,()=>new Response(JSON.stringify(rejectionEnvelope),{status:400})],
+      ['invalid UTF-8',400,()=>new Response(Buffer.concat([Buffer.from('{"error":{"code":"model_not_supported","message":"'),
+        Buffer.from([0xff]),Buffer.from('"}}')]),{status:400,headers:{'content-type':'application/json'}})],
+      ['declared oversized body',400,()=>new Response(largeBody,{status:400,headers:{
+        'content-type':'application/json','content-length':String(Buffer.byteLength(largeBody)),
+      }})],
+      ['oversized body without content length',400,()=>new Response(new ReadableStream({start(controller){
+        controller.enqueue(new TextEncoder().encode(largeBody));controller.close();
+      }}),{status:400,headers:{'content-type':'application/json'}})],
+      ['overdeep body',400,()=>new Response(`{"error":${JSON.stringify(rejectionEnvelope.error)},"extra":${'['.repeat(65)}0${']'.repeat(65)}}`,
+        {status:400,headers:{'content-type':'application/json'}})],
+      ['406 with the same code',406,()=>Response.json(rejectionEnvelope,{status:406})],
+    ];
+    for(const [label,status,reply] of cases){
+      const observed=await rejectNativeModel(target,{sessionId},reply);
+      expect(observed.result,label).toMatchObject({stopReason:'error',errorStatus:status});
+      expect(observed.result.errorMessage,label).not.toBe(unavailableMessage);
+      expect(observed.event.errorMessage,label).not.toBe(unavailableMessage);
+      expect(observed.statuses,label).toEqual([]);
+      const latest=await session.command('requests latest');
+      expect(JSON.parse(latest),label).toMatchObject({outcome:'error',status});
+      expect(JSON.parse(latest),label).not.toHaveProperty('gatewayErrorCode');
+      expect(latest,label).not.toContain(privateRejection);
+    }
+  });
+  // Active bindings in one registry intentionally share provider controls.
+  await withNativeRegistry(async(registry,bind)=>{
+    const disabledId='model-rejection-inspection-off';
+    const disabled=await bind(disabledId,{OMNIROUTE_INSPECT_REQUESTS:'false'});
+    const result=await rejectNativeModel(registry.find('omniroute',chatRow.id)!,{sessionId:disabledId},
+      ()=>Response.json(rejectionEnvelope,{status:400}));
+    expect(result.result).toMatchObject({stopReason:'error',errorStatus:400});
+    expect(result.result.errorMessage).not.toBe(unavailableMessage);
+    expect(await disabled.command('requests latest')).toMatch(/no inspected chat request/i);
+    expect(JSON.parse(await disabled.command('requests','current')).requests).toEqual([]);
+  });
+},10000);
+
+test('model_not_supported: a stalled or aborted probe leaves the original HTTP response to the SDK',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='bounded-model-rejection-probe';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    for(const abort of [false,true]){
+      const caller=new AbortController();
+      const pulled=Promise.withResolvers<void>();
+      let body!:ReadableStreamDefaultController<Uint8Array>;
+      const response=new Response(new ReadableStream<Uint8Array>({
+        start(controller){body=controller;},pull(){pulled.resolve();},
+      },{highWaterMark:0}),{status:400,headers:{'content-type':'application/json'}});
+      const originalText=response.text.bind(response);
+      // The original body is readable, but no bytes arrive during the clone probe.
+      // Release it when the SDK takes over, or during cleanup on a failed assertion.
+      let released=false;
+      response.text=()=>{
+        if(!released){
+          released=true;
+          body.enqueue(new TextEncoder().encode(JSON.stringify(rejectionEnvelope)));
+          body.close();
+        }
+        return originalText();
+      };
+      const run=rejectNativeModel(target,{sessionId,signal:AbortSignal.any([caller.signal,AbortSignal.timeout(2500)])},()=>response);
+      try{
+        if(abort){
+          await Promise.race([pulled.promise,run.then(()=>{throw new Error('Expected a pending response body');})]);
+          caller.abort();
+        }
+        const {result}=await run;
+        expect(result.stopReason).toBe(abort?'aborted':'error');
+        expect(result.errorMessage).not.toBe(unavailableMessage);
+        if(!abort){expect(result.errorStatus).toBe(400);expect(result.errorMessage).toContain(privateRejection);}
+        const latest=JSON.parse(await session.command('requests latest'));
+        expect(latest.outcome).toBe(abort?'aborted':'error');
+        expect(latest).not.toHaveProperty('gatewayErrorCode');
+      }finally{
+        if(!released){released=true;body.close();}
+      }
+    }
+  });
+},10000);
+
+test('model_not_supported: a committed Chat stream needs an exact inner 400 as well as the code',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='committed-model-rejection';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    for(const inner of [{status:400},{},{status:406},{status:400,status_code:406}]){
+      const proven=inner.status===400 && inner.status_code===undefined;
+      const {result,event,statuses}=await rejectNativeModel(target,{sessionId},()=>new Response(
+        frame({id:'chatcmpl-model-rejection',object:'chat.completion.chunk',model:target.id,
+          choices:[{index:0,delta:{role:'assistant',content:'partial'},finish_reason:null}]})+
+        frame({error:{...rejectionEnvelope.error,...inner}})+'data: [DONE]\n\n',
+        {headers:{'content-type':'text/event-stream'}},
+      ));
+      expect(result.stopReason).toBe('error');
+      expect(statuses).toEqual([200]);
+      const latest=await session.command('requests latest');
+      const record=JSON.parse(latest);
+      expect(record).toMatchObject({outcome:'error',status:200,inStreamFailure:true,streamErrorCode:'model_not_supported',failedAttempts:1});
+      expect(latest).not.toContain(privateRejection);
+      if(proven){
+        expect(result.errorMessage).toBe(unavailableMessage);
+        expect(event.errorMessage).toBe(unavailableMessage);
+        expect(record.gatewayErrorCode).toBe('model_not_supported');
+        expect(JSON.parse(await session.command('requests','failed')).requests[0].gatewayErrorCode).toBe('model_not_supported');
+      }else{
+        expect(result.errorMessage).not.toBe(unavailableMessage);
+        expect(event.errorMessage).not.toBe(unavailableMessage);
+        expect(record).not.toHaveProperty('gatewayErrorCode');
+      }
+    }
+  });
+},10000);
+
+test('model_not_supported: only a current traced main turn warns in status and the footer',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    let transcript='model-rejection-turn',selected=chatRow.id;
+    const session=await bind(transcript,{},nativeCatalog,'main',{
+      sessionManager:{getSessionId:()=>transcript} as SessionManager,
+      current:()=>registry.find('omniroute',selected),
+      setModel:async model=>{selected=model.id;return true;},
+    },{ui:true,confirm:async()=>true});
+    const reply=()=>Response.json(rejectionEnvelope,{status:400});
+    let wire=transcript;
+    const footer=()=>session.footer??'';
+    const status=async(expected:boolean)=>{
+      const result=await session.command('status');
+      expect(result).toContain('Connectivity: reachable. Credentials: catalog GET succeeded; inference not tested.');
+      expect(result).not.toMatch(/PRIVATE|Refresh failed|credentials rejected/i);
+      if(expected){
+        expect(result.split('\n')).toContain(unavailableMessage);
+        expect(session.noticeType).toBe('warning');
+        expect(footer()).toContain(`; ${unavailableMessage}`);
+      }else{
+        expect(result).not.toContain(unavailableMessage);
+        expect(footer()).not.toContain(unavailableMessage);
+      }
+    };
+    const rejectPrimary=async(respond:()=>Response|Promise<Response>=reply)=>{
+      const result=await session.traceTurn(wire,(target,options)=>rejectNativeModel(target,options,respond));
+      expect(result.result.errorMessage).toBe(unavailableMessage);
+    };
+    const paint=async()=>{
+      await session.beginTurn();
+      await rejectPrimary();
+      await session.endTurn();
+      // Check the event-driven footer before /status gets a chance to repaint it.
+      expect(footer()).toContain(`; ${unavailableMessage}`);
+      await status(true);
+    };
+    const noFooter=()=>expect(footer()).not.toContain(unavailableMessage);
+
+    await session.beginTurn();
+    await session.completeTurn('model-rejection-initial-success',wire);
+    const target=registry.find('omniroute',chatRow.id)!;
+    for(const options of [{sessionId:wire},{sessionId:'model-rejection-side-call',parentSessionId:wire}]){
+      const {result}=await rejectNativeModel(target,options,reply);
+      expect(result.errorMessage).toBe(unavailableMessage);
+      expect(JSON.parse(await session.command('requests latest')).gatewayErrorCode).toBe('model_not_supported');
+      await session.endTurn();
+      noFooter();await status(false);
+    }
+
+    await session.beginTurn();
+    await rejectPrimary();
+    await session.endTurn(true);
+    noFooter();
+    await session.endTurn();
+    expect(footer()).toContain(unavailableMessage);
+
+    await session.beginTurn();
+    noFooter();
+    await session.completeTurn('model-rejection-next-success',wire);
+    expect(JSON.parse(await session.command('requests latest'))).toMatchObject({outcome:'stop',requestId:'model-rejection-next-success'});
+    await status(false);
+
+    await paint();
+    await session.tree();
+    noFooter();await status(false);
+
+    await paint();
+    await session.clear();
+    noFooter();await status(false);
+    wire='01965a7d-0800-7000-8000-000000000009';
+
+    await paint();
+    wire=transcript='switched-model-rejection-turn';
+    await session.switchTo(wire);
+    noFooter();await status(false);
+
+    await paint();
+    selected=messagesRow.id;
+    await status(false);
+    selected=chatRow.id;
+
+    const credentials=registry.authStorage.credentials;
+    await paint();
+    await credentials.set('omniroute',{type:'api_key',source:'login',key:'fixture-replacement-key'});
+    await status(false);
+
+    // A credential change after dispatch must also suppress a new footer hint.
+    await session.beginTurn();
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const inFlight=rejectPrimary(async()=>{entered.resolve();await release.promise;return reply();});
+    try{
+      await Promise.race([entered.promise,inFlight.then(()=>{throw new Error('Expected a pending inference POST');})]);
+      const generation=credentials.generation;
+      await credentials.set('omniroute',{type:'api_key',source:'login',key:'fixture-next-replacement-key'});
+      expect(credentials.generation).not.toBe(generation);
+    }finally{release.resolve();await inFlight;}
+    await session.endTurn();
+    noFooter();await status(false);
   });
 },10000);
 
@@ -1018,9 +1443,9 @@ for(const scoped of [false,true]){
 
 // Pin the old provider and row, independent of the upgraded extension's mapping.
 const legacyRow={id:'cx/gpt-6.1-sol',pricing:{input:1,output:2}};
-async function seedLegacyChat(previous:ModelRegistry,sourceId:string){
+async function seedLegacyChat(previous:ModelRegistry,sourceId:string,baseUrl='http://127.0.0.1:20128/v1'){
   previous.registerProvider('omniroute',{
-    baseUrl:'http://127.0.0.1:20128/v1',apiKey:'fixture-key',authHeader:true,
+    baseUrl,apiKey:'fixture-key',authHeader:true,
     api:'omniroute-chat',streamSimple:streamOmniRoute,
     fetchDynamicModels:async()=>[{
       id:legacyRow.id,name:legacyRow.id,kind:'chat',api:'omniroute-chat',input:['text'],reasoning:false,
@@ -1098,6 +1523,133 @@ for(const [entry,send] of [['streamSimple',streamSimple],['stream',stream]] as c
     },seedLegacyChat);
   },10000);
 }
+
+const refusalKeys=['fixture-refusal-primary','fixture-refusal-sibling'] as const;
+const refusalResponsesRow={id:'codex/gpt-6.1-sol',owned_by:'codex',api_format:'responses',pricing:chatRow.pricing};
+type RefusalFixture={
+  registry:ModelRegistry;binding:BoundSession;target:Model;root:string;baseUrl:string;sessionId:string;
+  checkCredentials:(dispatchSessionId:string)=>Promise<void>;
+  checkPost:(path:string)=>void;
+};
+async function withRefusalFixture(row:{id:string},scoped:boolean,run:(fixture:RefusalFixture)=>Promise<void>){
+  const keys=refusalKeys.slice(0,scoped?1:2),bearers=keys.map(key=>`Bearer ${key}`);
+  const posts:{path:string;authorization:string|null}[]=[];
+  let discoveryGets=0;
+  const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(request){
+    const path=new URL(request.url).pathname,authorization=request.headers.get('authorization');
+    if(request.method==='GET'&&path==='/tenant/v1/models'){
+      discoveryGets++;
+      return bearers.some(bearer=>bearer===authorization)?Response.json({data:[row]}):new Response(null,{status:401});
+    }
+    if(request.method==='POST'){
+      posts.push({path,authorization});
+      return Response.json(policyRefusalEnvelope,{status:403});
+    }
+    return new Response(null,{status:404});
+  }});
+  const baseUrl=`http://127.0.0.1:${server.port}/tenant/v1`;
+  try{
+    await withNativeRegistry(async(registry,bind,root)=>{
+      const {credentials,keys:keyLookup,limits}=registry.authStorage;
+      keyLookup.setResolver(async value=>value);
+      await credentials.set('omniroute',keys.map(key=>({type:'api_key',source:'login',key})));
+      const credentialIds=()=>credentials.list('omniroute').map(({id})=>id).sort((a,b)=>a-b);
+      const activeIds=credentialIds(),disabled:number[]=[];
+      expect(activeIds).toHaveLength(keys.length);
+      const unsubscribe=credentials.onDisabled(event=>{disabled.push(event.credentialId);});
+      try{
+        const sessionId='request-scoped-refusal';
+        const binding=await bind(scoped?undefined:sessionId,{
+          OMNIROUTE_BASE_URL:baseUrl,
+          ...(scoped?{OMNIROUTE_INSPECT_REQUESTS:'false',OMNIROUTE_REPORTED_COST:'false'}:{}),
+        },fetch,'main',undefined,{storedAuth:true});
+        if(scoped){
+          await registry.refreshRuntimeProviders('offline');
+          expect(discoveryGets).toBe(0);
+          expect(getProviderHooks('omniroute')?.stream).toBeUndefined();
+        }
+        const target=registry.find('omniroute',row.id);
+        expect(target?.baseUrl).toBe(baseUrl);
+        await run({registry,binding,target:target!,root,baseUrl,sessionId,
+          async checkCredentials(dispatchSessionId){
+            expect(credentialIds()).toEqual(activeIds);
+            expect(await credentials.listDisabled('omniroute')).toEqual([]);
+            expect(disabled).toEqual([]);
+            const blocks=limits.credentialBlocks('omniroute',dispatchSessionId,row.id);
+            expect(blocks.map(({credentialId})=>credentialId).sort((a,b)=>a-b)).toEqual(activeIds);
+            for(const block of blocks)expect(block.blockedUntilMs).toBeUndefined();
+          },
+          checkPost(path){
+            expect(posts.map(post=>post.path)).toEqual([`/tenant/v1/${path}`]);
+            expect(bearers).toContain(posts[0]?.authorization??'');
+          },
+        });
+      }finally{unsubscribe();}
+    },scoped?(previous,sourceId)=>seedLegacyChat(previous,sourceId,baseUrl):undefined,'live',async root=>{
+      await pinGateway(root,baseUrl);
+      return (pi,env,fetchImpl,adapter)=>installOmniRoute(pi,env,fetchImpl,adapter,
+        {agentDir:root,profilesDir:join(root,'profiles'),name:'test',broker:false});
+    });
+  }finally{server.stop(true);}
+}
+
+function expectPolicyRefusal(message:AssistantMessage|undefined){
+  expect(message).toMatchObject({stopReason:'error',errorStatus:422,
+    errorMessage:'422 OmniRoute declined this request under its safety policy.'});
+  expect(JSON.stringify(message)).not.toMatch(/private-refusal-fixture|private-upstream-fixture/);
+}
+
+for(const [api,row,path] of [
+  ['openai-completions',chatRow,'chat/completions'],
+  ['openai-responses',refusalResponsesRow,'responses'],
+  ['anthropic-messages',messagesRow,'messages'],
+  ['omniroute-chat',legacyRow,'chat/completions'],
+] as const){
+  const scoped=api==='omniroute-chat';
+  test(`request-scoped OmniRoute refusal leaves stored credentials usable on ${api}`,async()=>{
+    await withRefusalFixture(row,scoped,async({registry,binding,target,sessionId,checkCredentials,checkPost})=>{
+      expect(target.api).toBe(api);
+      if(!scoped)expect(binding.nativeHook).toBeDefined();
+      const events=streamSimple(target,context,{apiKey:registry.resolver(target,sessionId),sessionId,signal:AbortSignal.timeout(2500)});
+      const terminal=[];
+      for await(const event of events)if(event.type==='error'||event.type==='done')terminal.push(event);
+      expect(terminal).toEqual([expect.objectContaining({type:'error',reason:'error'})]);
+      expectPolicyRefusal(await events.result());
+      checkPost(path);
+      await checkCredentials(sessionId);
+      if(api==='openai-completions'){
+        const latest=await binding.command('requests latest');
+        expect(JSON.parse(latest)).toMatchObject({outcome:'error',status:403,failedAttempts:1,observedResponses:0});
+        expect(latest).not.toMatch(/private-refusal-fixture|private-upstream-fixture/);
+      }
+    });
+  },10000);
+}
+
+test('request-scoped OmniRoute refusal ends a real foreground turn without replay or credential cooldown',async()=>{
+  await withRefusalFixture(chatRow,false,async({registry,target,root,baseUrl,checkCredentials,checkPost})=>{
+    expect(target.api).toBe('openai-completions');
+    const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,
+      'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off',
+      'retry.enabled':true,'retry.modelFallback':false,'retry.fallbackChains':{}});
+    const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:root,agentDir:root,model:target,modelRegistry:registry,
+      settings,sessionManager:SessionManager.inMemory(root),bindProcessState:false,
+      restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,enableIrc:false,skipPythonPreflight:true,
+      skills:[],promptTemplates:[],noContextFiles:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+5000,
+      assertDispatchModel(dispatched){expect(dispatched).toMatchObject({provider:'omniroute',id:chatRow.id,baseUrl});},
+    });
+    try{
+      await session.prompt('Please answer.');
+      await session.waitForIdle();
+      expectPolicyRefusal(session.getLastAssistantMessage());
+      checkPost('chat/completions');
+      await checkCredentials(session.sessionId);
+    }finally{
+      try{await startBackgroundModelDiscovery?.();}
+      finally{await session.dispose();}
+    }
+  });
+},10000);
 
 test('one-shot CLI protects offline and newly discovered chat when late registrations stay queued',async()=>{
   await withNativeRegistry(async(registry,bind)=>{

@@ -1,6 +1,7 @@
 import {signal,type JSXNode} from '@oh-my-pi/pi-tui';
 import {cacheLifetime} from './context-metrics.ts';
 import {button,node,tabs,text} from './dashboard-ui.ts';
+import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import {summarizeRequests,type RequestInspection} from './history.ts';
 import {measurement,reportedTier,tierLabel,usd} from './request-tools.ts';
 import {routeLabel,type RequestRecord} from './telemetry.ts';
@@ -15,8 +16,12 @@ const cacheLabels={hit:'Hit · token counters may be replayed',miss:'Miss · eli
 const duration=(ms:number)=>`${measurement(ms)} ms`;
 const time=(when:string)=>when.length===24?when.slice(11,19):'—';
 const failed=(row:RequestRecord)=>row.outcome==='error'||row.outcome==='aborted'||(row.status??0)>=400;
-const outcome=(row:RequestRecord)=>`${row.outcome==='stop'?'Done':row.outcome==='toolUse'?'Tool use':row.outcome==='length'?'Length limit':
-  row.outcome==='aborted'?'Aborted':row.outcome==='error'?'Error':'Unknown'}${row.status===undefined?'':` · HTTP ${row.status}`}`;
+const streamFailureLabel='Error · in-stream';
+function outcome(row:RequestRecord):string {
+  if(row.inStreamFailure)return `${streamFailureLabel}${row.status===undefined?'':` (HTTP ${row.status})`}${row.streamErrorCode?` · ${row.streamErrorCode}`:''}`;
+  return `${row.outcome==='stop'?'Done':row.outcome==='toolUse'?'Tool use':row.outcome==='length'?'Length limit':
+    row.outcome==='aborted'?'Aborted':row.outcome==='error'?'Error':'Unknown'}${row.status===undefined?'':` · HTTP ${row.status}`}`;
+}
 
 function requestDetails(row:RequestRecord):Details {
   const items:Details=[];
@@ -32,6 +37,7 @@ function requestDetails(row:RequestRecord):Details {
   }else add('Actual model','Not reported');
   add('Upstream provider',routeLabel(row.upstreamProvider)??'Not reported');
   add('Outcome',outcome(row));
+  if(row.gatewayErrorCode==='model_not_supported')add('Failure',MODEL_UNAVAILABLE_MESSAGE);
   add('Completed (UTC)',time(row.finishedAt));
   add('Elapsed',duration(row.elapsedMs));
   add('TTFT',row.ttftMs===undefined?'Not observed':duration(row.ttftMs));
@@ -130,10 +136,15 @@ function cacheDetails(row:RequestRecord):Details {
   const {cacheRead,cacheWrite}=row.tokens??{};
   if(cacheRead!==undefined)items.push(['Provider prompt cache · read',`${measurement(cacheRead)} tokens${row.cacheHit?' · may be replayed':''}`]);
   if(cacheWrite!==undefined)items.push(['Provider prompt cache · write',`${measurement(cacheWrite)} tokens${row.cacheHit?' · may be replayed':''}`]);
-  if(row.compression){
-    const {mode,source,beforeTokens,afterTokens}=row.compression;
-    items.push(['Compression',`${mode} · ${source}`]);
-    if(beforeTokens!==undefined&&afterTokens!==undefined)items.push(['Compression token change',`${measurement(beforeTokens)} → ${measurement(afterTokens)} (${measurement(afterTokens-beforeTokens)})`]);
+  const {requestedCompression,compression}=row;
+  if(requestedCompression!==undefined||compression){
+    const requested=requestedCompression==='inherit'?'inherit · no override':requestedCompression==='other'?'Unrecognized header':requestedCompression??'Not observed';
+    items.push(['Compression requested',requested],
+      ['Compression applied (gateway report)',compression?`${compression.mode} · ${compression.source}`:'Not reported']);
+    if(compression){
+      const {beforeTokens,afterTokens}=compression;
+      if(beforeTokens!==undefined&&afterTokens!==undefined)items.push(['Compression token change',`${measurement(beforeTokens)} → ${measurement(afterTokens)} (${measurement(afterTokens-beforeTokens)})`]);
+    }
   }
   return items;
 }
@@ -200,9 +211,10 @@ function records(rows:readonly RequestRecord[],start:number,limit:number,index:n
     children:rows.slice(start,start+limit).map((row,i)=>{
       const model=routeLabel(row.requestedModel)??'Unavailable model';
       const route=routeLabel(row.upstreamProvider)??routeLabel(row.servedModel)??routeLabel(row.responseModel);
-      const status=outcome(row);
+      const status=narrow?(row.inStreamFailure?streamFailureLabel:outcome(row).split(' · ')[0]):
+        `${time(row.finishedAt)}  ·  ${outcome(row)}  ·  ${duration(row.elapsedMs)}`;
       return node('item',{key:`row-${start+i}`,label:[{t:model,s:start+i===index?'strong':''},
-        ...(!narrow&&route?[{t:`  →  ${route}`,s:'muted'}]:[])],value:[{t:narrow?status.split(' · ')[0]:`${time(row.finishedAt)}  ·  ${status}  ·  ${duration(row.elapsedMs)}`,s:failed(row)?'warning':'muted'}]});
+        ...(!narrow&&route?[{t:`  →  ${route}`,s:'muted'}]:[])],value:[{t:status,s:failed(row)?'warning':'muted'}]});
     })});
 }
 

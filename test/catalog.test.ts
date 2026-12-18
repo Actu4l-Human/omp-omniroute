@@ -129,8 +129,23 @@ test('advanced image uploads are independent of native image generation and the 
 });
 test('configuration rejects invalid tool opt-ins before activation', () => {
   for (const name of ['OMNIROUTE_JUDGMENTS','OMNIROUTE_WEB_SEARCH','OMNIROUTE_VIDEO','OMNIROUTE_IMAGE_EDIT','OMNIROUTE_MEDIA',
-    'OMNIROUTE_ONLINE_TOOLS','OMNIROUTE_JOBS','OMNIROUTE_BATCHES','OMNIROUTE_LEASES','OMNIROUTE_COMPRESSION']) {
+    'OMNIROUTE_ONLINE_TOOLS','OMNIROUTE_JOBS','OMNIROUTE_BATCHES','OMNIROUTE_LEASES']) {
     assert.throws(() => readConfig({ OMNIROUTE_BASE_URL: 'http://localhost:20128', [name]: 'yes' }), new RegExp(name));
+  }
+});
+
+test('compression configuration omits inheritance and emits only canonical directives',()=>{
+  for(const value of [undefined,'',' \t ',' Inherit ']){
+    const settings=value===undefined?env:{...env,OMNIROUTE_COMPRESSION:value};
+    assert.equal(Object.hasOwn(readConfig(settings),'compression'),false,value);
+  }
+  for(const [value,want] of [[' SAFE ','safe'],[' EnGiNe: RTK ','engine:rtk'],['allow-lossy','allow-lossy']]){
+    assert.equal(readConfig({...env,OMNIROUTE_COMPRESSION:value}).compression,want,value);
+  }
+  for(const value of ['yes','engine:','engine:unknown','profile:night','engine:rtk,off','engine:r\r\ntk','engine:rtk\u200b']){
+    assert.throws(()=>readConfig({...env,OMNIROUTE_COMPRESSION:value}),{
+      message:'OMNIROUTE_COMPRESSION must be inherit, default, off, safe, allow-lossy or engine:<id> with a recognized engine ID',
+    },value);
   }
 });
 

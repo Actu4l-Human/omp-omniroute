@@ -173,13 +173,117 @@ test('RPC, absent dialog methods and explicit json keep offline text reporting',
   assert.deepEqual(h.snapshot(),before);
 });
 
-test('reviewed compression change refreshes the transport',async()=>{
+for(const directive of ['off','safe'])
+  test(`reviewed compression ${directive} refreshes without a lossy opt-in warning`,async()=>{
+    const h=await fixture(),before=h.snapshot();
+    pick(h,/^Compression\b/i,new RegExp(`^${directive}$`,'i'));
+    h.ui.confirm=async(_title,description)=>{
+      assert.doesNotMatch(description,/Tool results and conversation history may be altered\./);
+      return true;
+    };
+    await h.run();
+    assert.equal((await h.report()).compression,directive);
+    assert.deepEqual(h.snapshot(),{...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'omniroute-chat'});
+  });
+
+for(const directive of ['allow-lossy','engine:lite'])
+  test(`direct ${directive} requires review and refreshes once only when newly approved`,async()=>{
+    const h=await fixture(),before=h.snapshot(),args=`compression ${directive}`;
+    let approved=false,reviews=0;
+    h.ui.select=async()=>assert.fail('direct compression review must not open a chooser');
+    h.ui.confirm=async(title,description,options)=>{
+      reviews++;
+      assert.equal(title,'Apply this request control change?');
+      assert.equal(options?.initialIndex,1);
+      assert.ok(options?.signal && !options.signal.aborted);
+      assert.match(description,/Tool results and conversation history may be altered\./);
+      assert.match(description,directive==='allow-lossy'?/allow lossy/i:/engine:lite/);
+      assert.deepEqual(h.snapshot(),before);
+      assert.equal((await h.report()).compression,'inherit');
+      return approved;
+    };
+    await h.run(args);
+    assert.equal(reviews,1);
+    assert.equal((await h.report()).compression,'inherit');
+    assert.deepEqual(h.snapshot(),before);
+
+    approved=true;
+    await h.run(args);
+    assert.equal(reviews,2);
+    assert.equal(JSON.parse(h.notices.at(-1)!).compression,directive);
+    const refreshed={...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'omniroute-chat'};
+    assert.deepEqual(h.snapshot(),refreshed);
+    await h.run(args);
+    assert.equal(reviews,2);
+    assert.equal(JSON.parse(h.notices.at(-1)!).compression,directive);
+    assert.deepEqual(h.snapshot(),refreshed);
+  });
+
+for(const outcome of ['approved','declined','source retired'])
+  test(`engine picker with ${outcome} review only changes the active directive on approval`,async()=>{
+    const h=await fixture({OMNIROUTE_COMPRESSION:'engine:lite'}),before=h.snapshot();
+    let selections=0,reviews=0;
+    h.ui.select=async(title,items,options)=>{
+      assert.ok(options?.signal && !options.signal.aborted);
+      assert.deepEqual(h.snapshot(),before);
+      const labels=items.map(label);
+      switch(++selections){
+        case 1:
+          assert.ok(labels.includes('Compression · engine:lite'));
+          return 'Compression · engine:lite';
+        case 2:
+          assert.deepEqual(labels,['Cancel','Inherit','Default','Off','Safe','Allow lossy','Choose engine…']);
+          return 'Choose engine…';
+        case 3:
+          assert.equal(title,'Compression · choose an engine');
+          assert.equal(labels[0],'Cancel');
+          assert.ok(labels.includes('rtk') && !labels.includes('engine:rtk'));
+          return 'rtk';
+        default:return assert.fail('unexpected compression picker');
+      }
+    };
+    h.ui.confirm=async(_title,description,options)=>{
+      reviews++;
+      assert.equal(options?.initialIndex,1);
+      assert.match(description,/engine:lite → engine:rtk/);
+      assert.match(description,/Tool results and conversation history may be altered\./);
+      assert.deepEqual(h.snapshot(),before);
+      assert.equal((await h.report()).compression,'engine:lite');
+      if(outcome==='source retired')h.stale('source');
+      return outcome!=='declined';
+    };
+    await h.run();
+    assert.equal(selections,3);
+    assert.equal(reviews,1);
+    assert.equal((await h.report()).compression,outcome==='approved'?'engine:rtk':'engine:lite');
+    assert.deepEqual(h.snapshot(),outcome==='approved'?{
+      ...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'omniroute-chat',
+    }:before);
+  });
+
+for(const kind of ['RPC with confirmation','TUI without confirmation'])
+  test(`an explicit lossy preference cannot be changed in ${kind}`,async()=>{
+    const h=await fixture({OMNIROUTE_COMPRESSION:'engine:lite'}),before=h.snapshot();
+    h.ui.select=async()=>assert.fail('must not open chooser');
+    h.ui.confirm=async()=>assert.fail('must not open review');
+    if(kind.startsWith('RPC'))h.ctx.mode='rpc';
+    else Reflect.deleteProperty(h.ui,'confirm');
+    await h.run('compression engine:lite');
+    assert.equal(JSON.parse(h.notices.at(-1)!).compression,'engine:lite');
+    await h.run('compression engine:rtk');
+    assert.match(h.notices.at(-1)!,/requires confirmation in the main terminal/);
+    assert.equal((await h.report()).compression,'engine:lite');
+    assert.deepEqual(h.snapshot(),before);
+  });
+
+test('compression completion offers bounded directives, not gateway profiles or placeholders',async()=>{
   const h=await fixture(),before=h.snapshot();
-  pick(h,/^Compression\b/i,/^Off$/);
-  h.ui.confirm=async()=>true;
-  await h.run();
-  assert.equal((await h.report()).compression,'off');
-  assert.deepEqual(h.snapshot(),{...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'omniroute-chat'});
+  assert.deepEqual(h.complete('compression engine:rt')?.map(item=>item.value),['setup controls compression engine:rtk']);
+  assert.deepEqual(h.complete('compression ')?.map(item=>item.value),[
+    'inherit','default','off','safe','allow-lossy','engine:session-dedup','engine:ccr','engine:lite','engine:rtk','engine:codex-responses',
+    'engine:headroom','engine:relevance','engine:caveman','engine:aggressive','engine:llmlingua','engine:lean-ctx','engine:ultra','engine:omniglyph',
+  ].map(value=>`setup controls compression ${value}`));
+  assert.deepEqual(h.snapshot(),before);
 });
 
 for(const kind of ['busy','unauthenticated','subagent'])

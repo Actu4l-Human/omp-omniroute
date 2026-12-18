@@ -1,4 +1,3 @@
-import {stripVTControlCharacters} from 'node:util';
 import type {AssistantMessage} from '@oh-my-pi/pi-ai';
 import type {ExtensionAgentIncomingMessage,ExtensionAgentRunContext} from '@oh-my-pi/pi-coding-agent';
 import {canWatch,monitorRemote,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
@@ -6,6 +5,8 @@ import type {Catalog} from './catalog.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import {stripTerminalText} from './redaction.ts';
+import type {ResultCardDetails} from './result-cards.ts';
 
 const actions=['start','agent','reattach','watch','status','cancel','steer','result','recover'] as const;
 type LifecycleAction=Exclude<typeof actions[number],'start'|'agent'|'reattach'>;
@@ -65,6 +66,13 @@ function parseSnapshot(op:Operation,value:unknown,expectedId?:string,cancelReply
   const steerable=live && status==='in_progress' && !!turnId;
   const transport:Transport=appId?'codex-app-server':'openai-responses';
   return {id,status,transport,live,steerable,turnId,response};
+}
+
+function jobCard(record:Pick<Receipt,'tag'|'status'>,id:string,modelId?:string):ResultCardDetails|undefined{
+  const {status}=record;
+  if(status==='queued' || status==='in_progress')return;
+  const receiptId=record.tag.slice(0,16);
+  return {kind:'job',status,...(!receiptId.includes(id)?{receiptId}:{}),...(modelId?{modelId}:{})};
 }
 
 function receipts(value:unknown) {
@@ -273,6 +281,10 @@ async function start(op:Operation,model?:string,agent?:HubOptions,ready?:()=>boo
     return;
   }
   if(op.config.backgroundJobs)op.notify(`Track without resubmitting: /omniroute jobs watch ${op.safe(id,128)}.`);
+  if(job.persisted && op.resultCard){
+    const card=jobCard(record,id,model);
+    if(card)await op.resultCard(card,[id]);
+  }
   await reportJobs(op,[record],['Gateway acknowledged the job. This does not guarantee completion or result retention.']);
 }
 
@@ -287,11 +299,7 @@ function assistantText(response:Record<string,unknown>,completedOnly=false) {
       if(content?.type==='output_text' && typeof content.text==='string')parts.push(content.text);
     }
   }
-  return cleanAssistantText(parts.join('\n'));
-}
-
-function cleanAssistantText(text:string){
-  return stripVTControlCharacters(text).replace(/\r\n/g,'\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,'');
+  return stripTerminalText(parts.join('\n'));
 }
 
 async function snapshot(op:Operation,id:string,record:Receipt){
@@ -305,9 +313,11 @@ function readStatus(id:string,record:Receipt){
   return async(op:Operation):Promise<MonitorStatus>=>{
     const {status,response}=await snapshot(op,id,record);
     const waiting=status==='queued'||status==='in_progress';
-    await remember(op,{...record,status},{owned:true,charge:waiting?undefined:readReportedCost(response)});
+    const saved=await remember(op,{...record,status},{owned:true,charge:waiting?undefined:readReportedCost(response)});
     if(waiting)return {status,phase:'waiting'};
-    return status==='completed'?{status,phase:'completed',detail:'Use /omniroute jobs result with the original response ID.'}:{status,phase:'failed'};
+    const resultCard=saved && op.resultCard?jobCard(saved.saved,id):undefined;
+    return status==='completed'?{status,phase:'completed',detail:'Use /omniroute jobs result with the original response ID.',resultCard}
+      :{status,phase:'failed',resultCard};
   };
 }
 
@@ -344,7 +354,7 @@ function sharedText(op:Operation,response:Record<string,unknown>,id:string,input
     /\b(?:resp|thread|turn|msg|rs|fc|req)_[\w-]{3,}\b/i.test(text) ||
     [id,metadata?.thread_id,metadata?.turn_id].some(value=>typeof value==='string' && value.length>=3 && text.includes(value)) ||
     inputs.some(input=>{
-      const clean=cleanAssistantText(input).replace(/[\p{Cf}\p{Cs}]/gu,'').trim().replace(/\s+/gu,' ');
+      const clean=stripTerminalText(input).replace(/[\p{Cf}\p{Cs}]/gu,'').trim().replace(/\s+/gu,' ');
       return clean!=='' && folded.includes(clean);
     }))return;
   const clipped=Buffer.byteLength(text)>maxPreview;
@@ -375,9 +385,10 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
   const {ctx,signal:owner}=op,resume=op.resume!,resumeTurn=options.followUp?op.resumeTurn:undefined;
   const label=`Persistent ${assignment.record.tag.slice(0,12)}`;
   let job=assignment,run:ExtensionAgentRunContext|undefined,busy=false,steering=false,uncertain=false,observed=false;
-  const monitor=async(turn:ExtensionAgentRunContext)=>{
+  const cardsEnabled=!!op.resultCard;
+  const monitor=async(turn:ExtensionAgentRunContext,commandOwned:boolean)=>{
     const signal=AbortSignal.any([turn.signal,owner]);
-    const target=job;
+    const target=job,canDeliverCard=commandOwned && cardsEnabled;
     let completion:{text?:string;usage?:AssistantMessage['usage']}|undefined;
     run=turn;
     observed=false;
@@ -394,10 +405,17 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
         if(!saved || !hubScope(fresh,target.record))throw new GatewayError('Job scope changed','cancelled');
         target.record=saved.saved;
         if(waiting)return {status,phase:'waiting'};
-        if(status!=='completed')return {status,phase:'failed'};
+        const resultCard=canDeliverCard && fresh.resultCard?jobCard(target.record,target.id,model):undefined;
+        if(status!=='completed')return {status,phase:'failed',resultCard};
         completion={text,usage};
-        return {status,phase:'completed'};
-      },status=>turn.setActivity(status));
+        return {status,phase:'completed',resultCard};
+      },status=>turn.setActivity(status),canDeliverCard?async({resultCard},elapsedMs,bounded)=>{
+        if(!resultCard)return false;
+        return await resume(bounded,async fresh=>{
+          if(!fresh.resultCard || !await ownsHubJob(fresh,target.record))return false;
+          return fresh.resultCard({...resultCard,elapsedMs},[target.id]);
+        })??false;
+      }:undefined);
       const {text,usage}=completion??{};
       // Progress is asynchronous. Reacquire ownership before publishing to the Hub and main agent.
       const delivery=await resume(signal,async fresh=>{
@@ -489,10 +507,10 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
           }
           uncertain=false;
           job={id:next.id,record:next.record,inputs:options.share?[text]:undefined};
-          return await monitor(turn);
+          return await monitor(turn,false);
         }finally{busy=false;}
       }:undefined,
-    },monitor);
+    },turn=>monitor(turn,true));
     if(!hubScope(op,assignment.record)){void launched.close().catch(()=>{});return;}
     op.notify(`Remote agent agent://${op.safe(launched.id)} · proc://${op.safe(launched.jobId)}. Local stop will not cancel the remote job.`);
   }catch{
@@ -529,7 +547,7 @@ async function reattach(op:Operation,id:string,options:HubOptions,ready?:()=>boo
   await launchAgent(op,{id,record},model,options);
 }
 
-async function result(op:Operation,record:Receipt,response:Record<string,unknown>,file?:string) {
+async function result(op:Operation,record:Receipt,id:string,response:Record<string,unknown>,file?:string,startedAt?:number,ready?:()=>boolean) {
   if(record.status!=='completed' && record.status!=='incomplete'){
     await reportJobs(op,[record],['Result text is only shown for completed or incomplete jobs.']);
     return;
@@ -543,9 +561,13 @@ async function result(op:Operation,record:Receipt,response:Record<string,unknown
     op.notify('Job output appears to contain a gateway credential; it was not displayed or saved.','warning');
     return;
   }
+  const card=op.resultCard?jobCard(record,id):undefined;
   if(file){
     await op.save(file,text);
-    if(op.current())op.notify(`Saved job text to ${op.safe(file)}.`);
+    if(!op.current() || op.signal.aborted)return;
+    const delivered=card && await op.resultCard?.({...card,path:`./${file}`,bytes:Buffer.byteLength(text),
+      ...(startedAt!==undefined?{elapsedMs:Math.round(performance.now()-startedAt)}:{})},[id]);
+    if(!delivered && op.current() && !op.signal.aborted)op.notify(`Saved job text to ${op.safe(file)}.`);
     return;
   }
   const row=reportRow(record);
@@ -560,6 +582,10 @@ async function result(op:Operation,record:Receipt,response:Record<string,unknown
     offset=end;
   }
   if(text.length>maxPreview)notes.push('Preview clipped. Use result <id> file.txt to save the full text.');
+  if(card){
+    await op.resultCard?.(card,[id]);
+    if(!op.current() || op.signal.aborted || ready?.()===false)return;
+  }
   await op.report({title:'omniroute job result',headers:['Receipt','Transport','Status','Receipt time (UTC)'],rows:[row],notes});
 }
 
@@ -589,6 +615,7 @@ async function runLifecycle(op:Operation,action:LifecycleAction,id:string,file?:
     if(!op.current() || ready?.()===false)return;
   }
   const path=`responses/${id}`;
+  const startedAt=file && op.resultCard?performance.now():undefined;
   const reply=await requestJob(op,path,undefined,action==='cancel' || action==='steer'?'status':action,ready);
   if(!op.current() || ready?.()===false || !reply)return;
   const job=parseSnapshot(op,reply.value,id);
@@ -633,8 +660,17 @@ async function runLifecycle(op:Operation,action:LifecycleAction,id:string,file?:
   if(action==='recover'){
     notes.push('Recovered via a read-only lookup. Keep the original response ID; the receipt stores only an opaque digest.');
   }
-  if(action==='result')await result(op,record,job.response,file);
-  else await reportJobs(op,[record],notes);
+  if(action==='result')await result(op,record,id,job.response,file,startedAt,ready);
+  else{
+    if(op.resultCard){
+      const card=jobCard(record,id);
+      if(card){
+        await op.resultCard(card,[id]);
+        if(ready?.()===false)return;
+      }
+    }
+    await reportJobs(op,[record],notes);
+  }
 }
 
 async function chooseJobAction(op:Operation){

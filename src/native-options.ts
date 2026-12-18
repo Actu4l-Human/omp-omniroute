@@ -1,5 +1,6 @@
 const policies=['manual','balanced','economy','performance','quota-aware','context-aware','subscription-first','strict'] as const;
 export interface NativeOptions {
+  resultCards:'off'|'on';
   nativeTools:'off'|'read'|'approved';
   backgroundJobs:boolean;
   monitorMode:'native'|'silent'|'ask';
@@ -25,7 +26,7 @@ export interface NativeOptions {
 }
 
 export const nativeLaunchControls=[
-  'OMNIROUTE_AGENT_TOOLS','OMNIROUTE_BACKGROUND_JOBS','OMNIROUTE_REMOTE_AGENTS',
+  'OMNIROUTE_RESULT_CARDS','OMNIROUTE_AGENT_TOOLS','OMNIROUTE_BACKGROUND_JOBS','OMNIROUTE_REMOTE_AGENTS',
   'OMNIROUTE_ROUTING_POLICY','OMNIROUTE_ROUTING_MODELS','OMNIROUTE_SUBSCRIPTION_MODELS',
   'OMNIROUTE_WIDGET_MODE','OMNIROUTE_USAGE_SCOPE','OMNIROUTE_USAGE_IDENTITY','OMNIROUTE_USAGE_SHARES',
   'OMNIROUTE_MULTIMODAL','OMNIROUTE_SESSION_BUDGET_USD','OMNIROUTE_DAILY_BUDGET_USD','OMNIROUTE_BUDGET_GUARD',
@@ -73,6 +74,7 @@ export function readNativeOptions(env:Record<string,string|undefined>):NativeOpt
   }
   const subscriptions=env.OMNIROUTE_SUBSCRIPTION_MODELS;
   return {
+    resultCards:choice('OMNIROUTE_RESULT_CARDS',['off','on']),
     nativeTools:choice('OMNIROUTE_AGENT_TOOLS',['off','read','approved']),backgroundJobs:enabled('OMNIROUTE_BACKGROUND_JOBS'),
     remoteAgents:enabled('OMNIROUTE_REMOTE_AGENTS'),routingPolicy:choice('OMNIROUTE_ROUTING_POLICY',policies),
     routingModels:routingModels(env.OMNIROUTE_ROUTING_MODELS),

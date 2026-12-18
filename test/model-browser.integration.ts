@@ -34,7 +34,7 @@ interface Harness {
   switched:Model[]; healthIds:string[]; changes:string[];
 }
 interface Options {
-  store?:LocalStore; extra?:typeof rows; health?:(id:string,signal?:AbortSignal)=>Promise<unknown>;
+  store?:LocalStore; extra?:Record<string,unknown>[]; health?:(id:string,signal?:AbortSignal)=>Promise<unknown>;
   inspection?:ModelTierInspection;
 }
 async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],health,inspection}:Options={}) {
@@ -156,6 +156,61 @@ test('keyboard filters and details distinguish structured output declarations fr
     term.press('enter');expect(screen()).toMatch(/Structured.*unknown/i);
     expect(switched).toEqual([]);expect(healthIds).toEqual([]);
   });
+});
+
+test('Gemini details add a conditional schema caution without changing the structured-output fact or making requests',async()=>{
+  const id='gemini/gemini-2.5-flash';
+  await display(async({term,screen,resize,switched,healthIds,changes})=>{
+    resize(124,32);
+    query(term,id);term.press('enter');
+    const details=screen();
+    expect(details).toContain(`omniroute/${id}`);
+    expect(details).toContain('Structured output: Reported yes · route unverified');
+    expect(details).toContain('Structured output caution: structured output may be omitted when tools are present');
+    term.press('escape');query(term,atlas);term.press('enter');
+    expect(screen()).toContain('Structured output: Reported yes · route unverified');
+    expect(screen()).not.toContain('Structured output caution');
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
+  },{extra:[{id,owned_by:'gemini',root:'gemini-2.5-flash',parent:null,api_format:'chat',supported_endpoints:['chat'],
+    capabilities:{tool_calling:true,structured_output:true}}]});
+});
+
+test('advertised Chat video input is a read-only fact in details and comparison',async()=>{
+  const advertised='lab/advertises-video',plain='lab/ordinary-chat';
+  const label='advertises video input (Chat video_url); not sendable from OMP';
+  const common={name:'Example chat',api_format:'chat',input_modalities:['text','image']};
+  await display(async({term,screen,resize,switched,healthIds,changes})=>{
+    resize(180,32);
+    const facts=()=>{
+      let page=screen(),all=page;
+      let position=page.match(/Facts (\d+)\/(\d+)/);
+      while(position && Number(position[1])<Number(position[2])){
+        term.press('pageDown');
+        page=screen();all+='\n'+page;
+        const next=page.match(/Facts (\d+)\/(\d+)/);
+        expect(next?.[1]).not.toBe(position[1]);
+        position=next;
+      }
+      return all;
+    };
+    query(term,advertised);term.press('enter');
+    const advertisedDetails=facts();
+    expect(advertisedDetails).toContain(`omniroute/${advertised}`);
+    expect(advertisedDetails).toContain(`Video input evidence: ${label}`);
+    expect(advertisedDetails).not.toContain('Native video_read');
+    term.press('escape');term.press('c');
+    query(term,plain);term.press('enter');
+    const plainDetails=facts();
+    expect(plainDetails).toContain(`omniroute/${plain}`);
+    expect(plainDetails).not.toContain('Video input evidence');
+    term.press('escape');term.press('c');term.press('v');
+    const comparison=facts();
+    expect(comparison).toContain('Comparison · pinned models');
+    expect(comparison).toContain(`omniroute/${advertised}`);
+    expect(comparison).toContain(`omniroute/${plain}`);
+    expect(comparison.split(label)).toHaveLength(2);
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
+  },{extra:[{...common,id:advertised,input_modalities:['text','image','video']},{...common,id:plain}]});
 });
 
 test('comparison requires two explicit pins and keeps both exact selectors visible',async()=>{

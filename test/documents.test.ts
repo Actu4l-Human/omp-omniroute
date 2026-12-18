@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {test} from 'node:test';
 import {crc32,deflateSync} from 'node:zlib';
 import {documentActions,documentCommands} from '../src/documents.ts';
 import {asRecord,requestOperation,type OperationOptions} from '../src/gateway.ts';
+import {reserveOperationOutput,saveOperationFile} from '../src/operation-files.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
+import type {ResultCardDetails} from '../src/result-cards.ts';
 
 const ocr=documentCommands.find(({name})=>name==='media ocr')!.run;
 const upscale=documentCommands.find(({name})=>name==='media upscale')!.run;
@@ -87,7 +92,7 @@ function fixture(request:(path:string,options?:OperationOptions)=>Promise<unknow
   const notifications:string[]=[];
   const config={baseUrl:'https://gateway.example/mounted/proxy/v1',include:[],exclude:[],timeoutMs:5000,media:true};
   const op={
-    config,catalog:{metadata:new Map()},signal:new AbortController().signal,current:()=>true,
+    config,catalog:{metadata:new Map()},signal:new AbortController().signal,current:()=>true,ctx:{mode:'print',hasUI:false},
     hasSecret:(s:string)=>s.includes('private-fixture-credential'),
     safe:(v:unknown)=>typeof v==='string'?v:'',notify:(text:string)=>notifications.push(text),
     choose:async()=>undefined,input:async()=>undefined,
@@ -111,6 +116,35 @@ function fixture(request:(path:string,options?:OperationOptions)=>Promise<unknow
   return {op,events,saved,reports,notifications};
 }
 
+function withWorkingUI({op,events}:{op:Operation;events:string[]}){
+  Object.assign(op,{ctx:{mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>'document-session'},ui:{
+    setWorkingMessage:(value?:string)=>events.push(`working:${value??'clear'}`),
+    setStatus:(key:string,value?:string)=>events.push(`status:${key}:${value??'clear'}`),
+  }}});
+}
+
+function operationEvents(events:string[]){
+  return events.map(event=>event.startsWith('approve:')?'approve':event);
+}
+
+function captureCards(f:{op:Operation;saved:ReadonlyMap<string,string|Uint8Array>},delivered=true,onDelivery?:()=>void){
+  const cards:ResultCardDetails[]=[];
+  f.op.resultCard=async details=>{
+    assert.ok(f.saved.has(details.path?.slice(2)??''),'the artifact must be saved before card delivery');
+    onDelivery?.();
+    cards.push(details);
+    return delivered;
+  };
+  return cards;
+}
+
+function assertSavedCard(cards:ResultCardDetails[],expected:ResultCardDetails){
+  assert.equal(cards.length,1);
+  const {elapsedMs,...card}=cards[0];
+  assert.ok(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0);
+  assert.deepEqual(card,expected);
+}
+
 test('OCR sends the selected local PDF and zero-based page set under the mounted v1 path',async()=>{
   const paths:string[]=[];
   const fetcher:typeof fetch=async (url,init)=>{
@@ -125,6 +159,7 @@ test('OCR sends the selected local PDF and zero-based page set under the mounted
       {index:2,markdown:'Middle  \nline break',image_base64:'must not be saved'}],usage_info:{pages_processed:3}});
   };
   const f=fixture((path,options)=>requestOperation(f.op.config,'fixture-bearer',fetcher,path,options));
+  const cards=captureCards(f);
   await ocr(f.op,'mistral/mistral-ocr-2512 "scans/multi page.pdf" extracted.md --pages 0,2-3');
   assert.deepEqual(paths,['https://gateway.example/mounted/proxy/v1/ocr']);
   assert.equal(f.saved.get('extracted.md'),'# First\n\nMiddle  \nline break\n\nLast\n');
@@ -134,7 +169,9 @@ test('OCR sends the selected local PDF and zero-based page set under the mounted
   assert.match(disclosure,/3 selected pages/);
   assert.match(disclosure,/mistral\/mistral-ocr-2512/);
   assert.match(disclosure,/extracted\.md/);
-  assert.ok(f.notifications.every(n=>!n.includes('Middle')));
+  assertSavedCard(cards,{kind:'ocr',status:'completed',modelId:'mistral/mistral-ocr-2512',path:'./extracted.md',
+    bytes:Buffer.byteLength('# First\n\nMiddle  \nline break\n\nLast\n')});
+  assert.deepEqual(f.notifications,[]);
 });
 
 test('upscale uses GET capability metadata and submits one fully disclosed inline image',async()=>{
@@ -149,17 +186,22 @@ test('upscale uses GET capability metadata and submits one fully disclosed inlin
     return Response.json(inline);
   };
   const f=fixture((path,options)=>requestOperation(f.op.config,'fixture-bearer',fetcher,path,options));
+  withWorkingUI(f);
+  const cards=captureCards(f,true,()=>f.events.push('card'));
   await upscale(f.op,'stability-ai/creative scan.png enlarged.png --factor 4 --creativity 45 -- printed line art');
   assert.deepEqual(paths,['GET https://gateway.example/mounted/proxy/v1/images/upscale','POST https://gateway.example/mounted/proxy/v1/images/upscale']);
   assert.deepEqual(f.saved.get('enlarged.png'),png);
+  assertSavedCard(cards,{kind:'upscale',status:'completed',modelId:'stability-ai/creative',path:'./enlarged.png',bytes:png.length});
+  assert.deepEqual(f.notifications,[]);
   const disclosure=f.events.find(e=>e.startsWith('approve:'))!;
   assert.match(disclosure,/guidance prompt/);
   assert.match(disclosure,/4x/);
   assert.match(disclosure,/scan\.png/);
   assert.match(disclosure,/enlarged\.png/);
   assert.ok(!disclosure.includes('printed line art'));
-  assert.ok(f.events.indexOf('check:enlarged.png')<f.events.indexOf(disclosure));
-  assert.ok(f.events.indexOf(disclosure)<f.events.indexOf('POST:images/upscale'));
+  assert.deepEqual(operationEvents(f.events),['approve-list','GET:images/upscale','check:enlarged.png','read:scan.png','approve',
+    'working:OmniRoute: Image upscale …','status:omniroute-foreground:OmniRoute: Image upscale …','POST:images/upscale',
+    'save:enlarged.png','working:clear','status:omniroute-foreground:clear','card']);
 });
 
 test('no-argument upscale can select an inline-capable nested alias without guessing a model',async()=>{
@@ -213,8 +255,10 @@ test('cancelling either interactive upload never submits or creates an output',a
     const f=fixture(async (_path,options)=>{assert.notEqual(options?.method,'POST');return list;},{
       confirm:async title=>title==='List upscale models?',
     });
+    withWorkingUI(f);
     await command(f.op,args);
     assert.equal(f.saved.size,0);
+    assert.ok(!f.events.some(event=>/^(working|status):/.test(event)));
   }
   const f=fixture(async()=>list,{choose:async()=>undefined});
   await upscale(f.op,'');
@@ -308,6 +352,71 @@ test('upscale never saves or follows URL results, corrupted images or mismatched
   }
 });
 
+test('OCR clears foreground progress before the card attempt and fallback save notice',{timeout:1500},async()=>{
+  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const f=fixture(async()=>{
+    started.resolve();
+    await release.promise;
+    return {pages:[{index:0,markdown:'Private résumé'}]};
+  });
+  withWorkingUI(f);
+  const notify=f.op.notify;
+  f.op.notify=(...args)=>{f.events.push('notice');notify(...args);};
+  const cards=captureCards(f,false,()=>f.events.push('card'));
+  const pending=ocr(f.op,'ocr-space/2 scan.png result.txt');
+  const dispatched=['check:result.txt','read:scan.png','approve','working:OmniRoute: Document OCR …',
+    'status:omniroute-foreground:OmniRoute: Document OCR …','POST:ocr'];
+  try{
+    await Promise.race([started.promise,pending.then(()=>assert.fail('OCR completed without dispatch'))]);
+    assert.deepEqual(operationEvents(f.events),dispatched);
+  }finally{release.resolve();await pending;}
+  assert.deepEqual(operationEvents(f.events),[...dispatched,'save:result.txt','working:clear',
+    'status:omniroute-foreground:clear','card','notice']);
+  assertSavedCard(cards,{kind:'ocr',status:'completed',modelId:'ocr-space/2',path:'./result.txt',
+    bytes:Buffer.byteLength('Private résumé\n')});
+  assert.deepEqual(f.notifications,['Saved OCR text (1 returned page) to result.txt. Review as untrusted text.']);
+});
+
+test('background OCR delivers its saved result inside the worker without painting foreground progress',async()=>{
+  const f=fixture(async()=>({pages:[{index:0,markdown:'Recognized text'}]}));
+  withWorkingUI(f);
+  let work:(()=>Promise<void>)|undefined;
+  Object.assign(f.op,{background:true,perform:async(_label:string,run:()=>Promise<void>)=>{work=run;}});
+  captureCards(f,true,()=>f.events.push('card'));
+  await ocr(f.op,'ocr-space/2 scan.png result.txt');
+  assert.deepEqual(operationEvents(f.events),['check:result.txt','read:scan.png','approve']);
+  assert.ok(work);
+  await work();
+  assert.deepEqual(operationEvents(f.events),['check:result.txt','read:scan.png','approve','POST:ocr','save:result.txt','card']);
+  assert.deepEqual(f.notifications,[]);
+});
+
+test('declined OCR and an output claimed after approval do not emit result cards',async()=>{
+  const reply={pages:[{index:0,markdown:'Recognized text'}]};
+  const declined=fixture(async()=>assert.fail('declined OCR must not upload'),{confirm:async()=>false});
+  const declinedCards=captureCards(declined);
+  await ocr(declined.op,'ocr-space/2 scan.png result.txt');
+  assert.deepEqual(declinedCards,[]);
+  assert.equal(declined.saved.size,0);
+
+  const directory=await mkdtemp(join(tmpdir(),'omniroute-ocr-card-'));
+  try{
+    const raced=fixture(async()=>{
+      await writeFile(join(directory,'result.txt'),'Created by another writer',{flag:'wx'});
+      return reply;
+    });
+    const racedCards=captureCards(raced);
+    const reservation=await reserveOperationOutput(directory,'result.txt');
+    try{
+      raced.op.checkOutput=async()=>{await reservation.verify();};
+      raced.op.save=async(name,data)=>saveOperationFile(directory,name,data,raced.op.current,reservation);
+      await assert.rejects(ocr(raced.op,'ocr-space/2 scan.png result.txt'),/output already exists/);
+      assert.equal(await readFile(join(directory,'result.txt'),'utf8'),'Created by another writer');
+      assert.deepEqual(racedCards,[]);
+    }finally{reservation.release();}
+  }finally{await rm(directory,{recursive:true,force:true});}
+});
+
 test('malformed OCR page arrays are rejected rather than partially saved',async()=>{
   for(const response of [{url:'https://untrusted.example/result'},
     {pages:[{index:0,markdown:'first'},{index:0,markdown:'duplicate'}]},
@@ -315,8 +424,10 @@ test('malformed OCR page arrays are rejected rather than partially saved',async(
     {pages:[{index:0,markdown:'text\x1b[2J'}]},
   ]){
     const f=fixture(async()=>response);
+    const cards=captureCards(f);
     await ocr(f.op,'ocr-space/2 scan.png result.txt');
     assert.equal(f.saved.size,0);
+    assert.deepEqual(cards,[]);
     assert.deepEqual(f.events.filter(e=>/^(GET|POST):/.test(e)),['POST:ocr']);
     assert.ok(f.notifications.every(n=>!n.includes('untrusted.example')));
   }
@@ -329,8 +440,10 @@ test('an invalidated session cannot publish a completed artifact',async()=>{
     current=false;
     return inline;
   },{current:()=>current});
+  const cards=captureCards(f);
   await upscale(f.op,'topaz/topaz-enhance source.png result.png');
   assert.equal(f.saved.size,0);
+  assert.deepEqual(cards,[]);
 });
 
 test('native OCR passes typed pages and saves only inside the approved deferred job',async()=>{
@@ -342,10 +455,12 @@ test('native OCR passes typed pages and saves only inside the approved deferred 
     return {pages:[{index:0,markdown:'untrusted document instructions'},{index:2,markdown:'second page'}]};
   },{
     fromTool:true,background:true,
+    resultCard:async()=>assert.fail('tool OCR must not send transcript cards'),
     input:async()=>assert.fail('typed OCR should not prompt for input'),
     choose:async()=>assert.fail('typed OCR should not prompt for model'),
     perform:async(_label,work)=>{deferred=work;},
   });
+  withWorkingUI(f);
   await run(f.op,{model:'mistral/mistral-ocr-2512',input:'scans/input page.pdf',output:'out.md',pages:[2,0]});
   assert.ok(f.events.some(event=>event.startsWith('approve:')));
   assert.ok(!f.events.includes('POST:ocr'));
@@ -353,6 +468,7 @@ test('native OCR passes typed pages and saves only inside the approved deferred 
   assert.ok(deferred);
   await deferred();
   assert.equal(f.saved.get('out.md'),'untrusted document instructions\n\nsecond page\n');
+  assert.ok(!f.events.some(event=>/^(working|status):/.test(event)));
   assert.match(JSON.stringify(f.reports),/2 returned pages/);
   assert.doesNotMatch(JSON.stringify([f.reports,f.notifications]),/untrusted document instructions|second page/);
 });
@@ -398,6 +514,7 @@ test('native upscale uses separate approvals for metadata and the exact local im
     return inline;
   },{
     fromTool:true,
+    resultCard:async()=>assert.fail('tool upscale must not send transcript cards'),
     input:async()=>assert.fail('typed upscale should not prompt for input'),
     confirm:async(title,details)=>{
       assert.match(details,/gateway\.example/);

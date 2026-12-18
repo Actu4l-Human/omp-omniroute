@@ -60,6 +60,7 @@ function choices(menu:CommandRouter,provider:Registration){
   add('online','online fetch','Fetch a page','Review fetching one public URL through the gateway','Review');
   add('online','online map','Map a site','Review a public site map without following returned links','Review');
   add('online','online classify','Classify text','Review labels and text to send for classification','Review');
+  add('online','online segment','Segment text','Review text to send for token counting or chunking','Review');
   add('online','online moderate','Moderate text','Review text to send for category checks','Review');
   add('jobs','jobs monitors','Active monitors','Check local watches and their delivery mode');
   add('jobs','jobs monitors','Stop watching','Stop a local monitor without cancelling remote work','Session','stop');

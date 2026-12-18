@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import test from 'node:test';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
-import {asRecord,GatewayError,type OperationOptions} from '../src/gateway.ts';
+import {asRecord,GatewayError,requestOperation,type OperationOptions} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import {retrievalActions,retrievalCommands,RetrievalStore} from '../src/retrieval.ts';
 
@@ -200,6 +200,25 @@ test('comparison shares the same disclosed prompt once per exact model and isola
   const report=JSON.stringify(f.reports);
   assert.match(report,/Hello!/);assert.match(report,/failed|unavailable/i);assert.match(report,/withheld/i);
   assert.doesNotMatch(report,/upstream echoed|fixture-private-credential|Write a short greeting/);
+});
+
+test('comparison reports a proven route rejection and continues to the next approved model',async()=>{
+  const sent:string[]=[];
+  const transport=(async (_input,init)=>{
+    const {model:id}=JSON.parse(String(init?.body));
+    sent.push(id);
+    if(id===chats[0])return Response.json({error:{code:'model_not_supported',message:'PRIVATE upstream diagnostic'}},{status:400});
+    return Response.json(chat(id,'Hello!'),{headers:{'x-omniroute-model':id}});
+  }) as typeof fetch;
+  const f=fixture((path,options)=>requestOperation(config,key,transport,path,options));
+  await f.call('compare_models',{models:chats.slice(0,2),prompt:'hello'});
+  assert.deepEqual(sent,chats.slice(0,2));
+  assert.equal(f.approvals.length,2);
+  assert.deepEqual(f.reports[0]?.rows,[
+    {cells:[chats[0],'Model unavailable on this gateway route (model_not_supported)']},
+    {cells:[chats[1],'Reply · gateway route matched'],details:['Hello!']},
+  ]);
+  assert.doesNotMatch(JSON.stringify(f.reports),/PRIVATE upstream diagnostic/);
 });
 
 test('comparison dispatch stops on a refusal or an ownership change, never retries a submitted model',async()=>{

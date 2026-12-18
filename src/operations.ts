@@ -4,6 +4,7 @@ import type {Activity} from './activity.ts';
 import type {MonitorManager} from './background.ts';
 import type {RetrievalStore} from './retrieval.ts';
 import {branchRevision,type Reference} from './recovery.ts';
+import type {ResultCardDetails,ResultCardEmitter} from './result-cards.ts';
 import type {ReceiptInput,createReceipts} from './receipts.ts';
 import {readReportedCost} from './cost.ts';
 import type {NativeCall} from './native-api.ts';
@@ -47,6 +48,7 @@ export interface Operation {
   readonly retrieval?:{store:RetrievalStore;lifetime:AbortSignal};
   readonly receiptLifetime?:AbortSignal;
   checkpoint?(kind:Reference,digest:string,status:string):void;
+  resultCard?(details:ResultCardDetails,privateValues?:readonly string[]):Promise<boolean>;
   recordCost?(payload:unknown):void;
   readonly insights?:UsageInsights;
   readonly spendSignals?:ReturnType<UsageInsights['signals']>;
@@ -90,15 +92,59 @@ export interface OperationHost {
   monitors?:MonitorManager;
   retrievalStore?:RetrievalStore;
   receipts?:ReturnType<typeof createReceipts>;
+  resultCards?:ResultCardEmitter;
   refresh?:(ctx:ExtensionContext)=>Promise<boolean>;
 }
 
 type Host=OperationHost & {ctx:ExtensionContext};
 type Invocation={tool?:NativeCall;signal?:AbortSignal;background?:boolean;followUp?:boolean};
 
-export async function perform(op:Operation,label:string,work:()=>Promise<void>,onSkipped?:()=>void):Promise<void>{
-  if(op.perform)await op.perform(label,work,onSkipped);
-  else await work();
+export type ForegroundOperation='Video generation'|'Document OCR'|'Image upscale'|'Music generation'|'Image edit'|'Remote compaction';
+interface WorkingLabel {text:string;session:string|undefined;branch:ReturnType<typeof branchRevision>}
+const workingLabels=new WeakMap<ExtensionContext['ui'],WorkingLabel[]>();
+
+function paintWorking(ui:ExtensionContext['ui'],label?:WorkingLabel){
+  try{
+    if(typeof ui.setWorkingMessage==='function'){
+      if(label)ui.setWorkingMessage(label.text);
+      else ui.setWorkingMessage();
+    }
+  }catch{/* The footer can still show progress. */}
+  try{if(typeof ui.setStatus==='function')ui.setStatus('omniroute-foreground',label?.text);}
+  catch{/* Closing UI must not change the operation result. */}
+}
+
+export async function withWorkingMessage<T>(ctx:ExtensionContext,operation:ForegroundOperation,work:()=>Promise<T>):Promise<T>{
+  if(!ctx?.hasUI || ctx.mode!=='tui' || ctx.agent && ctx.agent.kind!=='main')return work();
+  const {ui}=ctx;
+  const stack=workingLabels.get(ui)??[];
+  const label={text:`OmniRoute: ${operation} …`,session:ctx.sessionManager?.getSessionId?.(),branch:branchRevision(ctx)};
+  if(!stack.length)workingLabels.set(ui,stack);
+  stack.push(label);
+  paintWorking(ui,label);
+  try{return await work();}
+  finally{
+    const index=stack.indexOf(label);
+    if(index>=0)stack.splice(index,1);
+    if(index===stack.length){
+      const session=ctx.sessionManager?.getSessionId?.(),branch=branchRevision(ctx);
+      // Retired owners must never clear a later turn's working row when they settle.
+      let previous=stack.at(-1);
+      while(previous && (previous.session!==session || previous.branch!==branch)){
+        stack.pop();previous=stack.at(-1);
+      }
+      if(!previous)workingLabels.delete(ui);
+      paintWorking(ui,previous);
+    }
+  }
+}
+
+export async function perform(op:Operation,label:string,work:()=>Promise<void>,
+  options?:{onSkipped?:()=>void;working?:ForegroundOperation}):Promise<void>{
+  const run=()=>op.perform?op.perform(label,work,options?.onSkipped):work();
+  if(options?.working && !op.background && !op.fromTool && op.current() && !op.signal.aborted)
+    return withWorkingMessage(op.ctx,options.working,run);
+  return run();
 }
 
 const receiptKinds=new Map<string,ReceiptInput['operation']>([
@@ -119,6 +165,13 @@ function resumer(host:Host,live:()=>boolean,proof:string,followUp=false):NonNull
     if(!live() || signal.aborted)return;
     return execute(host,work,{signal,followUp},key=>live() && credentialDigest(key,host.provider.state.config.baseUrl,'monitor')===proof);
   };
+}
+
+export function canConfirmRemoteMutation(op:Operation):boolean{
+  const {ctx}=op;
+  return op.current() && !op.signal.aborted && !op.fromTool && !op.background && ctx.hasUI===true && ctx.mode==='tui' &&
+    (!ctx.agent || ctx.agent.kind==='main') && typeof ctx.ui.confirm==='function' && ctx.isIdle?.()===true &&
+    ctx.sessionModes?.getState().plan.status!=='active';
 }
 
 const busy=new WeakSet<object>();
@@ -270,9 +323,9 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       receipt=undefined;
     }
     async function request(path:string,options:OperationOptions={},ready?:()=>boolean,leaseOwner?:string){
-      const charged=path.startsWith('me/quota/') || options.method==='POST' && !path.endsWith('/cancel') &&
+      const charged=path.startsWith('me/quota/') && options.method!=='PATCH' || options.method==='POST' && !path.endsWith('/cancel') &&
         (path!=='session-leases' || asRecord(options.body)?.action==='acquire');
-      const guarded=charged||options.method==='POST'||options.method==='DELETE'||path.endsWith('/content')||path==='images/upscale';
+      const guarded=charged||options.method==='POST'||options.method==='PATCH'||options.method==='DELETE'||path.endsWith('/content')||path==='images/upscale';
       const readOnly=(options.method??'GET')==='GET';
       const monitorPath=followUp
         ? readOnly?/^responses\/[\w-]+$/.test(path):path==='responses' && options.method==='POST' && !sentTurn
@@ -328,8 +381,16 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       return result;
     }
     const visible=provider.ownsCatalog(key);
+    const emit=host.resultCards;
+    const resultCard:Operation['resultCard']=emit && !tool && config.resultCards==='on' && !config.noLog?async(details,privateValues)=>{
+      const active=()=>current() && state.config===config;
+      if(!active())return false;
+      const sent=await emit(ctx,details,active,value=>hasSecret(value) || !!privateValues && containsCredential(value,privateValues));
+      if(sent && job && active())delivered=true;
+      return sent;
+    }:undefined;
     const op:Operation={ctx,config,profileDir,store,current,safe,notify,hasSecret,request,activity,insights,background,fromTool:!!tool,
-      monitors:host.monitors,receiptLifetime:ownerSignal,
+      resultCard,monitors:host.monitors,receiptLifetime:ownerSignal,
       retrieval:config.retrieval && host.retrievalStore?{store:host.retrievalStore,lifetime:ownerSignal}:undefined,
       checkpoint(kind,digest,status){if(current())activity?.checkpoint(key,kind,digest,status);},
       get signal(){return signal;},

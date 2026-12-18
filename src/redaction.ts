@@ -1,4 +1,5 @@
 import {createHmac} from 'node:crypto';
+import {stripVTControlCharacters} from 'node:util';
 
 export function credentialDigest(key:string,baseUrl:string,value:string){
   return createHmac('sha256',key).update(JSON.stringify([baseUrl,value])).digest('hex');
@@ -11,6 +12,10 @@ type Secrets=readonly (string|undefined)[];
 export const unsafeDisplayText=/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
 const hiddenCharacters=new RegExp(unsafeDisplayText,'gu');
 export const stripDisplayControls=(value:string)=>value.replace(hiddenCharacters,'');
+
+/** Strip ANSI/OSC sequences and C0/C1/bidi controls but keep \n and \t. For multi-line display only. */
+export const stripTerminalText=(value:string)=>stripVTControlCharacters(value).replace(/\r\n/g,'\n')
+  .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g,'');
 
 /** Validate before trimming so even a trailing CR/LF cannot become a usable bearer. */
 export function validCredential(key:string|undefined):string|undefined {

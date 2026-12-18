@@ -84,6 +84,15 @@ function exactDirectRow(id:string,row:Record<string,unknown>,owner:string):boole
   return alias!==undefined && id.startsWith(`${owner}/`) && row.parent===`${alias}/${model}`;
 }
 
+const geminiFormats:readonly unknown[]=['chat','chat-completions','messages','anthropic-messages'];
+export function isExplicitLegacyGeminiRow(id:string,row:Record<string,unknown>):boolean{
+  if(!id.startsWith('gemini/') || !isFixedChatRow(id,row) || !exactDirectRow(id,row,'gemini'))return false;
+  const root=id.slice('gemini/'.length),endpoints=row.supported_endpoints;
+  return !root.includes('/') && row.root===root && /^gemini-[12](?:$|[-.])/i.test(root) &&
+    (row.api_format===undefined || geminiFormats.includes(row.api_format)) &&
+    (endpoints===undefined || Array.isArray(endpoints) && endpoints.some(item=>geminiFormats.includes(item)));
+}
+
 export function reviewedTokenizer(id:string,row:Record<string,unknown>):ModelTokenizer|undefined{
   const tokenizer=reviewed.get(id);
   if(tokenizer===undefined)return;

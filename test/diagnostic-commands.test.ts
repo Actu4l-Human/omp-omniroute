@@ -36,13 +36,13 @@ function commandHost(serve:(url:URL)=>Response|Promise<Response>,resolve:(provid
   const pi={on:(name:string,handler:(event:object,ctx:ExtensionCommandContext)=>unknown)=>handlers.set(name,handler),
     registerCommand:(name:string,command:Command)=>commands.set(name,command),
     registerProvider:(_name:string,value:ProviderConfig)=>{provider=value;}} as unknown as ExtensionAPI;
-  const requests:{url:URL;authorization:string|null;signal?:AbortSignal|null}[]=[];
+  const requests:{url:URL;method:string;authorization:string|null;signal?:AbortSignal|null}[]=[];
   const notices:{message:string;type:string}[]=[];
   const ctx={sessionManager:{getSessionId:()=>session},modelRegistry:{getApiKeyForProvider:resolve},models:{current:()=>undefined},
     ui:{notify:(message:string,type:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
   const fetchImpl:typeof fetch=async(input,init)=>{
     const url=new URL(String(input));
-    requests.push({url,authorization:new Headers(init?.headers).get('authorization'),signal:init?.signal});
+    requests.push({url,method:init?.method??'GET',authorization:new Headers(init?.headers).get('authorization'),signal:init?.signal});
     return serve(url);
   };
   const command=()=>commands.get('omniroute')!;
@@ -58,9 +58,9 @@ function harness(...args:Parameters<typeof commandHost>) {
   const {pi,ctx,fetchImpl,command,run,requests}=commandHost(...args);
   const events:{data:unknown;type?:string}[]=[];
   const owner={binding:Symbol()};
-  const health=registerDiagnosticCommands(createCommandRouter(pi),config,fetchImpl,env,(_ctx,data,type)=>events.push({data,type}),
+  const diag=registerDiagnosticCommands(createCommandRouter(pi),config,fetchImpl,env,(_ctx,data,type)=>events.push({data,type}),
     report=>events.push({data:report,type:'recorded'}),()=>owner.binding);
-  return {command,run,ctx,requests,events,owner,health:(id:string)=>health(ctx,id)};
+  return {command,run,ctx,requests,events,owner,health:(id:string)=>diag.health(ctx,id)};
 }
 
 test('superseding doctor interrupts uncooperative credential resolution without running the stale probes',{timeout:1500},async()=>{
@@ -140,8 +140,8 @@ test('a session, branch or credential change inside a pending key lookup cannot 
   }
 });
 
-test('replacing the provider during credential resolution retires usage, spend, sessions, doctor and health before dispatch',async()=>{
-  for(const command of ['usage','usage spend','usage sessions','doctor','model']){
+test('replacing the provider during credential resolution retires diagnostics and both model reads before dispatch',async()=>{
+  for(const [command,id] of [['usage'],['usage spend'],['usage sessions'],['doctor'],['model','fixture'],['model','absent']]){
     let owning=true,reads=0;
     const h=commandHost(()=>Response.json({allowed:true}),async()=>{
       reads++;owning=false;return 'foreign-credential';
@@ -159,8 +159,9 @@ test('replacing the provider during credential resolution retires usage, spend, 
       const fixture=commandHost(()=>Response.json({data:[{id:'fixture'}]}),original.getApiKeyForProvider);
       await fixture.install();await fixture.discover();
       Object.assign(fixture.ctx,{modelRegistry:original});
-      const before=fixture.requests.length;await fixture.run('model','fixture');
+      const before=fixture.requests.length;await fixture.run('model',id);
       assert.equal(fixture.requests.length,before);
+      assert.deepEqual(fixture.notices,[]);
     }else await h.run(command);
     assert.equal(reads,1,command);assert.equal(h.requests.length,0,command);
   }
@@ -470,6 +471,159 @@ test('model inspection cannot expose discovery credentials after OMP rotates its
   assert.deepEqual(h.notices.map(n=>n.type),['info']);
   assert.partialDeepStrictEqual(JSON.parse(h.notices[0].message),{id:'safe',accepted:true,raw:{extra:[{public:'retained'}]}});
   assert.doesNotMatch(h.notices[0].message,/fixture-eff|fixture-env/);
+});
+
+const knownCatalog=()=>Response.json({data:[{id:'known'}]});
+const modelRow=(id:string)=>Response.json({id,object:'model',owned_by:'cw'});
+const missingMetadata=/No metadata for that selector in the last successful discovery/;
+
+test('a typed model missing from discovery is checked by exact ID with the effective key, without a health probe',async()=>{
+  for(const input of ['cw/new-model','omniroute/cw/new-model']){
+    const prefixed=input.startsWith('omniroute/');
+    const h=commandHost(url=>url.pathname==='/v1/models'?knownCatalog():modelRow('cw/new-model'));
+    await h.install();await h.discover(prefixed?'previous-catalog-key':effectiveKey);
+    await h.run('model',input);
+    assert.deepEqual(h.requests.slice(1).map(({url,method,authorization})=>[method,url.pathname+url.search,authorization]),
+      [['GET','/v1/models/cw/new-model',`Bearer ${effectiveKey}`]]);
+    assert.equal(h.notices.length,1);
+    const [{message,type}]=h.notices;
+    assert.equal(type,'warning');
+    const report=JSON.parse(message);
+    assert.partialDeepStrictEqual(report,{selector:'omniroute/cw/new-model',localCatalog:'absent',gateway:'visible'});
+    assert.match(report.message,/did not include it/);
+    assert.match(report.guidance,/\/omniroute status refresh/);
+    assert.equal(/cached catalog was discovered with a different credential/.test(report.message),prefixed);
+    assert.doesNotMatch(message,/previous-catalog-key|fixture-effective|fixture-environment/);
+  }
+});
+
+test('an exact model lookup names the canonical case and points at the locally discovered ID',async()=>{
+  const h=commandHost(url=>url.pathname==='/v1/models'?Response.json({data:[{id:'cw/new'}]}):modelRow('cw/new'));
+  await h.install();await h.discover();
+  await h.run('model','cw/NEW');
+  assert.deepEqual(h.requests.slice(1).map(({url})=>url.pathname),['/v1/models/cw/NEW']);
+  const report=JSON.parse(h.notices[0].message);
+  assert.partialDeepStrictEqual(report,{gateway:'visible-other-case',canonicalId:'cw/new',guidance:'/omniroute model cw/new'});
+  assert.match(report.message,/Use that exact ID/);
+});
+
+test('exact lookup distinguishes key-scoped model absence from unsupported routes and temporary failures',async t=>{
+  const upstream='private-upstream-detail';
+  const errorBody={error:{code:'model_not_found',type:'invalid_request_error',message:upstream}};
+  const html=(status:number)=>new Response(`<html>${upstream}</html>`,{status,headers:{'content-type':'text/html'}});
+  const cases:[string,()=>Response|Promise<Response>,string,RegExp][]=[
+    ['recognized absence',()=>Response.json(errorBody,{status:404}),'not-visible',/model_not_found: this ID is not visible to the current API key/],
+    ['404 HTML',()=>html(404),'unchecked',/no exact-model lookup route/],
+    ['200 HTML',()=>html(200),'unchecked',/no exact-model lookup route/],
+    ['401',()=>Response.json(errorBody,{status:401}),'unchecked',/rejected the credentials/],
+    ['403',()=>Response.json(errorBody,{status:403}),'unchecked',/rejected the credentials/],
+    ['503',()=>Response.json(errorBody,{status:503}),'unchecked',/unreachable/],
+    ['network error',()=>{throw new Error(upstream);},'unchecked',/unreachable/],
+    ['timeout',()=>new Promise<Response>(()=>{}),'unchecked',/unreachable/],
+    ['non-row JSON',()=>Response.json({object:'list',id:'cw/absent',data:[upstream]}),'unchecked',/not a model row/],
+  ];
+  for(const [name,serve,state,notice] of cases)await t.test(name,async()=>{
+    const h=commandHost(url=>url.pathname==='/v1/models'?knownCatalog():serve());
+    await h.install({...env,OMNIROUTE_TIMEOUT_MS:name==='timeout'?'100':'12000'});await h.discover();
+    await h.run('model','cw/absent');
+    assert.deepEqual(h.requests.slice(1).map(({url})=>url.pathname),['/v1/models/cw/absent']);
+    assert.equal(h.notices.length,1);
+    const [{message,type}]=h.notices;
+    const report=JSON.parse(message);
+    assert.equal(type,'warning');
+    assert.equal(report.gateway,state);
+    assert.match(report.message,notice);
+    assert.doesNotMatch(message,/private-upstream-detail|fixture-effective|fixture-environment/);
+  });
+});
+
+test('exact lookup is skipped for unsafe IDs, speech selectors, and commands without a typed ID',async()=>{
+  const h=commandHost(url=>url.pathname==='/v1/models'?knownCatalog():assert.fail(`Unexpected request: ${url.pathname}`));
+  await h.install();await h.discover();
+  const initial=h.requests.length;
+  for(const id of ['health','a%2Fb','a b','..','a/../b','a//b','/a',`cw/${effectiveKey}`,'a'.repeat(513),'omniroute-speech/x']){
+    await h.run('model',id);
+    assert.equal(h.requests.length,initial,id);
+    const notice=h.notices.pop()!;
+    assert.equal(notice.type,'warning');
+    assert.match(notice.message,missingMetadata);
+    assert.doesNotMatch(notice.message,/fixture-effective/);
+    if(notice.message.startsWith('{'))assert.equal(Object.hasOwn(JSON.parse(notice.message),'selector'),false);
+  }
+  await h.run('model');
+  assert.equal(h.requests.length,initial);
+  assert.match(h.notices[0].message,/Open the interactive picker with no arguments/);
+});
+
+test('an exact lookup does not replace the accepted and rejected local catalog reports',async()=>{
+  const h=commandHost(url=>{
+    if(url.pathname==='/v1/models')return Response.json({data:[{id:'known'},{id:'blocked/x'}]});
+    assert.equal(url.pathname,'/v1/models/health');
+    return Response.json({data:[]});
+  });
+  await h.install({...env,OMNIROUTE_EXCLUDE:'blocked/*'});await h.discover();
+  await h.run('model','known');
+  await h.run('model','blocked/x');
+  assert.deepEqual(h.requests.slice(1).map(({url})=>url.pathname),['/v1/models/health','/v1/models/health']);
+  assert.deepEqual(h.notices.map(({type})=>type),['info','warning']);
+  assert.partialDeepStrictEqual(JSON.parse(h.notices[0].message),{id:'known',accepted:true});
+  assert.partialDeepStrictEqual(JSON.parse(h.notices[1].message),{id:'blocked/x',accepted:false,rejections:[{reason:'exclude'}]});
+});
+
+test('a missing credential does not fall back to the environment key for exact lookup',async()=>{
+  const h=commandHost(()=>knownCatalog(),async()=>undefined);
+  await h.install();await h.discover();
+  await h.run('model','cw/absent');
+  assert.deepEqual(h.requests.map(({url})=>url.pathname),['/v1/models']);
+  const report=JSON.parse(h.notices[0].message);
+  assert.equal(report.gateway,'unchecked');
+  assert.match(report.message,/could not resolve an OmniRoute credential/);
+  assert.match(report.message,missingMetadata);
+});
+
+test('an exact lookup does not report absence if a concurrent catalog refresh published the row',async t=>{
+  const id='cw/new-model';
+  let listed=false;
+  const timers:(()=>Promise<void>)[]=[];
+  const h=commandHost(async url=>{
+    if(url.pathname==='/v1/models')return listed?Response.json({data:[{id:'known'},{id}]}):knownCatalog();
+    assert.equal(url.pathname,`/v1/models/${id}`);
+    listed=true;
+    await timers[0]();
+    return modelRow(id);
+  });
+  Object.assign(h.ctx,{setInterval:(tick:()=>Promise<void>)=>timers.push(tick),clearTimer:()=>{}});
+  Object.assign(h.ctx.modelRegistry,{refreshDiscoverableProviders:async()=>{await h.discover();}});
+  await h.install({...env,OMNIROUTE_CATALOG_ALERTS:'false'});
+  t.after(()=>h.shutdown());
+  await h.emitSession('session_start');
+  assert.equal(timers.length,1);
+  h.notices.length=0;
+  await h.run('model',id);
+  assert.deepEqual(h.requests.map(({url})=>url.pathname),['/v1/models',`/v1/models/${id}`,'/v1/models']);
+  assert.deepEqual(h.notices,[{type:'warning',message:'A refresh completed while the gateway was checked. Run /omniroute model again.'}]);
+});
+
+test('a rotated credential retires an in-flight exact model lookup without publishing its answer or replaying the GET',{timeout:1500},async t=>{
+  const entered=Promise.withResolvers<void>(),reply=Promise.withResolvers<Response>();
+  let key=effectiveKey;
+  const credentials={generation:1};
+  const h=commandHost(url=>{
+    if(url.pathname==='/v1/models')return knownCatalog();
+    entered.resolve();return reply.promise;
+  },async()=>key);
+  Object.assign(h.ctx.modelRegistry,{authStorage:{credentials}});
+  await h.install();await h.discover();
+  const pending=h.run('model','cw/absent');
+  t.after(async()=>{reply.resolve(modelRow('cw/absent'));await pending;});
+  const dispatched=await Promise.race([entered.promise.then(()=>true),pending.then(()=>false)]);
+  assert.equal(dispatched,true,'lookup must begin before the credential rotates');
+  key='replacement-key';credentials.generation++;
+  reply.resolve(modelRow('cw/absent'));
+  await pending;
+  assert.deepEqual(h.requests.slice(1).map(({url,authorization})=>[url.pathname,authorization]),
+    [['/v1/models/cw/absent',`Bearer ${effectiveKey}`]]);
+  assert.deepEqual(h.notices,[]);
 });
 
 test('discovery never copies an echoed environment key into a continuation URL under a distinct OMP key',async()=>{

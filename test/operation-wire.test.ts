@@ -8,7 +8,7 @@ import {createServer} from 'node:http';
 import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {installOmniRoute} from '../src/extension.ts';
 
-const model='openai/gpt-6.2-sol',key='fixture-wire-only',secret='fixture private content';
+const model='openai/gpt-6.2-sol',key='fixture-wire-only',rotatedKey='different-key',secret='fixture private content';
 const responseId='resp_example1234567',batch='batch_000000000000000000000001';
 const file='file-000000000000000000000002',result='file-000000000000000000000003';
 const input=JSON.stringify({custom_id:'fixture',method:'POST',url:'/v1/responses',body:{model,input:secret}})+'\n';
@@ -21,6 +21,10 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   const server=createServer(async(req,res)=>{
     const route=req.method+' '+req.url;
     paths.push(route);
+    if(req.headers.authorization===`Bearer ${rotatedKey}`&&route===`GET /team/v1/batches/${batch}`){
+      res.writeHead(404,{'Content-Type':'application/json'});
+      res.end(JSON.stringify({error:{message:secret}}));return;
+    }
     if(req.headers.authorization!==`Bearer ${key}`){res.writeHead(401);res.end();return;}
     res.setHeader('Content-Type','application/json');
     const body:Buffer[]=[];
@@ -83,24 +87,30 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   assert.partialDeepStrictEqual(bodies[0],{input:secret,model,background:true,stream:false,store:true});
   assert.deepEqual(bodies[1],{purpose:'batch',name:'work.jsonl',content:input});
   assert.deepEqual(bodies[2],{endpoint:'/v1/responses',input_file_id:file,completion_window:'24h'});
-  const reopened=await connect(),count=paths.length;
-  active='different-key';await reopened('jobs',`status ${responseId}`);await reopened('jobs batches',`status ${batch}`);
-  assert.equal(paths.length,count);
+  const reopened=await connect(),beforeRotation=paths.length,beforeChecks=confirmations.length;
+  active=rotatedKey;
+  await reopened('jobs',`status ${responseId}`);
+  assert.equal(paths.length,beforeRotation);
+  await reopened('jobs batches',`status ${batch}`);
+  assert.deepEqual(paths.slice(beforeRotation),[`GET /team/v1/batches/${batch}`]);
+  assert.equal(confirmations.length,beforeChecks);
+  assert.equal(notices.at(-1),'Batch not found for this OmniRoute credential.');
+  const beforeResults=paths.length;
   active=key;await reopened('jobs',`result ${responseId} job.txt`);await reopened('jobs batches',`result ${batch} results.jsonl`);
   assert.equal(await readFile(join(cwd,'job.txt'),'utf8'),'job answer');assert.equal(await readFile(join(cwd,'results.jsonl'),'utf8'),output);
-  assert.deepEqual(paths.slice(count),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`,`GET /team/v1/files/${result}/content`]);
-  await reopened('jobs batches',`result ${batch} results.jsonl`);assert.equal(paths.length,count+3);
+  assert.deepEqual(paths.slice(beforeResults),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`,`GET /team/v1/files/${result}/content`]);
+  await reopened('jobs batches',`result ${batch} results.jsonl`);assert.equal(paths.length,beforeResults+3);
   picks.push('Status','Select a saved batch',`${batch} · /v1/responses`,'Check status');
   await reopened('jobs','');await reopened('jobs batches','');
   assert.deepEqual(picks,[]);
   assert.doesNotMatch(shared.join('\n'),new RegExp(`${batch}|${file}|${responseId}`));
-  assert.deepEqual(paths.slice(count+3),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`]);
+  assert.deepEqual(paths.slice(beforeResults+3),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`]);
   await reopened('usage','pools codex');
   assert.match(notices.at(-1)!,/self:usage.*403/);assert.equal(paths.at(-1),'GET /team/v1/me/quota/codex');
   const prefs=join(profile.agentDir,'omniroute');
   const saved=await Promise.all((await readdir(prefs)).map(path=>readFile(join(prefs,path),'utf8')));
   for(const value of [...notices,...confirmations,...saved]){
-    assert.doesNotMatch(value,/fixture-wire-only|fixture private content|fixture answer|job answer/);
+    assert.doesNotMatch(value,/fixture-wire-only|different-key|fixture private content|fixture answer|job answer/);
   }
   assert.ok(saved.every(value=>!value.includes(responseId)));
 });

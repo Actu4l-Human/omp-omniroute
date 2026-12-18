@@ -102,6 +102,71 @@ test('local inspector scopes history, distinguishes evidence, and never serializ
   });
 });
 
+test('the inspector keeps a verified model rejection separate from the HTTP outcome',async()=>{
+  const active=new RequestHistory().bind('model-rejection','main');
+  const o=createRequestObserver('example/chat','unknown',0);
+  o.payload({});
+  o.response({status:200,headers:{'content-type':'text/event-stream'}});
+  o.sse('{"error":{"code":"model_not_supported","status":400,"message":"private-gateway-message"}}');
+  active.record(o.finish({stopReason:'error',errorStatus:400,errorMessage:'private-host-message'},10));
+  await display(active,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);term.press('enter');
+    const detail=screen();
+    expect(detail).toContain('Error · in-stream (HTTP 200) · model_not_supported');
+    expect(detail).toMatch(/Failure[^\n]*Model unavailable on this gateway route \(model_not_supported\)/);
+    expect(detail).not.toContain('private-');
+  });
+});
+test('the inspector distinguishes in-stream errors from HTTP errors in retained history, details and compact rows',async()=>{
+  const active=new RequestHistory().bind('stream-fixture','main');
+  const outcomes=[
+    ['stream-unknown',undefined,'{"error":"private-error"}','Error · in-stream'],
+    ['stream-201',201,'{"error":{"code":"private-service-code"}}','Error · in-stream (HTTP 201)'],
+    ['stream-200',200,'{"error":{"code":"bad_request","message":"private-error","status":400,"retry_after":5}}','Error · in-stream (HTTP 200) · bad_request'],
+  ] as const;
+  active.record(observed('ordinary-success'));
+  active.record(observed('ordinary-http-error',true));
+  for(const [model,status,frame] of outcomes){
+    const o=createRequestObserver(model,'unknown',0);
+    o.payload({});
+    if(status!==undefined)o.response({status,headers:{'content-type':'text/event-stream'}});
+    o.sse(frame);
+    active.record(o.finish({stopReason:'error',errorStatus:400,errorMessage:'private-host-error'},10));
+  }
+  const failed=active.select('failed')!;
+  expect(failed.map(row=>row.requestedModel)).toEqual(['stream-200','stream-201','stream-unknown','ordinary-http-error']);
+  expect(failed[0]).toMatchObject({status:200,inStreamFailure:true,streamErrorCode:'bad_request',failedAttempts:1});
+  expect(failed[1]).not.toHaveProperty('streamErrorCode');
+  expect(failed[2].status).toBeUndefined();
+  expect(failed[3]).not.toHaveProperty('inStreamFailure');
+  expect(JSON.stringify(failed)).not.toMatch(/private-|retry_after/);
+
+  await display(active,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);
+    term.press('left'); // Recent → Failed
+    const wide=screen();
+    expect(wide).not.toMatch(/ordinary-success|private-/);
+    expect(wide).toMatch(/ordinary-http-error[^\n]*Error · HTTP 503/);
+    expect(wide).toMatch(/stream-200[^\n]*Error · in-stream \(HTTP 200\) · bad_request/);
+    expect(wide).toMatch(/stream-201[^\n]*Error · in-stream \(HTTP 201\)\s+·\s+10 ms/);
+    expect(wide).toMatch(/stream-unknown[^\n]*Error · in-stream\s+·\s+10 ms/);
+    for(const [index,[, , ,label]] of [...outcomes].reverse().entries()){
+      if(index)term.press('down');
+      term.press('enter');
+      const outcome=screen().split('\n').find(line=>line.includes('Outcome'));
+      expect(outcome?.match(/Error · in-stream(?: \(HTTP \d+\)(?: · [a-z_]+)?)?/)?.[0]).toBe(label);
+      term.press('escape');
+    }
+    size.set({columns:68,rows:18});term.resize(68,18);
+    const narrow=screen();
+    expect(narrow).toMatch(/stream-200[^\n]*Error · in-stream/);
+    const httpRow=narrow.split('\n').find(line=>line.includes('ordinary-http-error'));
+    expect(httpRow).toContain('Error');
+    expect(httpRow).not.toContain('in-stream');
+    expect(narrow).not.toMatch(/HTTP 200|bad_request|private-/);
+  });
+});
+
 test('the inspector identifies header-only counters as hints without presenting a price as final',async()=>{
   const active=new RequestHistory().bind('fixture','main');
   const observer=createRequestObserver('example/chat','unknown',0);
@@ -122,6 +187,7 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
   const o=createRequestObserver('fixture-combo','estimated',0,[],true,128000);
   o.payload({temperature:0,reasoning:{summary:'concise'}});
   o.latch({name:'cache-control'});
+  o.compressionRequest('safe');
   o.response({status:200,headers:{'x-omniroute-cache':'HIT','x-omniroute-cache-latency':'synthetic',
     'x-omniroute-cache-similarity':'0.9810','x-omniroute-savings-tokens':'200','x-omniroute-response-cost':'0',
     'x-omniroute-compression':'stacked; source=active-profile; tokens=700->500; rules: private-rule',
@@ -130,10 +196,18 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
   o.sse('{"type":"response.reasoning_summary_text.delta","delta":"private-summary"}');
   active.record(o.finish({stopReason:'length'},40));
   registry.bind('another','sub').record(observed('other-model'));
-  await display(active,(term,screen)=>{
-    expect(screen()).toMatch(/omniroute[\s\S]*Cache[\s\S]*Current session/);
-    expect(screen()).toMatch(/Hit[\s\S]*0\.981[\s\S]*200[\s\S]*Synthetic/i);
-    expect(screen()).not.toMatch(/other-model|private-/);
+  await display(active,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);
+    const initial=screen();
+    expect(initial).toMatch(/omniroute[\s\S]*Cache[\s\S]*Current session/);
+    expect(initial).toMatch(/Hit[\s\S]*0\.981[\s\S]*200[\s\S]*Synthetic/i);
+    expect(initial).not.toMatch(/other-model|private-/);
+    term.press('end');
+    const cache=screen();
+    expect(cache).toMatch(/Compression requested\s+safe/);
+    expect(cache).toMatch(/Compression applied \(gateway report\)\s+stacked · active-profile/);
+    expect(cache).toMatch(/Compression token change\s+700 → 500 \(-200\)/);
+    expect(cache).not.toMatch(/other-model|private-/);
     term.press('r');
     expect(screen()).toMatch(/Account fallbacks[\s\S]*capacity[\s\S]*p\/requested.*q\/served/);
     expect(screen()).toMatch(/32,768[\s\S]*smaller/i);
@@ -143,6 +217,29 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
     term.press('s');
     expect(screen()).toMatch(/Summary[\s\S]*1 hits/);
   },'cache');
+});
+
+test('cache panel distinguishes an absent request witness, inheritance, and unrecognized headers',async()=>{
+  for(const [wire,echo,requested,applied] of [
+    [undefined,'off; source=off','Not observed','off · off'],
+    [null,undefined,'inherit · no override','Not reported'],
+    ['private-gateway-profile',undefined,'Unrecognized header','Not reported'],
+    ['off','off; source=request-header','off','off · request-header'],
+  ] as const){
+    const inspection=new RequestHistory().bind('fixture','main');
+    const o=createRequestObserver('fixture-model','estimated',0,[]);
+    o.payload({});
+    if(wire!==undefined)o.compressionRequest(wire);
+    o.response({status:200,headers:echo?{'x-omniroute-compression':echo}:{}});
+    inspection.record(o.finish({stopReason:'stop'},40));
+    await display(inspection,(term,screen,size)=>{
+      size.set({columns:156,rows:34});term.resize(156,34);
+      const cache=screen();
+      expect(cache).toMatch(new RegExp(`Compression requested\\s+${requested}`));
+      expect(cache).toMatch(new RegExp(`Compression applied \\(gateway report\\)\\s+${applied}`));
+      expect(cache).not.toContain('private-gateway-profile');
+    },'cache');
+  }
 });
 
 test('terminal route and reasoning panels show final gateway field evidence, scoped to the selected requests',async()=>{

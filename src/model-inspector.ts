@@ -4,7 +4,7 @@ import {PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './ca
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {inspectedHostModel,manualCompaction,modelDiagnostics,type ModelTierInspection} from './model-diagnostics.ts';
+import {hasVerifiedVideoRead,videoInputEvidence,inspectedHostModel,manualCompaction,modelDiagnostics,structuredOutputCaution,type ModelTierInspection} from './model-diagnostics.ts';
 import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
 import type {ModelControlHost} from './model-switch.ts';
 
@@ -37,13 +37,14 @@ export function inspectedModel(catalog:Catalog,{id,speech}:Target,registered?:Mo
   const selector=(speech?speechPrefix:primaryPrefix)+id;
   if(!model || !details)return {selector,reasons};
   const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel}=model;
+  const video=videoInputEvidence(model,details);
   const mapping={api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,
     ...modelDiagnostics(inspectedHostModel(registered,id,speech,api)),
     ...(input.includes('audio')?{audioInput:true}:{}),
-    ...(model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead?{videoRead:true}:{})};
+    ...(hasVerifiedVideoRead(model)?{videoRead:true}:video?{videoInputEvidence:video}:{})};
   if(details.kind!=='chat')return {selector,details,reasons,mapping};
-  const manual=manualCompaction(details);
-  return {selector,details,reasons,mapping:{...mapping,reasoning:reasoningEvidence(id,details,model),...(manual?{manualCompaction:manual}:{})}};
+  const manual=manualCompaction(details),caution=structuredOutputCaution(model,details);
+  return {selector,details,reasons,mapping:{...mapping,...(caution?{structuredOutputCaution:caution}:{}),reasoning:reasoningEvidence(id,details,model),...(manual?{manualCompaction:manual}:{})}};
 }
 
 function reportedReasoning(caps:Record<string,unknown>|undefined): boolean|null {
