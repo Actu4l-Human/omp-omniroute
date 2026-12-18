@@ -34,8 +34,11 @@ const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.fa
 const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','permission_denied','model_not_found',
   'model_not_supported','model_shutdown','rate_limit_exceeded','client_disconnected','internal_server_error',
   'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error',
-  'context_length_exceeded'] as const;
-export type StreamErrorCode=typeof STREAM_ERROR_CODES[number];
+  'context_length_exceeded','rate_limit_error','content_filter','data_inspection_failed','sensitive_words_detected',
+  'moderation_blocked','billing_api_budget_exhausted'] as const;
+// OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
+const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;
+export type StreamErrorCode=typeof STREAM_ERROR_CODES[number]|typeof CASE_INSENSITIVE_STREAM_ERROR_CODES[number];
 const RATE_LIMIT=/^anthropic-ratelimit-(?:requests|(?:input-|output-)?tokens)-(?:limit|remaining|reset)$/;
 const UNIFIED_LIMIT=/^anthropic-ratelimit-unified-(?:(?:(?:grace-)?(?:5h|7d)|overage|slow(?:-budget)?)-)?(?:status|reset|utilization|in-use|offer|retry-after|max-wait)$/;
 /** Protocol literals kept distinct: a Claude speed is never reported as an OpenAI tier. */
@@ -115,8 +118,10 @@ function readStreamFailure(frame:Record<string,unknown>,type:string):{code?:Stre
   const responseFailed=type==='response.failed'||response?.status==='failed';
   if(!responseFailed&&type!=='error'&&!top&&!(typeof frame.error==='string'&&frame.error.length))return;
   const error=responseFailed?nonemptyError(response?.error)??nonemptyError(response?.last_error)??top:top??(type==='error'?frame:undefined);
-  const code=error?.code===undefined&&type==='error'?frame.code:error?.code;
-  if(!literal(code,STREAM_ERROR_CODES))return {};
+  const reportedCode=error?.code===undefined&&type==='error'?frame.code:error?.code;
+  const code=literal(reportedCode,STREAM_ERROR_CODES)?reportedCode:typeof reportedCode==='string'?
+    CASE_INSENSITIVE_STREAM_ERROR_CODES.find(known=>reportedCode.length===known.length&&reportedCode.toLowerCase()===known):undefined;
+  if(!code)return {};
   if(error?.code==='model_not_supported'){
     const {status,status_code:statusCode}=error;
     const outerStatus=frame.type==='error'&&error!==frame?frame.status_code:undefined;

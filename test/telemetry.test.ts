@@ -629,6 +629,38 @@ test('late Chat, Messages and Responses errors retain only the first allowlisted
   }
 });
 
+test('late gateway projections retain known provider error codes, not provider messages or retry hints',()=>{
+  const cases=[
+    // A translated choice-less rate_limit_error frame is rebuilt as a Chat error object.
+    [{error:{type:'server_error',code:'rate_limit_error',message:'PRIVATE'}},'rate_limit_error'],
+    // Public error projection keeps the original spelling of the provider identifier.
+    [{error:{type:'invalid_request_error',code:'ResponsibleAIPolicyViolation',message:'PRIVATE'}},'responsibleaipolicyviolation'],
+    [{error:{type:'invalid_request_error',code:'DataInspectionFailed',message:'PRIVATE'}},'datainspectionfailed'],
+    [{error:{type:'invalid_request_error',code:'data_inspection_failed',message:'PRIVATE'}},'data_inspection_failed'],
+    [{error:{type:'invalid_request_error',code:'content_filter',message:'PRIVATE'}},'content_filter'],
+    [{error:{type:'server_error',code:'sensitive_words_detected',message:'PRIVATE'}},'sensitive_words_detected'],
+    [{type:'error',error:{type:'invalid_request_error',code:'moderation_blocked',message:'PRIVATE'}},'moderation_blocked'],
+    // A slow Chat stream retains this original HTTP 402 as nested status after committing 200.
+    [{error:{type:'insufficient_quota',code:'billing_api_budget_exhausted',status:402,message:'PRIVATE'}},'billing_api_budget_exhausted'],
+    [{error:{type:'rate_limit_error',code:'rate_limit_exceeded',message:'PRIVATE',retry_after:30,reset_at:'2026-12-18T00:00:30.000Z'}},'rate_limit_exceeded'],
+    [{error:{type:'invalid_request_error',code:'content_filter_unrelated',message:'PRIVATE'}},undefined],
+    [{error:{type:'insufficient_quota',code:'billing_api_budget_exhausted_PRIVATE',message:'PRIVATE'}},undefined],
+  ] as const;
+  for(const [frame,code] of cases){
+    const o=createRequestObserver('m','unknown',0);
+    o.response({status:200,headers:{'content-type':'text/event-stream'}});
+    o.sse(JSON.stringify(frame));
+    const record=o.finish({stopReason:'error'},10);
+    assert.equal(record.status,200);
+    assert.equal(record.inStreamFailure,true);
+    assert.equal(record.streamErrorCode,code,frame.error.code);
+    assert.equal(record.gatewayErrorCode,undefined);
+    assert.equal(record.failedAttempts,1);
+    assert.equal(record.retries,undefined);
+    assert.doesNotMatch(JSON.stringify(record),/PRIVATE|retry_after|reset_at/);
+  }
+});
+
 test('an event can prove an in-stream failure without a public error code',()=>{
   for(const frame of [
     {error:{code:'429'}},{error:{code:429}},{error:{code:'private_code'}},{error:{code:'BAD_REQUEST'}},

@@ -569,6 +569,20 @@ test('gateway failures classify into credential, availability and shape problems
  assert.equal(classifyGatewayError(e('cancelled')),undefined);assert.equal(classifyGatewayError(new Error('x')),undefined);
 });
 
+test('an upstream API budget failure is not an OmniRoute key budget failure',async()=>{
+ const payload={error:{type:'insufficient_quota',code:'billing_api_budget_exhausted',message:'PRIVATE provider guidance'}};
+ await assert.rejects(requestOperation(config,'test-key',async()=>Response.json(payload,{status:402}),
+   'chat/completions',{method:'POST'}),error=>{
+   assert.ok(error instanceof GatewayError);
+   assert.equal(error.status,402);
+   assert.equal(error.policyCode,undefined);
+   assert.equal(error.serviceCode,undefined);
+   assert.equal(classifyGatewayError(error),'invalid');
+   assert.doesNotMatch(String(error),/PRIVATE/);
+   return true;
+ });
+});
+
 const modelRejectionBody={error:{type:'invalid_request_error',code:'model_not_supported',message:'PRIVATE provider text'}};
 
 test('only Chat Completions HTTP 400 exposes a proven model rejection',async()=>{
@@ -614,6 +628,10 @@ test('the chat probe requires exact, bounded JSON evidence and leaves the origin
  invalidUtf8[invalidUtf8.indexOf(80)]=0xff; // Invalid UTF-8 inside the ignored message field.
  const cases:{body:string|typeof invalidUtf8|null;status?:number;headers?:HeadersInit;want?:string}[]=[
    {body:json,headers:{'content-type':'Application/JSON; charset=utf-8'},want:'model_not_supported'},
+   // Messages now adds an Anthropic discriminator without changing the nested code.
+   {body:JSON.stringify({type:'error',...modelRejectionBody}),want:'model_not_supported'},
+   {body:JSON.stringify({type:'error',...modelRejectionBody}),status:406},
+   {body:JSON.stringify({type:'error',error:{type:'invalid_request_error',message:'model_not_supported'}})},
    {body:json,status:406},
    {body:json,headers:{'content-type':'text/plain'}},
    {body:json,headers:{'content-type':'application/json','content-length':'8193'}},
