@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.3.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.2.0...v4.3.0) (2026-12-18)
+
+
+### Features
+
+* support native OMP marketplace installation and profile migration ([#38](https://github.com/Actu4l-Human/omp-omniroute/issues/38)) ([c12c6b7](https://github.com/Actu4l-Human/omp-omniroute/commit/c12c6b783cb5132ab955417852646c6866d1161f))
+
 ## [4.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.1.0...v4.2.0) (2026-12-18)
 
 
