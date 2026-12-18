@@ -175,6 +175,44 @@ test('Gemini details add a conditional schema caution without changing the struc
     capabilities:{tool_calling:true,structured_output:true}}]});
 });
 
+test('advertised Chat video input is a read-only fact in details and comparison',async()=>{
+  const advertised='lab/advertises-video',plain='lab/ordinary-chat';
+  const label='advertises video input (Chat video_url); not sendable from OMP';
+  const common={name:'Example chat',api_format:'chat',input_modalities:['text','image']};
+  await display(async({term,screen,resize,switched,healthIds,changes})=>{
+    resize(180,32);
+    const facts=()=>{
+      let page=screen(),all=page;
+      let position=page.match(/Facts (\d+)\/(\d+)/);
+      while(position && Number(position[1])<Number(position[2])){
+        term.press('pageDown');
+        page=screen();all+='\n'+page;
+        const next=page.match(/Facts (\d+)\/(\d+)/);
+        expect(next?.[1]).not.toBe(position[1]);
+        position=next;
+      }
+      return all;
+    };
+    query(term,advertised);term.press('enter');
+    const advertisedDetails=facts();
+    expect(advertisedDetails).toContain(`omniroute/${advertised}`);
+    expect(advertisedDetails).toContain(`Video input evidence: ${label}`);
+    expect(advertisedDetails).not.toContain('Native video_read');
+    term.press('escape');term.press('c');
+    query(term,plain);term.press('enter');
+    const plainDetails=facts();
+    expect(plainDetails).toContain(`omniroute/${plain}`);
+    expect(plainDetails).not.toContain('Video input evidence');
+    term.press('escape');term.press('c');term.press('v');
+    const comparison=facts();
+    expect(comparison).toContain('Comparison · pinned models');
+    expect(comparison).toContain(`omniroute/${advertised}`);
+    expect(comparison).toContain(`omniroute/${plain}`);
+    expect(comparison.split(label)).toHaveLength(2);
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
+  },{extra:[{...common,id:advertised,input_modalities:['text','image','video']},{...common,id:plain}]});
+});
+
 test('comparison requires two explicit pins and keeps both exact selectors visible',async()=>{
   await display(async({term,screen,resize,state,switched})=>{
     term.press('c');term.press('v');

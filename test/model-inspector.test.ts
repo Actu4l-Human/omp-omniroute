@@ -11,6 +11,7 @@ const id='cx/gpt-6.2';
 const catalog=mapCatalog({data:[{id,api_format:'responses',capabilities:{tool_calling:true}}]},config,{},true);
 const legacyGemini={id:'gemini/gemini-2.5-flash',owned_by:'gemini',root:'gemini-2.5-flash',parent:null,
   type:'chat',api_format:'chat',supported_endpoints:['chat'],capabilities:{tool_calling:true,structured_output:true}};
+const advertisedVideoInput='advertises video input (Chat video_url); not sendable from OMP';
 const registered={...catalog.models[0],id,provider:'omniroute',baseUrl:config.baseUrl,tokenizer:'o200k',
   promptCache:{short:300,long:3600},remoteCompaction:{enabled:true,api:'openai-responses',v2StreamingEnabled:true,
     endpoint:'https://private.invalid/secret',model:'private-model'}} as Model;
@@ -81,6 +82,66 @@ test('inspection omits the caution when canonical Gemini identity, tool support 
     const mapping=inspectedModel(catalog,{id:row.id,speech:false})?.mapping;
     assert.ok(mapping,`${label} should still be mapped for inspection`);
     assert.equal('structuredOutputCaution' in mapping,false,label);
+  }
+});
+
+test('inspection reports advertised Chat video input without enabling it or mistaking an override for raw metadata',()=>{
+  const id='example/chat-video';
+  const row={id,api_format:'chat',input_modalities:['text','image','video']};
+  for(const native of [true,false]){
+    const catalog=mapCatalog({data:[row]},config,{[id]:{input_modalities:['text','image']}},native);
+    const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
+    assert.ok(mapping && 'videoInputEvidence' in mapping);
+    assert.equal(mapping.videoInputEvidence,advertisedVideoInput);
+    assert.deepEqual(mapping.input,['text','image']);
+    assert.equal('videoRead' in mapping,false);
+  }
+});
+
+test('inspection requires an exact advertised video input modality on a mapped chat row',()=>{
+  const id='example/model';
+  const cases:[string,Record<string,unknown>][]=[
+    ['no modality evidence',{}],
+    ['text and image only',{input_modalities:['text','image']}],
+    ['malformed input list',{input_modalities:'video'}],
+    ['not the literal video modality',{input_modalities:['text','Video']}],
+    ['output only',{output_modalities:['video']}],
+    ['capability only',{capabilities:{video_input:true}}],
+    ['embedding',{type:'embedding',input_modalities:['text','video']}],
+  ];
+  for(const [label,fields] of cases){
+    const catalog=mapCatalog({data:[{id,...fields}]},config,{},true);
+    const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
+    assert.ok(mapping,`${label} should still be mapped for inspection`);
+    assert.equal('videoInputEvidence' in mapping,false,label);
+    assert.equal('videoRead' in mapping,false,label);
+  }
+  const rejected=mapCatalog({data:[{id,type:'other',input_modalities:['text','video']}]},config,{},true);
+  const result=inspectedModel(rejected,{id,speech:false});
+  assert.deepEqual(result?.reasons,['unsupported-type']);
+  assert.equal(result?.mapping,undefined);
+});
+
+test('only fresh verified Responses video read supersedes the advertised input warning',()=>{
+  const id='relay/one';
+  const row={id,owned_by:'relay',custom:true,api_format:'responses',supported_endpoints:['responses'],context_length:8000,
+    input_modalities:['text','image','audio','video'],capabilities:{tool_calling:true,video_read:true}};
+  const overrides:Record<string,ModelOverride>={[id]:{api:'openai-responses',verified_audio_input:true,verified_video_read:true}};
+  for(const fresh of [true,false]){
+    const catalog=mapCatalog({data:[row]},{...config,multimodal:true},overrides,true,{trustedOverrides:true,multimodalHost:true,fresh});
+    const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
+    assert.ok(mapping);
+    assert.equal(mapping.api,'openai-responses');
+    assert.deepEqual(mapping.input,fresh?['text','image','audio']:['text','image']);
+    if(fresh){
+      assert.ok('videoRead' in mapping);
+      assert.equal(mapping.videoRead,true);
+      assert.equal('videoInputEvidence' in mapping,false);
+    }else{
+      assert.equal('videoRead' in mapping,false);
+      assert.ok('videoInputEvidence' in mapping);
+      assert.equal(mapping.videoInputEvidence,advertisedVideoInput);
+    }
   }
 });
 
