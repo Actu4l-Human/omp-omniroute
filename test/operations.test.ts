@@ -438,6 +438,39 @@ test('handing an approved operation to OMP preserves output ownership, limits pr
   }
 });
 
+test('command result cards can acknowledge a job without a duplicate notice; tools and no-log cannot publish cards',async t=>{
+  const cwd=await temp(t);
+  for(const mode of ['command','tool','no-log','aborted','missing'] as const){
+    const h=fixture(),controller=new AbortController(),sent:unknown[]=[],path=mode+'.txt';
+    let start:((task:any)=>Promise<string>)|undefined;
+    Object.assign(h.ctx,{cwd,agent:{kind:'main'},toolContext:{hasUI:true},
+      startAsyncJob:(_name:string,work:typeof start)=>{start=work;return 'local-job';}});
+    Object.assign(h.provider.state,{lastSuccess:Date.now(),config:{...config,nativeTools:'approved',inspectRequests:false,
+      backgroundJobs:true,resultCards:'on',noLog:mode==='no-log'}});
+    const tool=mode==='tool'?{access:'paid' as const,proposal:'explicit',notify:()=>{},report:()=>{},progress:()=>{},queued:()=>{},charge:()=>{}}:undefined;
+    await runOperation({ctx:h.ctx,provider:h.provider,envKey:'env-key',fetchImpl:async()=>Response.json({}),
+      resultCards:async(_ctx,details,current,isPrivate)=>{
+        assert.ok(current());
+        for(const secret of [key,'test-session','env-key','resp_short'])assert.ok(isPrivate(`output-${secret}.txt`));
+        assert.equal(isPrivate('safe.txt'),false);sent.push(details);return true;
+      }},async op=>{
+      await op.confirm('Approve?','Work');
+      await op.perform!('Operation',async()=>{
+        if(mode==='missing')return;
+        await op.request('ocr',{method:'POST',body:{}});
+        if(mode==='tool'||mode==='no-log')await op.save(path,'Approved output');
+        if(!await op.resultCard?.({kind:'ocr',status:'completed'},['resp_short']))op.notify('Legacy completion.');
+      });
+    },{background:true,tool});
+    assert.ok(start);
+    if(mode==='aborted')controller.abort();
+    const job=start({signal:controller.signal,reportProgress:async()=>{}});
+    if(mode==='missing'||mode==='aborted')await assert.rejects(job,/did not confirm completion/);
+    else assert.equal(await job,'omniroute · Operation completed. See the local receipt for details.');
+    assert.deepEqual(sent,mode==='command'?[{kind:'ocr',status:'completed'}]:[]);
+    assert.equal(h.notices.includes('Legacy completion.'),mode==='tool'||mode==='no-log');
+  }
+});
 test('accepted background work outlives the foreground turn and cannot report completion without a receipt',async()=>{
   for(const receipt of [true,false]){
     const h=fixture(),turn=new AbortController(),job=new AbortController();

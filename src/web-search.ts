@@ -3,7 +3,7 @@ import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-coding-agent/web/search/types';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
-import type {OperationCommand} from './operations.ts';
+import type {Operation,OperationCommand} from './operations.ts';
 import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
 import {providerDisabled} from './registry-guard.ts';
 
@@ -136,16 +136,42 @@ export class SearchMetrics {
   }
 }
 
+const maxProviders=200;
+async function listProviders(op:Operation):Promise<void>{
+  if(!op.current())return;
+  let payload:unknown;
+  try{payload=await op.request('search',{method:'GET'});}
+  catch(error){
+    if(error instanceof GatewayError && (error.status===401||error.status===403))throw new GatewayError(`omniroute search providers could not be listed: the key was refused (HTTP ${error.status}).`,'http',error.status);
+    if(error instanceof GatewayError && error.status===404)throw new GatewayError('omniroute search provider listing is unavailable on this gateway (HTTP 404).','http',404);
+    throw error;
+  }
+  if(!op.current())return;
+  const root=asRecord(payload),data=root?.data;
+  if(root?.object!=='list'||!Array.isArray(data))throw new GatewayError('The gateway returned an invalid search provider list.','invalid-shape');
+  const rows=data.slice(0,maxProviders).flatMap(item=>{
+    const p=asRecord(item),name=op.safe(p?.name,120),id=op.safe(p?.id,120);
+    if(!p||!name||!id)return [];
+    const types=Array.isArray(p.search_types)?p.search_types.slice(0,8).map(t=>op.safe(t,24)).filter(Boolean):[];
+    return [{cells:[name,id,types.join(', ')||'—']}];
+  });
+  await op.report({title:'omniroute search providers',headers:['Provider','ID','Search types'],rows,
+    empty:'The gateway lists no search providers.',
+    notes:['A listed provider is not proof that this key or the gateway has credentials, quota or access for it. The list is gateway-wide and is not a readiness check; searches can be billed.',
+      ...(data.length>maxProviders?[`First ${maxProviders} providers only.`]:[])]});
+}
+
 export function searchCommands(metrics:SearchMetrics):OperationCommand[] {
-  return [{name:'online search',description:'Show local omniroute search stats',async run(op,args){
+  return [{name:'online search',description:'Show local omniroute search stats or list gateway search providers: [stats|providers]',async run(op,args){
     const action=args.trim();
-    if(action && action!=='stats')throw new GatewayError('Usage: /omniroute online search stats','config');
+    if(action==='providers')return listProviders(op);
+    if(action && action!=='stats')throw new GatewayError('Usage: /omniroute online search [stats|providers]','config');
     if(!op.current())return;
     const cells=metrics.stats(op.hash(metricsScope));
     await op.report({title:'omniroute search stats',headers:['Responses','Cached','Reported queries','Reported tokens','Reported cost'],
       rows:cells?[{cells}]:[],empty:'No recorded search responses for this gateway and key.',
       notes:['In-memory totals since activation or reset. Cached includes coalesced gateway responses. Missing usage is not estimated.']});
-  },complete:prefix=>'stats'.startsWith(prefix)?['stats']:[]}];
+  },complete:prefix=>['stats','providers'].filter(choice=>choice.startsWith(prefix))}];
 }
 
 type HostedRetry={fingerprint:string;expires:number};

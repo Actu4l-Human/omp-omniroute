@@ -1,3 +1,4 @@
+import {commandWords} from './command-args.ts';
 import {isModelId} from './catalog.ts';
 import {canWatch,watchRemote,statusTimeoutMs} from './background.ts';
 import {asRecord,GatewayError,MAX_MEDIA_BYTES} from './gateway.ts';
@@ -25,18 +26,6 @@ const live=(op:Operation)=>op.current() && !op.signal.aborted;
 const inScope=(op:Operation,menu:boolean)=>live(op) && (!menu || op.interactive);
 const supported=(value:unknown):value is Endpoint=>endpoints.some(endpoint=>value===endpoint);
 const safeId=(op:Operation,value:unknown,pattern:RegExp):value is string=>typeof value==='string' && pattern.test(value) && !op.hasSecret(value);
-
-function words(input:string):string[]{
-  if(input.length>2048 || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(input))refuse(help);
-  const args=input.trim(),lexer=/\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"']+))(?=\s|$)/y;
-  const parsed:string[]=[];
-  for(let end=0;end<args.length;end=lexer.lastIndex){
-    const match=lexer.exec(args);
-    if(!match)refuse(help);
-    parsed.push(match[1]??match[2]??match[3]);
-  }
-  return parsed;
-}
 
 function filename(op:Operation,name:string|undefined,nested=false):string{
   if(!name || !/\.jsonl$/i.test(name) || op.hasSecret(name))refuse('Choose a .jsonl file in the working directory.');
@@ -492,8 +481,8 @@ async function inspect(op:Operation,action:'status'|'watch'|'cancel'|'result',[i
       return;
     }
     op.notify(`Batch ${op.safe(id)}: ${cancelled.status}.`);
-    const card=op.resultCard?batchCard(cancelled.status,receipt?.proof):undefined;
-    if(card)await emitBatchCard(op,cancelled,card);
+    const cancellationCard=op.resultCard?batchCard(cancelled.status,receipt?.proof):undefined;
+    if(cancellationCard)await emitBatchCard(op,cancelled,cancellationCard);
     return;
   }
   const errors=flag==='--errors',chosen=errors?batch.errors:batch.output;
@@ -563,7 +552,7 @@ async function batchMenu(op:Operation){
 
 async function run(op:Operation,args:string){
   try{
-    const parsed=words(args);
+    const parsed=commandWords(args)??refuse(help);
     if(!parsed.length && op.interactive)return await batchMenu(op);
     const [action='list',...params]=parsed;
     if(action==='list' && !params.length)await list(op);

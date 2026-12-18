@@ -43,6 +43,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     catalogOwner:'openai',cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
   const confirms:{title:string;detail:string;initial?:number}[]=[];
   const notices:string[]=[];
+  const progress:unknown[][]=[];
   const calls:{url:string;method?:string;redirect?:string;key:string|null;body:unknown}[]=[];
   const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,modelRegistry:{
     getApiKeyForProvider:()=>settings.key(),
@@ -56,6 +57,8 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     notify:(message:string)=>notices.push(message),confirm:(title:string,detail:string,options?:{initialIndex?:number})=>{
       marks.push('confirm');confirms.push({title,detail,initial:options?.initialIndex});return settings.confirm();
     },
+    setWorkingMessage:(...args:unknown[])=>progress.push(['working',...args]),
+    setStatus:(...args:unknown[])=>progress.push(['status',...args]),
   }} as unknown as ExtensionCommandContext;
   const config=readConfig({OMNIROUTE_BASE_URL:root,OMNIROUTE_RESULT_CARDS:options.cards,OMNIROUTE_NO_LOG:options.noLog?'true':undefined,
     OMNIROUTE_BACKGROUND_JOBS:options.background?'true':undefined});
@@ -77,32 +80,70 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     const card=projectResultCard(details,isPrivate);
     if(!card)return false;
     cards.push(card);
-    return true;
+    return details.path===card.path;
   };
   const action=registerImageEdit({pi:pi as unknown as ExtensionAPI,add:pi.registerCommand},config,fetchImpl,provider,undefined,
     options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
     undefined,resultCards);
   const run=(args=command)=>commands.get('media edit')!.handler(args,ctx);
-  return {cwd,file,put,notices,cards,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
+  return {cwd,file,put,notices,progress,cards,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
 }
 
 const editInput={model,output:'result.png',images:['input.png'],prompt};
 
+for(const outcome of ['save','HTTP failure','abort'] as const)test(`foreground image edit clears its working label on ${outcome}`,async t=>{
+  const dispatched=Promise.withResolvers<AbortSignal>(),reply=Promise.withResolvers<Response>();
+  const h=harness(t,init=>{assert.ok(init?.signal);h.progress.push(['POST']);dispatched.resolve(init.signal);return reply.promise;});
+  h.settings.confirm=async()=>{h.progress.push(['confirm']);return true;};
+  h.ctx.ui.notify=message=>{h.progress.push(['notify']);h.notices.push(message);};
+  const work=h.run();
+  const pending=[['confirm'],['working','OmniRoute: Image edit …'],['status','omniroute-foreground','OmniRoute: Image edit …'],['POST']];
+  try{
+    const signal=await Promise.race([dispatched.promise,work.then(()=>assert.fail('Image edit ended before dispatch'))]);
+    assert.deepEqual(h.progress,pending);
+    assert.equal(h.files().includes('result.png'),false);
+    if(outcome==='abort'){
+      h.events.get('session_shutdown')!();
+      assert.equal(signal.aborted,true);
+      await work;
+    }
+  }finally{
+    reply.resolve(outcome==='HTTP failure'?Response.json({}, {status:503}):result());
+    await work;
+  }
+  assert.deepEqual(h.progress,[...pending,['working'],['status','omniroute-foreground',undefined],['notify']]);
+  assert.equal(h.calls.length,1);
+  if(outcome==='save'){
+    assert.deepEqual(h.files(),['input.png','result.png']);
+    assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+    assert.match(h.notices[0],/Image saved to result\.png/);
+  }else{
+    assert.deepEqual(h.files(),['input.png']);
+    assert.match(h.notices[0],outcome==='HTTP failure'?/HTTP 503/:/may have been charged/i);
+  }
+});
+
 test('image edit cards follow local publication, replacing the save notice without exposing remote IDs',async t=>{
   const h=harness(t,()=>Response.json({data:[{b64_json:png,id:'short-id',request_id:'private-id'}]}),{
-    cards:'on',beforeCard:()=>assert.equal(readFileSync(h.file('result.png')).toString('base64'),png),
+    cards:'on',beforeCard:()=>{
+      assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+      h.progress.push(['card']);
+    },
   });
   await h.run();
   assert.deepEqual(h.cards.map(({elapsedMs,...card})=>{
     assert.ok(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0);
     return card;
   }),[{kind:'imageEdit',status:'completed',modelId:model,path:'./result.png',bytes:Buffer.from(png,'base64').length}]);
+  assert.deepEqual(h.progress,[['working','OmniRoute: Image edit …'],['status','omniroute-foreground','OmniRoute: Image edit …'],
+    ['working'],['status','omniroute-foreground',undefined],['card']]);
   assert.deepEqual(h.notices,[]);
 
   const privateName=harness(t,()=>Response.json({data:[{b64_json:png,request_id:'short-id'}]}),{cards:'on'});
   await privateName.run(command.replace('result.png','short-id.png'));
   assert.equal(readFileSync(privateName.file('short-id.png')).toString('base64'),png);
   assert.deepEqual(privateName.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'imageEdit',status:'completed',modelId:model}]);
+  assert.deepEqual(privateName.notices,['Image saved to short-id.png.']);
 });
 
 test('native image edit keeps its job completion when a result card replaces the save notice',async t=>{
@@ -117,10 +158,36 @@ test('native image edit keeps its job completion when a result card replaces the
   assert.ok(outcome);
   assert.match(await outcome,/completed\. See the local receipt for details\./);
   assert.equal(h.calls.length,1);
+  assert.deepEqual(h.progress,[]);
   assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
   assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'imageEdit',status:'completed',modelId:model,
     path:'./result.png',bytes:Buffer.from(png,'base64').length}]);
   assert.doesNotMatch(JSON.stringify(h.notices),/Image saved/);
+});
+
+test('a saved background image keeps its completion when an unrelated credential revision interrupts the card',async t=>{
+  const credentials={generation:1};
+  const h=harness(t,result,{cards:'on',background:true,beforeCard:()=>{credentials.generation++;}});
+  Object.assign(h.ctx.modelRegistry,{authStorage:{credentials}});
+  let outcome:Promise<string>|undefined;
+  Object.assign(h.ctx,{startAsyncJob:(_name:string,start:Function)=>{
+    outcome=start({signal:new AbortController().signal,reportProgress:async()=>{}});
+    return 'local-image-job';
+  }});
+  await h.run(`--background ${command}`);
+  assert.ok(outcome);
+  assert.match(await outcome,/completed\. See the local receipt/);
+  assert.equal(h.calls.length,1);
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+  assert.deepEqual(h.cards,[]);
+  assert.ok(h.notices.includes('Image saved to result.png.'));
+});
+
+test('a saved image still reports its location when its model disappears during card delivery',async t=>{
+  const h=harness(t,result,{cards:'on',beforeCard:()=>{h.settings.disabled=true;}});
+  await h.run();
+  assert.deepEqual(h.cards,[]);
+  assert.deepEqual(h.notices,['Image saved to result.png.']);
 });
 
 test('no-log and changes to the edit credential or branch prevent transcript delivery',async t=>{
@@ -137,6 +204,7 @@ test('no-log and changes to the edit credential or branch prevent transcript del
     await h.run();
     assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
     assert.deepEqual(h.cards,[]);
+    if(stop==='branch')assert.deepEqual(h.notices,[]);
   });
 });
 test('image form rejects timed-out defaults, then asks separately before sending the chosen references',async t=>{
@@ -144,8 +212,11 @@ test('image form rejects timed-out defaults, then asks separately before sending
   const data={...editInput,images:'input.png'};
   Object.assign(h.ctx.ui,{formDialog:async()=>({data,timedOut:true})});
   await h.run('form');assert.deepEqual(h.calls,[]);assert.deepEqual(h.confirms,[]);
+  assert.deepEqual(h.progress,[]);
   Object.assign(h.ctx.ui,{formDialog:async()=>({data})});
   await h.run('form');assert.equal(h.confirms.length,1);assert.equal(h.calls.length,1);
+  assert.deepEqual(h.progress,[['working','OmniRoute: Image edit …'],['status','omniroute-foreground','OmniRoute: Image edit …'],
+    ['working'],['status','omniroute-foreground',undefined]]);
   assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
 });
 
@@ -169,6 +240,7 @@ test('an agent-proposed image edit needs independent local read and paid upload 
     await h.action.run(op,editInput);assert.equal(approvals,2);
     assert.equal(h.calls.length,state==='success'?1:0);
     if(state==='success')assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+    assert.deepEqual(h.progress,[]);
     assert.deepEqual(h.cards,[]);
     if(state==='queued-cancel'){assert.ok(skipped);skipped();h.ctx.isIdle=()=>true;await h.run();assert.equal(h.calls.length,1);}
   }
@@ -231,9 +303,11 @@ test('help, non-TUI and declined consent never upload',async t=>{
   for(const mode of ['rpc','acp','print'] as const){h.ctx.mode=mode;await h.run();}
   assert.deepEqual(h.marks,[]);
   h.ctx.mode='tui';
-  h.settings.confirm=async()=>false;
+  h.settings.confirm=async()=>{h.progress.push(['confirm']);return false;};
   await h.run();
   assert.deepEqual(h.marks,['key','confirm']);
+  assert.deepEqual(h.progress,[['confirm']]);
+  assert.deepEqual(h.calls,[]);
   assert.deepEqual(h.files(),['input.png']);
   assert.deepEqual(h.cards,[]);
 });

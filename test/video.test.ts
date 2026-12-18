@@ -51,10 +51,13 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const requests:{url:string;method?:string;body?:unknown;auth:string|null}[]=[];
   const marks:(string|null)[]=[];
   const notices:{message:string;type?:string}[]=[];
+  const progress:unknown[][]=[];
   const source=async()=>assert.fail('Unexpected web search');
   const ctx={cwd,mode:'tui',hasUI:true,isIdle:()=>true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
     modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
-    ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
+    ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type}),
+      setWorkingMessage:(...args:unknown[])=>progress.push(['working',...args]),
+      setStatus:(...args:unknown[])=>progress.push(['status',...args])}} as unknown as ExtensionCommandContext;
   const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs,backgroundJobs:!!(options.monitors || options.background),
     resultCards:options.cards??config.resultCards,noLog:options.noLog??config.noLog};
   const cards:ResultCardDetails[]=[];
@@ -78,7 +81,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     const card=projectResultCard(details,isPrivate);
     if(!card)return false;
     cards.push(card);
-    return true;
+    return details.path===card.path;
   };
   const action=registerVideo({pi,add:pi.registerCommand},settings,fetchImpl,options.wireSessionId,
     options.catalog,options.owns,options.ownsCatalog,options.guard,foreground,
@@ -113,7 +116,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute media video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,cards,settings,cwd,action,inspection,
+  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,progress,cards,settings,cwd,action,inspection,
     transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
@@ -551,8 +554,23 @@ test('oversized inline JSON envelopes are refused before publishing generation o
 });
 
 test('video generation preserves the gateway model and prompt and writes only the requested MP4 with the session credential',async t=>{
-  const h=harness(t,()=>Response.json({created:123,data:[{...item,file_name:'other.mp4'}]}));
-  await h.run(generate);
+  const dispatched=Promise.withResolvers<void>(),reply=Promise.withResolvers<Response>();
+  const h=harness(t,()=>{h.progress.push(['POST']);dispatched.resolve();return reply.promise;});
+  h.ctx.ui.confirm=async()=>{h.progress.push(['confirm']);return true;};
+  const notify=h.ctx.ui.notify;
+  h.ctx.ui.notify=(message,type)=>{h.progress.push(['notify']);notify(message,type);};
+  const work=h.run(generate);
+  const pending=[['confirm'],['working','OmniRoute: Video generation …'],
+    ['status','omniroute-foreground','OmniRoute: Video generation …'],['POST']];
+  try{
+    await Promise.race([dispatched.promise,work.then(()=>assert.fail('Video generation ended before dispatch'))]);
+    assert.deepEqual(h.progress,pending);
+    assert.deepEqual(h.files(),[]);
+  }finally{
+    reply.resolve(Response.json({created:123,data:[{...item,file_name:'other.mp4'}]}));
+    await work;
+  }
+  assert.deepEqual(h.progress,[...pending,['working'],['status','omniroute-foreground',undefined],['notify']]);
   assert.deepEqual(h.requests,[{url:`${root}/v1/videos/generations`,method:'POST',auth:`Bearer ${key}`,
     body:{model:'provider/family/model-v1.1',prompt,response_format:'b64_json'}}]);
   assert.deepEqual(h.files(),['clip.mp4']);
@@ -564,7 +582,10 @@ test('video generation preserves the gateway model and prompt and writes only th
 
 test('command video cards replace only clean saves and omit filenames containing a response identifier',async t=>{
   const h=harness(t,()=>Response.json({data:[{...item,request_id:'short-id',private:prompt}]}),undefined,{
-    cards:'on',beforeCard:()=>assert.deepEqual(h.clip(h.cards.length?'clip-short-id.mp4':'clip.mp4'),video),
+    cards:'on',beforeCard:()=>{
+      assert.deepEqual(h.clip(h.cards.length?'clip-short-id.mp4':'clip.mp4'),video);
+      h.progress.push(['card']);
+    },
   });
   await h.run(generate);
   await h.run(generate.replace('clip.mp4','clip-short-id.mp4'));
@@ -577,7 +598,18 @@ test('command video cards replace only clean saves and omit filenames containing
     {kind:'video',status:'completed',modelId:'provider/family/model-v1.1',path:'./clip.mp4',bytes:video.byteLength},
     {kind:'video',status:'completed',modelId:'provider/family/model-v1.1'},
   ]);
-  assert.deepEqual(h.notices,[]);
+  const delivery=[['working','OmniRoute: Video generation …'],['status','omniroute-foreground','OmniRoute: Video generation …'],
+    ['working'],['status','omniroute-foreground',undefined],['card']];
+  assert.deepEqual(h.progress,[...delivery,...delivery]);
+  assert.deepEqual(h.notices,[{message:`Saved clip-short-id.mp4 (${video.byteLength} bytes).`,type:'info'}]);
+});
+
+test('declining video generation does not open a working label or dispatch',async t=>{
+  const h=harness(t,()=>assert.fail('Declined video generation reached fetch'));
+  h.ctx.ui.confirm=async()=>{h.progress.push(['confirm']);return false;};
+  await h.run(generate);
+  assert.deepEqual(h.progress,[['confirm']]);
+  assert.deepEqual(h.requests,[]);
 });
 
 test('video keeps its save notice without a terminal card for a pending or unknown generation status',async t=>{
@@ -918,6 +950,7 @@ test('only confirmed Fal cancellation stops a live watch and asks OMP to cancel 
       reply.resolve(completed);
       assert.match(await finished,status==='CANCELLED'?/monitoring stopped locally/:/COMPLETED/,status);
       assert.equal(h.requests.length,2,status);
+      assert.deepEqual(h.progress,[]);
     }finally{
       controller.abort();
       reply.resolve(completed);
@@ -965,12 +998,18 @@ test('[S-7] a stalled generation body is cancelled at the deadline without sugge
 
 test('[S-7] a preflight collision and a denied generation are not indeterminate charges',async t=>{
   const h=harness(t,()=>new Response(privateDetail,{status:403}));
+  const notify=h.ctx.ui.notify;
+  h.ctx.ui.notify=(message,type)=>{h.progress.push(['notify']);notify(message,type);};
   writeFileSync(join(h.cwd,'clip.mp4'),'keep');
   await h.run(generate);
   assert.deepEqual(h.requests,[]);
+  assert.deepEqual(h.progress,[['notify']]);
   assert.match(h.notices.at(-1)!.message,/already exists/i);
+  h.progress.length=0;
   await h.run(generate.replace('clip.mp4','other.mp4'));
   assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+  assert.deepEqual(h.progress,[['working','OmniRoute: Video generation …'],['status','omniroute-foreground','OmniRoute: Video generation …'],
+    ['working'],['status','omniroute-foreground',undefined],['notify']]);
   assert.match(h.notices.at(-1)!.message,/denied/i);
   assert.doesNotMatch(JSON.stringify(h.notices),/charged|resubmit|private-error|fixture-effective/i);
   assert.deepEqual(h.files(),['clip.mp4']);
@@ -1650,6 +1689,7 @@ for(const action of ['generate','queue'] as const){
     assert.ok(outcome);
     assert.match(await outcome,/completed\. See the local receipt for details\./);
     assert.equal(h.requests.length,1);
+    assert.deepEqual(h.progress,[]);
     assert.equal(h.cards.length,1);
     if(action==='generate'){
       assert.deepEqual(h.clip(),video);
@@ -1675,6 +1715,7 @@ test('video tools use typed generation fields and keep prompt flags inert in an 
     {action:'generate',model:videoModel,output:'clip.mp4',prompt:text,duration:8});
   assert.deepEqual(h.cards,[]);
   assert.deepEqual(h.requests.map(r=>r.body),[{model:videoModel,prompt:text,response_format:'b64_json',duration:8}]);
+  assert.deepEqual(h.progress,[]);
   assert.deepEqual(h.clip(),video);
   assert.doesNotMatch(JSON.stringify(h.notices),/--seed|fixture-effective/);
 });
@@ -1936,6 +1977,7 @@ test('recovering a terminal Fal receipt emits one opaque card and preserves the 
   assert.equal(h.requests.length,2);
   assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'falVideo',status:'completed',modelId:endpoint,
     receiptId:credentialDigest(key,config.baseUrl,job).slice(0,12)}]);
+  assert.deepEqual(h.progress,[]);
   assert.match(h.notices.at(-1)!.message,/Recovery may have submitted a new paid job/);
   assert.ok(h.notices.at(-1)!.message.includes(`media video poll ${job}`));
 });
@@ -1962,6 +2004,7 @@ test('plain queue, generation and polling never carry a reservation key or pinne
   for(const args of [generate,queue,poll]){
     const h=harness(t,()=>args===generate?Response.json({data:[item]}):Response.json({id:job,status:'IN_QUEUE'}));
     await h.run(args);
+    if(args!==generate)assert.deepEqual(h.progress,[]);
     assert.deepEqual(h.marks,[null]);
     const {body}=h.requests[0];
     assert.ok(body===undefined || typeof body==='object' && body!==null && !('connection_id' in body));

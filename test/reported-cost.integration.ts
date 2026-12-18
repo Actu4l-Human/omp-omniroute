@@ -977,6 +977,9 @@ test('model_not_supported: generic HTTP errors do not become a learned model rej
       expect(JSON.parse(latest),label).not.toHaveProperty('gatewayErrorCode');
       expect(latest,label).not.toContain(privateRejection);
     }
+  });
+  // Active bindings in one registry intentionally share provider controls.
+  await withNativeRegistry(async(registry,bind)=>{
     const disabledId='model-rejection-inspection-off';
     const disabled=await bind(disabledId,{OMNIROUTE_INSPECT_REQUESTS:'false'});
     const result=await rejectNativeModel(registry.find('omniroute',chatRow.id)!,{sessionId:disabledId},

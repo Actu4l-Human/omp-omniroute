@@ -89,7 +89,7 @@ test('transcript completion stays in the sessions leaf and offers only relevant 
     ['messages as_abc --limit=5 --o','messages as_abc --limit=5 --order'],
   ])assert.deepEqual(f.complete('usage sessions '+prefix),['usage sessions '+expected]);
   assert.deepEqual(f.complete('usage sessions messages current --limit 5 --'),[
-    'usage sessions messages current --cursor','usage sessions messages current --order',
+    'usage sessions messages current --limit 5 --cursor','usage sessions messages current --limit 5 --order',
   ]);
   assert.deepEqual(f.lookups,[]);
   assert.deepEqual(f.requests,[]);

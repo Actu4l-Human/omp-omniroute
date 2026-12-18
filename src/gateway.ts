@@ -1,7 +1,7 @@
 import type { Config } from './catalog.ts';
 import {stripDisplayControls,validCredential} from './redaction.ts';
 import {operationHints,type GatewayHints} from './telemetry.ts';
-export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'meStatus' | 'meUsage';
+export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
 type RequestEndpoint = 'search' | 'video' | 'imageEdit' | 'falSubmit' | 'falStatus';
 export type GatewayErrorCode = 'config' | 'cancelled' | 'timeout' | 'network' | 'http' | 'too-large' | 'too-deep' | 'invalid-json' | 'invalid-shape';
 const policyErrors={
@@ -13,25 +13,31 @@ const policyErrors={
 type GatewayPolicyCode=keyof typeof policyErrors;
 // Only expose a stable protocol code, never a server-supplied message or identifier.
 const operationErrors:Record<string,true>={
-  persistent_stale_discovery:true,persistent_access_revoked:true,persistent_not_offered:true,persistent_version_mismatch:true,
+  model_not_found:true,persistent_stale_discovery:true,persistent_access_revoked:true,persistent_not_offered:true,persistent_version_mismatch:true,
   persistent_unsupported_transport:true,persistent_steering_unsupported:true,connection_unavailable:true,not_found:true,
   LEASE_SCOPE_REQUIRED:true,LEASE_KEY_CONFIGURATION_INVALID:true,LEASE_CAPACITY_UNAVAILABLE:true,LEASE_FENCE_STALE:true,
   LEASE_CONNECTION_MISMATCH:true,LEASE_NO_ELIGIBLE_CONNECTION:true,LEASE_ELIGIBILITY_UNAVAILABLE:true,LEASE_MODEL_INVALID:true,
 };
+export const MODEL_UNAVAILABLE_MESSAGE='Model unavailable on this gateway route (model_not_supported)';
 export class GatewayError extends Error {
   readonly code: GatewayErrorCode;
   readonly status?: number;
   readonly policyCode?: GatewayPolicyCode;
   readonly serviceCode?:string;
-  constructor(message:string,code:GatewayErrorCode,status?:number,policyCode?:GatewayPolicyCode,serviceCode?:string){
+  readonly retryAfterSeconds?:number;
+  constructor(message:string,code:GatewayErrorCode,status?:number,policyCode?:GatewayPolicyCode,serviceCode?:string,retryAfterSeconds?:number){
     super(message);this.name='GatewayError';this.code=code;this.status=status;
-    this.policyCode=policyCode;
-    if(serviceCode && Object.hasOwn(operationErrors,serviceCode))this.serviceCode=serviceCode;
+    this.policyCode=policyCode;this.retryAfterSeconds=retryAfterSeconds;
+    if(serviceCode && (Object.hasOwn(operationErrors,serviceCode) ||
+      serviceCode==='model_not_supported' && code==='http' && status===400))this.serviceCode=serviceCode;
   }
 }
 /** Fal job receipts and gateway request references use local randomUUIDs, not upstream IDs. */
+export function isFalJobId(value:unknown):value is string{
+  return typeof value==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
 export function localFalId(value:unknown,key:string,input:string):string|undefined {
-  if(typeof value==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value) &&
+  if(isFalJobId(value) &&
     !value.includes(key) && !key.includes(value) && !input.includes(value) && !(input.length>=8 && value.includes(input)))return value;
 }
 /** A failed submission may be billable. Keep the recovery ID out of serialized errors. */
@@ -43,10 +49,11 @@ export class FalSubmissionError extends GatewayError {
   }
   get requestId(){return this.#requestId;}
 }
-export type GatewayFailure = 'unauthorized' | 'unreachable' | 'invalid';
+export type GatewayFailure = 'unauthorized' | 'unreachable' | 'invalid' | 'model-unavailable';
 /** Coarse, display-safe classification of a gateway failure. Cancellation and foreign errors are not gateway failures. */
 export function classifyGatewayError(error: unknown): GatewayFailure | undefined {
   if(!(error instanceof GatewayError) || error.code==='cancelled') return undefined;
+  if(error.code==='http' && error.status===400 && error.serviceCode==='model_not_supported') return 'model-unavailable';
   if(error.code==='http' && (error.status===401 || error.status===403)) return 'unauthorized';
   if(error.code==='timeout' || error.code==='network') return 'unreachable';
   if(error.code==='http' && error.status!==undefined && (error.status===408 || error.status===429 || error.status>=500)) return 'unreachable';
@@ -74,7 +81,8 @@ function gatewayBase(config:Config){
 }
 export function gatewayUrl(config: Config, endpoint: GatewayEndpoint, suffix = '', query?: string): string {
   const {base,path}=gatewayBase(config);
-  if(endpoint==='sessions' && suffix && !/^\/[\w.:%-]*$/.test(suffix)) throw new GatewayError('Invalid OmniRoute session id','config');
+  if(endpoint==='sessionMessages' && suffix.length<2)throw new GatewayError('Invalid OmniRoute session id','config');
+  if((endpoint==='sessions'||endpoint==='sessionMessages') && suffix && !/^\/[\w.:%-]*$/.test(suffix)) throw new GatewayError('Invalid OmniRoute session id','config');
   if(endpoint==='models' || endpoint==='judges'){
     base.pathname=path+(endpoint==='models'?'/models':'/systemone/models');
     base.search=query??'';
@@ -83,8 +91,8 @@ export function gatewayUrl(config: Config, endpoint: GatewayEndpoint, suffix = '
   else if(endpoint==='usage'){base.pathname=path.slice(0,-3)+'/api/usage/om-usage';base.search='?format=json';}
   else if(endpoint==='meStatus')base.pathname=path+'/me/status';
   else if(endpoint==='meUsage'){base.pathname=path+'/me/usage';base.search=query??'';}
-  else if(endpoint==='sessions'){
-    const expected=path+'/me/sessions'+suffix;base.pathname=expected;
+  else if(endpoint==='sessions'||endpoint==='sessionMessages'){
+    const expected=path+'/me/sessions'+suffix+(endpoint==='sessionMessages'?'/messages':'');base.pathname=expected;
     // The URL setter resolves dot segments; any change means the id escaped /me/sessions.
     if(base.pathname!==expected)throw new GatewayError('Invalid OmniRoute session id','config');
     base.search=query??'';
@@ -128,7 +136,7 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
 export interface OperationOptions {
   onServedModel?:(served:string)=>void;
   onHints?:(hints:GatewayHints)=>void;
-  method?:'GET'|'POST'|'DELETE';
+  method?:'GET'|'POST'|'DELETE'|'PATCH';
   query?:Record<string,string>;
   body?:unknown;
   response?:'json'|'text'|'bytes'|'auto';
@@ -138,19 +146,41 @@ export interface OperationOptions {
 
 // Paths are relative to the configured /v1 surface. No host, escaped path,
 // management endpoint, absolute fallback or server-supplied URL is accepted.
-const getPath=/^(?:combos|auto-combo\/[a-zA-Z0-9:_-]{1,128}\/candidates|explain\/routing|me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|responses\/[a-zA-Z0-9_-]{1,128}|files(?:\/[a-zA-Z0-9_-]{1,160}(?:\/content)?)?|batches(?:\/[a-zA-Z0-9_-]{1,160})?|images\/upscale|music\/generations|voices|providers\/fishaudio\/voices)$/;
-const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|ocr|images\/upscale|audio\/translations|music(?:\/generations)?|sound-generation)$/;
-const deletePath=/^(?:files|batches)\/[a-zA-Z0-9_-]{1,160}$/;
+const getPath=/^(?:combos|search|fal\/models|models\/(?!health$)[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}(?:\/[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}){0,5}|auto-combo\/[a-zA-Z0-9:_-]{1,128}\/candidates|explain\/routing|me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|responses\/[a-zA-Z0-9_-]{1,128}|files(?:\/[a-zA-Z0-9_-]{1,160}(?:\/content)?)?|batches(?:\/[a-zA-Z0-9_-]{1,160})?|images\/upscale|music\/generations|voices|providers\/fishaudio\/voices)$/;
+const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|segment|ocr|images\/upscale|audio\/translations|music(?:\/generations)?|sound-generation)$/;
+const deletePath=/^(?:batches\/batch_[a-f0-9]{24}|files\/file-[a-f0-9]{24}|fal\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/;
+const patchPath=/^me\/quota\/[a-z0-9][a-z0-9._-]{0,63}$/;
+function lendingBody(value:unknown):boolean{
+  const body=asRecord(value);
+  if(!body || !Object.keys(body).every(k=>k==='pool'||k==='lendingPercent'||k==='lendingUntil'))return false;
+  const {pool,lendingPercent:percent,lendingUntil:until}=body;
+  if(typeof pool!=='string'||!/^qpr_[0-9a-f]{32}$/.test(pool)||typeof percent!=='number'||!Number.isInteger(percent)||percent<0||percent>100)return false;
+  return until===undefined || percent>0 && typeof until==='number' && Number.isSafeInteger(until) && until>=100_000_000_000 && until<=8_640_000_000_000_000;
+}
+
+function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,path:string,query:OperationOptions['query']):boolean{
+  if(query===undefined)return true;
+  if(method==='DELETE'||method==='PATCH')return false;
+  if(method!=='GET')return true;
+  if(path==='search'||/^(?:files|batches)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
+  if(path!=='fal/models' && path!=='batches' && path!=='files')return true;
+  if(!asRecord(query))return false;
+  const keys=Object.keys(query);
+  const allowed=path==='fal/models'?(keys.length===1 && keys[0]==='endpoint_id'?['endpoint_id']:['q','category','limit','cursor']):
+    path==='files'?['limit','after','purpose']:['limit','after'];
+  return keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0);
+}
 
 export async function requestOperation(config:Config,key:string,fetchImpl:typeof fetch,path:string,
   options:OperationOptions={},signal?:AbortSignal,leaseOwner?:string):Promise<unknown> {
   const {method='GET',query,body,timeoutMs=config.timeoutMs,maxBytes=MAX_JSON_BYTES,response='json'}=options;
-  const routes=method==='GET'?getPath:method==='POST'?postPath:method==='DELETE'?deletePath:undefined;
+  const routes=method==='GET'?getPath:method==='POST'?postPath:method==='DELETE'?deletePath:method==='PATCH'?patchPath:undefined;
   const falStatus=method==='GET' && /^fal\/jobs\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(path) &&
     query?.result==='false' && Object.keys(query).length===1;
   const retrieval=method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !query;
   const health=method==='GET' && path==='models/health' && !!query?.ids && Object.keys(query).length===1;
-  if(!falStatus && !retrieval && !health && !routes?.test(path) || method!=='POST' && body!==undefined || path==='session-leases' && !leaseOwner ||
+  if(!falStatus && !retrieval && !health && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
+    method!=='POST' && method!=='PATCH' && body!==undefined || method==='PATCH' && !lendingBody(body) || path==='session-leases' && !leaseOwner ||
     leaseOwner!==undefined && (path!=='session-leases' || !/^vlo_[\w-]{43}$/.test(leaseOwner)) ||
     !Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>MAX_MEDIA_BYTES || timeoutMs>600_000){
     throw new GatewayError('Invalid omniroute operation or limit','config');
@@ -159,7 +189,8 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   base.pathname=`${root}/${path}`;
   if(query)base.search=new URLSearchParams(query).toString();
   if(base.pathname!==`${root}/${path}` || base.search.length>4096)throw new GatewayError('Invalid omniroute operation path','config');
-  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval});
+  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
+    chatCompletions:retrieval && path==='chat/completions'});
   if(retrieval && options.onServedModel){
     const served=result.headers.get('x-omniroute-model');
     if(served!==null)options.onServedModel(/^[a-z0-9][\w.:/+()-]{0,299}$/i.test(served) && !served.includes(key)?served:'');
@@ -225,13 +256,45 @@ async function readResponse(response:Response,max:number,signal:AbortSignal,expi
   return {payload,bytes};
 }
 
-async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean):Promise<GatewayError>{
+function hasJsonErrorBody(response:Response):boolean {
+  return /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'');
+}
+
+function modelRejection(status:number,payload:unknown):'model_not_supported'|undefined {
+  if(status===400 && asRecord(asRecord(payload)?.error)?.code==='model_not_supported')return 'model_not_supported';
+}
+
+/** Inspect only the clone; the SDK still owns the real body and its cancellation. */
+export async function readChatModelRejection(response:Response,signal?:AbortSignal):Promise<'model_not_supported'|undefined> {
+  if(response.status!==400 || signal?.aborted || !hasJsonErrorBody(response) || response.bodyUsed ||
+    !response.body || response.body.locked || Number(response.headers.get('content-length'))>MAX_ERROR_BYTES)return;
+  const deadline=new AbortController();
+  const observed=signal?AbortSignal.any([signal,deadline.signal]):deadline.signal;
+  const expiresAt=performance.now()+250;
+  const timer=setTimeout(()=>deadline.abort(),250);
+  // Do not wait for tee cancellation: it can depend on the SDK reading its branch.
+  const interrupted=Promise.withResolvers<undefined>();
+  const abort=()=>interrupted.resolve(undefined);
+  observed.addEventListener('abort',abort,{once:true});
+  try{
+    const result=await Promise.race([interrupted.promise,readResponse(response.clone(),MAX_ERROR_BYTES,observed,expiresAt,true)]);
+    if(result && !observed.aborted)return modelRejection(response.status,result.payload);
+  }catch{/* An unreadable or incomplete body is not evidence. */}
+  finally{
+    clearTimeout(timer);
+    observed.removeEventListener('abort',abort);
+  }
+}
+
+async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean,chatCompletions:boolean):Promise<GatewayError>{
   const {status}=response;
   // Only the gateway's documented OpenAI error envelope and status/code pairs
   // are policy evidence. Never retain its message, details, labels or reset data.
-  if((status===400 || status===429 || operation && [401,403,404,409,503].includes(status)) && /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'')){
+  if((status===400 || status===429 || operation && [401,403,404,409,503].includes(status)) && hasJsonErrorBody(response)){
     try{
       const {payload}=await readResponse(response,Math.min(max,MAX_ERROR_BYTES),signal,expiresAt,true);
+      const rejection=chatCompletions?modelRejection(status,payload):undefined;
+      if(rejection)return new GatewayError(MODEL_UNAVAILABLE_MESSAGE,'http',400,undefined,rejection);
       const code=asRecord(asRecord(payload)?.error)?.code;
       if(operation && typeof code==='string' && Object.hasOwn(operationErrors,code)){
         return new GatewayError(`omniroute ${code} (HTTP ${status})`,'http',status,undefined,code);
@@ -246,12 +309,14 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       // Missing, malformed and excessively large envelopes aren't evidence.
     }
   }else discardBody(response);
-  return new GatewayError(`OmniRoute request failed (HTTP ${status})`,'http',status);
+  const retry=response.headers.get('retry-after');
+  const wait=status===429 && retry && /^\d{1,5}$/.test(retry)?Number(retry):undefined;
+  return new GatewayError(`OmniRoute request failed (HTTP ${status})`,'http',status,undefined,undefined,wait && wait<=86400?wait:undefined);
 }
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'POST'|'DELETE';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean}){
+  options:{method:'GET'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   const credential=validCredential(key);
   if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
@@ -269,7 +334,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   }
   if(options.output==='bytes'||options.output==='auto')headers.Accept='*/*';
   let body:string|FormData|undefined;
-  if(method==='POST'){
+  if(method==='POST'||method==='PATCH'){
     if(options.output && options.body instanceof FormData){
       body=options.body;
       let size=0;
@@ -306,7 +371,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     }
     if(controller.signal.aborted || performance.now()>=expiresAt){discardBody(response);throw timeoutError();}
     const max=Math.min(maxBytes,budget?.remainingBytes??Infinity);
-    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined);
+    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined,options.chatCompletions===true);
     const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output);
     if(budget)budget.remainingBytes-=bytes;
     return {payload,headers:response.headers,...(falRequestId?{falRequestId}:{})};

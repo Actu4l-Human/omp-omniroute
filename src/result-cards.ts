@@ -16,6 +16,7 @@ export interface ResultCardDetails {
   bytes?:number;
   elapsedMs?:number;
 }
+/** True when the card can replace the notice, including any supplied save location. */
 export type ResultCardEmitter=(ctx:ExtensionContext,details:ResultCardDetails,current:()=>boolean,
   isPrivate:(value:string)=>boolean)=>Promise<boolean>;
 
@@ -61,7 +62,7 @@ export async function registerResultCards(pi:ExtensionAPI):Promise<ResultCardEmi
       if(!current() || typeof pi.sendMessage!=='function')return false;
       pi.sendMessage<ResultCardDetails>({customType:resultCardType,content:'OmniRoute operation result.',
         display:true,excludeFromContext:true,details},{triggerTurn:false});
-      return true;
+      return input.path===undefined || details.path===input.path;
     }catch{return false;}
   };
 }

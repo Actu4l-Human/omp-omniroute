@@ -1,6 +1,6 @@
 import type {Model} from '@oh-my-pi/pi-ai';
-import {modelTokenizers} from './model-metadata.ts';
-import {PROVIDER,type ModelMetadata} from './catalog.ts';
+import {isExplicitLegacyGeminiRow,modelTokenizers} from './model-metadata.ts';
+import {PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {RequestRecord} from './telemetry.ts';
 
 export type ModelTierInspection=Pick<RequestRecord,'requestedModel'|'requestedTier'|'servedTier'>;
@@ -31,6 +31,25 @@ export function modelDiagnostics(model:Model|undefined) {
     ...(tokenizer && modelTokenizers.includes(tokenizer)?{tokenizer}:{}),
     ...(shortSeconds!==undefined || longSeconds!==undefined?{promptCache:{...(shortSeconds!==undefined?{shortSeconds}:{}),
       ...(longSeconds!==undefined?{longSeconds}:{})}}:{}),...(remote?{remoteCompaction:remote}:{})};
+}
+
+export const STRUCTURED_OUTPUT_CAUTION='structured output may be omitted when tools are present' as const;
+export function structuredOutputCaution(model:OmniRouteModel,details:ModelMetadata):typeof STRUCTURED_OUTPUT_CAUTION|undefined{
+  if(details.kind!=='chat' || model.supportsTools===false || !model.api ||
+    !['omniroute-chat','openai-completions','anthropic-messages'].includes(model.api) ||
+    !isExplicitLegacyGeminiRow(model.id,details.raw))return;
+  const caps=details.raw.capabilities;
+  if(caps && typeof caps==='object' && 'tool_calling' in caps && caps.tool_calling===false)return;
+  return STRUCTURED_OUTPUT_CAUTION;
+}
+
+export const ADVERTISED_VIDEO_INPUT='advertises video input (Chat video_url); not sendable from OMP' as const;
+export function hasVerifiedVideoRead(model:OmniRouteModel):boolean{
+  return model.api==='openai-responses' && !!model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead===true;
+}
+export function videoInputEvidence(model:OmniRouteModel,details:ModelMetadata):typeof ADVERTISED_VIDEO_INPUT|undefined{
+  const inputs=details.raw.input_modalities;
+  if(details.kind==='chat' && Array.isArray(inputs) && inputs.includes('video') && !hasVerifiedVideoRead(model))return ADVERTISED_VIDEO_INPUT;
 }
 
 export function manualCompaction(details:ModelMetadata) {

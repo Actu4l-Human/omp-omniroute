@@ -5,7 +5,7 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {button,node,text} from './dashboard-ui.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {inspectedHostModel,manualCompaction,modelDiagnostics,preservesWireId,type ModelTierInspection} from './model-diagnostics.ts';
+import {hasVerifiedVideoRead,videoInputEvidence,inspectedHostModel,manualCompaction,modelDiagnostics,structuredOutputCaution,preservesWireId,type ModelTierInspection} from './model-diagnostics.ts';
 import {modelFilters,modelProviders,reasoningEvidence,visionEvidence,type ModelChoice} from './model-inspector.ts';
 import {gatewayTierRoute,modelSwitchCapabilities,sameModel,switchAdvancedOnBranch,type BrowserEffort,type BrowserTier,type ModelControlHost} from './model-switch.ts';
 import {redactText} from './telemetry.ts';
@@ -92,9 +92,11 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
     ['Context',!limits?'Not reported':`${number.format(limits.contextWindow)} tokens${limits.contextLength || limits.maxInputTokens?' (mapped from limits)':' (fallback; not reported)'}`]];
   if(limits)rows.push(['Output',`${number.format(limits.maxTokens)} max tokens${limits.maxOutputTokens?' (mapped from limits)':' (fallback; not reported)'}`]);
   if(details.kind==='chat'){
-    const evidence=reasoningEvidence(id,details,model);
+    const evidence=reasoningEvidence(id,details,model),caution=structuredOutputCaution(model,details);
     rows.push(['Tools',tools===null?'Unknown':`${tools?'Yes':'No'} (${details.appliedOverrides?.capabilities?.tool_calling===undefined?'reported':'override'})`],
-      ['Structured output',structuredOutput===undefined?'Unknown':structuredOutput?'Reported yes · route unverified':'Reported no'],
+      ['Structured output',structuredOutput===undefined?'Unknown':structuredOutput?'Reported yes · route unverified':'Reported no']);
+    if(caution)rows.push(['Structured output caution',caution]);
+    rows.push(
       ['Vision',`${vision?'Image input':'Text only'} (${visionSource==='override'?'override':visionSource==='reported'?'mapped from catalog':'vision not reported'})`],
       ['Reasoning',`${model.reasoning?'Mapped on':'Not mapped on'} · ${evidence.advertised===null?'not reported':evidence.advertised?'reported yes':'reported no'}`],
       ['Efforts',evidence.fixedEffort?`Fixed ${evidence.fixedEffort}`:evidence.alwaysReasons?'Always reasons':evidence.selectableEfforts.join(', ')||'No selectable efforts'],
@@ -117,7 +119,9 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
       lifetime.longSeconds!==undefined?`long ${number.format(lifetime.longSeconds)}s`:undefined].filter(Boolean).join(' · ')]);
     if(diagnostics.remoteCompaction)rows.push(['Native remote compaction',diagnostics.remoteCompaction]);
     if(model.input.includes('audio'))rows.push(['Audio input','Verified direct Responses']);
-    if(model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead)rows.push(['Video','Native video_read · frame and audio extraction']);
+    const video=videoInputEvidence(model,details);
+    if(hasVerifiedVideoRead(model))rows.push(['Video','Native video_read · frame and audio extraction']);
+    else if(video)rows.push(['Video input evidence',video]);
   }
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);
@@ -530,7 +534,7 @@ export function modelBrowser(options:BrowserOptions) {
             !name.includes(row.id) && selector,
             (limits?.contextLength || limits?.maxInputTokens) && `${number.format(limits.contextWindow)} ctx`,
             row.details?.tools===true && 'Tools',row.model.input.includes('image') && 'Vision',
-            row.model.input.includes('audio') && 'Audio',row.model.compat && 'supportsVideoRead' in row.model.compat && row.model.compat.supportsVideoRead && 'Video',
+            row.model.input.includes('audio') && 'Audio',hasVerifiedVideoRead(row.model) && 'Video',
             row.model.maxContextWindow && 'Extended',row.model.contextPromotionTarget && 'Promote',row.model.voice && 'Saved voice',
             row.model.reasoning && 'Reasoning',row.details?.pricingStatus==='estimated' && 'Estimated price',
           ].filter(Boolean).join(' · '):undefined;

@@ -11,7 +11,7 @@ import type {ActionHost} from './command-router.ts';
 import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type Descriptor,type MediaBackground,type MediaGuard} from './media-form.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaObserver} from './media-receipts.ts';
-import {perform,type Operation} from './operations.ts';
+import {perform,withWorkingMessage,type Operation} from './operations.ts';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
 import {containsCredential,validCredential} from './redaction.ts';
@@ -498,43 +498,47 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
             generation=revision;
           }
         };
-        const startedAt=canCard?performance.now():undefined;
-        const {payload,headers}=await requestGateway(config,'imageEdit',key,(url,init)=>{
-          current();
-          checkFiles(root,target,checked);
+        const publishEdit=async()=>{
+          const startedAt=canCard?performance.now():undefined;
+          const {payload,headers}=await requestGateway(config,'imageEdit',key,(url,init)=>{
+            current();
+            checkFiles(root,target,checked);
+            checkStage();
+            submitted=true;
+            return fetchImpl(url,init);
+          },{body,timeoutMs:requestTimeoutMs,signal});
+          if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
+          deliverable();
+          if(publication)publication.charge(payload);else op?.recordCost?.(payload);
+          const bytes=decodeResult(payload,format);
+          checkFiles(root,target);
           checkStage();
-          submitted=true;
-          return fetchImpl(url,init);
-        },{body,timeoutMs:requestTimeoutMs,signal});
-        if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
-        deliverable();
-        if(publication)publication.charge(payload);else op?.recordCost?.(payload);
-        const bytes=decodeResult(payload,format);
-        checkFiles(root,target);
-        checkStage();
-        const path=join(workStage.path,'output');
-        const file=await open(path,'wx',0o600);
-        try {
-          temp={path,stat:await file.stat(stats)};
-          await file.writeFile(bytes);
-        } finally {await file.close();}
-        if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
-        deliverable();
-        checkFiles(root,target);
-        checkStage();
-        if(!entryExists(temp))throw new EditRefusal('The image staging file changed.');
-        linkSync(path,target); // no yield after revalidation; never overwrite, including dangling symlinks
-        saved=true;
-        publication?.saved('image',output,bytes);
-        if(startedAt!==undefined){
-          const elapsedMs=Math.max(0,Math.round(performance.now()-startedAt));
+          const path=join(workStage.path,'output');
+          const file=await open(path,'wx',0o600);
+          try {
+            temp={path,stat:await file.stat(stats)};
+            await file.writeFile(bytes);
+          } finally {await file.close();}
+          if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
+          deliverable();
+          checkFiles(root,target);
+          checkStage();
+          if(!entryExists(temp))throw new EditRefusal('The image staging file changed.');
+          linkSync(path,target); // no yield after revalidation; never overwrite, including dangling symlinks
+          saved=true;
+          publication?.saved('image',output,bytes);
+          if(startedAt!==undefined)return {payload,headers,bytes:bytes.byteLength,elapsedMs:Math.max(0,Math.round(performance.now()-startedAt))};
+        };
+        const cardData=await (!op?withWorkingMessage(ctx,'Image edit',publishEdit):publishEdit());
+        if(cardData){
+          const {payload,headers,bytes,elapsedMs}=cardData;
           const cardCurrent=()=>!signal.aborted && (!ctx.agent || ctx.agent.kind==='main') &&
             branchRevision(ctx)===cardBranch && registry.authStorage?.credentials?.generation===generation && !!matchingRow(false);
           let delivered=false;
           try{
             const liveRow=matchingRow(false);
             if(liveRow && cardCurrent() && await editCredential(registry,liveRow,wire,config.timeoutMs,signal)===key && cardCurrent()){
-              const details:ResultCardDetails={kind:'imageEdit',status:'completed',modelId:id,path:`./${output}`,bytes:bytes.byteLength,elapsedMs};
+              const details:ResultCardDetails={kind:'imageEdit',status:'completed',modelId:id,path:`./${output}`,bytes,elapsedMs};
               const result=asRecord(payload),item=Array.isArray(result?.data)?asRecord(result.data[0]):undefined;
               const privateValues=[headers.get('x-omniroute-request-id'),headers.get('x-request-id'),result?.id,result?.request_id,
                 result?.response_id,result?.connection_id,result?.provider_id,result?.account_id,item?.id,item?.request_id,item?.response_id]
@@ -544,7 +548,12 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
                   privateValues.some(id=>value.includes(id)))===true;
             }
           }catch{ /* Card delivery must not turn a published file into a failed edit. */ }
-          if(!cardCurrent() || delivered)return;
+          if(delivered)return;
+          // The file is already linked. A lost model row can invalidate the card,
+          // not the save. Rebind an unchanged job key before op.notify checks it.
+          if(op && !op.current())await op.revalidate?.();
+          if(!op && (signal.aborted || branchRevision(ctx)!==cardBranch || ctx.sessionManager.getSessionId()!==session ||
+            provider.inspection.binding!==binding || provider.wireSessionId(ctx)!==wire || !provider.ownsSource(ctx)))return;
         }
         notify(`Image saved to ${output}.`,'info');
         };
@@ -552,7 +561,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         await perform(op,'Image edit',async()=>{
           signal=AbortSignal.any([op.signal,controller.signal]);
           try{await send();}catch(error){failure(error);}finally{release();}
-        },release);
+        },{onSkipped:release});
         adopted=true;
       }catch(error){failure(error);}finally{if(!adopted)release();}
       function failure(error:unknown){

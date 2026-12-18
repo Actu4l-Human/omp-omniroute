@@ -22,9 +22,11 @@ import {registerMonitors} from './background.ts';
 import {registerControlCenter} from './control-center.ts';
 import {registerControls} from './controls.ts';
 import type {NativeAction} from './native-api.ts';
+import {registerResultCards,type ResultCardEmitter} from './result-cards.ts';
 import {registerNativeTools} from './native-tools.ts';
 import {registerSubagentRouting} from './subagent-routing.ts';
 import {inspectSetup,registerSetup} from './setup.ts';
+import {absentReport} from './model-lookup.ts';
 import {chooseModel,inspectedModel,openModelBrowser,resolveModelTarget} from './model-inspector.ts';
 import {activeProfile,registerProfileCommands,type GatewayProfile} from './profiles.ts';
 import {openRequestInspector,registerUsageWidget,updateUsageWidget} from './request-tools.ts';
@@ -195,6 +197,7 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
     menu.add('doctor',{description:'Explain invalid omniroute configuration',handler:async(_args,ctx)=>{show(ctx,`${PROVIDER} configuration error: ${message}`,'error');}});
     return;
   }
+  const resultCards=await registerResultCards(pi);
   const features=await commandFeatures(pi,flags);
   features.tools=await registerNativeTools(pi,flags,features.actions);
   registerOmniRouteComposer(pi,flags.composer);
@@ -202,7 +205,7 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
   const oauth=omniRouteLogin({profile,configured,environmentKey:()=>env.OMNIROUTE_API_KEY,fetchImpl,checkGateway,resolve:url=>load(settings,url),
     activate:async config=>{
       if(!active){
-        active=await installConfigured(menu,config,fetchImpl,env,show,adapter,profile,login,features,waiting);
+        active=await installConfigured(menu,config,fetchImpl,env,show,adapter,profile,login,features,resultCards,waiting);
         waiting=undefined;
       }else if(login?.preferEnvironment){
         // Now that the endpoint is bound, a saved login can outrank the env fallback.
@@ -220,11 +223,11 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
     pi.on('session_shutdown',()=>{waiting=undefined;});
     return;
   }
-  active=await installConfigured(menu,configured,fetchImpl,env,show,adapter,profile,login,features);
+  active=await installConfigured(menu,configured,fetchImpl,env,show,adapter,profile,login,features,resultCards);
 }
 
 async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:typeof fetch,env:Record<string,string|undefined>,
-  show:Show,adapter:ProviderConfig['streamSimple'],profile:GatewayProfile|undefined,login:ProfileLogin|undefined,features:CommandFeatures,waiting?:ExtensionContext) {
+  show:Show,adapter:ProviderConfig['streamSimple'],profile:GatewayProfile|undefined,login:ProfileLogin|undefined,features:CommandFeatures,resultCards:ResultCardEmitter|undefined,waiting?:ExtensionContext) {
   const store=profile?localStore(profile.agentDir,config.baseUrl):undefined;
   const insights=new UsageInsights(config,store);
   const {pi,add}=menu;
@@ -238,11 +241,17 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
   };
   registerActivity(pi,provider,activity);
   registerSubagentRouting(pi,provider,insights,activity);
-  const host:OperationHost={provider,fetchImpl,envKey:env.OMNIROUTE_API_KEY,store,profileDir:profile?.agentDir,activity,insights,
+  const host:OperationHost={provider,fetchImpl,resultCards,envKey:env.OMNIROUTE_API_KEY,store,profileDir:profile?.agentDir,activity,insights,
     receipts:features.receipts,monitors:config.backgroundJobs?registerMonitors(pi,provider):undefined,
     retrievalStore:config.retrieval?new (await import('./retrieval.ts')).RetrievalStore():undefined};
   const access=sessionAccess(pi,host,features.tools?.visibility);
   const publication=observeMedia(host);
+  const mediaCards:ResultCardEmitter|undefined=resultCards && config.resultCards==='on'?async(ctx,details,current,isPrivate)=>{
+    const settings=provider.state.config;
+    if(settings.noLog)return false;
+    return resultCards(ctx,details,()=>current() && provider.state.config===settings && provider.ownsSource(ctx),
+      value=>isPrivate(value) || containsCredential(value,[env.OMNIROUTE_API_KEY]));
+  }:undefined;
   if(config.remoteCompaction)registerCompaction(menu,host);
   registerOperations(menu,host,features.commands);
   const media:NativeAction[]=[];
@@ -254,13 +263,13 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
     const state=provider.state;
     return state.lastSuccess!==undefined && !state.lastError && !state.lastGood && !state.settingsUnreadable?state.catalog:undefined;
   },ctx=>provider.ownsSource(ctx),key=>provider.ownsCatalog(key),guard,
-    (ctx,work)=>runOperation({...host,ctx},work),background,publication));
-  if(config.imageEdit)media.push(registerImageEdit(menu,config,fetchImpl,provider,guard,background,publication));
+    (ctx,work)=>runOperation({...host,ctx},work),background,publication,mediaCards));
+  if(config.imageEdit)media.push(registerImageEdit(menu,config,fetchImpl,provider,guard,background,publication,mediaCards));
   const lifecycle=registerLifecycle(menu,provider,show,access);
   host.refresh=lifecycle.refresh;
   features.tools?.connect(host,media);
   registerUsageWidget(menu,provider,insights,activity);
-  const modelHealth=registerDiagnosticCommands(menu,config,fetchImpl,env,show,report=>{
+  const {health:modelHealth,lookup:modelLookup}=registerDiagnosticCommands(menu,config,fetchImpl,env,show,report=>{
     provider.doctorChecks=report.checks.map(({id,status})=>({id,status}));
   },()=>provider.inspection.binding,provider,insights,(ctx,args)=>menu.invoke('usage pools',args,ctx));
   add('requests cache',{description:'Inspect retained cache, compression and provider changes without polling',handler:async(args,ctx)=>{
@@ -326,7 +335,18 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
       const {id,speech}=target;
       const missing='No metadata for that selector in the last successful discovery. Use /omniroute status refresh, then pass the exact gateway model ID or its provider/ID.';
       const current=provider.state.catalog;
-      if(speech?!current.speechTwins?.has(id):!current.metadata.has(id) && !current.rejections.has(id)){show(ctx,missing,'warning');return;}
+      if(speech?!current.speechTwins?.has(id):!current.metadata.has(id) && !current.rejections.has(id)){
+        if(speech || !input){show(ctx,missing,'warning');return;}
+        await modelLookup(ctx,id,(presence,key)=>{
+          if(binding!==provider.inspection.binding)return;
+          const latest=provider.state.catalog;
+          if(latest!==current && (latest.metadata.has(id)||latest.rejections.has(id))){
+            show(ctx,'A refresh completed while the gateway was checked. Run /omniroute model again.','warning',key);return;
+          }
+          show(ctx,absentReport(id,presence,current,!!key && provider.ownsCatalog(key),missing),'warning',key);
+        });
+        return;
+      }
       await modelHealth(ctx,id,(health,key)=>{
         const selected=ctx.models?.current?.();
         const entry=inspectedModel(provider.state.catalog,target,key && provider.ownsCatalog(key) &&

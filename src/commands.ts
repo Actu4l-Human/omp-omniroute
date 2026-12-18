@@ -1,6 +1,7 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,type Config} from './catalog.ts';
+import {fetchModelPresence,type ModelPresence} from './model-lookup.ts';
 import {fetchModelHealth,runDoctor,type DoctorReport} from './doctor.ts';
 import {summarizeRequests} from './history.ts';
 import {providerDisabled,stableOperatorKey} from './registry-guard.ts';
@@ -64,7 +65,10 @@ export function registerDiagnosticCommands(
   show:(ctx:ExtensionContext,data:unknown,type?:NoticeType,effectiveKey?:string)=>void,
   onDoctor:(report:DoctorReport)=>void,binding?:()=>unknown,provider?:Registration,insights?:UsageInsights,
   openPools?:(ctx:ExtensionContext,args:string)=>Promise<void>,
-):(ctx:ExtensionContext,id:string,display?:(health:unknown,key?:string)=>void,attempt?:AbortSignal)=>Promise<unknown> {
+):{
+  health:(ctx:ExtensionContext,id:string,display?:(health:unknown,key?:string)=>void,attempt?:AbortSignal)=>Promise<unknown>;
+  lookup:(ctx:ExtensionContext,id:string,display:(presence:ModelPresence,key?:string)=>void,attempt?:AbortSignal)=>Promise<void>;
+} {
   const settings=()=>provider?.state.config??config;
   // Capture the cancellation scope before credentials; a wire reset may leave the ID undefined.
   function session(ctx:ExtensionContext):DiagnosticOwner {
@@ -543,7 +547,7 @@ export function registerDiagnosticCommands(
       }
     },
   });
-  return async(ctx,id,display,attempt)=>{
+  async function modelHealth(ctx:ExtensionContext,id:string,display?:(health:unknown,key?:string)=>void,attempt?:AbortSignal){
     const {resolveKey,current:owns,signal}=session(ctx);
     const current=()=>owns() && !attempt?.aborted;
     if(!current())return;
@@ -562,5 +566,17 @@ export function registerDiagnosticCommands(
     }
     display?.(health,key);
     return health;
-  };
+  }
+  async function modelLookup(ctx:ExtensionContext,id:string,display:(presence:ModelPresence,key?:string)=>void,attempt?:AbortSignal){
+    const {resolveKey,current:owns,signal}=session(ctx);
+    const current=()=>owns() && !attempt?.aborted;
+    if(!current())return;
+    const key=await resolveKey(attempt);
+    if(!current())return;
+    const presence:ModelPresence=key?await fetchModelPresence(settings(),key,id,guardedFetch(current,signal,attempt),env.OMNIROUTE_API_KEY):
+      {state:'unchecked',reason:'no-credential'};
+    if(key && presence.state!=='unchecked' && await resolveKey(attempt)!==key)return;
+    if(current())display(presence,key);
+  }
+  return {health:modelHealth,lookup:modelLookup};
 }

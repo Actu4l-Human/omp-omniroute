@@ -4,7 +4,8 @@ import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
-import {MODEL_UNAVAILABLE_MESSAGE,readChatModelRejection} from './gateway.ts';
+import {readBoundedBody} from '@oh-my-pi/pi-utils';
+import {asRecord,MODEL_UNAVAILABLE_MESSAGE,readChatModelRejection} from './gateway.ts';
 import {buildRequestHeaders,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
 export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;compression?:CompressionRequest;}
@@ -30,8 +31,49 @@ type ChatFetchObserver={
   dispatch(input:Parameters<FetchImpl>[0],init?:RequestInit):void;
   response(response:Response,input:Parameters<FetchImpl>[0],init?:RequestInit):void|Promise<void>;
 };
+function chatPath(base:URL,path:string):boolean{
+  const root=base.pathname.replace(/\/+$/,'');
+  return path===`${root}/chat/completions`||path===`${root}/responses`||path===`${root}/messages`;
+}
+
+// The host treats this specific request refusal as account policy, rotating
+// credentials. Keep the real status for inspection, not for auth recovery.
+async function normalizeChatPolicyRefusal(response:Response,input:Parameters<FetchImpl>[0],init:RequestInit|undefined,baseUrl:string):Promise<Response>{
+  const request=input instanceof Request?input:undefined;
+  if((init?.method??request?.method??'GET').toUpperCase()!=='POST'||response.redirected)return response;
+  const base=URL.parse(baseUrl),url=URL.parse(input instanceof Request?input.url:input);
+  if(!base||url?.origin!==base.origin||!chatPath(base,url.pathname))return response;
+  if(response.url){
+    const actual=URL.parse(response.url);
+    if(actual?.origin!==url.origin||actual.pathname!==url.pathname)return response;
+  }
+  const limit=8192;
+  if(!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'')||
+    !response.body||response.body.locked||Number(response.headers.get('content-length'))>limit)return response;
+  const caller=init?.signal??request?.signal;
+  const deadline=AbortSignal.timeout(1000);
+  const signal=caller?AbortSignal.any([caller,deadline]):deadline;
+  try{
+    caller?.throwIfAborted();
+    const body=await readBoundedBody(response.clone(),limit,{signal});
+    caller?.throwIfAborted();
+    if(!body||body.truncated||deadline.aborted)return response;
+    const payload=asRecord(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body.bytes)));
+    const error=asRecord(payload?.error);
+    if(error?.type!=='invalid_request_error'||error.code!=='cyber_policy')return response;
+  }catch{
+    if(!caller?.aborted)return response;
+    void response.body.cancel().catch(()=>{});
+    throw caller.reason;
+  }
+  void response.body.cancel().catch(()=>{});
+  return new Response('OmniRoute declined this request under its safety policy.',{
+    status:422,headers:{'content-type':'text/plain; charset=utf-8','x-should-retry':'false'},
+  });
+}
+
 /** Refuse to follow redirects on chat requests: the API key must only reach the configured gateway origin. */
-export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe?:ChatFetchObserver):FetchImpl {
+export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe?:ChatFetchObserver,chatBaseUrl?:string):FetchImpl {
   const guarded:FetchImpl=async(input,init)=>{
     const post=(attempts||observe)&&(init?.method??(input instanceof Request?input.method:'GET')).toUpperCase()==='POST';
     if(post){
@@ -50,6 +92,7 @@ export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe
       const observation=observe?.response(response,input,init);
       if(observation)await observation;
     }
+    if(response.status===403 && chatBaseUrl)return normalizeChatPolicyRefusal(response,input,init,chatBaseUrl);
     return response;
   };
   if(base.preconnect)guarded.preconnect=base.preconnect;
@@ -176,9 +219,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         if(!response.ok){
           observer?.failedRouting(response.headers);
           if(settings.inspectRequests&&observer&&response.status===400&&(!responseUrl||responseUrl.pathname===requestUrl.pathname)){
-            const root=base.pathname.replace(/\/+$/,'');
-            const path=requestUrl.pathname;
-            if(path===`${root}/chat/completions`||path===`${root}/responses`||path===`${root}/messages`){
+            if(chatPath(base,requestUrl.pathname)){
               return readChatModelRejection(response,init?.signal??(input instanceof Request?input.signal:undefined)).then(code=>{
                 if(code==='model_not_supported')observer.noteModelUnavailable();
               });
@@ -193,7 +234,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         upstreamModel=routeLabel(rawModel,privateValues);
         upstreamProvider=rawProvider&&/^[a-z\d][a-z\d._-]{0,159}$/i.test(rawProvider)?routeLabel(rawProvider,privateValues):undefined;
       },
-    });
+    },model.baseUrl);
     const wireFetch=deps.wrapFetch?.(guarded,model.id,sessionId)??guarded;
     const onProviderLatch=options.onProviderLatch;
     let recorded=false;

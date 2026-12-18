@@ -298,6 +298,15 @@ test('approved video commands publish a display-only transcript result after sav
     expect(h.sends[1][0]).not.toHaveProperty('details.path');
     expect(h.sends[1][0]).not.toHaveProperty('details.bytes');
     expect(JSON.stringify(h.sends)).not.toContain('tagtail');
+    expect(h.notices).toContain(`Saved clip-tagtail.mp4 (${mp4.length} bytes).`);
+
+    await h.dispatch(generate('batch_results_final.mp4'));
+    expect(await readFile(join(cwd,'batch_results_final.mp4'))).toEqual(mp4);
+    expect(h.sends).toHaveLength(3);
+    expect(h.sends[2][0].details).toMatchObject({kind:'video',status:'completed'});
+    expect(h.sends[2][0].details).not.toHaveProperty('bytes');
+    expect(JSON.stringify(h.sends)).not.toContain('batch_results_final');
+    expect(h.notices.filter(message=>message.includes('batch_results_final'))).toEqual([`Saved batch_results_final.mp4 (${mp4.length} bytes).`]);
   }finally{await rm(cwd,{recursive:true,force:true});}
 });
 
@@ -359,7 +368,7 @@ test('native result renderer projects saved metadata and rechecks untrusted rest
   const emit=await registerResultCards({registerMessageRenderer(){},sendMessage(...send:CustomSend){sends.push(send);}} as unknown as ExtensionAPI);
   for(const path of ['./sk-testfake000000000.mp4','./resp_1234567890.mp4','./clip\u001b[31m.mp4']){
     const hostile={...savedCard,...privateCardFields,path};
-    expect(await emit!(h.ctx,hostile,()=>true,()=>false)).toBe(true);
+    expect(await emit!(h.ctx,hostile,()=>true,()=>false)).toBe(false);
     const restored=cardScreen(render,hostile,true);
     expect(restored).toContain('Completed');
     expect(restored).toContain('1.3 s');
@@ -378,6 +387,7 @@ async function withCardSession(run:(sdk:AgentSession,manager:SessionManager,cwd:
   try{
     setAgentDir(cwd);
     auth=await AuthStorage.create(':memory:');
+    await auth.credentials.set('openai',{type:'api_key',source:'login',key});
     const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,'retry.enabled':false,
       'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off'});
     const registry=new ModelRegistry(auth,join(cwd,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(cwd,'models.db'),
@@ -386,7 +396,7 @@ async function withCardSession(run:(sdk:AgentSession,manager:SessionManager,cwd:
       baseUrl:base,reasoning:false,input:['text'],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048});
     manager=SessionManager.create(cwd,cwd);
     ({session:sdk}=await createAgentSession({cwd,agentDir:cwd,model,modelRegistry:registry,settings,sessionManager:manager,
-      getApiKey:async()=>key,bindProcessState:false,restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,
+      bindProcessState:false,restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,
       enableIrc:false,skipPythonPreflight:true,skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,
       deferInteractiveStartupWork:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+5000}));
     await run(sdk,manager,cwd);
@@ -404,8 +414,8 @@ async function wireStockCards(sdk:AgentSession,manager:SessionManager){
   }} as unknown as ExtensionAPI);
   expect(emit).toBeDefined();
   const ctx={mode:'tui',hasUI:true,agent:{kind:'main'},sessionManager:manager} as unknown as ExtensionContext;
-  const send=async(details:ResultCardDetails=savedCard)=>{
-    expect(await emit!(ctx,details,()=>true,value=>value.includes(key))).toBe(true);
+  const send=async(details:ResultCardDetails=savedCard,replacesNotice=true)=>{
+    expect(await emit!(ctx,details,()=>true,value=>value.includes(key))).toBe(replacesNotice);
     await accepted.at(-1);
     return sends.at(-1)![0];
   };
@@ -497,7 +507,7 @@ test('first-result-only stock OMP sessions keep a sanitized result after close a
     expect(existsSync(file)).toBe(false);
     const {send}=await wireStockCards(sdk,manager);
     const details={...savedCard,...privateCardFields,path:`./${key}.mp4`};
-    expect(await send(details)).toEqual({customType:'omniroute-result',content:cardSummary,display:true,excludeFromContext:true,
+    expect(await send(details,false)).toEqual({customType:'omniroute-result',content:cardSummary,display:true,excludeFromContext:true,
       details:{kind:'video',status:'completed',elapsedMs:1250}});
     await sdk.waitForIdle();
     expect(providerCalls).toBe(0);

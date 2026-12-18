@@ -102,6 +102,21 @@ test('local inspector scopes history, distinguishes evidence, and never serializ
   });
 });
 
+test('the inspector keeps a verified model rejection separate from the HTTP outcome',async()=>{
+  const active=new RequestHistory().bind('model-rejection','main');
+  const o=createRequestObserver('example/chat','unknown',0);
+  o.payload({});
+  o.response({status:200,headers:{'content-type':'text/event-stream'}});
+  o.sse('{"error":{"code":"model_not_supported","status":400,"message":"private-gateway-message"}}');
+  active.record(o.finish({stopReason:'error',errorStatus:400,errorMessage:'private-host-message'},10));
+  await display(active,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);term.press('enter');
+    const detail=screen();
+    expect(detail).toContain('Error · in-stream (HTTP 200) · model_not_supported');
+    expect(detail).toMatch(/Failure[^\n]*Model unavailable on this gateway route \(model_not_supported\)/);
+    expect(detail).not.toContain('private-');
+  });
+});
 test('the inspector distinguishes in-stream errors from HTTP errors in retained history, details and compact rows',async()=>{
   const active=new RequestHistory().bind('stream-fixture','main');
   const outcomes=[

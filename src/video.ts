@@ -3,7 +3,7 @@ import {lstatSync} from 'node:fs';
 import {lstat,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {watchFal} from './background.ts';
+import {statusTimeoutMs,stopFalMonitor,watchFal} from './background.ts';
 import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,isModelId,type Catalog,type Config} from './catalog.ts';
@@ -19,7 +19,7 @@ import {generationFlags,generationOptions,privateVideoText,readFalInput,videoCap
 import {mediaForm,mediaKeyMatches,mediaText,type Descriptor,type MediaBackground,type MediaGuard} from './media-form.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaDelivery,MediaObserver} from './media-receipts.ts';
-import {perform,type Operation,type OperationReport} from './operations.ts';
+import {canConfirmRemoteMutation,perform,withWorkingMessage,type Operation,type OperationReport} from './operations.ts';
 
 // Independent OMP registrations can submit concurrently, even across an extension reload.
 const outputs=sharedOwners('video-output',()=>new Set<string>());
@@ -32,7 +32,7 @@ const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'];
-const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','--background'];
+const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','--background'];
 const falDiscoveryUsage={
   endpoints:'endpoints [--category <c>] [--limit <n>] [--cursor <c>] [query...]',
   endpoint:'endpoint <endpoint_id>',
@@ -42,6 +42,47 @@ const falCursor=/^[A-Za-z0-9._~+/-]+={0,2}$/;
 const falFieldName=/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const falTransports=['direct','queue','stream','realtime','http-websocket'] as const;
 const falFieldTypes:readonly string[]=['null','boolean','object','array','number','integer','string'];
+const refund='Cancellation is not a refund.';
+const cancelUsage='Usage: /omniroute media video cancel <job>. Use the gateway Fal queue job ID.';
+const cancelBlocked='Cancel Fal jobs from the idle main OMP terminal outside plan mode. No request sent.';
+async function cancelFal(op:Operation,id:string):Promise<void>{
+  const ready=()=>canConfirmRemoteMutation(op);
+  const warn=(text:string)=>{if(op.current() && !op.signal.aborted)op.notify(text+' '+refund,'warning');};
+  if(op.hasSecret(id) || privateVideoText(id,[]))return warn(cancelUsage);
+  if(!ready())return warn(cancelBlocked);
+  const unknown='Fal cancellation was not confirmed. Check job status before trying again.';
+  let reply:Record<string,unknown>|undefined;
+  try{
+    const approved=await op.confirm('Cancel a Fal video job?',
+      `Ask OmniRoute to cancel Fal job ${id}. Work may already have run or incurred charges. ${refund}`);
+    if(!ready())return warn(cancelBlocked);
+    if(approved!==true)return warn('Fal cancellation not sent.');
+    reply=asRecord(await op.request(`fal/jobs/${id}`,{method:'DELETE',timeoutMs:statusTimeoutMs,maxBytes:64*1024},ready));
+  }catch(error){
+    if(error instanceof GatewayError){
+      if(error.code==='cancelled')throw error;
+      if(error.code==='config')return warn(cancelBlocked);
+      switch(error.status){
+        case 409:return warn('Remote cancellation is not available for this Fal job.');
+        case 404:return warn('Fal job not found or Fal cancellation is unavailable on this gateway.');
+        case 401:case 403:return warn('Fal cancellation is not authorized. Check the OmniRoute key and Fal connection.');
+        case 429:return warn('Fal cancellation was rate limited. Check job status before trying again.');
+      }
+    }
+    return warn(unknown);
+  }
+  if(!op.current() || op.signal.aborted)return;
+  if(!reply || reply.id!==id || 'error' in reply || reply.allowed===false)return warn(unknown);
+  switch(reply.status){
+    case 'CANCELLED':
+      stopFalMonitor(op,id);
+      op.notify('Fal job cancelled. '+refund,'info');return;
+    case 'CANCELLATION_REQUESTED':return warn('Fal cancellation requested, but not confirmed.');
+    case 'CLOSED':return warn('The Fal connection closed; queue cancellation was not confirmed.');
+    default:return warn(unknown);
+  }
+}
+
 const invalidFalDiscovery='The gateway returned an invalid or oversized Fal discovery response.';
 type FalDiscovery=
   | {action:'endpoints';q?:string;category?:string;limit:number;cursor?:string}
@@ -580,7 +621,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
   spendGuard?:MediaGuard,foreground?:(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>,
   background?:MediaBackground,observe?:MediaObserver,resultCards?:ResultCardEmitter):NativeAction {
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
-  const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input> | watch <job> | ${falDiscoveryUsage.endpoints} | ${falDiscoveryUsage.endpoint}. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
+  const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input> | watch <job> | cancel <job> | ${falDiscoveryUsage.endpoints} | ${falDiscoveryUsage.endpoint}. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
   const foregroundOnly='Use --background with generate or queue in a host with native jobs.';
   const receipts=new Map<string,LostReceipt>();
   let form:AbortController|undefined;
@@ -611,6 +652,13 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
       if(isFalJobId(target) && foreground && (!ctx.agent || ctx.agent.kind==='main'))return foreground(ctx,op=>watchFal(op,target));
       const deferred=/^--background\s+/.test(args.trim());
       const input=deferred?args.trim().replace(/^--background\s+/,''):args;
+      if(/^cancel(?:\s|$)/.test(input.trimStart())){
+        if(deferred)return ctx.ui.notify(foregroundOnly+' '+refund,'warning');
+        const tokens=commandWords(input),id=tokens?.[1];
+        if(tokens?.length!==2 || !isFalJobId(id))return ctx.ui.notify(cancelUsage+' '+refund,'warning');
+        if(!foreground)return ctx.ui.notify('Fal commands require an active OmniRoute session. No request sent. '+refund,'warning');
+        return foreground(ctx,op=>cancelFal(op,id));
+      }
       const discovery=/^(endpoints|endpoint)(?=\s|$)/.exec(input.trimStart())?.[1];
       if(discovery==='endpoints' || discovery==='endpoint'){
         if(deferred)return ctx.ui.notify(foregroundOnly,'warning');
@@ -875,7 +923,8 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         const publication=observe?.(ctx,key,op);
         const cardCurrent=()=>authorized() && ctx.hasUI===true && ctx.mode==='tui' && branchRevision(ctx)===cardBranch;
         const clock:CardClock|undefined=canCard && cardCurrent()?{startedAt:performance.now(),privateValues:[]}:undefined;
-        const notice=await runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,publication,clock);
+        const execute=()=>runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,publication,clock);
+        const notice=await (!op && command.action==='generate'?withWorkingMessage(ctx,'Video generation',execute):execute());
         if(notice && (paid || authorized())){
           let [message,type,outcome]=notice;
           const card=notice[3];
@@ -890,7 +939,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
               }
             }catch{ /* Card delivery must not change a paid operation's outcome. */ }
             if(!current() || branchRevision(ctx)!==cardBranch)return;
-            if(delivered && authorized() && type==='info' && card.path && command.action!=='queue')return;
+            if(delivered && authorized() && type==='info' && command.action!=='queue')return;
           }
           if(!authorized()){
             if(!current())return;
@@ -910,7 +959,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         if(!op?.background)return await dispatch();
         await perform(op,command.action==='queue'?'Fal queue submission':'Video generation',async()=>{
           try{await dispatch();}finally{release();}
-        },release);
+        },{onSkipped:release});
         adopted=true;
       }finally{if(!adopted)release();}
   }
