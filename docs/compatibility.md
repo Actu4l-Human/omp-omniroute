@@ -2,7 +2,11 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1981) are **19.8.1**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
+The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1982) are **19.8.2**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
+
+## OMP 19.8.2
+
+The [19.8.2 release](https://github.com/can1357/oh-my-pi/tree/e3b95344b3f24c7bbe42c9e482b05419cd337a00) aligns [pi-ai](https://registry.npmjs.org/@oh-my-pi/pi-ai/19.8.2) and [pi-coding-agent](https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/19.8.2) on the same `pi-catalog` version. Mixing these SDKs across releases can load incompatible `Effort` types. The minimum host remains 19.5.1 and both SDKs still support Bun 1.4.4.
 
 ## OMP 19.8.1
 
