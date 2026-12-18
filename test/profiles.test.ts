@@ -98,14 +98,28 @@ test('a marketplace profile pins only the gateway and gives native install comma
   for(const [path,value] of original)assert.equal(await readFile(path,'utf8'),value);
 });
 
-test('a similar directory or a different marketplace still uses the manual link',async t=>{
+test('other catalogs never leave a cache link or recommend a different publisher',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'omni-other-catalog-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const profilesDir=join(root,'profiles'),agentDir=join(root,'agent'),pluginsDir=join(root,'plugins');
+  const source=join(pluginsDir,'cache','plugins','another___gateway___4.2.0');
+  const fixture=await relocatedCommands(source,{agentDir,profilesDir,pluginsDir,name:'default',broker:false});
+  fixture.approve();
+  await fixture.run('add team');
+  const target=join(profilesDir,'team','agent');
+  assert.deepEqual(await readdir(target),['omniroute']);
+  assert.equal(await readGateway(target),'https://work.invalid/team/v1');
+  assert.match(fixture.output.at(-1)!,/your trusted marketplace/);
+  assert.doesNotMatch(fixture.output.at(-1)!,/actu4l-human|another___/i);
+});
+
+test('a similar directory outside the cache or a nested checkout still uses the manual link',async t=>{
   const root=await mkdtemp(join(tmpdir(),'omni-manual-profile-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const profilesDir=join(root,'profiles'),agentDir=join(root,'agent'),pluginsDir=join(root,'plugins');
   for(const [name,source] of [
     ['lookalike',join(root,'checkout','plugins','cache','plugins','actu4l-human___omniroute___4.2.0')],
     ['nested',join(pluginsDir,'cache','plugins','actu4l-human___omniroute___4.2.0','checkout')],
-    ['other',join(pluginsDir,'cache','plugins','other___omniroute___4.2.0')],
   ]){
     const fixture=await relocatedCommands(source,{agentDir,profilesDir,pluginsDir,name:'default',broker:false});
     fixture.approve();

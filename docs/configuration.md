@@ -11,8 +11,24 @@ Use a dedicated, least-privilege inference key. Sign-in checks catalog access, t
 - OMP owns the credential in its active profile's credential store. Its encryption depends on host configuration and keychain availability. The extension does not write a key to its preferences or dotenv files. It does not enroll new logins into a shared auth broker.
 - A successful login pins the normalized gateway root in `agent/omniroute/gateway.json`. A conflicting launch URL disables the extension instead of forwarding a stored credential. `/logout omniroute` removes stored authentication, **not** that binding or environment settings. A saved login outranks the extension's environment fallback. To disconnect completely, also remove any exported/profile pair and relaunch.
 - The primary login covers ordinary OmniRoute models. Shared-ID speech and optional judgment companions have separate OMP provider IDs. Without an environment key, use `/login omniroute-speech`, `/login omniroute-systemone` or `/login omniroute-decisions` for the corresponding companion, and log each out separately. The extension does not duplicate the primary login into another credential pool.
-- Use `/omniroute setup profile add work` to create a **new** named OMP profile. Confirm its own API root and the link to the installed extension. This does not copy credentials or change the running session. From a clean shell with no inherited OmniRoute pair, run `omp --profile work`, then `/login omniroute`. Repeat with `personal` or `development` as needed. Each native profile has separate credentials, catalog cache and preferences. `/omniroute setup profile list` lists the active profile and other configured named profiles. Existing names are never overwritten.
+- Use `/omniroute setup profile add work` to create a **new** named OMP profile. Confirm its own API root. A manually installed extension links its directory. For a marketplace install, follow the [profile-specific installation steps](#switch-to-the-marketplace) rather than linking a versioned cache. This does not copy credentials or change the running session. From a clean shell with no inherited OmniRoute pair, run `omp --profile work`, then `/login omniroute`. Repeat with `personal` or `development` as needed. Each native profile has separate credentials, catalog cache and preferences. `/omniroute setup profile list` lists the active profile and other configured named profiles. Existing names are never overwritten.
 - In Tern, `/omniroute setup icon` offers to set the provider mark in the profile's `models.yml`; `/omniroute setup icon reset` removes it. `/omniroute setup icon export` saves just the PNG. If the host does not expose the icon writer, use `/model` → `omniroute` → **F7** to choose the exported picture. OMP's built-in labels, including the heading in `/usage`, can still display the lowercase provider ID. Installing this extension does not change the bundled catalog.
+
+### Switch to the marketplace
+
+1. In the profile you want to migrate, run `/omniroute setup check`. Quit OMP and make a private backup. Move only the manual `agent/extensions/omniroute` copy or link **outside** the extension discovery directories. If you load it with `-e`, remove that argument. Check `/plugins list` for another copy. Moving a link must not move or delete its target.
+2. Leave `agent/omniroute`, OMP's credential store, role configuration, overrides and trusted environment files intact. No credential export or conversion is required. Do not mix this with a gateway-managed provider migration.
+3. Run the [marketplace installation commands](../README.md#install-from-the-omp-marketplace) in the same profile. For a named profile, put the global flag **before** `plugin`:
+
+   ```sh
+   omp --profile work plugin marketplace add Actu4l-Human/omp-marketplace
+   omp --profile work plugin install omniroute@actu4l-human
+   omp --profile work
+   ```
+
+4. After a full restart, use `/omniroute setup check` and `/omniroute status` to confirm a single source. Sign in with `/login omniroute` if this is a new profile. If migration fails, uninstall the marketplace copy in that scope before restoring the old folder or launcher.
+
+Each profile must track its own plugin. In particular, version 4.2.0 of `/omniroute setup profile add` can leave a new profile linked to a fixed marketplace cache version. For an existing profile like this, use the same migration steps **inside that profile**, keeping the approved gateway binding. To use a marketplace plugin only in one trusted project, specify `--scope project` at install, update and uninstall. Removing a marketplace source alone does not uninstall its plugins.
 
 ### Choosing one provider source
 

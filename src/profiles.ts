@@ -39,12 +39,12 @@ function validName(name:string) {
     !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/.test(name);
 }
 
-async function isMarketplaceInstall(source:string,pluginsDir:string) {
-  const name=basename(source),version=name.slice(cachePrefix.length);
-  if(!name.startsWith(cachePrefix) || !/^[a-zA-Z0-9._+-]{1,128}$/.test(version) || version.includes('..'))return false;
-  // OMP may remove version-keyed cache entries on upgrade or uninstall.
+async function marketplaceInstall(source:string,pluginsDir:string) {
+  // OMP may remove any direct child of its versioned plugin cache during an upgrade.
+  const name=basename(source);
   const cache=await realpath(join(pluginsDir,'cache','plugins')).catch(()=>undefined);
-  return cache!==undefined && relative(cache,source)===name;
+  if(!cache || relative(cache,source)!==name)return;
+  return name.startsWith(cachePrefix)?'official':'other';
 }
 
 async function createProfile(profilesDir:string,name:string,url:string,source?:string) {
@@ -98,7 +98,7 @@ export function registerProfileCommands(menu:ActionHost,profile:GatewayProfile) 
       let url:string;
       try{url=trustedRoot(address.trim());}catch{ctx.ui.notify('Enter an HTTPS API root without credentials, a query or a fragment.','warning');return;}
       const source=await realpath(extensionRoot).catch(()=>undefined);
-      const managed=source!==undefined && profile.pluginsDir!==undefined && await isMarketplaceInstall(source,profile.pluginsDir);
+      const managed=source && profile.pluginsDir && await marketplaceInstall(source,profile.pluginsDir);
       const description=managed
         ?`Create ${name} for ${url} without linking the marketplace cache? Install OmniRoute separately in the new profile after creation. No credentials or settings are copied.`
         :`Create ${name} for ${url} and link this extension? No credentials or settings are copied.`;
@@ -107,9 +107,10 @@ export function registerProfileCommands(menu:ActionHost,profile:GatewayProfile) 
         if(!source)throw new Error('Extension source is unavailable');
         await createProfile(profile.profilesDir,name,url,managed?undefined:source);
         const launch=`omp --profile ${name}`;
-        ctx.ui.notify(managed
-          ?`In a clean shell without exported omniroute credentials or gateway overrides, run:\n${launch} plugin marketplace add ${marketplaceSource}\n${launch} plugin install ${marketplacePlugin}\n${launch}\nThen run /login omniroute in the new profile.`
-          :`Open a clean shell without exported omniroute credentials, run ${launch}, then /login omniroute.`,'info');
+        const install=managed==='official'
+          ?`${launch} plugin marketplace add ${marketplaceSource}\n${launch} plugin install ${marketplacePlugin}\n`
+          :managed?'Install OmniRoute from your trusted marketplace in this new profile first.\n':'';
+        ctx.ui.notify(`In a clean shell without exported omniroute credentials or gateway overrides, run:\n${install}${launch}\nThen run /login omniroute in the new profile.`,'info');
       }catch(error){
         ctx.ui.notify((error as NodeJS.ErrnoException).code==='EEXIST'?'That OMP profile already exists. Choose a new name.'
           :managed?'Cannot create the omniroute profile. Check directory permissions.'
