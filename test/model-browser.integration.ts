@@ -34,7 +34,7 @@ interface Harness {
   switched:Model[]; healthIds:string[]; changes:string[];
 }
 interface Options {
-  store?:LocalStore; extra?:typeof rows; health?:(id:string,signal?:AbortSignal)=>Promise<unknown>;
+  store?:LocalStore; extra?:Record<string,unknown>[]; health?:(id:string,signal?:AbortSignal)=>Promise<unknown>;
   inspection?:ModelTierInspection;
 }
 async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],health,inspection}:Options={}) {
@@ -156,6 +156,23 @@ test('keyboard filters and details distinguish structured output declarations fr
     term.press('enter');expect(screen()).toMatch(/Structured.*unknown/i);
     expect(switched).toEqual([]);expect(healthIds).toEqual([]);
   });
+});
+
+test('Gemini details add a conditional schema caution without changing the structured-output fact or making requests',async()=>{
+  const id='gemini/gemini-2.5-flash';
+  await display(async({term,screen,resize,switched,healthIds,changes})=>{
+    resize(124,32);
+    query(term,id);term.press('enter');
+    const details=screen();
+    expect(details).toContain(`omniroute/${id}`);
+    expect(details).toContain('Structured output: Reported yes · route unverified');
+    expect(details).toContain('Structured output caution: structured output may be omitted when tools are present');
+    term.press('escape');query(term,atlas);term.press('enter');
+    expect(screen()).toContain('Structured output: Reported yes · route unverified');
+    expect(screen()).not.toContain('Structured output caution');
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
+  },{extra:[{id,owned_by:'gemini',root:'gemini-2.5-flash',parent:null,api_format:'chat',supported_endpoints:['chat'],
+    capabilities:{tool_calling:true,structured_output:true}}]});
 });
 
 test('comparison requires two explicit pins and keeps both exact selectors visible',async()=>{
