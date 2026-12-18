@@ -15,6 +15,7 @@ import {runOperation,type Operation,type OperationReport} from '../src/operation
 import type {Registration} from '../src/registration.ts';
 import {registerVideo} from '../src/video.ts';
 import {credentialDigest} from '../src/redaction.ts';
+import {projectResultCard,type ResultCardDetails,type ResultCardEmitter} from '../src/result-cards.ts';
 import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
 
@@ -38,7 +39,8 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   provider==='omniroute' && id==='video-session'?key:undefined,
   options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number;catalog?:()=>Catalog;
     owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean;guard?:(ctx:ExtensionContext,key:string)=>string|undefined;
-    monitors?:boolean;foreground?:null|((ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>)}={}) {
+    monitors?:boolean;foreground?:null|((ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>);
+    cards?:'off'|'on';noLog?:boolean;beforeCard?:()=>void;background?:boolean}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
@@ -53,7 +55,9 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const ctx={cwd,mode:'tui',hasUI:true,isIdle:()=>true,sessionManager:{getSessionId:()=>'video-session',getCwd:():string=>ctx.cwd},
     modelRegistry:{getApiKeyForProvider:resolve,getProviderWebSearch:()=>source},
     ui:{confirm:async()=>true,notify:(message:string,type?:string)=>notices.push({message,type})}} as unknown as ExtensionCommandContext;
-  const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs,backgroundJobs:options.monitors??config.backgroundJobs};
+  const settings={...config,timeoutMs:options.timeoutMs??config.timeoutMs,backgroundJobs:!!(options.monitors || options.background),
+    resultCards:options.cards??config.resultCards,noLog:options.noLog??config.noLog};
+  const cards:ResultCardDetails[]=[];
   const fetchImpl:typeof fetch=async(input,init)=>{
     const headers=new Headers(init?.headers);
     requests.push({url:String(input),method:init?.method,body:init?.body?JSON.parse(String(init.body)):undefined,
@@ -68,8 +72,18 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const monitors=options.monitors?new MonitorManager(provider):undefined;
   if(monitors)t.after(()=>monitors.invalidate());
   const foreground=options.foreground===null?undefined:options.foreground??((ctx,work)=>runOperation({ctx,provider,fetchImpl,monitors},work));
+  const resultCards:ResultCardEmitter=async(_ctx,details,current,isPrivate)=>{
+    options.beforeCard?.();
+    if(!current())return false;
+    const card=projectResultCard(details,isPrivate);
+    if(!card)return false;
+    cards.push(card);
+    return true;
+  };
   const action=registerVideo({pi,add:pi.registerCommand},settings,fetchImpl,options.wireSessionId,
-    options.catalog,options.owns,options.ownsCatalog,options.guard,foreground);
+    options.catalog,options.owns,options.ownsCatalog,options.guard,foreground,
+    options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
+    undefined,resultCards);
   const command=commands.get('media video')!;
   const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
@@ -99,7 +113,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute media video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,settings,cwd,action,inspection,
+  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,cards,settings,cwd,action,inspection,
     transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
@@ -320,7 +334,7 @@ test('video usage discloses JSON, inline, download and timeout limits before any
 
 test('declining generation or queue after seeing delivery limits sends no request and produces no video or receipt',async t=>{
   for(const args of [generate,queue]){
-    const h=paidCommand(t,args);
+    const h=harness(t,()=>assert.fail('Video approval was declined'),undefined,{cards:'on'});
     let confirmations=0;
     h.ctx.ui.confirm=async(title,message)=>{
       assert.deepEqual(h.requests,[]);
@@ -335,6 +349,7 @@ test('declining generation or queue after seeing delivery limits sends no reques
     assert.deepEqual(h.requests,[]);
     assert.deepEqual(h.files(),[]);
     assert.deepEqual(h.notices,[]);
+    assert.deepEqual(h.cards,[]);
   }
 });
 
@@ -542,8 +557,53 @@ test('video generation preserves the gateway model and prompt and writes only th
     body:{model:'provider/family/model-v1.1',prompt,response_format:'b64_json'}}]);
   assert.deepEqual(h.files(),['clip.mp4']);
   assert.deepEqual(h.clip(),video);
+  assert.deepEqual(h.cards,[]);
   assert.match(h.notices[0].message,/clip\.mp4/);
   assert.doesNotMatch(JSON.stringify(h.notices),/private-prompt|fixture-effective|other\.mp4/);
+});
+
+test('command video cards replace only clean saves and omit filenames containing a response identifier',async t=>{
+  const h=harness(t,()=>Response.json({data:[{...item,request_id:'short-id',private:prompt}]}),undefined,{
+    cards:'on',beforeCard:()=>assert.deepEqual(h.clip(h.cards.length?'clip-short-id.mp4':'clip.mp4'),video),
+  });
+  await h.run(generate);
+  await h.run(generate.replace('clip.mp4','clip-short-id.mp4'));
+  assert.deepEqual(h.clip(),video);
+  assert.deepEqual(h.clip('clip-short-id.mp4'),video);
+  assert.deepEqual(h.cards.map(({elapsedMs,...details})=>{
+    assert.ok(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0);
+    return details;
+  }),[
+    {kind:'video',status:'completed',modelId:'provider/family/model-v1.1',path:'./clip.mp4',bytes:video.byteLength},
+    {kind:'video',status:'completed',modelId:'provider/family/model-v1.1'},
+  ]);
+  assert.deepEqual(h.notices,[]);
+});
+
+test('video keeps its save notice without a terminal card for a pending or unknown generation status',async t=>{
+  for(const status of ['PENDING','UNKNOWN'] as const){
+    const h=harness(t,()=>Response.json({data:[{...item,status}]}),undefined,{cards:'on'});
+    await h.run(generate);
+    assert.deepEqual(h.clip(),video);
+    assert.deepEqual(h.cards,[]);
+    assert.match(h.notices[0].message,/Saved clip\.mp4/);
+  }
+});
+
+test('video cards respect initial settings, current key and the original branch at send time',async t=>{
+  for(const stop of ['off','no-log','rotation','branch'] as const)await t.test(stop,async t=>{
+    let effectiveKey=key;
+    const h=harness(t,()=>{
+      if(stop==='rotation')effectiveKey='different-key';
+      return Response.json({data:[item]});
+    },async()=>effectiveKey,{cards:stop==='off'?'off':'on',noLog:stop==='no-log',beforeCard:()=>{
+      if(stop==='branch')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+    }});
+    Object.assign(h.ctx.sessionManager,{branchNavigationRevision:1});
+    await h.run(generate);
+    assert.deepEqual(h.clip(),video);
+    assert.deepEqual(h.cards,[]);
+  });
 });
 
 test('a gateway media URL returned instead of requested base64 is downloaded without exposing the URL',async t=>{
@@ -599,10 +659,11 @@ test('[R31] external video recovery suppresses secret, prompt-derived and malfor
 });
 
 test('callback-only generation returns a request reference but never starts a made-up poll or claims a file',async t=>{
-  const h=harness(t,()=>Response.json({created:123,data:[{status:'pending',request_id:'callback-42',format:'mp4'}]}));
+  const h=harness(t,()=>Response.json({created:123,data:[{status:'pending',request_id:'callback-42',format:'mp4'}]}),undefined,{cards:'on'});
   await h.run(generate);
   assert.equal(h.requests.length,1);
   assert.deepEqual(h.files(),[]);
+  assert.deepEqual(h.cards,[]);
   assert.match(h.notices[0].message,/callback-42/);
   assert.match(h.notices[0].message,/callback.only/i);
   assert.doesNotMatch(h.notices[0].message,/omniroute media video poll|saved|private-prompt/i);
@@ -614,8 +675,9 @@ test('native Fal receipts give the local job ID to poll, not the upstream reques
       response_url:`/v1/fal/jobs/${job}?result=true`,cancel_url:null},
     {id:job,status:'QUEUED',request_id:'upstream-id'},
   ]){
-    const h=harness(t,()=>Response.json(receipt,{status:202}));
+    const h=harness(t,()=>Response.json(receipt,{status:202}),undefined,{cards:'on'});
     await h.run(queue);
+    assert.deepEqual(h.cards,[]);
     assert.deepEqual(h.requests,[{url:`${root}/v1/fal/run`,method:'POST',auth:`Bearer ${key}`,
       body:{endpoint_id:'bytedance/seedance-2.5/text-to-video',transport:'queue',input:{prompt}}}]);
     assert.ok(h.notices[0].message.includes(`/omniroute media video poll ${job} `));
@@ -1024,10 +1086,29 @@ test('completed Fal output selects the video artifact, not a thumbnail, and sign
 });
 
 test('completed native output also supports inline video bytes not indexed as Fal URL artifacts',async t=>{
-  const h=harness(t,()=>Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]}));
+  const h=harness(t,()=>Response.json({id:job,status:'COMPLETED',model:'unknown/provider',output:{video:item},artifacts:[]}),undefined,{cards:'on'});
   await h.run(poll);
   assert.equal(h.requests.length,1);
   assert.deepEqual(h.clip(),video);
+  assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'falVideo',status:'completed',
+    receiptId:credentialDigest(key,config.baseUrl,job).slice(0,12),path:'./clip.mp4',bytes:video.byteLength}]);
+  assert.deepEqual(h.notices,[]);
+});
+
+test('terminal direct and Fal video cards keep operational directions and failure notices',async t=>{
+  for(const [args,body,kind,status,notice] of [
+    [generate,{data:[{status:'CANCELED'}]},'video','cancelled',/failed or was cancelled/],
+    [queue,{id:job,status:'COMPLETED'},'falVideo','completed',new RegExp(`media video poll ${job}`)],
+    [poll,{id:job,status:'FAILED',error:'private diagnostics'},'falVideo','failed',/failed or was cancelled/],
+  ] as const)await t.test(`${args.split(' ')[0]} ${status}`,async t=>{
+    const h=harness(t,()=>Response.json(body),undefined,{cards:'on'});
+    await h.run(args);
+    assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[kind==='video'?
+      {kind,status,modelId:'provider/family/model-v1.1'}:
+      {kind,status,receiptId:credentialDigest(key,config.baseUrl,job).slice(0,12),...(args===queue?{modelId:falEndpoint}:{})}]);
+    assert.match(h.notices[0].message,notice);
+  });
 });
 
 test('generation and Fal data URLs decode locally without exposing or fetching the embedded video',async t=>{
@@ -1074,10 +1155,11 @@ test('ambiguous video sources and malformed or mismatched data URLs never fall b
     {data:[{url:`data:video/mp4;base64,${webm.toString('base64')}`}]},
     {id:job,status:'COMPLETED',output:{video:{...item,url:media}},artifacts:[{path:'$.video',url:media}]},
   ]){
-    const h=harness(t,()=>Response.json(result));
+    const h=harness(t,()=>Response.json(result),undefined,{cards:'on'});
     await h.run('id' in result?poll:generate);
     assert.equal(h.requests.length,1);
     assert.deepEqual(h.files(),[]);
+    assert.deepEqual(h.cards,[]);
     assert.equal(h.notices[0].type,'error');
     assert.doesNotMatch(JSON.stringify(h.notices),/do-not-report|https:|data:|base64|fixture-effective|private-prompt/i);
   }
@@ -1450,10 +1532,11 @@ test('[PR19] a completed Fal poll can recover a save collision with a new filena
   const h=harness(t,()=>{
     if(h.requests.length===1)writeFileSync(join(h.cwd,'clip.mp4'),'keep',{flag:'wx'});
     return Response.json({id:job,status:'COMPLETED',output:{video:item},artifacts:[]});
-  });
+  },undefined,{cards:'on'});
   const lookup=['GET',`${root}/v1/fal/jobs/${job}?result=true`];
   await h.run(poll);
   assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[lookup]);
+  assert.deepEqual(h.cards,[]);
   assert.equal(h.notices[0].type,'error');
   assert.match(h.notices[0].message,/(?:new|different|another|unused) file\s*name/i);
   assert.deepEqual(h.files(),['clip.mp4']);
@@ -1463,7 +1546,8 @@ test('[PR19] a completed Fal poll can recover a save collision with a new filena
   assert.equal(h.clip().toString(),'keep');
   assert.deepEqual(h.clip('recovered.mp4'),video);
   assert.deepEqual(h.files().sort(),['clip.mp4','recovered.mp4']);
-  assert.match(h.notices.at(-1)?.message??'',/recovered\.mp4/);
+  assert.equal(h.cards[0].path,'./recovered.mp4');
+  assert.equal(h.notices.length,1);
 });
 
 test('invalid model, endpoint, prompt, job and output paths fail before any paid request',async t=>{
@@ -1551,6 +1635,33 @@ test('a video form never treats timeout or cancellation as approval, and watch a
   assert.equal(foregroundCalls,1);assert.equal(h.requests.length,1);
 });
 
+for(const action of ['generate','queue'] as const){
+  test(`native video ${action} delivers one result card without changing the job outcome`,async t=>{
+    const catalog=videoCatalog();
+    const h=harness(t,()=>Response.json(action==='generate'?{data:[item]}:{id:job,status:'COMPLETED'}),undefined,
+      {catalog:()=>catalog,cards:'on',background:true});
+    let outcome:Promise<string>|undefined;
+    const controller=new AbortController();
+    Object.assign(h.ctx,{startAsyncJob:(_name:string,start:Function)=>{
+      outcome=start({signal:controller.signal,reportProgress:async()=>{}});
+      return 'native-card-job';
+    }});
+    await h.run(`--background ${action==='generate'?`generate ${videoModel} clip.mp4 ${prompt}`:queue}`);
+    assert.ok(outcome);
+    assert.match(await outcome,/completed\. See the local receipt for details\./);
+    assert.equal(h.requests.length,1);
+    assert.equal(h.cards.length,1);
+    if(action==='generate'){
+      assert.deepEqual(h.clip(),video);
+      assert.equal(h.cards[0].path,'./clip.mp4');
+      assert.doesNotMatch(JSON.stringify(h.notices),/Saved clip\.mp4/);
+    }else{
+      assert.equal(h.cards[0].receiptId,credentialDigest(key,config.baseUrl,job).slice(0,12));
+      assert.match(h.notices.at(-1)!.message,/media video poll/);
+    }
+  });
+}
+
 function videoOperation(h:ReturnType<typeof harness>,overrides:Partial<Operation>={}):Operation {
   h.ctx.isIdle=()=>false;
   return {ctx:h.ctx,config:h.settings,signal:new AbortController().signal,fromTool:true,current:()=>true,catalogCurrent:()=>true,
@@ -1558,9 +1669,11 @@ function videoOperation(h:ReturnType<typeof harness>,overrides:Partial<Operation
     hash:(value:string)=>credentialDigest(key,h.settings.baseUrl,value),...overrides} as Operation;
 }
 test('video tools use typed generation fields and keep prompt flags inert in an active turn',async t=>{
-  const catalog=videoCatalog(),h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog});
+  const catalog=videoCatalog(),h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog,cards:'on'});
   const text='--seed 35 is part of the description';
-  await h.action.run(videoOperation(h),{action:'generate',model:videoModel,output:'clip.mp4',prompt:text,duration:8});
+  await h.action.run(videoOperation(h,{resultCard:async details=>{h.cards.push(details);return true;}}),
+    {action:'generate',model:videoModel,output:'clip.mp4',prompt:text,duration:8});
+  assert.deepEqual(h.cards,[]);
   assert.deepEqual(h.requests.map(r=>r.body),[{model:videoModel,prompt:text,response_format:'b64_json',duration:8}]);
   assert.deepEqual(h.clip(),video);
   assert.doesNotMatch(JSON.stringify(h.notices),/--seed|fixture-effective/);
@@ -1812,6 +1925,19 @@ test('a same-key replacement cannot inherit an outstanding recovery reference',a
   await h.run(retry);
   assert.equal(h.requests.length,1);
   assert.match(h.notices.at(-1)!.message,/unavailable|no request sent/i);
+});
+
+test('recovering a terminal Fal receipt emits one opaque card and preserves the billing warning',async t=>{
+  const h=harness(t,()=>h.requests.length===1?lost():Response.json({id:job,status:'COMPLETED'},accepted),
+    undefined,{cards:'on'});
+  await h.run(recoverable);
+  assert.deepEqual(h.cards,[]);
+  await h.run(recoveryCommand(h.notices[0].message));
+  assert.equal(h.requests.length,2);
+  assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'falVideo',status:'completed',modelId:endpoint,
+    receiptId:credentialDigest(key,config.baseUrl,job).slice(0,12)}]);
+  assert.match(h.notices.at(-1)!.message,/Recovery may have submitted a new paid job/);
+  assert.ok(h.notices.at(-1)!.message.includes(`media video poll ${job}`));
 });
 
 test('a maximum-length recoverable command can repeat its whole prompt behind a longer handle',async t=>{

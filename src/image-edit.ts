@@ -15,6 +15,8 @@ import {perform,type Operation} from './operations.ts';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
 import {containsCredential,validCredential} from './redaction.ts';
+import {branchRevision} from './recovery.ts';
+import type {ResultCardDetails,ResultCardEmitter} from './result-cards.ts';
 import type {Registration} from './registration.ts';
 import {sharedOwners} from './registration-owners.ts';
 import {providerDisabled} from './registry-guard.ts';
@@ -347,7 +349,7 @@ async function editCredential(registry:ModelRegistry,row:Model,session:string|un
 }
 
 export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:typeof fetch,provider:Registration,
-  spendGuard?:MediaGuard,background?:MediaBackground,observe?:MediaObserver):NativeAction {
+  spendGuard?:MediaGuard,background?:MediaBackground,observe?:MediaObserver,resultCards?:ResultCardEmitter):NativeAction {
   let running:AbortController|undefined;
   const invalidate=()=>{running?.abort();};
   pi.on('session_before_shutdown',invalidate);
@@ -402,6 +404,9 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         const {id,output,paths,mask,prompt,format,options}=command;
         const cwd=ctx.cwd,session=ctx.sessionManager.getSessionId(),wire=provider.wireSessionId(ctx),binding=provider.inspection.binding;
         const baseUrl=config.baseUrl;
+        const cardConfig=op?.config??config;
+        const canCard=!op?.fromTool && cardConfig.resultCards==='on' && !cardConfig.noLog && !!(op?op.resultCard:resultCards);
+        const cardBranch=canCard?branchRevision(ctx):undefined;
         const matchingRow=(requireFresh:boolean)=>{
           if(signal.aborted || op && !op.current() || !session || !binding || ctx.mode!=='tui' || ctx.hasUI!==true || config.baseUrl!==baseUrl || ctx.modelRegistry!==registry ||
             ctx.cwd!==cwd || ctx.sessionManager.getCwd()!==cwd || ctx.sessionManager.getSessionId()!==session ||
@@ -493,7 +498,8 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
             generation=revision;
           }
         };
-        const {payload}=await requestGateway(config,'imageEdit',key,(url,init)=>{
+        const startedAt=canCard?performance.now():undefined;
+        const {payload,headers}=await requestGateway(config,'imageEdit',key,(url,init)=>{
           current();
           checkFiles(root,target,checked);
           checkStage();
@@ -520,6 +526,26 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         linkSync(path,target); // no yield after revalidation; never overwrite, including dangling symlinks
         saved=true;
         publication?.saved('image',output,bytes);
+        if(startedAt!==undefined){
+          const elapsedMs=Math.max(0,Math.round(performance.now()-startedAt));
+          const cardCurrent=()=>!signal.aborted && (!ctx.agent || ctx.agent.kind==='main') &&
+            branchRevision(ctx)===cardBranch && registry.authStorage?.credentials?.generation===generation && !!matchingRow(false);
+          let delivered=false;
+          try{
+            const liveRow=matchingRow(false);
+            if(liveRow && cardCurrent() && await editCredential(registry,liveRow,wire,config.timeoutMs,signal)===key && cardCurrent()){
+              const details:ResultCardDetails={kind:'imageEdit',status:'completed',modelId:id,path:`./${output}`,bytes:bytes.byteLength,elapsedMs};
+              const result=asRecord(payload),item=Array.isArray(result?.data)?asRecord(result.data[0]):undefined;
+              const privateValues=[headers.get('x-omniroute-request-id'),headers.get('x-request-id'),result?.id,result?.request_id,
+                result?.response_id,result?.connection_id,result?.provider_id,result?.account_id,item?.id,item?.request_id,item?.response_id]
+                .filter((value):value is string=>typeof value==='string' && !!value);
+              delivered=op?await op.resultCard?.(details,privateValues)===true:
+                await resultCards?.(ctx,details,cardCurrent,value=>containsCredential(value,[key,session,wire]) ||
+                  privateValues.some(id=>value.includes(id)))===true;
+            }
+          }catch{ /* Card delivery must not turn a published file into a failed edit. */ }
+          if(!cardCurrent() || delivered)return;
+        }
         notify(`Image saved to ${output}.`,'info');
         };
         if(!op?.background)return await send();

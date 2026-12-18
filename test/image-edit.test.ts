@@ -6,8 +6,10 @@ import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {registerImageEdit} from '../src/image-edit.ts';
-import type {Operation} from '../src/operations.ts';
+import {runOperation,type Operation} from '../src/operations.ts';
+import {RequestHistory} from '../src/history.ts';
 import {credentialDigest} from '../src/redaction.ts';
+import {projectResultCard,type ResultCardDetails,type ResultCardEmitter} from '../src/result-cards.ts';
 import type {Registration} from '../src/registration.ts';
 
 const root='http://127.0.0.1:7890/proxy';
@@ -22,7 +24,8 @@ const prompt='keep the fixture color, then crop';
 const command=`${model} result.png --image input.png -- ${prompt}`;
 const result=()=>Response.json({data:[{b64_json:png}]});
 
-function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Response>=result) {
+function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Response>=result,
+  options:{cards?:'off'|'on';noLog?:boolean;beforeCard?:()=>void;background?:boolean}={}) {
   const cwd=mkdtempSync(join(realpathSync(tmpdir()),'omp-image-edit-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   const file=(name:string)=>join(cwd,name);
@@ -33,14 +36,16 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const events=new Map<string,()=>void>();
   const pi={registerCommand:(name:string,value:Command)=>commands.set(name,value),on:(name:string,fn:()=>void)=>events.set(name,fn)};
   const marks:string[]=[];
-  const settings={row:{...available},session:'fixture-session',wire:'fixture-wire',binding:Symbol() as symbol|undefined,
+  const inspection=new RequestHistory().bind('fixture-session','main');
+  const settings={row:{...available},session:'fixture-session',wire:'fixture-wire',binding:inspection.binding,
     owns:true,disabled:false,stale:false,discovery:'ok',listed:true,lastSuccess:1 as number|undefined,
     lastGood:false,lastError:undefined as string|undefined,
     catalogOwner:'openai',cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
   const confirms:{title:string;detail:string;initial?:number}[]=[];
   const notices:string[]=[];
   const calls:{url:string;method?:string;redirect?:string;key:string|null;body:unknown}[]=[];
-  const ctx={mode:'tui',hasUI:true,cwd,modelRegistry:{
+  const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,modelRegistry:{
+    getApiKeyForProvider:()=>settings.key(),
     find:(provider:string,id:string)=>provider==='omniroute' && id===settings.row.id && !settings.disabled?settings.row:undefined,
     getProviderDiscoveryState:()=>({provider:'omniroute',optional:false,status:settings.discovery,stale:settings.stale,models:settings.listed?[settings.row.id]:[]}),
     getApiKey:(row:typeof available,id:string)=>{
@@ -52,23 +57,88 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
       marks.push('confirm');confirms.push({title,detail,initial:options?.initialIndex});return settings.confirm();
     },
   }} as unknown as ExtensionCommandContext;
-  const config=readConfig({OMNIROUTE_BASE_URL:root});
+  const config=readConfig({OMNIROUTE_BASE_URL:root,OMNIROUTE_RESULT_CARDS:options.cards,OMNIROUTE_NO_LOG:options.noLog?'true':undefined,
+    OMNIROUTE_BACKGROUND_JOBS:options.background?'true':undefined});
+  const cards:ResultCardDetails[]=[];
+  const state={config,catalog:{get metadata(){return new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]]);}},
+    get lastSuccess(){return settings.lastSuccess;},get lastGood(){return settings.lastGood;},get lastError(){return settings.lastError;}};
   const provider={ownsSource:(context:ExtensionCommandContext)=>settings.owns && context.modelRegistry===ctx.modelRegistry,
-    get inspection(){return {binding:settings.binding};},wireSessionId:()=>settings.wire,
-    get state(){return {lastSuccess:settings.lastSuccess,lastGood:settings.lastGood,lastError:settings.lastError,
-      catalog:{metadata:new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]])},
-    };},
+    ownsCatalog:()=>true,get inspection(){return options.background?inspection:{binding:settings.binding};},
+    wireSessionId:()=>settings.wire,state,
   } as unknown as Registration;
-  const action=registerImageEdit({pi:pi as unknown as ExtensionAPI,add:pi.registerCommand},config,async(input,init)=>{
+  const fetchImpl:typeof fetch=async(input,init)=>{
     const headers=new Headers(init?.headers);
     marks.push('post');calls.push({url:String(input),method:init?.method,redirect:init?.redirect,key:headers.get('authorization'),body:JSON.parse(String(init?.body))});
     return serve(init);
-  },provider);
+  };
+  const resultCards:ResultCardEmitter=async(_ctx,details,current,isPrivate)=>{
+    options.beforeCard?.();
+    if(!current())return false;
+    const card=projectResultCard(details,isPrivate);
+    if(!card)return false;
+    cards.push(card);
+    return true;
+  };
+  const action=registerImageEdit({pi:pi as unknown as ExtensionAPI,add:pi.registerCommand},config,fetchImpl,provider,undefined,
+    options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
+    undefined,resultCards);
   const run=(args=command)=>commands.get('media edit')!.handler(args,ctx);
-  return {cwd,file,put,notices,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
+  return {cwd,file,put,notices,cards,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
 }
 
 const editInput={model,output:'result.png',images:['input.png'],prompt};
+
+test('image edit cards follow local publication, replacing the save notice without exposing remote IDs',async t=>{
+  const h=harness(t,()=>Response.json({data:[{b64_json:png,id:'short-id',request_id:'private-id'}]}),{
+    cards:'on',beforeCard:()=>assert.equal(readFileSync(h.file('result.png')).toString('base64'),png),
+  });
+  await h.run();
+  assert.deepEqual(h.cards.map(({elapsedMs,...card})=>{
+    assert.ok(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0);
+    return card;
+  }),[{kind:'imageEdit',status:'completed',modelId:model,path:'./result.png',bytes:Buffer.from(png,'base64').length}]);
+  assert.deepEqual(h.notices,[]);
+
+  const privateName=harness(t,()=>Response.json({data:[{b64_json:png,request_id:'short-id'}]}),{cards:'on'});
+  await privateName.run(command.replace('result.png','short-id.png'));
+  assert.equal(readFileSync(privateName.file('short-id.png')).toString('base64'),png);
+  assert.deepEqual(privateName.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'imageEdit',status:'completed',modelId:model}]);
+});
+
+test('native image edit keeps its job completion when a result card replaces the save notice',async t=>{
+  const h=harness(t,result,{cards:'on',background:true});
+  let outcome:Promise<string>|undefined;
+  const controller=new AbortController();
+  Object.assign(h.ctx,{startAsyncJob:(_name:string,start:Function)=>{
+    outcome=start({signal:controller.signal,reportProgress:async()=>{}});
+    return 'native-image-card-job';
+  }});
+  await h.run(`--background ${command}`);
+  assert.ok(outcome);
+  assert.match(await outcome,/completed\. See the local receipt for details\./);
+  assert.equal(h.calls.length,1);
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+  assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'imageEdit',status:'completed',modelId:model,
+    path:'./result.png',bytes:Buffer.from(png,'base64').length}]);
+  assert.doesNotMatch(JSON.stringify(h.notices),/Image saved/);
+});
+
+test('no-log and changes to the edit credential or branch prevent transcript delivery',async t=>{
+  for(const stop of ['no-log','rotation','branch'] as const)await t.test(stop,async t=>{
+    let effectiveKey=key;
+    const h=harness(t,()=>{
+      if(stop==='rotation')effectiveKey='different-key';
+      return result();
+    },{cards:'on',noLog:stop==='no-log',beforeCard:()=>{
+      if(stop==='branch')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+    }});
+    Object.assign(h.ctx.sessionManager,{branchNavigationRevision:1});
+    h.settings.key=async()=>effectiveKey;
+    await h.run();
+    assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+    assert.deepEqual(h.cards,[]);
+  });
+});
 test('image form rejects timed-out defaults, then asks separately before sending the chosen references',async t=>{
   const h=harness(t);
   const data={...editInput,images:'input.png'};
@@ -81,11 +151,12 @@ test('image form rejects timed-out defaults, then asks separately before sending
 
 test('an agent-proposed image edit needs independent local read and paid upload approval even during an active turn',async t=>{
   for(const state of ['success','cancel','abort','queued-cancel']){
-    const h=harness(t);rmSync(h.file('input.png'));h.ctx.isIdle=()=>false;
+    const h=harness(t,result,{cards:'on'});rmSync(h.file('input.png'));h.ctx.isIdle=()=>false;
     const controller=new AbortController();
     let approvals=0,skipped:(()=>void)|undefined;
     const op={ctx:h.ctx,config:h.config,signal:controller.signal,fromTool:true,background:state==='queued-cancel',
       current:()=>!controller.signal.aborted,hash:(value:string)=>credentialDigest(key,h.config.baseUrl,value),
+      resultCard:async(details:ResultCardDetails)=>{h.cards.push(details);return true;},
       notify:(text:string)=>h.notices.push(text),confirm:async(_title:string,details:string)=>{
         assert.match(details,/input\.png/);
         if(++approvals===1){h.put('input.png');return true;}
@@ -98,6 +169,7 @@ test('an agent-proposed image edit needs independent local read and paid upload 
     await h.action.run(op,editInput);assert.equal(approvals,2);
     assert.equal(h.calls.length,state==='success'?1:0);
     if(state==='success')assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+    assert.deepEqual(h.cards,[]);
     if(state==='queued-cancel'){assert.ok(skipped);skipped();h.ctx.isIdle=()=>true;await h.run();assert.equal(h.calls.length,1);}
   }
 });
@@ -153,7 +225,7 @@ test('allows 16 references in their original order and supports a GPT Image 2 cu
 });
 
 test('help, non-TUI and declined consent never upload',async t=>{
-  const h=harness(t);
+  const h=harness(t,result,{cards:'on'});
   await h.run('--help');
   assert.match(h.notices.at(-1)!,/--image.*-- <prompt>/s);
   for(const mode of ['rpc','acp','print'] as const){h.ctx.mode=mode;await h.run();}
@@ -163,6 +235,7 @@ test('help, non-TUI and declined consent never upload',async t=>{
   await h.run();
   assert.deepEqual(h.marks,['key','confirm']);
   assert.deepEqual(h.files(),['input.png']);
+  assert.deepEqual(h.cards,[]);
 });
 
 test('refuses wrong routes, unavailable models, stale ownership and incompatible edit options before consent',async t=>{
@@ -291,7 +364,7 @@ test('an unresolved post-consent credential lookup is released by session cancel
 test('rejects a competing command and never replaces a destination created after submission',async t=>{
   const release=Promise.withResolvers<Response>();
   const posted=Promise.withResolvers<void>();
-  const h=harness(t,()=>{posted.resolve();return release.promise;});
+  const h=harness(t,()=>{posted.resolve();return release.promise;},{cards:'on'});
   const work=h.run();
   await Promise.race([posted.promise,work.then(()=>assert.fail('Edit ended before dispatch'))]);
   await h.run(command.replace('result.png','second.png'));
@@ -301,6 +374,7 @@ test('rejects a competing command and never replaces a destination created after
   assert.equal(h.calls.length,1);
   assert.equal(readFileSync(h.file('result.png'),'utf8'),'another writer');
   assert.deepEqual(h.files(),['input.png','result.png']);
+  assert.deepEqual(h.cards,[]);
   assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
 });
 
@@ -380,10 +454,11 @@ test('invalid, remote, wrong-format or ambiguous results and gateway errors neve
     ()=>Response.json({error:prompt,key,url:'https://invalid.example/private-error'},{status:500}),
     ()=>{throw new Error(`${key} ${prompt} https://invalid.example/private-error`);},
   ])await t.test(async t=>{
-    const h=harness(t,response);
+    const h=harness(t,response,{cards:'on'});
     await h.run();
     assert.equal(h.calls.length,1);
     assert.deepEqual(h.files(),['input.png']);
+    assert.deepEqual(h.cards,[]);
     assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
     assert.doesNotMatch(h.notices.join(' '),/https:|fixture-live-image-key|keep the fixture color|private-error/);
   });

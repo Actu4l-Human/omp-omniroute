@@ -8,7 +8,9 @@ import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,isModelId,type Catalog,type Config} from './catalog.ts';
 import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,requestGateway} from './gateway.ts';
-import {redactCredentials} from './redaction.ts';
+import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
+import {branchRevision} from './recovery.ts';
+import type {ResultCardDetails,ResultCardEmitter,ResultStatus} from './result-cards.ts';
 import {sharedOwners} from './registration-owners.ts';
 import {operatorKey,providerDisabled} from './registry-guard.ts';
 import {preflightVideoOutput,saveVideo,UnsupportedVideoUrl,validateVideoFilename} from './video-output.ts';
@@ -69,7 +71,8 @@ interface Submission {
   offer?:(requestId?:string)=>string;
 }
 type VideoItem=Parameters<typeof saveVideo>[5];
-type Notice=[message:string,type:'info'|'warning'|'error',outcome?:'recovery-budget-denied'];
+type Notice=[message:string,type:'info'|'warning'|'error',outcome?:'recovery-budget-denied',card?:ResultCardDetails];
+interface CardClock {startedAt:number;privateValues:string[]}
 
 function videoModelId(value:unknown):value is string {
   return isModelId(value) && /^[\w-][\w.@:+-]*(?:\/[\w-][\w.@:+-]*)*$/.test(value);
@@ -450,13 +453,21 @@ async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{acti
 
 async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,downloadFetch:typeof fetch,
   directory:string,current:()=>boolean,secrets:readonly (string|undefined)[],submission?:Submission,signal?:AbortSignal,
-  publication?:MediaDelivery):Promise<Notice|undefined> {
+  publication?:MediaDelivery,clock?:CardClock):Promise<Notice|undefined> {
   let saving=false,cleanupWarning=false,dispatched=false;
   let reference:string|undefined;
   const falInput=command.action==='queue'?(command.fromFile?JSON.stringify(command.input):command.input.prompt):'';
+  const card=(status:ResultStatus,id?:string,bytes?:number):ResultCardDetails|undefined=>{
+    if(!clock)return;
+    return {kind:command.action==='generate'?'video':'falVideo',status,
+      ...(command.action==='poll'?{}:{modelId:command.id}),
+      ...(id?{receiptId:credentialDigest(key,config.baseUrl,id).slice(0,12)}:{}),
+      ...(bytes!==undefined && command.action!=='queue'?{path:`./${command.filename}`,bytes}:{}),
+      elapsedMs:Math.max(0,Math.round(performance.now()-clock.startedAt))};
+  };
   try {
     // Ordinary generation polls at the gateway; its provider request_id is not a native Fal job.
-    const {payload,falRequestId}=command.action==='generate'?
+    const {payload,falRequestId,headers}=command.action==='generate'?
       await requestGateway(config,'video',key,(input,init)=>{
         // Only the transport boundary is past all local preflight checks.
         dispatched=true;
@@ -467,18 +478,27 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
           body:{endpoint_id:command.id,connection_id:command.connection,transport:'queue',input:command.input}}):
         await requestGateway(config,'falStatus',key,fetchImpl,{jobId:command.id,signal});
     const result=asRecord(payload);
+    const first=command.action==='generate' && Array.isArray(result?.data)?asRecord(result.data[0]):undefined;
+    const generationStatus=typeof first?.status==='string'?first.status.toUpperCase():'';
+    if(clock){
+      for(const value of [headers.get('x-omniroute-request-id'),headers.get('x-request-id'),falRequestId,
+        result?.id,result?.request_id,result?.response_id,result?.connection_id,result?.account_id,result?.provider_id,
+        first?.id,first?.request_id,first?.response_id,submission?.idempotencyKey,submission?.idempotencyKey.slice(4),
+        submission?.recovery?.previousId,command.action==='queue'?command.connection:undefined]){
+        if(typeof value==='string' && value)clock.privateValues.push(value);
+      }
+    }
     if(command.action!=='poll' && !submission?.recovery)publication?.charge(payload);
     let item:VideoItem|undefined;
     if(command.action==='generate'){
-      const first=Array.isArray(result?.data)?asRecord(result.data[0]):undefined;
-      const status=typeof first?.status==='string'?first.status.toUpperCase():'';
-      if(failed.includes(status))return ['Video generation failed or was cancelled.','error'];
+      if(failed.includes(generationStatus))return ['Video generation failed or was cancelled.','error',undefined,
+        result?.allowed===false || result?.error?undefined:card(generationStatus==='CANCELLED'||generationStatus==='CANCELED'?'cancelled':'failed')];
       saving=true;
       item=videoItem(first);
       const requestId=first?.request_id;
       if(safeReference(requestId,key,command.prompt) && !privateVideoText(requestId,secrets) &&
         !command.options?.negative_prompt?.includes(requestId))reference=requestId;
-      if(!item && (!status || pending.includes(status)) && reference){
+      if(!item && (!generationStatus || pending.includes(generationStatus)) && reference){
         return [`Video pending (callback-only request_id: ${reference}). Check with the provider; this is not a pollable Fal job.`,'warning'];
       }
     } else {
@@ -500,7 +520,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         id=command.id;
       }
       if(pending.includes(status) || failed.includes(status) || status==='COMPLETED')publication?.status(id,status);
-      if(failed.includes(status))return ['Fal video job failed or was cancelled.','error'];
+      if(failed.includes(status))return ['Fal video job failed or was cancelled.','error',undefined,
+        result?.allowed===false?undefined:card(status==='CANCELLED'||status==='CANCELED'?'cancelled':'failed',id)];
       if(status==='SUBMISSION_UNKNOWN')return uncertainSubmission({receipt:id});
       if(status==='SUBMITTED')return [`Fal job ${id} was submitted, but tracking is incomplete. Do not resubmit; check with the gateway operator.`,'warning'];
       if(!pending.includes(status) && status!=='COMPLETED'){
@@ -508,7 +529,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       }
       if(command.action==='queue'){
         const state=status==='COMPLETED'?'completed':'pending';
-        return [`Fal video ${state}. Run /omniroute media video poll ${id} ${filenameHint}`,'info'];
+        return [`Fal video ${state}. Run /omniroute media video poll ${id} ${filenameHint}`,'info',undefined,
+          status==='COMPLETED'?card('completed',id):undefined];
       }
       if(status!=='COMPLETED')return ['Fal video still pending. Run the same poll command again later.','info'];
       if(result)item=falVideo(result);
@@ -523,7 +545,10 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       publication?proof=>publication.saved('video',command.filename,proof):undefined);
     if(command.action==='poll')publication?.status(command.id,'saved');
     const saved=`Saved ${command.filename.includes(key)?'video':command.filename} (${bytes} bytes).`;
-    return cleanupWarning?[`${saved} Temporary file cleanup was incomplete. Do not resubmit.`,'warning']:[saved,'info'];
+    const completed=result?.allowed===false || result?.error || (generationStatus && generationStatus!=='COMPLETED')?undefined:
+      card('completed',command.action==='poll'?command.id:undefined,bytes);
+    return cleanupWarning?[`${saved} Temporary file cleanup was incomplete. Do not resubmit.`,'warning',undefined,completed]:
+      [saved,'info',undefined,completed];
   } catch(error){
     if(command.action==='queue' && error instanceof FalSubmissionError){
       return uncertainSubmission({requestId:safeFalReference(error.requestId,key,falInput,secrets),status:error.status},submission);
@@ -553,7 +578,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
   wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId(),
   catalog?:()=>Catalog|undefined,owns?:(ctx:ExtensionContext)=>boolean,ownsCatalog?:(key:string)=>boolean,
   spendGuard?:MediaGuard,foreground?:(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>,
-  background?:MediaBackground,observe?:MediaObserver):NativeAction {
+  background?:MediaBackground,observe?:MediaObserver,resultCards?:ResultCardEmitter):NativeAction {
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
   const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input> | watch <job> | ${falDiscoveryUsage.endpoints} | ${falDiscoveryUsage.endpoint}. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
   const foregroundOnly='Use --background with generate or queue in a host with native jobs.';
@@ -632,6 +657,10 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
       }
       const cwd=ctx.cwd,baseUrl=config.baseUrl,registry=ctx.modelRegistry;
       const started=transition,session=ctx.sessionManager.getSessionId();
+      const cardConfig=op?.config??config;
+      const canCard=!op?.fromTool && cardConfig.resultCards==='on' && !cardConfig.noLog && !!(op?op.resultCard:resultCards) &&
+        !!session && ctx.hasUI===true && ctx.mode==='tui';
+      const cardBranch=canCard?branchRevision(ctx):undefined;
       const generation=registry.authStorage?.credentials?.generation;
       // A resolver returning undefined means provider-wide auth, never a transcript pin.
       const wireId=wireSessionId(ctx),source=videoSource(ctx);
@@ -843,9 +872,26 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
           return fetchImpl(input,init);
         };
         if(!canContinue())return;
-        const notice=await runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,observe?.(ctx,key,op));
+        const publication=observe?.(ctx,key,op);
+        const cardCurrent=()=>authorized() && ctx.hasUI===true && ctx.mode==='tui' && branchRevision(ctx)===cardBranch;
+        const clock:CardClock|undefined=canCard && cardCurrent()?{startedAt:performance.now(),privateValues:[]}:undefined;
+        const notice=await runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,publication,clock);
         if(notice && (paid || authorized())){
           let [message,type,outcome]=notice;
+          const card=notice[3];
+          if(card && clock && cardCurrent()){
+            let delivered=false;
+            try{
+              if(await resolveKey()===key && cardCurrent()){
+                const privateValues=clock.privateValues;
+                if(recovery)privateValues.push(recovery.handle);
+                delivered=op?await op.resultCard?.(card,privateValues)===true:
+                  await resultCards?.(ctx,card,cardCurrent,value=>containsCredential(value,secrets) || privateValues.some(id=>value.includes(id)))===true;
+              }
+            }catch{ /* Card delivery must not change a paid operation's outcome. */ }
+            if(!current() || branchRevision(ctx)!==cardBranch)return;
+            if(delivered && authorized() && type==='info' && card.path && command.action!=='queue')return;
+          }
           if(!authorized()){
             if(!current())return;
             message=failedDelivery('The video request was interrupted by a provider or credential change.');
