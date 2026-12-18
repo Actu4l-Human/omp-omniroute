@@ -94,6 +94,8 @@ export interface RequestRecord extends GatewayHints {
   requestedTier?:RequestedTier;
   /** Known options on the last readable, bounded outgoing payload, not reasoning applied by the server. */
   requestedReasoning?:RequestedReasoning;
+  /** Explicit Claude translation reported by the gateway, not upstream execution. */
+  effortRemap?:{requested:'max'|'xhigh';effective:'high'}|{requested:'minimal';effective:'none'};
   /** Known settings from OMP's prepared payload when that dispatch's wire body was unavailable. */
   preparedReasoning?:RequestedReasoning;
   reasoningSummaryObserved?:true;
@@ -147,6 +149,13 @@ function tokenHeaders(incoming:unknown,outgoing:unknown,placeholder=false):Gatew
   return {...(input!==undefined?{input}:{}),...(output!==undefined?{output}:{})};
 }
 
+/** null is explicitly unpriced; undefined leaves legacy body accounting intact. */
+export function imageEditBill(headers:Headers):number|null|undefined {
+  const status=headers.get('x-omniroute-cost-status');
+  if(status==='unknown')return null;
+  if(status==='known')return headerUsd(headers.get('x-omniroute-response-cost'));
+}
+
 /** Only these numeric hints leave a successful operation's response headers. */
 export function operationHints(headers:Headers):GatewayHints|undefined {
   const gatewayCostHeaderUsd=headerUsd(headers.get('x-omniroute-response-cost'));
@@ -197,6 +206,14 @@ function readCompression(value:unknown):RequestRecord['compression'] {
   const pair=tokens?.match(/^tokens=(\d{1,16})->(\d{1,16})$/);
   const beforeTokens=headerInteger(pair?.[1]),afterTokens=headerInteger(pair?.[2]);
   return {mode,source,...(beforeTokens!==undefined&&afterTokens!==undefined?{beforeTokens,afterTokens}:{})};
+}
+function readEffortRemap(value:unknown,secrets:string[]):RequestRecord['effortRemap'] {
+  if(typeof value!=='string'||value.length>40||containsCredential(value,secrets))return;
+  switch(value){
+    case 'requested=max; effective=high':return {requested:'max',effective:'high'};
+    case 'requested=xhigh; effective=high':return {requested:'xhigh',effective:'high'};
+    case 'requested=minimal; effective=none':return {requested:'minimal',effective:'none'};
+  }
 }
 function readRequestedReasoning(payload:unknown):RequestedReasoning|undefined {
   const body=obj(payload);
@@ -389,6 +406,8 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       info.contextWindow=headerInteger(h['x-omniroute-context-window'],1);
       if(info.contextWindow!==undefined&&requestedContextWindow!==undefined&&info.contextWindow<requestedContextWindow)info.contextWindowBelowRequested=true;
       info.compression=readCompression(h['x-omniroute-compression']);
+      const remap=readEffortRemap(h['x-omniroute-effort-applied'],secrets);
+      if(remap)info.effortRemap=remap;
       info.gatewayVersion=text(h['x-omniroute-version']);
       info.costSavedUsd=headerUsd(h['x-omniroute-cost-saved']);
       // Per-key policy may forward upstream anthropic-ratelimit-* headers (OmniRoute 3.8.54).

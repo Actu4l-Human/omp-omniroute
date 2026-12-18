@@ -107,6 +107,7 @@ function reasoningDetails(row:RequestRecord):Details {
     [row.preparedReasoning?'Prepared reasoning (wire unobserved)':'Requested reasoning',
       [mode,effort,summary?`${summary} summary`:undefined].filter(Boolean).join(' · ')||'Not observed'],
     ['Reasoning summary',row.reasoningSummaryObserved?'Summary observed':'Not observed']];
+  if(row.effortRemap)items.push(['Gateway effort remap',`${row.effortRemap.requested} → ${row.effortRemap.effective}`]);
   if(row.tokens?.reasoning!==undefined)items.push(['Reasoning tokens',measurement(row.tokens.reasoning)]);
   const dropped=row.droppedFields?.names.filter(name=>/^(?:reasoning(?:_(?:effort|budget|content))?|thinking|think|messages\.\*\.reasoning_content|service_tier|speed)$/.test(name));
   if(dropped?.length){

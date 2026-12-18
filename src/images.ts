@@ -4,7 +4,7 @@ import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {PROVIDER} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
 import {MAX_MEDIA_BYTES} from './gateway.ts';
-import {imageEditBill} from './image-edit.ts';
+import {imageEditBill} from './telemetry.ts';
 import {validCredential} from './redaction.ts';
 import type {ImageGateway} from './session-routing.ts';
 

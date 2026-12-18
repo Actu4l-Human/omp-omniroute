@@ -287,6 +287,7 @@ const policyRefusalEnvelope={
   upstream_details:{message:'private-upstream-fixture'},
 };
 const policyRefusalBody=JSON.stringify(policyRefusalEnvelope);
+const newApiRefusal={error:{...policyRefusalEnvelope.error,type:'server_error',code:'sensitive_words_detected'}};
 const policyRefusalBase='https://router.example/tenant/v1';
 const policyRefusalUrl=`${policyRefusalBase}/chat/completions?fixture=1`;
 const jsonType='application/json';
@@ -299,6 +300,11 @@ test('redirect guard leaves unqualified request-scoped OmniRoute refusal respons
   const cases=[
     {label:'another code',body:JSON.stringify({error:{type:'invalid_request_error',code:'permission_denied'}})},
     {label:'another type',body:JSON.stringify({error:{type:'permission_error',code:'cyber_policy'}})},
+    {label:'unrelated server error',status:500,body:JSON.stringify({error:{code:'internal_server_error',message:'sensitive_words_detected'}})},
+    {label:'similar code',status:500,body:JSON.stringify({error:{type:'server_error',code:'sensitive_words_detected_other'}})},
+    {label:'wrong status',status:503,body:JSON.stringify(newApiRefusal)},
+    {label:'wrong envelope',status:500,body:JSON.stringify({upstream_details:newApiRefusal})},
+    {label:'authentication failure',status:403,body:JSON.stringify(newApiRefusal)},
     {label:'unauthorized status',status:401},
     {label:'bad request status',status:400},
     {label:'committed stream',status:200,body:frame(policyRefusalEnvelope),contentType:'text/event-stream'},
@@ -1531,7 +1537,8 @@ type RefusalFixture={
   checkCredentials:(dispatchSessionId:string)=>Promise<void>;
   checkPost:(path:string)=>void;
 };
-async function withRefusalFixture(row:{id:string},scoped:boolean,run:(fixture:RefusalFixture)=>Promise<void>){
+async function withRefusalFixture(row:{id:string},scoped:boolean,run:(fixture:RefusalFixture)=>Promise<void>,
+  refusal:{status:number;body:unknown}={status:403,body:policyRefusalEnvelope}){
   const keys=refusalKeys.slice(0,scoped?1:2),bearers=keys.map(key=>`Bearer ${key}`);
   const posts:{path:string;authorization:string|null}[]=[];
   let discoveryGets=0;
@@ -1543,7 +1550,7 @@ async function withRefusalFixture(row:{id:string},scoped:boolean,run:(fixture:Re
     }
     if(request.method==='POST'){
       posts.push({path,authorization});
-      return Response.json(policyRefusalEnvelope,{status:403});
+      return Response.json(refusal.body,{status:refusal.status});
     }
     return new Response(null,{status:404});
   }});
@@ -1626,8 +1633,9 @@ for(const [api,row,path] of [
   },10000);
 }
 
-test('request-scoped OmniRoute refusal ends a real foreground turn without replay or credential cooldown',async()=>{
-  await withRefusalFixture(chatRow,false,async({registry,target,root,baseUrl,checkCredentials,checkPost})=>{
+for(const refusal of [{status:403,body:policyRefusalEnvelope},{status:500,body:newApiRefusal}])
+  test(`request-scoped OmniRoute refusal (HTTP ${refusal.status}) ends a real foreground turn without replay or credential cooldown`,()=>
+  withRefusalFixture(chatRow,false,async({registry,target,root,baseUrl,checkCredentials,checkPost})=>{
     expect(target.api).toBe('openai-completions');
     const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,
       'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off',
@@ -1648,8 +1656,7 @@ test('request-scoped OmniRoute refusal ends a real foreground turn without repla
       try{await startBackgroundModelDiscovery?.();}
       finally{await session.dispose();}
     }
-  });
-},10000);
+  },refusal),10000);
 
 test('one-shot CLI protects offline and newly discovered chat when late registrations stay queued',async()=>{
   await withNativeRegistry(async(registry,bind)=>{

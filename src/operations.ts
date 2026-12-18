@@ -151,7 +151,7 @@ const receiptKinds=new Map<string,ReceiptInput['operation']>([
   ['ocr','ocr'],['images/upscale','upscale'],['audio/translations','translation'],['music','music'],
   ['music/generations','music'],['sound-generation','sound'],['moderations','moderation'],
   ['embeddings','embedding'],['rerank','rerank'],['chat/completions','benchmark'],
-  ['web/fetch','webFetch'],['web/map','siteMap'],['classify','classification'],
+  ['search','search'],['web/fetch','webFetch'],['web/map','siteMap'],['classify','classification'],
   ['responses/input_tokens','tokenCount'],['messages/count_tokens','tokenCount'],
 ]);
 const approvalMs=60_000;
@@ -332,6 +332,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
         : readOnly?/^(?:responses|batches|fal\/jobs)\/[\w-]+$/.test(path):options.method==='POST' && /^responses\/[\w-]+\/steer$/.test(path);
       const metadata=readOnly && (/^auto-combo\/[\w:-]+\/candidates$/.test(path) || path==='models/health' && config.retrieval);
       if(monitor && !monitorPath || tool && (tool.access==='local' || tool.access==='metadata' && !metadata) ||
+        path==='search' && !readOnly && (!config.webSearch || !!tool) ||
         path==='embeddings' && !config.retrieval && !config.memorySetup ||
         (path==='rerank'||path==='chat/completions') && !config.retrieval)
         throw refused('That operation is not available in this context.');

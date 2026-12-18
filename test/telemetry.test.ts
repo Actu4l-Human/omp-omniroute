@@ -3,6 +3,35 @@ import assert from 'node:assert/strict';
 import {buildRequestHeaders, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
 const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
 
+test('Claude effort remaps are final-response evidence, distinct from the effort sent on the wire',()=>{
+  for(const [requested,effective] of [['max','high'],['xhigh','high'],['minimal','none']]){
+    const observer=createRequestObserver('combo',undefined,0);
+    observer.payload({reasoning_effort:requested});
+    observer.response({status:200,headers:{'X-OmniRoute-Effort-Applied':`requested=${requested}; effective=${effective}`}});
+    const record=observer.finish({stopReason:'stop'},1);
+    assert.deepEqual(record.requestedReasoning,{effort:requested});
+    assert.deepEqual(record.effortRemap,{requested,effective});
+    observer.payload({reasoning_effort:'low'});
+    observer.response({status:200,headers:{}});
+    assert.equal(observer.finish({stopReason:'stop'},2).effortRemap,undefined);
+  }
+});
+
+test('inspection ignores unknown, duplicated or sensitive remap values and never retains raw header text',()=>{
+  const valid='requested=xhigh; effective=high';
+  for(const [value,secrets,inspect] of [
+    ['requested=xhigh; effective=private-value',[],true],['requested=low; effective=high',[],true],
+    ['requested=minimal; effective=high',[],true],[valid+', '+valid,[],true],
+    [valid+'; token=private-value',[],true],[valid,['high'],true],[valid,[],false],
+  ] as const){
+    const observer=createRequestObserver('combo',undefined,0,[...secrets],inspect);
+    observer.response({status:200,headers:{'x-omniroute-effort-applied':value}});
+    const record=observer.finish({},1);
+    assert.equal(record.effortRemap,undefined);
+    assert.doesNotMatch(JSON.stringify(record),/private-value|requested=xhigh/);
+  }
+});
+
 test('reasoning tokens follow the latest recognized usage of the final attempt without treating missing as zero',()=>{
   for(const frame of [
     {usage:{completion_tokens_details:{reasoning_tokens:23}}},

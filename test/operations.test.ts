@@ -11,6 +11,7 @@ import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
 import {createReceipts} from '../src/receipts.ts';
 import {documentActions,documentCommands} from '../src/documents.ts';
+import {searchCommands,SearchMetrics} from '../src/web-search.ts';
 import {readOperationFile,saveOperationFile} from '../src/operation-files.ts';
 import {perform,runOperation,withWorkingMessage,type Operation,type OperationReport} from '../src/operations.ts';
 import type {Registration} from '../src/registration.ts';
@@ -548,6 +549,21 @@ const batch='batch_0123456789abcdef01234567';
 const file='file-0123456789abcdef01234567';
 const pool='qpr_0123456789abcdef0123456789abcdef';
 
+test('search POST needs its own confirmation, uses the mounted key and refuses rotation during review',async()=>{
+  const command=searchCommands(new SearchMetrics())[0];
+  for(const rotate of [false,true]){
+    const f=fixture(()=>Response.json({results:[{url:'https://example.com/',title:'Result'}]}));
+    f.provider.state.config={...config,webSearch:true};
+    if(rotate)f.ctx.ui.confirm=async()=>{f.rotate();return true;};
+    await f.run(async op=>{
+      await assert.rejects(op.request('search',{method:'POST',body:{query:'unapproved'}}),/confirmation/);
+      await command.run(op,'query --provider brave-search -- hello');
+      await assert.rejects(op.request('search',{method:'POST',body:{query:'replayed'}}),/confirmation/);
+    });
+    assert.deepEqual(f.calls,rotate?[]:['https://example.invalid/team/v1/search']);
+  }
+});
+
 test('metadata reads and exact item deletes stay on the mounted gateway with no request body',async()=>{
   const cases:readonly [string,OperationOptions,string][]=[
     ['fal/models',{},'fal/models'],
@@ -591,6 +607,7 @@ test('transport rejects unsupported metadata queries, methods and paths before f
     ['search',{query:{}}],
     ['search',{query:{q:'x'}}],
     ['search',{method:'POST'}],
+    ['search',{method:'POST',query:{provider:'other'},body:{query:'one'}}],
     ...['search/../x','search?x=1','searches','models','models/','models/health','models//x','models/../combos',
       'models/a b','models/a%2Fb','models/.x','models/x/.','models/x?y=1'].map((path):[string,OperationOptions]=>[path,{}]),
     ['models/cw/new-model',{query:{}}],

@@ -56,7 +56,7 @@ function choices(menu:CommandRouter,provider:Registration){
   add('create','media music','Music','Choose a route and create a new local recording','Review');
   add('create','media sound','Sound effects','Generate and save one effect','Review');
   add('create','media translate','Audio translation','Translate a local recording to English','Review');
-  add('online','online search','Search activity','Review local statistics for OMP web search');
+  add('online','online search','Search activity','Review local statistics for native and one-shot searches');
   add('online','online fetch','Fetch a page','Review fetching one public URL through the gateway','Review');
   add('online','online map','Map a site','Review a public site map without following returned links','Review');
   add('online','online classify','Classify text','Review labels and text to send for classification','Review');

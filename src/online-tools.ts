@@ -1,19 +1,15 @@
 import {PROVIDER,positiveInt} from './catalog.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
-import {providerOption} from './online-input.ts';
+import {containsSecret,credentialText,gatewayHost,invalidInput,nonTextControls,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
 import {stripDisplayControls} from './redaction.ts';
 
-const textBytes=64*1024;
 const pageBytes=1024*1024;
 const maxMapLinks=1000;
 const mapPreview=50;
 const minChunk=100,maxChunk=10000,defaultChunk=1000,maxChunks=5000,chunkRows=50;
-const nonTextControls=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
-const credentialText=/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+|\bbearer\s+[a-z0-9._~+/-]{12,}=*|\b(?:sk-[a-z0-9_-]{16,}|oma_live_[a-z0-9_-]{8,}|olx_[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[a-z0-9]{16})(?![a-z0-9_])/i;
-const credentialParam=/^(?:key|api[_-]?key|access[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|password|passwd|secret|signature|session|session[_-]?id|sig|code|x-amz-.+|x-goog-.+)$/i;
 const modelId=/^[a-z0-9][a-z0-9_.:@/-]{0,299}$/i;
 const defaultModeration='omni-moderation-latest';
 const defaultClassification='jina-embeddings-v5-text-small';
@@ -25,22 +21,6 @@ const moderationCategories:Record<string,true>={
   selfharm:true,health:true,financial:true,law:true,pii:true,jailbreaking:true,
 };
 
-function containsSecret(op:Operation,value:string):boolean {
-  let clean=value.replace(nonTextControls,'');
-  for(let depth=0;depth<=2;depth++){
-    if(op.hasSecret(clean)||credentialText.test(clean))return true;
-    if(depth===2||!clean.includes('%'))break;
-    // Decode escape runs independently so an unrelated literal `%` does not mask an echo.
-    const decoded=clean.replace(/(?:%[\da-f]{2})+/gi,escapes=>{
-      try{return decodeURIComponent(escapes);}catch{return escapes;}
-    });
-    if(decoded===clean)break;
-    clean=decoded.replace(nonTextControls,'');
-  }
-  return false;
-}
-
-const invalidInput=(message:string)=>new GatewayError(message,'config');
 const invalidResponse=(message:string)=>new GatewayError(message,'invalid-shape');
 
 function requireOnline(op:Operation):void {
@@ -64,25 +44,6 @@ function optionRange(value:string|undefined,label:string,fallback:number,min:num
   return n;
 }
 
-// Text after `--` is taken literally, never parsed as command flags or an @file.
-function textArgs(args:string,allowed:readonly string[],usage:string){
-  let rest=args.trimStart();
-  const values=new Map<string,string>();
-  if(rest.length>textBytes+4096)throw invalidInput(usage);
-  while(rest.startsWith('--')){
-    const delimiter=/^--(?:\r\n|\s|$)/.exec(rest);
-    if(delimiter)return {values,text:rest.slice(delimiter[0].length)};
-    const flag=/^(--[a-z]+)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?=\s|$)/.exec(rest);
-    if(!flag||!allowed.includes(flag[1])||values.has(flag[1]))throw invalidInput(usage);
-    const value=flag[2]??flag[3]??flag[4];
-    if(value.startsWith('--'))throw invalidInput(usage);
-    values.set(flag[1],value);
-    rest=rest.slice(flag[0].length).trimStart();
-  }
-  if(values.size&&rest)throw invalidInput(usage);
-  return {values,text:rest.trimEnd()};
-}
-
 async function promptText(op:Operation,value:string):Promise<string|undefined> {
   return value||await op.input('Text to send (do not include credentials)')||undefined;
 }
@@ -97,32 +58,6 @@ async function output(op:Operation,name:string|undefined,extension:RegExp):Promi
   if(name.length>220||!extension.test(name)||containsSecret(op,name))throw invalidInput('Use a credential-free output filename with the expected extension.');
   if(/^(?:agents|claude|gemini|system|skill)\.md$/i.test(name))throw invalidInput('Do not save upstream content as an agent instruction file.');
   await op.checkOutput(name);
-}
-
-// Client-side preflight accepts DNS names only and never resolves or visits them.
-// Actual resolution and redirect policy belong to the gateway and its fetch provider.
-function publicUrl(op:Operation,value:unknown):URL|undefined {
-  if(typeof value!=='string'||value.length>2000||!/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value)||/[\s\\\x00-\x1f\x7f-\x9f]/.test(value))return;
-  try{
-    const url=new URL(value);
-    const host=url.hostname.toLowerCase();
-    if(url.username||url.password||url.port||host.length>253||
-      !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(host)||
-      /(?:^|\.)(?:local|localdomain|localhost|internal|intranet|lan|home|corp|private|invalid|test|example|onion|alt|arpa)$/.test(host)||
-      host==='metadata.goog')return;
-    if(containsSecret(op,value)||containsSecret(op,url.href))return;
-    if(url.href.includes('%')&&/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(decodeURIComponent(url.href)))return;
-    for(const key of url.searchParams.keys()){
-      const name=key.includes('%')?decodeURIComponent(key):key;
-      if(credentialParam.test(name))return;
-    }
-    url.hash='';
-    if(url.href.length<=2000&&op.safe(url.href,2000)===url.href)return url;
-  }catch{return;}
-}
-
-function gatewayHost(op:Operation):string {
-  return op.safe(new URL(op.config.baseUrl).host,300);
 }
 
 function publication(op:Operation,name:string|undefined,description:string):string {
