@@ -53,7 +53,14 @@ function searchResponse(data:Record<string,unknown>,results:unknown[],limit:numb
     if(result)sources.push(result);
     if(sources.length===limit)break;
   }
-  if(!sources.length)throw new GatewayError('omniroute search returned no usable sources','invalid-shape');
+  if(!sources.length){
+    // The gateway can successfully find nothing (and report zero cost). Tell the
+    // host why this candidate had no results without surfacing upstream errors.
+    if(!results.length && (data.errors===undefined || Array.isArray(data.errors) && !data.errors.length)){
+      throw new Error('omniroute search found no matching results');
+    }
+    throw new GatewayError('omniroute search returned no usable sources','invalid-shape');
+  }
   const response:SearchResponse={provider:searchProvider,sources};
   if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider) && !containsCredential(data.provider,secrets))response.model=data.provider;
   const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens;

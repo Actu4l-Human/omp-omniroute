@@ -116,10 +116,24 @@ test('fetch checks an output destination before consent and saves only safe page
   const f=fixture({provider:'firecrawl',url:'https://example.com/',content:'# Heading\nLine\u001b',links:[],
     metadata:{title:key},screenshot_url:'https://another.example.com/screenshot'});
   await f.run('online fetch','https://example.com/ --out page.md');
-  assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'markdown',depth:0}}]);
+  assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'markdown',depth:0,include_metadata:true}}]);
   assert.match(f.approvals[0],/path and query/i);
   assert.equal(f.files.get('page.md'),'# Heading\nLine');
-  assert.doesNotMatch(JSON.stringify(f.reports),/fixture-credential|another\.example/);
+  assert.doesNotMatch(JSON.stringify(f.reports),/fixture-credential|another\.example|gateway truncated/i);
+});
+
+test('gateway-clipped Markdown is marked incomplete in command and native tool reports',async()=>{
+  const content='x'.repeat(100_000);
+  for(const tool of [false,true]){
+    const f=fixture({provider:'deepseek-search',url:'https://external.example.org/hidden',content,links:[],
+      metadata:{title:'private-title',description:null,truncated:true},screenshot_url:null},{tool});
+    if(tool)await f.call('fetch',{url:'https://example.com/',output:'page.md'});
+    else await f.run('online fetch','https://example.com/ --out page.md');
+    assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'markdown',depth:0,include_metadata:true}}]);
+    assert.equal(f.files.get('page.md'),content);
+    assert.match(f.reports[0].notes!.join(' '),/gateway truncated the page content/i);
+    assert.doesNotMatch(JSON.stringify(f.reports),/private-title|external\.example\.org/);
+  }
 });
 
 test('an encoded credential in page text is neither displayed nor saved',async()=>{

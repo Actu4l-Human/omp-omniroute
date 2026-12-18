@@ -14,10 +14,16 @@ function fixture(payload:unknown){
 }
 
 test('provider discovery reads names, IDs and search types without running a search',async()=>{
-  const f=fixture({object:'list',data:[{id:'brave-search',name:'Brave Search',search_types:['web','news']},{id:'x-search',name:'X Search',search_types:['x']}]});
+  const f=fixture({object:'list',data:[
+    {id:'deepseek-search',object:'search_provider',created:1800000000,name:'DeepSeek Search',search_types:['web']},
+    {id:'brave-search',object:'search_provider',created:1800000000,name:'Brave Search',search_types:['web','news']},
+    {id:'x-search',object:'search_provider',created:1800000000,name:'X Search',search_types:['x']},
+  ]});
   await f.run();
   assert.deepEqual(f.requests,[{path:'search',method:'GET'}]);
-  assert.deepEqual(f.reports[0].rows.map(r=>r.cells),[['Brave Search','brave-search','web, news'],['X Search','x-search','x']]);
+  assert.deepEqual(f.reports[0].rows.map(r=>r.cells),[
+    ['DeepSeek Search','deepseek-search','web'],['Brave Search','brave-search','web, news'],['X Search','x-search','x'],
+  ]);
   assert.match(f.reports[0].notes!.join(' '),/not proof/i);
   await f.run('stats');assert.equal(f.reports[1].title,'omniroute search stats');
   await assert.rejects(f.run('other'),/Usage: .*stats\|providers/);assert.equal(f.requests.length,1);

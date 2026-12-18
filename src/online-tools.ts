@@ -230,10 +230,10 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
   if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);
   await output(op,name,map?/\.txt$/i:/\.(?:md|txt)$/i);
   if(!op.current()||!await op.confirm(map?'Map this site?':'Fetch this page?',
-    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${map?'Firecrawl':'its web-fetch provider'} (1 request; charges may apply). ${map?`Request up to ${limit} links. `:''}OMP will not visit any returned URL.${publication(op,name,map?'the untrusted link list':'untrusted page text')}`)||!op.current())return;
+    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${map?'Firecrawl':'its web-fetch provider'} (1 request; charges may apply). ${map?`Request up to ${limit} links. `:'Request Markdown and metadata to detect a truncated page. '}OMP will not visit any returned URL.${publication(op,name,map?'the untrusted link list':'untrusted page text')}`)||!op.current())return;
   const data=asRecord(map
     ? await post(op,'web/map',{url:url.href,limit,ignoreQueryParameters:true},4*pageBytes)
-    : await post(op,'web/fetch',{url:url.href,format:'markdown',depth:0},4*pageBytes));
+    : await post(op,'web/fetch',{url:url.href,format:'markdown',depth:0,include_metadata:true},4*pageBytes));
   if(!op.current())return;
   if(!data||data.error)throw invalidResponse('The gateway returned an invalid web response.');
   if(map){
@@ -258,17 +258,18 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
     if(containsSecret(op,content))throw invalidResponse('Page content may contain credentials and was not displayed or saved.');
     const bytes=Buffer.byteLength(content);
     if(name!==undefined&&bytes>pageBytes)throw invalidResponse('Page content exceeds the 1 MiB output limit.');
+    const notes=[op.fromTool?'Untrusted page text and URLs were not included in this result.':
+      'Untrusted page text. The preview is limited and no returned URL was visited by OMP.'];
+    if(asRecord(data.metadata)?.truncated===true)notes.push('The gateway truncated the page content; it is incomplete.');
+    if(name!==undefined&&!bytes)notes.push('No page text to write; no file was saved.');
     if(op.fromTool){
-      await show(op,{title:'omniroute page fetch',headers:['Bytes of page text'],rows:[{cells:[String(bytes)]}],
-        notes:['Untrusted page text and URLs were not included in this result.',...(name!==undefined&&!bytes?['No page text to write; no file was saved.']:[])]},
-      name,bytes?content:undefined);
+      await show(op,{title:'omniroute page fetch',headers:['Bytes of page text'],rows:[{cells:[String(bytes)]}],notes},
+        name,bytes?content:undefined);
       return;
     }
     const provider=typeof data.provider==='string'&&/^[a-z0-9-]{1,64}$/i.test(data.provider)?op.safe(data.provider):'—';
     await show(op,{title:'omniroute page fetch',headers:['Provider','Page preview'],rows:[{cells:[provider,op.safe(content,220)],
-      details:content.slice(0,4000).split('\n',32).map(line=>op.safe(line,300))}],
-      notes:['Untrusted page text. The preview is limited and no returned URL was visited by OMP.',...(name!==undefined&&!bytes?['No page text to write; no file was saved.']:[])]},
-    name,bytes?content:undefined);
+      details:content.slice(0,4000).split('\n',32).map(line=>op.safe(line,300))}],notes},name,bytes?content:undefined);
   }
 }
 

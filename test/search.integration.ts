@@ -70,7 +70,11 @@ beforeAll(()=>{
     if(body.query==='reflected only')return Response.json({results:reflected.results.slice(0,3)});
     if(body.query==='keyless backend')return Response.json({provider:'duckduckgo-free',query:body.query,
       results:[{url:'https://example.test/keyless',title:'Gateway fallback'}],usage:{queries_used:1}});
+    if(body.query==='no matching results')return Response.json({id:'search-fixture',provider:'deepseek-search',query:body.query,
+      results:[],answer:null,usage:{queries_used:1,search_cost_usd:0},cached:false,
+      metrics:{response_time_ms:9,upstream_latency_ms:9,total_results_available:0},errors:[]});
     if(body.query==='no sources')return Response.json({results:invalidSources,errors:[{message:'private-upstream-error'}],answer:{text:'private-answer'}});
+    if(body.query==='failed without matches')return Response.json({results:[],errors:[{message:'private-upstream-error'}]});
     return Response.json({id:'search-fixture',provider:'brave-search',query:body.query,results:[
       ...invalidSources,
       {url:'https://docs.example.test/news',title:'Release\u001b',snippet:'First release',published_at:'2026-01-05T10:00:00Z',provider_raw:{debug:'private-upstream-error'}},
@@ -178,6 +182,8 @@ test('search stats account for cached and billed results without retaining the q
   expect(report?.rows[0]?.cells).toEqual(['2','1','2','17','$0.005']);
   expect(JSON.stringify(report)).not.toMatch(/private-query|fixture-session|brave-search/);
   expect((await readStats(alternateKey))?.rows[0]?.cells).toEqual(['1','1','0','—','$0']);
+  await expect(search({...context(),model:chat,query:'no matching results'})).rejects.toThrow(/found no matching results/i);
+  expect((await readStats(alternateKey))?.rows[0]?.cells).toEqual(['2','1','1','—','$0']);
   const delayed:FetchImpl=async(input,init)=>{
     metrics.clear();
     return respond(false)(input,init);
@@ -248,11 +254,15 @@ test('a per-call fetch and num_search_results override the defaults without sele
   expect(requests.at(-1)?.body).toEqual({query:'upper bound',max_results:100,time_range:'year'});
 });
 
-for(const [query,reason] of [['unavailable',/503/],['no sources',/no .*sources/i]] as const){
+for(const [query,reason] of [
+  ['unavailable',/503/],['no sources',/no usable sources/i],['failed without matches',/no usable sources/i],
+  ['no matching results',/found no matching results/i],
+] as const){
   test(`native search reports ${query} without leaking upstream text or retrying`,async()=>{
     const before=requests.length;
     const result=await runSearchQuery({query},context());
-    expect(requests.length-before).toBe(1);
+    expect(requests.slice(before)).toEqual([{path:'/proxy/v1/search',method:'POST',authorization:`Bearer ${effectiveKey}`,
+      override:null,body:{query,max_results:5}}]);
     expect(result.details.error).toMatch(reason);
     expect(JSON.stringify(result)).not.toMatch(/private-|fixture-session/);
   });
@@ -266,6 +276,7 @@ function expandedWebSettings(){
 const expandedCases=[
   ['unavailable',/503/],
   ['no sources',/no .*sources/i],
+  ['no matching results',/found no matching results/i],
   // Valid gateway results which OMP itself discards after applying site constraints.
   ['release site:elsewhere.test',undefined],
 ] as const;
