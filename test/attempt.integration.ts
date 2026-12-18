@@ -82,6 +82,24 @@ for(const reported of [false,true]){
   },5000);
 }
 
+test('Claude-to-Chat terminal usage keeps cache reads when the Claude delta repeats only uncached input',async()=>{
+  const chunk={...chatChunk,id:'chatcmpl-msg_fixture',created:1750000000,model:'claude-sonnet-5-5'};
+  // Claude message_start billed 100 uncached, 300 read and 1,200 written. Its message_delta
+  // repeated input_tokens:100 and added output_tokens:10, but omitted the cache fields.
+  // The client receives the translated terminal Chat chunk, not the Claude events.
+  const wire=sse('claude-translated',
+    {...chunk,choices:[{index:0,delta:{role:'assistant'},finish_reason:null}]},
+    {...chunk,choices:[{index:0,delta:{content:'ok'},finish_reason:null}]},
+    {...chunk,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{
+      prompt_tokens:400,completion_tokens:10,total_tokens:410,
+      prompt_tokens_details:{cached_tokens:300,cache_creation_tokens:1200,cache_creation_in_prompt:false},
+    }});
+  const {result,record}=await exchange(chat,wire);
+  expect(result).toMatchObject({stopReason:'stop',usage:{input:100,output:10,cacheRead:300,totalTokens:410}});
+  expect(record.tokens).toEqual({input:100,output:10,cacheRead:300,cacheWrite:1200,total:1610});
+  expect(record.estimatedUsd).toBeCloseTo(0.003795,12);
+});
+
 test('Chat in-band error uses the last explicit zeroes without losing prior input',async()=>{
   const wire=sse('error',
     {...chatChunk,choices:[{index:0,delta:{role:'assistant',content:'partial'},finish_reason:null}],usage:{
@@ -112,6 +130,39 @@ test('Responses completes with a sparse cache receipt and ignores provisional co
   expect(record.cost.source).toBe('estimated');
   expect(result.usage.totalTokens).toBe(0);
   expect(result.usage.cost.total).toBe(0);
+});
+
+test('Chat-to-Responses delivers real trailing usage in the completion without a client DONE',async()=>{
+  const inProgress={...response,object:'response',created_at:1750000000,status:'in_progress',background:false,error:null};
+  const itemId='msg_resp_fixture_0',content={type:'output_text',text:'ok',annotations:[],logprobs:[]};
+  const item={id:itemId,type:'message',role:'assistant',status:'completed',content:[content]};
+  const position={item_id:itemId,output_index:0,content_index:0};
+  // Upstream Chat may send usage:{} or all-zero usage before its actual trailing usage chunk.
+  // Neither translates to an early response.completed; the real usage arrives before upstream
+  // [DONE], which the gateway consumes rather than forwarding to Responses clients.
+  const events=[
+    {type:'response.created',response:inProgress},
+    {type:'response.in_progress',response:inProgress},
+    {type:'response.output_item.added',output_index:0,item:{...item,status:'in_progress',content:[]}},
+    {type:'response.content_part.added',...position,part:{...content,text:''}},
+    {type:'response.output_text.delta',...position,delta:'ok',logprobs:[]},
+    {type:'response.output_text.done',...position,text:'ok',logprobs:[]},
+    {type:'response.content_part.done',...position,part:content},
+    {type:'response.output_item.done',output_index:0,item},
+    {type:'response.completed',response:{...inProgress,status:'completed',output:[item],usage:{
+      input_tokens:120,output_tokens:7,total_tokens:127,input_tokens_details:{cached_tokens:20},output_tokens_details:{reasoning_tokens:0},
+    }}},
+  ];
+  const wire=new Response(events.map((event,index)=>`event: ${event.type}\n`+
+    frame({...event,sequence_number:index+1})).join(''),{
+    headers:{'content-type':'text/event-stream','x-omniroute-request-id':'responses-translated'},
+  });
+  const {result,record}=await exchange(responses,wire);
+  expect(result).toMatchObject({stopReason:'stop',responseId:'resp_fixture',
+    usage:{input:100,output:7,cacheRead:20,totalTokens:127}});
+  expect(result.content).toEqual([expect.objectContaining({type:'text',text:'ok'})]);
+  expect(record.tokens).toEqual({input:100,output:7,reasoning:0,cacheRead:20,cacheWrite:0,total:127});
+  expect(record.estimatedUsd).toBeCloseTo(0.000119,12);
 });
 
 test('Responses prices split TTL evidence on the discarded attempt, not the replacement',async()=>{
