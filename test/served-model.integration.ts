@@ -41,6 +41,27 @@ for(const inspectRequests of [false,true]){
   });
 }
 
+test('Chat keepalive with empty identity leaves the real completion and response model intact',async()=>{
+  const records:RequestRecord[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
+  const chunk={id:'chatcmpl-real',object:'chat.completion.chunk',created:1750000000,model:'claude-sonnet-5-5'};
+  const body=frame({id:'',object:'chat.completion.chunk',created:0,model:'',choices:[]})+
+    frame({...chunk,choices:[{index:0,delta:{role:'assistant'},finish_reason:null}]})+
+    frame({...chunk,choices:[{index:0,delta:{content:'answer'},finish_reason:null}]})+
+    frame({...chunk,choices:[{index:0,delta:{},finish_reason:'stop'}]})+'data: [DONE]\n\n';
+  let requests=0;
+  const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+    fetch:async()=>{
+      if(++requests!==1)throw new Error('Unexpected replay');
+      return new Response(body,{headers:{'content-type':'text/event-stream'}});
+    },
+  }).result();
+  expect(requests).toBe(1);
+  expect(result).toMatchObject({stopReason:'stop',model:'fixture-combo',responseId:'chatcmpl-real'});
+  expect(result.content).toEqual([expect.objectContaining({type:'text',text:'answer'})]);
+  expect(records).toMatchObject([{status:200,requestId:'chatcmpl-real',responseModel:'claude-sonnet-5-5'}]);
+});
+
 for (const api of ['openai-responses','anthropic-messages'] as const) {
   test(`${api} delivers gateway attribution without replacing native response identity`,async()=>{
     const target=buildModel({provider:'omniroute',id:'fixture-combo',name:'Fixture',api,baseUrl:model.baseUrl,

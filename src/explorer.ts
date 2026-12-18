@@ -57,8 +57,16 @@ function cacheProtection(combo:Combo):string {
   return combo.capabilities?.caching===true?'enabled':combo.capabilities?.caching===false?'disabled':'not reported';
 }
 
+const toolMismatch=1,imageMismatch=2;
+const mismatchLabels=[undefined,'tool calling','image input','tool calling and image input'] as const;
+
 function comboMembers(combo:Combo,combos:ReadonlyMap<string,Combo>,chat:ChatIndex) {
+  const {capabilities,input_modalities}=combo.chat.metadata.raw;
+  const advertised=asRecord(capabilities);
+  const advertisesTools=advertised?.tool_calling===true;
+  const advertisesImage=advertised?.vision===true || Array.isArray(input_modalities) && input_modalities.includes('image');
   let vision=true,reasoning=true,tools=true,seenModels=false,steps=0,truncated=false;
+  let mismatches=0;
   const ancestors=new Set<string>();
   const rows:Row[]=[];
   const unknownProof=()=>{vision=reasoning=tools=false;};
@@ -92,12 +100,20 @@ function comboMembers(combo:Combo,combos:ReadonlyMap<string,Combo>,chat:ChatInde
         const pin=step.accountPinned===true?'Pinned':step.accountPinned===false?'Not pinned':unknown;
         if(target && target.metadata.raw.owned_by!=='combo'){
           seenModels=true;
-          const memberVision=step.supportsVision===true && target.model.input.includes('image');
+          // Missing evidence can prevent confirmation but cannot establish a mismatch. Use wire claims, not local overrides.
+          const reported=asRecord(target.metadata.raw.capabilities);
+          const deniesImage=step.supportsVision===false || reported?.vision===false;
+          const deniesTools=reported?.tool_calling===false;
+          const memberVision=!deniesImage && step.supportsVision===true && target.model.input.includes('image');
           vision &&= memberVision;
           reasoning &&= target.model.reasoning===true;
-          tools &&= target.metadata.tools===true;
-          rows.push({cells:[number,target.model.id,pin],details:[`Vision: ${step.supportsVision===false?'not supported':verdict(memberVision)}`,
-            `Limits: ${limits(target)}`,`Pricing: ${pricing(target)}`]});
+          tools &&= !deniesTools && target.metadata.tools===true;
+          const memberMismatch=(advertisesTools && deniesTools?toolMismatch:0)|(advertisesImage && deniesImage?imageMismatch:0);
+          mismatches|=memberMismatch;
+          const mismatch=mismatchLabels[memberMismatch];
+          const details=[`Vision: ${deniesImage?'not supported':verdict(memberVision)}`,`Limits: ${limits(target)}`,`Pricing: ${pricing(target)}`];
+          if(mismatch)details.push(`Capability mismatch: member metadata explicitly denies ${mismatch} advertised by the combo catalog.`);
+          rows.push({cells:[number,target.model.id,pin],details});
         }else {
           unknownProof();
           rows.push({cells:[number,'Model not visible in the chat catalog',pin]});
@@ -112,7 +128,7 @@ function comboMembers(combo:Combo,combos:ReadonlyMap<string,Combo>,chat:ChatInde
   }
   walk(combo,'',0);
   if(!seenModels)unknownProof();
-  return {rows,vision,reasoning,tools,truncated};
+  return {rows,vision,reasoning,tools,truncated,mismatch:mismatchLabels[mismatches]};
 }
 
 const verdict=(confirmed:boolean)=>confirmed?'confirmed':'not confirmed';
@@ -158,9 +174,10 @@ async function inspectCombos(op:Operation,args:string):Promise<void> {
   }
   const combo=combos.get(name);
   if(!combo){op.notify(notFound,'warning');return;}
-  const {rows,vision,reasoning,tools,truncated}=comboMembers(combo,combos,chat);
+  const {rows,vision,reasoning,tools,truncated,mismatch}=comboMembers(combo,combos,chat);
   await publish(op,{title:`omniroute combo: ${combo.name}`,headers:['Step','Member','Account pin'],rows,
     notes:[`Strategy: ${combo.strategy} · Cache protection: ${cacheProtection(combo)}`,
+      ...(mismatch?[`Capability mismatch: visible members deny ${mismatch} advertised by the combo catalog. See member details.`]:[]),
       `Vision: ${verdict(vision)} · Reasoning: ${verdict(reasoning)} · Tools: ${verdict(tools)}`,
       `Catalog limits: ${limits(combo.chat)} · Pricing: ${pricing(combo.chat)}`,
       'Capabilities must agree with the chat catalog and every public member. This list does not predict the effective dispatch plan.',

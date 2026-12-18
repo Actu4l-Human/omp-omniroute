@@ -181,6 +181,41 @@ test('the inspector identifies header-only counters as hints without presenting 
   });
 });
 
+test('the private inspector labels retained Codex quota as upstream-account evidence',async()=>{
+  const active=new RequestHistory().bind('quota-fixture','main');
+  const o=createRequestObserver('example/chat','unknown',0,['private-key']);
+  o.payload({});
+  o.failedResponse(429);
+  o.failedRouting(new Headers({
+    'x-codex-active-limit':'codex_other','x-codex-other-limit-name':'GPT-5-Codex-Spark',
+    'x-codex-rate-limit-reached-type':'workspace_member_usage_limit_reached',
+    'x-codex-primary-used-percent':'12.5','x-codex-other-primary-used-percent':'100',
+    'x-codex-other-secondary-used-percent':'85, private-key','x-codex-promo-message':'private-promo',
+    'x-codex-account-id':'private-account-id','x-codex-turn-state':'private-turn-state',
+  }));
+  active.record(o.finish({stopReason:'error'},10));
+  const expected={scope:'upstream-account',activeLimit:'codex_other',reachedType:'workspace_member_usage_limit_reached',
+    codex:{primaryUsedPercent:12.5},other:{name:'GPT-5-Codex-Spark',primaryUsedPercent:100}};
+  expect(active.lastRequest?.codexQuota).toEqual(expected);
+  const retained=active.select('failed');
+  expect(retained?.[0]?.codexQuota).toEqual(expected);
+  expect(JSON.stringify(retained)).not.toMatch(/private-|x-codex-/);
+  await display(active,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);term.press('r');
+    const route=screen();
+    expect(route).toMatch(/Outcome[^\n]*Error · HTTP 429/);
+    expect(route).toMatch(/Codex quota[^\n]*Upstream account · not the OmniRoute key/);
+    expect(route).toMatch(/Active limit[^\n]*Additional Codex limit/);
+    expect(route).toMatch(/Additional limit name[^\n]*GPT-5-Codex-Spark/);
+    expect(route).toMatch(/Limit reached[^\n]*Workspace member usage limit reached/);
+    expect(route).toMatch(/Codex primary window[^\n]*12\.5% used/);
+    expect(route).toMatch(/Additional primary window[^\n]*100% used/);
+    expect(route).not.toMatch(/private-|x-codex-|Additional secondary window/);
+    term.press('s');
+    expect(screen()).not.toMatch(/GPT-5-Codex-Spark|12\.5% used|Limit reached/);
+  });
+});
+
 test('cache entry opens current-session evidence and keyboard navigation reaches route and reasoning receipts',async()=>{
   const registry=new RequestHistory();
   const active=registry.bind('fixture','main');

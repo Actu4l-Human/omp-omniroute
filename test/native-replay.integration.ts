@@ -225,6 +225,52 @@ test('[R14] an internally retried Responses failure journals inclusive writes at
   expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:2150});
 },5000);
 
+test('OMP replays an interrupted Chat stream before visible output and journals its bill once',async()=>{
+  const chunk={id:'chatcmpl-interrupted',object:'chat.completion.chunk',created:1750000000,model:pricedChat.id};
+  const interrupted=sse('interrupted',frame({...chunk,choices:[{index:0,delta:{role:'assistant'},finish_reason:null}]})+
+    frame({...chunk,choices:[],usage:{prompt_tokens:60,completion_tokens:0,total_tokens:60,cost_in_usd_ticks:40_000_000}})+
+    frame({error:{type:'stream_error',message:'Upstream stream failed before completion. The stream was interrupted; retry the request.'}}));
+  const next=chatReply(pricedChat,'replacement','answer',{prompt_tokens:8,completion_tokens:1,total_tokens:9,cost_in_usd_ticks:10_000_000});
+  const {result,record,discarded}=await exchange(pricedChat,true,[interrupted,next]);
+  expect(result).toMatchObject({stopReason:'stop',responseId:'replacement',usage:{totalTokens:9,cost:{total:0.001}}});
+  expect(result.content).toEqual([expect.objectContaining({type:'text',text:'answer'})]);
+  expect(discarded).toEqual([{reason:'provider-error',tokens:60,usd:0.004,requests:1}]);
+  expect(record).toMatchObject({status:200,outcome:'stop',requestId:'replacement',observedResponses:2,failedAttempts:1,
+    tokens:{input:8,output:1,total:9},cost:{source:'reported',usd:0.001}});
+  expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:60,reportedUsd:0.004});
+  expect(record.inStreamFailure).toBeUndefined();
+  expect(record.streamErrorCode).toBeUndefined();
+},5000);
+
+test('an HTTP JSON failure before SSE preserves Retry-After without billing a discarded turn',async()=>{
+  const records:RequestRecord[]=[];
+  const retries:{status?:number;delayMs:number}[]=[];
+  const discarded:AssistantMessage[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
+    onRequest:record=>records.push(record)},builtins);
+  const abort=new AbortController();
+  let requests=0;
+  const result=await adapter.native!(pricedChat,context,{
+    apiKey:'fixture-key',signal:AbortSignal.any([abort.signal,AbortSignal.timeout(3500)]),
+    fetch:async()=>{
+      if(++requests!==1)throw new Error('Unexpected replay');
+      return Response.json({error:{type:'rate_limit_error',code:'rate_limit_exceeded',message:'Rate limit exceeded'}},
+        {status:429,headers:{'retry-after':'7'}});
+    },
+    // HTTP retry uses the host scheduler; abort at its notification instead of sleeping through backoff.
+    onProviderRetry:({status,delayMs})=>{retries.push({status,delayMs});abort.abort();},
+    onDiscardedAttempt:message=>discarded.push(message),
+  }).result();
+  expect(requests).toBe(1);
+  expect(retries).toEqual([{status:429,delayMs:7000}]);
+  expect(result).toMatchObject({stopReason:'aborted',usage:{totalTokens:0,cost:{total:0}}});
+  expect(discarded).toEqual([]);
+  expect(records).toMatchObject([{status:429,outcome:'aborted',observedResponses:0,failedAttempts:1,
+    retries:{count:1,reasons:{'http-429':1},delayMs:7000}}]);
+  expect(records[0]?.inStreamFailure).toBeUndefined();
+  expect(records[0]?.discardedAttempts).toBeUndefined();
+},5000);
+
 const mixedTtl={ephemeral_5m_input_tokens:400,ephemeral_1h_input_tokens:1600};
 for(const target of [pricedChat,pricedResponses]){
   const isChat=target===pricedChat;

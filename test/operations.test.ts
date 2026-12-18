@@ -786,6 +786,78 @@ test('scoped operation receipts separate gateway hints, body charges and explici
   assert.doesNotMatch(JSON.stringify(report),/private-|unrelated-secret|fixture-bearer|file:|0\.9 USD/);
 });
 
+const musicBillingHeaders=(status?:string,amount?:string):Record<string,string>=>({
+  ...(status===undefined?{}:{'X-OmniRoute-Cost-Status':status}),
+  ...(amount===undefined?{}:{'X-OmniRoute-Response-Cost':amount}),
+});
+
+test('music bills only confirmed header prices, preserves legacy usage, and never turns unknown billing into zero',async()=>{
+  const cases=[
+    {status:'known',amount:'0.125',cost:.5,ticks:2_500_000_000,ledger:.125,receipt:'Reported $0.125'},
+    {status:'known',amount:'0.25',ledger:.25,receipt:'Reported $0.25'},
+    {status:'known',amount:'0',cost:.5,ledger:0,receipt:'Reported $0'},
+    {status:'unknown',amount:'0.25',cost:.5,receipt:'Unknown'},
+    {status:'unknown',amount:'0',cost:0,receipt:'Unknown'},
+    {status:'unknown',cost:.5,receipt:'Unknown'},
+    {cost:.5,amount:'0.125',ledger:.5,receipt:'Reported $0.5',hint:/cost hint.*\$0\.125/i},
+    {amount:'0',receipt:'Unknown',hint:/cost hint.*zero can mean unpriced/i},
+    {status:'KNOWN',amount:'0.125',cost:.5,ledger:.5,receipt:'Reported $0.5',hint:/cost hint.*\$0\.125/i},
+    {status:'known, unknown',amount:'0',receipt:'Unknown',hint:/cost hint.*zero can mean unpriced/i},
+    {status:'known',amount:'0.125 USD',cost:.5,ledger:.5,receipt:'Reported $0.5'},
+    {status:'known',amount:'0.125, 0.25',cost:.5,ledger:.5,receipt:'Reported $0.5'},
+    {status:'known',cost:.5,ledger:.5,receipt:'Reported $0.5'},
+  ];
+  for(const {status,amount,cost,ticks,ledger,receipt,hint} of cases){
+    const {ctx,provider,notices}=fixture(),receipts=createReceipts({on(){}} as never),activity=new Activity(provider,{} as never);
+    const reply={data:[{format:'wav',b64_json:'inline-audio-fixture'}],usage:{cost,cost_in_usd_ticks:ticks}};
+    let posts=0;
+    const host={ctx,provider,activity,receipts,fetchImpl:async(url:RequestInfo|URL,init?:RequestInit)=>{
+      assert.equal(String(url),'https://example.invalid/team/v1/music/generations');assert.equal(init?.method,'POST');
+      posts++;
+      return Response.json(reply,{headers:{...musicBillingHeaders(status,amount),'X-OmniRoute-Tokens-Out':'4'}});
+    }};
+    let result:unknown;
+    await runOperation(host,async op=>{
+      if(await op.confirm('Generate?','Generate one piece of music'))
+        result=await op.request('music/generations',{method:'POST',body:{model:'vertex/lyria-002'}});
+    });
+    assert.equal(posts,1);
+    assert.deepEqual(result,JSON.parse(JSON.stringify(reply)));
+    assert.equal(activity.totals(activity.scope(key))?.reportedUsd,ledger,`${status}: ${amount}`);
+    Object.assign(ctx,{hasUI:false});
+    await runOperation(host,op=>receipts.command.run(op,''));
+    const {rows}=JSON.parse(notices.at(-1)!) as OperationReport;
+    assert.deepEqual(rows.map(row=>row.cells),[['Music','Reply received',receipt]]);
+    const details=rows[0].details?.join(' ')??'';
+    assert.match(details,/Output hint: 4 tokens/i);
+    if(hint)assert.match(details,hint);
+    else assert.doesNotMatch(details,/cost hint/i);
+    assert.doesNotMatch(details,/inline-audio-fixture|0\.125 USD/);
+  }
+});
+
+test('explicit music cost headers do not reclassify native sound or the legacy music route',async()=>{
+  for(const [path,status,body,expected] of [
+    ['sound-generation','known',new Uint8Array([1,2,3]),undefined],
+    ['music','unknown',{usage:{cost:.5}},.5],
+  ] as const){
+    const {ctx,provider,notices}=fixture(),receipts=createReceipts({on(){}} as never),activity=new Activity(provider,{} as never);
+    const host={ctx,provider,receipts,activity,fetchImpl:async()=>{
+      const headers=musicBillingHeaders(status,'0.125');
+      return body instanceof Uint8Array?new Response(body,{headers}):Response.json(body,{headers});
+    }};
+    await runOperation(host,async op=>{
+      if(await op.confirm('Generate?','Generate one file'))await op.request(path,{method:'POST',response:body instanceof Uint8Array?'bytes':'json'});
+    });
+    assert.equal(activity.totals(activity.scope(key))?.reportedUsd,expected);
+    Object.assign(ctx,{hasUI:false});
+    await runOperation(host,op=>receipts.command.run(op,''));
+    const {rows}=JSON.parse(notices.at(-1)!) as OperationReport;
+    assert.equal(rows[0]?.cells[2],expected===undefined?'Unknown':'Reported $0.5');
+    assert.match(rows[0]?.details?.join(' ')??'',/cost hint.*\$0\.125/i);
+  }
+});
+
 test('receipt evidence is not retained when inspection is disabled or the local no-log policy is set',async()=>{
   for(const changed of [{inspectRequests:false},{noLog:true}]){
     const {ctx,provider,notices}=fixture();
@@ -795,6 +867,22 @@ test('receipt evidence is not retained when inspection is disabled or the local 
     await runOperation(host,async op=>{
       if(await op.confirm('Review','One request'))await op.request('moderations',{method:'POST'});
     });
+    Object.assign(ctx,{hasUI:false});
+    await runOperation(host,op=>receipts.command.run(op,''));
+    assert.deepEqual(JSON.parse(notices.at(-1)!).rows,[]);
+  }
+});
+
+test('no-log hides music receipts without dropping confirmed charges, and explicit unknown is still unbilled',async()=>{
+  for(const [status,expected] of [['known',.125],['unknown',undefined]] as const){
+    const {ctx,provider,notices}=fixture(),receipts=createReceipts({on(){}} as never),activity=new Activity(provider,{} as never);
+    provider.state.config={...config,noLog:true};
+    const host={ctx,provider,activity,receipts,fetchImpl:async()=>Response.json({usage:{cost:.5}},
+      {headers:musicBillingHeaders(status,'0.125')})};
+    await runOperation(host,async op=>{
+      if(await op.confirm('Generate?','Generate one piece of music'))await op.request('music/generations',{method:'POST'});
+    });
+    assert.equal(activity.totals(activity.scope(key))?.reportedUsd,expected);
     Object.assign(ctx,{hasUI:false});
     await runOperation(host,op=>receipts.command.run(op,''));
     assert.deepEqual(JSON.parse(notices.at(-1)!).rows,[]);
@@ -819,16 +907,17 @@ test('a paid reply survives unrelated credential-store changes but is withheld a
 });
 
 test('the cost ledger accepts a revalidated reply after unrelated credentials change but never attributes it to a rotated key',async()=>{
-  for(const rotate of [false,true]){
+  for(const path of ['ocr','music/generations'])for(const rotate of [false,true]){
     const h=fixture(),activity=new Activity(h.provider,{} as never);
+    const music=path==='music/generations';
     await runOperation({provider:h.provider,ctx:h.ctx,activity,fetchImpl:async()=>{
       h.credentials.generation++;if(rotate)h.rotate();
-      return Response.json({usage:{cost:.012}});
+      return Response.json({usage:{cost:.012}},{headers:music?musicBillingHeaders('known','0.125'):undefined});
     }},async op=>{
       assert.equal(await op.confirm('Convert?','One request'),true);
-      await op.request('ocr',{method:'POST'});
+      await op.request(path,{method:'POST'});
     });
-    assert.equal(activity.totals(activity.scope(key))?.reportedUsd,rotate?undefined:.012);
+    assert.equal(activity.totals(activity.scope(key))?.reportedUsd,rotate?undefined:(music ? .125 : .012));
     assert.equal(activity.totals(activity.scope('different-key'))?.reportedUsd,undefined);
   }
 });

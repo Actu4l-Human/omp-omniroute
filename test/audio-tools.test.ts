@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {Activity} from '../src/activity.ts';
+import {RequestHistory} from '../src/history.ts';
+import {createReceipts} from '../src/receipts.ts';
+import type {Registration} from '../src/registration.ts';
 import {audioActions,audioCommands} from '../src/audio-tools.ts';
 import {credentialDigest} from '../src/redaction.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {applyVoiceDefaults} from '../src/voices.ts';
-import type {Operation,OperationReport} from '../src/operations.ts';
+import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
 import type {ResultCardDetails} from '../src/result-cards.ts';
 
 // A 44100 Hz MPEG-1 Layer III frame, 128 kb/s, without padding.
@@ -351,6 +359,47 @@ test('music saves Vertex WAV only when reported and actual formats match',async(
     assert.deepEqual(invalidCards,[]);
     assert.match(invalid.notices.join(' '),/inline|audio/i);
     assert.doesNotMatch(invalid.notices.join(' '),/example\.org|secret/);
+  }
+});
+
+test('approved music saves inline audio while billing the same confirmed charge to its tool and ledger without relying on receipts',async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omp-music-bill-'));t.after(()=>rm(cwd,{recursive:true,force:true}));
+  const key='music-fixture-key',action=audioActions.find(({name})=>name==='omniroute_music')!;
+  for(const [scenario,inspectRequests,status,amount,charges,reported] of [
+    ['visible',true,'known','0.125',[.125],.125],
+    ['no-receipt-host',true,'known','0.25',[.25],.25],
+    ['inspection-off',false,'known','0',[0],undefined],
+    ['unknown',true,'unknown','0',[],undefined],
+  ] as const){
+    const inspection=new RequestHistory().bind('music-session','main'),notices:string[]=[],bills:number[]=[];
+    const output=`${scenario}.wav`,config=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1',OMNIROUTE_MEDIA:'true',OMNIROUTE_AGENT_TOOLS:'approved'});
+    const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,agent:{kind:'main'},toolContext:{hasUI:true},
+      sessionManager:{getSessionId:()=> 'music-session'},ui:{confirm:async()=>true,notify:(text:string)=>notices.push(text)},
+      modelRegistry:{getApiKeyForProvider:async()=>key}} as unknown as ExtensionContext;
+    const provider={inspection,ownsSource:()=>true,ownsCatalog:()=>true,wireSessionId:()=>undefined,
+      state:{config:{...config,inspectRequests},catalog:mapCatalog({data:[]},config),lastSuccess:1}} as unknown as Registration;
+    const activity=new Activity(provider,{} as never);
+    const receipts=scenario==='no-receipt-host'?undefined:createReceipts({on(){}} as never);
+    let requests=0;
+    const host={ctx,provider,activity,receipts,fetchImpl:async(url:RequestInfo|URL,init?:RequestInit)=>{
+      requests++;
+      assert.equal(String(url),'https://fixture.invalid/v1/music/generations');assert.equal(init?.method,'POST');
+      return Response.json({...inline(wav,'wav'),usage:{cost:.5}},{headers:{'X-OmniRoute-Cost-Status':status,'X-OmniRoute-Response-Cost':amount}});
+    }};
+    await runOperation(host,op=>action.run(op,{model:'vertex/lyria-002',prompt:'A gentle piano',output}),{tool:{
+      access:'paid',proposal:'Generate a piece of music',notify:text=>notices.push(text),report:()=>{},progress:()=>{},queued:()=>{},charge:usd=>bills.push(usd),
+    }});
+    assert.equal(requests,1,notices.join(' '));
+    assert.deepEqual(await readFile(join(cwd,output)),wav);
+    assert.deepEqual(bills,charges);
+    assert.equal(activity.totals(activity.scope(key))?.reportedUsd,reported);
+    assert.deepEqual(notices,[`Music saved to ${output}.`]);
+    if(receipts){
+      Object.assign(ctx,{hasUI:false});
+      await runOperation(host,op=>receipts.command.run(op,''));
+      const {rows}=JSON.parse(notices.at(-1)!) as OperationReport;
+      assert.deepEqual(rows.map(row=>row.cells),inspectRequests?[['Music','Completed',reported===undefined?'Unknown':'Reported $0.125']]:[]);
+    }
   }
 });
 

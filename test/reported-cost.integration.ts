@@ -8,7 +8,9 @@ import type { AssistantMessage, Model, Context, Effort, SimpleStreamOptions } fr
 import {installOmniRoute} from '../src/extension.ts';
 import {pinGateway} from '../src/local-store.ts';
 import {createAgentSession,type ExtensionAPI,type ExtensionContext,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {AuthStorage,generateImage,getOAuthProviders} from '@oh-my-pi/pi-ai';
+import {AuthStorage,generateImage,getOAuthProviders,validateToolCall} from '@oh-my-pi/pi-ai';
+import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
+import {type} from '@oh-my-pi/omptype';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Agent} from '@oh-my-pi/pi-agent-core';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
@@ -22,7 +24,8 @@ import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks'
 import {withResolvedHeaders} from '@oh-my-pi/pi-ai/utils/model-headers';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
-import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 const model=buildModel({id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
@@ -145,6 +148,97 @@ test(`registered ${mode} adapter completes under a one-request provider cap and 
   }
 });
 }
+
+const markupToolName='fixture_echo';
+const markupTool={name:markupToolName,description:'A fixture-only tool declaration',parameters:type({input:'string'})};
+const toolMarkupRows=[
+  ['ds/deepseek-v4-pro',`<｜DSML｜tool_calls><｜DSML｜invoke name="${markupToolName}"><｜DSML｜parameter name="input" string="true">sample</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>`],
+  ['kimi/kimi-k2.6',`<|tool_calls_section_begin|><|tool_call_begin|>functions.${markupToolName}:0<|tool_call_argument_begin|>{"input":"sample"}<|tool_call_end|><|tool_calls_section_end|>`],
+] as const;
+
+for(const [id,markup] of toolMarkupRows){
+  // A provider cap makes the scoped adapter delegate directly; an uncapped request re-enters streamSimple.
+  for(const [lane,maxInFlightRequests] of [['native delegate',{omniroute:1}],['streamSimple re-entry',{}]] as const){
+    for(const scenario of ['echoed quote','structured call','generated markup with text tool calls off','host in-band instructions','quoted edit header'] as const){
+      test.skipIf(compareVersions(VERSION,'19.8.2')<0)(`scoped ${id} ${lane}: ${scenario}`,async()=>{
+        const target=buildModel({...model,id,name:id,supportsTools:true});
+        const sample=`line one: "quoted"\nline two: λ \\ path\n${markup}`;
+        const prefix='Repeat this sample as plain text: ';
+        const inband=scenario==='host in-band instructions';
+        const prompt=inband||scenario==='generated markup with text tool calls off'?'Please answer.':
+          scenario==='quoted edit header'?prefix+'@@:open example.txt':prefix+sample;
+        const requestContext:Context={messages:[{role:'user',content:prompt,timestamp:1}],
+          ...(inband?{systemPrompt:[`Use this tool format: ${markup}`],markupDefused:true as const}:{tools:[markupTool]})};
+        const adapter=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:false})},builtins);
+        const source='omniroute-markup-regression';
+        const requests:{path:string;model:string}[]=[];
+        registerCustomApi(target.api,adapter,source);
+        try{
+          const events=streamSimple(target,requestContext,{
+            apiKey:'fixture-key',maxInFlightRequests,signal:AbortSignal.timeout(2500),
+            textToolCalls:scenario!=='generated markup with text tool calls off',
+            fetch:async(input,init)=>{
+              const request=new Request(input,init);
+              const body=await request.json() as {model:string;messages:{role:string;content:string|{text?:string}[]}[]};
+              requests.push({path:new URL(request.url).pathname,model:body.model});
+              const content=body.messages.findLast(message=>message.role==='user')!.content;
+              const wireText=typeof content==='string'?content:content.map(part=>part.text??'').join('');
+              const copy=wireText.slice(prefix.length);
+              const chunk={id:'chatcmpl-markup-fixture',object:'chat.completion.chunk',model:id};
+              const delta=(value:object,finish_reason:string|null=null)=>frame({...chunk,choices:[{index:0,delta:value,finish_reason}]});
+              let reply:string;
+              if(scenario==='structured call'){
+                reply=delta({role:'assistant',tool_calls:[{index:0,id:'call_fixture_echo',type:'function',function:{name:markupToolName,arguments:''}}]})+
+                  delta({tool_calls:[{index:0,function:{arguments:JSON.stringify({input:copy})}}]})+delta({},'tool_calls');
+              }else{
+                const text=inband?(body.messages.some(m=>typeof m.content==='string'&&m.content.includes(markup))?'instructions intact':'changed'):
+                  scenario==='generated markup with text tool calls off'?markup:copy;
+                reply=delta({role:'assistant',content:text.slice(0,7)})+delta({content:text.slice(7)})+delta({},'stop');
+              }
+              return new Response(reply+frame({...chunk,choices:[],usage:{prompt_tokens:10,completion_tokens:8,total_tokens:18}})+'data: [DONE]\n\n',
+                {headers:{'content-type':'text/event-stream'}});
+            },
+          });
+          const toolEvents:string[]=[];
+          const delivered:Extract<AssistantMessage['content'][number],{type:'toolCall'}>[]=[];
+          let streamed='';
+          for await(const event of events){
+            if(event.type==='text_delta')streamed+=event.delta;
+            if(event.type.startsWith('toolcall_'))toolEvents.push(event.type);
+            if(event.type==='toolcall_end')delivered.push(event.toolCall);
+          }
+          const result=await events.result();
+          const calls=result.content.filter(block=>block.type==='toolCall');
+          expect(requests).toEqual([{path:'/v1/chat/completions',model:id}]);
+          if(scenario==='echoed quote'||inband||scenario==='quoted edit header'){
+            expect(toolEvents).toEqual([]);
+            expect(calls).toEqual([]);
+            expect(result.stopReason).toBe('stop');
+            const text=result.content.flatMap(block=>block.type==='text'?[block.text]:[]).join('');
+            // Host inline edit recovery still runs after the provider stream completes.
+            expect(text).toBe(inband?'instructions intact':scenario==='quoted edit header'?'@@\u200b:open example.txt':sample);
+            expect(streamed).toBe(text);
+          }else{
+            expect(delivered).toHaveLength(1);
+            expect(calls).toHaveLength(1);
+            if(scenario==='structured call'){
+              expect(result.stopReason).toBe('toolUse');
+              expect(validateToolCall([markupTool],delivered[0])).toEqual({input:sample});
+              expect(calls[0]).toMatchObject({name:markupToolName,arguments:{input:sample}});
+            }else{
+              // The host reports a rejected pseudo-call so the model can repair its reply; it is not executable.
+              for(const call of [delivered[0],calls[0]]){
+                expect(call.name).toBe(markupToolName);
+                expect(()=>validateToolCall([markupTool],call)).toThrow(/Tool call written as text was not run/);
+              }
+            }
+          }
+        }finally{unregisterCustomApis(source);}
+      });
+    }
+  }
+}
+
 test('a looping reply costs the wrapper no more upstream requests than the native transport',async()=>{
   const loop='again and again. '.repeat(40);
   const run=async(target:Model<any>)=>{

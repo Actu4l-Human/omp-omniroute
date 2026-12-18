@@ -95,14 +95,14 @@ export interface RequestInspection {
   select(args:string):HistoryEntry[]|undefined;
 }
 
-// The observer has already redacted and bounded these fields. Only project its
-// metadata; even allowlisted rate-limit headers belong to the session's /last.
+// The observer has already redacted and bounded these fields. Project typed
+// Codex quota evidence, not the raw rate-limit header map reserved for /last.
 function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry {
   const {requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,gatewayVersion,
     status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,gatewayErrorCode,tokens,cost,estimatedUsd,reportedUsd,
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
-    accountFallbacks,accountFallbackReasons,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
+    accountFallbacks,accountFallbackReasons,codexQuota,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
     gatewayLatencyMs,requestedCompression,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
     ...(record.measurement?{measurement:record.measurement}:{}),
@@ -112,6 +112,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     ...(streamErrorCode?{streamErrorCode}:{}),
     ...(gatewayErrorCode?{gatewayErrorCode}:{}),
     ...(droppedFields?{droppedFields}:{}),
+    ...(codexQuota?{codexQuota}:{}),
     ...(record.effortRemap?{effortRemap:record.effortRemap}:{}),
     ...(record.gatewayTokenHeaders?{gatewayTokenHeaders:record.gatewayTokenHeaders}:{}),
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,

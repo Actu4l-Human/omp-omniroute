@@ -1,4 +1,5 @@
 import {createAssistantMessageEventStream,resolveCacheRetention,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch} from '@oh-my-pi/pi-ai';
+import {resolveModelPolicy} from '@oh-my-pi/pi-catalog/compat/resolve';
 import {guardRemoteCompactionReplay} from './compaction.ts';
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
@@ -137,11 +138,45 @@ function snapshotPricing(model:Model<Api>):string {
   // dispatched name, leaving explicit zero-rate cards unmarked even offline.
   return / \[price (unknown|variable)\](?: \[credit-metered\])?$/.exec(model.name)?.[1]??'estimated';
 }
+// Older hosts pre-resolve literal imports, even in branches they never run.
+// Only hosts that set markupDefused expose this helper.
+const markupModule='@oh-my-pi/pi-ai/utils/tool-markup-defuse';
+// The outer SDK assembles text from deltas, not the final message. After an
+// escape, wait for text_end so a split opener is restored exactly once. The
+// inner stream already holds the text; keep only its emitted prefix length.
+function scopedQuotations(chat:Model){
+  let sent=0,held=false;
+  const restore=async(text:string)=>{
+    if(!text.includes('\u200b'))return text;
+    const {restoreToolMarkup}:{restoreToolMarkup:(value:string,model:Model)=>string}=await import(markupModule);
+    // Inline edit detection still runs in the agent loop. Never re-arm its headers.
+    const protectedEdit='@@\u200b';
+    return text.split(protectedEdit).map(part=>restoreToolMarkup(part,chat)).join(protectedEdit);
+  };
+  return {
+    hold(delta:string){
+      if(delta.includes('\u200b'))held=true;
+      if(!held)sent+=delta.length;
+      return held;
+    },
+    async end(text:string){
+      const content=held?await restore(text):text;
+      const tail=held?content.slice(sent):'';
+      sent=0;held=false;
+      return {content,tail};
+    },
+    async finish(message:AssistantMessage){
+      for(const block of message.content)if(block.type==='text')block.text=await restore(block.text);
+    },
+  };
+}
+
 /** Provider-scoped wrapper. The native API is never replaced globally. */
 export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:NativeChatStreams) {
   // Both entry points share observation and headers; only the legacy adapter
   // re-enters the host dispatcher to translate its simple options.
-  const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream):AssistantMessageEventStream=>{
+  const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream,
+    quotes?:ReturnType<typeof scopedQuotations>):AssistantMessageEventStream=>{
     const settings=deps.getSettings();
     const controls=usesChatAdapter(settings);
     const sessionId=options.sessionId??(controls||deps.wrapFetch?deps.getSessionId?.():undefined);
@@ -288,8 +323,14 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         }:{...nativeOptions,fetch:wireFetch});
         for await(const event of inner) {
           if(settings.inspectRequests&&(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta'))observer?.delta(event.delta);
-          if(event.type==='done'){
+          if(quotes && event.type==='text_delta' && quotes.hold(event.delta))continue;
+          if(quotes && event.type==='text_end'){
+            const {content,tail}=await quotes.end(event.content);
+            if(tail)output.push({type:'text_delta',contentIndex:event.contentIndex,partial:event.partial,delta:tail});
+            output.push(content===event.content?event:{...event,content});
+          }else if(event.type==='done'){
             const message=attribute(event.message);
+            if(quotes)await quotes.finish(message);
             finish(message);output.push(message===event.message?event:{...event,message});
           }else if(event.type==='error'){
             const error=describeFailure(event.error);
@@ -298,6 +339,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         }
         if(!output.done) {
           const result=describeFailure(attribute(await inner.result()));
+          if(quotes)await quotes.finish(result);
           finish(result);output.end(result);
         }
       }catch(error){finish({stopReason:options?.signal?.aborted?'aborted':'error'});output.fail(error);}
@@ -310,8 +352,23 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const guarded=options.waitForTerminalDrain===undefined?options:{
       ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
     };
-    const chat=chatDispatchModel(model,guarded);
-    return stream(chat,guarded,opts=>send(chat,guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
+    let chat=chatDispatchModel(model,guarded);
+    let quotes:ReturnType<typeof scopedQuotations>|undefined;
+    if(chat.compat===undefined){
+      // The outer custom API can mark the context before it knows the native
+      // call grammar. Both delegates must prepare the wire with that same grammar.
+      const {compat}=resolveModelPolicy({...chat,api:'openai-completions',compat:chat.compatConfig});
+      chat={...chat,compat};
+      const pattern=compat.streamMarkupHealingPattern;
+      // With in-band tools the host has already written live dialect syntax
+      // and removed structured tools. Don't escape that syntax a second time.
+      if(context.markupDefused && context.tools?.length && (compat.neutralizeDeepseekSpecialTokens || pattern && pattern!=='thinking')){
+        quotes=scopedQuotations(chat);
+        const {markupDefused:_outer,...wire}=context;
+        context=wire;
+      }
+    }
+    return stream(chat,guarded,opts=>send(chat,guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts),quotes);
   };
   const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>{
     if(typeof options.apiKey==='string'){

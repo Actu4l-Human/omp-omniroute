@@ -1,6 +1,7 @@
 import type { Config } from './catalog.ts';
 import {stripDisplayControls,validCredential} from './redaction.ts';
 import {operationHints,type GatewayHints} from './telemetry.ts';
+import {mediaBill} from './media-billing.ts';
 export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
 type RequestEndpoint = 'search' | 'video' | 'imageEdit' | 'falSubmit' | 'falStatus';
 export type GatewayErrorCode = 'config' | 'cancelled' | 'timeout' | 'network' | 'http' | 'too-large' | 'too-deep' | 'invalid-json' | 'invalid-shape';
@@ -136,6 +137,8 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
 export interface OperationOptions {
   onServedModel?:(served:string)=>void;
   onHints?:(hints:GatewayHints)=>void;
+  /** Music generation only: null means explicitly unknown; no callback leaves legacy accounting intact. */
+  onMediaBill?:(bill:number|null)=>void;
   method?:'GET'|'POST'|'DELETE'|'PATCH';
   query?:Record<string,string>;
   body?:unknown;
@@ -196,9 +199,15 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
     const served=result.headers.get('x-omniroute-model');
     if(served!==null)options.onServedModel(/^[a-z0-9][\w.:/+()-]{0,299}$/i.test(served) && !served.includes(key)?served:'');
   }
+  const bill=method==='POST' && path==='music/generations' && (options.onMediaBill || options.onHints)
+    ?mediaBill(result.headers):undefined;
+  if(bill!==undefined)options.onMediaBill?.(bill);
   if(options.onHints){
     const hints=operationHints(result.headers);
-    if(hints)options.onHints(hints);
+    if(hints){
+      if(bill===null)delete hints.gatewayCostHeaderUsd;
+      options.onHints(hints);
+    }
   }
   return result.payload;
 }
