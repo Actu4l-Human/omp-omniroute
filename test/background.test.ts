@@ -5,19 +5,23 @@ import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import type {AsyncJobSnapshot,AsyncJobSnapshotItem,ExtensionAPI,ExtensionAsyncJobRunContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {Registration} from '../src/registration.ts';
+import type {ResultCardDetails} from '../src/result-cards.ts';
 
 const id='11111111-1111-4111-8111-111111111111';
 const otherId='22222222-2222-4222-8222-222222222222';
 const pending={id,status:'IN_QUEUE',queue_position:4,request_id:'upstream-reference',logs:['private log']};
-function fixture(get:()=>unknown){
-  const controller=new AbortController(),progress:string[]=[],calls:Parameters<Operation['request']>[]=[];
+function fixture(get:()=>unknown,cards=false){
+  const controller=new AbortController(),progress:string[]=[],calls:Parameters<Operation['request']>[]=[],resultCards:ResultCardDetails[]=[];
   let run:Function;
-  const op={config:{backgroundJobs:true},current:()=>true,signal:controller.signal,
-    hasSecret:()=>false,safe:String,hash:()=> 'opaque-receipt',notify:()=>{},confirm:async()=>true,
+  const op={config:{backgroundJobs:true},current:()=>!controller.signal.aborted,signal:controller.signal,
+    hasSecret:()=>false,safe:String,hash:()=> '1234567890ab',notify:()=>{},confirm:async()=>true,
     ctx:{startAsyncJob(_label:string,body:Function){run=body;return 'job-1';}},
     request:async(...args:Parameters<Operation['request']>)=>{calls.push(args);return get();},
-    resume:async(signal:AbortSignal,work:Function)=>!signal.aborted?work({...op,signal}):undefined} as unknown as Operation;
-  return {calls,progress,watch:async()=>{await watchFal(op,id);return run({jobId:'job-1',signal:controller.signal,isShutdown:()=>false,
+    resultCard:cards?async()=>false:undefined,
+    resume:async(signal:AbortSignal,work:Function)=>!signal.aborted?work({...op,signal,resultCard:cards?async(details:ResultCardDetails)=>{
+      resultCards.push(details);return true;
+    }:undefined}):undefined} as unknown as Operation;
+  return {calls,progress,resultCards,watch:async()=>{await watchFal(op,id);return run({jobId:'job-1',signal:controller.signal,isShutdown:()=>false,
     reportProgress:async(text:string)=>{progress.push(text);}});},cancel:()=>controller.abort()};
 }
 const drain=()=>new Promise<void>(resolve=>setImmediate(resolve));
@@ -43,6 +47,14 @@ test('Fal status monitor backs off after transient failure without disclosing ou
   for(const [path,options] of f.calls){assert.equal(path,`fal/jobs/${id}`);assert.equal(options?.method??'GET','GET');assert.deepEqual(options?.query,{result:'false'});}
 });
 
+test('native monitoring without a manager still delivers the card through its resumed operation',async()=>{
+  const f=fixture(()=>({id,status:'COMPLETED'}),true);
+  assert.equal(await f.watch(),'Fal video 1234567890ab: COMPLETED · Use /omniroute media video poll to save the result.');
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(f.resultCards.map(({kind,status,receiptId})=>({kind,status,receiptId})),
+    [{kind:'falVideo',status:'completed',receiptId:'1234567890ab'}]);
+});
+
 test('local stop, forbidden remote status and timeout never cancel or resubmit a job',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   for(const reason of ['cancel','timeout','denied']){
@@ -62,8 +74,8 @@ const jobSnapshot=(running:AsyncJobSnapshotItem[]=[],recent:AsyncJobSnapshotItem
   running,recent,delivery:{queued:0,delivering:false,pendingJobIds:[]},
 });
 
-function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runNative=false,jobId=nativeId,kind='main'}:
-  {mode?:'native'|'silent'|'ask';approved?:boolean;hasManagedTimers?:boolean;runNative?:boolean;jobId?:string;kind?:'main'|'sub'}={}){
+function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runNative=false,jobId=nativeId,kind='main',cards=false}:
+  {mode?:'native'|'silent'|'ask';approved?:boolean;hasManagedTimers?:boolean;runNative?:boolean;jobId?:string;kind?:'main'|'sub';cards?:boolean}={}){
   const controller=new AbortController();
   const events=new Map<string,(event:unknown,ctx:ExtensionContext)=>unknown>();
   const notices:string[]=[],reviews:string[]=[],reports:OperationReport[]=[],calls:Parameters<Operation['request']>[]=[],
@@ -75,11 +87,13 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runN
   let wire='wire-1',session='session-1',sameSource=true,lookUp=()=> 'credential-1',select=(choices:readonly string[])=>choices[0];
   let response:(path:string)=>unknown=()=>pending,review=async()=>approved,readSnapshot:ExtensionContext['getAsyncJobSnapshot']=()=>null;
   const jobs=new Map<string,AbortController>(),requestSignals:AbortSignal[]=[],jobProgress:string[]=[],settled:string[]=[];
+  const resultCards:ResultCardDetails[]=[],noticeLevels:(string|undefined)[]=[];
+  let beforeCard=async()=>true;
   let stopNative=(job:string)=>{jobs.get(job)?.abort();return true;};
   const ctx={mode:'tui',hasUI:true,agent:{kind,id:'agent-1'},cwd:'/workspace',
     sessionManager:{getSessionId:()=>session,getCwd:()=>'/workspace'},modelRegistry:{authStorage:{credentials}},
     isIdle:()=>true,setTimeout:hasManagedTimers?setTimeout:undefined,clearTimer:hasManagedTimers?clearTimeout:undefined,
-    ui:{setStatus:(_key:string,value?:string)=>statuses.push(value),notify:(message:string)=>notices.push(message)},
+    ui:{setStatus:(_key:string,value?:string)=>statuses.push(value),notify:(message:string,level?:string)=>{notices.push(message);noticeLevels.push(level);}},
     getAsyncJobSnapshot:()=>readSnapshot(),
     startAsyncJob(label:string,run:(job:ExtensionAsyncJobRunContext)=>Promise<string>){
       jobLabels.push(label);
@@ -107,17 +121,23 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runN
       choose:async(_title:string,choices:string[])=>select(choices),
       confirm:async(_title:string,scope:string)=>{reviews.push(scope);return review();},
       checkpoint:(...parts:string[])=>checkpoints.push(parts),
-      request:async(...args:Parameters<Operation['request']>)=>{calls.push(args);return response(args[0]);},
+      resultCard:cards?async()=>false:undefined,
       resume:async(signal:AbortSignal,read:(fresh:Operation)=>Promise<unknown>)=>{
-        if(!signal.aborted && proof===lookUp()){
-          requestSignals.push(signal);
-          return read({...op,signal} as unknown as Operation);
-        }
+        const current=()=>!signal.aborted && op.current() && proof===lookUp();
+        if(!current())return;
+        return read({...op,signal,current,
+          request:async(...args:Parameters<Operation['request']>)=>{requestSignals.push(signal);calls.push(args);return response(args[0]);},
+          resultCard:cards?async(details:ResultCardDetails)=>{
+            if(!await beforeCard() || !current())return false;
+            resultCards.push(details);return true;
+          }:undefined,
+        });
       },
     } as unknown as Operation;
     return op;
   };
-  return {notices,reviews,reports,calls,statuses,checkpoints,jobLabels,nativeStops,requestSignals,jobProgress,settled,operation,
+  return {notices,noticeLevels,reviews,reports,calls,statuses,checkpoints,jobLabels,nativeStops,requestSignals,jobProgress,settled,operation,resultCards,
+    beforeCard:(run:()=>Promise<boolean>)=>{beforeCard=run;},
     watch:(target=id)=>watchFal(operation(),target),manage:(args='')=>monitorCommand.run(operation(),args),
     snapshot:(read:ExtensionContext['getAsyncJobSnapshot'])=>{readSnapshot=read;},
     cancelJob:()=>jobs.get(jobId)?.abort(),
@@ -153,6 +173,80 @@ test('silent Fal watch reads status only, shows local progress, and never submit
   assert.doesNotMatch(uiOutput(f),new RegExp(`${id}|private\\.invalid|gateway-private|upstream-reference`));
   for(const [path,options] of f.calls){
     assert.equal(path,`fal/jobs/${id}`);assert.equal(options?.method??'GET','GET');assert.deepEqual(options?.query,{result:'false'});
+  }
+});
+
+test('Fal terminal cards replace only silent success and keep native job results',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const [mode,delivery] of [['silent','silent'],['native','native'],['ask','silent'],['ask','native']] as const){
+    const f=terminalFixture({mode,cards:true,runNative:true});
+    f.choose(choices=>choices.find(choice=>choice.toLowerCase().startsWith(delivery))!);
+    await f.watch();await drain();
+    assert.deepEqual(f.resultCards,[]);
+    f.respond(()=>({id,status:'COMPLETED',video_url:'https://private.invalid/video',logs:['private-gateway-output']}));
+    t.mock.timers.tick(1000);await drain();
+    assert.equal(f.resultCards.length,1);
+    const [{elapsedMs,...details}]=f.resultCards;
+    assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs!>=0);
+    assert.deepEqual(details,{kind:'falVideo',status:'completed',receiptId:'1234567890ab'});
+    assert.equal(f.notices.length,1,'only the startup notice remains');
+    assert.equal(f.jobLabels.length,delivery==='native'?1:0);
+    assert.deepEqual(f.settled,delivery==='native'?
+      ['Fal video 1234567890ab: COMPLETED · Use /omniroute media video poll to save the result.']:[]);
+    assert.equal(f.calls.length,2);
+    for(const [path,options] of f.calls){
+      assert.equal(path,`fal/jobs/${id}`);assert.equal(options?.method??'GET','GET');assert.deepEqual(options?.query,{result:'false'});
+    }
+    assert.doesNotMatch(JSON.stringify([f.resultCards,f.notices,f.jobProgress,f.settled]),new RegExp(`${id}|private`));
+    f.cancel();
+  }
+});
+
+test('Fal result cards omit the receipt field if it contains an upstream identifier',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture({cards:true});
+  f.respond(()=>({id,status:'COMPLETED',request_id:'567890'}));
+  await f.watch();await drain();
+  assert.equal(f.resultCards.length,1);
+  assert.equal(f.resultCards[0].receiptId,undefined);
+  assert.equal(f.resultCards[0].status,'completed');
+  assert.equal(f.notices.length,1);
+  f.cancel();
+});
+
+test('failed and cancelled Fal states keep their warnings and synthetic terminal states produce no card',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const [status,cardStatus,notice] of [
+    ['FAILED','failed',/FAILED/],['CANCELED','cancelled',/CANCELED/],
+    ['SUBMISSION_UNKNOWN',undefined,/Tracking is incomplete. Do not resubmit./],
+    ['forbidden',undefined,/no matching, readable remote status/],
+  ] as const){
+    const f=terminalFixture({cards:true});
+    f.respond(()=>{if(status==='forbidden')throw new GatewayError('private gateway body','http',403);return {id,status};});
+    await f.watch();await drain();
+    assert.deepEqual(f.resultCards.map(card=>card.status),cardStatus?[cardStatus]:[]);
+    assert.match(f.notices.at(-1)??'',notice);
+    assert.equal(f.noticeLevels.at(-1),'warning');
+    assert.doesNotMatch(uiOutput(f),/private gateway body/);
+    assert.equal(f.calls.length,1);
+    f.cancel();
+  }
+});
+
+test('non-admitted or rejected result cards leave the original monitor outcomes untouched',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const mode of ['silent','native'] as const){
+    for(const throws of [true,false]){
+      const f=terminalFixture({mode,cards:true,runNative:true});
+      f.beforeCard(async()=>{if(throws)throw new Error('private renderer error');return false;});
+      f.respond(()=>({id,status:'COMPLETED'}));
+      await f.watch();await drain();
+      const completion='Fal video 1234567890ab: COMPLETED · Use /omniroute media video poll to save the result.';
+      if(mode==='silent')assert.equal(f.notices.at(-1),completion);
+      else {assert.deepEqual(f.settled,[completion]);assert.equal(f.notices.length,1);}
+      assert.equal(f.calls.length,1);
+      f.cancel();
+    }
   }
 });
 
@@ -206,9 +300,34 @@ test('silent monitoring without managed timers cannot fall back to a native job'
   assert.equal(f.calls.length,0);assert.equal(f.jobLabels.length,0);
 });
 
+test('stop, scope loss and deadline win over an awaited Fal terminal card',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const move of ['local-stop','rotation','branch','native-stop','deadline'] as const){
+    const f=terminalFixture({cards:true,mode:move==='native-stop'?'native':'silent',runNative:true});
+    const admission=Promise.withResolvers<boolean>();
+    let awaiting=false;
+    f.respond(()=>({id,status:'COMPLETED'}));
+    f.beforeCard(()=>{awaiting=true;return admission.promise;});
+    await f.watch();await drain();
+    assert.equal(awaiting,true);
+    if(move==='local-stop')await f.manage('stop m1');
+    else if(move==='rotation')f.rotate();
+    else if(move==='branch')f.emit('session_before_branch');
+    else if(move==='native-stop')f.cancelJob();
+    else t.mock.timers.tick(30*60_000);
+    admission.resolve(true);await drain();
+    assert.deepEqual(f.resultCards,[]);
+    assert.equal(f.statuses.at(-1),undefined);
+    assert.doesNotMatch([uiOutput(f),...f.settled].join(' '),/COMPLETED/);
+    if(move==='deadline')assert.match(f.notices.at(-1)??'',/local monitoring deadline reached/);
+    assert.equal(f.calls.length,1);
+    f.cancel();
+  }
+});
+
 test('monitor stop only accepts a local monitor ID and cancels a pending read without publishing a late result',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
-  const f=terminalFixture(),late=Promise.withResolvers<unknown>();
+  const f=terminalFixture({cards:true}),late=Promise.withResolvers<unknown>();
   f.respond(()=>late.promise);
   await f.watch();await drain();
   await f.manage('list');
@@ -223,6 +342,7 @@ test('monitor stop only accepts a local monitor ID and cancels a pending read wi
   assert.equal(f.statuses.at(-1),undefined);
   assert.equal(f.calls.length,1);assert.equal(f.checkpoints.length,0);
   assert.doesNotMatch(uiOutput(f),/COMPLETED/);
+  assert.deepEqual(f.resultCards,[]);
 });
 
 test('confirmed Fal cancellation stops only the exact watch even when the display tags collide',async t=>{
@@ -312,6 +432,21 @@ test('scope changes abort active monitors and block unconfirmed launches complet
   const start=f.watch();await drain();
   f.emit('session_before_tree');late.resolve(true);await start;await drain();
   assert.equal(f.calls.length,0);assert.equal(f.jobLabels.length,0);
+});
+
+test('a late Fal terminal result is not delivered after credential rotation or branch navigation',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const invalidate of ['rotation','branch'] as const){
+    const f=terminalFixture({cards:true}),late=Promise.withResolvers<unknown>();
+    f.respond(()=>late.promise);
+    await f.watch();await drain();
+    assert.equal(f.calls.length,1);
+    if(invalidate==='rotation')f.rotate();else f.emit('session_before_branch');
+    late.resolve({id,status:'COMPLETED'});await drain();
+    assert.deepEqual(f.resultCards,[]);
+    assert.doesNotMatch(uiOutput(f),/COMPLETED/);
+    f.cancel();
+  }
 });
 
 test('a silent watch loses its scope when the credential, gateway ownership, or session changes without a lifecycle event',async t=>{
