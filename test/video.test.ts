@@ -690,6 +690,15 @@ test('[R31] external video recovery suppresses secret, prompt-derived and malfor
   }
 });
 
+test('a gateway-aborted video poll does not imply that the paid provider job stopped',async t=>{
+  const h=harness(t,()=>Response.json({error:{message:'private-error',code:'client_disconnected'}},{status:499}),
+    undefined,{cards:'on'});
+  await h.run(generate);
+  h.assertIndeterminateGeneration();
+  assert.match(h.notices[0].message,/wait for video generation was interrupted.*HTTP 499.*provider job may still be running/i);
+  assert.deepEqual(h.cards,[]);
+});
+
 test('callback-only generation returns a request reference but never starts a made-up poll or claims a file',async t=>{
   const h=harness(t,()=>Response.json({created:123,data:[{status:'pending',request_id:'callback-42',format:'mp4'}]}),undefined,{cards:'on'});
   await h.run(generate);

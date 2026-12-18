@@ -2,7 +2,9 @@ import {generateOpenAIImage,type FetchImpl,type ImageGenerationOptions,type Imag
 import {ProviderHttpError} from '@oh-my-pi/pi-ai/error';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {PROVIDER} from './catalog.ts';
+import {applyReportedCost} from './cost.ts';
 import {MAX_MEDIA_BYTES} from './gateway.ts';
+import {imageEditBill} from './image-edit.ts';
 import {validCredential} from './redaction.ts';
 import type {ImageGateway} from './session-routing.ts';
 
@@ -19,6 +21,7 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
   const count=request.count??1;
   if(!Number.isInteger(count) || count<1 || count>10)throw new ImagePolicyError('OmniRoute image count must be an integer from 1 to 10.');
   const send=options.fetch??fetch;
+  let editBill:number|null|undefined;
   const guarded:FetchImpl=async(input,init)=>{
     signal?.throwIfAborted();
     const url=input instanceof Request?input.url:String(input);
@@ -48,6 +51,7 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     const body=await readBoundedBody(response,MAX_MEDIA_BYTES,{signal});
     if(!body)throw new ImagePolicyError('Missing OmniRoute image response.');
     if(body.truncated)throw new ImagePolicyError('OmniRoute image response exceeds the size limit.');
+    if(url===`${baseUrl}/images/edits`)editBill=imageEditBill(response.headers);
     // pi-utils returns a view into its own ordinary ArrayBuffer, typed as ArrayBufferLike.
     const bytes=body.bytes as Uint8Array<ArrayBuffer>;
     return new Response(bytes);
@@ -61,6 +65,8 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     const result=await (interrupted?Promise.race([work,interrupted.promise]):work);
     // OMP resizes every returned image concurrently and saves each one.
     if(result.images.length>count)throw new ImagePolicyError('OmniRoute returned more images than requested. Check charges before retrying.');
+    // OMP exposes a numeric cost only; an explicitly unpriced edit supplies no charge.
+    if(editBill!==undefined)applyReportedCost(result.usage.cost,editBill??0);
     return result;
   }catch(error){
     signal?.throwIfAborted();

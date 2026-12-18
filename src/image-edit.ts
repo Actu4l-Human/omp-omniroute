@@ -14,6 +14,7 @@ import type {MediaObserver} from './media-receipts.ts';
 import {perform,withWorkingMessage,type Operation} from './operations.ts';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
+import {operationHints} from './telemetry.ts';
 import {containsCredential,validCredential} from './redaction.ts';
 import {branchRevision} from './recovery.ts';
 import type {ResultCardDetails,ResultCardEmitter} from './result-cards.ts';
@@ -219,6 +220,13 @@ function webpDimensions(bytes:Buffer):Dimensions|undefined {
 function imageDimensions(bytes:Buffer,format:Format):Dimensions|undefined {
   const info=format==='png'?pngDimensions(bytes):format==='jpeg'?jpegDimensions(bytes):webpDimensions(bytes);
   if(info && info.width>0 && info.height>0 && info.width*info.height<=16_777_216)return info;
+}
+
+/** null is explicitly unpriced; undefined leaves legacy body accounting intact. */
+export function imageEditBill(headers:Headers):number|null|undefined {
+  const status=headers.get('x-omniroute-cost-status');
+  if(status==='unknown')return null;
+  if(status==='known')return operationHints(headers)?.gatewayCostHeaderUsd;
 }
 
 function decodeResult(payload:unknown,format:Format):Buffer {
@@ -509,7 +517,14 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
           },{body,timeoutMs:requestTimeoutMs,signal});
           if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
           deliverable();
-          if(publication)publication.charge(payload);else op?.recordCost?.(payload);
+          if(publication || op?.recordCost){
+            // The gateway header reports the bill for this edit, not the upstream usage alone.
+            const bill=imageEditBill(headers);
+            if(bill!==null){
+              const charge=bill===undefined?payload:{usage:{cost:bill}};
+              if(publication)publication.charge(charge);else op?.recordCost?.(charge);
+            }
+          }
           const bytes=decodeResult(payload,format);
           checkFiles(root,target);
           checkStage();

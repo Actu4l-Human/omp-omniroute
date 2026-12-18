@@ -455,6 +455,8 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
     if(error.code==='http'){
       if(error.policyCode)return `${error.message.replace(/^OmniRoute\b/,'omniroute')}.`;
       if(error.status===401 || error.status===403)return 'omniroute denied the video request. Check the session API key and permissions.';
+      if(!saving && action==='generate' && error.status===499)
+        return 'The wait for video generation was interrupted (HTTP 499); the provider job may still be running.';
       if(!saving && error.status===404 && action!=='generate')return 'Fal job or route not found. Check the job ID and whether the gateway enables native Fal.';
       return `omniroute video request failed (HTTP ${error.status}).`;
     }
