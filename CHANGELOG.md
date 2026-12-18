@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.4.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.3.1...v4.4.0) (2026-12-18)
+
+
+### Features
+
+* protect scoped Chat and report gateway billing and quota evidence ([#42](https://github.com/Actu4l-Human/omp-omniroute/issues/42)) ([2b4a403](https://github.com/Actu4l-Human/omp-omniroute/commit/2b4a4034746fe16d2695f8d8d8cf9872a48e1136))
+
 ## [4.3.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.3.0...v4.3.1) (2026-12-18)
 
 
