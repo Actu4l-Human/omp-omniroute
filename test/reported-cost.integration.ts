@@ -4,9 +4,10 @@ import type {RequestRecord} from '../src/telemetry.ts';
 import {RequestHistory} from '../src/history.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
-import type { Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
+import type { AssistantMessage, Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/extension.ts';
-import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {pinGateway} from '../src/local-store.ts';
+import {createAgentSession,type ExtensionAPI,type ExtensionContext,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {AuthStorage,generateImage,getOAuthProviders} from '@oh-my-pi/pi-ai';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Agent} from '@oh-my-pi/pi-agent-core';
@@ -280,6 +281,74 @@ test('the redirect guard refuses 3xx responses without following them or naming 
   const ok=await rejectRedirects((async()=>new Response('fine')) as typeof fetch)('https://router.example/x');
   expect(await ok.text()).toBe('fine');
 });
+
+const policyRefusalEnvelope={
+  error:{type:'invalid_request_error',code:'cyber_policy',message:'private-refusal-fixture'},
+  upstream_details:{message:'private-upstream-fixture'},
+};
+const policyRefusalBody=JSON.stringify(policyRefusalEnvelope);
+const policyRefusalBase='https://router.example/tenant/v1';
+const policyRefusalUrl=`${policyRefusalBase}/chat/completions?fixture=1`;
+const jsonType='application/json';
+
+test('redirect guard leaves unqualified request-scoped OmniRoute refusal responses readable',async()=>{
+  const oversized=JSON.stringify({...policyRefusalEnvelope,padding:' '.repeat(8192)});
+  const encoder=new TextEncoder();
+  const invalidUtf8=encoder.encode(policyRefusalBody);
+  invalidUtf8[policyRefusalBody.indexOf('private-refusal-fixture')]=0xff;
+  const cases=[
+    {label:'another code',body:JSON.stringify({error:{type:'invalid_request_error',code:'permission_denied'}})},
+    {label:'another type',body:JSON.stringify({error:{type:'permission_error',code:'cyber_policy'}})},
+    {label:'unauthorized status',status:401},
+    {label:'bad request status',status:400},
+    {label:'committed stream',status:200,body:frame(policyRefusalEnvelope),contentType:'text/event-stream'},
+    {label:'truncated JSON',body:policyRefusalBody.slice(0,-1)},
+    {label:'invalid UTF-8 in a message field',body:invalidUtf8},
+    {label:'oversized stream',body:oversized},
+    {label:'oversized declared length',contentLength:'8193'},
+    {label:'non-JSON',contentType:'text/plain'},
+    {label:'non-chat path',url:`${policyRefusalBase}/files`},
+    {label:'different mount',url:'https://router.example/v1/chat/completions'},
+    {label:'different origin',url:'https://other.example/tenant/v1/chat/completions'},
+    {label:'different response path',responseUrl:`${policyRefusalBase}/files`},
+    {label:'different response origin',responseUrl:'https://other.example/tenant/v1/chat/completions'},
+    {label:'redirected response',responseUrl:policyRefusalUrl,redirected:true},
+    {label:'not a POST',method:'GET'},
+  ];
+  for(const {label,status=403,body=policyRefusalBody,contentType=jsonType,contentLength,url=policyRefusalUrl,
+    method='POST',responseUrl,redirected} of cases){
+    const headers=new Headers({'content-type':contentType});
+    if(contentLength)headers.set('content-length',contentLength);
+    const response=new Response(body,{status,headers});
+    if(responseUrl)Object.defineProperty(response,'url',{value:responseUrl});
+    if(redirected)Object.defineProperty(response,'redirected',{value:true});
+    const guarded=rejectRedirects(async()=>response,undefined,undefined,policyRefusalBase);
+    const returned=await guarded(url,{method});
+    expect(returned.status,label).toBe(status);
+    expect(new Uint8Array(await returned.arrayBuffer()),label).toEqual(typeof body==='string'?encoder.encode(body):body);
+  }
+});
+
+test('redirect guard propagates caller abort during a request-scoped OmniRoute refusal probe',async()=>{
+  const caller=new AbortController();
+  const reason=new DOMException('Fixture call cancelled','AbortError');
+  const pulled=Promise.withResolvers<void>();
+  let body!:ReadableStreamDefaultController<Uint8Array>,cancelled=false;
+  const response=new Response(new ReadableStream<Uint8Array>({
+    start(controller){body=controller;},pull(){pulled.resolve();},cancel(){cancelled=true;},
+  },{highWaterMark:0}),{status:403,headers:{'content-type':jsonType}});
+  const guarded=rejectRedirects(async()=>response,undefined,undefined,policyRefusalBase);
+  const pending=guarded(new Request(policyRefusalUrl,{method:'POST',signal:caller.signal}));
+  try{
+    await Promise.race([pulled.promise,pending.then(()=>{throw new Error('Expected a pending refusal probe');})]);
+    caller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+  }finally{
+    caller.abort(reason);
+    if(!cancelled)body.close();
+  }
+});
+
 test('chat requests stay on the gateway host with redirects set to manual',async()=>{
   const calls:{url:string;redirect?:RequestRedirect}[]=[];const abort=new AbortController();
   const stream=createOmniRouteStream({getSettings:()=>({reportedCost:true,inspectRequests:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false})});
@@ -426,7 +495,7 @@ type BoundSession={
   shutdown:()=>Promise<void>;
 };
 type SelectionHost={sessionManager:SessionManager;current:()=>Model|undefined;setModel:(next:Model)=>Promise<boolean>};
-type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean;confirm?:()=>Promise<boolean>};
+type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean;confirm?:()=>Promise<boolean>;storedAuth?:boolean};
 type DiscoveryFetch=(...args:Parameters<typeof fetch>)=>ReturnType<typeof fetch>;
 type BindFactory=(sessionId?:string,settings?:Record<string,string>,discover?:DiscoveryFetch,
   kind?:ExtensionContext['agent']['kind'],restore?:string|SelectionHost,options?:BindingOptions)=>Promise<BoundSession>;
@@ -492,7 +561,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         setModel:selection?.setModel??(async(next:Model)=>{selected=next;return true;}),
       };
       await install(pi as unknown as ExtensionAPI,{
-        OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-key',
+        OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',...(options.storedAuth?{}:{OMNIROUTE_API_KEY:'fixture-key'}),
         OMNIROUTE_REPORTED_COST:'true',OMNIROUTE_INSPECT_REQUESTS:'true',OMNIROUTE_TIMEOUT_MS:'1000',...settings,
       },discover as typeof fetch);
       let nativeHook:ProviderConfig['stream'];
@@ -1371,9 +1440,9 @@ for(const scoped of [false,true]){
 
 // Pin the old provider and row, independent of the upgraded extension's mapping.
 const legacyRow={id:'cx/gpt-6.1-sol',pricing:{input:1,output:2}};
-async function seedLegacyChat(previous:ModelRegistry,sourceId:string){
+async function seedLegacyChat(previous:ModelRegistry,sourceId:string,baseUrl='http://127.0.0.1:20128/v1'){
   previous.registerProvider('omniroute',{
-    baseUrl:'http://127.0.0.1:20128/v1',apiKey:'fixture-key',authHeader:true,
+    baseUrl,apiKey:'fixture-key',authHeader:true,
     api:'omniroute-chat',streamSimple:streamOmniRoute,
     fetchDynamicModels:async()=>[{
       id:legacyRow.id,name:legacyRow.id,kind:'chat',api:'omniroute-chat',input:['text'],reasoning:false,
@@ -1451,6 +1520,133 @@ for(const [entry,send] of [['streamSimple',streamSimple],['stream',stream]] as c
     },seedLegacyChat);
   },10000);
 }
+
+const refusalKeys=['fixture-refusal-primary','fixture-refusal-sibling'] as const;
+const refusalResponsesRow={id:'codex/gpt-6.1-sol',owned_by:'codex',api_format:'responses',pricing:chatRow.pricing};
+type RefusalFixture={
+  registry:ModelRegistry;binding:BoundSession;target:Model;root:string;baseUrl:string;sessionId:string;
+  checkCredentials:(dispatchSessionId:string)=>Promise<void>;
+  checkPost:(path:string)=>void;
+};
+async function withRefusalFixture(row:{id:string},scoped:boolean,run:(fixture:RefusalFixture)=>Promise<void>){
+  const keys=refusalKeys.slice(0,scoped?1:2),bearers=keys.map(key=>`Bearer ${key}`);
+  const posts:{path:string;authorization:string|null}[]=[];
+  let discoveryGets=0;
+  const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(request){
+    const path=new URL(request.url).pathname,authorization=request.headers.get('authorization');
+    if(request.method==='GET'&&path==='/tenant/v1/models'){
+      discoveryGets++;
+      return bearers.some(bearer=>bearer===authorization)?Response.json({data:[row]}):new Response(null,{status:401});
+    }
+    if(request.method==='POST'){
+      posts.push({path,authorization});
+      return Response.json(policyRefusalEnvelope,{status:403});
+    }
+    return new Response(null,{status:404});
+  }});
+  const baseUrl=`http://127.0.0.1:${server.port}/tenant/v1`;
+  try{
+    await withNativeRegistry(async(registry,bind,root)=>{
+      const {credentials,keys:keyLookup,limits}=registry.authStorage;
+      keyLookup.setResolver(async value=>value);
+      await credentials.set('omniroute',keys.map(key=>({type:'api_key',source:'login',key})));
+      const credentialIds=()=>credentials.list('omniroute').map(({id})=>id).sort((a,b)=>a-b);
+      const activeIds=credentialIds(),disabled:number[]=[];
+      expect(activeIds).toHaveLength(keys.length);
+      const unsubscribe=credentials.onDisabled(event=>{disabled.push(event.credentialId);});
+      try{
+        const sessionId='request-scoped-refusal';
+        const binding=await bind(scoped?undefined:sessionId,{
+          OMNIROUTE_BASE_URL:baseUrl,
+          ...(scoped?{OMNIROUTE_INSPECT_REQUESTS:'false',OMNIROUTE_REPORTED_COST:'false'}:{}),
+        },fetch,'main',undefined,{storedAuth:true});
+        if(scoped){
+          await registry.refreshRuntimeProviders('offline');
+          expect(discoveryGets).toBe(0);
+          expect(getProviderHooks('omniroute')?.stream).toBeUndefined();
+        }
+        const target=registry.find('omniroute',row.id);
+        expect(target?.baseUrl).toBe(baseUrl);
+        await run({registry,binding,target:target!,root,baseUrl,sessionId,
+          async checkCredentials(dispatchSessionId){
+            expect(credentialIds()).toEqual(activeIds);
+            expect(await credentials.listDisabled('omniroute')).toEqual([]);
+            expect(disabled).toEqual([]);
+            const blocks=limits.credentialBlocks('omniroute',dispatchSessionId,row.id);
+            expect(blocks.map(({credentialId})=>credentialId).sort((a,b)=>a-b)).toEqual(activeIds);
+            for(const block of blocks)expect(block.blockedUntilMs).toBeUndefined();
+          },
+          checkPost(path){
+            expect(posts.map(post=>post.path)).toEqual([`/tenant/v1/${path}`]);
+            expect(bearers).toContain(posts[0]?.authorization??'');
+          },
+        });
+      }finally{unsubscribe();}
+    },scoped?(previous,sourceId)=>seedLegacyChat(previous,sourceId,baseUrl):undefined,'live',async root=>{
+      await pinGateway(root,baseUrl);
+      return (pi,env,fetchImpl,adapter)=>installOmniRoute(pi,env,fetchImpl,adapter,
+        {agentDir:root,profilesDir:join(root,'profiles'),name:'test',broker:false});
+    });
+  }finally{server.stop(true);}
+}
+
+function expectPolicyRefusal(message:AssistantMessage|undefined){
+  expect(message).toMatchObject({stopReason:'error',errorStatus:422,
+    errorMessage:'422 OmniRoute declined this request under its safety policy.'});
+  expect(JSON.stringify(message)).not.toMatch(/private-refusal-fixture|private-upstream-fixture/);
+}
+
+for(const [api,row,path] of [
+  ['openai-completions',chatRow,'chat/completions'],
+  ['openai-responses',refusalResponsesRow,'responses'],
+  ['anthropic-messages',messagesRow,'messages'],
+  ['omniroute-chat',legacyRow,'chat/completions'],
+] as const){
+  const scoped=api==='omniroute-chat';
+  test(`request-scoped OmniRoute refusal leaves stored credentials usable on ${api}`,async()=>{
+    await withRefusalFixture(row,scoped,async({registry,binding,target,sessionId,checkCredentials,checkPost})=>{
+      expect(target.api).toBe(api);
+      if(!scoped)expect(binding.nativeHook).toBeDefined();
+      const events=streamSimple(target,context,{apiKey:registry.resolver(target,sessionId),sessionId,signal:AbortSignal.timeout(2500)});
+      const terminal=[];
+      for await(const event of events)if(event.type==='error'||event.type==='done')terminal.push(event);
+      expect(terminal).toEqual([expect.objectContaining({type:'error',reason:'error'})]);
+      expectPolicyRefusal(await events.result());
+      checkPost(path);
+      await checkCredentials(sessionId);
+      if(api==='openai-completions'){
+        const latest=await binding.command('requests latest');
+        expect(JSON.parse(latest)).toMatchObject({outcome:'error',status:403,failedAttempts:1,observedResponses:0});
+        expect(latest).not.toMatch(/private-refusal-fixture|private-upstream-fixture/);
+      }
+    });
+  },10000);
+}
+
+test('request-scoped OmniRoute refusal ends a real foreground turn without replay or credential cooldown',async()=>{
+  await withRefusalFixture(chatRow,false,async({registry,target,root,baseUrl,checkCredentials,checkPost})=>{
+    expect(target.api).toBe('openai-completions');
+    const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,
+      'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off',
+      'retry.enabled':true,'retry.modelFallback':false,'retry.fallbackChains':{}});
+    const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:root,agentDir:root,model:target,modelRegistry:registry,
+      settings,sessionManager:SessionManager.inMemory(root),bindProcessState:false,
+      restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,enableIrc:false,skipPythonPreflight:true,
+      skills:[],promptTemplates:[],noContextFiles:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+5000,
+      assertDispatchModel(dispatched){expect(dispatched).toMatchObject({provider:'omniroute',id:chatRow.id,baseUrl});},
+    });
+    try{
+      await session.prompt('Please answer.');
+      await session.waitForIdle();
+      expectPolicyRefusal(session.getLastAssistantMessage());
+      checkPost('chat/completions');
+      await checkCredentials(session.sessionId);
+    }finally{
+      try{await startBackgroundModelDiscovery?.();}
+      finally{await session.dispose();}
+    }
+  });
+},10000);
 
 test('one-shot CLI protects offline and newly discovered chat when late registrations stay queued',async()=>{
   await withNativeRegistry(async(registry,bind)=>{
