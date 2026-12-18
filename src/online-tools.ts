@@ -1,6 +1,7 @@
 import {PROVIDER,positiveInt} from './catalog.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
+import {providerOption} from './online-input.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
 import {stripDisplayControls} from './redaction.ts';
@@ -209,68 +210,110 @@ const tokens:OperationCommand={
   },
 };
 
+type FetchFormat='markdown'|'html'|'links';
+interface FetchOptions {provider?:string;format:FetchFormat;}
+
+function supportsFetchFormat(provider:string|undefined,format:FetchFormat):boolean {
+  if(format==='markdown')return true;
+  switch(provider){
+    case 'deepseek-search':case 'context7':case 'parallel-search':case 'keenable-search':case 'aimlapi':case 'anysearch-search':return false;
+    case 'tinyfish':return format==='html';
+    default:return true;
+  }
+}
+
 async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
   requireOnline(op);
-  const usage=map?'Usage: /omniroute online map URL [--limit N] [--out links.txt]':'Usage: /omniroute online fetch URL [--out page.md]';
+  const usage=map?'Usage: /omniroute online map URL [--limit N] [--out links.txt]':
+    'Usage: /omniroute online fetch URL [--provider <id>] [--format markdown|html|links] [--out <name>]';
   const input=args.trim();
   const split=input.search(/\s/);
   const first=(split===-1?input:input.slice(0,split));
-  const {values,text}=textArgs(first.startsWith('--')?input:split===-1?'':input.slice(split),map?['--limit','--out']:['--out'],usage);
+  const {values,text}=textArgs(first.startsWith('--')?input:split===-1?'':input.slice(split),map?['--limit','--out']:['--provider','--format','--out'],usage);
   if(text)throw invalidInput(usage);
+  let fetchOptions:FetchOptions|undefined;
+  if(!map){
+    const provider=providerOption(op,values.get('--provider')),format=values.get('--format')??'markdown';
+    if(format!=='markdown'&&format!=='html'&&format!=='links')throw invalidInput(usage);
+    if(!supportsFetchFormat(provider,format))throw invalidInput(provider==='deepseek-search'?'DeepSeek Fetch only supports Markdown format.':
+      'The selected web-fetch provider does not support the requested format.');
+    fetchOptions={provider,format};
+  }
   const target=first&&!first.startsWith('--')?first:(await op.input('Public HTTP(S) URL (no credentials)'))?.trim();
   if(!target)return;
   const limit=map?optionRange(values.get('--limit'),'Map limit',100,1,maxMapLinks):undefined;
-  await runWebPage(op,{url:target,output:values.get('--out'),limit},map);
+  await runWebPage(op,{url:target,output:values.get('--out'),limit},map,fetchOptions);
 }
 
-async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:string;output?:string;limit?:number},map:boolean):Promise<void> {
+async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:string;output?:string;limit?:number},map:boolean,
+  {provider,format}:FetchOptions={format:'markdown'}):Promise<void> {
   requireOnline(op);
   const url=publicUrl(op,target);
   if(!url)throw invalidInput('Use a public HTTP(S) domain URL without credentials or a nonstandard port.');
   if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);
-  await output(op,name,map?/\.txt$/i:/\.(?:md|txt)$/i);
+  const linkList=map||format==='links',html=format==='html';
+  await output(op,name,linkList?/\.txt$/i:html?/\.(?:html|txt)$/i:/\.(?:md|txt)$/i);
+  const recipient=map?'Firecrawl':provider??'its web-fetch provider';
+  const request=map?`Request up to ${limit} links. `:
+    `Request ${html?'HTML source':linkList?'links':'Markdown'} and metadata to detect a truncated page. `;
+  const warning=html&&name!==undefined?' The saved HTML may contain active, untrusted content. Inspect it only as text; do not open it in a browser.':'';
   if(!op.current()||!await op.confirm(map?'Map this site?':'Fetch this page?',
-    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${map?'Firecrawl':'its web-fetch provider'} (1 request; charges may apply). ${map?`Request up to ${limit} links. `:'Request Markdown and metadata to detect a truncated page. '}OMP will not visit any returned URL.${publication(op,name,map?'the untrusted link list':'untrusted page text')}`)||!op.current())return;
+    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${recipient} (1 request; charges may apply). ${request}OMP will not visit any returned URL.${publication(op,name,linkList?'the untrusted link list':html?'untrusted HTML source':'untrusted page text')}${warning}`)||!op.current())return;
   const data=asRecord(map
     ? await post(op,'web/map',{url:url.href,limit,ignoreQueryParameters:true},4*pageBytes)
-    : await post(op,'web/fetch',{url:url.href,format:'markdown',depth:0,include_metadata:true},4*pageBytes));
+    : await post(op,'web/fetch',{url:url.href,format,depth:0,include_metadata:true,...(provider===undefined?{}:{provider})},4*pageBytes));
   if(!op.current())return;
-  if(!data||data.error)throw invalidResponse('The gateway returned an invalid web response.');
-  if(map){
-    if(data.success!==true||!Array.isArray(data.links))throw invalidResponse('The gateway returned an invalid site map.');
-    const links=new Set<string>();
+  if(!data||data.error||!map&&(data.success===false||data.allowed===false))throw invalidResponse('The gateway returned an invalid web response.');
+  const responseProvider=typeof data.provider==='string'?data.provider:undefined;
+  if(!map&&(data.format!==undefined&&data.format!==format||provider!==undefined&&responseProvider!==provider||
+    !supportsFetchFormat(responseProvider,format)))throw invalidResponse('The gateway did not return the requested page format or provider.');
+  const truncated=!map&&asRecord(data.metadata)?.truncated===true;
+  const truncationNotice='The gateway truncated the page content; it is incomplete.';
+  if(linkList){
+    if(!Array.isArray(data.links)||map&&data.success!==true||!map&&data.links.some(link=>typeof link!=='string'))
+      throw invalidResponse(map?'The gateway returned an invalid site map.':'The gateway returned invalid page links.');
+    const links=new Set<string>(),maxLinks=map?limit:maxMapLinks;
+    let bytes=0,clipped=false;
     for(const link of data.links){
       const validated=publicUrl(op,typeof link==='string'?link:asRecord(link)?.url);
-      if(validated)links.add(validated.href);
-      if(links.size===limit)break;
+      if(!validated||links.has(validated.href))continue;
+      if(!map){
+        bytes+=Buffer.byteLength(validated.href)+1;
+        if(links.size===maxLinks||bytes>pageBytes){clipped=true;break;}
+      }
+      links.add(validated.href);
+      if(map&&links.size===maxLinks)break;
     }
     const retained=op.fromTool&&name===undefined?undefined:[...links];
     const report:OperationReport=op.fromTool
       ? {title:'omniroute site map',headers:['Usable distinct links'],rows:[{cells:[String(links.size)]}],
         notes:['Returned URLs are untrusted and were not visited or included in this result.']}
-      : {title:'omniroute site map',headers:['Public URL'],rows:(retained??[]).slice(0,mapPreview).map(link=>({cells:[op.safe(link,240)]})),
+      : {title:map?'omniroute site map':'omniroute page links',headers:['Public URL'],rows:(retained??[]).slice(0,mapPreview).map(link=>({cells:[op.safe(link,240)]})),
         empty:'No usable public links returned.',notes:[`${links.size} usable distinct links; showing up to ${mapPreview}. No URLs were visited by OMP.`]};
+    if(truncated)(report.notes??=[]).push(truncationNotice);
+    if(clipped)(report.notes??=[]).push(`The link list is incomplete: at most ${maxLinks} links and 1 MiB are retained.`);
     if(name!==undefined&&!links.size)(report.notes??=[]).push('No usable links to write; no file was saved.');
     await show(op,report,name,name!==undefined&&retained?.length?retained.join('\n')+'\n':undefined);
-  }else{
-    if(typeof data.content!=='string')throw invalidResponse('The gateway returned invalid page content.');
-    const content=data.content.replace(nonTextControls,'').replace(/\r\n?/g,'\n');
-    if(containsSecret(op,content))throw invalidResponse('Page content may contain credentials and was not displayed or saved.');
-    const bytes=Buffer.byteLength(content);
-    if(name!==undefined&&bytes>pageBytes)throw invalidResponse('Page content exceeds the 1 MiB output limit.');
-    const notes=[op.fromTool?'Untrusted page text and URLs were not included in this result.':
-      'Untrusted page text. The preview is limited and no returned URL was visited by OMP.'];
-    if(asRecord(data.metadata)?.truncated===true)notes.push('The gateway truncated the page content; it is incomplete.');
-    if(name!==undefined&&!bytes)notes.push('No page text to write; no file was saved.');
-    if(op.fromTool){
-      await show(op,{title:'omniroute page fetch',headers:['Bytes of page text'],rows:[{cells:[String(bytes)]}],notes},
-        name,bytes?content:undefined);
-      return;
-    }
-    const provider=typeof data.provider==='string'&&/^[a-z0-9-]{1,64}$/i.test(data.provider)?op.safe(data.provider):'—';
-    await show(op,{title:'omniroute page fetch',headers:['Provider','Page preview'],rows:[{cells:[provider,op.safe(content,220)],
-      details:content.slice(0,4000).split('\n',32).map(line=>op.safe(line,300))}],notes},name,bytes?content:undefined);
+    return;
   }
+  if(typeof data.content!=='string')throw invalidResponse('The gateway returned invalid page content.');
+  const content=data.content.replace(nonTextControls,'').replace(/\r\n?/g,'\n');
+  if(containsSecret(op,content))throw invalidResponse('Page content may contain credentials and was not displayed or saved.');
+  const bytes=Buffer.byteLength(content);
+  if((html||name!==undefined)&&bytes>pageBytes)throw invalidResponse('Page content exceeds the 1 MiB output limit.');
+  const notes=[op.fromTool?'Untrusted page text and URLs were not included in this result.':html?
+    'Untrusted HTML source. OMP shows a limited plain-text preview and does not render HTML or visit returned URLs.':
+    'Untrusted page text. The preview is limited and no returned URL was visited by OMP.'];
+  if(truncated)notes.push(truncationNotice);
+  if(name!==undefined&&!bytes)notes.push('No page text to write; no file was saved.');
+  if(op.fromTool){
+    await show(op,{title:'omniroute page fetch',headers:['Bytes of page text'],rows:[{cells:[String(bytes)]}],notes},
+      name,bytes?content:undefined);
+    return;
+  }
+  const label=responseProvider&&/^[a-z0-9-]{1,64}$/i.test(responseProvider)?op.safe(responseProvider):'—';
+  await show(op,{title:'omniroute page fetch',headers:['Provider',html?'HTML source preview':'Page preview'],rows:[{cells:[label,op.safe(content,220)],
+    details:content.slice(0,4000).split('\n',32).map(line=>op.safe(line,300))}],notes},name,bytes?content:undefined);
 }
 
 function score(value:unknown):number|undefined {
@@ -439,7 +482,7 @@ async function runSegmentation(op:Operation,{text:input,returnChunks,maxChunkLen
 
 export const onlineCommands:OperationCommand[]=[
   localContext,tokens,
-  {name:'online fetch',description:'Fetch a public page through the gateway',run:(op,args)=>webPage(op,args,false)},
+  {name:'online fetch',description:'Fetch public Markdown, HTML source or links through the gateway',run:(op,args)=>webPage(op,args,false)},
   {name:'online map',description:'Map a public site without visiting returned links',run:(op,args)=>webPage(op,args,true)},
   moderation,
   classification,
