@@ -122,6 +122,129 @@ test('fetch checks an output destination before consent and saves only safe page
   assert.doesNotMatch(JSON.stringify(f.reports),/fixture-credential|another\.example|gateway truncated/i);
 });
 
+test('fetch discloses automatic routing or the selected provider and requests one page',async()=>{
+  for(const [flags,provider] of [
+    ['',undefined],
+    ['--provider deepseek-search --format markdown','deepseek-search'],
+    ['--format markdown --provider jina-reader','jina-reader'],
+  ] as const){
+    const routed=provider??'firecrawl';
+    const f=fixture({provider:routed,content:'# Article',links:[],metadata:{title:'unused-title'}});
+    await f.run('online fetch',`https://example.com/page?chapter=1#local ${flags}`);
+    assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/page?chapter=1',
+      format:'markdown',depth:0,include_metadata:true,...(provider?{provider}:{})}}]);
+    assert.match(f.approvals[0],provider?new RegExp(provider):/automatic|gateway chooses|its web-fetch provider/i);
+    assert.match(f.approvals[0],/markdown/i);
+    assert.match(f.approvals[0],/https:\/\/example\.com\/page\?chapter=1/);
+    assert.deepEqual(f.reports[0].rows[0].cells,[routed,'# Article']);
+    assert.doesNotMatch(JSON.stringify(f.reports),/unused-title/);
+    assert.equal(f.files.size,0);
+  }
+});
+
+test('HTML fetch warns about untrusted HTML and removes display controls from exports and previews',async()=>{
+  const html='<article>Article text\r\nLine</article>';
+  for(const name of ['page.html','page.txt']){
+    const f=fixture({provider:'firecrawl',content:html+'\u0007\u202e',links:[],metadata:{title:'unused-title'}});
+    await f.run('online fetch',`https://example.com/ --format html --out ${name}`);
+    assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true}}]);
+    assert.match(f.approvals[0],/html/i);
+    assert.match(f.approvals[0],/untrusted|unsafe|active/i);
+    assert.ok(f.approvals[0].includes(name));
+    assert.equal(f.files.get(name),'<article>Article text\nLine</article>');
+    const report=JSON.stringify(f.reports);
+    assert.match(report,/Article text/);
+    assert.doesNotMatch(report,/\\u0007|\u202e|unused-title/);
+    assert.match(f.reports[0].notes!.join(' '),/untrusted HTML|active content|do not .*render/i);
+  }
+});
+
+test('links fetch publishes only distinct validated public URLs without visiting them',async()=>{
+  const f=fixture({provider:'firecrawl',content:'ignored-page-content',links:[
+    'https://example.com/one#anchor','http://localhost/','javascript:void(0)',
+    'https://example.com/fixture%2Dcredential','https://example.com/hidden?token=private',
+    'https://example.com/one','https://www.example.org/two',
+  ],metadata:{title:'unused-title'}});
+  await f.run('online fetch','https://example.com/ --format links --out links.txt');
+  assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'links',depth:0,include_metadata:true}}]);
+  assert.match(f.approvals[0],/links/i);
+  assert.equal(f.files.get('links.txt'),'https://example.com/one\nhttps://www.example.org/two\n');
+  const report=JSON.stringify(f.reports);
+  assert.match(report,/example\.com\/one/);
+  assert.match(report,/example\.org\/two/);
+  assert.doesNotMatch(report,/anchor|localhost|javascript:|fixture%2Dcredential|token=private|ignored-page-content|unused-title/);
+});
+
+test('links fetch does not create a file when no returned links are usable',async()=>{
+  const f=fixture({provider:'firecrawl',content:'',links:['http://localhost/'],metadata:null});
+  await f.run('online fetch','https://example.com/ --format links --out links.txt');
+  assert.equal(f.requests.length,1);
+  assert.equal(f.files.size,0);
+  assert.match(JSON.stringify(f.reports),/no usable|0 usable/i);
+});
+
+test('invalid fetch options are refused before approval or dispatch',async()=>{
+  for(const [flags,reason] of [
+    ['--format screenshot',/format|usage/i],
+    ['--provider path/provider',/provider|usage/i],
+    ['--provider '+key,/provider|credential/i],
+    ['--provider "has spaces"',/provider|usage/i],
+    ['--provider '+'a'.repeat(129),/provider|usage/i],
+    ['--provider firecrawl --provider jina-reader',/usage|duplicate/i],
+    ['--format markdown --format links',/usage|duplicate/i],
+    ['--out a.md --out b.md',/usage|duplicate/i],
+    ['--provider deepseek-search --format html',/deepseek|markdown/i],
+    ['--provider deepseek-search --format links',/deepseek|markdown/i],
+    ['--format html --out page.md',/extension|filename/i],
+    ['--format links --out links.html',/extension|filename/i],
+  ] as const){
+    const f=fixture({provider:'firecrawl',content:'Article',links:[],metadata:{}});
+    await assert.rejects(f.run('online fetch',`https://example.com/ ${flags}`),reason,flags);
+    assert.deepEqual(f.approvals,[],flags);
+    assert.deepEqual(f.requests,[],flags);
+    assert.equal(f.files.size,0,flags);
+  }
+});
+
+test('fetch withholds malformed responses and credential-bearing HTML from preview and export',async()=>{
+  for(const [flags,payload,reason] of [
+    ['--format html --out page.html',{provider:'firecrawl',content:42,links:[],metadata:{}},/invalid|content/i],
+    ['--format html --out page.html',{provider:'firecrawl',format:'markdown',content:'# Article',links:[],metadata:{}},/format|html|invalid/i],
+    ['--format html --out page.html',{provider:'deepseek-search',content:'# Article',links:[],metadata:{}},/format|html|invalid/i],
+    ['--format html --out page.html',{provider:'firecrawl',content:'<p>fixture%252Dcredential</p>',links:[],metadata:{}},/credential/i],
+    ['--format links --out links.txt',{provider:'firecrawl',content:'',links:'https://example.com/one',metadata:{}},/invalid|links/i],
+    ['--format links --out links.txt',{error:{message:'private-error'},links:['https://example.com/one']},/invalid|response/i],
+  ] as const){
+    const f=fixture(payload);
+    await assert.rejects(f.run('online fetch',`https://example.com/ ${flags}`),(error:unknown)=>{
+      assert.ok(error instanceof Error);
+      assert.match(error.message,reason);
+      assert.doesNotMatch(error.message,/fixture(?:-|%252D)credential|private-error/);
+      return true;
+    });
+    assert.equal(f.requests.length,1);
+    assert.deepEqual(f.reports,[]);
+    assert.equal(f.files.size,0);
+  }
+});
+
+test('denied fetch neither requests nor publishes the reviewed export',async()=>{
+  const f=fixture({provider:'firecrawl',content:'<p>Article</p>',links:[],metadata:{}},{approve:false});
+  await f.run('online fetch','https://example.com/ --provider firecrawl --format html --out page.html');
+  assert.equal(f.approvals.length,1);
+  assert.deepEqual(f.requests,[]);
+  assert.deepEqual(f.reports,[]);
+  assert.equal(f.files.size,0);
+});
+
+test('gateway-clipped HTML is identified as incomplete and its preview stays bounded',async()=>{
+  const content='<article>Article '+'x'.repeat(5000)+' hidden-tail</article>';
+  const f=fixture({provider:'firecrawl',content,links:[],metadata:{truncated:true,title:'unused-title'}});
+  await f.run('online fetch','https://example.com/ --format html --out page.html');
+  assert.equal(f.files.get('page.html'),content);
+  assert.match(f.reports[0].notes!.join(' '),/gateway truncated.*incomplete/i);
+  assert.doesNotMatch(JSON.stringify(f.reports),/hidden-tail|unused-title/);
+});
 test('gateway-clipped Markdown is marked incomplete in command and native tool reports',async()=>{
   const content='x'.repeat(100_000);
   for(const tool of [false,true]){
