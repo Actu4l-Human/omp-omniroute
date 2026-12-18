@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type {ContextMeasurement} from './context-metrics.ts';
 import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
+import {headerUsd} from './media-billing.ts';
 import { containsCredential, redactCredentials } from './redaction.ts';
 import {parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 
@@ -115,12 +116,6 @@ export interface RequestRecord extends GatewayHints {
   servedTier?:ServedTier;
 }
 const obj=(v:unknown):Record<string,unknown> => v && typeof v==='object' && !Array.isArray(v)?v as Record<string,unknown>:{};
-function headerUsd(value:unknown):number|undefined {
-  if(typeof value!=='string'||value.length>64||!/^\d+(?:\.\d+)?$/.test(value))return undefined;
-  const usd=Number(value);
-  // A positive decimal that underflowed is not an explicit zero-cost cache hit.
-  return usd===0&&/[1-9]/.test(value)?undefined:nonnegative(usd);
-}
 const literal=<T extends string>(v:unknown,allow:readonly T[]):v is T=>typeof v==='string'&&(allow as readonly string[]).includes(v);
 function nonemptyError(value:unknown):Record<string,unknown>|undefined {
   if(!value||typeof value!=='object'||Array.isArray(value))return;
@@ -177,7 +172,7 @@ function readCodexQuota(header:(name:string)=>unknown,secrets:string[]):CodexQuo
     return {...(primaryUsedPercent!==undefined?{primaryUsedPercent}:{}),...(secondaryUsedPercent!==undefined?{secondaryUsedPercent}:{})};
   }
   const codex=windows('x-codex'),otherWindows=windows('x-codex-other');
-  const other=name?{...otherWindows,name}:otherWindows;
+  const other:CodexQuota['other']=name?{...otherWindows,name}:otherWindows;
   if(!activeLimit&&!reachedType&&!codex&&!other)return;
   return {scope:'upstream-account',...(activeLimit?{activeLimit}:{}),...(reachedType?{reachedType}:{}),
     ...(codex?{codex}:{}),...(other?{other}:{})};
@@ -189,13 +184,6 @@ function tokenHeaders(incoming:unknown,outgoing:unknown,placeholder=false):Gatew
   const min=placeholder?1:0,input=headerInteger(incoming,min),output=headerInteger(outgoing,min);
   if(input===undefined && output===undefined)return;
   return {...(input!==undefined?{input}:{}),...(output!==undefined?{output}:{})};
-}
-
-/** null is explicitly unpriced; undefined leaves legacy body accounting intact. */
-export function imageEditBill(headers:Headers):number|null|undefined {
-  const status=headers.get('x-omniroute-cost-status');
-  if(status==='unknown')return null;
-  if(status==='known')return headerUsd(headers.get('x-omniroute-response-cost'));
 }
 
 /** Only these numeric hints leave a successful operation's response headers. */

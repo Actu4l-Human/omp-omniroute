@@ -232,7 +232,7 @@ With chat interception ready and at least one interception feature enabled, the 
 
 Stable tags can still link requests. OmniRoute can use session hints for routing or derive its own cache key. Sticky mode does not guarantee account affinity, a cache hit, cache bypass, anonymity or any gateway or upstream retention policy.
 
-`/omniroute requests latest` reports upstream `anthropic-ratelimit-*` headers when forwarded by the gateway. `/omniroute usage sessions` separately reads [key-scoped gateway reports](#gateway-sessions-and-scoped-spend). It does not reconstruct sessions from local inspection history.
+`/omniroute requests latest` reports upstream `anthropic-ratelimit-*` headers when forwarded by the gateway. For Codex, the request inspector's Route panel separates recognized upstream account limits from OmniRoute key usage. It can show the active limit, used percentages and a recognized reason for reaching a limit, including on HTTP 429. Missing evidence is not a zero balance. Promotional text, account identifiers and arbitrary limit names are not collected. These observations do not affect credential rotation, retries or the key's spending allowance. `/omniroute usage sessions` separately reads [key-scoped gateway reports](#gateway-sessions-and-scoped-spend). It does not reconstruct sessions from local inspection history.
 
 ### Native speed controls
 
@@ -247,6 +247,8 @@ OpenAI-style speed controls may appear on Copilot GPT rows because OMP classifie
 If you [upgraded from extension 1.8.1](#cache-limitations-and-troubleshooting), refresh cached `omniroute-chat` rows in an interactive session before using a speed selector.
 
 ### Native chat protocols
+
+OMP 19.8.2 protects tool syntax quoted in messages, files and web results before sending it to models that can write tool calls as text. Older cached `omniroute-chat` rows use the native Chat model's rules when delegating. This protection cannot tell every quotation from an intended call. To refuse text-based calls, turn off **Run Tool Calls Written As Text** (`tools.textToolCalls`) in OMP. Native structured calls still work. A model that relies on text for tool calling may then be unable to use tools.
 
 For intercepted Chat, Responses and Messages requests, two specific refusals end the request without rotating credentials or retrying a server error: HTTP 403 with `invalid_request_error` / `cyber_policy`, and NewAPI HTTP 500 with `sensitive_words_detected` and type `server_error` or `invalid_request_error`. Inspection preserves the gateway status; OMP receives a local 422 with a fixed safety-policy message. This only applies before streaming. Other errors retain normal handling, and a separately configured model fallback may still run.
 
@@ -415,7 +417,7 @@ The card itself never starts a turn and is excluded from provider context. Nativ
 
 `/omniroute requests receipts` is local. Where inspection is enabled, review reported charges, routing evidence and verified operation outputs in the current session. An unknown charge is not zero. Select an artifact to preview an eligible still, video metadata or short safe text. **I** reviews insertion into an empty composer; media inserts an inert local reference, not an upload. A changed file, expired scope or nonempty draft prevents insertion. No text is sent automatically.
 
-For extension-owned operations, including web, classification and remote token counts, a receipt can show numeric hints from the gateway's cost and token headers. Hints are separate from `usage.cost` or USD ticks and do not raise the session ledger or fill in missing token totals. A header-only zero can mean **unpriced**. Image edits are an exception when the gateway explicitly marks the cost as `known`: the extension uses the validated `X-OmniRoute-Response-Cost` once, instead of adding the provider's usage cost. `X-OmniRoute-Cost-Status: unknown` means no confirmed edit cost. OMP's native image result uses a numeric zero placeholder for that case, not proof of free service. Older gateways without the status retain body-based accounting. The **Cache hit · $0** label is reserved for verified zero-incremental chat hits, not ordinary prompt-cache reads. With inspection disabled or no-log requested, no new local receipts are collected.
+For extension-owned operations, including web, classification and remote token counts, a receipt can show numeric hints from the gateway's cost and token headers. Hints are separate from `usage.cost` or USD ticks and do not raise the session ledger or fill in missing token totals. A header-only zero can mean **unpriced**. For image generation, image edits and music generation, `X-OmniRoute-Cost-Status: known` with a valid `X-OmniRoute-Response-Cost` supplies a single USD amount, including explicit zero. It replaces, rather than adds to, provider usage cost. This also applies when an edit falls back to the generation endpoint. `unknown` means no confirmed charge: a numeric zero in OMP's native image result is a placeholder, not proof of free service. Older gateways without the status retain body-based accounting. The **Cache hit · $0** label is reserved for verified zero-incremental chat hits, not ordinary prompt-cache reads. With inspection disabled or no-log requested, no new local receipts are collected.
 
 `OMNIROUTE_COMPOSER=true` adds a selectable `omniroute` shape, not a forced theme. It extends tab completion to structured arguments such as eligible video sizes, image options and context models. Basic topic, control and model suggestions work without this switch. On session, refresh and turn events, the extension checks that OMP’s effective key matches the catalog. Model suggestions are hidden while that check is pending or if the keys differ. Typing does not resolve a credential, fetch a catalog or suggest private job handles.
 
@@ -533,6 +535,8 @@ Choose **Speech voices** or run `/omniroute media voices` in the idle main termi
 | `/omniroute media sound [model]` | Generate one ElevenLabs sound effect as MP3. |
 
 Omit file arguments to use the prompts. File inputs are capped at 16 MiB and individual providers may set lower limits. The extension checks file structure and reported format, not fidelity, safety of document content or media playability. Image and audio commands never follow returned URLs. A provider can charge even if it returns only a URL or an invalid file.
+
+On newer gateways, an operator can enable `OMNIROUTE_ELEVENLABS_ACCOUNTING=1` **on the gateway**. In that mode a sound effect can count against the API key's budget without returning a USD amount to OMP. The extension does not turn `character-cost` into dollars. Use gateway usage reports to reconcile that spend.
 
 ### Persistent jobs
 
@@ -1126,6 +1130,10 @@ A generic `MISS` or `cache-hit: false` can be emitted even when lookup was skipp
 
 `/omniroute route` queries recent key-scoped routing events; they are temporary and may not match a local request exactly. `/omniroute route auto/best-coding` requests candidates for that channel. `/omniroute route combos` lists visible combinations; supply a name to inspect one. A candidate that is eligible now is not a promise of future selection or price. None of these reports changes routing, invokes a model to test reachability or establishes a billing ledger.
 
+A combination may advertise images or native tools that a visible member explicitly does not support. Check the warning in the combination details before relying on that capability. Hidden or unresolved members are not proof of a conflict. The report never changes the route or disables the model.
+
+For example, Mistral Vibe over ACP relays text only. Newer gateways can mark both `mvibe/` and `mistral-vibe/` rows as text-only when any active connection uses ACP. `OMNIROUTE_REQUIRE_TOOLS=true` (the default) hides chat rows explicitly marked as lacking native tools. Set it to `false` to include those rows; this does not enable images or native tools on the upstream connection.
+
 On supported OMP versions, `providerLatches` identifies changes that can affect subsequent requests, such as a strict-tools fallback, disabled cache controls or an image-size limit. These events can explain a changed prompt prefix; they do not prove a miss. `requestedReasoning` describes recognized effort or mode fields in the outgoing JSON, not a server-side verdict. If the serialized body is not a string or exceeds 32 Ki UTF-16 code units, `preparedReasoning` can instead record the SDK's prepared settings. They may differ from what was sent. No request body is retained.
 
 Inspection records metadata such as agent kind, opaque session tag, model and routing identifiers, request ID, status, outcome, timing, tokens and cost provenance. It does not collect prompts, completions, tool arguments, raw OMP session IDs, API keys, cookies or arbitrary headers as history fields. Known environment and effective key echoes are redacted before shortening gateway labels, including streamed identifiers and allowed rate-limit headers. Forwarded rate-limit headers are available in `/omniroute requests latest`, not the shared history.
@@ -1145,6 +1153,8 @@ A retry notification is not a new request. Cancelling during backoff before repl
 Inspection retains observed usage such as Messages `message_start` counters if an interruption clears the native result. The estimate can be partial. If a stream fails or is cancelled before any counters arrive, missing tokens and `estimatedUsd` mean **unknown**, even if `ompTotalUsd` is zero. Explicit zero counters remain distinct from absent usage.
 
 If the gateway opens a slow stream with a synthetic keepalive, it does not count as the response model or request ID. Routing fields the gateway omits remain absent.
+
+A failure before streaming starts can carry a JSON error and retry hint. After HTTP 200, the gateway can instead report an interrupted stream. OMP decides whether a retry is safe. The extension does not schedule another retry or treat `Retry-After` as proof of a charge.
 
 `gatewayTokenHeaders` holds optional `X-OmniRoute-Tokens-In` and `X-OmniRoute-Tokens-Out` hints from the final response. The inspector keeps them separate from body usage. Zero placeholders on an uncached stream are omitted. These values are not used for billing, cache savings, context estimates or compaction.
 

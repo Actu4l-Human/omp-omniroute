@@ -159,13 +159,16 @@ const toolMarkupRows=[
 for(const [id,markup] of toolMarkupRows){
   // A provider cap makes the scoped adapter delegate directly; an uncapped request re-enters streamSimple.
   for(const [lane,maxInFlightRequests] of [['native delegate',{omniroute:1}],['streamSimple re-entry',{}]] as const){
-    for(const scenario of ['echoed quote','structured call','generated markup with text tool calls off'] as const){
+    for(const scenario of ['echoed quote','structured call','generated markup with text tool calls off','host in-band instructions','quoted edit header'] as const){
       test.skipIf(compareVersions(VERSION,'19.8.2')<0)(`scoped ${id} ${lane}: ${scenario}`,async()=>{
         const target=buildModel({...model,id,name:id,supportsTools:true});
         const sample=`line one: "quoted"\nline two: λ \\ path\n${markup}`;
         const prefix='Repeat this sample as plain text: ';
-        const prompt=scenario==='generated markup with text tool calls off'?'Please answer.':prefix+sample;
-        const requestContext:Context={messages:[{role:'user',content:prompt,timestamp:1}],tools:[markupTool]};
+        const inband=scenario==='host in-band instructions';
+        const prompt=inband||scenario==='generated markup with text tool calls off'?'Please answer.':
+          scenario==='quoted edit header'?prefix+'@@:open example.txt':prefix+sample;
+        const requestContext:Context={messages:[{role:'user',content:prompt,timestamp:1}],
+          ...(inband?{systemPrompt:[`Use this tool format: ${markup}`],markupDefused:true as const}:{tools:[markupTool]})};
         const adapter=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:false})},builtins);
         const source='omniroute-markup-regression';
         const requests:{path:string;model:string}[]=[];
@@ -173,7 +176,7 @@ for(const [id,markup] of toolMarkupRows){
         try{
           const events=streamSimple(target,requestContext,{
             apiKey:'fixture-key',maxInFlightRequests,signal:AbortSignal.timeout(2500),
-            textToolCalls:scenario==='echoed quote',
+            textToolCalls:scenario!=='generated markup with text tool calls off',
             fetch:async(input,init)=>{
               const request=new Request(input,init);
               const body=await request.json() as {model:string;messages:{role:string;content:string|{text?:string}[]}[]};
@@ -188,7 +191,8 @@ for(const [id,markup] of toolMarkupRows){
                 reply=delta({role:'assistant',tool_calls:[{index:0,id:'call_fixture_echo',type:'function',function:{name:markupToolName,arguments:''}}]})+
                   delta({tool_calls:[{index:0,function:{arguments:JSON.stringify({input:copy})}}]})+delta({},'tool_calls');
               }else{
-                const text=scenario==='echoed quote'?copy:markup;
+                const text=inband?(body.messages.some(m=>typeof m.content==='string'&&m.content.includes(markup))?'instructions intact':'changed'):
+                  scenario==='generated markup with text tool calls off'?markup:copy;
                 reply=delta({role:'assistant',content:text.slice(0,7)})+delta({content:text.slice(7)})+delta({},'stop');
               }
               return new Response(reply+frame({...chunk,choices:[],usage:{prompt_tokens:10,completion_tokens:8,total_tokens:18}})+'data: [DONE]\n\n',
@@ -197,20 +201,23 @@ for(const [id,markup] of toolMarkupRows){
           });
           const toolEvents:string[]=[];
           const delivered:Extract<AssistantMessage['content'][number],{type:'toolCall'}>[]=[];
+          let streamed='';
           for await(const event of events){
+            if(event.type==='text_delta')streamed+=event.delta;
             if(event.type.startsWith('toolcall_'))toolEvents.push(event.type);
             if(event.type==='toolcall_end')delivered.push(event.toolCall);
           }
           const result=await events.result();
           const calls=result.content.filter(block=>block.type==='toolCall');
           expect(requests).toEqual([{path:'/v1/chat/completions',model:id}]);
-          if(scenario==='echoed quote'){
+          if(scenario==='echoed quote'||inband||scenario==='quoted edit header'){
             expect(toolEvents).toEqual([]);
             expect(calls).toEqual([]);
             expect(result.stopReason).toBe('stop');
             const text=result.content.flatMap(block=>block.type==='text'?[block.text]:[]).join('');
-            // OMP may still carry defusing markers at this stream boundary, before transcript presentation.
-            expect(text.replaceAll('\u200b','')).toBe(sample);
+            // Host inline edit recovery still runs after the provider stream completes.
+            expect(text).toBe(inband?'instructions intact':scenario==='quoted edit header'?'@@\u200b:open example.txt':sample);
+            expect(streamed).toBe(text);
           }else{
             expect(delivered).toHaveLength(1);
             expect(calls).toHaveLength(1);

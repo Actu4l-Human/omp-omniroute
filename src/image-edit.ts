@@ -14,7 +14,7 @@ import type {MediaObserver} from './media-receipts.ts';
 import {perform,withWorkingMessage,type Operation} from './operations.ts';
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
-import {imageEditBill} from './telemetry.ts';
+import {mediaBill} from './media-billing.ts';
 import {containsCredential,validCredential} from './redaction.ts';
 import {branchRevision} from './recovery.ts';
 import type {ResultCardDetails,ResultCardEmitter} from './result-cards.ts';
@@ -512,7 +512,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
           deliverable();
           if(publication || op?.recordCost){
             // The gateway header reports the bill for this edit, not the upstream usage alone.
-            const bill=imageEditBill(headers);
+            const bill=mediaBill(headers);
             if(bill!==null){
               const charge=bill===undefined?payload:{usage:{cost:bill}};
               if(publication)publication.charge(charge);else op?.recordCost?.(charge);
