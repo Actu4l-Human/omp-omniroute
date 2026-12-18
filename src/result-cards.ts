@@ -1,0 +1,67 @@
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {asRecord} from './gateway.ts';
+import {isReceiptDisplayFilename,receiptDisplayModel} from './receipts.ts';
+
+export const resultCardType='omniroute-result';
+const resultKinds=['video','falVideo','batch','job','imageEdit','ocr','upscale','music','sound','translation'] as const;
+const resultStatuses=['completed','failed','cancelled','expired','incomplete'] as const;
+export type ResultKind=typeof resultKinds[number];
+export type ResultStatus=typeof resultStatuses[number];
+export interface ResultCardDetails {
+  kind:ResultKind;
+  status:ResultStatus;
+  modelId?:string;
+  receiptId?:string;
+  path?:string;
+  bytes?:number;
+  elapsedMs?:number;
+}
+export type ResultCardEmitter=(ctx:ExtensionContext,details:ResultCardDetails,current:()=>boolean,
+  isPrivate:(value:string)=>boolean)=>Promise<boolean>;
+
+/** Project the same bounded display fields for emission and transcript replay. */
+export function projectResultCard(value:unknown,isPrivate:(value:string)=>boolean):ResultCardDetails|undefined {
+  const record=asRecord(value);
+  if(!record)return;
+  const {kind:rawKind,status:rawStatus,modelId,receiptId,path,bytes,elapsedMs}=record;
+  const kind=resultKinds.find(choice=>choice===rawKind),status=resultStatuses.find(choice=>choice===rawStatus);
+  if(!kind || !status)return;
+  const details:ResultCardDetails={kind,status};
+  const model=receiptDisplayModel(modelId,isPrivate);
+  if(model!==undefined)details.modelId=model;
+  if(typeof receiptId==='string' && /^(?:[a-f0-9]{12}|[a-f0-9]{16})$/.test(receiptId) && !isPrivate(receiptId))
+    details.receiptId=receiptId;
+  if(typeof path==='string' && path.startsWith('./') && isReceiptDisplayFilename(path.slice(2),isPrivate) && !isPrivate(path)){
+    details.path=path;
+    if(typeof bytes==='number' && Number.isSafeInteger(bytes) && bytes>=1 && bytes<=64*1024*1024)details.bytes=bytes;
+  }
+  if(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0)details.elapsedMs=elapsedMs;
+  return details;
+}
+
+export async function registerResultCards(pi:ExtensionAPI):Promise<ResultCardEmitter|undefined> {
+  if(!process.versions.bun || typeof pi.registerMessageRenderer!=='function')return;
+  try{
+    // The renderer imports pi-tui, which is not loadable by the Node adapter.
+    const {renderResultCard}=await import('./tool-card.ts');
+    pi.registerMessageRenderer(resultCardType,renderResultCard);
+  }catch{return;}
+  if(typeof pi.sendMessage!=='function')return;
+  return async(ctx,input,current,isPrivate)=>{
+    if(!ctx.hasUI || ctx.mode!=='tui' || (ctx.agent && ctx.agent.kind!=='main') || !current())return false;
+    const details=projectResultCard(input,isPrivate);
+    if(!details)return false;
+    try{
+      const manager=ctx.sessionManager;
+      // A first result can precede the assistant turn that normally materializes the file.
+      if(manager.getSessionFile?.()){
+        if(typeof manager.ensureOnDisk!=='function')return false;
+        await manager.ensureOnDisk();
+      }
+      if(!current() || typeof pi.sendMessage!=='function')return false;
+      pi.sendMessage<ResultCardDetails>({customType:resultCardType,content:'OmniRoute operation result.',
+        display:true,excludeFromContext:true,details},{triggerTurn:false});
+      return true;
+    }catch{return false;}
+  };
+}

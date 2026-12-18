@@ -4,6 +4,7 @@ import {nonnegative} from './cost.ts';
 import {validDocument} from './document-formats.ts';
 import {readOperationFile} from './operation-files.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import {unsafeDisplayText} from './redaction.ts';
 import {displayModelId} from './role-diagnostics.ts';
 import type {GatewayHints,RequestRecord} from './telemetry.ts';
 import {privateVideoText} from './video-input.ts';
@@ -20,9 +21,10 @@ const transports={
 } as const;
 const artifactTypes={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',mp4:'video/mp4',webm:'video/webm',txt:'text/plain'} as const;
 const attested=Symbol('published artifact');
-const ownedFilename=/^[a-z0-9_][a-z0-9_. -]{0,191}\.(png|jpe?g|webp|mp4|webm|txt)$/i;
+const ownedFilename=/^[a-z0-9_][a-z0-9_. -]{0,191}\.(png|jpe?g|webp|mp4|webm|txt|md|jsonl|mp3|wav)$/i;
 const suspiciousName=/(?:^|[ ._-])(?:env|auth|credentials?|secrets?|id_rsa|id_ed25519|passwords?|api[_-]?keys?|tokens?)(?:[ ._-]|$)|^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\./i;
 const opaqueId=/(?:^|[./ ])(?:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}|[\da-f]{32,}|(?:acct|conn|sess|req|job|file|voice|batch|chatcmpl)[_-][a-z0-9_-]{8,})(?:[./ ]|$)/i;
+const responseId=/(?:^|[./ _-])resp[_-][a-z0-9_-]+/i;
 const maxArtifact=64*1024*1024;
 const maxStill=8*1024*1024;
 const maxText=768;
@@ -66,10 +68,21 @@ type RecordRow={cells:string[];details:string[];artifact?:ReceiptArtifact};
 type Bucket={authority:string;revision?:number;rows:RecordRow[]};
 type LocalResult={content:string;still?:Buffer;text?:string};
 
+function displayFilenameExtension(name:string):string|undefined {
+  const extension=ownedFilename.exec(name)?.[1].toLowerCase();
+  if(!extension || name.includes('..') || unsafeDisplayText.test(name) || suspiciousName.test(name) ||
+    opaqueId.test(name) || privateVideoText(name,[]))return;
+  return extension;
+}
+
+export function isReceiptDisplayFilename(value:unknown,isPrivate:(value:string)=>boolean):value is string {
+  return typeof value==='string' && !!displayFilenameExtension(value) && !responseId.test(value) && !isPrivate(value);
+}
+
 /** Attest exact bytes (or the trusted writer's streaming hash) at successful publication. */
 export function receiptArtifact(name:string,data:string|Uint8Array|{size:number;digest:string}):ReceiptArtifact|undefined {
-  const extension=ownedFilename.exec(name)?.[1].toLowerCase();
-  if(!extension || name.includes('..') || suspiciousName.test(name) || opaqueId.test(name) || privateVideoText(name,[]))return;
+  const extension=displayFilenameExtension(name);
+  if(!extension || !Object.hasOwn(artifactTypes,extension))return;
   const streamed=typeof data!=='string' && !(data instanceof Uint8Array);
   const size=streamed?data.size:Buffer.byteLength(data);
   if(!Number.isSafeInteger(size) || size<1 || size>maxArtifact)return;
@@ -79,9 +92,9 @@ export function receiptArtifact(name:string,data:string|Uint8Array|{size:number;
   return Object.freeze({[attested]:true as const,name,mime,size,digest});
 }
 
-function modelLabel(value:string|undefined,isPrivate:ReceiptScope['isPrivate']):string {
+export function receiptDisplayModel(value:unknown,isPrivate:(value:string)=>boolean):string|undefined {
   if(!displayModelId(value,[]) || value.length>160 || !/^[a-z0-9_][a-z0-9_.@:+()/-]*$/i.test(value) ||
-    opaqueId.test(value) || privateVideoText(value,[]) || isPrivate(value))return 'unknown';
+    opaqueId.test(value) || responseId.test(value) || privateVideoText(value,[]) || isPrivate(value))return;
   return value;
 }
 
@@ -103,9 +116,9 @@ function projection(input:ReceiptInput,isPrivate:ReceiptScope['isPrivate']):Reco
   const route=input.route;
   if(route){
     if(route.transport && Object.hasOwn(transports,route.transport))details.push(`Transport: ${transports[route.transport]}`);
-    if(route.requestedModel!==undefined)details.push(`Requested model: ${modelLabel(route.requestedModel,isPrivate)}`);
+    if(route.requestedModel!==undefined)details.push(`Requested model: ${receiptDisplayModel(route.requestedModel,isPrivate)??'unknown'}`);
     if(route.servedModel!==undefined || route.requestedModel!==undefined)
-      details.push(`Reported serving model: ${modelLabel(route.servedModel,isPrivate)}`);
+      details.push(`Reported serving model: ${receiptDisplayModel(route.servedModel,isPrivate)??'unknown'}`);
     for(const [name,value] of [['Gateway fallback attempts',route.gatewayFallbacks],['Gateway account changes',route.accountFallbacks],
       ['Same-account retries',route.sameAccountRetries]] as const){
       if(value!==undefined && Number.isSafeInteger(value) && value>=0)details.push(`${name}: ${value}`);
