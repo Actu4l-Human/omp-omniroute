@@ -10,6 +10,27 @@ Package version: **4.2.0**. <!-- x-release-please-version -->
 
 **Upgrading from 3.x?** This checkout replaces the separate `/omniroute-*` commands with one entry, `/omniroute`. Update shortcuts and automation **before** upgrading. Use `/omniroute help` for enabled topics or see the [migration guide](docs/configuration.md#commands). Old names are not aliases; a client that skips input hooks can send an unknown slash command to a model.
 
+## Install from the OMP marketplace
+
+Use Git and a supported OMP release. The [Actu4l-Human marketplace](https://github.com/Actu4l-Human/omp-marketplace) points to a reviewed release tag and commit, not the tip of this repository. No npm login is needed. **Already loading this extension?** Follow the [migration steps](docs/configuration.md#switch-to-the-marketplace) first to avoid registering the provider twice.
+
+```sh
+omp plugin marketplace add Actu4l-Human/omp-marketplace
+omp plugin install omniroute@actu4l-human
+```
+
+Quit and relaunch `omp`, then run `/login omniroute` and `/omniroute status`. Use the [sign-in guide](#sign-in-from-omp) for credential and gateway details. To browse inside OMP instead, run `/marketplace add Actu4l-Human/omp-marketplace`, then `/marketplace`.
+
+To update, refresh the catalog, preview available changes and install the selected version. Restart OMP to load the new code.
+
+```sh
+omp plugin marketplace update actu4l-human
+omp plugin upgrade --dry-run
+omp plugin upgrade --scope user omniroute@actu4l-human
+```
+
+`omp plugin uninstall --scope user omniroute@actu4l-human` removes the user install, not your gateway credentials. Use `--scope project` for a project install. Each [named profile](docs/configuration.md#switch-to-the-marketplace) manages its own install. The [marketplace test](https://github.com/Actu4l-Human/omp-marketplace/blob/main/scripts/smoke-install.mjs) exercises real installation, an authenticated loopback gateway, a tool call, upgrades and removal.
+
 ## GitHub Packages
 
 Releases publish `@actu4l-human/omp-omniroute` to `https://npm.pkg.github.com`, linked to this repository. See [release notes](CHANGELOG.md) and [release setup](docs/development.md#releases-and-github-packages). The package becomes available only after the first successful release workflow; the version above is the source version, not proof of publication.
@@ -31,7 +52,7 @@ Place this source folder at a permanent location, such as `$HOME/omp-extensions/
 
 ### Sign in from OMP
 
-Start `omp` with [automatic loading](#automatic-loading), or run `omp --no-extensions -e /path/to/omp-omniroute/index.ts`. Open **`/login` → `omniroute`**, or enter `/login omniroute`. No environment key is required. The command menu is available on first sign-in.
+Start `omp` with the marketplace plugin or [automatic loading](#automatic-loading), or run `omp --no-extensions -e /path/to/omp-omniroute/index.ts`. Open **`/login` → `omniroute`**, or enter `/login omniroute`. No environment key is required. The command menu is available on first sign-in.
 
 Confirm the gateway's HTTPS API root, including any proxy prefix, and enter an inference key in the masked prompt. OMP stores the credential; the extension remembers the approved API root in this profile. A catalog can be public. If a protected report can't verify the key, OMP asks before saving it unverified. Use `/logout omniroute` to remove a stored login. An explicitly configured environment pair can still authenticate after logout.
 
