@@ -6,6 +6,7 @@ import {batchCommands} from '../src/batches.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
+import type {ResultCardDetails} from '../src/result-cards.ts';
 
 const file='file-0123456789abcdef01234567';
 const output='file-123456789abcdef012345678';
@@ -25,7 +26,7 @@ const upload={object:'file',id:file,purpose:'batch',filename:'test.jsonl',bytes:
 type Request=Operation['request'];
 function fixtures(options:{content?:string; request?:Request; approve?:boolean|((title:string)=>boolean); catalogCurrent?:()=>boolean;
   choose?:(choices:readonly string[],step:number)=>string|undefined; input?:Operation['input']; keyEcho?:string;
-  beforeUpdate?:()=>void|Promise<void>}={}){
+  beforeUpdate?:()=>void|Promise<void>; cards?:boolean}={}){
   let current=true,interactive=!!options.choose,idle=true,plan=false,owner='first-credential',receipts:unknown;
   let receiptReads=0,receiptWrites=0;
   const controller=new AbortController();
@@ -34,6 +35,7 @@ function fixtures(options:{content?:string; request?:Request; approve?:boolean|(
   const notices:string[]=[];
   const noticeLevels:Parameters<Operation['notify']>[1][]=[];
   const reports:OperationReport[]=[];
+  const cards:ResultCardDetails[]=[],cardDenials:(readonly string[])[]=[];
   const saves:[string,Uint8Array|string][]=[];
   const reads:string[]=[],outputChecks:string[]=[];
   const checkpoints:Parameters<NonNullable<Operation['checkpoint']>>[]=[];
@@ -82,7 +84,10 @@ function fixtures(options:{content?:string; request?:Request; approve?:boolean|(
       }
     },
   } as unknown as Operation;
-  return {op,run:(args:string)=>batchCommands[0].run(op,args),calls,approvals,reports,notices,noticeLevels,saves,reads,outputChecks,checkpoints,existing,menus,
+  if(options.cards)op.resultCard=async(details,privateValues=[])=>{
+    cards.push(details);cardDenials.push(privateValues);return true;
+  };
+  return {op,run:(args:string)=>batchCommands[0].run(op,args),calls,approvals,reports,notices,noticeLevels,saves,reads,outputChecks,checkpoints,existing,menus,cards,cardDenials,
     receipts:()=>receipts,setReceipts:(value:unknown)=>{receipts=value;},get receiptReads(){return receiptReads;},get receiptWrites(){return receiptWrites;},
     changeOwner:()=>{owner='second-credential';},invalidate:()=>{current=false;},abort:()=>controller.abort(),
     leaveIdleScope:()=>{interactive=false;},setBusy:()=>{idle=false;},activatePlan:()=>{plan=true;}};
@@ -579,7 +584,7 @@ test('watch menus only start an approved monitor while the selected receipt stil
 });
 
 test('tracked watch reports batch counts without displaying or retrieving output files',async()=>{
-  const f=fixtures({request:async()=>state({status:'completed',output_file_id:output,
+  const f=fixtures({cards:true,request:async()=>state({status:'completed',output_file_id:output,
     request_counts:{total:4,completed:3,failed:1},metadata:{name:'private batch name'}})});
   const watch=nativeWatch(f.op);
   f.setReceipts([savedReceipt(f.op,batch)]);
@@ -588,12 +593,15 @@ test('tracked watch reports batch counts without displaying or retrieving output
   assert.match(result,/3 completed.*1 failed/);
   assert.doesNotMatch(result,/private batch name|file-/);
   assert.deepEqual(requestMethods(f),[[`batches/${batch}`,'GET']]);
+  assert.equal(f.cards.length,1);
+  assert.partialDeepStrictEqual(f.cards[0],{kind:'batch',status:'completed',receiptId:savedReceipt(f.op,batch).proof.slice(0,12)});
+  assert.doesNotMatch(JSON.stringify(f.cards),/private batch name|file-|batch_|counts/);
 });
 
 test('an untracked watch is approved before its first scoped status read and binds subsequent polls',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   for(const change of ['none','file','endpoint'] as const){
-    const f=fixtures({request:async()=>f.calls.length===1?state({id:foreign,status:'in_progress'}):state({id:foreign,status:'completed',
+    const f=fixtures({cards:true,request:async()=>f.calls.length===1?state({id:foreign,status:'in_progress'}):state({id:foreign,status:'completed',
       input_file_id:change==='file'?errorOutput:file,endpoint:change==='endpoint'?'/v1/embeddings':endpoint,output_file_id:output,
       metadata:{name:'private batch name'}})});
     const watch=nativeWatch(f.op);
@@ -612,6 +620,7 @@ test('an untracked watch is approved before its first scoped status read and bin
       await setImmediate();
       assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET']],change);
       assert.match(watch.progress[0],/in_progress/);
+      assert.deepEqual(f.cards,[],change);
       t.mock.timers.tick(1000);
       await setImmediate();
       assert.ok(finished,'a terminal or invalid poll must settle the native monitor');
@@ -619,6 +628,12 @@ test('an untracked watch is approved before its first scoped status read and bin
       assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET'],[`batches/${foreign}`,'GET']],change);
       assert.doesNotMatch(JSON.stringify([watch.progress,f.notices]),new RegExp(`${foreign}|file-|private batch name`));
       assert.deepEqual(f.checkpoints.map(parts=>parts[2]),change==='none'?['in_progress','completed']:['in_progress']);
+      if(change==='none'){
+        assert.equal(f.cards.length,1);
+        assert.partialDeepStrictEqual(f.cards[0],{kind:'batch',status:'completed'});
+        assert.equal(f.cards[0].receiptId,undefined);
+        assert.ok(Number.isSafeInteger(f.cards[0].elapsedMs));
+      }else assert.deepEqual(f.cards,[],change);
       assert.equal(f.receipts(),undefined);
       assert.equal(f.receiptWrites,0);
     }finally{f.abort();await settled.catch(()=>{});}
@@ -804,7 +819,7 @@ test('typed lifecycle actions cannot bypass conflicting owned proofs',async()=>{
 
 test('a gateway-owned untracked batch can report status and save its validated output without creating a receipt',async()=>{
   const content=Buffer.from('{"id":"batch_req_01","custom_id":"request-1","response":{"status_code":200,"body":{"text":"private result"}},"error":null}\n');
-  const f=fixtures({request:async path=>{
+  const f=fixtures({cards:true,request:async path=>{
     if(path===`batches/${foreign}`)return state({id:foreign,status:'completed',output_file_id:output,error_file_id:errorOutput,
       request_counts:{total:4,completed:3,failed:1}});
     assert.equal(path,`files/${output}/content`);
@@ -823,6 +838,11 @@ test('a gateway-owned untracked batch can report status and save its validated o
   assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET'],[`batches/${foreign}`,'GET'],[`files/${output}/content`,'GET']]);
   assert.equal(f.calls[2][1]?.response,'bytes');
   assert.deepEqual(f.saves,[['result export.jsonl',content]]);
+  assert.equal(f.cards.length,2);
+  assert.deepEqual(f.cards[0],{kind:'batch',status:'completed'});
+  assert.partialDeepStrictEqual(f.cards[1],{kind:'batch',status:'completed',path:'./result export.jsonl',bytes:content.byteLength});
+  assert.equal(f.cards[1].receiptId,undefined);
+  assert.deepEqual(f.cardDenials,[[foreign,file,output,errorOutput],[foreign,file,output,errorOutput]]);
   assert.deepEqual(f.checkpoints.at(-1),['batch',savedReceipt(f.op,foreign).proof,'saved']);
   assert.equal(f.receipts(),undefined);
   assert.equal(f.receiptWrites,0);
@@ -854,10 +874,10 @@ test('an untracked result never requests a file from a mismatched, unbound, or d
 
 test('untracked cancellation sends one approved POST and requires a matching batch, file, and endpoint acknowledgement',async()=>{
   for(const [reason,change] of [
-    ['matching',{}],['wrong ID',{id:batch}],['wrong file',{input_file_id:output}],['wrong endpoint',{endpoint:'/v1/embeddings'}],
+    ['matching',{}],['pending',{status:'cancelling'}],['wrong ID',{id:batch}],['wrong file',{input_file_id:output}],['wrong endpoint',{endpoint:'/v1/embeddings'}],
     ['lost reply',undefined],
   ] as const){
-    const f=fixtures({request:async path=>{
+    const f=fixtures({cards:true,request:async path=>{
       if(path===`batches/${foreign}`){assert.deepEqual(f.approvals,[]);return state({id:foreign,status:'in_progress'});}
       assert.equal(path,`batches/${foreign}/cancel`);
       assert.equal(f.approvals.length,1);
@@ -866,10 +886,12 @@ test('untracked cancellation sends one approved POST and requires a matching bat
     }});
     await f.run(`cancel ${foreign}`);
     assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET'],[`batches/${foreign}/cancel`,'POST']],reason);
-    const expected=reason==='matching'?`Batch ${foreign}: cancelled.`:
+    const expected=reason==='matching'?`Batch ${foreign}: cancelled.`:reason==='pending'?`Batch ${foreign}: cancelling.`:
       `Cancellation was not confirmed. Use /omniroute jobs batches status ${foreign} before trying again.`;
     assert.deepEqual(f.notices,[expected],reason);
-    assert.deepEqual(f.checkpoints.map(parts=>parts[2]),reason==='matching'?['in_progress','cancelled']:['in_progress'],reason);
+    assert.deepEqual(f.cards,reason==='matching'?[{kind:'batch',status:'cancelled'}]:[],reason);
+    assert.deepEqual(f.checkpoints.map(parts=>parts[2]),reason==='matching'?['in_progress','cancelled']:
+      reason==='pending'?['in_progress','cancelling']:['in_progress'],reason);
     assert.equal(f.receipts(),undefined,reason);
     assert.equal(f.receiptWrites,0,reason);
   }
@@ -877,8 +899,9 @@ test('untracked cancellation sends one approved POST and requires a matching bat
 
 test('untracked cancellation stops at the item GET for a terminal or already cancelling batch',async()=>{
   for(const status of ['completed','expired','cancelled','failed','cancelling']){
-    const f=fixtures({request:async()=>state({id:foreign,status})});
+    const f=fixtures({cards:true,request:async()=>state({id:foreign,status})});
     await f.run(`cancel ${foreign}`);
+    assert.deepEqual(f.cards,status==='cancelling'?[]:[{kind:'batch',status}]);
     assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET']]);
     assert.deepEqual(f.approvals,[]);
     assert.deepEqual(f.notices,[`Batch ${foreign} is ${status}; no cancellation request was sent.`]);
@@ -933,7 +956,7 @@ test('status reads once and reports request counts without arbitrary gateway met
 
 test('result preflights the output and downloads only the receipt batch’s chosen file after approval',async()=>{
   const content=Buffer.from('{"id":"batch_req_01","custom_id":"request-1","response":{"status_code":200,"body":{"text":"private result"}},"error":null}\n');
-  const f=fixtures({request:async path=>{
+  const f=fixtures({cards:true,request:async path=>{
     switch(path){
       case 'files':return upload;
       case 'batches':return state();
@@ -946,11 +969,18 @@ test('result preflights the output and downloads only the receipt batch’s chos
   f.existing.add('exists.jsonl');
   await f.run(`result ${batch} exists.jsonl`);
   assert.equal(f.calls.length,2);
-  await f.run(`result ${batch} output.jsonl`);
+  await f.run(`result ${batch} "results export.jsonl"`);
   assert.deepEqual(f.calls.slice(2).map(([path])=>path),[`batches/${batch}`,`files/${output}/content`]);
   assert.equal(f.calls.at(-1)?.[1]?.response,'bytes');
-  assert.match(f.approvals.at(-1)![1],/output\.jsonl/);
-  assert.deepEqual(f.saves,[['output.jsonl',content]]);
+  assert.match(f.approvals.at(-1)![1],/results export\.jsonl/);
+  assert.deepEqual(f.saves,[['results export.jsonl',content]]);
+  assert.equal(f.cards.length,1);
+  assert.partialDeepStrictEqual(f.cards[0],{kind:'batch',status:'completed',receiptId:savedReceipt(f.op,batch).proof.slice(0,12),
+    path:'./results export.jsonl',bytes:content.byteLength});
+  assert.ok(Number.isSafeInteger(f.cards[0].elapsedMs) && f.cards[0].elapsedMs!>=0);
+  assert.deepEqual(f.cardDenials,[[batch,file,output]]);
+  assert.doesNotMatch(JSON.stringify(f.cards),/private result|file-|batch_|counts/);
+  assert.doesNotMatch(f.notices.join(' '),/Saved batch results/);
   assert.doesNotMatch(JSON.stringify([f.reports,f.notices,f.approvals,f.receipts()]),/private result/);
 });
 
@@ -987,8 +1017,38 @@ test('cancel is an explicit POST and a lost acknowledgement instructs a status c
   assert.match(f.notices.at(-1)!,/status/);
 });
 
+test('terminal batch submission and status add cards without replacing tracking instructions or status reports',async()=>{
+  const f=fixtures({cards:true,request:async path=>path==='files'?upload:state({status:path==='batches'?'completed':'expired'})});
+  const receiptId=savedReceipt(f.op,batch).proof.slice(0,12);
+  await f.run('submit test.jsonl');
+  assert.deepEqual(f.cards,[{kind:'batch',status:'completed',modelId:model,receiptId}]);
+  assert.ok(f.notices.some(message=>message.startsWith(`Batch ${batch} submitted.`)));
+  await f.run(`status ${batch}`);
+  assert.deepEqual(f.cards[1],{kind:'batch',status:'expired',receiptId});
+  assert.deepEqual(f.reports[0].rows[0].cells.slice(0,2),[batch,'expired']);
+});
+
+test('failed batch publication has no card; a nonterminal output keeps the legacy save notice',async()=>{
+  const content=Buffer.from('{"id":"batch_req_01","custom_id":"request-1","response":{"status_code":200,"body":{}}}\n');
+  for(const status of ['completed','in_progress']){
+    const f=fixtures({cards:true,request:async path=>path===`batches/${batch}`?state({status,output_file_id:output}):content});
+    f.setReceipts([savedReceipt(f.op,batch)]);
+    if(status==='completed')f.op.save=async()=>{throw new Error('Publication failed');};
+    await f.run(`result ${batch} result.jsonl`);
+    if(status==='completed'){
+      assert.deepEqual(f.saves,[]);
+      assert.equal(f.noticeLevels.at(-1),'warning');
+      assert.match(f.notices.at(-1)??'',/batch operation could not be completed/);
+    }else{
+      assert.deepEqual(f.saves,[['result.jsonl',content]]);
+      assert.ok(f.notices.includes('Saved batch results to result.jsonl.'));
+    }
+    assert.deepEqual(f.cards,[]);
+  }
+});
+
 test('the result action stops when a status response names another input file',async()=>{
-  const f=fixtures({request:async path=>{
+  const f=fixtures({cards:true,request:async path=>{
     switch(path){
       case 'files':return upload;
       case 'batches':return state();
@@ -1001,4 +1061,5 @@ test('the result action stops when a status response names another input file',a
   assert.equal(f.approvals.length,1);
   assert.equal(f.calls.length,3);
   assert.deepEqual(f.saves,[]);
+  assert.deepEqual(f.cards,[]);
 });

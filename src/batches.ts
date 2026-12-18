@@ -3,12 +3,13 @@ import {canWatch,watchRemote,statusTimeoutMs} from './background.ts';
 import {asRecord,GatewayError,MAX_MEDIA_BYTES} from './gateway.ts';
 import {canConfirmRemoteMutation,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 import {unsafeDisplayText} from './redaction.ts';
+import type {ResultCardDetails} from './result-cards.ts';
 
 const endpoints=['/v1/responses','/v1/chat/completions','/v1/embeddings','/v1/completions','/v1/moderations','/v1/images/generations','/v1/videos/generations'] as const;
 type Endpoint=typeof endpoints[number];
 const statuses=['validating','failed','in_progress','finalizing','completed','expired','cancelling','cancelled'] as const;
 type Status=typeof statuses[number];
-const terminal:Partial<Record<Status,true>>={completed:true,failed:true,expired:true,cancelled:true};
+const terminal=(status:Status)=>status==='completed' || status==='failed' || status==='expired' || status==='cancelled';
 const fileId=/^file-[a-f0-9]{24}$/;
 const batchId=/^batch_[a-f0-9]{24}$/;
 const customId=/^[A-Za-z0-9_-]{1,128}$/;
@@ -148,6 +149,7 @@ async function remember(op:Operation,fields:ReceiptFields){
   const pending=proof(op,{...fields,id:null}),bound=fields.id===null?pending:proof(op,fields);
   await op.store?.update?.('batches',previous=>!live(op)?previous:[{...fields,proof:bound},
     ...receipts(previous).filter(row=>row.proof!==pending && row.proof!==bound)].slice(0,receiptLimit));
+  return bound;
 }
 
 type Inventory='batches'|'files';
@@ -192,6 +194,18 @@ function state(op:Operation,value:unknown,expectedId:string|null,binding?:Pick<R
   const resultFile=(value:unknown)=>safeId(op,value,fileId) && value!==file?value:undefined;
   return {id,file,endpoint,status,counts:[count(counts?.total),count(counts?.completed),count(counts?.failed)],
     output:resultFile(batch.output_file_id),errors:resultFile(batch.error_file_id)};
+}
+
+function batchCard(status:Status,receiptProof?:string):ResultCardDetails|undefined{
+  return terminal(status)?{kind:'batch',status,...(receiptProof?{receiptId:receiptProof.slice(0,12)}:{})}:undefined;
+}
+
+function emitBatchCard(op:Operation,batch:BatchState,card:ResultCardDetails):Promise<boolean>|undefined{
+  if(!op.resultCard || !live(op))return;
+  const privateValues=[batch.id,batch.file];
+  if(batch.output)privateValues.push(batch.output);
+  if(batch.errors)privateValues.push(batch.errors);
+  return op.resultCard(card,privateValues);
 }
 
 async function submit(op:Operation,[path,...flags]:string[],menu=false){
@@ -248,12 +262,12 @@ async function submit(op:Operation,[path,...flags]:string[],menu=false){
     op.notify(`Uploaded ${op.safe(pending.file)}, but ${stillActive?'the omniroute model catalog':'the interactive session'} changed. No batch creation was attempted. Check Files in the dashboard.`, 'warning');
     return;
   }
-  let id:string;
+  let batch:BatchState;
   try{
     const created=await op.request('batches',{method:'POST',body:{input_file_id:pending.file,endpoint:pending.endpoint,completion_window:'24h',
       ...(seconds===undefined?{}:{output_expires_after:{anchor:'created_at',seconds}})}},ready);
     if(!live(op))return;
-    id=state(op,created,null,pending).id;
+    batch=state(op,created,null,pending);
   }catch(error){
     if(error instanceof GatewayError && error.code==='cancelled')throw error;
     if(!live(op))return;
@@ -263,12 +277,18 @@ async function submit(op:Operation,[path,...flags]:string[],menu=false){
     op.notify(`Batch creation was not confirmed for uploaded file ${op.safe(pending.file)}. Check Batches in the omniroute dashboard for this input file ID. Do not resubmit until you know no batch was created.`, 'warning');
     return;
   }
-  try{await remember(op,{...pending,id});}
+  const {id}=batch;
+  let boundProof:string;
+  try{boundProof=await remember(op,{...pending,id});}
   catch{
     if(live(op))op.notify(`Batch ${op.safe(id)} was submitted, but its local receipt could not be saved. Track it by ID in the omniroute dashboard.`, 'warning');
     return;
   }
   if(live(op))op.notify(`Batch ${op.safe(id)} submitted. Use ${command} status ${op.safe(id)} to check progress.${op.config.backgroundJobs?` Track with ${command} watch ${op.safe(id)}.`:''}`);
+  if(op.resultCard){
+    const card=batchCard(batch.status,boundProof);
+    if(card)await emitBatchCard(op,batch,{...card,modelId:input.model});
+  }
 }
 
 async function list(op:Operation,menu=false){
@@ -430,8 +450,9 @@ async function inspect(op:Operation,action:'status'|'watch'|'cancel'|'result',[i
       // An untracked watch binds subsequent polls to the first authorized item snapshot.
       binding??={file:batch.file,endpoint:batch.endpoint};
       const [total,completed,failed]=batch.counts;
-      return {status:batch.status,phase:batch.status==='completed'?'completed':terminal[batch.status]?'failed':'waiting',
-        detail:`${completed} completed, ${failed} failed, ${total} total${batch.output?'; output available':''}${batch.errors?'; errors available':''}`};
+      return {status:batch.status,phase:batch.status==='completed'?'completed':terminal(batch.status)?'failed':'waiting',
+        detail:`${completed} completed, ${failed} failed, ${total} total${batch.output?'; output available':''}${batch.errors?'; errors available':''}`,
+        resultCard:fresh.resultCard?batchCard(batch.status,receipt?.proof):undefined};
     },stillOwned);
     return;
   }
@@ -444,25 +465,35 @@ async function inspect(op:Operation,action:'status'|'watch'|'cancel'|'result',[i
   }
   if(!active())return;
   const batch=state(op,reply,id,receipt);
+  const card=op.resultCard?batchCard(batch.status,receipt?.proof):undefined;
   if(action==='status'){
+    if(card)await emitBatchCard(op,batch,card);
+    if(!active())return;
     await op.report({title:'omniroute batch status',headers:['Batch ID','Status','Total','Completed','Failed','Output','Errors'],
       rows:[{cells:[id,batch.status,...batch.counts,batch.output?'Available':'—',batch.errors?'Available':'—']}]});
     return;
   }
   if(action==='cancel'){
-    if(terminal[batch.status] || batch.status==='cancelling'){
+    if(terminal(batch.status) || batch.status==='cancelling'){
       op.notify(`Batch ${op.safe(id)} is ${batch.status}; no cancellation request was sent.`);
+      if(card)await emitBatchCard(op,batch,card);
       return;
     }
     if(!await op.confirm('Cancel an omniroute batch?',`Ask the gateway to cancel batch ${op.safe(id)}. Work already running or completed may still incur charges.`) ||
       !active() || stillOwned && !await stillOwned())return;
+    let cancelled:BatchState;
     try{
       const reply=await op.request(`${resource}/cancel`,{method:'POST'},active);
-      if(live(op))op.notify(`Batch ${op.safe(id)}: ${state(op,reply,id,receipt??batch).status}.`);
+      if(!live(op))return;
+      cancelled=state(op,reply,id,receipt??batch);
     }catch(error){
       if(error instanceof GatewayError && error.code==='cancelled')throw error;
       if(live(op))op.notify(`Cancellation was not confirmed. Use ${command} status ${op.safe(id)} before trying again.`, 'warning');
+      return;
     }
+    op.notify(`Batch ${op.safe(id)}: ${cancelled.status}.`);
+    const card=op.resultCard?batchCard(cancelled.status,receipt?.proof):undefined;
+    if(card)await emitBatchCard(op,cancelled,card);
     return;
   }
   const errors=flag==='--errors',chosen=errors?batch.errors:batch.output;
@@ -470,6 +501,7 @@ async function inspect(op:Operation,action:'status'|'watch'|'cancel'|'result',[i
   if(!await op.confirm('Save omniroute batch output?',
     `Download the ${errors?'error':'result'} file from the gateway for batch ${op.safe(id)} and save it privately as ${op.safe(path,220)}. It may contain sensitive request or response data and will not be displayed.`) ||
     !active() || stillOwned && !await stillOwned())return;
+  const startedAt=card?performance.now():undefined;
   const data=await op.request(`files/${chosen}/content`,{response:'bytes',maxBytes:MAX_MEDIA_BYTES,timeoutMs:transferTimeoutMs},active);
   if(!active())return;
   if(!Buffer.isBuffer(data))refuse('The gateway did not return a batch JSONL file.');
@@ -480,8 +512,11 @@ async function inspect(op:Operation,action:'status'|'watch'|'cancel'|'result',[i
   }
   if(!any)refuse('The gateway returned an empty batch file.');
   await op.save(path,data);
-  if(live(op))op.notify(`Saved batch ${errors?'errors':'results'} to ${op.safe(path,220)}.`);
-  if(live(op) && !errors)op.checkpoint?.('batch',proof(op,{file:batch.file,endpoint:batch.endpoint,id}),'saved');
+  if(!live(op))return;
+  if(!errors)op.checkpoint?.('batch',proof(op,{file:batch.file,endpoint:batch.endpoint,id}),'saved');
+  const delivered=card && startedAt!==undefined && await emitBatchCard(op,batch,{...card,path:`./${path}`,bytes:data.byteLength,
+    elapsedMs:Math.round(performance.now()-startedAt)});
+  if(!delivered && live(op))op.notify(`Saved batch ${errors?'errors':'results'} to ${op.safe(path,220)}.`);
 }
 
 async function batchMenu(op:Operation){

@@ -4,6 +4,7 @@ import test from 'node:test';
 import {asRecord,GatewayError} from '../src/gateway.ts';
 import {jobCommands} from '../src/jobs.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
+import {projectResultCard,type ResultCardDetails} from '../src/result-cards.ts';
 
 const publicModel='openai/gpt-6.2-sol';
 const appModel='cxa/gpt-6.2-sol';
@@ -18,13 +19,14 @@ const queued={id:publicId,object:'response',status:'queued',model:publicModel,ou
 function fixture(options:{
   key?:string; origin?:string; noLog?:boolean; catalogCurrent?:()=>boolean; current?:()=>boolean;
   interactive?:()=>boolean;
-  approve?:boolean|(()=>boolean); receipt?:{value?:unknown}; input?:string;
+  approve?:boolean|(()=>boolean); receipt?:{value?:unknown}; input?:string; cards?:boolean;
   reply?:(path:string,options:Parameters<Operation['request']>[1])=>unknown;
 }={}) {
   const receipt:{value?:unknown}=options.receipt??{};
   const reports:OperationReport[]=[], messages:string[]=[], confirmations:string[]=[];
   const requests:{path:string; method:string; body:unknown}[]=[], files:[string,string][]=[];
   const verified:string[]=[], costs:unknown[]=[];
+  const cards:ResultCardDetails[]=[],cardDenials:(readonly string[])[]=[];
   const metadata=new Map([
     [publicModel,{kind:'chat',raw:{id:publicModel,root:'gpt-6.2-sol',owned_by:'openai'}}],
     [appModel,{kind:'chat',raw:{id:appModel,root:'gpt-6.2-sol',owned_by:'codex-app-server'}}],
@@ -56,7 +58,10 @@ function fixture(options:{
     }},
     checkOutput:async(name:string)=>{verified.push(name);},save:async(name:string,data:string)=>{files.push([name,data]);},
   } as unknown as Operation;
-  return {op,run:(args:string)=>jobCommands[0].run(op,args),receipt,reports,messages,confirmations,requests,files,verified,costs};
+  if(options.cards)op.resultCard=async(details,privateValues=[])=>{
+    cards.push(details);cardDenials.push(privateValues);return true;
+  };
+  return {op,run:(args:string)=>jobCommands[0].run(op,args),receipt,reports,messages,confirmations,requests,files,verified,costs,cards,cardDenials};
 }
 
 
@@ -86,17 +91,26 @@ const completed={...live,status:'completed',output,usage:{input_tokens:11,input_
 const nextId='resp_codex_abcdef0123456789fedcba98';
 
 test('Agent Hub appends verified text and reported usage only when shared; reattach does not bill or account twice',async()=>{
-  const f=fixture({reply:path=>path==='responses'?live:completed}),h=hub(f);
-  await f.run(`agent ${appModel} --share`);await h.execute();
+  const f=fixture({cards:true,reply:path=>path==='responses'?live:completed}),h=hub(f);
+  await f.run(`agent ${appModel} --share`);
+  assert.deepEqual(f.cards,[],'Hub handoff does not publish a submission card');
+  await h.execute();
+  assert.equal(f.cards.length,1);
+  assert.partialDeepStrictEqual(f.cards[0],{kind:'job',status:'completed',modelId:appModel,receiptId:f.op.hash(`jobs:id:${appId}`).slice(0,16)});
+  assert.ok(Number.isSafeInteger(f.cards[0].elapsedMs) && f.cards[0].elapsedMs!>=0);
+  assert.deepEqual(f.cardDenials,[[appId]]);
+  assert.doesNotMatch(JSON.stringify(f.cards),/A remote answer|private reasoning|resp_codex_/);
   assert.equal(h.transcript.length,1);
   assert.partialDeepStrictEqual(h.transcript[0],{role:'assistant',content:[{type:'text',text:'A remote answer.'}],
     usage:{input:8,cacheRead:3,output:8,totalTokens:19,cost:{total:0.025}}});
   assert.doesNotMatch(JSON.stringify(h.transcript),/private reasoning|example\.invalid|turn_active|resp_codex_|A private prompt/);
   assert.doesNotMatch(h.progress.join(' '),/A remote answer/);
-  const reopened=fixture({receipt:f.receipt,reply:()=>completed}),again=hub(reopened);
+  const reopened=fixture({cards:true,receipt:f.receipt,reply:()=>completed}),again=hub(reopened);
   await reopened.run(`reattach ${appId} --share`);
   assert.doesNotMatch(await again.execute(),/A remote answer/);
   assert.deepEqual(again.transcript,[]);
+  assert.equal(reopened.cards.length,1);
+  assert.partialDeepStrictEqual(reopened.cards[0],{kind:'job',status:'completed',modelId:appModel,receiptId:f.cards[0].receiptId});
   assert.equal(f.costs.length,1);assert.deepEqual(reopened.costs,[]);
   assert.ok(reopened.requests.length>0 && reopened.requests.every(row=>row.method==='GET'));
   const other=fixture({key:'other',receipt:f.receipt,reply:()=>completed});hub(other);
@@ -114,7 +128,7 @@ test('Agent Hub does not append unshared output or relay an assistant block cont
 });
 
 test('opt-in Agent Hub makes one independent follow-up from fresh approved operator input',async()=>{
-  const f=fixture({reply:(path,options)=>path==='responses'?asRecord(options?.body)?.input===prompt?live:{...live,id:nextId}
+  const f=fixture({cards:true,reply:(path,options)=>path==='responses'?asRecord(options?.body)?.input===prompt?live:{...live,id:nextId}
     :path.endsWith(nextId)?{...completed,id:nextId}:completed}),h=hub(f);
   await f.run(`agent ${appModel} --follow-up --share`);await h.execute();
   for(const message of [{...operator,broadcast:true},{...operator,from:'agent'},{...operator,operator:undefined}])
@@ -128,6 +142,7 @@ test('opt-in Agent Hub makes one independent follow-up from fresh approved opera
   assert.equal(approvals,1);assert.equal(sends().length,2);
   assert.deepEqual(sends()[1],{method:'POST',path:'responses',body:{model:appModel,input:operator.text,stream:false,background:true,reasoning:{effort:'persistent'}}});
   assert.equal(h.transcript.length,2);assert.equal(f.costs.length,2);
+  assert.equal(f.cards.length,1,'Hub follow-up does not add another command result card');
   assert.doesNotMatch(JSON.stringify([h.agent,h.transcript,f.receipt.value]),new RegExp([prompt,operator.text,appId,nextId].join('|')));
 });
 
@@ -212,16 +227,21 @@ test('Agent Hub discards a terminal read that loses the owner or switches to no-
   }
 });
 
-test('Agent Hub rechecks ownership after completion progress before publishing text',async()=>{
-  let current=true;
-  const f=fixture({current:()=>current,reply:path=>path==='responses'?live:completed}),h=hub(f);
-  h.turn.setActivity=text=>{
-    if(text.endsWith(': completed'))current=false;
-    return h.progress.push(text);
-  };
-  await f.run(`agent ${appModel} --share`);
-  await assert.rejects(h.execute(),/session|scope|withheld/i);
-  assert.deepEqual(h.transcript,[]);
+test('Agent Hub rechecks ownership after completion progress before publishing text or a card',async()=>{
+  for(const invalidation of ['scope','receipt']){
+    let current=true;
+    const f=fixture({cards:true,current:()=>current,reply:path=>path==='responses'?live:completed}),h=hub(f);
+    h.turn.setActivity=text=>{
+      if(text.endsWith(': completed')){
+        if(invalidation==='scope')current=false;
+        else f.receipt.value=undefined;
+      }
+      return h.progress.push(text);
+    };
+    await f.run(`agent ${appModel} --share`);
+    await assert.rejects(h.execute(),/session|scope|withheld/i);
+    assert.deepEqual([h.transcript,f.cards],[[],[]],invalidation);
+  }
 });
 
 test('remote Agent Hub requires opt-in and consent to deliver bounded assistant text, never reasoning, raw assignment or tools',async()=>{
@@ -615,7 +635,8 @@ test('jobs steer only live app-server turns and cancel an owned live response wi
   assert.ok(notReady.requests.every(x=>x.method==='GET'));
   assert.deepEqual(notReady.confirmations,[]);
 
-  const active=fixture({reply:path=>path.endsWith('/cancel')?{...live,status:'cancelled'}:live});
+  const active=fixture({cards:true,reply:path=>path.endsWith('/cancel')?{...live,status:'canceled'}:
+    path.endsWith('/steer')?completed:live});
   await active.run(`recover ${appId}`);
   await active.run(`steer ${appId}`);
   await active.run(`cancel ${appId}`);
@@ -625,6 +646,8 @@ test('jobs steer only live app-server turns and cancel an owned live response wi
   ]);
   assert.equal(active.confirmations.length,2);
   assert.match(active.reports.at(-1)?.rows[0]?.cells.join(' ')??'',/cancelled/);
+  const receiptId=active.op.hash(`jobs:id:${appId}`).slice(0,16);
+  assert.deepEqual(active.cards,[{kind:'job',status:'completed',receiptId},{kind:'job',status:'cancelled',receiptId}]);
 });
 
 test('remote cancel does not apply consent to a different app-server turn',async()=>{
@@ -642,10 +665,14 @@ test('jobs display no response payload for status and save only explicit assista
     {type:'message',role:'user',content:[{type:'output_text',text:'user reflection'}]},
     {type:'message',role:'assistant',content:[{type:'output_text',text:'Answer\n\x1b[31mPlain text'}]},
   ],metadata:{note:'raw meta'}};
-  const f=fixture({reply:()=>done});
+  let reply=done;
+  const f=fixture({cards:true,reply:()=>reply});
+  const receiptId=f.op.hash(`jobs:id:${publicId}`).slice(0,16);
   await f.run(`recover ${publicId}`);
   assert.doesNotMatch(JSON.stringify(f.reports),/Answer|hidden reasoning|user reflection|raw meta|unsafe top-level/);
+  assert.deepEqual(f.cards,[{kind:'job',status:'completed',receiptId}]);
   await f.run(`result ${publicId}`);
+  assert.deepEqual(f.cards,[{kind:'job',status:'completed',receiptId},{kind:'job',status:'completed',receiptId}]);
   const shown=f.reports.at(-1)?.rows[0]?.details?.join('');
   assert.match(shown??'',/Answer/);
   assert.doesNotMatch(shown??'',/hidden reasoning|user reflection|raw meta|unsafe top-level|\x1b/);
@@ -653,16 +680,73 @@ test('jobs display no response payload for status and save only explicit assista
   assert.deepEqual(f.verified,['result.txt']);
   assert.equal(f.files[0]?.[0],'result.txt');
   assert.match(f.files[0]?.[1]??'',/Answer/);
+  assert.equal(f.cards.length,3);
+  assert.partialDeepStrictEqual(f.cards[2],{kind:'job',status:'completed',receiptId,path:'./result.txt',bytes:17});
+  assert.ok(Number.isSafeInteger(f.cards[2].elapsedMs) && f.cards[2].elapsedMs!>=0);
+  assert.doesNotMatch(f.messages.join(' '),/Saved job text/);
+  assert.doesNotMatch(JSON.stringify(f.cards),/Answer|Plain text|raw meta|resp_/);
+  assert.deepEqual(f.cardDenials,[[publicId],[publicId],[publicId]]);
+  reply={...done,status:'incomplete'};
+  await f.run(`result ${publicId} incomplete.txt`);
+  assert.partialDeepStrictEqual(f.cards[3],{kind:'job',status:'incomplete',receiptId,path:'./incomplete.txt',bytes:17});
+  f.op.resultCard=async()=>false;
+  await f.run(`result ${publicId} fallback.txt`);
+  assert.deepEqual(f.files.at(-1),['fallback.txt','Answer\nPlain text']);
+  assert.ok(f.messages.includes('Saved job text to fallback.txt.'));
 
-  const noOutput=fixture({reply:()=>({...done,output:[]})});
+  const noOutput=fixture({cards:true,reply:()=>({...done,output:[]})});
   await noOutput.run(`recover ${publicId}`);
   await noOutput.run(`result ${publicId}`);
+  assert.equal(noOutput.cards.length,1,'only the recovery, not the missing result, produced a card');
   assert.match(noOutput.messages.join(' '),/no.log|retention/i);
-  const echo=fixture({reply:()=>({...done,output:[{type:'message',role:'assistant',content:[{type:'output_text',text:`Answer ${secret}`}]}]})});
+  const echo=fixture({cards:true,reply:()=>({...done,output:[{type:'message',role:'assistant',content:[{type:'output_text',text:`Answer ${secret}`}]}]})});
   await echo.run(`recover ${publicId}`);
   await echo.run(`result ${publicId} result.txt`);
   assert.deepEqual(echo.files,[]);
+  assert.equal(echo.cards.length,1,'only the recovery, not the withheld result, produced a card');
   assert.doesNotMatch(JSON.stringify(echo.reports)+echo.messages.join(' '),new RegExp(secret));
+});
+
+test('a short raw response ID in a saved filename is not persisted in the card',async()=>{
+  const id='abc123',file=`result-${id}.txt`;
+  const f=fixture({reply:()=>({...queued,id,status:'completed',output:[
+    {type:'message',role:'assistant',content:[{type:'output_text',text:'Answer'}]},
+  ]})});
+  await f.run(`recover ${id}`);
+  const emitted:ResultCardDetails[]=[];
+  f.op.resultCard=async(details,privateValues)=>{
+    const safe=projectResultCard(details,value=>privateValues?.some(part=>value.includes(part))===true);
+    if(!safe)return false;
+    emitted.push(safe);
+    return true;
+  };
+  await f.run(`result ${id} ${file}`);
+  assert.deepEqual(f.files,[[file,'Answer']]);
+  assert.equal(emitted.length,1);
+  assert.equal(emitted[0].path,undefined);
+  assert.equal(emitted[0].bytes,undefined);
+  assert.doesNotMatch(JSON.stringify(emitted),/abc123|Answer/);
+});
+
+test('terminal Persistent start, status and watch emit only metadata and preserve their existing deliveries',async()=>{
+  const f=fixture({cards:true,reply:()=>({...queued,status:'failed',model:'private-response-model'})}),h=hub(f);
+  f.op.config.monitorMode='native';
+  const receiptId=f.op.hash(`jobs:id:${publicId}`).slice(0,16);
+  await f.run(`start ${publicModel}`);
+  assert.deepEqual(f.cards,[{kind:'job',status:'failed',modelId:publicModel,receiptId}]);
+  assert.ok(f.messages.some(message=>message.includes(`Save response ID ${publicId}`)));
+  await f.run(`status ${publicId}`);
+  assert.deepEqual(f.cards[1],{kind:'job',status:'failed',receiptId});
+  assert.ok(f.reports.at(-1)?.rows[0]?.cells.includes('failed'));
+  await f.run(`watch ${publicId}`);
+  await assert.rejects(h.execute(),/failed/);
+  assert.equal(f.cards.length,3);
+  assert.partialDeepStrictEqual(f.cards[2],{kind:'job',status:'failed',receiptId});
+  assert.ok(Number.isSafeInteger(f.cards[2].elapsedMs));
+  assert.doesNotMatch(JSON.stringify(f.cards),/private-response-model|resp_/);
+  assert.deepEqual(f.requests.map(({path,method})=>[path,method]),[
+    ['responses','POST'],[`responses/${publicId}`,'GET'],[`responses/${publicId}`,'GET'],
+  ]);
 });
 
 test('jobs limit the result preview without clipping an explicit text export',async()=>{
