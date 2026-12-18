@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.0.0...v4.1.0) (2026-12-18)
+
+
+### Features
+
+* expand OmniRoute gateway commands and native OMP feedback ([#34](https://github.com/Actu4l-Human/omp-omniroute/issues/34)) ([f059c9b](https://github.com/Actu4l-Human/omp-omniroute/commit/f059c9bd8fb4b916283eb8bc62b17f64702fe9f3))
+
 ## [4.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v3.3.0...v4.0.0) (2026-12-17)
 
 
