@@ -1,28 +1,52 @@
 import {test,expect} from 'bun:test';
+import {existsSync} from 'node:fs';
 import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {zod,type ExtensionAPI,type ExtensionContext,type ProviderConfig,type ToolDefinition} from '@oh-my-pi/pi-coding-agent';
+import {AssistantMessageEventStream,AuthStorage,type AssistantMessage} from '@oh-my-pi/pi-ai';
+import {buildModel} from '@oh-my-pi/pi-catalog/build';
+import {createAgentSession,convertToLlm,ModelRegistry,SessionManager,Settings,zod,
+  type AgentSession,type ExtensionAPI,type ExtensionContext,type ProviderConfig,type ToolDefinition} from '@oh-my-pi/pi-coding-agent';
 import {createTestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
+import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {installOmniRoute} from '../src/extension.ts';
+import {registerResultCards,type ResultCardDetails} from '../src/result-cards.ts';
+import {mp4} from './video-fixtures.ts';
 
 const key='fixture-dispatch-authority',session='private-fixture-session',text='Private example for categorization';
 const base='https://loopback.invalid/org/v1';
 const enabled={OMNIROUTE_AGENT_TOOLS:'approved',OMNIROUTE_ONLINE_TOOLS:'true',OMNIROUTE_IMAGE_EDIT:'true',OMNIROUTE_VIDEO:'true',OMNIROUTE_MEDIA:'true'};
-async function fixture(flags:Record<string,string>,catalogExtras:Record<string,unknown>[]=[]){
+type CustomSend=Parameters<ExtensionAPI['sendMessage']>;
+type CustomRenderer=Parameters<ExtensionAPI['registerMessageRenderer']>[1];
+type FixtureOptions={cwd?:string;mode?:ExtensionContext['mode'];renderer?:'missing'|'throw';sender?:'missing'|'throw';
+  file?:string;ensureOnDisk?:()=>Promise<void>;serve?:(path:string,init?:RequestInit)=>Response|undefined};
+async function fixture(flags:Record<string,string>,catalogExtras:Record<string,unknown>[]=[],options:FixtureOptions={}){
   const tools=new Map<string,ToolDefinition>(),prompts:string[]=[],notices:string[]=[],calls:{path:string;body:unknown}[]=[];
+  const renders=new Map<string,CustomRenderer>(),sends:CustomSend[]=[];
+  let sendAttempts=0;
   let provider:ProviderConfig|undefined,active=key;
   let discoveries=0;
   let command:Parameters<ExtensionAPI['registerCommand']>[1];
   const model={id:'example/chat',provider:'omniroute',kind:'chat',baseUrl:base};
   const pi={zod,on(){},registerProvider(id:string,config:ProviderConfig){if(id==='omniroute'&&config.fetchDynamicModels)provider=config;},
     registerCommand(name:string,definition:typeof command){if(name==='omniroute')command=definition;},
-    registerTool(tool:ToolDefinition){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);}};
-  const ctx={mode:'tui',hasUI:true,toolContext:{hasUI:true},cwd:process.cwd(),agent:{kind:'main'},isIdle:()=>false,
-    models:{current:()=>model},sessionManager:{getSessionId:()=>session},
+    registerTool(tool:ToolDefinition){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);},
+    registerMessageRenderer:options.renderer==='missing'?undefined:(type:string,renderer:CustomRenderer)=>{
+      if(options.renderer==='throw')throw new Error('private registration failure');
+      if(renders.has(type))throw new Error('duplicate renderer');
+      renders.set(type,renderer);
+    },
+    sendMessage:options.sender==='missing'?undefined:(...send:CustomSend)=>{
+      sendAttempts++;
+      if(options.sender==='throw')throw new Error('private send failure');
+      sends.push(send);
+    }};
+  const ctx={mode:options.mode??'tui',hasUI:true,toolContext:{hasUI:true},cwd:options.cwd??process.cwd(),agent:{kind:'main'},isIdle:()=>false,
+    models:{current:()=>model},sessionManager:{getSessionId:()=>session,getSessionFile:()=>options.file,ensureOnDisk:options.ensureOnDisk},
     modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],getApiKeyForProvider:async()=>active},
-    ui:{notify:(message:string)=>notices.push(message),approve:async({full,session:grant,grants}:any)=>{
-      prompts.push(full);if(grant||grants)throw new Error('no remembered grants');return 'once';}}} as unknown as ExtensionContext;
+    ui:{notify:(message:string)=>notices.push(message),confirm:async(_title:string,message:string)=>{prompts.push(message);return true;},
+      approve:async({full,session:grant,grants}:any)=>{
+        prompts.push(full);if(grant||grants)throw new Error('no remembered grants');return 'once';}}} as unknown as ExtensionContext;
   await installOmniRoute(pi as unknown as ExtensionAPI,{OMNIROUTE_API_KEY:key,OMNIROUTE_BASE_URL:base,...flags},async(url,init)=>{
     const path=new URL(String(url)).pathname;
     if(path==='/org/v1/models'){
@@ -35,6 +59,8 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
       ...catalogExtras]});
     }
     calls.push({path,body:JSON.parse(String(init?.body??'{}'))});
+    const served=options.serve?.(path,init);
+    if(served)return served;
     if(path==='/org/v1/models/health')return Response.json({data:[{id:'example/chat',state:'ok',private:session}]});
     if(path==='/org/v1/embeddings')return Response.json({model:'example/encoder',data:[{index:0,embedding:[1,0,2]}],usage:{cost:0.001}});
     if(path==='/org/v1/rerank')return Response.json({results:[{index:0,relevance_score:.2},{index:1,relevance_score:.9}]});
@@ -46,8 +72,8 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
   },()=>{throw new Error('No chat request expected');});
   await provider!.fetchDynamicModels!(key);
   const run=(name:string,params:Record<string,unknown>,signal?:AbortSignal)=>tools.get(`omniroute_${name}`)!.execute('tool-fixture',params,signal,undefined,ctx);
-  return {tools,calls,ctx,notices,prompts,run,dispatch:(args:string)=>command.handler(args,ctx as Parameters<typeof command.handler>[1]),
-    get discoveries(){return discoveries;},rotate(){active='changed-key';}};
+  return {tools,calls,ctx,notices,prompts,renders,sends,run,dispatch:(args:string)=>command.handler(args,ctx as Parameters<typeof command.handler>[1]),
+    get sendAttempts(){return sendAttempts;},get discoveries(){return discoveries;},rotate(){active='changed-key';}};
 }
 const local=['omniroute_models','omniroute_preflight','omniroute_route'];
 test('the native OMP tokenizer counts only supplied text, without a paid fallback, text echo or extra tool',async()=>{
@@ -216,6 +242,275 @@ test('interactive approval is exact, per-action and separate from host grants; e
   try{const screen=terminal.screen().join('\n');expect(screen).toMatch(/omniroute/);expect(screen).toMatch(/violence/i);expect(screen).not.toContain(text);}
   finally{terminal.dispose();}
   await h.run('moderate',proposal);expect(h.prompts).toHaveLength(2);expect(h.calls).toHaveLength(2);
+});
+
+const videoModel='provider/family/model-v1.1';
+const videoPrompt='A private clip description';
+const videoRequestId='req_private_video_card';
+const falJob='5da65bda-d5a8-434a-a941-772c852c341d';
+const videoCatalog=[{id:videoModel,type:'video'}];
+const videoItem={b64_json:mp4.toString('base64'),format:'mp4'};
+const cardFlags={...enabled,OMNIROUTE_RESULT_CARDS:'on',OMNIROUTE_INSPECT_REQUESTS:'false'};
+const cardSummary='OmniRoute operation result.';
+const generate=(output:string)=>`media video generate ${videoModel} ${output} ${videoPrompt}`;
+function videoResponse(path:string,init?:RequestInit):Response|undefined{
+  if(path==='/org/v1/videos/generations' && init?.method==='POST'){
+    const request_id=JSON.parse(String(init.body)).prompt==='Restricted clip'?'tagtail':videoRequestId;
+    return Response.json({data:[{...videoItem,request_id}]});
+  }
+  if(path===`/org/v1/fal/jobs/${falJob}` && init?.method==='GET'){
+    return Response.json({id:falJob,status:'COMPLETED',output:{video:videoItem}});
+  }
+}
+
+test('approved video commands publish a display-only transcript result after save, but the native tool does not',async()=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omni-result-video-'));
+  try{
+    const durable:Buffer[][]=[];
+    const h=await fixture(cardFlags,videoCatalog,{cwd,serve:videoResponse,file:join(cwd,'session.jsonl'),
+      async ensureOnDisk(){durable.push(await Promise.all((await readdir(cwd)).map(name=>readFile(join(cwd,name)))));}});
+    Object.assign(h.ctx,{isIdle:()=>true});
+    await h.dispatch(generate('clip.mp4'));
+    expect(durable).toEqual([[mp4]]);
+    expect(h.calls).toEqual([{path:'/org/v1/videos/generations',body:{model:videoModel,prompt:videoPrompt,response_format:'b64_json'}}]);
+    expect(h.prompts).toHaveLength(1);
+    expect(await readFile(join(cwd,'clip.mp4'))).toEqual(mp4);
+    expect(h.sends).toEqual([[{customType:'omniroute-result',content:cardSummary,display:true,excludeFromContext:true,
+      details:{kind:'video',status:'completed',modelId:videoModel,path:'./clip.mp4',bytes:mp4.length,elapsedMs:expect.any(Number)}},
+      {triggerTurn:false}]]);
+    expect(h.notices.join('\n')).not.toMatch(/Saved clip\.mp4/);
+    expect(JSON.stringify(h.sends)).not.toMatch(/private clip|req_private_video_card|b64_json|fixture-dispatch-authority|private-fixture-session/);
+
+    Object.assign(h.ctx,{isIdle:()=>false});
+    const tool=await h.run('video',{action:'generate',model:videoModel,output:'tool.mp4',prompt:videoPrompt});
+    expect(tool.isError).toBe(false);
+    expect(JSON.stringify(tool.content)).toContain('Saved tool.mp4');
+    expect(await readFile(join(cwd,'tool.mp4'))).toEqual(mp4);
+    expect(h.calls).toHaveLength(2);
+    expect(h.sends).toHaveLength(1);
+    expect(durable).toHaveLength(1);
+
+    Object.assign(h.ctx,{isIdle:()=>true});
+    await h.dispatch(`media video generate ${videoModel} clip-tagtail.mp4 Restricted clip`);
+    expect(await readFile(join(cwd,'clip-tagtail.mp4'))).toEqual(mp4);
+    expect(h.sends).toHaveLength(2);
+    expect(h.sends[1][0]).toMatchObject({details:{kind:'video',status:'completed',modelId:videoModel}});
+    expect(h.sends[1][0]).not.toHaveProperty('details.path');
+    expect(h.sends[1][0]).not.toHaveProperty('details.bytes');
+    expect(JSON.stringify(h.sends)).not.toContain('tagtail');
+  }finally{await rm(cwd,{recursive:true,force:true});}
+});
+
+for(const example of [
+  {name:'cards off',flags:{OMNIROUTE_RESULT_CARDS:'off'},rendererStillPresent:true},
+  {name:'no-log on',flags:{OMNIROUTE_NO_LOG:'true'},rendererStillPresent:true},
+  {name:'renderer missing',options:{renderer:'missing'}},
+  {name:'renderer throws during registration',options:{renderer:'throw'}},
+  {name:'send API missing',options:{sender:'missing'}},
+  {name:'send API throws',options:{sender:'throw'},sendAttempts:1},
+  {name:'session materialization unavailable',options:{file:'session.jsonl'}},
+  {name:'session materialization fails',options:{file:'session.jsonl',ensureOnDisk:async()=>{throw new Error('private disk failure');}}},
+  {name:'non-TUI mode',options:{mode:'print'},poll:true},
+] satisfies {name:string;flags?:Record<string,string>;options?:FixtureOptions;rendererStillPresent?:boolean;sendAttempts?:number;poll?:boolean}[]){
+  test(`video keeps its saved-file notice when ${example.name}`,async()=>{
+    const cwd=await mkdtemp(join(tmpdir(),'omni-result-fallback-'));
+    try{
+      const h=await fixture({...cardFlags,...example.flags},videoCatalog,{cwd,serve:videoResponse,...example.options});
+      Object.assign(h.ctx,{isIdle:()=>true});
+      await h.dispatch(example.poll?`media video poll ${falJob} clip.mp4`:generate('clip.mp4'));
+      if(example.rendererStillPresent)expect(h.renders.has('omniroute-result')).toBe(true);
+      expect(await readFile(join(cwd,'clip.mp4'))).toEqual(mp4);
+      expect(h.calls).toHaveLength(1);
+      expect(h.sends).toEqual([]);
+      expect(h.sendAttempts).toBe(example.sendAttempts??0);
+      expect(h.notices.filter(message=>message.startsWith('Saved '))).toEqual([`Saved clip.mp4 (${mp4.length} bytes).`]);
+      expect(h.notices.join('\n')).not.toMatch(/private (?:registration|send|disk) failure/);
+    }finally{await rm(cwd,{recursive:true,force:true});}
+  });
+}
+
+const savedCard:ResultCardDetails={kind:'video',status:'completed',modelId:'example/video',path:'./clip.mp4',bytes:24,elapsedMs:1250};
+const privateCardFields={modelId:'example/resp_1234567890',receiptId:'resp_1234567890',statusMessage:'raw upstream error',
+  prompt:'raw card prompt',upstreamUrl:'https://private.invalid/file.mp4'};
+function cardScreen(renderer:CustomRenderer,details:unknown,expanded=false):string{
+  const card=renderer({role:'custom',customType:'omniroute-result',content:cardSummary,display:true,
+    excludeFromContext:true,timestamp:1,details},{expanded},{} as never);
+  expect(card).toBeDefined();
+  const terminal=createTestTerminal(()=>({layer:card as never}),{columns:84,rows:12});
+  try{return terminal.screen().join('\n');}finally{terminal.dispose();}
+}
+
+test('native result renderer projects saved metadata and rechecks untrusted restored fields',async()=>{
+  const h=await fixture({OMNIROUTE_RESULT_CARDS:'off'});
+  const render=h.renders.get('omniroute-result')!;
+  const screen=cardScreen(render,savedCard);
+  for(const label of ['omniroute','Video generation','Completed','./clip.mp4 · 24 bytes · 1.3 s','Model: example/video']){
+    expect(screen).toContain(label);
+  }
+  const both={...savedCard,receiptId:'0123456789ab'};
+  const compact=cardScreen(render,both);
+  expect(compact).toContain('Receipt: 0123456789ab');
+  expect(compact).not.toContain('Model: example/video');
+  const expanded=cardScreen(render,both,true);
+  expect(expanded).toContain('Model: example/video');
+  expect(expanded).toContain('Receipt: 0123456789ab');
+  expect(expanded.indexOf('Model: example/video')).toBeLessThan(expanded.indexOf('Receipt: 0123456789ab'));
+  const sends:CustomSend[]=[];
+  const emit=await registerResultCards({registerMessageRenderer(){},sendMessage(...send:CustomSend){sends.push(send);}} as unknown as ExtensionAPI);
+  for(const path of ['./sk-testfake000000000.mp4','./resp_1234567890.mp4','./clip\u001b[31m.mp4']){
+    const hostile={...savedCard,...privateCardFields,path};
+    expect(await emit!(h.ctx,hostile,()=>true,()=>false)).toBe(true);
+    const restored=cardScreen(render,hostile,true);
+    expect(restored).toContain('Completed');
+    expect(restored).toContain('1.3 s');
+    expect(restored).not.toMatch(/sk-testfake|resp_1234567890|clip\.mp4|31m|24 bytes|raw upstream|raw card|private\.invalid/);
+  }
+  expect(sends.map(([payload])=>payload)).toEqual(Array.from({length:3},()=>({customType:'omniroute-result',
+    content:cardSummary,display:true,excludeFromContext:true,details:{kind:'video',status:'completed',elapsedMs:1250}})));
+  expect(render({role:'custom',customType:'omniroute-result',content:cardSummary,display:true,timestamp:1,
+    details:{kind:'unknown',status:'completed'}},{expanded:false},{} as never)).toBeUndefined();
+});
+
+async function withCardSession(run:(sdk:AgentSession,manager:SessionManager,cwd:string)=>Promise<void>){
+  const cwd=await mkdtemp(join(tmpdir(),'omni-result-transcript-'));
+  const restore=__saveDirsForTests();
+  let auth:AuthStorage|undefined,manager:SessionManager|undefined,sdk:AgentSession|undefined;
+  try{
+    setAgentDir(cwd);
+    auth=await AuthStorage.create(':memory:');
+    const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,'retry.enabled':false,
+      'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off'});
+    const registry=new ModelRegistry(auth,join(cwd,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(cwd,'models.db'),
+      settings,fetch:async()=>{throw new Error('Registry must not reach the network');}});
+    const model=buildModel({id:'fixture-transcript',name:'Transcript fixture',provider:'openai',api:'openai-completions',
+      baseUrl:base,reasoning:false,input:['text'],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048});
+    manager=SessionManager.create(cwd,cwd);
+    ({session:sdk}=await createAgentSession({cwd,agentDir:cwd,model,modelRegistry:registry,settings,sessionManager:manager,
+      getApiKey:async()=>key,bindProcessState:false,restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,
+      enableIrc:false,skipPythonPreflight:true,skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,
+      deferInteractiveStartupWork:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+5000}));
+    await run(sdk,manager,cwd);
+  }finally{
+    try{if(sdk)await sdk.dispose();else await manager?.close();}
+    finally{auth?.close();restore();await rm(cwd,{recursive:true,force:true});}
+  }
+}
+
+async function wireStockCards(sdk:AgentSession,manager:SessionManager){
+  const sends:CustomSend[]=[],accepted:Promise<boolean>[]=[];
+  const emit=await registerResultCards({registerMessageRenderer(){},sendMessage(...send:CustomSend){
+    sends.push(send);
+    accepted.push(sdk.sendCustomMessage(...send));
+  }} as unknown as ExtensionAPI);
+  expect(emit).toBeDefined();
+  const ctx={mode:'tui',hasUI:true,agent:{kind:'main'},sessionManager:manager} as unknown as ExtensionContext;
+  const send=async(details:ResultCardDetails=savedCard)=>{
+    expect(await emit!(ctx,details,()=>true,value=>value.includes(key))).toBe(true);
+    await accepted.at(-1);
+    return sends.at(-1)![0];
+  };
+  return {send};
+}
+
+function transcriptCards(manager:SessionManager){
+  return manager.buildSessionContext({transcript:true}).messages
+    .filter(message=>message.role==='custom' && message.customType==='omniroute-result');
+}
+
+test('stock OMP persists result cards at idle and after a held turn without exposing them to provider context',async()=>{
+  await withCardSession(async(sdk,manager,cwd)=>{
+    manager.appendCustomEntry('transcript-fixture-anchor',{});
+    const {send}=await wireStockCards(sdk,manager);
+    const displayEvents:unknown[]=[];
+    const unsubscribe=sdk.subscribe(event=>{
+      if(event.type==='message_end' && event.message.role==='custom' && event.message.customType==='omniroute-result'){
+        displayEvents.push(event.message);
+      }
+    });
+    const providerContexts:string[]=[];
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    let turn:Promise<unknown>|undefined;
+    sdk.agent.streamFn=(model,context)=>{
+      const stream=new AssistantMessageEventStream();
+      const answer:AssistantMessage={role:'assistant',api:model.api,provider:model.provider,model:model.id,
+        content:[{type:'text',text:'A fixture reply.'}],stopReason:'stop',timestamp:Date.now(),
+        usage:{input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
+      providerContexts.push(JSON.stringify(context));
+      const complete=()=>stream.push({type:'done',reason:'stop',message:answer});
+      stream.push({type:'start',partial:{...answer,content:[]}});
+      if(providerContexts.length===1){entered.resolve();void release.promise.then(complete);}
+      else complete();
+      return stream;
+    };
+    try{
+      await send();
+      await sdk.waitForIdle();
+      expect(displayEvents).toEqual([expect.objectContaining({display:true,details:savedCard})]);
+      expect(providerContexts).toEqual([]);
+      expect(transcriptCards(manager)).toHaveLength(1);
+
+      turn=sdk.prompt('Provider turn is intentionally held.');
+      expect(await Promise.race([entered.promise.then(()=>true),turn.then(()=>false)])).toBe(true);
+      const queuedCard={...savedCard,path:'./second.mp4',bytes:32};
+      await send(queuedCard);
+      expect(providerContexts).toHaveLength(1);
+      expect(displayEvents).toHaveLength(1);
+      expect(transcriptCards(manager)).toHaveLength(1);
+      release.resolve();
+      await turn;
+      await sdk.waitForIdle();
+      expect(providerContexts).toHaveLength(1);
+      expect(displayEvents).toHaveLength(2);
+      expect(displayEvents[1]).toMatchObject({display:true,details:queuedCard,excludeFromContext:true});
+      expect(transcriptCards(manager)).toHaveLength(2);
+
+      await sdk.prompt('Explicit follow-up afterwards.');
+      await sdk.waitForIdle();
+      expect(providerContexts).toHaveLength(2);
+      expect(providerContexts[1]).toContain('Explicit follow-up afterwards.');
+      for(const context of providerContexts)expect(context).not.toMatch(/OmniRoute operation result|clip\.mp4|second\.mp4|example\/video/);
+      const file=manager.getSessionFile()!;
+      await manager.flush();
+      await sdk.dispose();
+      const reopened=await SessionManager.open(file,cwd,undefined,{throwIfMissing:true});
+      try{
+        const restored=transcriptCards(reopened);
+        expect(restored.map(message=>message.details)).toEqual([savedCard,queuedCard]);
+        expect(restored.every(message=>message.excludeFromContext===true)).toBe(true);
+        const provider=JSON.stringify(convertToLlm(reopened.buildSessionContext({transcript:true}).messages));
+        expect(provider).toContain('Explicit follow-up afterwards.');
+        expect(provider).not.toMatch(/OmniRoute operation result|clip\.mp4|second\.mp4|example\/video/);
+        const first=reopened.getBranch().find(entry=>entry.type==='custom_message' && entry.customType==='omniroute-result');
+        expect(first?.parentId).toBeTruthy();
+        reopened.branch(first!.parentId!);
+        expect(transcriptCards(reopened)).toEqual([]);
+      }finally{await reopened.close();}
+    }finally{release.resolve();await turn?.catch(()=>{});unsubscribe();}
+  });
+});
+
+test('first-result-only stock OMP sessions keep a sanitized result after close and reopen',async()=>{
+  await withCardSession(async(sdk,manager,cwd)=>{
+    let providerCalls=0;
+    sdk.agent.streamFn=()=>{providerCalls++;throw new Error('A result card must never contact the provider');};
+    const file=manager.getSessionFile()!;
+    expect(existsSync(file)).toBe(false);
+    const {send}=await wireStockCards(sdk,manager);
+    const details={...savedCard,...privateCardFields,path:`./${key}.mp4`};
+    expect(await send(details)).toEqual({customType:'omniroute-result',content:cardSummary,display:true,excludeFromContext:true,
+      details:{kind:'video',status:'completed',elapsedMs:1250}});
+    await sdk.waitForIdle();
+    expect(providerCalls).toBe(0);
+    expect(existsSync(file)).toBe(true);
+    await manager.flush();
+    await sdk.dispose();
+    const reopened=await SessionManager.open(file,cwd,undefined,{throwIfMissing:true});
+    try{
+      expect(transcriptCards(reopened)).toEqual([expect.objectContaining({excludeFromContext:true,
+        details:{kind:'video',status:'completed',elapsedMs:1250}})]);
+      expect(reopened.getBranch().some(entry=>entry.type==='message' && entry.message.role==='assistant')).toBe(false);
+    }finally{await reopened.close();}
+  });
 });
 
 test('approved native segmentation saves only projected JSON and returns no source or chunk text to the model',async()=>{
