@@ -160,9 +160,9 @@ function lendingBody(value:unknown):boolean{
 
 function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,path:string,query:OperationOptions['query']):boolean{
   if(query===undefined)return true;
-  if(method==='DELETE'||method==='PATCH')return false;
+  if(method==='DELETE'||method==='PATCH'||path==='search')return false;
   if(method!=='GET')return true;
-  if(path==='search'||/^(?:files|batches)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
+  if(/^(?:files|batches)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
   if(path!=='fal/models' && path!=='batches' && path!=='files')return true;
   if(!asRecord(query))return false;
   const keys=Object.keys(query);
@@ -179,7 +179,8 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
     query?.result==='false' && Object.keys(query).length===1;
   const retrieval=method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !query;
   const health=method==='GET' && path==='models/health' && !!query?.ids && Object.keys(query).length===1;
-  if(!falStatus && !retrieval && !health && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
+  const search=method==='POST' && path==='search' && typeof asRecord(body)?.query==='string';
+  if(!falStatus && !retrieval && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
     method!=='POST' && method!=='PATCH' && body!==undefined || method==='PATCH' && !lendingBody(body) || path==='session-leases' && !leaseOwner ||
     leaseOwner!==undefined && (path!=='session-leases' || !/^vlo_[\w-]{43}$/.test(leaseOwner)) ||
     !Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>MAX_MEDIA_BYTES || timeoutMs>600_000){

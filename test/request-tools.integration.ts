@@ -242,6 +242,17 @@ test('cache panel distinguishes an absent request witness, inheritance, and unre
   }
 });
 
+test('reasoning details distinguish the wire effort from the gateway’s translated Claude effort',async()=>{
+  const current=new RequestHistory().bind('effort-session','main');
+  const observer=createRequestObserver('fixture-combo',undefined,0);
+  observer.payload({reasoning_effort:'max'});
+  observer.response({status:200,headers:{'X-OmniRoute-Effort-Applied':'requested=max; effective=high'}});
+  current.record(observer.finish({stopReason:'stop'},10));
+  await display(current,(term,screen)=>{
+    term.press('right');term.press('g');
+    expect(screen()).toMatch(/Requested reasoning\s+max[\s\S]*Gateway effort remap\s+max → high/);
+  });
+});
 test('terminal route and reasoning panels show final gateway field evidence, scoped to the selected requests',async()=>{
   const registry=new RequestHistory();
   const current=registry.bind('fixture-session','main');

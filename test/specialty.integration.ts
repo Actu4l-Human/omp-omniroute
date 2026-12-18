@@ -423,6 +423,33 @@ test('image edits preserve native input encoding, 404 fallback, credential refre
   expect(result.usage).toMatchObject({input:7,output:3,cost:{total:0.03}});
 },5000);
 
+test('native image edits retain the gateway bill without losing inline results or token usage',async()=>{
+  const target=model('fixture-image');
+  for(const [edit,status,cost,bodyCost,expected] of [
+    [true,'known','0.0312500000',0.02,0.03125],
+    [true,'known','0.0000000000',0.02,0],
+    [true,'unknown','0.42',0.02,0],
+    [true,'known','0.42, 0.51',undefined,0],
+    [true,undefined,undefined,0.02,0.02],
+    [false,'known','0.0312500000',0.02,0.02],
+  ] as const){
+    const sent:string[]=[];
+    const result=await generateImage(target,{prompt:'edit',...(edit?{inputImages:[{data:pngBase64,mimeType:'image/png'}]}:{})},{
+      apiKey:'fixture-key',signal:AbortSignal.timeout(2000),fetch:async(input,init)=>{
+        expect(init?.method).toBe('POST');
+        sent.push(String(input));
+        const headers=new Headers();
+        if(status!==undefined)headers.set('X-OmniRoute-Cost-Status',status);
+        if(cost!==undefined)headers.set('X-OmniRoute-Response-Cost',cost);
+        return Response.json({created:123,data:[{b64_json:pngBase64}],usage:{input_tokens:7,output_tokens:3,cost:bodyCost}},{headers});
+      },
+    });
+    expect(sent).toEqual([`${target.baseUrl}/images/${edit?'edits':'generations'}`]);
+    expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
+    expect(result.usage).toMatchObject({input:7,output:3,totalTokens:10,cost:{total:expected}});
+  }
+},5000);
+
 test('image batches reject invalid counts before dispatch and excess inline results before delivery',async()=>{
   const target=model('fixture-image');
   const sent:number[]=[];

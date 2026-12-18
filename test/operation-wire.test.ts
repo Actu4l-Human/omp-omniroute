@@ -39,6 +39,8 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
       return send({object:'file',id:file,purpose:'batch',filename:data.name,bytes:data.size});
     }
     if(bytes.length)bodies.push(JSON.parse(bytes.toString()));
+    if(route==='POST /team/v1/search')return send({provider:'deepseek-search',results:[{title:'Search hit',url:'https://example.com/doc'}],usage:{queries_used:1}});
+    if(route==='POST /team/v1/web/fetch')return send({provider:'jina-reader',content:'',links:['https://example.com/doc','https://example.com/doc','http://localhost/bad']});
     if(route==='GET /team/v1/me/quota/codex'){res.statusCode=403;return send({message:secret});}
     if(route==='POST /team/v1/responses')return send({id:responseId,object:'response',model,background:true,status:'queued'});
     if(route===`GET /team/v1/responses/${responseId}`)return send({id:responseId,object:'response',model,status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'job answer'}]}]});
@@ -50,7 +52,8 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   t.after(()=>{server.closeAllConnections();server.close();});
   const address=server.address();assert.ok(address && typeof address!=='string');
   const profile={agentDir:join(cwd,'profile'),profilesDir:join(cwd,'profiles'),name:'default',broker:false};
-  const settings={OMNIROUTE_API_KEY:key,OMNIROUTE_BASE_URL:`http://127.0.0.1:${address.port}/team/v1`,OMNIROUTE_JOBS:'true',OMNIROUTE_BATCHES:'true'};
+  const settings={OMNIROUTE_API_KEY:key,OMNIROUTE_BASE_URL:`http://127.0.0.1:${address.port}/team/v1`,OMNIROUTE_JOBS:'true',OMNIROUTE_BATCHES:'true',
+    OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_ONLINE_TOOLS:'true'};
   let active=key,approve=false;
   const picks:string[]=[];
   const shared:string[]=[];
@@ -107,10 +110,19 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   assert.deepEqual(paths.slice(beforeResults+3),[`GET /team/v1/responses/${responseId}`,`GET /team/v1/batches/${batch}`]);
   await reopened('usage','pools codex');
   assert.match(notices.at(-1)!,/self:usage.*403/);assert.equal(paths.at(-1),'GET /team/v1/me/quota/codex');
+  const beforeWeb=paths.length;
+  await reopened('online search','query --provider deepseek-search -- compare a -- b');
+  await reopened('online fetch','https://example.com --provider jina-reader --format links --out links.txt');
+  assert.deepEqual(paths.slice(beforeWeb),['POST /team/v1/search','POST /team/v1/web/fetch']);
+  assert.deepEqual(bodies.slice(-2),[
+    {query:'compare a -- b',max_results:5,provider:'deepseek-search'},
+    {url:'https://example.com/',format:'links',provider:'jina-reader',depth:0,include_metadata:true},
+  ]);
+  assert.equal(await readFile(join(cwd,'links.txt'),'utf8'),'https://example.com/doc\n');
   const prefs=join(profile.agentDir,'omniroute');
   const saved=await Promise.all((await readdir(prefs)).map(path=>readFile(join(prefs,path),'utf8')));
   for(const value of [...notices,...confirmations,...saved]){
     assert.doesNotMatch(value,/fixture-wire-only|different-key|fixture private content|fixture answer|job answer/);
   }
-  assert.ok(saved.every(value=>!value.includes(responseId)));
+  assert.ok(saved.every(value=>!value.includes(responseId)&&!value.includes('compare a -- b')&&!value.includes('Search hit')));
 });

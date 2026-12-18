@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
+import {readReportedCost} from '../src/cost.ts';
 import {registerImageEdit} from '../src/image-edit.ts';
 import {runOperation,type Operation} from '../src/operations.ts';
 import {RequestHistory} from '../src/history.ts';
@@ -25,7 +26,7 @@ const command=`${model} result.png --image input.png -- ${prompt}`;
 const result=()=>Response.json({data:[{b64_json:png}]});
 
 function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Response>=result,
-  options:{cards?:'off'|'on';noLog?:boolean;beforeCard?:()=>void;background?:boolean}={}) {
+  options:{cards?:'off'|'on';noLog?:boolean;beforeCard?:()=>void;background?:boolean;charges?:number[]}={}) {
   const cwd=mkdtempSync(join(realpathSync(tmpdir()),'omp-image-edit-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   const file=(name:string)=>join(cwd,name);
@@ -84,12 +85,41 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   };
   const action=registerImageEdit({pi:pi as unknown as ExtensionAPI,add:pi.registerCommand},config,fetchImpl,provider,undefined,
     options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
-    undefined,resultCards);
+    options.charges?()=>({charge(payload){
+      const usd=readReportedCost(payload);
+      if(usd!==undefined)options.charges!.push(usd);
+    },status(){},saved(){}}):undefined,resultCards);
   const run=(args=command)=>commands.get('media edit')!.handler(args,ctx);
   return {cwd,file,put,notices,progress,cards,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
 }
 
 const editInput={model,output:'result.png',images:['input.png'],prompt};
+
+function pricedEdit(costStatus?:string,cost?:string,usage?:Record<string,number>):Response {
+  const headers=new Headers();
+  if(costStatus!==undefined)headers.set('X-OmniRoute-Cost-Status',costStatus);
+  if(cost!==undefined)headers.set('X-OmniRoute-Response-Cost',cost);
+  return Response.json({created:123,data:[{b64_json:png}],usage},{headers});
+}
+
+test('image edit records the gateway bill once and leaves an explicitly unpriced edit unknown',async t=>{
+  for(const [label,costStatus,cost,usage,expected] of [
+    ['known header','known','0.0312500000',undefined,[0.03125]],
+    ['known zero','known','0.0000000000',{cost:0.2},[0]],
+    ['known bill supersedes provider usage','known','0.1',{cost_in_usd_ticks:200_000_000,cost:0.05},[0.1]],
+    ['unknown bill with a stale cost','unknown','0.0000000000',{cost:0.2},[]],
+    ['unqualified zero',undefined,'0.0000000000',undefined,[]],
+    ['invalid header','known','0.25, 0.5',undefined,[]],
+    ['old gateway usage',undefined,undefined,{cost_in_usd_ticks:200_000_000,cost:0.05},[0.02]],
+  ] as const)await t.test(label,async t=>{
+    const charges:number[]=[];
+    const h=harness(t,()=>pricedEdit(costStatus,cost,usage),{charges});
+    await h.run();
+    assert.equal(h.calls.length,1);
+    assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+    assert.deepEqual(charges,expected);
+  });
+});
 
 for(const outcome of ['save','HTTP failure','abort'] as const)test(`foreground image edit clears its working label on ${outcome}`,async t=>{
   const dispatched=Promise.withResolvers<AbortSignal>(),reply=Promise.withResolvers<Response>();

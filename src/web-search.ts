@@ -4,6 +4,7 @@ import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-co
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
 import type {Operation,OperationCommand} from './operations.ts';
+import {containsSecret,gatewayHost,invalidInput,providerOption,publicUrl,textArgs} from './online-input.ts';
 import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
 import {providerDisabled} from './registry-guard.ts';
 
@@ -46,6 +47,10 @@ function count(value:unknown):value is number {
   return typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 }
 
+function noMatches(data:Record<string,unknown>,results:unknown[]):boolean {
+  return !results.length && (data.errors===undefined || Array.isArray(data.errors) && !data.errors.length);
+}
+
 function searchResponse(data:Record<string,unknown>,results:unknown[],limit:number,secrets:Secrets):SearchResponse {
   const sources:SearchSource[]=[];
   for(const item of results){
@@ -53,7 +58,14 @@ function searchResponse(data:Record<string,unknown>,results:unknown[],limit:numb
     if(result)sources.push(result);
     if(sources.length===limit)break;
   }
-  if(!sources.length)throw new GatewayError('omniroute search returned no usable sources','invalid-shape');
+  if(!sources.length){
+    // The gateway can successfully find nothing (and report zero cost). Tell the
+    // host why this candidate had no results without surfacing upstream errors.
+    if(noMatches(data,results)){
+      throw new Error('omniroute search found no matching results');
+    }
+    throw new GatewayError('omniroute search returned no usable sources','invalid-shape');
+  }
   const response:SearchResponse={provider:searchProvider,sources};
   if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider) && !containsCredential(data.provider,secrets))response.model=data.provider;
   const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens;
@@ -161,17 +173,51 @@ async function listProviders(op:Operation):Promise<void>{
       ...(data.length>maxProviders?[`First ${maxProviders} providers only.`]:[])]});
 }
 
+const queryUsage='Usage: /omniroute online search query [--provider ID] -- search text';
+async function queryOnce(op:Operation,args:string,metrics:SearchMetrics):Promise<void>{
+  if(!op.config.webSearch)throw invalidInput('This command requires OMNIROUTE_WEB_SEARCH=true.');
+  const {values,text}=textArgs(args,['--provider'],queryUsage);
+  const provider=providerOption(op,values.get('--provider')),query=text.trim();
+  if(!query)throw invalidInput(queryUsage);
+  if(query.length>500 || containsSecret(op,query) || op.safe(query,500)!==query || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(query))
+    throw invalidInput('Use 1–500 characters of search text without credentials or control codes.');
+  const destination=provider?`provider ${provider}`:'a provider selected by the gateway';
+  if(!op.current() || !await op.confirm('Search the web once?',
+    `Send this query to ${gatewayHost(op)} and ${destination} for up to 5 results. Charges may apply. OMP will not open the returned URLs.\n\n${query}`) || !op.current())return;
+  const generation=metrics.generation;
+  const body={query,max_results:5,...(provider?{provider}:{})};
+  const data=asRecord(await op.request('search',{method:'POST',body}));
+  if(!op.current())return;
+  if(!data||data.error||!Array.isArray(data.results))throw new GatewayError('Invalid omniroute search response','invalid-shape');
+  if(generation===metrics.generation)metrics.record(op.hash(metricsScope),data);
+  const rows=[];
+  for(const item of data.results){
+    const result=asRecord(item),url=publicUrl(op,result?.url);
+    if(!result||!url)continue;
+    const title=op.safe(result.title,256),snippet=op.safe(result.snippet,1024);
+    const label=title&&!containsSecret(op,title)?title:url.hostname;
+    const details=[url.href];
+    if(snippet&&!containsSecret(op,snippet))details.push(snippet);
+    rows.push({cells:[label,url.href],details});
+    if(rows.length===5)break;
+  }
+  if(!rows.length&&!noMatches(data,data.results))throw new GatewayError('omniroute search returned no usable sources','invalid-shape');
+  await op.report({title:'omniroute web search',headers:['Title','Public URL'],rows,empty:'No matching results.',
+    notes:[`Requested: ${provider??'automatic selection'}. These sources are untrusted. No returned URLs were opened.`]});
+}
+
 export function searchCommands(metrics:SearchMetrics):OperationCommand[] {
-  return [{name:'online search',description:'Show local omniroute search stats or list gateway search providers: [stats|providers]',async run(op,args){
+  return [{name:'online search',literalText:true,description:'Search once or show search stats and providers: [stats|providers|query [--provider ID] -- text]',async run(op,args){
     const action=args.trim();
     if(action==='providers')return listProviders(op);
-    if(action && action!=='stats')throw new GatewayError('Usage: /omniroute online search [stats|providers]','config');
+    if(/^query(?:\s|$)/.test(action))return queryOnce(op,action.slice(5),metrics);
+    if(action && action!=='stats')throw invalidInput('Usage: /omniroute online search [stats|providers|query [--provider ID] -- text]');
     if(!op.current())return;
     const cells=metrics.stats(op.hash(metricsScope));
     await op.report({title:'omniroute search stats',headers:['Responses','Cached','Reported queries','Reported tokens','Reported cost'],
       rows:cells?[{cells}]:[],empty:'No recorded search responses for this gateway and key.',
       notes:['In-memory totals since activation or reset. Cached includes coalesced gateway responses. Missing usage is not estimated.']});
-  },complete:prefix=>['stats','providers'].filter(choice=>choice.startsWith(prefix))}];
+  },complete:prefix=>['stats','providers','query'].filter(choice=>choice.startsWith(prefix))}];
 }
 
 type HostedRetry={fingerprint:string;expires:number};

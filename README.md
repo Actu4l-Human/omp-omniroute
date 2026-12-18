@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.8.0**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
+**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.8.1**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
@@ -126,7 +126,7 @@ These features are **off by default**. Set only the environment variables you ne
 | Enable | Use |
 | --- | --- |
 | `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays; OMP splits batches above 400 questions). Review fallback judges before sharing inputs. |
-| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend. After a 429 or recognized budget denial, session-bound searches skip that model and credential for five minutes. |
+| `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend for native search. For [one search](docs/configuration.md#web-search), use `/omniroute online search query --provider deepseek-search -- search text`. After a 429 or recognized budget denial, session-bound searches skip that model and credential for five minutes. |
 | `OMNIROUTE_VIDEO=true` | Run `/omniroute media video models` to browse models. [Generation and structured Fal submissions](docs/configuration.md#video) require TUI confirmation. [Queue receipt recovery](docs/configuration.md#queue-receipt-recovery) can submit a new paid job. Keep any receipt. |
 | `OMNIROUTE_IMAGE_EDIT=true` | Run [`/omniroute media edit`](docs/configuration.md#advanced-image-editing) for multiple local references, optional PNG masks and output options. Review the upload and cost warning before confirming. Native image generation does not require this switch. |
 | `OMNIROUTE_MEDIA=true` | OCR, image upscaling, audio translation, voice selection, music and sound effects |

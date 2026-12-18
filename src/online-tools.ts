@@ -1,18 +1,15 @@
 import {PROVIDER,positiveInt} from './catalog.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
+import {containsSecret,credentialText,gatewayHost,invalidInput,nonTextControls,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
 import {stripDisplayControls} from './redaction.ts';
 
-const textBytes=64*1024;
 const pageBytes=1024*1024;
 const maxMapLinks=1000;
 const mapPreview=50;
 const minChunk=100,maxChunk=10000,defaultChunk=1000,maxChunks=5000,chunkRows=50;
-const nonTextControls=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
-const credentialText=/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+|\bbearer\s+[a-z0-9._~+/-]{12,}=*|\b(?:sk-[a-z0-9_-]{16,}|oma_live_[a-z0-9_-]{8,}|olx_[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[a-z0-9]{16})(?![a-z0-9_])/i;
-const credentialParam=/^(?:key|api[_-]?key|access[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|password|passwd|secret|signature|session|session[_-]?id|sig|code|x-amz-.+|x-goog-.+)$/i;
 const modelId=/^[a-z0-9][a-z0-9_.:@/-]{0,299}$/i;
 const defaultModeration='omni-moderation-latest';
 const defaultClassification='jina-embeddings-v5-text-small';
@@ -24,22 +21,6 @@ const moderationCategories:Record<string,true>={
   selfharm:true,health:true,financial:true,law:true,pii:true,jailbreaking:true,
 };
 
-function containsSecret(op:Operation,value:string):boolean {
-  let clean=value.replace(nonTextControls,'');
-  for(let depth=0;depth<=2;depth++){
-    if(op.hasSecret(clean)||credentialText.test(clean))return true;
-    if(depth===2||!clean.includes('%'))break;
-    // Decode escape runs independently so an unrelated literal `%` does not mask an echo.
-    const decoded=clean.replace(/(?:%[\da-f]{2})+/gi,escapes=>{
-      try{return decodeURIComponent(escapes);}catch{return escapes;}
-    });
-    if(decoded===clean)break;
-    clean=decoded.replace(nonTextControls,'');
-  }
-  return false;
-}
-
-const invalidInput=(message:string)=>new GatewayError(message,'config');
 const invalidResponse=(message:string)=>new GatewayError(message,'invalid-shape');
 
 function requireOnline(op:Operation):void {
@@ -63,25 +44,6 @@ function optionRange(value:string|undefined,label:string,fallback:number,min:num
   return n;
 }
 
-// Text after `--` is taken literally, never parsed as command flags or an @file.
-function textArgs(args:string,allowed:readonly string[],usage:string){
-  let rest=args.trimStart();
-  const values=new Map<string,string>();
-  if(rest.length>textBytes+4096)throw invalidInput(usage);
-  while(rest.startsWith('--')){
-    const delimiter=/^--(?:\r\n|\s|$)/.exec(rest);
-    if(delimiter)return {values,text:rest.slice(delimiter[0].length)};
-    const flag=/^(--[a-z]+)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?=\s|$)/.exec(rest);
-    if(!flag||!allowed.includes(flag[1])||values.has(flag[1]))throw invalidInput(usage);
-    const value=flag[2]??flag[3]??flag[4];
-    if(value.startsWith('--'))throw invalidInput(usage);
-    values.set(flag[1],value);
-    rest=rest.slice(flag[0].length).trimStart();
-  }
-  if(values.size&&rest)throw invalidInput(usage);
-  return {values,text:rest.trimEnd()};
-}
-
 async function promptText(op:Operation,value:string):Promise<string|undefined> {
   return value||await op.input('Text to send (do not include credentials)')||undefined;
 }
@@ -96,32 +58,6 @@ async function output(op:Operation,name:string|undefined,extension:RegExp):Promi
   if(name.length>220||!extension.test(name)||containsSecret(op,name))throw invalidInput('Use a credential-free output filename with the expected extension.');
   if(/^(?:agents|claude|gemini|system|skill)\.md$/i.test(name))throw invalidInput('Do not save upstream content as an agent instruction file.');
   await op.checkOutput(name);
-}
-
-// Client-side preflight accepts DNS names only and never resolves or visits them.
-// Actual resolution and redirect policy belong to the gateway and its fetch provider.
-function publicUrl(op:Operation,value:unknown):URL|undefined {
-  if(typeof value!=='string'||value.length>2000||!/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value)||/[\s\\\x00-\x1f\x7f-\x9f]/.test(value))return;
-  try{
-    const url=new URL(value);
-    const host=url.hostname.toLowerCase();
-    if(url.username||url.password||url.port||host.length>253||
-      !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(host)||
-      /(?:^|\.)(?:local|localdomain|localhost|internal|intranet|lan|home|corp|private|invalid|test|example|onion|alt|arpa)$/.test(host)||
-      host==='metadata.goog')return;
-    if(containsSecret(op,value)||containsSecret(op,url.href))return;
-    if(url.href.includes('%')&&/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(decodeURIComponent(url.href)))return;
-    for(const key of url.searchParams.keys()){
-      const name=key.includes('%')?decodeURIComponent(key):key;
-      if(credentialParam.test(name))return;
-    }
-    url.hash='';
-    if(url.href.length<=2000&&op.safe(url.href,2000)===url.href)return url;
-  }catch{return;}
-}
-
-function gatewayHost(op:Operation):string {
-  return op.safe(new URL(op.config.baseUrl).host,300);
 }
 
 function publication(op:Operation,name:string|undefined,description:string):string {
@@ -209,67 +145,110 @@ const tokens:OperationCommand={
   },
 };
 
+type FetchFormat='markdown'|'html'|'links';
+interface FetchOptions {provider?:string;format:FetchFormat;}
+
+function supportsFetchFormat(provider:string|undefined,format:FetchFormat):boolean {
+  if(format==='markdown')return true;
+  switch(provider){
+    case 'deepseek-search':case 'context7':case 'parallel-search':case 'keenable-search':case 'aimlapi':case 'anysearch-search':return false;
+    case 'tinyfish':return format==='html';
+    default:return true;
+  }
+}
+
 async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
   requireOnline(op);
-  const usage=map?'Usage: /omniroute online map URL [--limit N] [--out links.txt]':'Usage: /omniroute online fetch URL [--out page.md]';
+  const usage=map?'Usage: /omniroute online map URL [--limit N] [--out links.txt]':
+    'Usage: /omniroute online fetch URL [--provider <id>] [--format markdown|html|links] [--out <name>]';
   const input=args.trim();
   const split=input.search(/\s/);
   const first=(split===-1?input:input.slice(0,split));
-  const {values,text}=textArgs(first.startsWith('--')?input:split===-1?'':input.slice(split),map?['--limit','--out']:['--out'],usage);
+  const {values,text}=textArgs(first.startsWith('--')?input:split===-1?'':input.slice(split),map?['--limit','--out']:['--provider','--format','--out'],usage);
   if(text)throw invalidInput(usage);
+  let fetchOptions:FetchOptions|undefined;
+  if(!map){
+    const provider=providerOption(op,values.get('--provider')),format=values.get('--format')??'markdown';
+    if(format!=='markdown'&&format!=='html'&&format!=='links')throw invalidInput(usage);
+    if(!supportsFetchFormat(provider,format))throw invalidInput(provider==='deepseek-search'?'DeepSeek Fetch only supports Markdown format.':
+      'The selected web-fetch provider does not support the requested format.');
+    fetchOptions={provider,format};
+  }
   const target=first&&!first.startsWith('--')?first:(await op.input('Public HTTP(S) URL (no credentials)'))?.trim();
   if(!target)return;
   const limit=map?optionRange(values.get('--limit'),'Map limit',100,1,maxMapLinks):undefined;
-  await runWebPage(op,{url:target,output:values.get('--out'),limit},map);
+  await runWebPage(op,{url:target,output:values.get('--out'),limit},map,fetchOptions);
 }
 
-async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:string;output?:string;limit?:number},map:boolean):Promise<void> {
+async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:string;output?:string;limit?:number},map:boolean,
+  {provider,format}:FetchOptions={format:'markdown'}):Promise<void> {
   requireOnline(op);
   const url=publicUrl(op,target);
   if(!url)throw invalidInput('Use a public HTTP(S) domain URL without credentials or a nonstandard port.');
   if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);
-  await output(op,name,map?/\.txt$/i:/\.(?:md|txt)$/i);
+  const linkList=map||format==='links',html=format==='html';
+  await output(op,name,linkList?/\.txt$/i:html?/\.(?:html|txt)$/i:/\.(?:md|txt)$/i);
+  const recipient=map?'Firecrawl':provider??'its web-fetch provider';
+  const request=map?`Request up to ${limit} links. `:
+    `Request ${html?'HTML source':linkList?'links':'Markdown'} and metadata to detect a truncated page. `;
+  const warning=html&&name!==undefined?' The saved HTML may contain active, untrusted content. Inspect it only as text; do not open it in a browser.':'';
   if(!op.current()||!await op.confirm(map?'Map this site?':'Fetch this page?',
-    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${map?'Firecrawl':'its web-fetch provider'} (1 request; charges may apply). ${map?`Request up to ${limit} links. `:''}OMP will not visit any returned URL.${publication(op,name,map?'the untrusted link list':'untrusted page text')}`)||!op.current())return;
+    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${recipient} (1 request; charges may apply). ${request}OMP will not visit any returned URL.${publication(op,name,linkList?'the untrusted link list':html?'untrusted HTML source':'untrusted page text')}${warning}`)||!op.current())return;
   const data=asRecord(map
     ? await post(op,'web/map',{url:url.href,limit,ignoreQueryParameters:true},4*pageBytes)
-    : await post(op,'web/fetch',{url:url.href,format:'markdown',depth:0},4*pageBytes));
+    : await post(op,'web/fetch',{url:url.href,format,depth:0,include_metadata:true,...(provider===undefined?{}:{provider})},4*pageBytes));
   if(!op.current())return;
-  if(!data||data.error)throw invalidResponse('The gateway returned an invalid web response.');
-  if(map){
-    if(data.success!==true||!Array.isArray(data.links))throw invalidResponse('The gateway returned an invalid site map.');
-    const links=new Set<string>();
+  if(!data||data.error||!map&&(data.success===false||data.allowed===false))throw invalidResponse('The gateway returned an invalid web response.');
+  const responseProvider=typeof data.provider==='string'?data.provider:undefined;
+  if(!map&&(data.format!==undefined&&data.format!==format||provider!==undefined&&responseProvider!==provider||
+    !supportsFetchFormat(responseProvider,format)))throw invalidResponse('The gateway did not return the requested page format or provider.');
+  const truncated=!map&&asRecord(data.metadata)?.truncated===true;
+  const truncationNotice='The gateway truncated the page content; it is incomplete.';
+  if(linkList){
+    if(!Array.isArray(data.links)||map&&data.success!==true||!map&&data.links.some(link=>typeof link!=='string'))
+      throw invalidResponse(map?'The gateway returned an invalid site map.':'The gateway returned invalid page links.');
+    const links=new Set<string>(),maxLinks=map?limit:maxMapLinks;
+    let bytes=0,clipped=false;
     for(const link of data.links){
       const validated=publicUrl(op,typeof link==='string'?link:asRecord(link)?.url);
-      if(validated)links.add(validated.href);
-      if(links.size===limit)break;
+      if(!validated||links.has(validated.href))continue;
+      if(!map){
+        bytes+=Buffer.byteLength(validated.href)+1;
+        if(links.size===maxLinks||bytes>pageBytes){clipped=true;break;}
+      }
+      links.add(validated.href);
+      if(map&&links.size===maxLinks)break;
     }
     const retained=op.fromTool&&name===undefined?undefined:[...links];
     const report:OperationReport=op.fromTool
       ? {title:'omniroute site map',headers:['Usable distinct links'],rows:[{cells:[String(links.size)]}],
         notes:['Returned URLs are untrusted and were not visited or included in this result.']}
-      : {title:'omniroute site map',headers:['Public URL'],rows:(retained??[]).slice(0,mapPreview).map(link=>({cells:[op.safe(link,240)]})),
+      : {title:map?'omniroute site map':'omniroute page links',headers:['Public URL'],rows:(retained??[]).slice(0,mapPreview).map(link=>({cells:[op.safe(link,240)]})),
         empty:'No usable public links returned.',notes:[`${links.size} usable distinct links; showing up to ${mapPreview}. No URLs were visited by OMP.`]};
+    if(truncated)(report.notes??=[]).push(truncationNotice);
+    if(clipped)(report.notes??=[]).push(`The link list is incomplete: at most ${maxLinks} links and 1 MiB are retained.`);
     if(name!==undefined&&!links.size)(report.notes??=[]).push('No usable links to write; no file was saved.');
     await show(op,report,name,name!==undefined&&retained?.length?retained.join('\n')+'\n':undefined);
-  }else{
-    if(typeof data.content!=='string')throw invalidResponse('The gateway returned invalid page content.');
-    const content=data.content.replace(nonTextControls,'').replace(/\r\n?/g,'\n');
-    if(containsSecret(op,content))throw invalidResponse('Page content may contain credentials and was not displayed or saved.');
-    const bytes=Buffer.byteLength(content);
-    if(name!==undefined&&bytes>pageBytes)throw invalidResponse('Page content exceeds the 1 MiB output limit.');
-    if(op.fromTool){
-      await show(op,{title:'omniroute page fetch',headers:['Bytes of page text'],rows:[{cells:[String(bytes)]}],
-        notes:['Untrusted page text and URLs were not included in this result.',...(name!==undefined&&!bytes?['No page text to write; no file was saved.']:[])]},
-      name,bytes?content:undefined);
-      return;
-    }
-    const provider=typeof data.provider==='string'&&/^[a-z0-9-]{1,64}$/i.test(data.provider)?op.safe(data.provider):'—';
-    await show(op,{title:'omniroute page fetch',headers:['Provider','Page preview'],rows:[{cells:[provider,op.safe(content,220)],
-      details:content.slice(0,4000).split('\n',32).map(line=>op.safe(line,300))}],
-      notes:['Untrusted page text. The preview is limited and no returned URL was visited by OMP.',...(name!==undefined&&!bytes?['No page text to write; no file was saved.']:[])]},
-    name,bytes?content:undefined);
+    return;
   }
+  if(typeof data.content!=='string')throw invalidResponse('The gateway returned invalid page content.');
+  const content=data.content.replace(nonTextControls,'').replace(/\r\n?/g,'\n');
+  if(containsSecret(op,content))throw invalidResponse('Page content may contain credentials and was not displayed or saved.');
+  const bytes=Buffer.byteLength(content);
+  if((html||name!==undefined)&&bytes>pageBytes)throw invalidResponse('Page content exceeds the 1 MiB output limit.');
+  const notes=[op.fromTool?'Untrusted page text and URLs were not included in this result.':html?
+    'Untrusted HTML source. OMP shows a limited plain-text preview and does not render HTML or visit returned URLs.':
+    'Untrusted page text. The preview is limited and no returned URL was visited by OMP.'];
+  if(truncated)notes.push(truncationNotice);
+  if(name!==undefined&&!bytes)notes.push('No page text to write; no file was saved.');
+  if(op.fromTool){
+    await show(op,{title:'omniroute page fetch',headers:['Bytes of page text'],rows:[{cells:[String(bytes)]}],notes},
+      name,bytes?content:undefined);
+    return;
+  }
+  const label=responseProvider&&/^[a-z0-9-]{1,64}$/i.test(responseProvider)?op.safe(responseProvider):'—';
+  await show(op,{title:'omniroute page fetch',headers:['Provider',html?'HTML source preview':'Page preview'],rows:[{cells:[label,op.safe(content,220)],
+    details:content.slice(0,4000).split('\n',32).map(line=>op.safe(line,300))}],notes},name,bytes?content:undefined);
 }
 
 function score(value:unknown):number|undefined {
@@ -438,7 +417,7 @@ async function runSegmentation(op:Operation,{text:input,returnChunks,maxChunkLen
 
 export const onlineCommands:OperationCommand[]=[
   localContext,tokens,
-  {name:'online fetch',description:'Fetch a public page through the gateway',run:(op,args)=>webPage(op,args,false)},
+  {name:'online fetch',description:'Fetch public Markdown, HTML source or links through the gateway',run:(op,args)=>webPage(op,args,false)},
   {name:'online map',description:'Map a public site without visiting returned links',run:(op,args)=>webPage(op,args,true)},
   moderation,
   classification,

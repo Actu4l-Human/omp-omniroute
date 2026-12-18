@@ -3,6 +3,35 @@ import assert from 'node:assert/strict';
 import {buildRequestHeaders, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
 const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
 
+test('Claude effort remaps are final-response evidence, distinct from the effort sent on the wire',()=>{
+  for(const [requested,effective] of [['max','high'],['xhigh','high'],['minimal','none']]){
+    const observer=createRequestObserver('combo',undefined,0);
+    observer.payload({reasoning_effort:requested});
+    observer.response({status:200,headers:{'X-OmniRoute-Effort-Applied':`requested=${requested}; effective=${effective}`}});
+    const record=observer.finish({stopReason:'stop'},1);
+    assert.deepEqual(record.requestedReasoning,{effort:requested});
+    assert.deepEqual(record.effortRemap,{requested,effective});
+    observer.payload({reasoning_effort:'low'});
+    observer.response({status:200,headers:{}});
+    assert.equal(observer.finish({stopReason:'stop'},2).effortRemap,undefined);
+  }
+});
+
+test('inspection ignores unknown, duplicated or sensitive remap values and never retains raw header text',()=>{
+  const valid='requested=xhigh; effective=high';
+  for(const [value,secrets,inspect] of [
+    ['requested=xhigh; effective=private-value',[],true],['requested=low; effective=high',[],true],
+    ['requested=minimal; effective=high',[],true],[valid+', '+valid,[],true],
+    [valid+'; token=private-value',[],true],[valid,['high'],true],[valid,[],false],
+  ] as const){
+    const observer=createRequestObserver('combo',undefined,0,[...secrets],inspect);
+    observer.response({status:200,headers:{'x-omniroute-effort-applied':value}});
+    const record=observer.finish({},1);
+    assert.equal(record.effortRemap,undefined);
+    assert.doesNotMatch(JSON.stringify(record),/private-value|requested=xhigh/);
+  }
+});
+
 test('reasoning tokens follow the latest recognized usage of the final attempt without treating missing as zero',()=>{
   for(const frame of [
     {usage:{completion_tokens_details:{reasoning_tokens:23}}},
@@ -626,6 +655,38 @@ test('late Chat, Messages and Responses errors retain only the first allowlisted
     assert.equal(record.failedAttempts,1,name);
     assert.equal(record.retries,undefined,name);
     assert.doesNotMatch(JSON.stringify(record),/PRIVATE|retry_after|reset_at/,name);
+  }
+});
+
+test('late gateway projections retain known provider error codes, not provider messages or retry hints',()=>{
+  const cases=[
+    // A translated choice-less rate_limit_error frame is rebuilt as a Chat error object.
+    [{error:{type:'server_error',code:'rate_limit_error',message:'PRIVATE'}},'rate_limit_error'],
+    // Public error projection keeps the original spelling of the provider identifier.
+    [{error:{type:'invalid_request_error',code:'ResponsibleAIPolicyViolation',message:'PRIVATE'}},'responsibleaipolicyviolation'],
+    [{error:{type:'invalid_request_error',code:'DataInspectionFailed',message:'PRIVATE'}},'datainspectionfailed'],
+    [{error:{type:'invalid_request_error',code:'data_inspection_failed',message:'PRIVATE'}},'data_inspection_failed'],
+    [{error:{type:'invalid_request_error',code:'content_filter',message:'PRIVATE'}},'content_filter'],
+    [{error:{type:'server_error',code:'sensitive_words_detected',message:'PRIVATE'}},'sensitive_words_detected'],
+    [{type:'error',error:{type:'invalid_request_error',code:'moderation_blocked',message:'PRIVATE'}},'moderation_blocked'],
+    // A slow Chat stream retains this original HTTP 402 as nested status after committing 200.
+    [{error:{type:'insufficient_quota',code:'billing_api_budget_exhausted',status:402,message:'PRIVATE'}},'billing_api_budget_exhausted'],
+    [{error:{type:'rate_limit_error',code:'rate_limit_exceeded',message:'PRIVATE',retry_after:30,reset_at:'2026-12-18T00:00:30.000Z'}},'rate_limit_exceeded'],
+    [{error:{type:'invalid_request_error',code:'content_filter_unrelated',message:'PRIVATE'}},undefined],
+    [{error:{type:'insufficient_quota',code:'billing_api_budget_exhausted_PRIVATE',message:'PRIVATE'}},undefined],
+  ] as const;
+  for(const [frame,code] of cases){
+    const o=createRequestObserver('m','unknown',0);
+    o.response({status:200,headers:{'content-type':'text/event-stream'}});
+    o.sse(JSON.stringify(frame));
+    const record=o.finish({stopReason:'error'},10);
+    assert.equal(record.status,200);
+    assert.equal(record.inStreamFailure,true);
+    assert.equal(record.streamErrorCode,code,frame.error.code);
+    assert.equal(record.gatewayErrorCode,undefined);
+    assert.equal(record.failedAttempts,1);
+    assert.equal(record.retries,undefined);
+    assert.doesNotMatch(JSON.stringify(record),/PRIVATE|retry_after|reset_at/);
   }
 });
 

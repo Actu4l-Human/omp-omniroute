@@ -232,11 +232,11 @@ If you [upgraded from extension 1.8.1](#cache-limitations-and-troubleshooting), 
 
 ### Native chat protocols
 
-When the gateway refuses a chat request with HTTP 403 and the exact `invalid_request_error` / `cyber_policy` envelope, the extension preserves 403 in inspection but gives OMP a local 422 with a fixed safety-policy message. This prevents a request-specific refusal from putting the gateway key on cooldown or rotating to another key. The refusal still ends the request. This applies only to intercepted Chat, Responses and Messages HTTP errors before streaming; other 403s retain normal handling. A separately configured model fallback may still run.
+For intercepted Chat, Responses and Messages requests, two specific refusals end the request without rotating credentials or retrying a server error: HTTP 403 with `invalid_request_error` / `cyber_policy`, and NewAPI HTTP 500 with `sensitive_words_detected` and type `server_error` or `invalid_request_error`. Inspection preserves the gateway status; OMP receives a local 422 with a fixed safety-policy message. This only applies before streaming. Other errors retain normal handling, and a separately configured model fallback may still run.
 
 Rows with `api_format: "responses"` or HTTP `responses` without `chat` in `supported_endpoints` use `/v1/responses`. Direct Claude rows with matching gateway ownership (`cc/claude-…` or `claude/claude-…` owned by `claude`, or `anthropic/claude-…` owned by `anthropic`) normally use `/v1/messages`. The extension preserves exact model IDs, the configured proxy path, and gateway authentication. It does not force a long-context beta, enable Responses WebSockets, or use stored-response continuation.
 
-Other chat rows keep `/v1/chat/completions`. Use an exact-ID `api` override to opt a verified route into Responses or Messages when its catalog metadata is missing, or to keep a route on Chat Completions. The extension does not automatically resend a failed turn over another protocol. These transport choices do not change gateway-wide settings.
+Other chat rows keep `/v1/chat/completions`. For example, the gateway can translate Chat requests for `openai/gpt-6.3-astra` into Responses upstream. This alone does not tell OMP to switch endpoints or enable remote compaction. Use an exact-ID `api` override to opt a verified route into Responses or Messages when its catalog metadata is missing, or to keep a route on Chat Completions. The extension does not automatically resend a failed turn over another protocol. These transport choices do not change gateway-wide settings.
 
 **Fixed thinking choices.** Recognized Claude effort aliases ending in `-low`, `-medium`, `-high`, `-xhigh` or `-max` stay on Chat Completions even with a chat API override. The gateway can resolve the ID to its base before translation. To preserve the selected tier, the extension sends the fixed `reasoning_effort` as well as the exact ID for generated **direct Claude** variants such as `cc/claude-opus-5-5-high` and for `tabitoken/claude-opus-5-<tier>` when the original, non-custom row is owned by `tabitoken` and lists that tier in `capabilities.effort_tiers`. Other recognized Claude aliases, including the separate `tabitoken/claude-opus-5-thinking-high` variant, leave effort translation to the gateway.
 
@@ -270,6 +270,8 @@ Use `/model` → **Roles** → **judge** or set `modelRoles.judge` in the active
 
 For Liquid AI and TypeSafe Jev, choose the exact `omniroute-systemone/<gateway-id>` returned by discovery. A System One entry is not an ordinary chat selector, even when the gateway separately lists a chat model from that vendor.
 
+OpenRouter decision models can appear as `omniroute-systemone/openrouter/typesafe/jev-1.13`. Keep the entire nested selector. These models use System One, not the OpenAI Decisions endpoint. OMP 19.8.1 rejects yes/no probabilities outside 0–1; rejected answers can still incur charges.
+
 **Nace Drex:** only the exact System One IDs `nace/drex-max-v1.2` and `nace/drex-max-finance` use `nace-systemone`. OMP batches up to 512 questions per request and substitutes descriptions for inline media data URLs in state strings. Other System One rows, including mirrored IDs, keep the generic TypeSafe behavior and can send those strings verbatim.
 
 **Decisions accepts up to 400 questions per request.** This limit does not apply to System One. OMP splits larger sets, combines the answers and sums token usage. One judgment can therefore make several billable requests. Neither judge inherits chat pricing; zero-valued placeholders mean unknown cost.
@@ -286,7 +288,17 @@ Set `OMNIROUTE_WEB_SEARCH=true`, then choose an eligible `omniroute/<gateway-cha
 
 When OMP selects that model for `web_search`, the native provider `webSearch` hook sends the query, result limit and optional recency to `POST /v1/search` with the OMP-resolved gateway key. Queries must be 1–500 characters after trimming; the result limit defaults to 5 and is bounded to 1–100. The chat selector does **not** force that model or its vendor to run the search. The `openai` label OMP can show on failure is the grounding family, not evidence of the search backend. OmniRoute chooses a backend under its `search` policy and the key's connection scope. Run `/omniroute online search providers` to list up to 200 gateway-wide provider names, IDs and search types (`GET /v1/search`). This does not run a search or prove that your key has access, credentials or quota.
 
-The extension also forwards supported language and domain filters. The original query and OMP's result filters remain in effect. A negative path does not exclude its entire domain; an oversized list is not silently narrowed to 20 hosts. Backends can ignore filters. `/omniroute online search stats` reports in-memory response, cache, reported query/token and cost totals for the effective gateway and key. It does not issue another search or store query text or results. Missing costs remain unknown.
+For a **one-shot search** in the main OMP terminal, use `OMNIROUTE_WEB_SEARCH=true` and run:
+
+```text
+/omniroute online search query -- latest TypeScript releases
+/omniroute online search query --provider deepseek-search -- latest TypeScript releases
+/omniroute online search query --provider brave-search -- Bun release notes
+```
+
+Use a provider ID from `online search providers` or omit `--provider` for automatic selection. DeepSeek Search requires explicit selection. After confirmation the extension submits one request for up to five results. Text after `--` is the query, not flags or a file reference. Do not paste secrets; OMP can retain command history. Titles, links and snippets are untrusted. The extension does not visit the links or retry the command through OMP's web role. Nothing changes the provider used for the next search. `online search stats` includes these queries as well as native searches.
+
+For native `web_search`, the extension also forwards supported language and domain filters. The original query and OMP's result filters remain in effect. A negative path does not exclude its entire domain; an oversized list is not silently narrowed to 20 hosts. Backends can ignore filters. `/omniroute online search stats` reports in-memory response, cache, reported query/token and cost totals for the effective gateway and key. It does not issue another search or store query text or results. Missing costs remain unknown.
 
 **Gateway-side keyless search:** turning off OMP's **Keyless Web Services** (`providers.webKeyless: false`), pinning the web role and setting `retry.fallbackChains.web: []` do **not** restrict OmniRoute's backend selection. OMP sees a credentialed gateway request. With an unrestricted gateway key, the query can still reach DuckDuckGo (`duckduckgo-free`) when no credentialed backend is available or after one fails. To prevent this, restrict the gateway key to approved connections **excluding `noauth`**, or block unwanted search providers on the gateway.
 
@@ -299,7 +311,7 @@ If the gateway echoes the launch key or the key used for this search, the extens
 
 Set `retry.fallbackChains.web: []` as a workaround to remove the default hosted fallback, not as a provider allowlist. See [role configuration](#role-configuration).
 
-After HTTP 429 or a recognized budget-rule denial, the extension skips that model and credential for five minutes within the same provider registration. This includes worker searches with a session ID, even when `modelRoles.web` or `retry.fallbackChains.web` names the model. Only an **explicit call without a session ID** bypasses this local cooldown. OMP can separately pause a model after a rate limit. A credential-specific budget denial is not a model-wide rate limit. No usable sources means a failed search, not evidence that nothing matches.
+After HTTP 429 or a recognized budget-rule denial, the extension skips that model and credential for five minutes within the same provider registration. This includes worker searches with a session ID, even when `modelRoles.web` or `retry.fallbackChains.web` names the model. Only an **explicit call without a session ID** bypasses this local cooldown. OMP can separately pause a model after a rate limit. A credential-specific budget denial is not a model-wide rate limit. An empty result list without provider errors is reported as no matching results. A nonempty list with no usable links is a source error. Neither supplies an answer to OMP, so a configured fallback may still run. A reported zero-cost search can still count as a query in `/omniroute online search stats`.
 
 To opt out, set `OMNIROUTE_WEB_SEARCH=false`, quit OMP and relaunch from a clean trusted shell with the extension loaded. Even if an old cached model still advertises search, the extension refuses the query rather than letting OMP send it through Responses. Disabling, removing or replacing `omniroute` while a credential resolves also stops the pending search, including on a worker. This does **not** disable other OMP search providers.
 
@@ -387,7 +399,7 @@ The card itself never starts a turn and is excluded from provider context. Nativ
 
 `/omniroute requests receipts` is local. Where inspection is enabled, review reported charges, routing evidence and verified operation outputs in the current session. An unknown charge is not zero. Select an artifact to preview an eligible still, video metadata or short safe text. **I** reviews insertion into an empty composer; media inserts an inert local reference, not an upload. A changed file, expired scope or nonempty draft prevents insertion. No text is sent automatically.
 
-For extension-owned operations, including web, classification and remote token counts, a receipt can show numeric hints from the gateway's cost and token headers. Hints are separate from `usage.cost` or USD ticks and do not raise the session ledger or fill in missing token totals. A header-only zero can mean **unpriced**. The **Cache hit · $0** label is reserved for verified zero-incremental chat hits, not ordinary prompt-cache reads. With inspection disabled or no-log requested, no new local receipts are collected.
+For extension-owned operations, including web, classification and remote token counts, a receipt can show numeric hints from the gateway's cost and token headers. Hints are separate from `usage.cost` or USD ticks and do not raise the session ledger or fill in missing token totals. A header-only zero can mean **unpriced**. Image edits are an exception when the gateway explicitly marks the cost as `known`: the extension uses the validated `X-OmniRoute-Response-Cost` once, instead of adding the provider's usage cost. `X-OmniRoute-Cost-Status: unknown` means no confirmed edit cost. OMP's native image result uses a numeric zero placeholder for that case, not proof of free service. Older gateways without the status retain body-based accounting. The **Cache hit · $0** label is reserved for verified zero-incremental chat hits, not ordinary prompt-cache reads. With inspection disabled or no-log requested, no new local receipts are collected.
 
 `OMNIROUTE_COMPOSER=true` adds a selectable `omniroute` shape, not a forced theme. It extends tab completion to structured arguments such as eligible video sizes, image options and context models. Basic topic, control and model suggestions work without this switch. On session, refresh and turn events, the extension checks that OMP’s effective key matches the catalog. Model suggestions are hidden while that check is pending or if the keys differ. Typing does not resolve a credential, fetch a catalog or suggest private job handles.
 
@@ -463,11 +475,22 @@ Use a private working directory. Choose an explicit relative input file inside i
 | `/omniroute context count [--model ID] [--reserve N] [--out count.json]` | **Local by default.** Enter text in the prompt to estimate it with OMP’s native tokenizer. No gateway request, upload, or automatic fallback. Saving a numeric report requires separate confirmation. |
 | `/omniroute context count gateway [--model ID]` | The former Responses estimator. After confirmation, sends the supplied text to the configured gateway, not to the model provider. |
 | `/omniroute context count messages [--model ID]` | The gateway may forward the supplied text to the model provider. This command and the following five require `OMNIROUTE_ONLINE_TOOLS=true`. |
-| `/omniroute online fetch URL [--out page.md]` | Send a public URL to the gateway for a bounded text preview or local copy. |
+| `/omniroute online fetch URL [--provider ID] [--format FORMAT] [--out FILE]` | Fetch a public URL. Defaults to automatic selection and Markdown. A truncation warning means the gateway clipped the result, including any saved copy. |
 | `/omniroute online map URL [--limit N] [--out links.txt]` | Request up to 1,000 links; the extension does not visit returned URLs. |
 | `/omniroute online moderate [--model ID] [--out result.json]` | Check explicit text against the provider's supported categories. |
 | `/omniroute online classify --labels A,B [--model ID] [--out result.json]` | Supply 2–20 distinct labels. Needs a working gateway and provider classification route. |
 | `/omniroute online segment [--length 100-10000] [--out result.json] [-- text]` | Send explicit text to Jina through the gateway to count tokens. Add `--length` to request chunks. Requires permission for `jina-ai/segment`. |
+
+For a single fetch, put flags after the public URL. The gateway's fetch providers differ from its search providers. An explicit provider request does not silently switch to another provider on failure.
+
+```text
+/omniroute online fetch https://example.com --provider deepseek-search
+/omniroute online fetch https://example.com --provider jina-reader --out page.md
+/omniroute online fetch https://example.com --format links --out links.txt
+/omniroute online fetch https://example.com --format html --out page.html
+```
+
+`markdown` accepts `.md` or `.txt`; `links` saves distinct public links to `.txt` without visiting them. DeepSeek Fetch supports Markdown only. `html` previews source as text and can save `.html` or `.txt`. **Untrusted HTML can run scripts or contact other sites if opened in a browser.** Prefer `.txt` for inspection. OMP does not render or open the file. Screenshots are not supported.
 
 Segmentation asks for approval before sending text; charges may apply. The report and approved agent tool return counts and lengths, not chunk contents. **A JSON export includes the requested chunk text.** This does not change how retrieval embeds documents.
 
@@ -1057,6 +1080,8 @@ The gateway can also report whether requests for `reasoning_effort=none` appeare
 
 In the interactive inspector, use **Left/Right** to switch between Recent, Current and Failed, **Enter** for details and **S** for the selected scope's summary. Press **R** for routing, **G** for reasoning and **C** for caching. Gateway fallback attempts are shown only when explicitly reported, not inferred from differing model names. Reasoning tokens are a breakdown, not a charge to add to total tokens. Requested and reported service tiers remain separate.
 
+**Gateway effort remap** in the reasoning panel shows what OmniRoute reports translating for a Claude target: `max → high`, `xhigh → high` or `minimal → none`. The original request remains visible separately. Only the final response's `X-OmniRoute-Effort-Applied` header supplies this evidence; its absence does not prove that the provider honored the requested effort. This is not a session setting or a change to the model's supported effort levels.
+
 **Error · in-stream (HTTP 200)** means the connection opened successfully but the final attempt carried an error frame and OMP ended the turn as an error. The inspector keeps the actual HTTP status and, when recognized, a public error code. It does not copy error messages or infer codes from prose. An aborted turn, a successful replacement attempt or an error frame drained after success does not get this label.
 
 When a gateway reports `X-OmniRoute-Dropped-Fields`, routing and reasoning details show recognized field **names** from the translated upstream request. The gateway may, for example, have removed `reasoning_effort`. The extension shows no values and counts unrecognized names as withheld. An absent header is not proof that nothing was removed: a streaming keepalive or an intermediary can hide it. After a retry, the displayed fields describe only the final response.
@@ -1107,7 +1132,7 @@ If the gateway opens a slow stream with a synthetic keepalive, it does not count
 
 `gatewayTokenHeaders` holds optional `X-OmniRoute-Tokens-In` and `X-OmniRoute-Tokens-Out` hints from the final response. The inspector keeps them separate from body usage. Zero placeholders on an uncached stream are omitted. These values are not used for billing, cache savings, context estimates or compaction.
 
-`servedModel` comes from routing headers when available; `responseModel` is the model name the response itself carries (a chat chunk's `model`, a Responses `response.model`, or a Messages `message.model`) and may merely be an alias. `observedResponses` counts OMP response callbacks, not every internal attempt/failover. Some failure metadata is unavailable. `gatewayCostHeaderUsd` alone is diagnostic: it can be an estimate or an unpriced zero. Embedding, image, speech, transcription, rerank, native judge, gateway search and video requests are not inspected.
+`servedModel` comes from routing headers when available; `responseModel` is the model name the response itself carries (a chat chunk's `model`, a Responses `response.model`, or a Messages `message.model`) and may merely be an alias. Newer gateways can fill a missing Chat or Responses model with the requested ID. That echo alone does not identify the serving model. `observedResponses` counts OMP response callbacks, not every internal attempt/failover. Some failure metadata is unavailable. `gatewayCostHeaderUsd` alone is diagnostic: it can be an estimate or an unpriced zero. Embedding, image, speech, transcription, rerank, native judge, gateway search and video requests are not inspected.
 
 `requestedTier` reports the outgoing tier or speed (`not-requested` if the observed payload omitted it). `servedTier` is the response-reported tier or speed, not confirmed service. `unknown` means no recognized tier was observed in this response; that can follow an error, an unrecognized value, or a response that carries no tier field, so one `unknown` does not establish how a route behaves. Some Codex responses report `default` even when a different tier was requested. The reported value, the requested value, and a successful reply are not proof of billing, of the tier actually served, or of a downgrade.
 

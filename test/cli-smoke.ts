@@ -117,6 +117,7 @@ async function gatewayResponse(request:Request){
     return Response.json({object:'list',data:[
       {id:'openai/gpt-6-luna',object:'model',owned_by:'openai',type:'decisions',api_format:'decisions',supported_endpoints:['decisions'],capabilities:{decision:true},pricing:null},
       {id:'typesafe/jev-latest',object:'model',owned_by:'typesafe',type:'decisions',api_format:'systemone'},
+      {id:'openrouter/typesafe/jev-1.13',object:'model',owned_by:'openrouter',type:'decisions',api_format:'systemone',supported_endpoints:['decisions']},
     ]},{headers:{'X-OmniRoute-Catalog-Status':'complete'}});
   }
   if(pathname==='/v1/search' && request.method==='POST' && toolScenario?.name==='web_search'){
@@ -645,6 +646,7 @@ async function exerciseCli(){
   const judges=records(record(JSON.parse(await run(judgeArgs,false,optEnv))).models);
   assert.deepEqual(judges.map(({provider,id,kind,selector})=>({provider,id,kind,selector})),[
     {provider:'omniroute-decisions',id:'openai/gpt-6-luna',kind:'judge',selector:'omniroute-decisions/openai/gpt-6-luna'},
+    {provider:'omniroute-systemone',id:'openrouter/typesafe/jev-1.13',kind:'judge',selector:'omniroute-systemone/openrouter/typesafe/jev-1.13'},
     {provider:'omniroute-systemone',id:'typesafe/jev-latest',kind:'judge',selector:'omniroute-systemone/typesafe/jev-latest'},
   ]);
   assert.ok(calls.includes('/v1/systemone/models'));

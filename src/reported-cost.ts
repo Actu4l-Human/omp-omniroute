@@ -36,8 +36,8 @@ function chatPath(base:URL,path:string):boolean{
   return path===`${root}/chat/completions`||path===`${root}/responses`||path===`${root}/messages`;
 }
 
-// The host treats this specific request refusal as account policy, rotating
-// credentials. Keep the real status for inspection, not for auth recovery.
+// Request-scoped refusals must not trigger credential rotation (403) or a
+// transient server retry (NewAPI 500). Inspection has already seen the wire status.
 async function normalizeChatPolicyRefusal(response:Response,input:Parameters<FetchImpl>[0],init:RequestInit|undefined,baseUrl:string):Promise<Response>{
   const request=input instanceof Request?input:undefined;
   if((init?.method??request?.method??'GET').toUpperCase()!=='POST'||response.redirected)return response;
@@ -60,7 +60,9 @@ async function normalizeChatPolicyRefusal(response:Response,input:Parameters<Fet
     if(!body||body.truncated||deadline.aborted)return response;
     const payload=asRecord(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body.bytes)));
     const error=asRecord(payload?.error);
-    if(error?.type!=='invalid_request_error'||error.code!=='cyber_policy')return response;
+    if(response.status===403){
+      if(error?.type!=='invalid_request_error'||error.code!=='cyber_policy')return response;
+    }else if(error?.code!=='sensitive_words_detected'||(error.type!=='server_error'&&error.type!=='invalid_request_error'))return response;
   }catch{
     if(!caller?.aborted)return response;
     void response.body.cancel().catch(()=>{});
@@ -92,7 +94,7 @@ export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe
       const observation=observe?.response(response,input,init);
       if(observation)await observation;
     }
-    if(response.status===403 && chatBaseUrl)return normalizeChatPolicyRefusal(response,input,init,chatBaseUrl);
+    if(chatBaseUrl && (response.status===403 || response.status===500))return normalizeChatPolicyRefusal(response,input,init,chatBaseUrl);
     return response;
   };
   if(base.preconnect)guarded.preconnect=base.preconnect;

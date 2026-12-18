@@ -112,6 +112,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     ...(streamErrorCode?{streamErrorCode}:{}),
     ...(gatewayErrorCode?{gatewayErrorCode}:{}),
     ...(droppedFields?{droppedFields}:{}),
+    ...(record.effortRemap?{effortRemap:record.effortRemap}:{}),
     ...(record.gatewayTokenHeaders?{gatewayTokenHeaders:record.gatewayTokenHeaders}:{}),
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,
     discardedAttempts,retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
