@@ -301,6 +301,92 @@ test('forwarded anthropic rate-limit headers are captured redacted and others ig
   const r2=createRequestObserver('model','unknown',0).finish({},10);
   assert.equal(r2.rateLimits,undefined);
 });
+test('forwarded Codex quota distinguishes account limits and their own utilization windows',()=>{
+  const o=createRequestObserver('combo','unknown',0);
+  o.response({status:200,headers:{
+    'X-Codex-Active-Limit':'CODEX-OTHER','X-Codex-Other-Limit-Name':'GPT-5-Codex-Spark',
+    'X-Codex-Rate-Limit-Reached-Type':'workspace_member_usage_limit_reached',
+    'X-Codex-Primary-Used-Percent':'41','x-codex-secondary-used-percent':'12.5',
+    'x-codex-other-primary-used-percent':'100','x-codex-other-secondary-used-percent':'0',
+    'x-codex-plan-type':'private-plan','x-codex-credits-balance':'383926',
+    'x-codex-promo-message':'private-promo','x-codex-turn-state':'private-state',
+    'x-codex-account-id':'private-account','x-codex-custom-primary-used-percent':'56',
+  }});
+  const record=o.finish({stopReason:'stop'},10);
+  assert.deepEqual(record.codexQuota,{
+    scope:'upstream-account',activeLimit:'codex_other',reachedType:'workspace_member_usage_limit_reached',
+    codex:{primaryUsedPercent:41,secondaryUsedPercent:12.5},
+    other:{name:'GPT-5-Codex-Spark',primaryUsedPercent:100,secondaryUsedPercent:0},
+  });
+  assert.deepEqual(record.cost,{source:'unknown'});
+  assert.equal(record.rateLimits,undefined);
+  assert.doesNotMatch(JSON.stringify(record),/private-|383926|x-codex-/);
+});
+
+test('Codex quota rejects unrecognized labels, malformed percentages and credential echoes',()=>{
+  const o=createRequestObserver('combo','unknown',0,['codex_other','GPT-5-Codex-Spark','41','workspace_member_usage_limit_reached']);
+  o.response({status:200,headers:{
+    'x-codex-active-limit':'CODEX-OTHER','x-codex-other-limit-name':'GPT-5-Codex-Spark',
+    'x-codex-rate-limit-reached-type':'workspace_member_usage_limit_reached',
+    'x-codex-primary-used-percent':'41.00','x-codex-secondary-used-percent':'10.25',
+    'x-codex-other-primary-used-percent':'Infinity',
+  }});
+  assert.deepEqual(o.finish({stopReason:'stop'},10).codexQuota,{scope:'upstream-account',codex:{secondaryUsedPercent:10.25}});
+  o.response({status:200,headers:{
+    'x-codex-active-limit':'codex','X-Codex-Active-Limit':'codex',
+    'x-codex-other-limit-name':'GPT-5-Codex-SparK','x-codex-primary-used-percent':'23','X-Codex-Primary-Used-Percent':'90',
+  }});
+  assert.equal(o.finish({},10).codexQuota,undefined);
+  for(const value of ['','-1','101','100.001','1e1','0x12','01','41, 42','1.2.5','9\n','0.00000000000000042','9'.repeat(160)]){
+    o.response({status:200,headers:{
+      'x-codex-active-limit':'constructor','x-codex-other-limit-name':'GPT-5-Codex-Spark, private-name',
+      'x-codex-rate-limit-reached-type':'private-reason','x-codex-primary-used-percent':value,
+      'x-codex-secondary-used-percent':'NaN','x-codex-other-secondary-used-percent':'23% ',
+    }});
+    const record=o.finish({stopReason:'stop'},10);
+    assert.equal(record.codexQuota,undefined,value);
+    assert.doesNotMatch(JSON.stringify(record),/private-|x-codex-/);
+  }
+});
+
+test('Codex quota on an HTTP 429 is final-attempt evidence, not an SDK response hook or retry',()=>{
+  const o=createRequestObserver('combo','unknown',0);
+  const headers={'x-codex-active-limit':'codex','x-codex-primary-used-percent':'100',
+    'x-codex-rate-limit-reached-type':'rate_limit_reached','retry-after':'180'};
+  o.payload({});
+  o.failedResponse(429);
+  o.failedRouting(new Headers(headers));
+  const rejected=o.finish({stopReason:'error'},10);
+  assert.deepEqual(rejected.codexQuota,{scope:'upstream-account',activeLimit:'codex',
+    reachedType:'rate_limit_reached',codex:{primaryUsedPercent:100}});
+  assert.equal(rejected.status,429);
+  assert.equal(rejected.observedResponses,0);
+  assert.equal(rejected.failedAttempts,1);
+  assert.equal(rejected.retries,undefined);
+  o.discarded({},'provider-error');
+  assert.equal(o.finish({},11).codexQuota,undefined);
+  o.response({status:200,headers});
+  assert.equal(o.finish({},12).codexQuota?.activeLimit,'codex');
+  o.payload({});
+  assert.equal(o.finish({},13).codexQuota,undefined);
+  o.response({status:200,headers});
+  o.response({status:200,headers:{}});
+  assert.equal(o.finish({},14).codexQuota,undefined);
+  o.response({status:200,headers:{...headers,'x-omniroute-cache-hit':'true'}});
+  assert.equal(o.finish({},15).codexQuota,undefined);
+  o.failedResponse(503);
+  o.failedRouting(new Headers(headers));
+  assert.equal(o.finish({},16).codexQuota,undefined);
+  o.response({status:429,headers});
+  assert.deepEqual(o.finish({stopReason:'error'},17).codexQuota,rejected.codexQuota);
+  const disabled=createRequestObserver('combo','unknown',0,[],false);
+  disabled.response({status:200,headers});
+  assert.equal(disabled.finish({},10).codexQuota,undefined);
+  disabled.failedResponse(429);
+  disabled.failedRouting(new Headers(headers));
+  assert.equal(disabled.finish({},12).codexQuota,undefined);
+});
+
 test('estimated cost is labeled and inspection strings remove controls and secrets',()=>{
   const o=createRequestObserver('fixed','estimated',0);const r=o.finish({usage:{cost:{total:0.2}}},10);
   assert.equal(r.cost.source,'estimated');assert.equal(r.cost.usd,0.2);

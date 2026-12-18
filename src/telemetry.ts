@@ -39,6 +39,16 @@ const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','pe
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
 const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;
 export type StreamErrorCode=typeof STREAM_ERROR_CODES[number]|typeof CASE_INSENSITIVE_STREAM_ERROR_CODES[number];
+// Codex's default family and the additional family confirmed by the gateway's
+// forwarding contract. An active family does not relabel another family's counters.
+export const codexActiveLimitLabels={codex:'Codex',codex_other:'Additional Codex limit'} as const;
+export const codexReachedTypeLabels={rate_limit_reached:'Rate limit reached',
+  workspace_owner_credits_depleted:'Workspace owner credits depleted',workspace_member_credits_depleted:'Workspace member credits depleted',
+  workspace_owner_usage_limit_reached:'Workspace owner usage limit reached',workspace_member_usage_limit_reached:'Workspace member usage limit reached'} as const;
+const codexOtherLimitName='GPT-5-Codex-Spark';
+type CodexWindows={primaryUsedPercent?:number;secondaryUsedPercent?:number};
+type CodexQuota={scope:'upstream-account';activeLimit?:keyof typeof codexActiveLimitLabels;reachedType?:keyof typeof codexReachedTypeLabels;
+  codex?:CodexWindows;other?:CodexWindows & {name?:typeof codexOtherLimitName}};
 const RATE_LIMIT=/^anthropic-ratelimit-(?:requests|(?:input-|output-)?tokens)-(?:limit|remaining|reset)$/;
 const UNIFIED_LIMIT=/^anthropic-ratelimit-unified-(?:(?:(?:grace-)?(?:5h|7d)|overage|slow(?:-budget)?)-)?(?:status|reset|utilization|in-use|offer|retry-after|max-wait)$/;
 /** Protocol literals kept distinct: a Claude speed is never reported as an OpenAI tier. */
@@ -88,6 +98,8 @@ export interface RequestRecord extends GatewayHints {
   cacheStatus?:'hit'|'miss'|'bypass'|'ineligible'|'unknown';
   cacheSimilarity?:number; cacheSavedTokens?:number; cacheSyntheticLatency?:true;
   rateLimits?:Record<string,string>;
+  /** Forwarded quota for the serving upstream account, not for the caller's gateway key. */
+  codexQuota?:CodexQuota;
   /** Unpriced attempts lack reported USD; unpriced is explicit when mixed with reported amounts. */
   discardedAttempts?:{count:number;reasons:Record<string,number>;tokens:number;reportedUsd?:number;unpriced?:number};
   /** Tier sent on the wire: an OpenAI `service_tier` or Claude `speed` literal. Absent until a request payload was observed. */
@@ -139,6 +151,36 @@ function headerInteger(value:unknown,min=0,max=Number.MAX_SAFE_INTEGER):number|u
     const n=Number(value);
     if(n>=min&&n<=max)return n;
   }
+}
+
+function readCodexQuota(header:(name:string)=>unknown,secrets:string[]):CodexQuota|undefined {
+  const safe=(value:unknown):value is string=>typeof value==='string'&&value.length>0&&value.length<=64&&
+    !/[^ -~]/.test(value)&&!containsCredential(value,secrets);
+  const active=header('x-codex-active-limit');
+  const id=safe(active)?active.toLowerCase().replaceAll('-','_'):undefined;
+  const activeLimit=id!==undefined&&Object.hasOwn(codexActiveLimitLabels,id)&&!containsCredential(id,secrets)
+    ?id as keyof typeof codexActiveLimitLabels:undefined;
+  const reached=header('x-codex-rate-limit-reached-type');
+  const reachedType=safe(reached)&&Object.hasOwn(codexReachedTypeLabels,reached)?reached as keyof typeof codexReachedTypeLabels:undefined;
+  const rawName=header('x-codex-other-limit-name');
+  const name=safe(rawName)&&rawName.toLowerCase()===codexOtherLimitName.toLowerCase()&&!containsCredential(codexOtherLimitName,secrets)
+    ?codexOtherLimitName:undefined;
+  const percent=(value:unknown):number|undefined=>{
+    if(!safe(value)||!/^(?:100|[1-9]\d?|0)(?:\.\d{1,6})?$/.test(value))return;
+    const n=Number(value);
+    if(n<=100)return n;
+  };
+  function windows(prefix:'x-codex'|'x-codex-other'):CodexWindows|undefined {
+    const primaryUsedPercent=percent(header(`${prefix}-primary-used-percent`));
+    const secondaryUsedPercent=percent(header(`${prefix}-secondary-used-percent`));
+    if(primaryUsedPercent===undefined&&secondaryUsedPercent===undefined)return;
+    return {...(primaryUsedPercent!==undefined?{primaryUsedPercent}:{}),...(secondaryUsedPercent!==undefined?{secondaryUsedPercent}:{})};
+  }
+  const codex=windows('x-codex'),otherWindows=windows('x-codex-other');
+  const other=name?{...otherWindows,name}:otherWindows;
+  if(!activeLimit&&!reachedType&&!codex&&!other)return;
+  return {scope:'upstream-account',...(activeLimit?{activeLimit}:{}),...(reachedType?{reachedType}:{}),
+    ...(codex?{codex}:{}),...(other?{other}:{})};
 }
 
 // Header counters can be provisional or use a different input definition.
@@ -346,6 +388,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     if(redacted===value)return routeLabel(value);
     return redacted.length<=160 && routeLabel(redacted.replaceAll('[redacted]','masked'))?redacted:undefined;
   };
+  function accountQuota(h:(name:string)=>unknown):void {
+    const quota=readCodexQuota(h,secrets);
+    if(quota)info.codexQuota=quota;
+    else delete info.codexQuota;
+  }
   function accountRouting(h:(name:string)=>unknown):void {
     info.accountFallbacks=headerInteger(h('x-omniroute-account-fallbacks'),1,1_000_000);
     info.accountFallbackReasons=readAccountReasons(h('x-omniroute-account-fallback-reasons'));
@@ -358,7 +405,12 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   return {
     response(response:ProviderResponseMetadata) {
       resetAttempt();attempts++;
-      const h=Object.fromEntries(Object.entries(obj(response.headers)).map(([k,v])=>[k.toLowerCase(),v]));
+      const h:Record<string,unknown>=Object.create(null);
+      for(const [key,value] of Object.entries(obj(response.headers))){
+        const name=key.toLowerCase();
+        // Fetch joins repeats with commas, but response hooks can supply a plain record.
+        h[name]=inspect&&name.startsWith('x-codex-')&&Object.hasOwn(h,name)?undefined:value;
+      }
       const cache=h['x-omniroute-cache'],hit=h['x-omniroute-cache-hit'];
       // Keep the explicit HIT accounting contract independent of local eligibility.
       const confirmedHit=hit==='true'||hit!=='false'&&cache==='HIT';
@@ -396,7 +448,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       info.routingDecision=placeholder?decision?.replace(/(?:^|;\s*)latency_ms=0(?=;|$)/,'').replace(/^;\s*/,'')||undefined:decision;
       const fallback=h['x-omniroute-fallback-attempts'];
       if(typeof fallback==='string'&&fallback[0]!=='0')info.fallbackAttempts=headerInteger(fallback,1);
-      accountRouting(name=>h[name]);
+      const header=(name:string)=>h[name];
+      accountRouting(header);
+      // A semantic hit can replay metadata from a different upstream account.
+      if(!confirmedHit&&info.status!==undefined&&(info.status>=200&&info.status<300||info.status===429))accountQuota(header);
       const emergency=h['x-omniroute-emergency-fallback'];
       if(typeof emergency==='string'&&emergency.length<=330){
         const pair=emergency.match(/^from=([^;]+); to=([^;]+)$/);
@@ -446,6 +501,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     failedResponse(status:number) {
       if(!inspect||!httpStatus(status))return;
       info.status=status;
+      delete info.codexQuota;
       modelUnavailable=false;
       if(status>=300)failed=true;
     },
@@ -457,9 +513,12 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       if(inspect)failed=true;
     },
     failedRouting(headers:Headers) {
-      // OMP may reject an HTTP response before its onResponse hook. Keep only
-      // routing and dropped-field evidence without changing the hook count.
-      if(inspect)accountRouting(name=>headers.get(name));
+      // OMP may reject a response before its onResponse hook. Keep narrow
+      // routing and HTTP 429 quota evidence without changing the hook count.
+      if(!inspect)return;
+      const header=(name:string)=>headers.get(name);
+      accountRouting(header);
+      if(info.status===429)accountQuota(header);
     },
     latch(value:unknown):void {
       if(!inspect)return;

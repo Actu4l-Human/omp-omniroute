@@ -4,7 +4,7 @@ import {button,node,tabs,text} from './dashboard-ui.ts';
 import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import {summarizeRequests,type RequestInspection} from './history.ts';
 import {measurement,reportedTier,tierLabel,usd} from './request-tools.ts';
-import {routeLabel,type RequestRecord} from './telemetry.ts';
+import {codexActiveLimitLabels,codexReachedTypeLabels,routeLabel,type RequestRecord} from './telemetry.ts';
 
 const scopes=['recent','current','failed'] as const;
 type Scope=typeof scopes[number];
@@ -72,6 +72,18 @@ function requestDetails(row:RequestRecord):Details {
   return items;
 }
 
+function addCodexQuota(items:Details,quota:NonNullable<RequestRecord['codexQuota']>):void {
+  const {activeLimit,reachedType,codex,other}=quota;
+  items.push(['Codex quota','Upstream account · not the OmniRoute key']);
+  if(activeLimit)items.push(['Active limit',codexActiveLimitLabels[activeLimit]]);
+  if(other?.name)items.push(['Additional limit name',other.name]);
+  if(reachedType)items.push(['Limit reached',codexReachedTypeLabels[reachedType]]);
+  if(codex?.primaryUsedPercent!==undefined)items.push(['Codex primary window',`${measurement(codex.primaryUsedPercent)}% used`]);
+  if(codex?.secondaryUsedPercent!==undefined)items.push(['Codex secondary window',`${measurement(codex.secondaryUsedPercent)}% used`]);
+  if(other?.primaryUsedPercent!==undefined)items.push(['Additional primary window',`${measurement(other.primaryUsedPercent)}% used`]);
+  if(other?.secondaryUsedPercent!==undefined)items.push(['Additional secondary window',`${measurement(other.secondaryUsedPercent)}% used`]);
+}
+
 function routeDetails(row:RequestRecord):Details {
   const items:Details=[['Requested model',routeLabel(row.requestedModel)??'Unavailable'],['Outcome',outcome(row)],
     ['Gateway model',routeLabel(row.servedModel)??'Not reported'],['Upstream provider',routeLabel(row.upstreamProvider)??'Not reported']];
@@ -92,6 +104,7 @@ function routeDetails(row:RequestRecord):Details {
   if(row.contextWindow!==undefined)items.push(['Served context window',`${measurement(row.contextWindow)} tokens${row.contextWindowBelowRequested?' · smaller than requested model':''}`]);
   if(row.gatewayLatencyMs!==undefined&&!row.cacheSyntheticLatency)items.push(['Gateway latency',duration(row.gatewayLatencyMs)]);
   if(row.routingDecision?.startsWith('strategy='))items.push(['Gateway decision',row.routingDecision]);
+  if(row.codexQuota)addCodexQuota(items,row.codexQuota);
   if(row.droppedFields){
     const {names,omitted}=row.droppedFields;
     items.push(['Gateway dropped fields','Translated upstream names']);
