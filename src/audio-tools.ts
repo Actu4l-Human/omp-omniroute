@@ -57,9 +57,13 @@ async function outputFile(op:Operation,label:string,extension:string,filename?:s
   return name;
 }
 
-async function publish(op:Operation,name:string,data:string|Buffer,label:string):Promise<void>{
+async function publish(op:Operation,name:string,data:string|Buffer,label:string,kind:'translation'|'music'|'sound',
+  modelId:string,startedAt:number|undefined):Promise<void>{
   if(stopped(op))return;
   await op.save(name,data);
+  if(stopped(op))return;
+  if(startedAt!==undefined && await op.resultCard?.({kind,status:'completed',modelId,path:`./${name}`,
+    bytes:typeof data==='string'?Buffer.byteLength(data):data.byteLength,elapsedMs:Math.round(performance.now()-startedAt)}))return;
   if(!stopped(op))op.notify(`${label} saved to ${op.safe(name,220)}.`);
 }
 
@@ -97,13 +101,14 @@ async function sendTranslation(op:Operation,model:string,bytes:Buffer,ext:AudioF
   form.append('file',new Blob([source],{type:audioMime[ext]}),`audio.${ext}`);
   form.append('model',model);
   form.append('response_format','json');
+  const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
   const reply=await op.request('audio/translations',{method:'POST',body:form,response:'json',timeoutMs:generationTimeout});
   if(stopped(op))return;
   const text=asRecord(reply)?.text;
   if(typeof text!=='string' || !text.trim() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text)){
     warning(op,'No valid English translation text was returned. Nothing was saved; the request may have been charged.');return;
   }
-  await publish(op,target,text,'English translation');
+  await publish(op,target,text,'English translation','translation',model,startedAt);
 }
 
 async function voices(op:Operation,args:string):Promise<void>{
@@ -232,6 +237,7 @@ async function generateMusic(op:Operation,model:MusicModel,prompt:string,target:
   if(minimax)Object.assign(body,{is_instrumental:true,output_format:'hex',audio_setting:{format}});
   else if(model.startsWith('elevenlabs/'))body.output_format=mp3Output;
   else if(model.startsWith('syntx/') || model.startsWith('stx/'))body.response_format='b64_json';
+  const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
   const reply=asRecord(await op.request('music/generations',{method:'POST',body,response:'json',timeoutMs:generationTimeout,
     maxBytes:Math.ceil(maxInlineAudioBytes/3)*4+mib}));
   if(stopped(op))return;
@@ -240,7 +246,7 @@ async function generateMusic(op:Operation,model:MusicModel,prompt:string,target:
   if(!audio){
     warning(op,'No matching inline music audio was returned. Links are not downloaded; the request may have been charged.');return;
   }
-  await publish(op,target,audio,'Music');
+  await publish(op,target,audio,'Music','music',model,startedAt);
 }
 
 async function sound(op:Operation,args:string,description?:string,output?:string):Promise<void>{
@@ -250,17 +256,19 @@ async function sound(op:Operation,args:string,description?:string,output?:string
   if(!text)return;
   const target=await outputFile(op,'sound','mp3',output);
   if(!target || stopped(op))return;
+  const modelId=`elevenlabs/${model}`;
   if(!await op.confirm('Generate one sound effect?',
-    `Model: elevenlabs/${model}. Send one sound prompt (${text.length} characters) to omniroute and ElevenLabs. `+
+    `Model: ${modelId}. Send one sound prompt (${text.length} characters) to omniroute and ElevenLabs. `+
     `Save MP3 audio to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
   await perform(op,'Sound generation',async()=>{
+    const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
     const audio=await op.request('sound-generation',{method:'POST',body:{text,model_id:model},query:{output_format:mp3Output},
       response:'bytes',timeoutMs:generationTimeout,maxBytes:8*mib});
     if(stopped(op))return;
     if(!Buffer.isBuffer(audio) || !hasAudioFormat(audio,'mp3')){
       warning(op,'No valid MP3 audio was returned. Nothing was saved; the request may have been charged.');return;
     }
-    await publish(op,target,audio,'Sound effect');
+    await publish(op,target,audio,'Sound effect','sound',modelId,startedAt);
   });
 }
 

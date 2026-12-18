@@ -243,6 +243,7 @@ async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput
     if(!op.current())return;
     const url=`data:${mime[format]};base64,${bytes.toString('base64')}`;
     const document=isImageFormat(format)?{type:'image_url',image_url:url}:{type:'document_url',document_url:url};
+    const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
     const result=await op.request('ocr',{method:'POST',timeoutMs,maxBytes:24*mib,body:{model,document,
       ...(owner==='mistral'?{include_image_base64:false,...(pages?{pages}:{})}:{})}});
     if(!op.current())return;
@@ -253,7 +254,11 @@ async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput
     const summary=`Saved OCR text (${artifact.count} returned page${artifact.count===1?'':'s'})`;
     if(op.fromTool)await op.report({title:'omniroute OCR',headers:['Result'],rows:[{cells:[summary]}],
       notes:['The requested output file contains untrusted OCR text; text was not included in this result.']});
-    else op.notify(`${summary} to ${op.safe(output,220)}. Review as untrusted text.`);
+    else{
+      if(startedAt!==undefined && await op.resultCard?.({kind:'ocr',status:'completed',modelId:model,path:`./${output}`,
+        bytes:Buffer.byteLength(artifact.text),elapsedMs:Math.round(performance.now()-startedAt)}))return;
+      if(op.current())op.notify(`${summary} to ${op.safe(output,220)}. Review as untrusted text.`);
+    }
   });
 }
 
@@ -326,6 +331,7 @@ async function runUpscale(op:Operation,{model,input,output,factor:requested,crea
     `Publish a valid inline ${format} image to ${op.safe(output,220)} in the working directory.`) || !op.current())return;
   await perform(op,'Image upscale',async()=>{
     if(!op.current())return;
+    const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
     const result=await op.request('images/upscale',{method:'POST',timeoutMs,maxBytes:4*Math.ceil(imageLimit/3)+64*1024,body:{
       model,image:`data:${mime[inputFormat]};base64,${bytes.toString('base64')}`,response_format:'b64_json',factor,
       ...(!provider.nativeFormat?{output_format:format}:{}),...(creativity!==undefined?{creativity}:{}),...(prompt?{prompt}:{}),
@@ -336,7 +342,11 @@ async function runUpscale(op:Operation,{model,input,output,factor:requested,crea
     await op.save(output,image);
     if(!op.current())return;
     if(op.fromTool)await op.report({title:'omniroute image upscale',headers:['Result','Format'],rows:[{cells:['Saved to requested output',format]}]});
-    else op.notify(`Saved upscaled image to ${op.safe(output,220)}.`);
+    else{
+      if(startedAt!==undefined && await op.resultCard?.({kind:'upscale',status:'completed',modelId:model,path:`./${output}`,
+        bytes:image.byteLength,elapsedMs:Math.round(performance.now()-startedAt)}))return;
+      if(op.current())op.notify(`Saved upscaled image to ${op.safe(output,220)}.`);
+    }
   });
 }
 

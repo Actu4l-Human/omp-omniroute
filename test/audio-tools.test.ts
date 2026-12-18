@@ -5,6 +5,7 @@ import {credentialDigest} from '../src/redaction.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {applyVoiceDefaults} from '../src/voices.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
+import type {ResultCardDetails} from '../src/result-cards.ts';
 
 // A 44100 Hz MPEG-1 Layer III frame, 128 kb/s, without padding.
 const mp3=Buffer.alloc(417);
@@ -42,6 +43,23 @@ function fixture(response:unknown,options:{inputs?:string[];file?:Buffer;approve
   return {op,calls,saves,reports,notices,confirmations,events};
 }
 
+function captureCards(f:{op:Operation;saves:readonly {name:string}[]},delivered=true){
+  const cards:ResultCardDetails[]=[];
+  f.op.resultCard=async details=>{
+    assert.ok(f.saves.some(({name})=>`./${name}`===details.path),'the artifact must be saved before card delivery');
+    cards.push(details);
+    return delivered;
+  };
+  return cards;
+}
+
+function assertSavedCard(cards:ResultCardDetails[],expected:ResultCardDetails){
+  assert.equal(cards.length,1);
+  const {elapsedMs,...card}=cards[0];
+  assert.ok(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0);
+  assert.deepEqual(card,expected);
+}
+
 function run(name:string,op:Operation,args=''){
   const command=audioCommands.find(command=>command.name===`media ${name}`);
   assert.ok(command);
@@ -58,13 +76,16 @@ test('native sound, translation and music require specific consent, share valida
     for(const approved of [true,false]){
       const h=fixture(reply,{approved});
       let deferred:(()=>Promise<void>)|undefined;
-      Object.assign(h.op,{config:{media:true},fromTool:true,perform:async(_name:string,work:()=>Promise<void>)=>{deferred=work;}});
+      Object.assign(h.op,{config:{media:true},fromTool:true,resultCard:async()=>assert.fail('audio tools must not send transcript cards'),
+        perform:async(_name:string,work:()=>Promise<void>)=>{deferred=work;}});
       await action.run(h.op,{model,...params});
       assert.equal(h.calls.length,0);assert.equal(h.confirmations.length,1);
       assert.equal(!!deferred,approved);
       if(approved){
         await deferred!();assert.deepEqual(h.calls.map(row=>row.path),[path]);
-        assert.equal(h.saves[0].name,params.output);assert.doesNotMatch(h.notices.join(' '),/private/);
+        assert.equal(h.saves[0].name,params.output);
+        assert.equal(h.notices.length,1);
+        assert.doesNotMatch(h.notices.join(' '),/private/);
       }
     }
   }
@@ -145,8 +166,9 @@ test('dismissing voice actions or losing interactive authority before choosing a
 });
 
 test('translation uploads only a validated multipart audio file and privately saves English text',async()=>{
-  const f=fixture({text:'Good morning.\nSecond line.',language:'es',extra:'unrelated gateway data'},
+  const f=fixture({text:'Good morning.\nCafé on the corner.',language:'es',extra:'unrelated gateway data'},
     {inputs:['recordings/My audio.wav','english.txt']});
+  const cards=captureCards(f);
   await run('translate',f.op,'groq/whisper-large-v3');
   assert.deepEqual(f.events,['read:recordings/My audio.wav','check:english.txt','confirm','request','save']);
   assert.equal(f.calls[0]?.path,'audio/translations');
@@ -166,8 +188,11 @@ test('translation uploads only a validated multipart audio file and privately sa
   assert.match(f.confirmations[0],/groq\/whisper-large-v3/);
   assert.match(f.confirmations[0],/\b46 bytes\b/);
   assert.match(f.confirmations[0],/charg/i);
-  assert.deepEqual(f.saves,[{name:'english.txt',data:'Good morning.\nSecond line.'}]);
-  assert.doesNotMatch(JSON.stringify([f.notices,f.reports,f.confirmations]),/Good morning|unrelated gateway data|recordings/);
+  assert.deepEqual(f.saves,[{name:'english.txt',data:'Good morning.\nCafé on the corner.'}]);
+  assertSavedCard(cards,{kind:'translation',status:'completed',modelId:'groq/whisper-large-v3',path:'./english.txt',
+    bytes:Buffer.byteLength('Good morning.\nCafé on the corner.')});
+  assert.deepEqual(f.notices,[]);
+  assert.doesNotMatch(JSON.stringify([f.reports,f.confirmations]),/Good morning|unrelated gateway data|recordings/);
 });
 
 test('translation rejects an audio extension that does not match the bytes before requesting approval',async()=>{
@@ -269,14 +294,19 @@ test('interactive music discovers only active inline-capable models without a PO
 test('music saves Vertex WAV only when reported and actual formats match',async()=>{
   const params={inputs:['A gentle piano','piece.wav']};
   const f=fixture(inline(wav,'wav'),params);
+  const cards=captureCards(f);
   await run('music',f.op,'vertex/lyria-002');
   assert.deepEqual(f.calls[0].options?.body,{model:'vertex/lyria-002',prompt:'A gentle piano'});
   assert.deepEqual(f.saves,[{name:'piece.wav',data:wav}]);
+  assertSavedCard(cards,{kind:'music',status:'completed',modelId:'vertex/lyria-002',path:'./piece.wav',bytes:wav.length});
+  assert.deepEqual(f.notices,[]);
   for(const payload of [inline(mp3,'wav'),inline(wav,'mp3'),{created:123,data:[{format:'wav',url:'https://example.org/secret'}]},
     {created:123,data:[{format:'wav',b64_json:`${wav.toString('base64')}\n`}]}]){
     const invalid=fixture(payload,params);
+    const invalidCards=captureCards(invalid);
     await run('music',invalid.op,'vertex/lyria-002');
     assert.deepEqual(invalid.events,['check:piece.wav','confirm','request']);
+    assert.deepEqual(invalidCards,[]);
     assert.match(invalid.notices.join(' '),/inline|audio/i);
     assert.doesNotMatch(invalid.notices.join(' '),/example\.org|secret/);
   }
@@ -284,6 +314,7 @@ test('music saves Vertex WAV only when reported and actual formats match',async(
 
 test('sound submits native text and model_id with output_format in the query',async()=>{
   const f=fixture(mp3,{inputs:['A short foley effect','effect.mp3']});
+  const cards=captureCards(f,false);
   await run('sound',f.op);
   assert.equal(f.calls[0].path,'sound-generation');
   assert.equal(f.calls[0].options?.method,'POST');
@@ -291,6 +322,8 @@ test('sound submits native text and model_id with output_format in the query',as
   assert.deepEqual(f.calls[0].options?.query,{output_format:'mp3_44100_128'});
   assert.deepEqual(f.calls[0].options?.body,{text:'A short foley effect',model_id:'eleven_text_to_sound_v2'});
   assert.deepEqual(f.saves,[{name:'effect.mp3',data:mp3}]);
+  assertSavedCard(cards,{kind:'sound',status:'completed',modelId:'elevenlabs/eleven_text_to_sound_v2',path:'./effect.mp3',bytes:mp3.length});
+  assert.deepEqual(f.notices,['Sound effect saved to effect.mp3.']);
   assert.doesNotMatch(JSON.stringify([f.confirmations,f.reports,f.notices]),/A short foley effect/);
 });
 
@@ -300,11 +333,22 @@ test('sound does not pay for occupied outputs or declined approval and never pub
   await assert.rejects(run('sound',occupied.op),/occupied/);
   assert.deepEqual(occupied.events,['check:effect.mp3']);
   const declined=fixture(mp3,{inputs,approved:false});
+  const declinedCards=captureCards(declined);
   await run('sound',declined.op);
   assert.deepEqual(declined.events,['check:effect.mp3','confirm']);
+  assert.deepEqual(declinedCards,[]);
   const stale=fixture(mp3,{inputs,changed:true});
+  const staleCards=captureCards(stale);
   await run('sound',stale.op);
   assert.deepEqual(stale.events,['check:effect.mp3','confirm','request']);
+  assert.deepEqual(staleCards,[]);
+  const raced=fixture(mp3,{inputs});
+  raced.op.save=async()=>{throw new Error('The output already exists.');};
+  const racedCards=captureCards(raced);
+  await assert.rejects(run('sound',raced.op),/output already exists/);
+  assert.deepEqual(raced.events,['check:effect.mp3','confirm','request']);
+  assert.deepEqual(racedCards,[]);
+  assert.deepEqual(raced.notices,[]);
   for(const payload of [Buffer.from('{"url":"https://example.org/private-reply"}'),Buffer.from('49443304000000000000','hex')]){
     const notAudio=fixture(payload,{inputs});
     await run('sound',notAudio.op);
