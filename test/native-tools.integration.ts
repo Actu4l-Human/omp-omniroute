@@ -5,12 +5,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AssistantMessageEventStream,AuthStorage,type AssistantMessage} from '@oh-my-pi/pi-ai';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
+import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {createAgentSession,convertToLlm,ModelRegistry,SessionManager,Settings,zod,
   type AgentSession,type ExtensionAPI,type ExtensionContext,type ProviderConfig,type ToolDefinition} from '@oh-my-pi/pi-coding-agent';
 import {createTestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {installOmniRoute} from '../src/extension.ts';
 import {registerResultCards,type ResultCardDetails} from '../src/result-cards.ts';
+import {removeFixtureProfile} from './profile-cleanup.ts';
 import {mp4} from './video-fixtures.ts';
 
 const key='fixture-dispatch-authority',session='private-fixture-session',text='Private example for categorization';
@@ -402,7 +404,11 @@ async function withCardSession(run:(sdk:AgentSession,manager:SessionManager,cwd:
     await run(sdk,manager,cwd);
   }finally{
     try{if(sdk)await sdk.dispose();else await manager?.close();}
-    finally{auth?.close();restore();await rm(cwd,{recursive:true,force:true});}
+    finally{
+      // session.dispose() leaves the shared models.db open, blocking removal on Windows.
+      try{await auth?.close();}
+      finally{closeModelCache();restore();await removeFixtureProfile(cwd);}
+    }
   }
 }
 

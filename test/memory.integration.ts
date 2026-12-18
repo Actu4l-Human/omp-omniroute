@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import type {Server} from 'bun';
 import {test} from 'bun:test';
 import {Database} from 'bun:sqlite';
-import {mkdir,mkdtemp,readdir,readFile,readlink,realpath,rm,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {dirname,join,sep} from 'node:path';
+import {dirname,join} from 'node:path';
 import {AuthStorage} from '@oh-my-pi/pi-ai';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
@@ -20,17 +20,7 @@ import {Mnemopi} from '@oh-my-pi/pi-mnemopi';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {memoryCommand,memoryKeyReference} from '../src/memory.ts';
 import type {Operation} from '../src/operations.ts';
-
-// Linux permits unlinking open SQLite files, so a successful rm alone would not
-// catch the leaked handles that prevent the Windows fixture from being removed.
-async function assertFixtureHandlesReleased(dir:string){
- const proc='/proc/self/fd';
- const fds=await readdir(proc).catch(error=>{if(error.code!=='ENOENT')throw error;return [];});
- const prefix=(await realpath(dir))+sep;
- const paths=await Promise.all(fds.map(fd=>readlink(join(proc,fd)).catch(error=>{if(error.code!=='ENOENT')throw error;return '';})));
- const openPaths=[...new Set(paths.filter(path=>path.startsWith(prefix)).map(path=>path.slice(prefix.length)))].sort();
- assert.deepEqual(openPaths,[],'Fixture must release open files before removing its profile');
-}
+import {removeFixtureProfile} from './profile-cleanup.ts';
 
 test('reviewed overlay wins native parser precedence, binds a dedicated key to the reviewed loopback endpoint, and reindexes via Mnemopi on open',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'omp-memory-fixture-'));
@@ -133,8 +123,7 @@ test('reviewed overlay wins native parser precedence, binds a dedicated key to t
   finally{
    if(previous===undefined)delete process.env[memoryKeyReference];else process.env[memoryKeyReference]=previous;
    restore();
-   try{if(process.platform==='linux')await assertFixtureHandlesReleased(dir);}
-   finally{await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+   await removeFixtureProfile(dir);
   }
  }
 },8000);

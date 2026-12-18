@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1971) are **19.7.1**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
+The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1980) are **19.8.0**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
 
 ## OmniRoute 3.8.56 tip review (db8bfd5)
 
@@ -38,6 +38,10 @@ The gateway [documents response-cost, token and cache-hit headers](https://githu
 The [19.7.1 model registry](https://github.com/can1357/oh-my-pi/blob/e79d8af59aee0a1b441c2d7f725d0681f1780918/packages/coding-agent/src/config/model-registry.ts#L5703-L5725) does not forward `recordAffinity` to the credential resolver. The extension uses OMP’s [non-pinning API-key lookup](https://github.com/can1357/oh-my-pi/blob/e79d8af59aee0a1b441c2d7f725d0681f1780918/packages/ai/src/auth/cascade.ts#L465-L483) for stored login rows when asking for a provider key outside chat. An active key’s source kind alone cannot distinguish a configured override from an extension fallback.
 
 OMP supports [amount-only usage rows](https://github.com/can1357/oh-my-pi/blob/e79d8af59aee0a1b441c2d7f725d0681f1780918/packages/coding-agent/src/slash-commands/helpers/usage-amounts.ts#L4-L28). These show spend rather than headroom. Omitting the window keeps them out of [cross-window quota binding](https://github.com/can1357/oh-my-pi/blob/e79d8af59aee0a1b441c2d7f725d0681f1780918/packages/coding-agent/src/session/usage-display.ts#L176-L200); omitting a fraction keeps them out of the [status-line quota](https://github.com/can1357/oh-my-pi/blob/e79d8af59aee0a1b441c2d7f725d0681f1780918/packages/coding-agent/src/modes/interactive/status-quota.ts#L118-L126).
+
+## OMP 19.8.0
+
+The [19.8.0 release](https://github.com/can1357/oh-my-pi/tree/2fdb99749e7c4d1a913f8b60a883197af464c559) updates both development SDKs. [pi-ai](https://registry.npmjs.org/@oh-my-pi/pi-ai/19.8.0) and [pi-coding-agent](https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/19.8.0) still require Bun 1.4.4 or newer. The minimum supported host remains 19.5.1.
 
 ## OMP 19.7.1
 
