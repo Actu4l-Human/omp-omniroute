@@ -239,6 +239,7 @@ async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput
     `Send the complete file ${op.safe(input,512)} (${bytes.length} bytes, ${mime[format]}) via the gateway (${gatewayHost(op)}) to ${op.safe(model)}. `+
     `One OCR request (${scope}); provider charges may apply, including per-page charges. The cost is not quoted. `+
     `Publish only returned page text to ${op.safe(output,220)} in the working directory.${pages?` Zero-based page indexes: ${pages.join(', ')}.`:''}`) || !op.current())return;
+  let deliver:(()=>Promise<void>)|undefined;
   await perform(op,'Document OCR',async()=>{
     if(!op.current())return;
     const url=`data:${mime[format]};base64,${bytes.toString('base64')}`;
@@ -255,11 +256,19 @@ async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput
     if(op.fromTool)await op.report({title:'omniroute OCR',headers:['Result'],rows:[{cells:[summary]}],
       notes:['The requested output file contains untrusted OCR text; text was not included in this result.']});
     else{
-      if(startedAt!==undefined && await op.resultCard?.({kind:'ocr',status:'completed',modelId:model,path:`./${output}`,
-        bytes:Buffer.byteLength(artifact.text),elapsedMs:Math.round(performance.now()-startedAt)}))return;
-      if(op.current())op.notify(`${summary} to ${op.safe(output,220)}. Review as untrusted text.`);
+      const elapsedMs=startedAt===undefined?undefined:Math.round(performance.now()-startedAt);
+      const bytes=elapsedMs===undefined?undefined:Buffer.byteLength(artifact.text);
+      const complete=async()=>{
+        if(!op.current())return;
+        if(elapsedMs!==undefined && await op.resultCard?.({kind:'ocr',status:'completed',modelId:model,path:`./${output}`,bytes,elapsedMs}))return;
+        if(op.current())op.notify(`${summary} to ${op.safe(output,220)}. Review as untrusted text.`);
+      };
+      // A queued job must deliver before its worker settles; foreground delivery follows label cleanup.
+      if(op.background)await complete();
+      else deliver=complete;
     }
-  });
+  },{working:'Document OCR'});
+  await deliver?.();
 }
 
 async function upscale(op:Operation,raw:string):Promise<void> {
@@ -329,6 +338,7 @@ async function runUpscale(op:Operation,{model,input,output,factor:requested,crea
     `One upscale request; provider charges may apply. The cost is not quoted. `+
     (provider.nativeFormat?`The provider chooses the output format; nothing will be saved unless it matches ${format}. `:'')+
     `Publish a valid inline ${format} image to ${op.safe(output,220)} in the working directory.`) || !op.current())return;
+  let deliver:(()=>Promise<void>)|undefined;
   await perform(op,'Image upscale',async()=>{
     if(!op.current())return;
     const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
@@ -343,11 +353,17 @@ async function runUpscale(op:Operation,{model,input,output,factor:requested,crea
     if(!op.current())return;
     if(op.fromTool)await op.report({title:'omniroute image upscale',headers:['Result','Format'],rows:[{cells:['Saved to requested output',format]}]});
     else{
-      if(startedAt!==undefined && await op.resultCard?.({kind:'upscale',status:'completed',modelId:model,path:`./${output}`,
-        bytes:image.byteLength,elapsedMs:Math.round(performance.now()-startedAt)}))return;
-      if(op.current())op.notify(`Saved upscaled image to ${op.safe(output,220)}.`);
+      const elapsedMs=startedAt===undefined?undefined:Math.round(performance.now()-startedAt),bytes=image.byteLength;
+      const complete=async()=>{
+        if(!op.current())return;
+        if(elapsedMs!==undefined && await op.resultCard?.({kind:'upscale',status:'completed',modelId:model,path:`./${output}`,bytes,elapsedMs}))return;
+        if(op.current())op.notify(`Saved upscaled image to ${op.safe(output,220)}.`);
+      };
+      if(op.background)await complete();
+      else deliver=complete;
     }
-  });
+  },{working:'Image upscale'});
+  await deliver?.();
 }
 
 export const documentCommands:OperationCommand[]=[

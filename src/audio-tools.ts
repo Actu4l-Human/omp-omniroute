@@ -62,8 +62,15 @@ async function publish(op:Operation,name:string,data:string|Buffer,label:string,
   if(stopped(op))return;
   await op.save(name,data);
   if(stopped(op))return;
-  if(startedAt!==undefined && await op.resultCard?.({kind,status:'completed',modelId,path:`./${name}`,
-    bytes:typeof data==='string'?Buffer.byteLength(data):data.byteLength,elapsedMs:Math.round(performance.now()-startedAt)}))return;
+  const elapsedMs=startedAt===undefined?undefined:Math.round(performance.now()-startedAt);
+  const bytes=elapsedMs===undefined?undefined:typeof data==='string'?Buffer.byteLength(data):data.byteLength;
+  await deliverAudio(op,name,label,kind,modelId,bytes,elapsedMs);
+}
+
+async function deliverAudio(op:Operation,name:string,label:string,kind:'translation'|'music'|'sound',modelId:string,
+  bytes:number|undefined,elapsedMs:number|undefined):Promise<void>{
+  if(stopped(op))return;
+  if(elapsedMs!==undefined && await op.resultCard?.({kind,status:'completed',modelId,path:`./${name}`,bytes,elapsedMs}))return;
   if(!stopped(op))op.notify(`${label} saved to ${op.safe(name,220)}.`);
 }
 
@@ -228,7 +235,14 @@ async function music(op:Operation,args:string,description?:string,output?:string
   if(!await op.confirm('Generate one piece of music?',
     `Model: ${model}. Send one ${minimax?'instrumental music':'music'} prompt (${prompt.length} characters) to omniroute and the model provider. `+
     `Save the first ${format.toUpperCase()} result to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
-  await perform(op,'Music generation',()=>generateMusic(op,model,prompt,target));
+  let saved:{bytes:number;elapsedMs?:number}|undefined;
+  await perform(op,'Music generation',async()=>{
+    const result=await generateMusic(op,model,prompt,target);
+    if(!result)return;
+    if(op.background || op.fromTool)await deliverAudio(op,target,'Music','music',model,result.bytes,result.elapsedMs);
+    else saved=result;
+  },{working:'Music generation'});
+  if(saved)await deliverAudio(op,target,'Music','music',model,saved.bytes,saved.elapsedMs);
 }
 
 async function generateMusic(op:Operation,model:MusicModel,prompt:string,target:string){
@@ -246,7 +260,9 @@ async function generateMusic(op:Operation,model:MusicModel,prompt:string,target:
   if(!audio){
     warning(op,'No matching inline music audio was returned. Links are not downloaded; the request may have been charged.');return;
   }
-  await publish(op,target,audio,'Music','music',model,startedAt);
+  await op.save(target,audio);
+  if(stopped(op))return;
+  return {bytes:audio.byteLength,elapsedMs:startedAt===undefined?undefined:Math.round(performance.now()-startedAt)};
 }
 
 async function sound(op:Operation,args:string,description?:string,output?:string):Promise<void>{
