@@ -316,6 +316,10 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
     });
     // A two-call approval is only for uploading and then processing that exact file.
     let approval:{expires:number;step?:'files'|'batches';file?:string}|undefined;
+    function recordCharge(charge:number){
+      activity?.operationCost(inspection,key,charge);
+      if(!job)tool?.charge(charge);
+    }
     let sentTurn=false,receipt:ReceiptInput|undefined;
     function flushReceipt(){
       if(!receipt)return;
@@ -363,16 +367,22 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       if(followUp && charged)sentTurn=true;
       flushReceipt();
       const operation=charged && !monitor && host.receipts && config.inspectRequests && !config.noLog?receiptKinds.get(path):undefined;
-      let hints:GatewayHints|undefined;
-      const transport=operation?{...options,onHints:(value:GatewayHints)=>{hints=value;}}:options;
+      const music=charged && path==='music/generations';
+      let hints:GatewayHints|undefined,bill:number|null|undefined;
+      const transport=operation || music?{...options}:options;
+      if(operation)transport.onHints=value=>{hints=value;};
+      // Collect explicit music billing even when the receipt is not visible.
+      if(music)transport.onMediaBill=value=>{bill=value;};
       const result=await requestOperation(config,key,fetchImpl,path,transport,signal,leaseOwner);
       // A change to another provider must not lose this receipt or its charge.
       if(generation!==revision())await verify();
       guard();
-      if(charged && path!=='responses' && !path.endsWith('/steer'))op.recordCost?.(result);
+      const account=charged && path!=='responses' && !path.endsWith('/steer');
+      const reportedUsd=bill===null?undefined:bill??(account || operation?readReportedCost(result):undefined);
+      if(account && reportedUsd!==undefined)recordCharge(reportedUsd);
       if(operation){
         const model=options.body instanceof FormData?options.body.get('model'):asRecord(options.body)?.model;
-        receipt={operation,outcome:'received',reportedUsd:readReportedCost(result),hints,
+        receipt={operation,outcome:'received',reportedUsd,hints,
           route:typeof model==='string'?{requestedModel:model}:undefined};
       }
       if(permit?.step==='files'){
@@ -408,9 +418,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       recordCost(payload){
         if(!current())return;
         const charge=readReportedCost(payload);
-        if(charge===undefined)return;
-        activity?.operationCost(inspection,key,charge);
-        if(!job)tool?.charge(charge);
+        if(charge!==undefined)recordCharge(charge);
       },
       refresh:host.refresh?async()=>{await verify();return current() && await host.refresh!(ctx);}:undefined,
       async reconcileSession(){
