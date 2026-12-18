@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {test,type TestContext} from 'node:test';
+import {existsSync} from 'node:fs';
 import {mkdir,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -9,8 +10,9 @@ import {requestOperation,GatewayError,type OperationOptions} from '../src/gatewa
 import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
 import {createReceipts} from '../src/receipts.ts';
+import {documentActions,documentCommands} from '../src/documents.ts';
 import {readOperationFile,saveOperationFile} from '../src/operation-files.ts';
-import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
+import {perform,runOperation,withWorkingMessage,type Operation,type OperationReport} from '../src/operations.ts';
 import type {Registration} from '../src/registration.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid/team/v1'}),key='synthetic-operation-key';
@@ -31,6 +33,189 @@ function fixture(response?:(path:string)=>Response){
     calls.push(String(url));return response?.(new URL(String(url)).pathname)??Response.json({success:true});
   }},action);
   return {ctx,provider,credentials,notices,calls,run,retire:()=>{active=false;},rotate:()=>{credential='different-key';},branch:()=>{session='other-session';},decline:()=>{answer=false;}};
+}
+
+const ocrCommand=documentCommands.find(({name})=>name==='media ocr')!.run;
+const ocrTool=documentActions.find(({name})=>name==='omniroute_ocr')!.run;
+const ocrModel='mistral/mistral-ocr-2512';
+const ocrSource='UklGRjYAAABXRUJQVlA4ICoAAABwAQCdASoBAAEAAUAmJaACdAFAAAD+3FFB8XL/+oM//1Bn/+oM/TwAAAA=';
+const ocrReply=()=>Response.json({model:'mistral-ocr-2512',pages:[{index:0,markdown:'# Extracted'}]});
+const paintLabel=(label:string)=>[['working',label],['status','omniroute-foreground',label]];
+const clearLabel=[['working'],['status','omniroute-foreground',undefined]];
+
+function watchWorkingUi(ctx:ExtensionCommandContext,options:{omitted?:'working'|'status';broken?:'working'|'status';output?:string}={}){
+  const calls:unknown[][]=[],receivers:boolean[]=[],published:boolean[]=[];
+  const {omitted,broken,output}=options;
+  const record=(receiver:unknown,slot:'working'|'status',args:unknown[])=>{
+    calls.push([slot,...args]);receivers.push(receiver===ctx.ui);
+    if(output)published.push(existsSync(output));
+    if(slot===broken)throw new Error('UI setter unavailable');
+  };
+  Object.assign(ctx.ui,{
+    ...(omitted==='working'?{}:{setWorkingMessage(this:unknown,...args:[]|[string|undefined]){record(this,'working',args);}}),
+    ...(omitted==='status'?{}:{setStatus(this:unknown,...args:[string,string|undefined]){record(this,'status',args);}}),
+  });
+  return {calls,receivers,published};
+}
+
+for(const outcome of ['saved','chosen inputs','HTTP 503','aborted','session switched','branch switched','declined',
+  'missing working setter','missing footer setter','throwing working setter','throwing footer setter'] as const){
+  test(`foreground OCR scopes its working label to approved dispatch and save: ${outcome}`,{timeout:2000},async t=>{
+    const h=fixture(),cwd=await temp(t),controller=new AbortController(),output=join(cwd,'extract.md');
+    Object.assign(h.ctx,{cwd});
+    h.provider.state.config={...config,media:true};
+    await writeFile(join(cwd,'scan.webp'),Buffer.from(ocrSource,'base64'));
+    const omitted=outcome==='missing working setter'?'working':outcome==='missing footer setter'?'status':undefined;
+    const broken=outcome==='throwing working setter'?'working':outcome==='throwing footer setter'?'status':undefined;
+    const ui=watchWorkingUi(h.ctx,{omitted,broken,output});
+    const expectedSet=paintLabel('OmniRoute: Document OCR …').filter(([slot])=>slot!==omitted);
+    const expectedReset=clearLabel.filter(([slot])=>slot!==omitted);
+    const expected=[...expectedSet,...expectedReset];
+    const approvals:unknown[][][]=[],notices:{text:string;level:string;paints:unknown[][]}[]=[];
+    const selected:unknown[][][]=[],inputs=['scan.webp','extract.md'];
+    Object.assign(h.ctx.ui,{
+      select:async(_title:string,options:string[])=>{selected.push(ui.calls.slice());return options.find(id=>id===ocrModel);},
+      input:async()=>{selected.push(ui.calls.slice());return inputs.shift();},
+      confirm:async()=>{approvals.push(ui.calls.slice());return outcome!=='declined';},
+      notify:(text:string,level:string)=>{notices.push({text,level,paints:ui.calls.slice()});},
+    });
+    const started=Promise.withResolvers<void>(),release=Promise.withResolvers<Response|undefined>();
+    const requests:{url:string;method?:string;paints:unknown[][];signal?:AbortSignal|null}[]=[];
+    const running=runOperation({ctx:h.ctx,provider:h.provider,fetchImpl:async(url,init)=>{
+      requests.push({url:String(url),method:init?.method,paints:ui.calls.slice(),signal:init?.signal});
+      started.resolve();return await release.promise??ocrReply();
+    }},op=>ocrCommand(op,outcome==='chosen inputs'?'':`${ocrModel} scan.webp extract.md`),{signal:controller.signal});
+    try{
+      await Promise.race([started.promise,running]);
+      assert.deepEqual(selected,outcome==='chosen inputs'?[[],[],[]]:[]);
+      assert.deepEqual(approvals,[[]],JSON.stringify(notices));
+      if(outcome==='declined'){
+        assert.deepEqual(requests,[]);assert.deepEqual(ui.calls,[]);assert.deepEqual(notices,[]);
+        await assert.rejects(readFile(output),{code:'ENOENT'});
+        return;
+      }
+      assert.equal(requests.length,1,JSON.stringify(notices));
+      const [request]=requests;
+      assert.equal(request.url,'https://example.invalid/team/v1/ocr');assert.equal(request.method,'POST');
+      assert.deepEqual(request.paints,expectedSet);
+      assert.deepEqual(ui.calls,expectedSet);assert.deepEqual(notices,[]);
+      await assert.rejects(readFile(output),{code:'ENOENT'});
+      const stale=outcome==='aborted'||outcome==='session switched'||outcome==='branch switched';
+      if(outcome==='session switched')h.branch();
+      if(outcome==='branch switched')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+      if(outcome==='aborted')controller.abort();
+      else release.resolve(outcome==='HTTP 503'?Response.json({error:{message:'private upstream diagnostic'}},{status:503}):undefined);
+      await running;
+      release.resolve(undefined);
+      assert.equal(requests.length,1);assert.deepEqual(ui.calls,expected);
+      assert.deepEqual(ui.receivers,expected.map(()=>true));
+      const saved=!stale && outcome!=='HTTP 503';
+      assert.deepEqual(ui.published,[...expectedSet.map(()=>false),...expectedReset.map(()=>saved)]);
+      if(stale){
+        if(outcome==='aborted')assert.equal(request.signal?.aborted,true);
+        assert.deepEqual(notices,[]);
+        await assert.rejects(readFile(output),{code:'ENOENT'});
+      }else if(outcome==='HTTP 503'){
+        assert.deepEqual(notices,[{text:'OmniRoute request failed (HTTP 503)',level:'warning',paints:expected}]);
+        await assert.rejects(readFile(output),{code:'ENOENT'});
+      }else{
+        assert.deepEqual(notices,[{text:'Saved OCR text (1 returned page) to extract.md. Review as untrusted text.',level:'info',paints:expected}]);
+        assert.equal(await readFile(output,'utf8'),'# Extracted\n');
+      }
+    }finally{
+      controller.abort();release.resolve(undefined);await running;
+    }
+  });
+}
+
+for(const mode of ['background','tool','headless'] as const){
+  test(`OCR leaves the foreground label alone for ${mode} work`,async t=>{
+    const h=fixture(),cwd=await temp(t),ui=watchWorkingUi(h.ctx);
+    type Job=Parameters<NonNullable<ExtensionCommandContext['startAsyncJob']>>[1];
+    let job:Job|undefined;
+    const reports:OperationReport[]=[];
+    Object.assign(h.ctx,{cwd,agent:{kind:'main'},toolContext:{hasUI:true},startAsyncJob:(_label:string,work:Job)=>{job=work;return 'local-job';}});
+    Object.assign(h.provider.state,{lastSuccess:Date.now(),config:{...config,media:true,nativeTools:'approved',backgroundJobs:true}});
+    if(mode==='headless')Object.assign(h.ctx,{hasUI:false,mode:'print'});
+    await writeFile(join(cwd,'scan.webp'),Buffer.from(ocrSource,'base64'));
+    let requests=0;
+    const tool=mode==='tool'?{access:'paid' as const,proposal:'Read scan.webp and publish extract.md',notify:()=>{},
+      report:(report:OperationReport)=>reports.push(report),progress:()=>{},queued:()=>{},charge:()=>{}}:undefined;
+    await runOperation({ctx:h.ctx,provider:h.provider,fetchImpl:async()=>{requests++;return ocrReply();}},op=>tool
+      ?ocrTool(op,{model:ocrModel,input:'scan.webp',output:'extract.md'})
+      :ocrCommand(op,`${ocrModel} scan.webp extract.md`),{background:mode==='background',tool});
+    if(mode==='background'){
+      assert.equal(requests,0);assert.ok(job);
+      assert.match(await job({jobId:'local-job',signal:AbortSignal.timeout(2000),isShutdown:()=>false,
+        reportProgress:async()=>{}} as Parameters<Job>[0]),/Document OCR completed/);
+    }
+    assert.deepEqual(ui.calls,[]);
+    if(mode==='headless'){
+      assert.equal(requests,0);assert.match(h.notices.join('\n'),/main interactive OMP terminal/);
+      await assert.rejects(readFile(join(cwd,'extract.md')),{code:'ENOENT'});
+    }else{
+      assert.equal(requests,1);
+      assert.equal(await readFile(join(cwd,'extract.md'),'utf8'),'# Extracted\n');
+      if(mode==='tool')assert.match(reports[0]?.title??'',/OCR/);
+    }
+  });
+}
+
+for(const order of ['older first','newer first','session switched','branch switched','branch changes while held'] as const){
+  test(`overlapping working labels restore only a live owner: ${order}`,async()=>{
+    const h=fixture(),ui=watchWorkingUi(h.ctx);
+    const older=Promise.withResolvers<number>(),newer=Promise.withResolvers<number>();
+    const first=paintLabel('OmniRoute: Document OCR …'),second=paintLabel('OmniRoute: Remote compaction …');
+    Object.assign(h.ctx,{isIdle:()=>false});
+    Object.assign(h.ctx.sessionManager,{branchNavigationRevision:1});
+    const a=withWorkingMessage(h.ctx,'Document OCR',()=>older.promise);
+    if(order==='session switched')h.branch();
+    if(order==='branch switched')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+    const b=withWorkingMessage(h.ctx,'Remote compaction',()=>newer.promise);
+    if(order==='branch changes while held')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+    try{
+      assert.deepEqual(ui.calls,[...first,...second]);
+      if(order==='older first'){
+        older.resolve(1);assert.equal(await a,1);assert.deepEqual(ui.calls,[...first,...second]);
+        newer.resolve(2);assert.equal(await b,2);assert.deepEqual(ui.calls,[...first,...second,...clearLabel]);
+      }else{
+        newer.resolve(2);assert.equal(await b,2);
+        const restore=order==='newer first'?first:clearLabel;
+        assert.deepEqual(ui.calls,[...first,...second,...restore]);
+        older.resolve(1);assert.equal(await a,1);
+        assert.deepEqual(ui.calls,[...first,...second,...restore,...(order==='newer first'?clearLabel:[])]);
+      }
+    }finally{
+      older.resolve(1);newer.resolve(2);await Promise.all([a,b]);
+    }
+  });
+}
+
+test('working-label cleanup preserves the original error even when both UI slots throw',async()=>{
+  const h=fixture(),events:string[]=[];
+  Object.assign(h.ctx.ui,{
+    setWorkingMessage(...args:[]|[string]){events.push(args.length?'working set':'working reset');throw new Error('working slot closed');},
+    setStatus(_key:string,value?:string){events.push(value?'footer set':'footer reset');throw new Error('footer closed');},
+  });
+  const error=new Error('compaction rejected');
+  await assert.rejects(withWorkingMessage(h.ctx,'Remote compaction',()=>{events.push('dispatch');throw error;}),
+    actual=>actual===error);
+  assert.deepEqual(events,['working set','footer set','dispatch','working reset','footer reset']);
+});
+
+for(const unavailable of ['abort','stale branch','print mode','no UI','subagent'] as const){
+  test(`perform delegates without painting when the foreground label is unavailable: ${unavailable}`,async()=>{
+    const h=fixture(),ui=watchWorkingUi(h.ctx),controller=new AbortController();
+    Object.assign(h.ctx,unavailable==='print mode'?{mode:'print'}:unavailable==='no UI'?{hasUI:false}:
+      unavailable==='subagent'?{agent:{kind:'sub'}}:{});
+    let handled=false;
+    await runOperation({ctx:h.ctx,provider:h.provider,fetchImpl:async()=>assert.fail('unexpected request')},async op=>{
+      if(unavailable==='abort')controller.abort();
+      if(unavailable==='stale branch')Object.assign(h.ctx.sessionManager,{branchNavigationRevision:2});
+      await perform(op,'Document OCR',async()=>{handled=true;},{working:'Document OCR'});
+    },{signal:controller.signal});
+    assert.equal(handled,true);assert.deepEqual(ui.calls,[]);
+  });
 }
 
 test('cancelling an operation during a stalled key lookup releases it without an approval or dispatch',{timeout:1500},async()=>{
@@ -223,11 +408,11 @@ test('handing an approved operation to OMP preserves output ownership, limits pr
     await runOperation(host,async op=>{
       await op.checkOutput(path);
       assert.equal(await op.confirm('Continue?','Process a document'),true);
-      await op.perform!('Document OCR',async()=>{
+      await perform(op,'Document OCR',async()=>{
         await op.request('ocr',{method:'POST',body:{}});
         await op.save(path,'private OCR result');
         op.notify('Document saved.');
-      },()=>{skipped++;});
+      },{working:'Document OCR',onSkipped:()=>{skipped++;}});
     },{background:true});
     assert.equal(requests,0);
     if(transition!=='refuse'){
