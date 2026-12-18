@@ -12,11 +12,11 @@ export const cacheTiers=['short','long'] as const satisfies readonly (keyof Mode
 // Values are in seconds and OMP converts them to millisecond timer delays.
 export const maxCacheSeconds=2_147_483;
 
-// OmniRoute b9d35ae: these OpenAI API rows have targetFormat=openai-responses
-// in the provider registry. Its stock static catalog can omit protocol hints.
+// OmniRoute 0e65fbe: exact OpenAI registry IDs with targetFormat=openai-responses.
+// This is upstream route evidence for attested compaction, not a client API override.
 const openAIResponses=[
-  'gpt-5.4-pro','gpt-5.5-pro','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna',
-  'gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-sol','gpt-6.2-astra',
+  'gpt-5.4-pro','gpt-5.5-pro','gpt-5.6','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna',
+  'gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-sol','gpt-6.2-astra','gpt-6.3-astra',
 ];
 const openAICompaction=new Set([...openAIResponses,'gpt-5.5']);
 
@@ -41,10 +41,13 @@ const sonnet5=['claude-sonnet-5','claude-sonnet-5-5','claude-haiku-5-5','claude-
 for(const provider of ['anthropic','claude']){
   add(provider,'claude-v5',claude5,true);
   add(provider,'claude-v5-sonnet',sonnet5,true);
-  add(provider,'claude-v47',provider==='anthropic'?['claude-opus-4.7','claude-opus-4.8']:['claude-opus-4-7','claude-opus-4-8'],true);
-  add(provider,'claude-v3',provider==='anthropic'?['claude-opus-4.6','claude-opus-4.5','claude-sonnet-4.6','claude-sonnet-4.5','claude-haiku-4.5']:
-    ['claude-opus-4-6','claude-opus-4-5-20251101','claude-sonnet-4-6','claude-sonnet-4-5-20250929','claude-haiku-4-5-20251001'],true);
+  // Both registries now use these API spellings. Keep older catalog IDs below.
+  add(provider,'claude-v47',['claude-opus-4-7','claude-opus-4-8'],true);
+  add(provider,'claude-v3',['claude-opus-4-6','claude-sonnet-4-6','claude-haiku-4-5-20251001'],true);
 }
+add('anthropic','claude-v47',['claude-opus-4.7','claude-opus-4.8'],true);
+add('anthropic','claude-v3',['claude-opus-4.6','claude-opus-4.5','claude-sonnet-4.6','claude-sonnet-4.5','claude-haiku-4.5'],true);
+add('claude','claude-v3',['claude-opus-4-5-20251101','claude-sonnet-4-5-20250929'],true);
 add('openai','o200k',[...openAICompaction,'gpt-5.4','gpt-5.4-mini','gpt-5.4-nano']);
 add('codex','o200k',['gpt-5.5','gpt-5.6-sol','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna',
   'gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-sol','gpt-6.2-astra']);

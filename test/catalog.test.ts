@@ -15,6 +15,60 @@ const chat = (extra = {}) => ({ id: 'vendor/chat', context_length: 32000, max_ou
 
 const modelEvidence = {hostVersion:'19.7.1',trustedOverrides:true,fresh:true,multimodalHost:true};
 
+test('reviewed OpenAI GPT-6.3 Astra and GPT-5.6 alias keep exact tokenizer and Responses evidence',()=>{
+  const astra=chat({id:'openai/gpt-6.3-astra',owned_by:'openai',root:'gpt-6.3-astra',parent:null,
+    context_length:1050000,max_input_tokens:922000,max_output_tokens:128000,
+    capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','medium','high','xhigh','max']}});
+  const alias={...astra,id:'openai/gpt-5.6',root:'gpt-5.6'};
+  const proof={...modelEvidence,hostVersion:'19.8.1'};
+  const settings={...config(),remoteCompaction:true};
+  const route={api:'openai-responses',remote_compaction:'v2'} as const;
+  const {models,metadata}=mapCatalog({data:[astra,alias]},settings,{[alias.id]:route},true,proof);
+  assert.deepEqual(models.map(row=>[row.id,row.api,row.tokenizer]),[
+    ['openai/gpt-6.3-astra','openai-completions','o200k'],['openai/gpt-5.6','openai-responses','o200k'],
+  ]);
+  assert.equal(models[0].contextWindow,922000);
+  assert.equal(models[0].maxTokens,128000);
+  assert.deepEqual(models[0].thinking,{mode:'effort',efforts:['low','medium','high','xhigh','max']});
+  assert.equal(metadata.get(astra.id)?.remoteCompaction,undefined);
+  assert.equal(metadata.get(alias.id)?.remoteCompaction,'v2');
+  assert.equal(mapCatalog({data:[astra]},settings,{[astra.id]:route},true,proof).metadata.get(astra.id)?.remoteCompaction,'v2');
+  for(const row of [
+    {...astra,id:'openai/gpt-6.4-sol',root:'gpt-6.4-sol',api_format:'responses'},
+    {...astra,id:'openrouter/openai/gpt-6.3-astra',owned_by:'openrouter',root:'openai/gpt-6.3-astra'},
+    {...astra,root:'gpt-6.2-astra'},
+  ]){
+    const catalog=mapCatalog({data:[row]},settings,{[row.id]:route},true,proof);
+    assert.equal(catalog.models[0].tokenizer,undefined,row.id);
+    assert.equal(catalog.metadata.get(row.id)?.remoteCompaction,undefined,row.id);
+  }
+  const contradictory={...astra,supported_endpoints:['chat']};
+  assert.equal(mapCatalog({data:[contradictory]},settings,{[astra.id]:route},true,proof).metadata.get(astra.id)?.remoteCompaction,undefined);
+  const later={...astra,id:'openai/gpt-6.4-sol',root:'gpt-6.4-sol',api_format:'responses'};
+  assert.equal(mapCatalog({data:[later]},settings,{},true,proof).models[0].api,'openai-responses');
+});
+
+test('renamed Claude catalog rows retain native cache and tokenizer metadata',()=>{
+  const rows=[
+    chat({id:'anthropic/claude-opus-4-7',owned_by:'anthropic',root:'claude-opus-4-7',parent:null}),
+    chat({id:'anthropic/claude-opus-4-8',owned_by:'anthropic',root:'claude-opus-4-8',parent:null}),
+    chat({id:'anthropic/claude-opus-4-6',owned_by:'anthropic',root:'claude-opus-4-6',parent:null}),
+    chat({id:'anthropic/claude-sonnet-4-6',owned_by:'anthropic',root:'claude-sonnet-4-6',parent:null}),
+    chat({id:'anthropic/claude-haiku-4-5-20251001',owned_by:'anthropic',root:'claude-haiku-4-5-20251001',parent:null}),
+    chat({id:'claude/claude-opus-4-8',owned_by:'claude',root:'claude-opus-4-8',parent:'cc/claude-opus-4-8'}),
+    chat({id:'anthropic/claude-opus-4.7',owned_by:'anthropic',root:'claude-opus-4.7',parent:null}),
+    chat({id:'openrouter/anthropic/claude-opus-4-7',owned_by:'openrouter',root:'anthropic/claude-opus-4-7',parent:null}),
+  ];
+  const overrides=Object.fromEntries(rows.map(({id})=>[id,{prompt_cache:{short:300}}]));
+  const {models}=mapCatalog({data:rows},config(),overrides,true,{...modelEvidence,hostVersion:'19.8.1'});
+  assert.deepEqual(models.map(({api,tokenizer,promptCache})=>[api,tokenizer,promptCache?.short]),[
+    ['anthropic-messages','claude-v47',300],['anthropic-messages','claude-v47',300],
+    ['anthropic-messages','claude-v3',300],['anthropic-messages','claude-v3',300],
+    ['anthropic-messages','claude-v3',300],['anthropic-messages','claude-v47',300],
+    ['anthropic-messages','claude-v47',300],['openai-completions',undefined,undefined],
+  ]);
+});
+
 test('projects tokenizer only from exact reviewed chat identities or a trusted exact override',()=>{
   const data = [
     chat({id:'cx/gpt-6.1-sol',owned_by:'codex',tokenizer:'cl100k'}),
@@ -235,6 +289,19 @@ test('legacy specialty-only endpoints use native transports without guessing fro
   assert.deepEqual([...result.rejections],input.slice(8).map(({id})=>[id,['unsupported-type']]));
   const override=mapCatalog({data:input},config(),{'vendor/ambiguous':{api:'openrouter-rerank'}});
   assert.equal(override.metadata.get('vendor/ambiguous')?.kind,'rerank');
+});
+test('unified OpenRouter decisions rows stay out of regular models while native Decisions chat selectors remain chat',()=>{
+  const data=[
+    {id:'openrouter/typesafe/jev-1.13',object:'model',owned_by:'openrouter',root:'typesafe/jev-1.13',
+      parent:null,type:'decisions',input_modalities:['text'],output_modalities:['decisions']},
+    {id:'typesafe/jev-1.13',type:'decisions',api_format:'systemone',supported_endpoints:['decisions']},
+    {id:'openai/gpt-6-luna',object:'model',owned_by:'openai',root:'gpt-6-luna',parent:null},
+  ];
+  for(const judgments of [false,true]){
+    const catalog=mapCatalog({data},{...config(),judgments},{},true);
+    assert.deepEqual(catalog.models.map(({id,kind})=>[id,kind]),[['openai/gpt-6-luna','chat']]);
+    assert.deepEqual([...catalog.rejections],[['openrouter/typesafe/jev-1.13',['unsupported-type']],['typesafe/jev-1.13',['unsupported-type']]]);
+  }
 });
 test('structured-output declarations retain true, false and unreported separately from tool support',()=>{
   const data=[
