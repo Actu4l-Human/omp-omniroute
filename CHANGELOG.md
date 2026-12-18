@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.1.0...v4.2.0) (2026-12-18)
+
+
+### Features
+
+* add one-shot search and fetch controls and support OMP 19.8.1 ([#36](https://github.com/Actu4l-Human/omp-omniroute/issues/36)) ([04e1d05](https://github.com/Actu4l-Human/omp-omniroute/commit/04e1d05b0a0cb9dac2c481a018b5dccf59fb6e32))
+
 ## [4.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.0.0...v4.1.0) (2026-12-18)
 
 
