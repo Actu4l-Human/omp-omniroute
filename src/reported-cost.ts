@@ -138,6 +138,9 @@ function snapshotPricing(model:Model<Api>):string {
   // dispatched name, leaving explicit zero-rate cards unmarked even offline.
   return / \[price (unknown|variable)\](?: \[credit-metered\])?$/.exec(model.name)?.[1]??'estimated';
 }
+// Older hosts pre-resolve literal imports, even in branches they never run.
+// Only hosts that set markupDefused expose this helper.
+const markupModule='@oh-my-pi/pi-ai/utils/tool-markup-defuse';
 // The outer SDK assembles text from deltas, not the final message. After an
 // escape, wait for text_end so a split opener is restored exactly once. The
 // inner stream already holds the text; keep only its emitted prefix length.
@@ -145,7 +148,7 @@ function scopedQuotations(chat:Model){
   let sent=0,held=false;
   const restore=async(text:string)=>{
     if(!text.includes('\u200b'))return text;
-    const {restoreToolMarkup}=await import('@oh-my-pi/pi-ai/utils/tool-markup-defuse');
+    const {restoreToolMarkup}:{restoreToolMarkup:(value:string,model:Model)=>string}=await import(markupModule);
     // Inline edit detection still runs in the agent loop. Never re-arm its headers.
     const protectedEdit='@@\u200b';
     return text.split(protectedEdit).map(part=>restoreToolMarkup(part,chat)).join(protectedEdit);
