@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.3.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.3.0...v4.3.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* align both OMP SDKs on 19.8.2 ([#40](https://github.com/Actu4l-Human/omp-omniroute/issues/40)) ([2f142c0](https://github.com/Actu4l-Human/omp-omniroute/commit/2f142c047b6ce5896458ea10242786d6c741946f))
+
 ## [4.3.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.2.0...v4.3.0) (2026-12-18)
 
 
