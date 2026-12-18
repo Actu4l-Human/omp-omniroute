@@ -406,6 +406,7 @@ type BoundSession={
   readonly selected:Model|undefined;
   readonly nativeHook:ProviderConfig['stream'];
   readonly noticeType:string|undefined;
+  readonly footer:string|undefined;
   readonly uiWrites:number;
   readonly notifications:number;
   readonly intervalActive:boolean;
@@ -413,10 +414,14 @@ type BoundSession={
   runTimeouts:()=>Promise<void>;
   command:(name:string,args?:string)=>Promise<string>;
   beginTurn:()=>Promise<void>;
+  traceTurn:<T>(wireId:string,send:(target:Model,options:SimpleStreamOptions)=>Promise<T>)=>Promise<T>;
+  endTurn:(willContinue?:boolean)=>Promise<void>;
   completeTurn:(requestId:string,wireId:string)=>Promise<Headers>;
   fresh:()=>void;
   clear:()=>Promise<void>;
   branch:(nextId:string)=>Promise<void>;
+  tree:()=>Promise<void>;
+  switchTo:(nextId:string)=>Promise<void>;
   start:()=>Promise<void>;
   shutdown:()=>Promise<void>;
 };
@@ -463,7 +468,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       const selection=typeof restore==='object'?restore:undefined;
       const handlers=new Map<string,Function>();const commands=new Map<string,any>();
       const pending:{name:string;config:ProviderConfig}[]=[];
-      let notice='';let noticeType:string|undefined;let selected:Model|undefined;
+      let notice='';let noticeType:string|undefined;let selected:Model|undefined;let footer:string|undefined;
       let uiWrites=0,notifications=0,nextTimerId=0;
       const intervals=new Map<number,()=>Promise<unknown>>();
       const timeouts=new Map<number,()=>Promise<unknown>>();
@@ -472,7 +477,8 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         :{kind,id:'Main',name:'main',depth:0};
       const ctx={modelRegistry:registry,models:{current:selection?.current??(()=>selected)},isIdle:options.isIdle??(()=>true),hasUI:options.ui??false,
         agent,sessionManager:selection?.sessionManager??{getSessionId:()=>sessionId},mode:options.confirm?'tui':'print',
-        ui:{confirm:options.confirm,notify:(message:string,type?:string)=>{uiWrites++;notifications++;notice=message;noticeType=type;},setStatus:()=>{uiWrites++;}},
+        ui:{confirm:options.confirm,notify:(message:string,type?:string)=>{uiWrites++;notifications++;notice=message;noticeType=type;},
+          setStatus:(key:string,text:string|undefined)=>{uiWrites++;if(key==='omniroute')footer=text;}},
         setTimeout:(callback:()=>Promise<unknown>)=>{
           timeouts.set(++nextTimerId,callback);return nextTimerId;
         },
@@ -510,7 +516,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
       };
       const binding:BoundSession={
         sourceId,get nativeHook(){return nativeHook;},get selected(){return ctx.models.current();},
-        get noticeType(){return noticeType;},get uiWrites(){return uiWrites;},get notifications(){return notifications;},
+        get noticeType(){return noticeType;},get footer(){return footer;},get uiWrites(){return uiWrites;},get notifications(){return notifications;},
         get intervalActive(){return intervals.size>0;},
         periodic:async()=>{await Promise.all([...intervals.values()].map(callback=>callback()));},
         runTimeouts:async()=>{
@@ -521,16 +527,20 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
           await handlers.get('before_agent_start')?.({type:'before_agent_start',reason:'prompt',prompt:'Hello',systemPrompt:[]},ctx);
           await handlers.get('agent_start')?.({type:'agent_start'},ctx);
         },
-        completeTurn:async(requestId,wireId)=>{
+        traceTurn:async(wireId,send)=>{
           const target=registry.find('omniroute',chatRow.id);
           expect(target?.api).toBe('openai-completions');
           const options={sessionId:wireId,providerSessionState};
           const trace=RequestTrace.forModel(target!);
-          let headers:Headers;
-          try {
-            headers=(await nativeExchange(target!,requestId,{...options,...trace.instrument(options)})).headers;
-          } finally {trace.end();}
-          await handlers.get('agent_end')?.({type:'agent_end',messages:[]},ctx);
+          try{return await send(target!,{...options,...trace.instrument(options)});}
+          finally{trace.end();}
+        },
+        endTurn:async(willContinue)=>{
+          await handlers.get('agent_end')?.({type:'agent_end',messages:[],willContinue},ctx);
+        },
+        completeTurn:async(requestId,wireId)=>{
+          const {headers}=await binding.traceTurn(wireId,(target,options)=>nativeExchange(target,requestId,options));
+          await binding.endTurn();
           return headers;
         },
         fresh:closeProviderSessions,
@@ -541,6 +551,11 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
         branch:async(nextId)=>{
           sessionId=nextId;
           await handlers.get('session_branch')?.({type:'session_branch',reason:'branch',previousSessionFile:undefined},ctx);
+        },
+        tree:async()=>{await handlers.get('session_tree')!({type:'session_tree'},ctx);},
+        switchTo:async(nextId)=>{
+          closeProviderSessions();sessionId=nextId;
+          await handlers.get('session_switch')!({type:'session_switch',reason:'resume'},ctx);
         },
         start:async()=>{
           active.add(binding);
@@ -808,6 +823,277 @@ test('late Chat SSE error keeps HTTP 200 and only the allowlisted error code in 
     expect(JSON.parse(failed).requests).toEqual([expect.objectContaining(expected)]);
     expect(latest+failed).not.toMatch(/PRIVATE|retry_after|invalid_request_error/);
     expect(record).not.toHaveProperty('retries');
+  });
+},10000);
+
+const unavailableMessage='Model unavailable on this gateway route (model_not_supported)';
+const privateRejection='PRIVATE upstream route diagnostic';
+const rejectionEnvelope={error:{code:'model_not_supported',type:'invalid_request_error',message:privateRejection}};
+
+async function rejectNativeModel(target:Model,options:SimpleStreamOptions,respond:()=>Response|Promise<Response>){
+  const requests:{method:string|undefined;path:string}[]=[];
+  const statuses:number[]=[];
+  const events=streamSimple(target,context,{
+    apiKey:'fixture-key',signal:AbortSignal.timeout(2500),...options,
+    onResponse:async(response,...args)=>{statuses.push(response.status);await options.onResponse?.(response,...args);},
+    fetch:async(input,init)=>{
+      const url=input instanceof Request?input.url:String(input);
+      requests.push({method:init?.method??(input instanceof Request?input.method:undefined),path:new URL(url).pathname});
+      return respond();
+    },
+  });
+  const errors=[];
+  for await(const event of events)if(event.type==='error')errors.push(event.error);
+  expect(requests).toEqual([{method:'POST',path:'/v1/chat/completions'}]);
+  expect(errors).toHaveLength(1);
+  return {result:await events.result(),event:errors[0]!,statuses};
+}
+
+test('model_not_supported: a proven HTTP 400 is explained without exposing the upstream error',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='http-model-rejection';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    expect(target.api).toBe('openai-completions');
+    const {result,event,statuses}=await rejectNativeModel(target,{sessionId},()=>Response.json(rejectionEnvelope,{status:400}));
+    for(const terminal of [event,result]){
+      expect(terminal).toMatchObject({stopReason:'error',errorStatus:400,errorMessage:unavailableMessage,errorClassificationMessage:unavailableMessage});
+      expect(JSON.stringify(terminal)).not.toContain(privateRejection);
+    }
+    expect(statuses).toEqual([]);
+    const latest=await session.command('requests latest');
+    const history=await session.command('requests','failed');
+    const receipts=await session.command('requests receipts');
+    const expected={outcome:'error',status:400,observedResponses:0,failedAttempts:1,gatewayErrorCode:'model_not_supported'};
+    expect(JSON.parse(latest)).toMatchObject(expected);
+    expect(JSON.parse(latest)).not.toHaveProperty('inStreamFailure');
+    expect(JSON.parse(history).requests).toEqual([expect.objectContaining(expected)]);
+    expect(JSON.parse(receipts).rows).toContainEqual(expect.objectContaining({cells:['Chat','Failed','Unknown']}));
+    expect(latest+history+receipts).not.toMatch(/PRIVATE|invalid_request_error/);
+  });
+},10000);
+
+test('model_not_supported: generic HTTP errors do not become a learned model rejection without bounded proof',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='unproven-http-model-rejection';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    const largeBody=JSON.stringify({...rejectionEnvelope,padding:' '.repeat(8192)});
+    const cases:[label:string,status:number,reply:()=>Response][]=[
+      ['false envelope',400,()=>Response.json({error:false,message:privateRejection},{status:400})],
+      ['flat code',400,()=>Response.json({code:'model_not_supported',message:privateRejection},{status:400})],
+      ['unknown code',400,()=>Response.json({error:{code:'fixture_unknown',message:privateRejection}},{status:400})],
+      ['invalid JSON',400,()=>new Response('{"error":{"code":"model_not_supported"',{status:400,headers:{'content-type':'application/json'}})],
+      ['non-JSON media type',400,()=>new Response(JSON.stringify(rejectionEnvelope),{status:400})],
+      ['invalid UTF-8',400,()=>new Response(Buffer.concat([Buffer.from('{"error":{"code":"model_not_supported","message":"'),
+        Buffer.from([0xff]),Buffer.from('"}}')]),{status:400,headers:{'content-type':'application/json'}})],
+      ['declared oversized body',400,()=>new Response(largeBody,{status:400,headers:{
+        'content-type':'application/json','content-length':String(Buffer.byteLength(largeBody)),
+      }})],
+      ['oversized body without content length',400,()=>new Response(new ReadableStream({start(controller){
+        controller.enqueue(new TextEncoder().encode(largeBody));controller.close();
+      }}),{status:400,headers:{'content-type':'application/json'}})],
+      ['overdeep body',400,()=>new Response(`{"error":${JSON.stringify(rejectionEnvelope.error)},"extra":${'['.repeat(65)}0${']'.repeat(65)}}`,
+        {status:400,headers:{'content-type':'application/json'}})],
+      ['406 with the same code',406,()=>Response.json(rejectionEnvelope,{status:406})],
+    ];
+    for(const [label,status,reply] of cases){
+      const observed=await rejectNativeModel(target,{sessionId},reply);
+      expect(observed.result,label).toMatchObject({stopReason:'error',errorStatus:status});
+      expect(observed.result.errorMessage,label).not.toBe(unavailableMessage);
+      expect(observed.event.errorMessage,label).not.toBe(unavailableMessage);
+      expect(observed.statuses,label).toEqual([]);
+      const latest=await session.command('requests latest');
+      expect(JSON.parse(latest),label).toMatchObject({outcome:'error',status});
+      expect(JSON.parse(latest),label).not.toHaveProperty('gatewayErrorCode');
+      expect(latest,label).not.toContain(privateRejection);
+    }
+    const disabledId='model-rejection-inspection-off';
+    const disabled=await bind(disabledId,{OMNIROUTE_INSPECT_REQUESTS:'false'});
+    const result=await rejectNativeModel(registry.find('omniroute',chatRow.id)!,{sessionId:disabledId},
+      ()=>Response.json(rejectionEnvelope,{status:400}));
+    expect(result.result).toMatchObject({stopReason:'error',errorStatus:400});
+    expect(result.result.errorMessage).not.toBe(unavailableMessage);
+    expect(await disabled.command('requests latest')).toMatch(/no inspected chat request/i);
+    expect(JSON.parse(await disabled.command('requests','current')).requests).toEqual([]);
+  });
+},10000);
+
+test('model_not_supported: a stalled or aborted probe leaves the original HTTP response to the SDK',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='bounded-model-rejection-probe';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    for(const abort of [false,true]){
+      const caller=new AbortController();
+      const pulled=Promise.withResolvers<void>();
+      let body!:ReadableStreamDefaultController<Uint8Array>;
+      const response=new Response(new ReadableStream<Uint8Array>({
+        start(controller){body=controller;},pull(){pulled.resolve();},
+      },{highWaterMark:0}),{status:400,headers:{'content-type':'application/json'}});
+      const originalText=response.text.bind(response);
+      // The original body is readable, but no bytes arrive during the clone probe.
+      // Release it when the SDK takes over, or during cleanup on a failed assertion.
+      let released=false;
+      response.text=()=>{
+        if(!released){
+          released=true;
+          body.enqueue(new TextEncoder().encode(JSON.stringify(rejectionEnvelope)));
+          body.close();
+        }
+        return originalText();
+      };
+      const run=rejectNativeModel(target,{sessionId,signal:AbortSignal.any([caller.signal,AbortSignal.timeout(2500)])},()=>response);
+      try{
+        if(abort){
+          await Promise.race([pulled.promise,run.then(()=>{throw new Error('Expected a pending response body');})]);
+          caller.abort();
+        }
+        const {result}=await run;
+        expect(result.stopReason).toBe(abort?'aborted':'error');
+        expect(result.errorMessage).not.toBe(unavailableMessage);
+        if(!abort){expect(result.errorStatus).toBe(400);expect(result.errorMessage).toContain(privateRejection);}
+        const latest=JSON.parse(await session.command('requests latest'));
+        expect(latest.outcome).toBe(abort?'aborted':'error');
+        expect(latest).not.toHaveProperty('gatewayErrorCode');
+      }finally{
+        if(!released){released=true;body.close();}
+      }
+    }
+  });
+},10000);
+
+test('model_not_supported: a committed Chat stream needs an exact inner 400 as well as the code',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const sessionId='committed-model-rejection';
+    const session=await bind(sessionId);
+    const target=registry.find('omniroute',chatRow.id)!;
+    for(const inner of [{status:400},{},{status:406},{status:400,status_code:406}]){
+      const proven=inner.status===400 && inner.status_code===undefined;
+      const {result,event,statuses}=await rejectNativeModel(target,{sessionId},()=>new Response(
+        frame({id:'chatcmpl-model-rejection',object:'chat.completion.chunk',model:target.id,
+          choices:[{index:0,delta:{role:'assistant',content:'partial'},finish_reason:null}]})+
+        frame({error:{...rejectionEnvelope.error,...inner}})+'data: [DONE]\n\n',
+        {headers:{'content-type':'text/event-stream'}},
+      ));
+      expect(result.stopReason).toBe('error');
+      expect(statuses).toEqual([200]);
+      const latest=await session.command('requests latest');
+      const record=JSON.parse(latest);
+      expect(record).toMatchObject({outcome:'error',status:200,inStreamFailure:true,streamErrorCode:'model_not_supported',failedAttempts:1});
+      expect(latest).not.toContain(privateRejection);
+      if(proven){
+        expect(result.errorMessage).toBe(unavailableMessage);
+        expect(event.errorMessage).toBe(unavailableMessage);
+        expect(record.gatewayErrorCode).toBe('model_not_supported');
+        expect(JSON.parse(await session.command('requests','failed')).requests[0].gatewayErrorCode).toBe('model_not_supported');
+      }else{
+        expect(result.errorMessage).not.toBe(unavailableMessage);
+        expect(event.errorMessage).not.toBe(unavailableMessage);
+        expect(record).not.toHaveProperty('gatewayErrorCode');
+      }
+    }
+  });
+},10000);
+
+test('model_not_supported: only a current traced main turn warns in status and the footer',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    let transcript='model-rejection-turn',selected=chatRow.id;
+    const session=await bind(transcript,{},nativeCatalog,'main',{
+      sessionManager:{getSessionId:()=>transcript} as SessionManager,
+      current:()=>registry.find('omniroute',selected),
+      setModel:async model=>{selected=model.id;return true;},
+    },{ui:true,confirm:async()=>true});
+    const reply=()=>Response.json(rejectionEnvelope,{status:400});
+    let wire=transcript;
+    const footer=()=>session.footer??'';
+    const status=async(expected:boolean)=>{
+      const result=await session.command('status');
+      expect(result).toContain('Connectivity: reachable. Credentials: catalog GET succeeded; inference not tested.');
+      expect(result).not.toMatch(/PRIVATE|Refresh failed|credentials rejected/i);
+      if(expected){
+        expect(result.split('\n')).toContain(unavailableMessage);
+        expect(session.noticeType).toBe('warning');
+        expect(footer()).toContain(`; ${unavailableMessage}`);
+      }else{
+        expect(result).not.toContain(unavailableMessage);
+        expect(footer()).not.toContain(unavailableMessage);
+      }
+    };
+    const rejectPrimary=async(respond:()=>Response|Promise<Response>=reply)=>{
+      const result=await session.traceTurn(wire,(target,options)=>rejectNativeModel(target,options,respond));
+      expect(result.result.errorMessage).toBe(unavailableMessage);
+    };
+    const paint=async()=>{
+      await session.beginTurn();
+      await rejectPrimary();
+      await session.endTurn();
+      // Check the event-driven footer before /status gets a chance to repaint it.
+      expect(footer()).toContain(`; ${unavailableMessage}`);
+      await status(true);
+    };
+    const noFooter=()=>expect(footer()).not.toContain(unavailableMessage);
+
+    await session.beginTurn();
+    await session.completeTurn('model-rejection-initial-success',wire);
+    const target=registry.find('omniroute',chatRow.id)!;
+    for(const options of [{sessionId:wire},{sessionId:'model-rejection-side-call',parentSessionId:wire}]){
+      const {result}=await rejectNativeModel(target,options,reply);
+      expect(result.errorMessage).toBe(unavailableMessage);
+      expect(JSON.parse(await session.command('requests latest')).gatewayErrorCode).toBe('model_not_supported');
+      await session.endTurn();
+      noFooter();await status(false);
+    }
+
+    await session.beginTurn();
+    await rejectPrimary();
+    await session.endTurn(true);
+    noFooter();
+    await session.endTurn();
+    expect(footer()).toContain(unavailableMessage);
+
+    await session.beginTurn();
+    noFooter();
+    await session.completeTurn('model-rejection-next-success',wire);
+    expect(JSON.parse(await session.command('requests latest'))).toMatchObject({outcome:'stop',requestId:'model-rejection-next-success'});
+    await status(false);
+
+    await paint();
+    await session.tree();
+    noFooter();await status(false);
+
+    await paint();
+    await session.clear();
+    noFooter();await status(false);
+    wire='01965a7d-0800-7000-8000-000000000009';
+
+    await paint();
+    wire=transcript='switched-model-rejection-turn';
+    await session.switchTo(wire);
+    noFooter();await status(false);
+
+    await paint();
+    selected=messagesRow.id;
+    await status(false);
+    selected=chatRow.id;
+
+    const credentials=registry.authStorage.credentials;
+    await paint();
+    await credentials.set('omniroute',{type:'api_key',source:'login',key:'fixture-replacement-key'});
+    await status(false);
+
+    // A credential change after dispatch must also suppress a new footer hint.
+    await session.beginTurn();
+    const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+    const inFlight=rejectPrimary(async()=>{entered.resolve();await release.promise;return reply();});
+    try{
+      await Promise.race([entered.promise,inFlight.then(()=>{throw new Error('Expected a pending inference POST');})]);
+      const generation=credentials.generation;
+      await credentials.set('omniroute',{type:'api_key',source:'login',key:'fixture-next-replacement-key'});
+      expect(credentials.generation).not.toBe(generation);
+    }finally{release.resolve();await inFlight;}
+    await session.endTurn();
+    noFooter();await status(false);
   });
 },10000);
 
