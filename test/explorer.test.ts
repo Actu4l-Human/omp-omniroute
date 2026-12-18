@@ -8,8 +8,8 @@ const config=readConfig({OMNIROUTE_BASE_URL:'https://router.example/v1',OMNIROUT
 const route=(id:string,owned_by='v',supports=true)=>({id,owned_by,context_length:32000,max_input_tokens:24000,max_output_tokens:4096,
   capabilities:{tool_calling:supports,vision:supports,reasoning:supports},pricing:{input:2,output:6}});
 const catalog=mapCatalog({data:[route('Main [chat]','combo'),route('Nested','combo'),route('auto/coding:free','combo'),route('auto','combo'),
-  route('v/chat'),route('v/plain','v',false),route('v/hidden'),route('v/key-echo'),{...route('v/embed'),type:'embedding'},
-  {id:'v/unknown',owned_by:'v',context_length:16000}]},config);
+  route('v/chat'),route('v/plain','v',false),route('v/hidden','v',false),route('v/key-echo','v',false),{...route('v/embed'),type:'embedding'},
+  {id:'v/unknown',owned_by:'v',context_length:16000,input_modalities:['text']}]},config);
 
 function fixture(responses:Record<string,unknown>,overrides:Partial<Operation>={}) {
   const reads:{path:string;options?:Parameters<Operation['request']>[1]}[]=[];
@@ -59,6 +59,8 @@ test('combo details stop capability proof at dangling, cyclic, hidden and weak m
   assert.match(result,/24000 input/);
   assert.match(result,/4096 output/);
   assert.match(result,/Pricing: variable/);
+  assert.ok(reports[0].notes?.some(note=>/capability mismatch.*tool calling.*image input/i.test(note)));
+  assert.match(reports[0].rows.find(row=>row.cells[1]==='v/plain')?.details?.join('\n')??'',/capability mismatch.*tool calling.*image input/i);
   assert.doesNotMatch(result,/private-|v\/hidden|key-echo/);
 });
 
@@ -68,6 +70,47 @@ test('a fully visible nested combo can confirm the capability intersection',asyn
   ]}});
   await run('route combos','Main [chat]');
   assert.match(JSON.stringify(reports[0]),/Vision: confirmed · Reasoning: confirmed · Tools: confirmed/);
+  assert.doesNotMatch(JSON.stringify(reports[0]),/capability mismatch/i);
+});
+
+test('missing, filtered or unknown capability evidence is not a combo capability mismatch',async()=>{
+  const {reports,run}=fixture({combos:{data:[combo('Main [chat]',[
+    ref('private-missing'),member('v/unknown',false,null),member('v/hidden',false,false),member('v/key-echo',false,false),member('v/embed',false,false),
+  ])]}});
+  await run('route combos','Main [chat]');
+  const result=JSON.stringify(reports[0]);
+  assert.match(result,/Vision: not confirmed.*Tools: not confirmed/);
+  assert.doesNotMatch(result,/capability mismatch|private-missing|v\/hidden|v\/key-echo|v\/embed/i);
+});
+
+test('combo mismatch diagnostics distinguish image-only denial from tool-only denial',async()=>{
+  const comboId='Main [chat]';
+  const local=mapCatalog({data:[
+    {...route(comboId,'combo'),capabilities:{tool_calling:true},input_modalities:['text','image']},
+    {...route('v/no-vision'),capabilities:{tool_calling:true,vision:false}},
+    {...route('v/no-tools'),capabilities:{tool_calling:false},input_modalities:['text']},
+    route('v/chat'),
+  ]},config,{'v/no-vision':{capabilities:{vision:true}},'v/no-tools':{capabilities:{tool_calling:true}}});
+  const {reports,run}=fixture({combos:{data:[{...combo(comboId,[member('v/no-vision'),member('v/no-tools',false,null),member('v/chat',false,false)]),
+    capabilities:{multimodal:false}}]}},{catalog:local});
+  await run('route combos',comboId);
+  const [noVision,noTools,stepDenial]=reports[0].rows.map(row=>row.details?.find(line=>/capability mismatch/i.test(line))??'');
+  assert.match(noVision,/image input/);
+  assert.doesNotMatch(noVision,/tool calling/);
+  assert.match(noTools,/tool calling/);
+  assert.doesNotMatch(noTools,/image input/);
+  assert.match(stepDenial,/image input/);
+  assert.doesNotMatch(stepDenial,/tool calling/);
+});
+
+test('local capability overrides do not stand in for a combo catalog advertisement',async()=>{
+  const comboId='Main [chat]';
+  const local=mapCatalog({data:[{id:comboId,owned_by:'combo'},route('v/plain','v',false)]},config,{
+    [comboId]:{capabilities:{tool_calling:true,vision:true}},
+  });
+  const {reports,run}=fixture({combos:{data:[combo(comboId,[member('v/plain',false,false)])]}},{catalog:local});
+  await run('route combos',comboId);
+  assert.doesNotMatch(JSON.stringify(reports[0]),/capability mismatch/i);
 });
 
 test('interactive combo browsing can inspect a visible combo without publishing private listing labels',async()=>{

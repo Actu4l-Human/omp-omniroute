@@ -718,6 +718,29 @@ test('preserves explicit empty effort tiers and false capabilities', () => {
   assert.equal(result.models[0].supportsTools,false);
   assert.deepEqual(result.models[0].input,['text']);
 });
+test('Mistral Vibe capability denials apply to ACP catalog rows, not similarly named HTTP rows',()=>{
+  const root='mistral-large-4';
+  const alias=`mvibe/${root}`, canonical=`mistral-vibe/${root}`, httpId=`mistral/${root}`;
+  const acp=chat({id:alias,owned_by:'mistral-vibe',root,parent:null,
+    capabilities:{vision:false,tool_calling:false},input_modalities:['text']});
+  const http=chat({id:httpId,owned_by:'mistral',root,parent:null,
+    capabilities:{vision:true,tool_calling:true},input_modalities:['text','image']});
+  const data=[acp,{...acp,id:canonical,parent:alias},http];
+  const defaults=mapCatalog({data},config());
+  assert.deepEqual(defaults.models.map(({id})=>id),[httpId]);
+  assert.deepEqual(defaults.rejections.get(alias),['tools-required']);
+  assert.deepEqual(defaults.rejections.get(canonical),['tools-required']);
+  const relaxed=mapCatalog({data},readConfig({...env,OMNIROUTE_REQUIRE_TOOLS:'false'}));
+  assert.deepEqual(relaxed.models.map(({id,input,supportsTools})=>[id,input,supportsTools]),[
+    [alias,['text'],false],[canonical,['text'],false],[httpId,['text','image'],true],
+  ]);
+  const vibeHttp=mapCatalog({data:data.slice(0,2).map(row=>({
+    ...row,capabilities:http.capabilities,input_modalities:http.input_modalities,
+  }))},config());
+  assert.deepEqual(vibeHttp.models.map(({id,input,supportsTools})=>[id,input,supportsTools]),[
+    [alias,['text','image'],true],[canonical,['text','image'],true],
+  ]);
+});
 test('converts per-token strings only when numeric per-million fields are absent', () => {
   const {models} = mapCatalog({data:[chat({pricing:{input:0,output:4,prompt:'0.000002',completion:'0.000099',input_cache_read:'0.0000005',input_cache_write:'0.000003'}})]},config());
   assert.deepEqual(models[0].cost,{input:0,output:4,cacheRead:0.5,cacheWrite:3});
