@@ -3,11 +3,12 @@ import {test} from 'node:test';
 import {canReuse,metadataVersion} from './release-evidence.ts';
 
 const repo='owner/extension',repository={full_name:repo},now=Date.UTC(2026,11,19),date=new Date(now-60000).toISOString();
-const bot={login:'github-actions[bot]',id:41898282},branch='release-please--branches--main--components--omp-omniroute';
+const bot={login:'actu4l-automation[bot]',id:371004662,type:'Bot'},branch='release-please--branches--main--components--omp-omniroute';
 const [base,head,merge,tree,previous,feature,featureMerge,baseTree,release]='abcdef123'.split('').map(char=>char.repeat(40));
 const pr={number:45,head:{repo:repository,sha:head,ref:branch},base:{repo:repository,sha:base,ref:'main'},user:bot};
-const candidate={repo,base,tree,sha:merge,version:'5.1.0',pr};
-const publication={repo,base,tree,sha:release,version:'5.1.0',tag:'v5.1.0'};
+const botId=String(bot.id);
+const candidate={repo,base,tree,sha:merge,version:'5.1.0',pr,botId};
+const publication={repo,base,tree,sha:release,version:'5.1.0',tag:'v5.1.0',botId};
 const commit=(tree:string,...parents:string[])=>({tree:{sha:tree},parents:parents.map(sha=>({sha}))});
 const fullJobs=['Verify (ubuntu-latest, Node 24, sdk:locked)','Verify (ubuntu-latest, Node 26, sdk:latest)',
   'Verify (windows-latest, Node 26, sdk:locked)','Verify (windows-latest, Node 26, sdk:latest)',
@@ -52,6 +53,21 @@ test('release PR requires a tested base; publication additionally requires match
   assert.equal(await canReuse(publication,f.read,now),true);
   f.responses[`git/commits/${merge}`].tree.sha=baseTree;
   assert.equal(await canReuse(publication,f.read,now),false);
+});
+
+test('both the release PR and signed head must belong to the configured App, never the shared Actions bot',async()=>{
+  for(const identity of [{...bot,type:'User'},{...bot,id:42},{...bot,login:'lookalike[bot]'},
+    {type:'Bot',login:'github-actions[bot]',id:41898282}]){
+    const f=fixture();
+    assert.equal(await canReuse({...candidate,pr:{...pr,user:identity}},f.read,now),false);
+    f.responses[`commits/${head}`].author=identity;
+    assert.equal(await canReuse(candidate,f.read,now),false);
+    assert.equal(await canReuse(publication,f.read,now),false);
+  }
+  for(const wrong of [undefined,'',`0${botId}`,`${botId} `,'41898282']){
+    assert.equal(await canReuse({...candidate,botId:wrong},fixture().read,now),false);
+    assert.equal(await canReuse({...publication,botId:wrong},fixture().read,now),false);
+  }
 });
 
 test('only signed, same-repository release bot changes qualify',async()=>{

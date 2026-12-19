@@ -2,7 +2,11 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1983) are **19.8.3**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
+The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1984) are **19.8.4**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
+
+## OMP 19.8.4
+
+The [19.8.4 release](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.4) and matching [pi-ai](https://registry.npmjs.org/@oh-my-pi/pi-ai/19.8.4) and [pi-coding-agent](https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/19.8.4) development pins retain Bun 1.4.4 and the existing minimum OMP host. The changes to the host's paste handling, edit tool and Tern image previews do not require new gateway settings.
 
 ## OMP 19.8.3
 

@@ -17,9 +17,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 3
-    permissions:
-      contents: write
-      pull-requests: read
+    environment: automation
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -33,7 +31,18 @@ jobs:
         with:
           node-version: '26'
           package-manager-cache: false
+      - name: Mint a repository-scoped metadata token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: read
       - name: Propose matching compatibility metadata on the signed Dependabot update
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node test/sdk-metadata.ts
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          test "$APP_SLUG" = actu4l-automation
+          node test/sdk-metadata.ts

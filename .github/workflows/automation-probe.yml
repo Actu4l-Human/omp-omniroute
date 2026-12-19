@@ -1,0 +1,57 @@
+name: Verify App draft (temporary)
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: >-
+      github.repository == 'Actu4l-Human/omp-omniroute' && github.ref == 'refs/heads/main' &&
+      github.actor_id == '59060622' && github.triggering_actor == 'Actu4l-Human' && github.run_attempt == 1
+    environment: automation
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Prepare an isolated version-only draft from the rollout merge
+        run: |
+          test "$(git rev-parse HEAD^)" = 790ae894c3cd8d2bea3ec92c131bde7146ef47a1
+          node --input-type=module <<'NODE'
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import assert from 'node:assert/strict';
+          const read=path=>readFileSync(path,'utf8');
+          const old='5.0.0',next='5.0.1';
+          const pkg=JSON.parse(read('package.json')),lock=JSON.parse(read('package-lock.json'));
+          assert.equal(pkg.version,old);
+          pkg.version=lock.version=lock.packages[''].version=next;
+          const json=data=>JSON.stringify(data,null,2)+'\n';
+          const files={'package.json':json(pkg),'package-lock.json':json(lock),'.release-please-manifest.json':json({'.':next}),
+            'README.md':read('README.md').replace(`Package version: **${old}**`,`Package version: **${next}**`),
+            'CHANGELOG.md':read('CHANGELOG.md').replace('# Changelog\n\n',`# Changelog\n\n## [${next}](https://github.com/Actu4l-Human/omp-omniroute/compare/v${old}...v${next}) (${new Date().toISOString().slice(0,10)})\n\n### Documentation\n\n* Temporary automation verification only. Do not merge.\n\n`)};
+          const input={branch:{repositoryNameWithOwner:process.env.GITHUB_REPOSITORY,branchName:'release-please--branches--main--components--omp-omniroute'},
+            expectedHeadOid:process.env.GITHUB_SHA,message:{headline:'test: verify signed App draft without publishing'},
+            fileChanges:{additions:Object.entries(files).map(([path,text])=>({path,contents:Buffer.from(text).toString('base64')}))}};
+          writeFileSync(process.env.RUNNER_TEMP+'/probe.json',JSON.stringify({query:'mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }',variables:{input}}));
+          NODE
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Create a fresh branch and draft only
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          test "$APP_SLUG" = actu4l-automation
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          branch=release-please--branches--main--components--omp-omniroute
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$GITHUB_SHA" --silent
+          gh api graphql --input "$RUNNER_TEMP/probe.json" --jq .data.createCommitOnBranch.commit.oid
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls" -f base=main -f head="$branch" -F draft=true \
+            -f title='test: verify automatic release checks (do not merge)' \
+            -f body='Temporary draft only. No release or publication intended. Close and delete the branch after verification.' --jq .html_url

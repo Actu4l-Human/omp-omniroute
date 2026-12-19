@@ -11,8 +11,7 @@ const full=[...common,'Verify (ubuntu-latest, Node 24, sdk:locked)','Verify (ubu
   'Minimum supported OMP host (linux-x64)','Host binary smoke (OMP release, linux-x64)'];
 
 type Read=(path:string)=>Promise<any>;
-interface Candidate {repo:string;sha:string;base:string;tree:string;version:string;pr?:any;tag?:string}
-const bot=(user:any)=>user?.id===41898282 && user.login==='github-actions[bot]';
+interface Candidate {repo:string;sha:string;base:string;tree:string;version:string;pr?:any;tag?:string;botId?:string}
 
 // Parse NUL-delimited raw records, not a patch or a paginated changed-file list.
 // Every path must be a regular, unrenamed file with unchanged mode.
@@ -65,7 +64,10 @@ async function verified(repo:string,pr:any,tree:string,requireFull:boolean,read:
 }
 
 export async function canReuse(candidate:Candidate,read:Read,now=Date.now()):Promise<boolean>{
-  const {repo,sha,base,tree,version,tag}=candidate;
+  const {repo,sha,base,tree,version,tag,botId}=candidate;
+  if(!botId || !/^[1-9]\d*$/.test(botId))return false;
+  const bot=(user:any)=>user?.type==='Bot' && user.login==='actu4l-automation[bot]' &&
+    Number.isSafeInteger(user.id) && String(user.id)===botId;
   const pr=candidate.pr??await mergedPR(read,sha);
   if(!pr || !bot(pr.user) || pr.base?.repo?.full_name!==repo || pr.base.ref!=='main' || pr.base.sha!==base ||
     pr.head?.repo?.full_name!==repo || pr.head.ref!==releaseBranch || !oid.test(pr.head.sha))return false;
@@ -101,7 +103,7 @@ async function classify(){
   const version=metadataVersion(diff,id=>git('cat-file','blob',id));
   if(!version)return false;
   const signal=AbortSignal.timeout(30000);
-  return canReuse({repo,base,tree,sha,version,tag:RELEASE_TAG,pr},async path=>{
+  return canReuse({repo,base,tree,sha,version,tag:RELEASE_TAG,pr,botId:process.env.AUTOMATION_APP_BOT_ID},async path=>{
     const response=await fetch(`https://api.github.com/repos/${repo}/${path}`,{
       headers:{authorization:`Bearer ${GITHUB_TOKEN}`},redirect:'error',signal,
     });
