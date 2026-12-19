@@ -1,10 +1,40 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
+import {createCommandRouter} from '../src/command-router.ts';
+import {mapCatalog,readConfig} from '../src/catalog.ts';
 
 const endpoint='http://127.0.0.1:8080/prefix/v1';
 const environment={OMNIROUTE_BASE_URL:endpoint,OMNIROUTE_API_KEY:'fixture-catalog-only'};
+test('accepting a literal model completion cannot dispatch a query shortlist',async()=>{
+  let root!:Command;
+  const seen:string[]=[];
+  const menu=createCommandRouter({registerCommand(_id:string,command:Command){root=command;}} as ExtensionAPI);
+  menu.add('model',{description:'Inspect a model',handler:async(args)=>{seen.push(args);}});
+  menu.add('model query',{description:'Query the gateway',handler:async(args)=>{seen.push(`POST ${args}`);}});
+  const config=readConfig(environment),catalog=mapCatalog({data:[{id:'query'},{id:'omniroute/query'}]},config);
+  menu.connect(async()=>{},config,()=>({catalog,isPrivate:()=>false}));
+  for(const literal of ['query','omniroute/query']){
+    const choices=root.getArgumentCompletions?.(`model ${literal.slice(0,-1)}`);
+    const model=choices?.find(item=>item.label===literal && item.state==='chat');
+    assert.equal(model?.value,`model -- ${literal}`);
+    await root.handler(model.value,{} as ExtensionCommandContext);
+  }
+  await root.handler('model query --limit 3',{} as ExtensionCommandContext);
+  assert.deepEqual(seen,['-- query','-- omniroute/query','POST --limit 3']);
+  const helpers=root.getArgumentCompletions?.('model --')?.map(item=>item.value.trim());
+  assert.deepEqual(helpers,['model --','model --health']);
+});
+
+test('explicit live quota completion warns about charges even when live refresh is disabled',()=>{
+  let root!:Command;
+  const menu=createCommandRouter({registerCommand(_id:string,command:Command){root=command;}} as ExtensionAPI);
+  menu.add('usage',{description:'Read quota',handler:async()=>{},getArgumentCompletions:()=>[{label:'live',value:'live'}]});
+  assert.match(root.getArgumentCompletions?.('usage li')?.[0]?.description??'',/may incur a charge/i);
+  assert.deepEqual(menu.decorate('/omniroute usage live'),[{from:0,to:21,s:'warning strong'}]);
+});
+
 const optional=Object.fromEntries(['BACKGROUND_JOBS','REMOTE_AGENTS','SESSION_RECOVERY','RETRIEVAL','MEMORY_SETUP',
   'REMOTE_COMPACTION','COMPOSER','WEB_SEARCH','JUDGMENTS','VIDEO','IMAGE_EDIT','MEDIA','ONLINE_TOOLS','JOBS','BATCHES','LEASES']
   .map(name=>[`OMNIROUTE_${name}`,'true']));
@@ -12,9 +42,14 @@ const optional=Object.fromEntries(['BACKGROUND_JOBS','REMOTE_AGENTS','SESSION_RE
 type Command=Parameters<ExtensionAPI['registerCommand']>[1];
 async function session(env:Record<string,string>){
   const commands=new Map<string,Command>(),inputs:Function[]=[];
+  const starters:((event:unknown,ctx:ExtensionCommandContext)=>unknown)[]=[];
+  let search:Parameters<ExtensionAPI['registerProvider']>[1]['webSearch'];
   const notes:string[]=[],requests:string[]=[],foreign:string[]=[];
   let credentials=0;
-  const pi={on:(event:string,cb:Function)=>{if(event==='input')inputs.push(cb);},registerProvider(){},
+  const pi={on:(event:string,cb:(event:unknown,ctx:ExtensionCommandContext)=>unknown)=>{
+    if(event==='input')inputs.push(cb);
+    if(event==='session_start')starters.push(cb);
+  },registerProvider:(name:string,config:Parameters<ExtensionAPI['registerProvider']>[1])=>{if(name==='omniroute')search=config.webSearch;},
     registerCommand:(id:string,command:Command)=>{assert.ok(!commands.has(id));commands.set(id,command);},
     getCommands:()=>foreign.map(name=>({name,source:'extension'})),
   } as unknown as ExtensionAPI;
@@ -24,10 +59,13 @@ async function session(env:Record<string,string>){
   };
   await installOmniRoute(pi,env,fetchImpl as typeof fetch,()=>assert.fail('Menu navigation is local'));
   const ctx={mode:'print',hasUI:false,ui:{notify:(message:string)=>notes.push(message)},isIdle:()=>true,
-    sessionManager:{getSessionId:()=> 'menu-session'},modelRegistry:{getApiKeyForProvider:async()=>{credentials++;return 'resolved-fixture';}},
+    models:{current:()=>undefined},setInterval:()=>0,clearTimer:()=>{},
+    sessionManager:{getSessionId:()=> 'menu-session'},modelRegistry:{getProviderWebSearch:()=>search,
+      getApiKeyForProvider:async()=>{credentials++;return 'resolved-fixture';}},
   } as unknown as ExtensionCommandContext;
   const root=commands.get('omniroute')!;
   return {commands,notes,requests,foreign,get credentials(){return credentials;},
+    async attach(){for(const start of starters)await start({},ctx);requests.length=0;notes.length=0;credentials=0;},
     async input(event:{source:string;text:string}){
       for(const handler of inputs){
         const result=await handler({type:'input',...event},ctx);
@@ -51,12 +89,21 @@ test('one namespaced slash entry exposes only enabled workflows and inert, local
     assert.equal(values('').includes('media'),enabled);
     assert.equal(values('media ').includes('media ocr'),enabled);
     assert.equal(values('memory ').includes('memory index'),enabled);
+    assert.equal(values('memory ').includes('memory check'),enabled);
+    assert.equal(values('memory search lo').includes('memory search local'),enabled);
+    if(enabled)assert.match(h.complete('memory search lo').find(item=>item.value==='memory search local')?.description??'',/no inference/i);
     assert.equal(values('requests ').includes('requests recovery'),enabled);
     const text=await h.run('');
     if(env===environment)assert.match(text,/\/omniroute usage/);
     else if(!enabled)assert.match(text,/\/login omniroute/);
     const help=await h.run('help media');
     assert.equal(help.includes('/omniroute media ocr'),enabled);
+    if(!enabled){
+      const memory=await h.run('memory check');
+      assert.match(memory,/\/memory.*\/settings/);
+      assert.doesNotMatch(memory,/\/omniroute memory check/);
+      assert.match(await h.run('memory search local'),/\/memory.*\/settings/);
+    }
     assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
   }
 });
@@ -82,8 +129,11 @@ test('whole-prefix argument completion preserves nested filters and dispatches t
   assert.deepEqual(values('usage sessions --sort cost --or'),['usage sessions --sort cost --order']);
   assert.deepEqual(values('usage spend 3'),['usage spend 30d']);
   assert.ok(values('model qu').includes('model query'));
+  assert.match(await h.run('help model'),/model --health <id>.*no inference/i);
+  assert.match(await h.run('help model'),/model -- <literal-id>/i);
   assert.ok(values('setup controls compression o').includes('setup controls compression off'));
   assert.equal(h.credentials,0);assert.deepEqual(h.requests,[]);
+  await h.attach();
   await h.run('  usage   sessions  --limit 10 --sort cost --order asc');
   assert.equal(h.credentials,1);assert.equal(h.requests.length,1);
   const url=new URL(h.requests[0]);assert.equal(url.pathname,'/prefix/v1/me/sessions');
@@ -103,6 +153,14 @@ test('leaf suggestions do not advertise unavailable background, remote-agent or 
       assert.ok(!values(topic).some(value=>/ (?:--background|agent|reattach|watch|messages)$/.test(value)),topic);
     }
   }
+  const retrievalOnly=await session({...environment,OMNIROUTE_RETRIEVAL:'true'});
+  assert.ok(retrievalOnly.complete('memory search lo').some(item=>item.value==='memory search local'));
+  assert.ok(!retrievalOnly.complete('memory ').some(item=>item.value==='memory check'));
+  const setupOnly=await session({...environment,OMNIROUTE_MEMORY_SETUP:'true'});
+  assert.ok(setupOnly.complete('memory ').some(item=>item.value==='memory check'));
+  assert.deepEqual(setupOnly.complete('memory search lo'),[]);
+  assert.deepEqual(setupOnly.requests,[]);
+  assert.deepEqual(retrievalOnly.requests,[]);
   const enabled=await session({...environment,...optional});
   for(const value of ['jobs watch','jobs recovery watch','jobs agent','jobs reattach','jobs batches watch','media video --background','context count messages']){
     assert.ok(enabled.complete(value).some(item=>item.value.trim()===value),value);

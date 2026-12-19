@@ -36,7 +36,7 @@ test('one-shot search sends literal approved text, filters unsafe sources, and n
   const report=JSON.stringify(f.reports[0]);
   assert.match(report,/Useful source/);assert.match(report,/https:\/\/example.com\/doc/);assert.match(report,/A summary/);
   assert.doesNotMatch(report,/private-key|private%2Dkey|private-answer|localhost|token=secret/);
-  await f.run('stats');assert.deepEqual(f.reports[2].rows[0].cells,['2','0','2','—','$0.02']);
+  await f.run('stats');assert.deepEqual(f.reports[2].rows[0].cells,['2','0','2','—','—','$0.02','0']);
   assert.deepEqual(command.complete?.('q'),['query']);
 });
 
@@ -54,7 +54,7 @@ test('query validation and cancellation never post, even for an apparently valid
 test('one-shot search distinguishes empty, malformed and stale responses without exposing raw payloads',async()=>{
   const empty=queryFixture({results:[],usage:{queries_used:1,search_cost_usd:0}});
   await empty.run('query -- empty');assert.match(empty.reports[0].empty!,/no matching results/i);
-  assert.deepEqual(empty.metrics.stats('local'),['1','0','1','—','$0']);
+  assert.deepEqual(empty.metrics.stats('local'),['1','0','1','—','—','$0','0']);
   for(const data of [{error:{message:'private'},results:[]},{results:'private'},{results:[{url:'javascript:private'}]},
     {results:[],errors:[{message:'private'}]}]){
     const f=queryFixture(data);
@@ -63,6 +63,18 @@ test('one-shot search distinguishes empty, malformed and stale responses without
   }
   const stale=queryFixture({results:[]});stale.op.request=async()=>{stale.expire();return {results:[]};};
   await stale.run('query -- outdated');assert.deepEqual(stale.reports,[]);assert.equal(stale.metrics.stats('local'),undefined);
+});
+test('search stats separate non-replayed provider charges, list-price estimates and missing costs',async()=>{
+  const f=queryFixture({results:[],usage:{queries_used:1,search_cost_usd:0,cost_source:'provider_reported'}});
+  await f.run('query -- no matches with metering');
+  for(const data of [
+    {cached:true,usage:{queries_used:5,llm_tokens:80,search_cost_usd:2,cost_source:'provider_reported'}},
+    {usage:{queries_used:2,llm_tokens:10,search_cost_usd:0.002}},
+    {usage:{search_cost_usd:-1}},
+    {usage:{search_cost_usd:0.01,cost_source:'provider_reported'}},
+  ])f.metrics.record('local',data);
+  await f.run('stats');
+  assert.deepEqual(f.reports.at(-1)?.rows[0]?.cells,['5','1','3','10','$0.01','$0.002','1']);
 });
 function fixture(payload:unknown){
   const requests:unknown[]=[],reports:OperationReport[]=[];

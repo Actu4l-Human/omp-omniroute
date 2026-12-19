@@ -8,6 +8,8 @@ import {signal,type Signal,type UiNode} from '@oh-my-pi/pi-tui';
 import {readConfig} from '../src/catalog.ts';
 import {RequestHistory,type RequestInspection} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
+import {createReceipts} from '../src/receipts.ts';
+import type {Operation,OperationReport} from '../src/operations.ts';
 import type {Activity} from '../src/activity.ts';
 import {openRequestInspector,registerUsageWidget,updateUsageWidget} from '../src/request-tools.ts';
 import {createRequestObserver} from '../src/telemetry.ts';
@@ -27,7 +29,8 @@ function observed(requested:string,failed=false) {
   }});
   if(!failed){
     observer.sse(JSON.stringify({model:'response-model',service_tier:'default',choices:[{delta:{tool_calls:[{function:{arguments:'private-tool-args'}}]}}],
-      usage:{cost:0.013,completion_tokens_details:{reasoning_tokens:23}}}));
+      usage:{prompt_tokens:132,completion_tokens:45,prompt_tokens_details:{cached_tokens:19,cache_creation_tokens:2},
+        cost:0.013,completion_tokens_details:{reasoning_tokens:23}}}));
     observer.delta('text',120);
   }
   return observer.finish(failed?{stopReason:'error'}:{stopReason:'stop',usage:{input:111,output:45,cacheRead:19,cacheWrite:2,totalTokens:177}},250,failed?null:0.02);
@@ -35,6 +38,7 @@ function observed(requested:string,failed=false) {
 
 async function display(inspection:RequestInspection,exercise:(term:TestTerminal,screen:()=>string,size:Signal<{columns:number;rows:number}>)=>void,initial?:'cache'){
   const size=signal({columns:112,rows:34});
+  let failure:unknown;
   const ctx={hasUI:true,mode:'tui',ui:{custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{
     const {promise,resolve}=Promise.withResolvers<void>();
     const root=await factory({size},undefined,undefined,resolve);
@@ -44,9 +48,12 @@ async function display(inspection:RequestInspection,exercise:(term:TestTerminal,
       exercise(term,()=>{term.render();return term.screen().join('\n');},size);
       term.press('q');
       await promise;
-    }finally{term.dispose();}
+    }catch(error){failure=error;}
+    finally{term.dispose();}
   }}} as unknown as ExtensionContext;
-  expect(await openRequestInspector(ctx,inspection,initial)).toBe(true);
+  const opened=await openRequestInspector(ctx,inspection,initial);
+  if(failure)throw failure;
+  expect(opened).toBe(true);
 }
 
 test('local inspector scopes history, distinguishes evidence, and never serializes private metadata to Tern',async()=>{
@@ -76,7 +83,7 @@ test('local inspector scopes history, distinguishes evidence, and never serializ
     const wire=new Reconciler(term.surface,'requests',{cols:()=>112,rows:()=>34,hasFeature:()=>false},()=>{});
     try{
       const patches=JSON.stringify(wire.reconcile().ops);
-      expect(patches).toContain('gateway-provider');
+      expect(patches).toContain('gateway-model');
       expect(patches).not.toMatch(/private-|omp-[0-9a-f]{32}/);
       term.press('escape');
       wire.reconcile();
@@ -167,6 +174,94 @@ test('the inspector distinguishes in-stream errors from HTTP errors in retained 
   });
 });
 
+test('the narrow explanation separates response labels, estimated tokens, and unpriced attempts',async()=>{
+  const binding=new RequestHistory().bind('fixture-explanation','main');
+  const body=createRequestObserver('combo','unknown',0);
+  body.payload({});
+  body.response({status:200,headers:{'content-type':'text/event-stream'}});
+  body.discarded({usage:{totalTokens:10}},'provider-error');
+  body.sse(JSON.stringify({model:'combo',provider:'body-label',usage:{prompt_tokens:12,completion_tokens:10,cost:.001,
+    estimated:true}}));
+  binding.record(body.finish({stopReason:'stop',usage:{input:12,output:10,totalTokens:22}},8,0));
+  await display(binding,(term,screen,size)=>{
+    size.set({columns:66,rows:20});term.resize(66,20);
+    term.press('w');
+    expect(screen()).toContain('Why do these differ?');
+    expect(screen()).toMatch(/Response provider.*body-label/i);
+    expect(screen()).toMatch(/Input tokens.*12.*estimated/i);
+    expect(screen()).not.toMatch(/Upstream provider/);
+    term.press('end');
+    expect(screen()).toMatch(/Known subtotal.*\$0\.001/i);
+    expect(screen()).toMatch(/Amounts missing.*1/i);
+  });
+});
+
+test('the request explanation and widget distinguish missing cache values from a later explicit legacy zero',async()=>{
+  const h=widget();
+  const o=createRequestObserver('requested-model','unknown',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"prompt_tokens":12,"completion_tokens":5,"usage_evidence":{"input":{"source":"reported"},"output":{"source":"reported"}}}}');
+  const native={stopReason:'stop',usage:{input:12,output:5,cacheRead:0,cacheWrite:0,totalTokens:17}};
+  h.inspection.record(o.finish(native,10));
+  await h.command('expanded');
+  try{
+    expect(h.visible).not.toContain('Cache read · 0');
+    await display(h.inspection,(term,screen)=>{
+      term.press('w');
+      expect(screen()).toMatch(/Input tokens[^\n]*12 · reported/);
+      expect(screen()).toMatch(/Output tokens[^\n]*5 · reported/);
+      expect(screen()).toMatch(/Cache read tokens[^\n]*Unknown/);
+      expect(screen()).toMatch(/Cache write tokens[^\n]*Unknown/);
+      term.press('s');term.press('end');
+      expect(screen()).toMatch(/Cache read tokens[^\n]*1 unknown/);
+      expect(screen()).toMatch(/Cache write tokens[^\n]*1 unknown/);
+    });
+    o.sse('{"usage":{"prompt_tokens_details":{"cached_tokens":0}}}');
+    h.inspection.record(o.finish(native,20));
+    h.tick();
+    expect(h.visible).toContain('Cache read · 0 observed tokens');
+  }finally{
+    updateUsageWidget(h.provider,h.ctx,'shutdown');
+  }
+});
+
+test('scoped chat receipts retain certified USD while an absent cache field remains unknown',async()=>{
+  const receipts=createReceipts({on:()=>{}} as unknown as ExtensionAPI);
+  const lifetime=new AbortController().signal,scope={authority:'fixture-receipts',lifetime,current:()=>true,isPrivate:()=>false};
+  const o=createRequestObserver('requested-model','unknown',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"prompt_tokens":12,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":0},"usage_evidence":{"input":{"source":"reported"},"output":{"source":"estimated"}},"cost":0.013}}');
+  receipts.recordChat(scope,o.finish({stopReason:'stop',usage:{input:12,output:5,cacheRead:0,cacheWrite:0}},10));
+  let report:OperationReport|undefined;
+  const op={ctx:{hasUI:false},signal:lifetime,receiptLifetime:lifetime,activityScope:scope.authority,current:scope.current,hasSecret:scope.isPrivate,
+    report:async(value:OperationReport)=>{report=value;}} as Operation & {receiptLifetime:AbortSignal};
+  await receipts.command.run(op,'');
+  const [row]=report!.rows;
+  expect(row.cells[2]).toBe('Reported $0.013');
+  expect(row.details?.join(' ')).toMatch(/12 input reported.*5 output estimated.*cache read 0 observed \(unmarked\).*writes unknown/i);
+});
+
+test('the explanation labels retained cache routes without implying a fresh upstream call or losing discarded charges',async()=>{
+  const binding=new RequestHistory().bind('fixture-replay-explanation','main');
+  const o=createRequestObserver('combo','unknown',0);
+  o.payload({});
+  o.response({status:200,headers:{'content-type':'text/event-stream'}});
+  o.sse(JSON.stringify({usage:{cost:.004}}));
+  o.discarded({usage:{totalTokens:3}},'provider-error');
+  o.response({status:200,headers:{'content-type':'text/event-stream','x-omniroute-cache':'HIT','x-omniroute-response-cost':'0',
+    'x-omniroute-model':'gateway-model','x-omniroute-provider':'gateway-provider','x-omniroute-cache-latency':'synthetic'}});
+  binding.record(o.finish({stopReason:'stop'},8,0));
+  await display(binding,(term,screen)=>{
+    term.press('w');
+    const why=screen();
+    expect(why).toMatch(/Replay.*Gateway cache hit; not a new upstream call/i);
+    expect(why).toMatch(/Cached gateway model.*gateway-model/i);
+    expect(why).toMatch(/Cached gateway provider.*gateway-provider/i);
+    expect(why).toMatch(/Reply.*\$0.*incremental cache cost/i);
+    expect(why).toMatch(/Other observed attempts.*\$0\.004/i);
+  });
+});
+
 test('the inspector identifies header-only counters as hints without presenting a price as final',async()=>{
   const active=new RequestHistory().bind('fixture','main');
   const observer=createRequestObserver('example/chat','unknown',0);
@@ -244,7 +339,7 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
     expect(cache).toMatch(/Compression token change\s+700 → 500 \(-200\)/);
     expect(cache).not.toMatch(/other-model|private-/);
     term.press('r');
-    expect(screen()).toMatch(/Account fallbacks[\s\S]*capacity[\s\S]*p\/requested.*q\/served/);
+    expect(screen()).toMatch(/Cached · Account fallbacks[\s\S]*capacity[\s\S]*Cached · Emergency fallback.*p\/requested.*q\/served/);
     expect(screen()).toMatch(/32,768[\s\S]*smaller/i);
     term.press('g');
     expect(screen()).toMatch(/concise[\s\S]*Summary observed[\s\S]*cache-control/i);
@@ -404,7 +499,7 @@ test('opt-in above-editor widget updates and clears on model, session, credentia
   await h.command('on');
   expect(h.visible).toMatch(/OmniRoute.*reachable/i);
   // No new requests were observed after enabling; the same active selection is safe to display.
-  expect(h.visible).toMatch(/gateway-provider.*gateway-model/);
+  expect(h.visible).toMatch(/Gateway reported.*gateway-provider.*gateway-model/);
   expect(h.visible).toContain('Retained session costs · last 50 registry requests');
   h.select('omniroute','requested-model','https://different.example/v1');h.tick();expect(h.visible).toBe('');
   h.select('omniroute','requested-model');h.tick();expect(h.visible).not.toContain('gateway-model');
@@ -521,7 +616,7 @@ test('bare widget action chooses one layout with OMP select and persists only an
   expect(h.prompts[4].labels).toEqual(['Off','Compact · current','Standard','Expanded']);
   expect(h.prompts[4].dialog?.initialIndex).toBe(1);
   h.prompts[4].resolve('Expanded');await pending;
-  expect(h.visible).toContain('Cache read · 19 tokens');
+  expect(h.visible).toContain('Cache read · 19 observed tokens');
   expect(saves.at(-1)).toEqual(['fixture-effective-key','expanded']);
   // Busy: no chooser, the existing status fallback only.
   h.busy(true);await h.command('');

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type {ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import type {Registration} from '../src/registration.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {RequestHistory} from '../src/history.ts';
 import {leaseCommand,registerLeaseExit,wrapLeaseFetch} from '../src/leases.ts';
 import {runOperation} from '../src/operations.ts';
@@ -18,6 +19,7 @@ function fixture(){
   const ctx={mode:'tui',hasUI:true,agent:{kind:'main'},cwd:process.cwd(),isIdle:()=>true,sessionManager:{getSessionId:()=>'owner-transcript'},
     models:{current:()=>({id,provider:'omniroute',kind:'chat',baseUrl:config.baseUrl})},modelRegistry:{getApiKeyForProvider:async()=>key},
     ui:{confirm:async()=>approve,notify:(message:string)=>notices.push(message)}} as unknown as ExtensionCommandContext;
+  recordCatalogAcceptance(provider.state,catalog,ctx.modelRegistry);
   const fetchImpl:typeof fetch=async(url,init)=>{
     assert.equal(String(url),config.baseUrl+'/session-leases');
     const owner=new Headers(init?.headers).get('X-OmniRoute-Lease-Owner'),body=JSON.parse(String(init?.body));

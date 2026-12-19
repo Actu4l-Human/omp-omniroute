@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
-import type {Operation} from '../src/operations.ts';
+import type {ActionHost,MenuAction} from '../src/command-router.ts';
+import type {Operation,OperationHost} from '../src/operations.ts';
+import * as memory from '../src/memory.ts';
 import {createMemoryCommand,type MemoryHost,type MemoryIndex} from '../src/memory.ts';
 
 function fixture(options:{index?:MemoryIndex;approvals?:boolean[];reply?:unknown;hostAvailable?:boolean;served?:string}={}){
@@ -72,6 +74,52 @@ test('probe and publication require separate consent; probe sends synthetic text
  assert.equal(settings.mnemopi.autoRecall,false);assert.equal(settings.mnemopi.autoRetain,false);
  assert.equal(settings.mnemopi.dbPath,'/fixture/profile/omniroute/memory-fixture/mnemopi.db');
  assert.match(h.notices.join('\n'),/omp .*--config/);
+});
+
+test('an inherited nonempty query prefix blocks setup before consent or a probe',async()=>{
+ const name='MNEMOPI_EMBEDDING_QUERY_PREFIX',prior=process.env[name];
+ const prefix='fixture-prefix-not-for-display';
+ try{
+  process.env[name]=prefix;
+  const h=fixture();await h.run();
+  assert.deepEqual([h.consent.length,h.calls.length,h.files.length],[0,0,0]);
+  assert.match(h.notices.join('\n'),/MNEMOPI_EMBEDDING_QUERY_PREFIX.*dotenv.*trusted/i);
+  assert.ok(h.notices.every(message=>!message.includes(prefix)));
+
+  for(const approval of [1,2]){
+   delete process.env[name];
+   const changed=fixture();changed.changeOnConfirm(n=>{if(n===approval)process.env[name]=prefix;});
+   await changed.run();
+   assert.deepEqual([changed.calls.length,changed.files.length],[approval-1,0]);
+  }
+ }finally{if(prior===undefined)delete process.env[name];else process.env[name]=prior;}
+});
+
+test('memory check refuses non-operator and unsupported sessions without invoking a backend or credential resolver',async()=>{
+ assert.equal(typeof memory.registerMemoryCheck,'function','A local memory check must be available to the operator');
+ for(const change of ['rpc','child','busy','queued','tool','plan','detached','disabled','args','unsupported']){
+  const h=fixture();
+  const effect=()=>assert.fail('A local memory check must not use a credential resolver, gateway, or backend status');
+  const ctx=Object.assign(h.op.ctx,{ui:{notify:(message:string)=>h.notices.push(message)},memory:{status:effect},
+   modelRegistry:{getApiKeyForProvider:effect}});
+  const config={...h.op.config,memorySetup:change!=='disabled'};
+  const host={profileDir:h.op.profileDir,fetchImpl:effect,provider:{state:{config},inspection:{diagnosticSignal:h.op.signal},
+   ownsSource:()=>change!=='detached'}} as unknown as OperationHost;
+  if(change==='rpc')Object.assign(ctx,{mode:'rpc'});
+  if(change==='child')Object.assign(ctx,{agent:{kind:'sub'}});
+  if(change==='busy')Object.assign(ctx,{isIdle:()=>false});
+  if(change==='queued')Object.assign(ctx,{hasPendingMessages:()=>true});
+  if(change==='tool')Object.assign(ctx,{toolContext:{}});
+  if(change==='plan')Object.assign(ctx,{sessionModes:{getState:()=>({plan:{status:'active'}})}});
+  let command:MenuAction|undefined;
+  memory.registerMemoryCheck({add:(_path,action)=>{command=action;}} as ActionHost,host);
+  await command!.handler(change==='args'?'fixture-hidden-argument':'',ctx);
+  const text=h.notices.join('\n');
+  if(change==='unsupported')assert.match(text,/unsupported.*\/settings/s);
+  else if(change==='disabled')assert.match(text,/\/memory.*\/settings/s);
+  else if(change==='args'){assert.match(text,/Usage.*memory check/);assert.ok(!text.includes('fixture-hidden-argument'));}
+  else assert.doesNotMatch(text,/Embedding API root|Mnemopi worker/);
+ }
 });
 
 test('memory setup refuses ambiguous embedding identities and mismatched model evidence even when the dimensions agree',async()=>{

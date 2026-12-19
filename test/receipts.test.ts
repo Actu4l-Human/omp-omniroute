@@ -48,17 +48,65 @@ test('only reported costs and safe bounded route facts survive into scoped recei
   assert.ok(!JSON.stringify(h.reports).includes('cx/gpt'));
 });
 
+test('chat receipt explains body echoes, route provenance, token confidence and known subtotals without treating replay as a charge',async()=>{
+  const h=fixture(tmpdir());
+  const base={requestedModel:'combo',responseModel:'combo',upstreamProvider:'body-label',providerSource:'response',outcome:'stop',
+    reportedUsd:.001,cost:{source:'reported',usd:.001},tokens:{input:12,output:10,cacheRead:0,cacheWrite:99},
+    tokenSources:{input:'reported',output:'estimated',cacheRead:'reported',cacheWrite:'unknown'},
+    discardedAttempts:{count:2,reasons:{},tokens:8,reportedUsd:.004,unpriced:1}} as const;
+  h.receipts.recordChat(h.scope,{...base,idempotentReplay:true} as RequestRecord);
+  h.receipts.recordChat(h.scope,base as RequestRecord);
+  await h.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
+  const [live,replay]=h.reports[0].rows;
+  const detail=live.details!.join(' ');
+  assert.match(detail,/Gateway did not report a route.*repeated the requested alias/i);
+  assert.match(detail,/response provider.*body-label/i);
+  assert.doesNotMatch(detail,/Reported serving model: combo|99/);
+  assert.match(detail,/12 input reported.*10 output estimated.*cache read 0 reported.*writes unknown/i);
+  assert.match(detail,/reply \$0\.001.*other observed attempts \$0\.004.*known subtotal \$0\.005.*1 amount missing/i);
+  assert.match(replay.cells[2],/unknown/i);
+  assert.match(replay.details!.join(' '),/idempotent replay.*not.*new/i);
+  assert.doesNotMatch(replay.details!.join(' '),/\$0\.001|reply \$0\b/);
+});
+
+test('only the exact retained receipt may receive a late fallback badge',async()=>{
+  const h=fixture(tmpdir()),base={requestedModel:'fixture',outcome:'stop',cost:{source:'unknown'}} as RequestRecord;
+  const a=h.receipts.recordChat(h.scope,{...base,reportedUsd:.001,hostFallback:{}});
+  const b=h.receipts.recordChat(h.scope,{...base,reportedUsd:.002,hostFallback:{}});
+  assert.equal(a?.(),true);
+  await h.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
+  const [second,first]=h.reports[0].rows;
+  assert.doesNotMatch(second.details!.join(' '),/host-confirmed/i);
+  assert.match(first.details!.join(' '),/host-confirmed/i);
+  h.retire();assert.equal(b?.(),false);
+  assert.doesNotMatch(second.details!.join(' '),/host-confirmed/i);
+});
+
+test('aborted attempts keep observed charges and failed delivery without receiving a fallback badge',async()=>{
+  const h=fixture(tmpdir());
+  const confirm=h.receipts.recordChat(h.scope,{requestedModel:'fixture',outcome:'aborted',cost:{source:'unknown'},providerCredits:2,
+    discardedAttempts:{count:1,tokens:10,reasons:{},reportedUsd:.005}} as RequestRecord);
+  assert.equal(confirm,undefined);
+  await h.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
+  const [receipt]=h.reports[0].rows;
+  assert.deepEqual(receipt.cells,['Chat','Cancelled','Unknown']);
+  assert.match(receipt.details!.join(' '),/Final attempt USD unknown.*known subtotal \$0\.005.*1 amount missing.*2 \(not USD\)/i);
+});
+
 test('only verified semantic cache hits show zero incremental cost, not replayed charges or savings',async()=>{
   const h=fixture(tmpdir());
   const base={requestedModel:'openai/example',outcome:'stop',gatewayCostHeaderUsd:0,cost:{source:'unknown'}} as RequestRecord;
   h.receipts.recordChat(h.scope,base);
   h.receipts.recordChat(h.scope,{...base,cacheHit:true});
   h.receipts.recordChat(h.scope,{...base,cacheHit:true,reportedUsd:0,reportedCostSource:'cache-hit',
+    servedModel:'vendor/fixture',upstreamProvider:'vendor',providerSource:'header',
+    discardedAttempts:{count:1,reasons:{},tokens:4,reportedUsd:.001},
     cost:{source:'reported',usd:0},estimatedUsd:13,costSavedUsd:42,gatewayTokenHeaders:{input:28,output:2}});
   await h.receipts.command.run({...h.op,ctx:{...h.op.ctx,hasUI:false}},'');
   const rows=h.reports[0].rows;
   assert.deepEqual(rows.map(row=>row.cells[2]),['Cache hit · $0','Unknown','Unknown']);
-  assert.match(rows[0].details!.join(' '),/incremental.*replay/i);
+  assert.match(rows[0].details!.join(' '),/not a new upstream call.*Cached gateway model.*vendor\/fixture.*Cached gateway provider.*vendor/i);
+  assert.match(rows[0].details!.join(' '),/Reply \$0.*other observed attempts \$0\.001.*observed \$0\.001.*incremental.*replay/i);
   assert.match(rows[0].details!.join(' '),/input hint: 28.*output hint: 2/i);
   assert.match(rows[1].details!.join(' '),/cost hint.*unpriced/i);
   assert.doesNotMatch(JSON.stringify(rows),/13|42/);

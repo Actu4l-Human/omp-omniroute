@@ -110,6 +110,73 @@ test('semantic lookup uses cosine similarity over the approved document order an
   assert.equal(f.reports.at(-1)?.rows[0].cells[0],'Document 2');
 });
 
+test('local collection search matches full literal documents with duplicate text and does not send the filter',async()=>{
+  const f=fixture(()=>embeddings([0,1],[1,0],[1,1]));
+  const doc='x'.repeat(720)+' NeedLe[123] exact';
+  f.select([doc,'needle123',doc]);await f.run('index');
+  f.reports.length=0;
+  f.expireCatalog();
+  let signal:AbortSignal|undefined;
+  Object.assign(f.op,{interactive:true,safe:(s:string,max=160)=>s.slice(0,max)});
+  Object.assign(f.op.ctx,{agent:{kind:'main'},mode:'tui',hasUI:true,ui:{
+    custom(){},select:()=>assert.fail('private choices must not be mirrored'),
+    async searchSelect(_title:string,source:any,options:any){
+      signal=options.signal;
+      const filter=async(query:string)=>(await source.search(query,undefined,new AbortController().signal)).items;
+      assert.deepEqual((await filter('')).map((row:any)=>row.value),[0,1,2]);
+      assert.deepEqual(await filter('missing'),[]);
+      const matches=await filter('needle[123]');
+      assert.deepEqual(matches.map((row:any)=>row.value),[0,2]);
+      assert.notEqual(matches[0].label,matches[1].label);
+      return matches[1].value;
+    },
+  }});
+  let shown=false;
+  f.op.report=async(report,options)=>{
+    assert.equal(options?.private,true);assert.equal(options?.local,true);
+    assert.equal(options?.signal?.aborted,false);
+    assert.match(JSON.stringify(report),/Document 3/);assert.match(JSON.stringify(report),/NeedLe\[123\]/);
+    assert.doesNotMatch(JSON.stringify(report),/needle123/);
+    shown=true;
+  };
+  await f.run('search','local');
+  assert.equal(shown,true);
+  assert.equal(f.calls.length,1);assert.equal(f.approvals.length,1);assert.deepEqual(f.notices,[]);
+  await f.run('forget');assert.ok(signal?.aborted);
+});
+
+test('local collection view is retired on expiry and never degrades to a remote query',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture(()=>embeddings([1,0],[0,1],[1,1]));
+  f.select();await f.run('index');
+  f.reports.length=0;
+  Object.assign(f.op,{interactive:true});
+  Object.assign(f.op.ctx,{agent:{kind:'main'},mode:'tui',hasUI:true,ui:{
+    custom(){},async searchSelect(_title:string,_source:unknown,options:any){
+      t.mock.timers.tick(30*60_000);
+      assert.ok(options.signal.aborted);
+      return 0;
+    },
+  }});
+  await f.run('search','local');
+  assert.deepEqual(f.reports,[]);
+  assert.equal(f.calls.length,1);
+  await assert.rejects(f.run('search','local'),/no approved/i);
+  assert.equal(f.approvals.length,1);
+});
+
+test('private collection filtering is not exposed over RPC, agent tools, or a terminal without a local picker',async()=>{
+  for(const mode of ['rpc','tool','sub','missing']){
+    const f=fixture(()=>embeddings([1,0],[0,1],[1,1]));
+    f.select();await f.run('index');f.reports.length=0;
+    Object.assign(f.op,{interactive:mode==='missing',fromTool:mode==='tool'});
+    Object.assign(f.op.ctx,{mode:mode==='rpc'?'rpc':'tui',agent:{kind:mode==='sub'?'sub':'main'},hasUI:true,
+      ui:{select:()=>assert.fail('private labels mirrored'),input:()=>assert.fail('query sent')}});
+    await assert.rejects(f.run('search','local'),/local|main terminal/i);
+    assert.deepEqual(f.reports,[]);assert.equal(f.calls.length,1);
+  }
+});
+
 test('a collection can be selected before the first chat and stays available when OMP assigns its first wire ID',async()=>{
   const h=fixture(()=>h.calls.length===1?embeddings([0,1],[1,0],[1,1]):embeddings([1,0]));
   Object.assign(h.op,{sessionTag:undefined});

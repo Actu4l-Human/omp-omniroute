@@ -326,6 +326,8 @@ async function checkMenu(args:string[],env:Record<string,string>,media:boolean){
   const prompts=[
     {id:'menu',message:'/omniroute help media',notice:/\/omniroute media|Unknown or unavailable action/},
     {id:'local-count',message:'/omniroute context count --model fixture-chat --reserve 0 -- Hello world!',notice:/OMP estimate/},
+    {id:'mapping',message:'/omniroute model -- fixture-chat',notice:/"effectiveContext"/},
+    {id:'preview',message:'/omniroute route roles preview clear',notice:/Configured resolution; session --models restrictions|preview.*unavailable/i},
     {id:'retired',message:'/omniroute-video generate private-fixture-marker',notice:/retired/},
   ];
   const proc=Bun.spawn([...cliCommand,...options],{cwd:env.HOME,env,stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:45000});
@@ -344,10 +346,12 @@ async function checkMenu(args:string[],env:Record<string,string>,media:boolean){
       lines.push(line);
       const frame=record(JSON.parse(line));
       if(frame.type==='response')assert.equal(frame.success,true,`RPC rejected ${frame.id}`);
+      if(frame.type==='prompt_result' && step<prompts.length && frame.id===prompts[step].id)
+        assert.fail(`Command ${prompts[step].id} settled without its expected notification (${frame.status}).`);
       if(frame.type!=='extension_ui_request'||frame.method!=='notify')continue;
       const text=String(frame.message);
       notes.push(text);
-      assert.notEqual(frame.messageType,'error',`Command ${prompts[step]?.id} failed`);
+      assert.notEqual(frame.notifyType,'error',`Command ${prompts[step]?.id} failed`);
       if(!prompts[step]?.notice.test(text))continue;
       if(++step===prompts.length)await proc.stdin.end();
       else await send();
@@ -368,6 +372,15 @@ async function checkMenu(args:string[],env:Record<string,string>,media:boolean){
   assert.ok(count,'The packaged OMP host must count a synthetic snippet locally.');
   assert.deepEqual(JSON.parse(count).rows[0].cells.slice(0,3),['fixture-chat','OMP estimate','3']);
   assert.doesNotMatch(count,/Hello world/);
+  const mapping=JSON.parse(notes.find(note=>note.includes('"effectiveContext"'))!);
+  assert.equal(mapping.id,'fixture-chat');
+  assert.equal(mapping.accepted,true);
+  assert.equal(mapping.health,undefined);
+  assert.match(mapping.source,/current local discovery/i);
+  assert.match(mapping.visionWire,/OMP omits images|OMP can send images/i);
+  const preview=notes.find(note=>note.includes('Configured resolution; session --models restrictions'));
+  assert.ok(preview,'Packaged OMP should project the current session’s native preset and retry settings.');
+  assert.match(preview,/No settings, models or history were changed/);
   assert.ok(!notes.join('').includes('private-fixture-marker'));
   assert.ok(calls.slice(before).every(path=>path.endsWith('/models')||path.endsWith('/om-usage')),
     'Help, local token counting and retired commands must never submit content');
@@ -445,6 +458,33 @@ async function exerciseCli(){
   const manifest=JSON.parse(await readFile(join(extensionDir,'package.json'),'utf8'));
   const host:unknown=manifest.omp.compatibility.host;
   assert.ok(typeof host==='string');
+  const unsupported=process.argv[3]?.match(/^--expect-unsupported=(\d+\.\d+\.\d+)$/)?.[1];
+  if(unsupported){
+    assert.ok(externalCli,'Refusal checks require an explicit standalone host');
+    assert.equal(version,`omp/${unsupported}`);
+    assert.equal(satisfiesHost(unsupported,host),false,'Choose a host below the minimum');
+    // RPC needs a selected model even for local commands. Use a separate static loopback provider.
+    await writeFile(join(root,'agent','models.yml'),JSON.stringify({providers:{'smoke-only':{
+      baseUrl:`${gatewayUrl}/v1`,api:'openai-completions',apiKey:'fixture-unused',models:[{id:'unused',name:'Unused fixture'}],
+    }}}));
+    for(const args of [[],['--no-extensions','-e',extension]]){
+      const listed=record(JSON.parse(await run(['models','omniroute','--kind','all','--json',...args],false)));
+      assert.deepEqual(listed.models,[]);
+      // An absent or unloadable extension is not a successful refusal.
+      const client=new RpcClient({args:[...args,'--offline','--no-lsp','--no-skills','--no-rules','--no-context-files','--no-session','--no-title'],
+        model:'smoke-only/unused',command:cliCommand,cwd:root,env:cliEnvironment(false)});
+      try{
+        await client.start();
+        const local=(await client.getAvailableCommands()).filter(c=>c.name==='omniroute');
+        assert.equal(local.length,1);
+        assert.ok(local[0].description?.includes(host.slice(2)),'Missing local upgrade guidance');
+      }finally{await client.stop();}
+    }
+    assert.deepEqual(calls,[],'An unsupported OMP must not contact the gateway');
+    assertIsolated();
+    console.log(`OMP ${unsupported} refused before discovery: automatic and explicit packed extension loads`);
+    return;
+  }
   assert.ok(satisfiesHost(version.slice(4),host),`[R33] ${version} is outside the advertised host range ${host}`);
 
   // Use OMP's local credential store only: no inherited or fixture launch key.
@@ -567,18 +607,16 @@ async function exerciseCli(){
     await rpc.promptAndWait('/omniroute usage json',undefined,5000);
     assert.deepEqual(calls.slice(before),['/api/usage/om-usage'],'Grouped report runs locally, using stored quota only');
     assert.deepEqual(await rpc.setFastMode(true),{enabled:true,active:true});
-    if(satisfiesHost(version.slice(4),'>=19.8.3')){
-      const state=await rpc.getState();
-      assert.equal(state.fastModeSupported,true);
-      assert.equal(state.fastModeEnabled,true);
-      assert.equal(state.fastModeActive,true);
-      assert.equal(state.slowModeSupported,true);
-      assert.equal(state.planModeEnabled,false);
-      assert.equal(state.extendedContextEnabled,false);
-      assert.equal(state.computerActive,false);
-      assert.equal(state.dictationAvailable,false);
-      assert.ok(!state.advisorEnabled || state.advisors.every(item=>!item.model || !('headers' in item.model)));
-    }
+    const state=await rpc.getState();
+    assert.equal(state.fastModeSupported,true);
+    assert.equal(state.fastModeEnabled,true);
+    assert.equal(state.fastModeActive,true);
+    assert.equal(state.slowModeSupported,true);
+    assert.equal(state.planModeEnabled,false);
+    assert.equal(state.extendedContextEnabled,false);
+    assert.equal(state.computerActive,false);
+    assert.equal(state.dictationAvailable,false);
+    assert.ok(!state.advisorEnabled || state.advisors.every(item=>!item.model || !('headers' in item.model)));
     const fast=await rpc.promptAndWait('Run on the fast tier.',undefined,5000);
     assert.ok(JSON.stringify(fast).includes('0.0123'),'Reported cost missing on Fast turn');
     assert.deepEqual(await rpc.setFastMode(false),{enabled:false,active:false});
@@ -586,12 +624,10 @@ async function exerciseCli(){
     assert.equal(await rpc.setSlowMode(true),true);
     await rpc.promptAndWait('Run on the flex tier.',undefined,5000);
     await rpc.setModel('omniroute','fixture-chat');
-    if(satisfiesHost(version.slice(4),'>=19.8.3')){
-      const state=await rpc.getState();
-      assert.equal(state.fastModeSupported,false);
-      assert.equal(state.fastModeActive,false);
-      assert.equal(state.slowModeEnabled,false);
-    }
+    const standard=await rpc.getState();
+    assert.equal(standard.fastModeSupported,false);
+    assert.equal(standard.fastModeActive,false);
+    assert.equal(standard.slowModeEnabled,false);
     await assert.rejects(rpc.setFastMode(true),/Fast mode is unavailable/);
   } finally {await rpc.stop();}
   assertIsolated();
@@ -662,6 +698,17 @@ async function exerciseCli(){
   const optRoot=join(root,'opt-in');
   const optEnv={...await testEnvironment(optRoot),OMNIROUTE_JUDGMENTS:'true',OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_VIDEO:'true',OMNIROUTE_IMAGE_EDIT:'true'};
   await cp(extensionDir,join(optRoot,'agent','extensions','omniroute'),{recursive:true});
+  // A one-shot CLI may list cached rows even when disabled. Check actual traffic, not a filtered list.
+  const profileConfig=join(optEnv.PI_CODING_AGENT_DIR,'config.yml');
+  async function disabledDiscovery(action:'find'|'refresh'){
+    await writeFile(profileConfig,'disabledProviders: [omniroute, omniroute-systemone, omniroute-decisions]\n');
+    const before=calls.length;
+    const listing=await run(['models',action,...(action==='find'?['omniroute']:[]),'--kind','all','--json'],false,optEnv);
+    records(record(JSON.parse(listing)).models);
+    assert.deepEqual(calls.slice(before),[],`Disabled profiles must not contact the gateway during models ${action}`);
+    await writeFile(profileConfig,'disabledProviders: []\n');
+  }
+  await disabledDiscovery('find');
   const judges=records(record(JSON.parse(await run(judgeArgs,false,optEnv))).models);
   assert.deepEqual(judges.map(({provider,id,kind,selector})=>({provider,id,kind,selector})),[
     {provider:'omniroute-decisions',id:'openai/gpt-6-luna',kind:'judge',selector:'omniroute-decisions/openai/gpt-6-luna'},
@@ -669,6 +716,8 @@ async function exerciseCli(){
     {provider:'omniroute-systemone',id:'typesafe/jev-latest',kind:'judge',selector:'omniroute-systemone/typesafe/jev-latest'},
   ]);
   assert.ok(calls.includes('/v1/systemone/models'));
+  await disabledDiscovery('refresh');
+  console.log('Disabled standalone discovery: no gateway traffic on cold find or warm refresh; both judges available on re-enable');
   // Pin the web role to the loopback chat provider; never try a public fallback engine.
   const searchConfig=join(optRoot,'search.yml');
   await writeFile(searchConfig,JSON.stringify({modelRoles:{web:'omniroute/fixture-chat'},retry:{fallbackChains:{web:[]}}}));

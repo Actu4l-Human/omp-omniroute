@@ -2,11 +2,15 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.8.4**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
+**This checkout requires OMP 19.8.4 or a newer stable release.** Both development SDKs are pinned to **19.8.4**. On an older or unverified host, `/omniroute` gives upgrade guidance instead of registering a provider or contacting the gateway. A noninteractive model listing can simply be empty.
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
 Package version: **5.0.0**. <!-- x-release-please-version -->
+
+**Upgrading from 5.x?** Upgrade OMP first and keep one extension install. The marketplace pins one release, not one per host. If you must stay on an older host, keep your compatible v5 install or follow [upgrade and rollback](docs/configuration.md#upgrade-and-rollback). After a clean relaunch, run `/omniroute setup check`, `/omniroute status refresh` and `/omniroute route roles validate`. This does not require clearing the model cache or replacing credentials.
+
+Role comparison is now read-only. To change assignments, use **`/model` → Roles**. Changing the default there can also switch your active model. Preview a saved preset with `/omniroute route roles preview <name>` or preview clearing it with `preview clear`; apply it deliberately with `/modelpreset`. The preview shows configured candidates, not the active retry sequence or session `--models` restrictions.
 
 **Upgrading from 3.x?** This checkout replaces the separate `/omniroute-*` commands with one entry, `/omniroute`. Update shortcuts and automation **before** upgrading. Use `/omniroute help` for enabled topics or see the [migration guide](docs/configuration.md#commands). Old names are not aliases; a client that skips input hooks can send an unknown slash command to a model.
 
@@ -123,10 +127,12 @@ Use OMP’s **`/login`**, **`/model`**, **`/usage`** and **`/jobs`** as usual. O
 | I want to… | Start here |
 | --- | --- |
 | Check the connection | `/omniroute status` is local. `/omniroute doctor` checks the gateway; `/omniroute status refresh` updates discovery. |
-| Find a model | `/omniroute model` → search `kind:chat structured:yes tools:yes`. These are declarations, not a test of a live route. |
-| Understand a response | `/omniroute requests` → inspect retries, costs and fields the gateway reported dropping. |
+| Find a model | `/model` selects; `/switch` is temporary. `/omniroute model` compares declared and effective capabilities without a health call. |
+| Inspect an exact ID | `/omniroute model -- query` inspects an ID literally named `query`. `model query` requests a gateway shortlist. `model --health <id>` explicitly requests health. A typed missing ID can still trigger a single metadata lookup. |
+| Understand a response | `/omniroute requests latest` separates the requested model, reported route, replay, discarded attempts and token evidence. |
+| See what a refresh affects | `/omniroute status changes` shows changes for the current credential and the roles that reference them. |
 | Check context or cost without sending text | `/omniroute context local` for the session, `/omniroute context count` for a snippet counted locally by OMP |
-| See per-account windows and spend | `/omniroute usage` |
+| See per-account windows and spend | `/usage` for OMP's quota view; `/omniroute usage` for the limiting metric and `/omniroute usage guard` for local spend thresholds and evidence expiry. |
 | Review privacy settings | `/omniroute setup controls` |
 | Find other actions | Type `/omniroute ` and complete a topic, or use `/omniroute help usage`. Help makes no gateway request. |
 
@@ -134,11 +140,13 @@ Use OMP’s **`/login`**, **`/model`**, **`/usage`** and **`/jobs`** as usual. O
 
 Use `/omniroute requests receipts` to review recent operations and preview verified output files. For status updates **without waking the model**, use `OMNIROUTE_MONITOR_MODE=silent` with `OMNIROUTE_BACKGROUND_JOBS=true` and the relevant job service. This changes `watch`, not the delivery of `--background` jobs or Agent Hub results.
 
+**Lost the reply after a batch upload?** Do not resubmit it. With `OMNIROUTE_BATCHES=true`, open `/omniroute jobs batches` → **Recover a pending upload**. Review the exact file, endpoint and batch ID. Linking updates the local receipt only. Stopping an OMP job or watch is not a remote cancellation or a refund.
+
 For [native agent tools and job tracking](docs/configuration.md#native-omp-integrations), start with `OMNIROUTE_AGENT_TOOLS=read`. It exposes cached model discovery, explicit [gateway shortlists](docs/configuration.md#gateway-model-queries), local context preflight and route inspection, not paid inference. `approved` adds tools for the features you enable individually. With `OMNIROUTE_RETRIEVAL=true`, that includes `omniroute_health`, an authenticated, metadata-only read for an exact model; it neither runs inference nor needs paid-action approval. Paid tools still require one-time operator confirmation in the main TUI. Set `OMNIROUTE_BACKGROUND_JOBS=true` for `/jobs` tracking, or `OMNIROUTE_REMOTE_AGENTS=true` with `OMNIROUTE_JOBS=true` to start a confirmed remote assignment in Agent Hub.
 
 **A public catalog can list models without verifying your key.** `/omniroute doctor` checks credentials, models, health, overrides and usage permissions. The [diagnostics panel](docs/configuration.md#doctor-and-health) puts issues first; press **J** to print the same report as JSON without repeating the checks. An unavailable range-spend endpoint does not rule out session or project reports. These checks do not establish that your selected model works.
 
-**Live quota refresh can cost money.** By default, doctor, `/omniroute usage` and native OMP polling use stored snapshots. For one confirmed read, use `/omniroute usage live`. `OMNIROUTE_LIVE_QUOTA_REFRESH=true` allows doctor and manual usage to check `/v1/me/status`; on OMP 19.6+ native checks can also run on demand or after turns, not on idle polls. On the [reviewed gateway](docs/configuration.md#usage-permission-and-reverse-proxies), a stale shared quota can trigger upstream inference.
+**Live quota refresh can cost money.** By default, doctor, `/omniroute usage` and native OMP polling use stored snapshots. For one confirmed read, use `/omniroute usage live`. `OMNIROUTE_LIVE_QUOTA_REFRESH=true` allows doctor and manual usage to check `/v1/me/status`; native checks can also run on demand or after turns, not on idle polls. On the [reviewed gateway](docs/configuration.md#usage-permission-and-reverse-proxies), a stale shared quota can trigger upstream inference.
 
 `/omniroute status` shows the last doctor checks, possible discovery shadowing by `models.yml`, selected-model updates and chat interception readiness. The [catalog timestamp](docs/configuration.md#reading-status-and-refreshing-models) records the last successful GET without a reported fallback. **Upstream cache age is unconfirmed:** the gateway can serve an expired snapshot while refreshing it.
 
@@ -166,8 +174,8 @@ These features are **off by default**. Set only the environment variables you ne
 | `OMNIROUTE_COMPOSER=true` | Add an optional editor shape and contextual command suggestions |
 | `OMNIROUTE_SESSION_RECOVERY=true` | Restore [observed spending and operation references](docs/configuration.md#session-recovery-and-receipts) from the active branch |
 | `OMNIROUTE_REMOTE_COMPACTION=true` | Review a [manual native Responses compaction](docs/configuration.md#manual-remote-compaction) on an individually verified route |
-| `OMNIROUTE_RETRIEVAL=true` | [Search selected text](docs/configuration.md#semantic-search-and-memory) with embeddings. Approved tools can also compare models and rerank documents. |
-| `OMNIROUTE_MEMORY_SETUP=true` | Prepare a separately launched native Mnemopi configuration without copying a key or starting a migration |
+| `OMNIROUTE_RETRIEVAL=true` | [Index selected documents](docs/configuration.md#semantic-search-and-memory) with approval. `/omniroute memory search local` finds literal text privately without another embedding. Bare `memory search` is a separate, billable semantic query. |
+| `OMNIROUTE_MEMORY_SETUP=true` | Prepare a native Mnemopi overlay or use `/omniroute memory check` to verify settings without a probe, migration or memory read. Check live status separately in `/memory`. |
 
 See [optional operations](docs/configuration.md#optional-operations) for the commands and their data, cost and recovery boundaries. **Do not repeat an uncertain submission** just because a request timed out or a local save failed.
 
@@ -190,7 +198,7 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 - **This session or project:** `/omniroute usage sessions current` and `/omniroute usage spend project [name]` use session attribution. See [session filters](docs/configuration.md#gateway-sessions-and-scoped-spend).
 - **Account detail:** `/omniroute usage accounts` opens individual windows. `/omniroute usage pools [provider]` requires separate billing confirmation. See the [dashboard guide](docs/configuration.md#usage-dashboard).
 
-Run `/omniroute setup controls` while idle to review a change, or append `json` to check settings and interception readiness without opening a dialog. Changes affect subsequent chat requests across conversations sharing the **same registry**. Reloading restores the launch defaults. Even with all controls off, chat sent through the extension rejects redirects. [Sessionless CLI and worker requests](docs/configuration.md#cache-limitations-and-troubleshooting) can be refused if the extension cannot establish which live registry owns the request.
+Run `/omniroute setup controls` while idle to review a change, or append `json` to inspect current settings. Changes apply to subsequent chat requests across conversations sharing the **same registry**. `/reload` and `/refresh` do not restore launch defaults. Change a control explicitly or quit and relaunch OMP from a trusted shell. Even with all controls off, chat through the extension rejects redirects. [Sessionless CLI and worker requests](docs/configuration.md#cache-limitations-and-troubleshooting) can be refused if the extension cannot verify which registry owns the request.
 
 - `/omniroute setup controls private on` requests `no-log`, `memory-bypass` and `cache-bypass` together. The gateway may ignore these headers. This does **not** enable sticky mode or turn off local inspection. Local no-log suppresses new inspection receipts, result cards and session recovery checkpoints; it does not erase existing records or suppress separate lifecycle receipts such as batch tracking. It blocks starting or steering Persistent jobs and attaching to Agent Hub.
 - `/omniroute setup controls compression off` requests no gateway compression. `default` requests the gateway default; `inherit` removes the override. These settings do not force a prompt-cache hit.

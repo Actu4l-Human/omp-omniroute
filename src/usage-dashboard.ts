@@ -213,7 +213,12 @@ export function usageDashboard(options:DashboardOptions) {
       case 'pageDown':move(index+pageSize());break;
       case 'home':move(0);break;
       case 'end':move(Infinity);break;
-      case 'enter':if(view){detail=!detail;pager.reset();update();}break;
+      case 'enter':if(view){
+        detail=!detail;
+        // Re-evaluate scoped quota/guard freshness on opening details, without
+        // another request or a timer. Session drill-in owns its loaded view.
+        if(tab==='sessions'){pager.reset();update();}else present();
+      }break;
       case 'escape':
         if(detail){detail=false;pager.reset();update();}
         else if(returnIndex!==undefined)sessionAction('session-back');

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {GatewayError} from '../src/gateway.ts';
+import {mapCatalog,readConfig} from '../src/catalog.ts';
+import type {Model} from '@oh-my-pi/pi-ai';
 import {onlineActions,onlineCommands} from '../src/online-tools.ts';
+import {inspectionActions} from '../src/preflight.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
 const key='fixture-credential';
@@ -35,8 +38,9 @@ function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occu
     report:async(report:OperationReport)=>{assert.equal(current,true);reports.push(report);},
   } as unknown as Operation;
   const run=(command:string,args:string)=>onlineCommands.find(item=>item.name===command)!.run(op,args);
-  const call=(action:string,input:Record<string,unknown>)=>onlineActions.find(item=>item.name===`omniroute_${action}`)!.run(op,input);
-  return {requests,approvals,reports,files,run,call};
+  const call=(action:string,input:Record<string,unknown>)=>(onlineActions.find(item=>item.name===`omniroute_${action}`)??
+    inspectionActions.find(item=>item.name===`omniroute_${action}`))!.run(op,input);
+  return {requests,approvals,reports,files,run,call,op};
 }
 
 test('Responses estimates include true context headroom and send only explicitly supplied text',async()=>{
@@ -497,6 +501,78 @@ test('local preflight reports context without a gateway token request or online 
   assert.equal(f.approvals.length,0);
   assert.equal(f.requests.length,0);
   assert.match(JSON.stringify(f.reports),/fixture-model/);
+});
+
+function capacityFixture(window:number,ceiling?:number,verifiedMaximum?:number){
+  const h=fixture(undefined,{enabled:false});
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://gateway.example/mounted/v1'});
+  const id='fixture/active',other='fixture/alternate';
+  const catalog=mapCatalog({data:[{id,context_length:128000,max_input_tokens:ceiling,max_output_tokens:12000,
+    pricing:{input:1,output:2,long_context:{threshold:80000,inclusive:true,input:4,output:8}}},
+    {id:other,context_length:96000,max_output_tokens:10000}]},config,
+    verifiedMaximum?{[id]:{max_context_window:verifiedMaximum}}:{},true,{fresh:true,trustedOverrides:true});
+  const models=catalog.models.map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,contextWindow:model.id===id?window:96000} as Model));
+  let selected=models[0];
+  const breakdown=()=>({model:selected,usedTokens:80000,contextWindow:window,categories:[],freeTokens:0,
+    autoCompactBufferTokens:4000,thresholdTokens:window-4000,snapcompact:{savedTokens:150}});
+  const ctx={models:{list:()=>models,current:()=>selected},getContextUsage:()=>({tokens:80000,contextWindow:window}),
+    getContextBreakdown:async()=>breakdown()};
+  Object.assign(h.op,{ctx,config,catalog,requests:[{requestedModel:id,contextWindow:72000}]});
+  return {...h,id,other,ctx,switchModel(){selected=models[1];},breakdown};
+}
+
+test('local preflight distinguishes standard, extended, verified and observed windows from the pricing breakpoint',async()=>{
+  for(const {window,ceiling,maximum,usable,overflow} of [
+    {window:64000,ceiling:undefined,usable:'64000',overflow:true},
+    {window:128000,ceiling:undefined,usable:'128000',overflow:false},
+    {window:256000,ceiling:undefined,maximum:256000,usable:'256000',overflow:false},
+    {window:256000,ceiling:undefined,usable:'128000',overflow:false},
+    {window:128000,ceiling:60000,usable:'60000',overflow:true},
+  ]){
+    const h=capacityFixture(window,ceiling,maximum);
+    await h.call('preflight',{outputTokens:12001});
+    const report=h.reports[0];
+    const facts=Object.fromEntries(report.rows.map(row=>row.cells));
+    assert.equal(facts['OMP active window'],String(window));
+    assert.equal(facts['Usable input window'],usable);
+    assert.equal(facts['Gateway declared context length'],'128000');
+    assert.equal(facts['Last routed window'],'72000');
+    assert.equal(facts['Next input · uncached'],'$0.32');
+    assert.match(JSON.stringify(report),/output cap/);
+    assert.match(JSON.stringify(report),/Estimated local compaction savings/);
+    assert.equal(report.notes?.some(note=>note.includes('exceeds the usable input window')),overflow);
+    assert.deepEqual(h.approvals,[]);assert.deepEqual(h.requests,[]);
+  }
+});
+
+test('preflight marks an inactive exact model as a projection and drops a result after the active model changes',async()=>{
+  const h=capacityFixture(64000);
+  await h.run('context local',h.other);
+  const rows=Object.fromEntries(h.reports[0].rows.map(row=>row.cells));
+  assert.equal(rows['OMP projected window'],'96000');
+  assert.equal(rows['OMP active window'],undefined);
+  assert.match(JSON.stringify(h.reports),/tokenization may differ/);
+  const stale=capacityFixture(64000);
+  stale.ctx.getContextBreakdown=async()=>{
+    const old=stale.breakdown();stale.switchModel();return old;
+  };
+  await stale.run('context local',stale.id);
+  assert.deepEqual(stale.reports,[]);
+  assert.deepEqual(stale.requests,[]);
+});
+test('preflight does not treat an OMP fallback or a replayed route limit as verified capacity',async()=>{
+  const h=capacityFixture(64000);
+  const original=h.op.catalog.metadata.get(h.id)!;
+  h.op.catalog.metadata.set(h.id,{...original,raw:{id:h.id},limits:{contextWindow:8192,maxTokens:2048}});
+  Object.assign(h.op,{requests:[{requestedModel:h.id,contextWindow:8000,cacheHit:true}]});
+  await h.run('context local',h.id);
+  const facts=Object.fromEntries(h.reports[0].rows.map(row=>row.cells));
+  assert.equal(facts['OMP active window'],'64000');
+  assert.match(facts['Mapped input window'],/fallback; not verified/);
+  assert.equal(facts['Usable input window'],undefined);
+  assert.equal(facts['Last routed window'],undefined);
+  assert.match(JSON.stringify(h.reports),/Effective input capacity is unknown/);
+  assert.deepEqual(h.requests,[]);
 });
 
 test('a malformed local preflight does not fall through to a paid token count',async()=>{

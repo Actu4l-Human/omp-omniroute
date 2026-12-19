@@ -14,6 +14,7 @@ const id='01234567-89ab-4cde-8fab-0123456789ab',otherId='01234567-89ab-4cde-8fab
 const secret='fixture-effective-key',prompt='A standalone private prompt.';
 const expiresAt=new Date(Date.now()+60*60_000).toISOString();
 const pending={recovery:{id,state:'pending',expiresAt,poll:'https://private.invalid/untrusted'}};
+const drain=()=>{const {promise,resolve}=Promise.withResolvers<void>();setImmediate(resolve);return promise;};
 const completion={object:'chat.completion',choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content:'Private \u001b[31manswer\u001b[0m\nSecond line.',reasoning_content:'Hidden reasoning'}}],usage:{cost:0.125}};
 const row=(id:string,api_format:string)=>({id,root:id.split('/')[1],owned_by:'vendor',api_format,input_modalities:['text'],pricing:{input:1,output:2}});
 
@@ -286,6 +287,18 @@ test('watch observes a completed recovery without releasing private result text'
   assert.equal(f.requests[1]?.options.method,'GET');assert.equal(f.costs.length,1);
 });
 
+test('quota recovery watch honors Retry-After without resending private input',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture();await f.run(`recovery start ${model}`);const watcher=f.watch();
+  await f.run(`recovery watch ${id}`);
+  f.response(()=>{throw new GatewayError('private','http',429,undefined,undefined,20);});
+  const done=watcher.run('job-1');
+  await drain();f.complete();t.mock.timers.tick(19_999);await drain();assert.equal(f.requests.length,2);
+  t.mock.timers.tick(1);assert.match(await done,/completed/);
+  assert.deepEqual(f.requests.map(({options})=>options.method),['POST','GET','GET']);
+  assert.equal(f.costs.length,1);
+});
+
 test('cancellation stops only the exact monitor after matching acknowledgement',async()=>{
   const f=fixture();await f.run(`recovery start ${model}`);
   f.response((_path,options)=>{options.onRecoveryResponse?.(202,false);return {recovery:{...pending.recovery,id:otherId}};});
@@ -302,4 +315,43 @@ test('cancellation stops only the exact monitor after matching acknowledgement',
   ]);
   assert.deepEqual(f.stopped,['job-1']);
   assert.doesNotMatch(JSON.stringify(f.notices),new RegExp(id));
+});
+
+test('an early cancelled status does not deliver before the explicit delete is acknowledged',async()=>{
+  const f=fixture(),reply=Promise.withResolvers<unknown>(),started=Promise.withResolvers<void>();
+  await f.run(`recovery start ${model}`);const watcher=f.watch();
+  await f.run(`recovery watch ${id}`);
+  const terminal={recovery:{id,state:'cancelled'}};
+  f.response((_path,options)=>{
+    options.onRecoveryResponse?.(200,false);
+    if(options.method==='DELETE'){started.resolve();return reply.promise;}
+    return terminal;
+  });
+  const cancel=f.run(`recovery cancel ${id}`);await started.promise;
+  const done=assert.rejects(watcher.run('job-1'),/stopped locally.*confirmed remote cancellation/i);
+  await drain();assert.deepEqual(f.progress,[]);
+  reply.resolve(terminal);await cancel;await done;
+  assert.equal(f.notices.filter(notice=>/Quota recovery cancelled/i.test(notice)).length,1);
+  assert.deepEqual(f.stopped,['job-1']);
+});
+
+test('cancelled quota recovery withholds charge and terminal delivery from an in-flight completion',async()=>{
+  const f=fixture(),late=Promise.withResolvers<unknown>(),evidence:unknown[]=[];
+  Object.assign(f.op,{observeTerminal:(_target:string,receipt:unknown)=>evidence.push(receipt)});
+  await f.run(`recovery start ${model}`);const watcher=f.watch();
+  await f.run(`recovery watch ${id}`);
+  f.response((_path,options)=>{
+    if(options.method==='DELETE'){
+      options.onRecoveryResponse?.(200,false);return {recovery:{id,state:'cancelled'}};
+    }
+    options.onRecoveryResponse?.(200,true);return late.promise;
+  });
+  const done=assert.rejects(watcher.run('job-1'),/stopped locally.*confirmed remote cancellation/i);
+  await drain();await f.run(`recovery cancel ${id}`);
+  late.resolve(completion);await done;
+  assert.equal(f.notices.filter(notice=>/Quota recovery cancelled/i.test(notice)).length,1);
+  assert.deepEqual(f.costs,[]);
+  assert.partialDeepStrictEqual(evidence,[{operation:'job',outcome:'cancelled',route:{transport:'openai-completions'}}]);
+  assert.match(JSON.stringify(f.receipts),/cancelled/);
+  assert.doesNotMatch(JSON.stringify([evidence,f.notices,f.progress]),/01234567-89ab|Hidden reasoning|private.*answer/i);
 });

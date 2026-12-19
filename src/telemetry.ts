@@ -63,8 +63,17 @@ export interface GatewayHints {
   gatewayCostHeaderUsd?:number;
   gatewayTokenHeaders?:{input?:number;output?:number};
 }
+type TokenSource='reported'|'estimated'|'unknown';
+type TokenField='input'|'output'|'cacheRead'|'cacheWrite';
+type TokenSources=Partial<Record<TokenField,TokenSource>>;
+
 export interface RequestRecord extends GatewayHints {
   requestedModel:string; servedModel?:string; responseModel?:string; upstreamProvider?:string; requestId?:string;
+  /** Provenance of upstreamProvider; body labels are not gateway route evidence. */
+  providerSource?:'header'|'response';
+  /** Explicit gateway replay marker, independent of semantic cache and incremental price. */
+  idempotentReplay?:true;
+  hostFallback?:{confirmed?:true};
   routingDecision?:string; gatewayVersion?:string; status?:number; observedResponses:number;
   /** Additional gateway routing attempts reported for the final response. Omission is not proof of zero. */
   fallbackAttempts?:number;
@@ -91,6 +100,10 @@ export interface RequestRecord extends GatewayHints {
   /** Allowlisted sticky OMP serialization changes, including flips during a replay. */
   providerLatches?:Partial<Record<ProviderLatchName,number>>;
   tokens?:{input?:number;output?:number;reasoning?:number;cacheRead?:number;cacheWrite?:number;total?:number};
+  /** Valid wire counters on the final attempt (bit mask). Older records omit this witness. */
+  suppliedTokens?:number;
+  /** Explicit wire evidence, independent of native counts and price. Supplied dimensions without a source are unmarked. */
+  tokenSources?:TokenSources;
   cost:{source:'reported'|'estimated'|'unknown';usd?:number};
   /** Catalog estimate before any accounting override, explicit incremental bill, and final OMP total. */
   estimatedUsd?:number; reportedUsd?:number; reportedCostSource?:UsageCost['source']|'cache-hit'; ompTotalUsd?:number;
@@ -101,7 +114,7 @@ export interface RequestRecord extends GatewayHints {
   rateLimits?:Record<string,string>;
   /** Forwarded quota for the serving upstream account, not for the caller's gateway key. */
   codexQuota?:CodexQuota;
-  /** Unpriced attempts lack reported USD; unpriced is explicit when mixed with reported amounts. */
+  /** Unpriced attempts lack reported USD. Zero reported USD is a known amount. */
   discardedAttempts?:{count:number;reasons:Record<string,number>;tokens:number;reportedUsd?:number;unpriced?:number};
   /** Tier sent on the wire: an OpenAI `service_tier` or Claude `speed` literal. Absent until a request payload was observed. */
   requestedTier?:RequestedTier;
@@ -117,6 +130,47 @@ export interface RequestRecord extends GatewayHints {
 }
 const obj=(v:unknown):Record<string,unknown> => v && typeof v==='object' && !Array.isArray(v)?v as Record<string,unknown>:{};
 const literal=<T extends string>(v:unknown,allow:readonly T[]):v is T=>typeof v==='string'&&(allow as readonly string[]).includes(v);
+const TOKEN_FIELDS=['input','output','cacheRead','cacheWrite'] as const;
+const TOKEN_SOURCE_VALUES=['reported','estimated','unknown'] as const;
+const WIRE_TOKEN_FIELDS={input:'input',output:'output',cacheRead:'cacheRead',cacheWrite:'cacheCreation'} as const;
+
+/** The raw transports and response metadata hooks must agree on a semantic hit. */
+export function confirmedCacheHit(cache:unknown,hit:unknown):boolean {
+  return hit==='true'||hit!=='false'&&cache==='HIT';
+}
+
+// Preserve explicit null as invalid rather than mistaking it for an omitted counter.
+const counter=(fields:Record<string,unknown>,key:string):unknown=>fields[key]===null?false:fields[key];
+const validTokenCounter=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
+
+/** The SDK can normalize an absent wire counter to zero; keep that value for
+ * diagnostics, but require a wire witness before using it as token evidence. */
+export function suppliedTokenValue(row:RequestRecord,field:TokenField):number|undefined {
+  if(row.suppliedTokens!==undefined && !(row.suppliedTokens&(1<<TOKEN_FIELDS.indexOf(field))))return;
+  const value=row.tokens?.[field];
+  return validTokenCounter(value)?value:undefined;
+}
+
+function cacheTierCounter(value:unknown,five:string,hour:string):unknown {
+  if(value===undefined)return;
+  const tiers=obj(value);
+  const first=tiers[five],second=tiers[hour];
+  if(validTokenCounter(first)&&(second===undefined||validTokenCounter(second)))return first;
+  if(first===undefined&&validTokenCounter(second))return second;
+  return false;
+}
+function wireToken(fields:Record<string,unknown>,name:TokenField):unknown {
+  if(name==='input')return counter(fields,'prompt_tokens')??counter(fields,'input_tokens');
+  if(name==='output')return counter(fields,'completion_tokens')??counter(fields,'output_tokens');
+  const details=obj(fields.prompt_tokens_details??fields.input_tokens_details);
+  if(name==='cacheRead')return counter(details,'cached_tokens')??counter(fields,'cache_read_input_tokens')??
+    counter(fields,'cached_tokens')??counter(fields,'prompt_cache_hit_tokens')??counter(fields,'cachedContentTokenCount');
+  // Unlike Responses cache-write buckets, the Anthropic TTL breakdown only
+  // partitions an existing write count; DeepSeek misses are uncached input.
+  return counter(details,'cache_creation_tokens')??counter(details,'cache_write_tokens')??counter(fields,'cache_creation_input_tokens')??
+    counter(fields,'cache_created_input_tokens')??counter(fields,'cache_write_tokens')??
+    cacheTierCounter(details.cache_write_tokens_details??fields.cache_write_tokens_details,'ttl_30m_tokens','ttl_12h_tokens');
+}
 function nonemptyError(value:unknown):Record<string,unknown>|undefined {
   if(!value||typeof value!=='object'||Array.isArray(value))return;
   for(const key in value)if(Object.hasOwn(value,key))return value as Record<string,unknown>;
@@ -311,12 +365,43 @@ export interface AttemptObserver {
 }
 export function createRequestObserver(modelId:string,pricingStatus:string|undefined,started=Date.now(),secrets:string[]=[],inspect=true,requestedContextWindow?:number) {
   let info:Partial<RequestRecord>={};let attempts=0,reasoningTokens:number|undefined;
+  let tokenSources:TokenSources|undefined, suppliedTokens=0;
   type ObserveUsage=(usage:Record<string,unknown>,event:string)=>void;
+  function noteTokenSources(fields:Record<string,unknown>):void {
+    const raw=Object.hasOwn(fields,'usage_evidence')?fields.usage_evidence:fields.usageEvidence;
+    const evidence=obj(raw);
+    const invalidEvidence=raw!==undefined&&evidence!==raw;
+    for(let i=0;i<TOKEN_FIELDS.length;i++){
+      const name=TOKEN_FIELDS[i],key=WIRE_TOKEN_FIELDS[name],bit=1<<i;
+      const hasMarker=Object.hasOwn(evidence,key);
+      const source=obj(evidence[key]).source;
+      const valid=literal(source,TOKEN_SOURCE_VALUES);
+      const count=wireToken(fields,name);
+      if(count===undefined){
+        // An explicit unknown dimension without a counter can describe a
+        // placeholder, but sparse frames cannot relabel earlier counters.
+        if(!(suppliedTokens&bit)&&hasMarker&&(!valid||source==='unknown'))(tokenSources??={})[name]='unknown';
+        continue;
+      }
+      if(!validTokenCounter(count)){
+        suppliedTokens&=~bit;
+        (tokenSources??={})[name]='unknown';
+        continue;
+      }
+      suppliedTokens|=bit;
+      if(invalidEvidence)(tokenSources??={})[name]='unknown';
+      else if(hasMarker)(tokenSources??={})[name]=valid?source:'unknown';
+      else if((name==='input'||name==='output')&&fields.estimated!==undefined&&fields.estimated!==false){
+        (tokenSources??={})[name]=fields.estimated===true?'estimated':'unknown';
+      }else if(tokenSources)delete tokenSources[name];
+    }
+  }
   const noteUsage=(usage:unknown,event:string,observe?:ObserveUsage)=>{
     if(!usage||typeof usage!=='object'||Array.isArray(usage))return;
     const fields=usage as Record<string,unknown>;
     observe?.(fields,event);
     if(inspect){
+      noteTokenSources(fields);
       const details=obj(fields.output_tokens_details);
       const count=nonnegative(obj(fields.completion_tokens_details).reasoning_tokens)??
         nonnegative(details.reasoning_tokens)??nonnegative(details.thinking_tokens);
@@ -361,6 +446,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   let streamErrorCode:StreamErrorCode|undefined;
   const resetAttempt=()=>{
     info={};served=reasoningTokens=streamErrorCode=undefined;emptyRetry=streamFailure=modelUnavailable=false;
+    tokenSources=undefined;suppliedTokens=0;
   };
   const retireFailure=()=>{
     if(failed||streamFailure)priorFailures++;
@@ -401,7 +487,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       }
       const cache=h['x-omniroute-cache'],hit=h['x-omniroute-cache-hit'];
       // Keep the explicit HIT accounting contract independent of local eligibility.
-      const confirmedHit=hit==='true'||hit!=='false'&&cache==='HIT';
+      const confirmedHit=confirmedCacheHit(cache,hit);
       const headerCost=headerUsd(h['x-omniroute-response-cost']);
       if(confirmedHit&&headerCost===0){
         info.reportedUsd=0;
@@ -418,6 +504,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       info.cacheStatus=confirmedHit?'hit':cache==='BYPASS'||cacheEligibility==='bypass'?'bypass':
         cache==='INELIGIBLE'||cacheEligibility==='ineligible'?'ineligible':cache==='MISS'&&cacheEligibility==='eligible'?'miss':'unknown';
       info.cacheHit=confirmedHit?true:info.cacheStatus==='miss'?false:undefined;
+      if(h['x-omniroute-idempotent']==='true')info.idempotentReplay=true;
       if(confirmedHit){
         const similarity=headerUsd(h['x-omniroute-cache-similarity']);
         if(similarity!==undefined&&similarity<=1)info.cacheSimilarity=similarity;
@@ -431,6 +518,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       }
       info.requestId=text(h['x-omniroute-request-id'])??text(response.requestId);
       info.upstreamProvider=routeLabel(h['x-omniroute-provider'],secrets);
+      if(info.upstreamProvider!==undefined)info.providerSource='header';
       info.servedModel=routeLabel(h['x-omniroute-model'],secrets);
       const decision=text(h['x-omniroute-decision']);
       info.routingDecision=placeholder?decision?.replace(/(?:^|;\s*)latency_ms=0(?=;|$)/,'').replace(/^;\s*/,'')||undefined:decision;
@@ -439,7 +527,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const header=(name:string)=>h[name];
       accountRouting(header);
       // A semantic hit can replay metadata from a different upstream account.
-      if(!confirmedHit&&info.status!==undefined&&(info.status>=200&&info.status<300||info.status===429))accountQuota(header);
+      if(!confirmedHit&&!info.idempotentReplay&&info.status!==undefined&&(info.status>=200&&info.status<300||info.status===429))accountQuota(header);
       const emergency=h['x-omniroute-emergency-fallback'];
       if(typeof emergency==='string'&&emergency.length<=330){
         const pair=emergency.match(/^from=([^;]+); to=([^;]+)$/);
@@ -531,8 +619,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         if(type==='response.in_progress'&&keepalive)return;
         // Feed counters for sparse terminal receipts without treating
         // provisional envelope usage as a settlement.
-        if(observe&&provisional&&!keepalive&&response.usage&&typeof response.usage==='object'&&!Array.isArray(response.usage)){
-          observe(response.usage as Record<string,unknown>,type);
+        if(provisional&&!keepalive&&response.usage&&typeof response.usage==='object'&&!Array.isArray(response.usage)){
+          const usage=response.usage as Record<string,unknown>;
+          observe?.(usage,type);
+          if(inspect)noteTokenSources(usage);
         }
         const envelope=terminal?response.usage:type==='message_start'?obj(frame.message).usage:frame.usage;
         if(envelope!==frame.usage)noteUsage(envelope,type,observe);
@@ -549,9 +639,12 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
           info.reasoningSummaryObserved=true;
         }
         // Chat chunks name the model at the top level; Responses and Messages name it inside their envelope.
-        const envelopeModel=type==='message_start'?obj(frame.message).model:response.model;
-        info.responseModel??=responseLabel(frame.model)??responseLabel(envelopeModel);
-        info.upstreamProvider??=routeLabel(frame.provider,secrets);
+        const reply=type==='message_start'?obj(frame.message):response;
+        info.responseModel??=responseLabel(frame.model)??responseLabel(reply.model);
+        if(info.upstreamProvider===undefined){
+          const provider=routeLabel(frame.provider,secrets)??routeLabel(reply.provider,secrets);
+          if(provider!==undefined){info.upstreamProvider=provider;info.providerSource='response';}
+        }
         info.requestId??=text(frame.id);
         // Latest recognized wire tier wins; never infer it from the request.
         if(terminal)noteServed(response.service_tier,OPENAI_TIERS);
@@ -585,7 +678,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const bucket=reason==='empty-completion'||reason==='provider-error'?reason:'other';
       discardedReasons[bucket]=(discardedReasons[bucket]??0)+1;
       discardedTokens+=nonnegative(obj(obj(message).usage).totalTokens)??0;
-      if(info.reportedUsd===undefined)discardedUnpriced++;
+      if(info.reportedUsd===undefined||info.idempotentReplay||(info.cacheHit===true&&info.reportedCostSource!=='cache-hit'))discardedUnpriced++;
       else discardedUsd=(discardedUsd??0)+info.reportedUsd;
       if(reason==='provider-error')failed=true;
       retireFailure();
@@ -628,9 +721,11 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
           input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens),
           ...(reasoningTokens!==undefined?{reasoning:reasoningTokens}:{}),
         },
+        ...(inspect?{suppliedTokens}:{}),
+        ...(tokenSources&&Object.keys(tokenSources).length?{tokenSources:{...tokenSources}}:{}),
         ompTotalUsd,estimatedUsd,
         ...(discardedCount>0?{discardedAttempts:{count:discardedCount,reasons:{...discardedReasons},tokens:discardedTokens,
-          ...(discardedUsd!==undefined?{reportedUsd:discardedUsd,...(discardedUnpriced?{unpriced:discardedUnpriced}:{})}:{})}}:{}),
+          ...(discardedUsd!==undefined?{reportedUsd:discardedUsd}:{}),...(discardedUnpriced?{unpriced:discardedUnpriced}:{})}}:{}),
         cost:{source,...(source!=='unknown'?{usd:info.reportedUsd??estimatedUsd}:{})},
       };
     },

@@ -174,7 +174,7 @@ export async function fetchSpend(config:Config,key:string|undefined,range:SpendR
         const shares=modelShares(report);
         if(shares)report.modelShares=shares;
       }
-      if(!report.dailyTruncated)recordSpend(report,config.baseUrl,key);
+      recordSpend(report,config.baseUrl,key,Date.now());
     }
     return report;
   }

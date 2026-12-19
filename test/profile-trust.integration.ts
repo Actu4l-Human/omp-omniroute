@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import type {Model,streamSimple} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {testEnvironment} from './run-bun.ts';
@@ -146,7 +147,7 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
     }
   }
 
-  const {installOmniRoute}=await import('../src/extension.ts');
+  const {installOmniRoute}=await import('../src/install.ts');
   const {AuthStorage,streamSimple}=await import('@oh-my-pi/pi-ai');
   const {ModelRegistry}=await import('@oh-my-pi/pi-coding-agent/config/model-registry');
   const {closeModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
@@ -432,6 +433,51 @@ if(process.argv[2]==='--profile-probe'){
   for(const phase of Object.keys(layeredCases)){
     test(`[H2] Layered project dotenv: ${phase}`,()=>exercise(cleanProfile,phase),phase.startsWith('restart-')?55000:20000);
   }
+  test('[D15] standalone model find and refresh honor the selected profile without session_start',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'omp-disabled-listing-'));
+    const ledger:string[]=[];
+    const server=Bun.serve({port:0,hostname:'127.0.0.1',fetch(request){
+      const {pathname}=new URL(request.url);
+      ledger.push(`${request.method} ${pathname}`);
+      if(pathname==='/v1/models')return Response.json({data:[{id:'fixture-chat'}]});
+      if(pathname==='/v1/systemone/models')return Response.json({data:[
+        {id:'fixture-systemone',type:'decisions',api_format:'systemone'},
+        {id:'fixture-decisions',type:'decisions',api_format:'decisions'},
+      ]});
+      return new Response(null,{status:404});
+    }});
+    try{
+      const env=await testEnvironment(root);
+      delete env.PI_CODING_AGENT_DIR;
+      Object.assign(env,{OMP_PROFILE:'isolated-cli',OMNIROUTE_API_KEY:'fixture-profile-key',
+        OMNIROUTE_BASE_URL:`http://127.0.0.1:${server.port}/v1`,OMNIROUTE_JUDGMENTS:'true'});
+      const agent=join(root,'.omp','profiles','isolated-cli','agent');
+      await mkdir(agent,{recursive:true});
+      const config=join(agent,'config.yml');
+      const cli=new URL('../node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js',import.meta.url);
+      const extension=new URL('../index.ts',import.meta.url);
+      const run=async(action:'find'|'refresh')=>{
+        const child=Bun.spawn([process.execPath,'--no-env-file',cli,'models',action,...(action==='find'?['omniroute']:[]),
+          '--kind','all','--json','--no-extensions','-e',extension].map(value=>value instanceof URL?fileURLToPath(value):value),
+          {env,cwd:root,stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:6000});
+        const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+        assert.equal(code,0,stderr);
+        return (JSON.parse(stdout).models as {provider:string;id:string}[]).filter(row=>row.provider.startsWith('omniroute'));
+      };
+      await writeFile(config,'disabledProviders:\n  - omniroute\n  - omniroute-systemone\n');
+      assert.deepEqual((await run('find')).map(row=>row.id),['fixture-decisions']);
+      assert.deepEqual(ledger,['GET /v1/systemone/models']);
+      await writeFile(config,'disabledProviders: []\n');
+      assert.deepEqual((await run('refresh')).map(row=>row.id).sort(),['fixture-chat','fixture-decisions','fixture-systemone']);
+      assert.ok(ledger.includes('GET /v1/models'));
+      await writeFile(config,'disabledProviders:\n  - omniroute\n  - omniroute-systemone\n  - omniroute-decisions\n');
+      ledger.length=0;
+      await run('find');
+      await run('refresh');
+      assert.deepEqual(ledger,[],'A warm disabled provider must not send any catalog request');
+    }finally{server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+  },15000);
+
   for(const phase of Object.keys(privacyCases)){
     test(`[H2] OmniRoute chat privacy: ${phase}`,()=>exercise(cleanProfile,phase),20000);
   }

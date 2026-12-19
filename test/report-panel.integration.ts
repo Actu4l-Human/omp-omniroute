@@ -7,6 +7,7 @@ import {pickOperationLabel} from '../src/operation-picker.ts';
 import {runOperation,type Operation} from '../src/operations.ts';
 import {jobCommands} from '../src/jobs.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
 import {UsageInsights} from '../src/usage-insights.ts';
@@ -35,6 +36,7 @@ test('recovered text stays in the private terminal sheet, never in OMP job outpu
         const term=createTestTerminal(()=>({layer:root}),size());
         try{term.focus(root);term.render();screens.push(term.screen().join('\n'));term.press('escape');}finally{term.dispose();}
       }}} as unknown as ExtensionContext;
+  recordCatalogAcceptance(provider.state,catalog,ctx.modelRegistry);
   const dispatch=async(args:string)=>runOperation({provider,ctx,store,activity,fetchImpl:async(url,init)=>{
     const request=new Request(url,init),headers=request.headers;
     calls.push(`${request.method} ${request.url}`);

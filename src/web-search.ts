@@ -68,6 +68,7 @@ function searchResponse(data:Record<string,unknown>,results:unknown[],limit:numb
   }
   const response:SearchResponse={provider:searchProvider,sources};
   if(typeof data.provider==='string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(data.provider) && !containsCredential(data.provider,secrets))response.model=data.provider;
+  if(data.cached===true)return response;
   const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens;
   if(count(queries))response.usage={searchRequests:queries};
   if(count(tokens)){
@@ -115,7 +116,7 @@ function searchBody(query:string,limit:number,recency:SearchParams['recency'],pa
 const metricsScope='search-metrics';
 const maxMetricScopes=128;
 const add=(a:number,b:number)=>Math.min(Number.MAX_SAFE_INTEGER,a+b);
-type SearchTotals={responses:number;cached:number;queries?:number;tokens?:number;cost?:number};
+type SearchTotals={responses:number;cached:number;queries?:number;tokens?:number;reported?:number;listPrice?:number;missingCost:number};
 
 /** In-memory aggregates only: no query text, fingerprints, results or upstream labels. */
 export class SearchMetrics {
@@ -126,25 +127,29 @@ export class SearchMetrics {
   clear():void {this.#totals.clear();this.#generation++;}
 
   record(scope:string,data:Record<string,unknown>):void {
-    const totals=this.#totals.get(scope)??{responses:0,cached:0};
+    const totals=this.#totals.get(scope)??{responses:0,cached:0,missingCost:0};
     this.#totals.delete(scope);
     if(this.#totals.size>=maxMetricScopes)this.#totals.delete(this.#totals.keys().next().value!);
     this.#totals.set(scope,totals);
     totals.responses=add(totals.responses,1);
-    const cached=data.cached===true;
-    if(cached)totals.cached=add(totals.cached,1);
-    const usage=asRecord(data.usage);
-    const queries=cached?0:usage?.queries_used,tokens=cached?undefined:usage?.llm_tokens,cost=cached?0:usage?.search_cost_usd;
+    // A cache/coalescing response may replay the original usage verbatim; it
+    // is not a second measurement, nor evidence of a newly reported $0.
+    if(data.cached===true){totals.cached=add(totals.cached,1);return;}
+    const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens,cost=usage?.search_cost_usd;
     if(count(queries))totals.queries=add(totals.queries??0,queries);
     if(count(tokens))totals.tokens=add(totals.tokens??0,tokens);
-    if(typeof cost==='number' && Number.isFinite(cost) && cost>=0 && cost<=Number.MAX_SAFE_INTEGER)totals.cost=add(totals.cost??0,cost);
+    if(typeof cost==='number' && Number.isFinite(cost) && cost>=0 && cost<=Number.MAX_SAFE_INTEGER){
+      const origin=usage?.cost_source==='provider_reported'?'reported':'listPrice';
+      totals[origin]=add(totals[origin]??0,cost);
+    }else totals.missingCost=add(totals.missingCost,1);
   }
 
   stats(scope:string):string[]|undefined {
     const totals=this.#totals.get(scope);
     if(!totals)return;
+    const usd=(value:number|undefined)=>value===undefined?'—':`$${Number(value.toPrecision(12))}`;
     return [String(totals.responses),String(totals.cached),String(totals.queries??'—'),String(totals.tokens??'—'),
-      totals.cost===undefined?'—':`$${Number(totals.cost.toPrecision(12))}`];
+      usd(totals.reported),usd(totals.listPrice),String(totals.missingCost)];
   }
 }
 
@@ -214,9 +219,10 @@ export function searchCommands(metrics:SearchMetrics):OperationCommand[] {
     if(action && action!=='stats')throw invalidInput('Usage: /omniroute online search [stats|providers|query [--provider ID] -- text]');
     if(!op.current())return;
     const cells=metrics.stats(op.hash(metricsScope));
-    await op.report({title:'omniroute search stats',headers:['Responses','Cached','Reported queries','Reported tokens','Reported cost'],
+    await op.report({title:'omniroute search stats',headers:['Responses','Cached/coalesced','Known queries','Known tokens','Provider-reported','List-price estimate','Costs missing'],
       rows:cells?[{cells}]:[],empty:'No recorded search responses for this gateway and key.',
-      notes:['In-memory totals since activation or reset. Cached includes coalesced gateway responses. Missing usage is not estimated.']});
+      notes:['Local response counts since activation or reset. Cached/coalesced responses do not add usage or cost again.',
+        'Dollar amounts are known subtotals by origin, not a settled bill. Missing cost readings apply only to non-cached responses.']});
   },complete:prefix=>['stats','providers','query'].filter(choice=>choice.startsWith(prefix))}];
 }
 

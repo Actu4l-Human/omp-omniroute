@@ -3,6 +3,7 @@ import {existsSync} from 'node:fs';
 import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {setImmediate as tick} from 'node:timers/promises';
 import {AssistantMessageEventStream,AuthStorage,type AssistantMessage} from '@oh-my-pi/pi-ai';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
@@ -10,10 +11,11 @@ import {createAgentSession,convertToLlm,ModelRegistry,SessionManager,Settings,zo
   type AgentSession,type ExtensionAPI,type ExtensionContext,type ProviderConfig,type ToolDefinition} from '@oh-my-pi/pi-coding-agent';
 import {createTestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 import {registerResultCards,type ResultCardDetails} from '../src/result-cards.ts';
 import {removeFixtureProfile} from './profile-cleanup.ts';
 import {mp4} from './video-fixtures.ts';
+import {startFixtureSession} from './fixture-session.ts';
 
 const key='fixture-dispatch-authority',session='private-fixture-session',text='Private example for categorization';
 const base='https://loopback.invalid/org/v1';
@@ -24,14 +26,23 @@ type FixtureOptions={cwd?:string;mode?:ExtensionContext['mode'];renderer?:'missi
   file?:string;ensureOnDisk?:()=>Promise<void>;serve?:(path:string,init?:RequestInit)=>Response|undefined};
 async function fixture(flags:Record<string,string>,catalogExtras:Record<string,unknown>[]=[],options:FixtureOptions={}){
   const tools=new Map<string,ToolDefinition>(),prompts:string[]=[],notices:string[]=[],calls:{path:string;body:unknown}[]=[];
+  const focusChanges:((event:{agentId?:string},ctx:ExtensionContext)=>void)[]=[];
   const renders=new Map<string,CustomRenderer>(),sends:CustomSend[]=[];
   let sendAttempts=0;
   let provider:ProviderConfig|undefined,active=key;
   let discoveries=0;
   let command:Parameters<ExtensionAPI['registerCommand']>[1];
+  let present:Parameters<ExtensionAPI['registerTranscriptPresenter']>[0]|undefined;
+  let selected:typeof model|undefined;
   const model={id:'example/chat',provider:'omniroute',kind:'chat',baseUrl:base};
-  const pi={zod,on(){},registerProvider(id:string,config:ProviderConfig){if(id==='omniroute'&&config.fetchDynamicModels)provider=config;},
+  let start:Function;
+  const pi={zod,on(name:string,listener:(event:{agentId?:string})=>void){
+      if(name==='agent_view_changed')focusChanges.push(listener);
+      if(name==='session_start')start=listener;
+    },
+    registerProvider(id:string,config:ProviderConfig){if(id==='omniroute'&&config.fetchDynamicModels)provider=config;},
     registerCommand(name:string,definition:typeof command){if(name==='omniroute')command=definition;},
+    registerTranscriptPresenter(presenter:Parameters<ExtensionAPI['registerTranscriptPresenter']>[0]){present=presenter;},
     registerTool(tool:ToolDefinition){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);},
     registerMessageRenderer:options.renderer==='missing'?undefined:(type:string,renderer:CustomRenderer)=>{
       if(options.renderer==='throw')throw new Error('private registration failure');
@@ -44,7 +55,7 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
       sends.push(send);
     }};
   const ctx={mode:options.mode??'tui',hasUI:true,toolContext:{hasUI:true},cwd:options.cwd??process.cwd(),agent:{kind:'main'},isIdle:()=>false,
-    models:{current:()=>model},sessionManager:{getSessionId:()=>session,getSessionFile:()=>options.file,ensureOnDisk:options.ensureOnDisk},
+    models:{current:()=>selected},sessionManager:{getSessionId:()=>session,getSessionFile:()=>options.file,ensureOnDisk:options.ensureOnDisk},
     modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],getApiKeyForProvider:async()=>active},
     ui:{notify:(message:string)=>notices.push(message),confirm:async(_title:string,message:string)=>{prompts.push(message);return true;},
       approve:async({full,session:grant,grants}:any)=>{
@@ -72,12 +83,69 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
       return Response.json({num_tokens:4,tokenizer:`cl100k_base\u0007${key}`,chunks:['Chunk intended for export'],tokens:['upstream-token']});
     return new Response(null,{status:404});
   },()=>{throw new Error('No chat request expected');});
-  await provider!.fetchDynamicModels!(key);
+  await startFixtureSession(ctx,provider!,key,start!);
+  selected=model;
   const run=(name:string,params:Record<string,unknown>,signal?:AbortSignal)=>tools.get(`omniroute_${name}`)!.execute('tool-fixture',params,signal,undefined,ctx);
   return {tools,calls,ctx,notices,prompts,renders,sends,run,dispatch:(args:string)=>command.handler(args,ctx as Parameters<typeof command.handler>[1]),
-    get sendAttempts(){return sendAttempts;},get discoveries(){return discoveries;},rotate(){active='changed-key';}};
+    get sendAttempts(){return sendAttempts;},get discoveries(){return discoveries;},rotate(){active='changed-key';},
+    focus(agentId?:string){for(const listener of focusChanges)listener({agentId},ctx);},
+    present(result:unknown){return present?.({type:'toolCall',toolName:'omniroute_models',id:'tool-fixture',isError:false,isPartial:false,result} as never);}};
 }
 const local=['omniroute_models','omniroute_preflight','omniroute_route'];
+
+test('a native local collection picker can revisit cached results, preview privately and close on focus loss without another embedding',async()=>{
+  const selector=new URL('./ui/overlays/pickers/search-selector.tsx',import.meta.resolve('@oh-my-pi/pi-coding-agent'));
+  const {SearchSelector}=await import(selector.href);
+  const h=await fixture({OMNIROUTE_RETRIEVAL:'true'},[],{serve:path=>path==='/org/v1/embeddings'?
+    Response.json({model:'example/encoder',data:[{index:0,embedding:[1,1,0]},{index:1,embedding:[0,1,1]}]}):undefined});
+  Object.assign(h.ctx,{isIdle:()=>true});
+  const docs=['unselected local contents','word '.repeat(150)+'Marker [a.b] private passage'];
+  const input=['example/encoder',JSON.stringify(docs)];
+  Object.assign(h.ctx.ui,{input:async()=>input.shift(),select:async()=>{throw new Error('Local passages cannot use a mirrored selector.');}});
+  await h.dispatch('memory index');
+  expect(h.notices.at(-1)).toContain('index ready');
+  expect(h.calls.map(call=>call.path)).toEqual(['/org/v1/embeddings']);
+  const size=()=>({rows:22,columns:68});
+  let picker='',filtered='',restored='',detail='',closed=false,retired=false;
+  Object.assign(h.ctx.ui,{
+    searchSelect:async(title:string,source:unknown)=>{
+      let choice:number|undefined;
+      const layer=SearchSelector({source,title,onSelect:(value:number)=>{choice=value;},onCancel:()=>{}});
+      const term=createTestTerminal(()=>({layer}),size());
+      try{
+        term.focus(layer);await tick();
+        const screen=()=>{term.render();return term.screen().join('\n');};
+        picker=screen();term.type('[A.B]');await tick();filtered=screen();
+        term.type('!');await tick();term.press('backspace');await tick();restored=screen();
+        term.press('enter');return choice;
+      }finally{term.dispose();}
+    },
+    custom:async(build:Function,options:{signal:AbortSignal})=>{
+      const layer=await build({size},undefined,undefined,()=>{closed=true;});
+      const term=createTestTerminal(()=>({layer}),size());
+      try{
+        term.focus(layer);term.press('end');term.render();detail=term.screen().join('\n');
+        term.press('escape');h.focus('child');retired=options.signal.aborted;
+      }finally{term.dispose();}
+    },
+  });
+  await h.dispatch('memory search local');
+  expect(picker).toContain('Document 1');expect(picker).toContain('Document 2');
+  for(const view of [filtered,restored]){
+    expect(view).toContain('Document 2');expect(view).not.toMatch(/Document 1|private passage|unselected local/);
+  }
+  expect(detail.replace(/[│\s]+/g,' ')).toContain('Marker [a.b] private passage');expect(detail).not.toContain('unselected');
+  expect(closed).toBe(true);expect(retired).toBe(true);
+  expect(h.calls).toHaveLength(1);expect(h.prompts).toHaveLength(1);expect(h.sends).toEqual([]);
+  expect(h.notices.join(' ')).not.toMatch(/passage|unselected|[aA]\.[bB]/);
+  h.focus();
+  Object.assign(h.ctx.ui,{searchSelect:async(_title:string,_source:unknown,{signal}:{signal:AbortSignal})=>{
+    h.focus('child');retired=signal.aborted;return 0;
+  }});
+  detail='';retired=false;
+  await h.dispatch('memory search local');
+  expect(retired).toBe(true);expect(detail).toBe('');expect(h.calls).toHaveLength(1);
+});
 test('the native OMP tokenizer counts only supplied text, without a paid fallback, text echo or extra tool',async()=>{
   const h=await fixture({});
   const model=h.ctx.models.current()!;
@@ -113,10 +181,10 @@ test('local count preserves the same indentation and trailing whitespace as the 
 test('exporting a local estimate saves only the reviewed numbers and checks cancellation before publication',async()=>{
   const cwd=await mkdtemp(join(tmpdir(),'omni-text-count-'));
   try{
-    const h=await fixture({});
+    const h=await fixture({},[],{cwd});
     let allow=false;
     const reviews:string[]=[];
-    Object.assign(h.ctx,{cwd,isIdle:()=>true});
+    Object.assign(h.ctx,{isIdle:()=>true});
     Object.assign(h.ctx.ui,{confirm:async(_title:string,review:string)=>{reviews.push(review);return allow;}});
     const command='context count --reserve 0 --out estimate.json -- Hello world!';
     await h.dispatch(command);
@@ -143,6 +211,18 @@ test('native tools require both launch authorization and the specific service, r
   }
 });
 
+test('only a completed untruncated local model result is eligible for native transcript compaction',async()=>{
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read'});
+  const local=await h.run('models',{query:'example/chat'});
+  const original=structuredClone(local);
+  expect(h.present(local)?.compact?.label).toContain('1 cached row');
+  expect(local).toEqual(original);
+  expect(local.content[0].text).toContain('example/chat');
+  expect(h.present(await h.run('models',{limit:1}))).toBeUndefined();
+  expect(h.present(await h.run('models',{query:'missing'}))).toBeUndefined();
+  expect(h.calls).toEqual([]);
+});
+
 test('explicit gateway model discovery returns only current mapped IDs without changing the cached catalog',async()=>{
   const blocked='example/hidden-by-local-config',unknown='example/never-mapped';
   const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read',OMNIROUTE_EXCLUDE:blocked},[{id:blocked}],{
@@ -158,6 +238,7 @@ test('explicit gateway model discovery returns only current mapped IDs without c
   const result=await h.run('models',{source:'gateway',capabilities:['vision','tool_calling'],kind:'chat',minContext:128000,maxOutput:4096,limit:4});
   expect(result.isError).toBe(false);
   expect(result.details?.cost).toBe('Metadata only');
+  expect(h.present(result)).toBeUndefined();
   expect(result.content[0].text).toMatch(/^example\/chat\s*$/m);
   expect(JSON.stringify(result)).not.toMatch(/hidden-by-local|never-mapped|PRIVATE_NAME|private-fixture-session|fixture-dispatch-authority/);
   expect(h.calls).toEqual([{path:'/org/v1/models/query',body:{capabilities:['vision','tool_calling'],kind:'chat',min_context:128000,max_output:4096,limit:4}}]);
@@ -592,8 +673,7 @@ test('first-result-only stock OMP sessions keep a sanitized result after close a
 test('approved native segmentation saves only projected JSON and returns no source or chunk text to the model',async()=>{
   const cwd=await mkdtemp(join(tmpdir(),'omni-segment-'));
   try{
-    const h=await fixture(enabled);
-    Object.assign(h.ctx,{cwd});
+    const h=await fixture(enabled,[],{cwd});
     const params={text:'Explicit private source',return_chunks:true,max_chunk_length:100,output:'segments.json'};
     const approve=h.ctx.ui.approve!;
     Object.assign(h.ctx.ui,{approve:async()=> 'deny'});
@@ -610,6 +690,11 @@ test('approved native segmentation saves only projected JSON and returns no sour
     expect(JSON.parse(content)).toEqual({tokens:4,tokenizer:'cl100k_base[redacted]',chunks:['Chunk intended for export']});
     expect(JSON.stringify(result.content)).toMatch(/25 characters/);
     expect(JSON.stringify(result)).not.toMatch(/Explicit private source|Chunk intended for export|fixture-dispatch-authority|upstream-token/);
+    // A command context for another workspace must not inherit this session's file access.
+    Object.assign(h.ctx,{cwd:process.cwd()});
+    expect((await h.run('segment',{...params,output:'moved.json'})).isError).toBe(true);
+    expect(h.calls).toHaveLength(1);
+    expect(h.prompts).toHaveLength(1);
   }finally{await rm(cwd,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
 
@@ -650,7 +735,10 @@ test('in-turn tool cannot make an implicit or stale charge, even in a UI-bearing
     Object.assign(h.ctx.ui,{approve:async()=>answer});expect((await h.run('moderate',{text})).isError).toBe(true);
   }
   Object.assign(h.ctx.ui,{approve:async()=>{controller.abort();return 'once';}});
-  expect((await h.run('moderate',{text},controller.signal)).isError).toBe(true);
+  const interrupted=await h.run('moderate',{text},controller.signal);
+  expect(interrupted.isError).toBe(true);
+  expect(interrupted.content[0].text).toMatch(/no billable request sent/i);
+  expect(interrupted.content[0].text).not.toMatch(/remote work may continue/i);
   Object.assign(h.ctx.ui,{approve:async()=>{h.rotate();return 'once';}});
   expect((await h.run('moderate',{text})).isError).toBe(true);
   expect(h.calls).toEqual([]);

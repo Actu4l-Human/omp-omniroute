@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
+import {holdRemoteCancellation,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError,isRecoveryTicket,type OperationOptions} from './gateway.ts';
 import {exactMetadataId,isFixedChatRow} from './model-metadata.ts';
@@ -107,6 +107,13 @@ async function remember(op:Operation,record:Receipt,create:boolean,reportedUsd?:
   if(!live(op))return;
   if(charge)op.recordCost?.({usage:{cost:reportedUsd}});
   return saved;
+}
+
+function observeRecovery(op:Operation,id:string,record:Receipt,reportedUsd?:number){
+  if(!live(op) || op.config.noLog || record.state==='pending' || record.state==='running' || record.state==='needs_confirmation')return;
+  op.observeTerminal?.(remoteMonitorTarget(op,'quota-recovery',id),{operation:'job',
+    outcome:record.state==='expired'?'failed':record.state,reportedUsd,
+    route:{transport:record.endpoint==='responses'?'openai-responses':'openai-completions'}});
 }
 
 async function request(op:Operation,path:string,options:OperationOptions,ready?:()=>boolean):Promise<WireResult>{
@@ -226,22 +233,25 @@ function invalidStatus(){return new GatewayError('The gateway did not return a m
 async function poll(op:Operation,id:string,record:Receipt,purpose:'watch'|'status'|'result'){
   const canRead=()=>record.expires>Date.now() && (purpose==='watch'?
     live(op) && op.ctx.sessionModes?.getState().plan.status!=='active':ready(op));
-  if(!canRead())throw new GatewayError('Quota recovery is no longer available in this scope.','cancelled');
+  if(!canRead() || !sameReceipt(record,await receipt(op,id)) || !canRead())
+    throw new GatewayError('Quota recovery is no longer available in this scope.','cancelled');
   const {payload,witness}=await request(op,`quota-recoveries/${id}`,
     {method:'GET',timeoutMs:statusTimeoutMs,maxBytes:maxResult},canRead);
   if(witness?.status===200 && witness.completed){
     const root=completion(payload,record.endpoint);
     if(!root)throw invalidStatus();
-    const updated=await remember(op,{...record,state:'completed'},false,readReportedCost(root));
-    if(!updated)throw invalidStatus();
-    return {record:updated,result:purpose==='result' && updated.state==='completed'?root:undefined};
+    const reportedUsd=readReportedCost(root),updated=await remember(op,{...record,state:'completed'},false,reportedUsd);
+    if(!updated || updated.state!=='completed')throw new GatewayError('Quota recovery state changed.','cancelled');
+    observeRecovery(op,id,updated,reportedUsd);
+    return {record:updated,result:purpose==='result'?root:undefined};
   }
   const root=asRecord(payload),ticket=asRecord(root?.recovery),state=recoveryState(ticket?.state);
   if(!state || state==='completed' || witness?.completed!==false || ticket?.id!==id ||
     ticket.endpoint!==undefined && ticket.endpoint!==record.endpoint || root?.error!=null || root?.allowed===false ||
     witness.status!==((state==='pending'||state==='running')?202:200))throw invalidStatus();
   const updated=await remember(op,{...record,state},false);
-  if(!updated)throw invalidStatus();
+  if(!updated || purpose==='watch' && updated.state!==state)throw new GatewayError('Quota recovery receipt changed.','cancelled');
+  if(updated.state===state)observeRecovery(op,id,updated);
   return {record:updated,result:undefined};
 }
 
@@ -252,15 +262,18 @@ async function cancel(op:Operation,id:string,record:Receipt){
   if(!ready(op) || !sameReceipt(record,tracked)){
     if(live(op))op.notify('The recovery approval no longer matches an active owned receipt. No request sent.','warning');return;
   }
-  const {payload,witness}=await request(op,`quota-recoveries/${id}`,
-    {method:'DELETE',timeoutMs:statusTimeoutMs,maxBytes:64*1024},()=>ready(op) && record.expires>Date.now());
-  const root=asRecord(payload),ticket=asRecord(root?.recovery);
-  if(witness?.status!==200 || witness.completed || ticket?.id!==id || ticket.state!=='cancelled' || root?.error!=null || root?.allowed===false)
-    throw invalidStatus();
-  const scope=op.monitors?.capture(op.ctx,op.signal,op.hash('status-monitors'));
-  if(scope)op.monitors?.stopTarget(scope,record.tag);
+  const target=remoteMonitorTarget(op,'quota-recovery',id),release=holdRemoteCancellation(op,target);
+  try{
+    const {payload,witness}=await request(op,`quota-recoveries/${id}`,
+      {method:'DELETE',timeoutMs:statusTimeoutMs,maxBytes:64*1024},()=>ready(op) && record.expires>Date.now());
+    const root=asRecord(payload),ticket=asRecord(root?.recovery);
+    if(witness?.status!==200 || witness.completed || ticket?.id!==id || ticket.state!=='cancelled' ||
+      ticket.endpoint!==undefined && ticket.endpoint!==record.endpoint || root?.error!=null || root?.allowed===false)throw invalidStatus();
+    reconcileRemoteCancellation(op,target,'cancelled');
+  }finally{release();}
   let updated:Receipt|undefined;
   try{updated=await remember(op,{...record,state:'cancelled'},false);}catch{/* Do not retry an acknowledged cancellation. */}
+  if(updated)observeRecovery(op,id,updated);
   if(live(op))op.notify(updated?'Quota recovery cancelled. Cancellation is not a refund.':
     'Quota recovery cancelled, but its local receipt could not be updated. Cancellation is not a refund.',updated?'info':'warning');
 }
@@ -294,13 +307,12 @@ export async function runQuotaRecovery(op:Operation,args:string){
     if(action==='watch'){
       op.notify(readNotice);
       await watchRemote(op,`Quota recovery ${tracked.tag.slice(0,16)}`,async(fresh):Promise<MonitorStatus>=>{
-        const owned=await receipt(fresh,id);
-        if(!sameReceipt(tracked,owned))throw invalidStatus();
-        const {record}=await poll(fresh,id,owned,'watch');
+        const {record}=await poll(fresh,id,tracked,'watch');
         if(record.state==='pending'||record.state==='running')return {status:record.state,phase:'waiting'};
         if(record.state==='completed')return {status:record.state,phase:'completed',detail:'Private output was discarded. Use the explicit recovery result command with the original ticket ID.'};
-        return {status:record.state,phase:'failed',...(record.state==='needs_confirmation'?{detail:'The outcome is uncertain. Check the gateway before resubmitting.'}:{})};
-      },async()=>ready(op) && sameReceipt(tracked,await receipt(op,id)) && ready(op),tracked.tag);
+        return {status:record.state,phase:record.state==='cancelled'?'cancelled':'failed',
+          ...(record.state==='needs_confirmation'?{detail:'The outcome is uncertain. Check the gateway before resubmitting.'}:{})};
+      },async()=>ready(op) && sameReceipt(tracked,await receipt(op,id)) && ready(op),remoteMonitorTarget(op,'quota-recovery',id));
       return;
     }
     const explicit=action==='result';

@@ -8,6 +8,7 @@ import {AuthStorage,isBillingCapUsageLimit,shouldSendServiceTier,streamSimple,ty
 import {status as errorStatus} from '@oh-my-pi/pi-ai/error';
 import {type} from '@oh-my-pi/omptype';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
+import {sendsImageInputOnWire} from '@oh-my-pi/pi-ai/providers/vision-guard';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
@@ -17,10 +18,9 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type {SessionHeader} from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
+import {__saveDirsForTests,setAgentDir,Snowflake} from '@oh-my-pi/pi-utils';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 import {registerOmniRouteProvider,type Registration} from '../src/registration.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 
@@ -188,7 +188,7 @@ async function stickyResponse(options:{sessionId:string;parentSessionId?:string;
   return {body,wire:JSON.stringify({headers:[...headers],body})};
 }
 
-const sessionId='raw-child-session',parentSessionId='raw-parent-session';
+const sessionId='01965a7d-0800-7000-8000-000000000021',parentSessionId='01965a7d-0800-7000-8000-000000000022';
 for(const promptCacheKey of [undefined,sessionId,parentSessionId]){
   test(`sticky Responses masks both session IDs on the wire (cache key: ${promptCacheKey??'implicit'})`,async()=>{
     const {body,wire}=await stickyResponse({sessionId,parentSessionId,promptCacheKey});
@@ -202,7 +202,7 @@ for(const promptCacheKey of [undefined,sessionId,parentSessionId]){
 const ownerId='raw-handoff-owner';
 for(const promptCacheKey of [ownerId,'shared-prompt-cache']){
   test(`sticky Responses handoff masks the owner but preserves unrelated keys (cache key: ${promptCacheKey})`,async()=>{
-    const {body,wire}=await stickyResponse({sessionId:`${ownerId}:side:731842596014382080`,promptCacheKey});
+    const {body,wire}=await stickyResponse({sessionId:`${ownerId}:side:${Snowflake.formatParts(0xabcdef,0)}`,promptCacheKey});
     expect(wire).not.toContain(ownerId);
     expect(body.prompt_cache_key).toBe(promptCacheKey===ownerId?expectedTag(ownerId):promptCacheKey);
   },5000);
@@ -286,7 +286,8 @@ async function withSession(initial:SessionHeader,run:(session:BoundSession)=>Pro
   });
 }
 
-async function exchange(target:Model,options:SimpleStreamOptions,reply:()=>Response,input:Context=context){
+interface WireRequest {path:string;headers:Headers;body:Record<string,unknown>;wire:string}
+async function exchange(target:Model,options:SimpleStreamOptions,reply:()=>Response,input:Context=context):Promise<WireRequest>{
   const calls:Request[]=[];
   const events=streamSimple(target,input,{
     apiKey:'fixture-key',...options,signal:AbortSignal.timeout(2500),
@@ -387,10 +388,10 @@ for(const failOnAbort of [false,true]){
   },10000);
 }
 
-test('a translated custom tool call executes once and returns its exact argument and call ID in the Chat loop',async()=>{
+test('a translated tool call executes once and keeps its exact arguments on the wire, not in inspection',async()=>{
   await withRegistry(async(registry,bind)=>{
     const id='codex/gpt-55';
-    await bind(async()=>Response.json({data:[{id,owned_by:'codex',supported_endpoints:['chat','responses']}]}));
+    const {inspection}=await bind(async()=>Response.json({data:[{id,owned_by:'codex',supported_endpoints:['chat','responses']}]}));
     await registry.refreshRuntimeProviders('online');
     const model=registry.find('omniroute',id)!;
     const executionInput='line one: "quoted"\nline two: λ \\ path';
@@ -435,6 +436,10 @@ test('a translated custom tool call executes once and returns its exact argument
       expect.objectContaining({tool_call_id:callId,content:'Measured 2 lines'}),
     ]);
     expect(agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:'Tool result received.'}]});
+    expect(inspection.lastRequest).toMatchObject({outcome:'stop',requestedModel:id});
+    const history=inspection.select('');
+    expect(history).toHaveLength(2);
+    expect(JSON.stringify([inspection.lastRequest,history])).not.toMatch(/call_ct1|inspect_text|line one|Tool result received/);
   });
 },10000);
 
@@ -467,7 +472,7 @@ for(const [failure,wording] of [
     });
     for await(const _ of events){}
     const result=await events.result();
-    if(failure==='exhausted credit'&&compareVersions(VERSION,'19.7.0')>=0){
+    if(failure==='exhausted credit'){
       expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
       expect(sent).toEqual(['fixture-credit-empty','fixture-credit-full']);
       expect(resolution).toEqual([{status:400,rotate:true,billing:true}]);
@@ -479,9 +484,9 @@ for(const [failure,wording] of [
   });
 },10000);
 
-function messagesReply(){
+function messagesReply(model=messagesRow.id){
   const event=(type:string,data:object)=>`event: ${type}\n${frame({type,...data})}`;
-  const body=event('message_start',{message:{id:'msg_fixture',type:'message',role:'assistant',model:messagesRow.id,
+  const body=event('message_start',{message:{id:'msg_fixture',type:'message',role:'assistant',model,
     content:[],usage:{input_tokens:8,output_tokens:1}}})+
     event('content_block_start',{index:0,content_block:{type:'text',text:''}})+
     event('content_block_delta',{index:0,delta:{type:'text_delta',text:'ok'}})+
@@ -489,6 +494,175 @@ function messagesReply(){
     event('message_delta',{delta:{stop_reason:'end_turn'},usage:{output_tokens:2}})+event('message_stop',{});
   return new Response(body,{headers:{'content-type':'text/event-stream'}});
 }
+
+const wireLanes=[
+  {path:'/v1/chat/completions',row:{id:'command-code/fixture-chat',owned_by:'command-code',api_format:'chat'}},
+  {path:'/v1/responses',row:{id:'openai/gpt-5.5',owned_by:'openai',api_format:'responses'}},
+  {path:'/v1/messages',row:{...messagesRow,api_format:'messages'}},
+] as const;
+
+type SendWire=(model:Model,options:SimpleStreamOptions,input?:Context)=>Promise<WireRequest>;
+async function withWireRegistry(sticky:boolean,run:(registry:ModelRegistry,send:SendWire,inspection:Registration['inspection'])=>Promise<void>){
+  await withRegistry(async(registry,bind)=>{
+    const capabilities={reasoning:true,tool_calling:true,structured_output:true,effort_tiers:['none','low','high']};
+    const discovery=async()=>Response.json({data:wireLanes.map(({row})=>({...row,capabilities,max_output_tokens:16000}))});
+    const calls:{path:string;headers:Headers;body:Record<string,unknown>}[]=[];
+    const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+      const path=new URL(request.url).pathname;
+      if(request.method!=='POST'||!wireLanes.some(lane=>lane.path===path))return new Response(null,{status:404});
+      const body=await request.json() as Record<string,unknown>;
+      calls.push({path,headers:request.headers,body});
+      const id=String(body.model);
+      if(path==='/v1/responses')return responsesReply(id);
+      if(path==='/v1/messages')return messagesReply(id);
+      return chatReply('fixture-wire','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10},id);
+    }});
+    try{
+      const baseUrl=`http://127.0.0.1:${server.port}/v1`;
+      const environment={...env,OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_STICKY_SESSIONS:String(sticky)};
+      const {inspection}=await bind(discovery,undefined,environment);
+      await registry.refreshRuntimeProviders('online');
+      const send:SendWire=async(target,options,input=context)=>{
+        expect(target.baseUrl).toBe(baseUrl);
+        const events=streamSimple(target,input,{apiKey:'fixture-key',...options,signal:AbortSignal.timeout(2500),
+          fetch:async(input,init)=>{
+            const request=new Request(input,init);
+            expect(new URL(request.url).origin).toBe(new URL(baseUrl).origin);
+            return fetch(request,{redirect:'error'});
+          }});
+        for await(const _ of events){}
+        expect(await events.result()).toMatchObject({stopReason:'stop',model:target.id});
+        expect(calls).toHaveLength(1);
+        const {path,headers,body}=calls.pop()!;
+        expect(body.model).toBe(target.id);
+        return {path,headers,body,wire:JSON.stringify({headers:[...headers],body})};
+      };
+      await run(registry,send,inspection);
+    }finally{server.stop(true);}
+  });
+}
+
+for(const sticky of [false,true])test(`native session affinity at the gateway with sticky ${sticky?'on':'off'}`,async()=>{
+  await withWireRegistry(sticky,async(registry,send)=>{
+    const callerKey='01965a7d-0800-7000-8000-000000000023';
+    const cases=[
+      {name:'primary',id:parentSessionId,native:parentSessionId,key:parentSessionId},
+      {name:'side with parent retention',id:sessionId,parent:parentSessionId,native:parentSessionId,key:parentSessionId},
+      {name:'side without cache retention',id:sessionId,parent:parentSessionId,native:sessionId,retention:'none',key:undefined},
+      {name:'independent child',id:sessionId,native:sessionId,key:sessionId},
+      {name:'explicit caller cache key',id:sessionId,parent:parentSessionId,native:parentSessionId,key:callerKey},
+      {name:'sessionless caller with its own key',key:callerKey},
+      {name:'sessionless caller with an implicit key',key:undefined},
+    ] as const;
+    for(const {path,row} of wireLanes){
+      const target=registry.find('omniroute',row.id)!;
+      // Only Chat needs an explicit compatibility declaration to enable this wire field.
+      const model=target.api==='openai-completions'?{...target,compat:{...target.compat,supportsPromptCacheKey:true}}:target;
+      for(const testCase of cases){
+        const {name,key}=testCase;
+        const id='id' in testCase?testCase.id:undefined;
+        const parent='parent' in testCase?testCase.parent:undefined;
+        const routing='native' in testCase?testCase.native:undefined;
+        const {path:actual,headers,body,wire}=await send(model,{
+          sessionId:id,parentSessionId:parent,cacheRetention:'retention' in testCase?testCase.retention:'short',
+          promptCacheKey:key===callerKey||key===parent?key:undefined,
+          metadata:id?buildSessionMetadata(parent??id,'omniroute',undefined):undefined,
+        });
+        expect(actual).toBe(path);
+        // OmniRoute's executor derives CommandCode-Session-Id server-side. This checks only OMP -> gateway.
+        expect(headers.get('commandcode-session-id')).toBeNull();
+        const native=headers.get('x-session-id'),tag=headers.get('x-omniroute-session-id');
+        if(id){
+          expect(tag).toBe(expectedTag(id));
+          expect(native).toBe(sticky?expectedTag(id):routing);
+        }else if(sticky){
+          // A sessionless streamSimple caller gets a fresh host UUID; only its opaque form leaves OMP.
+          expect(tag).toMatch(/^omp-[a-f0-9]{32}$/);
+          expect(native).toBe(tag);
+          expect(wire.replaceAll(callerKey,'')).not.toMatch(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/);
+        }else{
+          expect(native).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+          expect(tag).toBe(expectedTag(native!));
+        }
+        if(path==='/v1/messages'){
+          expect(headers.get('x-claude-code-session-id')).toBe(sticky?tag:id??native);
+          if(id)expect(body.metadata).toMatchObject({user_id:JSON.stringify({session_id:sticky?expectedTag(parent??id):parent??id})});
+          expect(body).not.toHaveProperty('prompt_cache_key');
+        }else{
+          const cacheKey=id?(sticky&&key&&key!==callerKey?expectedTag(key):key):key??native;
+          expect(body.prompt_cache_key,`${path}: ${name}`).toBe(cacheKey);
+        }
+        if(sticky)for(const raw of [sessionId,parentSessionId])expect(wire).not.toContain(raw);
+      }
+    }
+  });
+},10000);
+
+test('adjustable and off requests preserve protocol-specific effort, instructions and output caps',async()=>{
+  await withWireRegistry(false,async(registry,send,inspection)=>{
+    const schema={type:'object',properties:{answer:{type:'string'}},required:['answer'],additionalProperties:false};
+    const formats={
+      '/v1/chat/completions':{response_format:{type:'json_schema',json_schema:{name:'answer',strict:true,schema}}},
+      '/v1/responses':{text:{format:{type:'json_schema',name:'answer',strict:true,schema}}},
+      '/v1/messages':{output_config:{format:{type:'json_schema',schema}}},
+    };
+    for(const {path,row} of wireLanes){
+      const routed=registry.find('omniroute',row.id)!;
+      // No OmniRoute hook is registered for this provider; the resolved model and API stay the same.
+      const stock={...routed,provider:'fixture-stock-wire'};
+      for(const [reasoning,maxTokens,system,summary] of [
+        ['low',320,'First system instruction','concise'],['high',640,'Second system instruction','detailed'],
+        ['off',480,'Third system instruction',undefined],
+      ] as const){
+        const options:SimpleStreamOptions={sessionId,cacheRetention:'none',maxTokens,reasoningSummary:summary,
+          ...(reasoning==='off'?{disableReasoning:true}:{reasoning}),
+          onPayload:payload=>{
+            const body=payload as Record<string,unknown>;
+            const format=formats[path];
+            if('output_config' in format)return {...body,output_config:{...body.output_config as object,...format.output_config}};
+            return {...body,...format};
+          },
+        };
+        const input={...context,systemPrompt:[system]};
+        const {body,path:actual}=await send(routed,options,input);
+        const {body:reference}=await send(stock,options,input);
+        expect(actual).toBe(path);
+        // This fixture reports no gateway reasoning outcome. The inspector can only describe the body it sent.
+        const recorded=inspection.lastRequest;
+        expect(recorded).toMatchObject({requestedModel:row.id,outcome:'stop'});
+        expect(recorded?.preparedReasoning).toBeUndefined();
+        expect(recorded?.reasoningSummaryObserved).toBeUndefined();
+        expect(recorded?.droppedFields).toBeUndefined();
+        expect(JSON.stringify(recorded)).not.toContain(system);
+        if(path==='/v1/chat/completions'){
+          expect(body.reasoning_effort).toBe(reasoning==='off'?'none':reasoning);
+          expect(recorded?.requestedReasoning).toEqual({effort:reasoning==='off'?'none':reasoning});
+          expect(body.max_completion_tokens??body.max_tokens).toBe(maxTokens);
+          expect(JSON.stringify(body.messages)).toContain(system);
+          expect(body.response_format).toEqual(formats[path].response_format);
+          for(const foreign of ['reasoning','output_config'])expect(body).not.toHaveProperty(foreign);
+        }else if(path==='/v1/responses'){
+          expect(body.reasoning).toEqual(reasoning==='off'?{effort:'none'}:{effort:reasoning,summary});
+          expect(recorded?.requestedReasoning).toEqual(body.reasoning);
+          expect(body.max_output_tokens).toBe(maxTokens);
+          expect(JSON.stringify([body.instructions,body.input])).toContain(system);
+          expect(body.text).toEqual(formats[path].text);
+          for(const foreign of ['reasoning_effort','output_config'])expect(body).not.toHaveProperty(foreign);
+        }else{
+          expect(body.output_config).toEqual({...formats[path].output_config,...(reasoning==='off'?{}:{effort:reasoning})});
+          if(reasoning!=='off')expect(recorded?.requestedReasoning).toMatchObject({mode:'adaptive',effort:reasoning});
+          expect(body.max_tokens).toBe(reference.max_tokens); // Native Messages budgets thinking in addition to the requested output.
+          expect(Number(body.max_tokens)).toBeGreaterThanOrEqual(maxTokens);
+          expect(JSON.stringify(body.system)).toContain(system);
+          for(const foreign of ['reasoning_effort','reasoning'])expect(body).not.toHaveProperty(foreign);
+        }
+        for(const field of ['reasoning_effort','reasoning','thinking','output_config','max_tokens','max_completion_tokens','max_output_tokens']){
+          expect(body[field],`${path}: ${field}`).toEqual(reference[field]);
+        }
+      }
+    }
+  });
+},10000);
 
 test('sticky Messages tags OMP session metadata without replacing independent user IDs',async()=>{
   await withSession(source,async({registry})=>{
@@ -566,7 +740,7 @@ for(const [name,promptCacheKey,expected] of [
 ] as const){
   test(`sticky Responses /tan after /fresh protects the owner on the wire and in history (${name})`,async()=>{
     // The fork header inherits the old transcript's affinity, not the rotated wire UUID.
-    const tanId=`${rotatedOwner}:tan:731842596014382080`;
+    const tanId=`${rotatedOwner}:tan:${Snowflake.formatParts(0xabcdef,1)}`;
     await withSession(branchHeader,async({registry,command})=>{
       const target=registry.find('omniroute',responses!.id);
       expect(target?.api).toBe('openai-responses');
@@ -584,12 +758,14 @@ for(const [name,promptCacheKey,expected] of [
       const record=JSON.parse(last);
       expect(record).toMatchObject({outcome:'stop',sessionTag:expectedTag(tanId),
         requestId:expect.stringContaining('req_'),responseModel:expect.stringContaining('served_')});
-      expect(JSON.parse(history).requests).toEqual([record]);
+      const {explanation,...stored}=record;
+      expect(explanation.requested).toBe(record.requestedModel);
+      expect(JSON.parse(history).requests).toEqual([stored]);
     });
   },10000);
 }
 
-if(compareVersions(VERSION,'19.8.3')>=0)test('a real fork retains inherited cache affinity through staged model and thinking reversals, until a change is sent',async()=>{
+test('a real fork retains inherited cache affinity through staged model and thinking reversals, until a change is sent',async()=>{
   await withRegistry(async(registry,bind,_registerProvider,root)=>{
     const a={id:'openai/gpt-5.5',owned_by:'openai',api_format:'responses',pricing:priced.pricing,
       capabilities:{reasoning:true,effort_tiers:['low','medium','high']}};
@@ -629,7 +805,6 @@ if(compareVersions(VERSION,'19.8.3')>=0)test('a real fork retains inherited cach
         extensions:[pi=>installOmniRoute(pi,environment,fetch)],deadline:Date.now()+3500,
         assertDispatchModel(model){expect(model.baseUrl).toBe(baseUrl);}});
       try{
-        // This SDK entry point is only needed on hosts with staged request shapes.
         const {initializeExtensions}=await import('@oh-my-pi/pi-coding-agent/modes/runtime-init');
         await initializeExtensions(session,{reportSendError:(_,error)=>{throw error;},reportRuntimeError:error=>{throw new Error(error.error);}});
         await startBackgroundModelDiscovery?.();
@@ -713,24 +888,8 @@ async function checkFoldedClaude(id:string,root:string,owned_by:string,effort_ti
     await bind(async()=>Response.json({data:[base,...variants]}));
     await registry.refreshRuntimeProviders('online');
 
-    function translatedClaude(body:Record<string,unknown>){
-      // 68b36be model.ts + chatHelpers.ts: fold the variant before chatCore sees the body.
-      // upstreamBody.ts doesn't restore resolvedThinkingEffort for either Claude-format target.
-      const selected=variants.find(row=>row.id===body.model);
-      if(!selected)throw new Error('Unknown Claude selector');
-      const model=selected.root.slice(0,selected.root.lastIndexOf('-'));
-      if(model!==base.root)throw new Error('Unauthorized Claude base');
-      // openai-to-claude/thinkingConfig.ts: explicit thinking wins; only reasoning_effort
-      // maps to adaptive output_config.effort on Opus 5 and 5.5 with no forced rule.
-      if(body.thinking && typeof body.thinking==='object')return {model,thinking:body.thinking};
-      const effort=String(body.reasoning_effort??'').toLowerCase();
-      return ['low','medium','high','xhigh','max'].includes(effort)
-        ?{model,thinking:{type:'adaptive'},output_config:{effort}}:{model};
-    }
-
     for(const options of [{},{reasoning:'medium' as Effort},{disableReasoning:true}]){
-      const upstream=[];
-      for(const row of variants){
+      for(const [row,effort] of [[variants[0]!,'low'],[variants[1]!,'high']] as const){
         const target=registry.find('omniroute',row.id);
         expect(target?.api).toBe('openai-completions');
         expect(getSupportedEfforts(target!)).toEqual([]);
@@ -738,19 +897,16 @@ async function checkFoldedClaude(id:string,root:string,owned_by:string,effort_ti
           prompt_tokens:8,completion_tokens:2,total_tokens:10,
         },row.id));
         expect(path).toBe('/v1/chat/completions');
-        upstream.push(translatedClaude(body));
+        expect(body).toMatchObject({model:row.id,reasoning_effort:effort});
+        for(const foreign of ['thinking','reasoning','output_config'])expect(body).not.toHaveProperty(foreign);
       }
-      expect(upstream).toEqual([
-        {model:base.root,thinking:{type:'adaptive'},output_config:{effort:'low'}},
-        {model:base.root,thinking:{type:'adaptive'},output_config:{effort:'high'}},
-      ]);
     }
   });
 }
-test('[R20] generated low and high selectors reach direct Claude with distinct fixed adaptive efforts',async()=>{
+test('[R20] generated low and high Claude selectors keep their exact ID and distinct pinned Chat effort',async()=>{
   await checkFoldedClaude('cc/claude-opus-5-5','claude-opus-5-5','claude',['low','medium','high','xhigh']);
 },10000);
-test('[PR19] early-folded TabiToken Opus 5 low and high reach Claude with distinct adaptive efforts and no dial',async()=>{
+test('[PR19] TabiToken Opus 5 low and high keep their exact ID and distinct pinned Chat effort',async()=>{
   await checkFoldedClaude('tabitoken/claude-opus-5','claude-opus-5','tabitoken',['low','medium','high','xhigh','max']);
 },10000);
 test('[PR19] TabiToken effort pins exclude the separate thinking base, custom IDs and literal provider tiers',async()=>{
@@ -776,7 +932,7 @@ test('[PR19] TabiToken effort pins exclude the separate thinking base, custom ID
   }
 },10000);
 
-test('[R21] official vision-enabled DeepSeek V4 Flash sends PNG bytes while other V4 lanes omit them',async()=>{
+test('[R21] only the official vision-enabled DeepSeek V4 Flash row sends PNG bytes on Chat',async()=>{
   await withRegistry(async(registry,bind)=>{
     const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
     const text={type:'text' as const,text:'Describe this pixel'};
@@ -787,17 +943,27 @@ test('[R21] official vision-enabled DeepSeek V4 Flash sends PNG bytes while othe
     const pro={...flash,id:'ds/deepseek-v4-pro',input_modalities:['text'],capabilities:{...flash.capabilities,vision:false}};
     await bind(async()=>Response.json({data:[flash,other,pro]}));
     await registry.refreshRuntimeProviders('online');
-    for(const row of [other,pro,flash]){
-      const target=registry.find('omniroute',row.id);
-      expect(target?.api).toBe('openai-completions');
+    const check=async(row:typeof flash,advertised:boolean,sendsImages:boolean)=>{
+      const target=registry.find('omniroute',row.id)!;
+      expect(target.api).toBe('openai-completions');
+      expect(target.input.includes('image')).toBe(advertised);
+      expect(sendsImageInputOnWire(target)).toBe(sendsImages);
       const {body,path}=await exchange(target!,{},()=>chatReply('vision','ok',{
         prompt_tokens:8,completion_tokens:2,total_tokens:10,
       },row.id),input);
       expect(path).toBe('/v1/chat/completions');
-      const attachment=row===flash?{type:'image_url',image_url:{url:`data:image/png;base64,${png}`}}
+      const attachment=sendsImages?{type:'image_url',image_url:{url:`data:image/png;base64,${png}`}}
         :{type:'text',text:'[image omitted: model does not support vision]'};
       expect(body.messages).toEqual([{role:'user',content:[text,attachment]}]);
-    }
+    };
+    await check(other,true,false);
+    await check(pro,false,false);
+    await check(flash,true,true);
+    // The same exact gateway ID becomes a custom overlay, not an official exemption.
+    const custom={...flash,custom:true};
+    await bind(async()=>Response.json({data:[custom]}));
+    await registry.refreshRuntimeProviders('online');
+    await check(custom,true,false);
   });
 },10000);
 
@@ -878,7 +1044,8 @@ test('inspection redacts padded effective and environment keys in headers and SS
     expect(record).toMatchObject({outcome:'stop',requestId:expect.stringContaining('req_'),
       responseModel:expect.stringContaining('served_'),routingDecision:expect.stringContaining('ddd'),
       rateLimits:{'anthropic-ratelimit-requests-reset':expect.stringContaining('limit_')}});
-    const {rateLimits,...shared}=record;
+    const {rateLimits,explanation,...shared}=record;
+    expect(explanation.requested).toBe(record.requestedModel);
     expect(JSON.parse(history).requests).toEqual([shared]);
   },`  ${configured}  `);
 },10000);

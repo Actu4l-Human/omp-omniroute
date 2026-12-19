@@ -24,7 +24,8 @@ const bytes=Buffer.from('canonical tarball bytes');
 const sha256=createHash('sha256').update(bytes).digest('hex');
 const metadata=JSON.stringify({'@actu4l-human/omp-omniroute':{
   name:'@actu4l-human/omp-omniroute',version:'2.0.0',filename,
-  files:['package.json','index.ts','README.md','CHANGELOG.md','LICENSE','.env.example','overrides.example.json','src/extension.ts'].map(path=>({path})),
+  files:['package.json','index.ts','README.md','CHANGELOG.md','LICENSE','.env.example','overrides.example.json',
+    'src/extension.ts','src/install.ts','src/optional.ts'].map(path=>({path})),
 }});
 
 async function run(body:string,env:Record<string,string>,files:Record<string,string|Buffer>,linked=false,manifest?:object){
@@ -32,6 +33,10 @@ async function run(body:string,env:Record<string,string>,files:Record<string,str
   try{
     const dist=join(root,'dist'),output=join(root,'outputs');
     await mkdir(dist);
+    if(body===pack){
+      await mkdir(join(root,'src'));
+      for(const file of ['extension.ts','install.ts','optional.ts'])await writeFile(join(root,'src',file),'export {};');
+    }
     if(manifest)await writeFile(join(root,'package.json'),JSON.stringify(manifest));
     for(const [name,data] of Object.entries(files))await writeFile(join(dist,name),data);
     if(linked){
@@ -84,6 +89,9 @@ test('only the canonical pack emits the SHA-256 of the package before smoke',asy
     assert.equal(result.code,0,result.stderr);
     assert.deepEqual(result.outputs,canonical?{filename,sha256}:{filename});
   }
+  const incomplete=await run(pack,{CANONICAL:'true'},{'pack.json':metadata.replace('src/optional.ts','src/wrong.ts'),[filename]:bytes});
+  assert.notEqual(incomplete.code,0);assert.match(incomplete.stderr,/Missing package file: src\/optional\.ts/);
+  assert.deepEqual(incomplete.outputs,{});
   const missing=await run(pack,{CANONICAL:'true'},{'pack.json':metadata});
   assert.notEqual(missing.code,0);
   assert.deepEqual(missing.outputs,{});

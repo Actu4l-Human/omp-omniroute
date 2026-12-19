@@ -109,7 +109,9 @@ export function doctorView(report:DoctorReport,secrets:readonly (string|undefine
     item('Video reader',`Active: ${yesNo(tools.video_read.active)}`,'info',[
       `video_read · registered: ${yesNo(tools.video_read.registered)} · selected route supports it: ${yesNo(tools.video_read.supported)}.`,
     ]);
-    item('Attachment inputs',`Images: ${yesNo(attachments.images)} · audio: ${yesNo(attachments.audio)}`,'info',[
+    item('Attachment inputs',`Images on wire: ${yesNo(attachments.images)} · audio: ${yesNo(attachments.audio)}`,'info',[
+      attachments.declaredImages && attachments.images===false?'Images are declared but OMP omits them on this route.':
+        `Images declared: ${yesNo(attachments.declaredImages)}. Gateway acceptance was not tested.`,
       `Video reading: ${yesNo(attachments.videoRead)}.`,attachments.guidance,
     ]);
     item('Agent tools',`${agentTools.mode} · ${count(agentTools.active?.length)} active`,'info',[

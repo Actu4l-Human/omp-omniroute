@@ -1,0 +1,52 @@
+import {unsafeDisplayText} from './redaction.ts';
+
+export type ModelKind = 'chat' | 'embedding' | 'image' | 'tts' | 'stt' | 'rerank';
+
+export function isModelId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 512 && value.trim() !== '' && !unsafeDisplayText.test(value);
+}
+
+const endpointKinds:Record<string,ModelKind>={
+  chat:'chat','chat-completions':'chat',responses:'chat',messages:'chat','anthropic-messages':'chat',
+  embeddings:'embedding',rerank:'rerank',images:'image','images-generations':'image',
+  'audio-speech':'tts','audio-transcriptions':'stt',
+};
+const nonChatFormats:Record<string,true>={
+  audio:true,'audio-translations':true,'audio-generation':true,video:true,videos:true,music:true,ocr:true,decisions:true,systemone:true,
+  'image-edits':true,'images-edits':true,search:true,'web-fetch':true,moderation:true,'ws:/responses':true,
+};
+
+// An explicit type wins. A conversation endpoint can coexist with media;
+// otherwise require one unambiguous specialty, never guess from a model name.
+function endpointKind(row:Record<string,unknown>):ModelKind|undefined {
+  const endpoints=row.supported_endpoints,format=row.api_format;
+  if(!Array.isArray(endpoints) || !endpoints.length){
+    if(typeof format==='string' && Object.hasOwn(endpointKinds,format))return endpointKinds[format];
+    return typeof format==='string' && Object.hasOwn(nonChatFormats,format)?undefined:'chat';
+  }
+  let kind:ModelKind|undefined,ambiguous=false;
+  for(const endpoint of endpoints){
+    const next=typeof endpoint==='string' && Object.hasOwn(endpointKinds,endpoint)?endpointKinds[endpoint]:undefined;
+    if(next==='chat')return 'chat';
+    if(!next || kind && kind!==next)ambiguous=true;
+    kind=next;
+  }
+  return ambiguous?undefined:kind;
+}
+
+// Pagination uses the raw direction, even when a synced node emits a
+// contradictory companion that must later be filtered from the roster.
+export function catalogKind(row:Record<string,unknown>):ModelKind|undefined {
+  if(row.type==null)return endpointKind(row);
+  if(typeof row.type!=='string')return;
+  const type=row.type.toLowerCase();
+  if(type==='text' || type==='completion' || type==='chat')return 'chat';
+  if(type==='embedding' || type==='image' || type==='rerank')return type;
+  if(type!=='audio')return;
+  if(row.subtype==null){
+    const kind=endpointKind(row);
+    return kind==='tts' || kind==='stt'?kind:undefined;
+  }
+  const subtype=typeof row.subtype==='string'?row.subtype.toLowerCase():undefined;
+  return subtype==='speech'?'tts':subtype==='transcription'?'stt':undefined;
+}

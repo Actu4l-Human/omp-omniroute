@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {measureContext,cacheLifetime,calibration} from '../src/context-metrics.ts';
 import type {ModelMetadata} from '../src/catalog.ts';
-import type {RequestRecord} from '../src/telemetry.ts';
+import {createRequestObserver,type RequestRecord} from '../src/telemetry.ts';
 
 const prices:ModelMetadata={kind:'chat',pricingStatus:'estimated',raw:{},tools:true,defaultsUsed:[],
   cost:{input:4,output:10,cacheRead:1,cacheWrite:5},missingPriceFields:[]};
@@ -10,7 +10,8 @@ const at=Date.parse('2026-12-15T13:00:00Z');
 function sample(attrs:Partial<RequestRecord>={}):RequestRecord{
   return {requestedModel:'cc/direct',upstreamProvider:'claude',outcome:'stop',elapsedMs:500,observedResponses:1,
     cost:{source:'unknown'},startedAt:new Date(at-500).toISOString(),finishedAt:new Date(at).toISOString(),
-    tokens:{input:500,cacheRead:600,cacheWrite:100,output:30,total:1230},...attrs};
+    tokens:{input:500,cacheRead:600,cacheWrite:100,output:30,total:1230},
+    tokenSources:{input:'reported',cacheRead:'reported',cacheWrite:'reported'},...attrs};
 }
 test('preflight compares only prompt buckets, not output, and separates provider cache reads from gateway hits',()=>{
   const observed=measureContext(sample(),1000,prices,{short:300,long:3600},'short')!;
@@ -38,4 +39,44 @@ test('only persistent underestimation triggers headroom advice; a changed servin
   const next=calibration(evidence,'cc/direct','active');
   assert.equal(next?.factor,undefined);assert.equal(next?.affinityChanged,true);
   assert.equal(calibration(evidence,'cc/direct','missing'),undefined);
+});
+
+test('explicitly uncertain prompt buckets cannot calibrate, but an output estimate does not disqualify a verified prompt',()=>{
+  const reported={input:'reported',cacheRead:'reported',cacheWrite:'reported'} as const;
+  const measure=(tokenSources:RequestRecord['tokenSources'])=>measureContext(sample({tokenSources}),1000,prices,{},'short');
+  assert.equal(measure({...reported,output:'estimated'})?.estimate,1000);
+  for(const field of ['input','cacheRead','cacheWrite']){
+    for(const source of ['estimated','unknown'])assert.equal(measure({...reported,[field]:source}),undefined,`${field}/${source}`);
+  }
+  for(const unmarked of [undefined,{input:'reported',cacheRead:'reported'}] as const){
+    const result=measure(unmarked);
+    assert.equal(result?.estimate,undefined);
+    assert.equal(result?.reported,undefined);
+  }
+  assert.equal(measureContext(sample({idempotentReplay:true}),1000,prices,{},'short'),undefined);
+});
+
+test('prompt comparison requires reported cache fields even when OMP supplies zero defaults',()=>{
+  const observer=createRequestObserver('cc/direct','unknown',at-500);
+  observer.response({status:200,headers:{}});
+  const usage_evidence={input:{source:'reported'},output:{source:'estimated'},cacheRead:{source:'reported'},cacheCreation:{source:'reported'}};
+  const native={stopReason:'stop',usage:{input:1200,output:30,cacheRead:0,cacheWrite:0,totalTokens:1230}};
+  const measure=(usage:object)=>{
+    observer.sse(JSON.stringify({usage}));
+    return measureContext(observer.finish(native,at),1000,prices,{},'short');
+  };
+  assert.equal(measure({input_tokens:1200,output_tokens:30,usage_evidence})?.reported,undefined);
+  assert.deepEqual(measure({cache_read_input_tokens:0,cache_creation_input_tokens:0,usage_evidence}),{estimate:1000,reported:1200});
+});
+
+test('non-measurements are neutral but a measurement without comparable route or estimate breaks calibration',()=>{
+  const point={id:'cc/direct',scope:'active',route:'named-provider/exact-model',measurement:{reported:1200,estimate:1000}};
+  const history=[point,point,point];
+  for(const breaker of [{...point,route:undefined},{...point,measurement:{reported:1200}}]){
+    const result=calibration([...history,breaker,point],'cc/direct','active');
+    assert.equal(result?.factor,undefined);
+    assert.equal(result?.affinityChanged,false);
+  }
+  assert.equal(calibration([...history,{...point,route:'different',measurement:undefined}],'cc/direct','active')?.factor,1.2);
+  assert.equal(calibration(history.map(row=>({...row,route:undefined})),'cc/direct','active')?.factor,undefined);
 });

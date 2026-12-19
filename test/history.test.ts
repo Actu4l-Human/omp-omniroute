@@ -136,12 +136,13 @@ test('bounded summaries distinguish delivered, failed and discarded amounts with
   estimate.payload({temperature:0});
   estimate.latch({name:'cache-control'});
   estimate.response({status:200,headers:{'x-omniroute-cache':'MISS'}});
+  estimate.sse('{"usage":{"cache_read_input_tokens":12,"cache_creation_input_tokens":4}}');
   parent.record(estimate.finish({stopReason:'toolUse',usage:{cacheRead:12,cacheWrite:4,cost:{total:0.5}}},10));
   parent.record(request('unknown'));
   const failed=createRequestObserver('m','estimated',0);
   failed.payload({});
   failed.response({status:200,headers:{}});
-  failed.sse('{"usage":{"cost":0.25}}');
+  failed.sse('{"usage":{"cost":0.25,"cache_read_input_tokens":0}}');
   child.record(failed.finish({stopReason:'aborted',usage:{cacheRead:0,cost:{total:1}}},10));
   const all=summarizeRequests(parent.select('last 50')!);
   assert.deepEqual(all,{
@@ -161,6 +162,112 @@ test('bounded summaries distinguish delivered, failed and discarded amounts with
   assert.deepEqual(current.discarded,all.discarded);
   assert.equal(summarizeRequests(child.select('current')!).requests,1);
   assert.doesNotMatch(JSON.stringify(current),/private/);
+});
+
+test('history separates reported cache measurements, estimates, placeholders and replays',()=>{
+  const history=new RequestHistory().bind('fixture','main');
+  for(const [headers,usage,cacheRead,cacheWrite] of [
+    [{'x-omniroute-provider':'gateway'}, {cacheRead:{source:'reported'},cacheCreation:{source:'unknown',method:'PRIVATE'}},0,0],
+    [{}, {cacheRead:{source:'estimated'},cacheCreation:{source:'estimated'}},5,3],
+    [{'x-omniroute-cache':'HIT'}, {cacheRead:{source:'reported'},cacheCreation:{source:'reported'}},11,7],
+    [{'x-omniroute-idempotent':'true'}, {cacheRead:{source:'reported'},cacheCreation:{source:'reported'}},9,6],
+  ] as const){
+    const observer=createRequestObserver('model','unknown',0);
+    observer.response({status:200,headers:{...headers}});
+    observer.sse(JSON.stringify({usage:{cache_read_input_tokens:cacheRead,cache_creation_input_tokens:cacheWrite,usage_evidence:usage,
+      ...(cacheRead>5?{cost:0.2}:{})}}));
+    history.record(observer.finish({stopReason:'stop',usage:{cacheRead,cacheWrite}},1));
+  }
+  const rows=history.select('current')!;
+  assert.deepEqual(rows[3].tokenSources,{cacheRead:'reported',cacheWrite:'unknown'});
+  assert.equal(rows[3].providerSource,'header');
+  assert.equal(rows[0].idempotentReplay,true);
+  assert.doesNotMatch(JSON.stringify(rows),/PRIVATE|usage_evidence/);
+  const {cache,delivered}=summarizeRequests(rows);
+  assert.equal(delivered.reported.count,0);
+  assert.equal(delivered.estimated.count,0);
+  assert.equal(delivered.unknown,4);
+  assert.equal(cache.readObservations,1);
+  assert.equal(cache.readTokens,0);
+  assert.equal(cache.writeObservations,0);
+  assert.equal(cache.estimatedReadTokens,5);
+  assert.equal(cache.estimatedWriteTokens,3);
+});
+
+test('history only counts valid cache fields supplied by the final wire attempt, including legacy zero',()=>{
+  const history=new RequestHistory().bind('fixture','main');
+  for(const [read,write] of [[undefined,undefined],[0,-1],[null,0],[1.5,'0']] as const){
+    const o=createRequestObserver('model','unknown',0);
+    o.response({status:200,headers:{}});
+    o.sse(JSON.stringify({usage:{prompt_tokens:12,completion_tokens:5,usage_evidence:{input:{source:'reported'},output:{source:'reported'}},
+      prompt_tokens_details:{cached_tokens:read,cache_write_tokens:write}}}));
+    history.record(o.finish({stopReason:'stop',usage:{input:12,output:5,cacheRead:0,cacheWrite:0,totalTokens:17}},10));
+  }
+  const rows=history.select('current')!;
+  const mixed=rows.at(-1)!;
+  assert.deepEqual(mixed.tokens,{input:12,output:5,cacheRead:0,cacheWrite:0,total:17});
+  const noCache=summarizeRequests([mixed]).cache;
+  assert.equal(noCache.readObservations,0);
+  assert.equal(noCache.writeObservations,0);
+  const {cache}=summarizeRequests(rows);
+  assert.equal(cache.readObservations,1);
+  assert.equal(cache.writeObservations,1);
+});
+
+test('DeepSeek cache misses paired with hits do not report a cache write count',()=>{
+  const o=createRequestObserver('model','unknown',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"prompt_tokens":12,"completion_tokens":5,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":8}}');
+  const {cache}=summarizeRequests([o.finish({stopReason:'stop',usage:{input:8,output:5,cacheRead:4,cacheWrite:0}},10)]);
+  assert.equal(cache.readTokens,4);
+  assert.equal(cache.writeObservations,0);
+});
+
+test('known replacement charge leaves wholly unpriced attempts missing, including old history groups',()=>{
+  const o=createRequestObserver('model','unknown',0);
+  o.discarded({usage:{totalTokens:7}},'provider-error');
+  o.discarded({usage:{totalTokens:8}},'empty-completion');
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"cost":0.001}}');
+  const record=o.finish({stopReason:'stop'},1);
+  assert.equal(record.discardedAttempts?.unpriced,2);
+  const {delivered,discarded}=summarizeRequests([record]);
+  assert.deepEqual(delivered.reported,{count:1,usd:0.001});
+  assert.deepEqual(discarded,{count:2,tokens:15,reasons:{'provider-error':1,'empty-completion':1},reportedCount:0,unpriced:2});
+  const {unpriced:_,...legacy}=record.discardedAttempts!;
+  assert.equal(summarizeRequests([{...record,discardedAttempts:legacy}]).discarded.unpriced,2);
+  assert.equal(summarizeRequests([{...record,discardedAttempts:{...legacy,reportedUsd:0}}]).discarded.unpriced,0);
+});
+
+test('a semantic hit has unknown incremental USD without explicit zero and keeps earlier discard evidence',()=>{
+  const observer=createRequestObserver('model','unknown',0);
+  observer.response({status:200,headers:{}});
+  observer.sse('{"usage":{"cost":0.004}}');
+  observer.discarded({usage:{totalTokens:8}},'provider-error');
+  observer.payload({});
+  observer.response({status:200,headers:{'x-omniroute-cache':'HIT'}});
+  observer.sse('{"usage":{"cost":0.001}}');
+  const row=observer.finish({stopReason:'stop'},1);
+  assert.equal(row.reportedUsd,0.001);
+  const {delivered,discarded}=summarizeRequests([row]);
+  assert.equal(delivered.unknown,1);
+  assert.equal(delivered.reported.count,0);
+  assert.equal(discarded.reportedUsd,0.004);
+  assert.equal(discarded.unpriced,0);
+});
+
+test('a discarded replayed amount is not counted as a newly priced upstream attempt',()=>{
+  const observer=createRequestObserver('model','unknown',0);
+  observer.response({status:200,headers:{'x-omniroute-idempotent':'true'}});
+  observer.sse('{"usage":{"cost":0.2}}');
+  observer.discarded({usage:{totalTokens:8}},'empty-completion');
+  observer.payload({});
+  observer.response({status:200,headers:{}});
+  observer.sse('{"usage":{"cost":0.001}}');
+  const {delivered,discarded}=summarizeRequests([observer.finish({stopReason:'stop'},1)]);
+  assert.deepEqual(delivered.reported,{count:1,usd:0.001});
+  assert.equal(discarded.reportedUsd,undefined);
+  assert.equal(discarded.unpriced,1);
 });
 
 test('retained summaries do not count excluded lookups as misses or synthetic latency as upstream latency',()=>{

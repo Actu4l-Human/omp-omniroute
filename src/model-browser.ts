@@ -5,11 +5,13 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {button,node,text} from './dashboard-ui.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {hasVerifiedVideoRead,videoInputEvidence,inspectedHostModel,manualCompaction,modelDiagnostics,structuredOutputCaution,preservesWireId,
-  tierObservation,type ModelTierInspection} from './model-diagnostics.ts';
+import {contextEvidence,exactHostModel,hasVerifiedVideoRead,inspectedHostModel,lastRoutedWindow,manualCompaction,modelAvailabilityLabel,modelDiagnostics,
+  modelPolicyTarget,modelRoleEvidence,preservesWireId,structuredOutputCaution,tierObservation,videoInputEvidence,visionWireEvidence,
+  type ModelAvailability,type ModelTierInspection} from './model-diagnostics.ts';
+import type {RequestRecord} from './telemetry.ts';
 import {capabilityClassLabels,capabilitySupport,modelFilters,modelProviders,reasoningEvidence,type CapabilityVerdict,type ModelChoice} from './model-inspector.ts';
 import {gatewayTierRoute,modelSwitchCapabilities,nativeTierToggle,sameModel,switchAdvancedOnBranch,tierPreference,tierRouteEvidence,
-  type BrowserEffort,type BrowserTier,type ModelControlHost,type TierDelivery} from './model-switch.ts';
+  type BrowserEffort,type BrowserTier,type ModelControlHost,type TierDelivery,type TierPreference} from './model-switch.ts';
 import {redactText} from './telemetry.ts';
 
 interface BrowserOptions {
@@ -18,7 +20,10 @@ interface BrowserOptions {
   size:()=>{columns:number;rows:number};
   signal:AbortSignal;
   current:(model?:Model)=>boolean;
-  registered:()=>Model[];
+  registered:(includeSpecialty:boolean)=>Model[];
+  availability:()=>ModelAvailability;
+  coolingDown:(model:Model)=>boolean;
+  requests?:()=>readonly RequestRecord[];
   idle:()=>boolean;
   select:(model:Model)=>Promise<boolean>;
   controls:ModelControlHost;
@@ -40,7 +45,7 @@ const tierNames:Record<ServiceTier|BrowserTier,string>={auto:'Auto',default:'Def
   priority:'Priority',ultrafast:'Ultrafast',clear:'Clear override'};
 const familyNames:Record<ServiceTierFamily,string>={openai:'OpenAI',anthropic:'Anthropic',google:'Google',devin:'Devin'};
 const deliveryNotes:Record<TierDelivery,string>={codex:'not wire evidence',unverified:'gateway support unverified',
-  withheld:'withheld for GitHub Copilot','not-sent':'not sent on this mapping'};
+  withheld:'withheld for GitHub Copilot','not-sent':'not sent on this mapping',overridden:'local request fields override the tier'};
 const healthStates=['ok','cooling','disabled','unavailable','unknown','blocked'];
 const number=new Intl.NumberFormat('en-US');
 type View='list'|'filters'|'detail'|'compare'|'confirm';
@@ -65,16 +70,10 @@ function healthLabel(value:unknown,id:string):string {
   return `Gateway reports ${label}${timing}`;
 }
 
-function exactModel(choice:ModelChoice,models:Model[],current:BrowserOptions['current'],inspectOnly=false):Model|undefined {
-  if(choice.speech || choice.details?.kind!=='chat' || !choice.model)return;
-  // Never resolve a display string, role alias, or tier suffix through fuzzy matching.
-  let found:Model|undefined;
-  for(const model of models){
-    if(model.provider!==PROVIDER || model.id!==choice.id)continue;
-    if(found)return;
-    found=model;
-  }
-  if(found && found.api===choice.model.api && (found.kind??'chat')==='chat' && current(found) && (inspectOnly || preservesWireId(found)))return found;
+function exactModel(choice:ModelChoice,models:Model[],current:BrowserOptions['current']):Model|undefined {
+  const {model}=choice;
+  if(!model || choice.speech || choice.details?.kind!=='chat')return;
+  return exactHostModel(models,model,false,row=>current(row) && preservesWireId(row));
 }
 
 function verdictText({class:kind,evidence}:CapabilityVerdict):string {
@@ -86,7 +85,8 @@ function tierFacts(choice:ModelChoice,model:Model|undefined,tiers:Readonly<Servi
   inspection:ModelTierInspection|undefined):Fact[] {
   const toggle=nativeTierToggle(model),route=tierRouteEvidence(choice);
   let host:string,verdict:string;
-  if(toggle.state==='unconfirmed')host=verdict=toggle.reason==='wire-id'?'Unconfirmed · OMP can change the wire ID':'Unconfirmed · no current selectable mapping';
+  if(toggle.state==='unconfirmed')host=verdict=toggle.reason==='wire-id'?'Unconfirmed · OMP can change the wire ID':
+    toggle.reason==='host-policy'?'Unconfirmed · OMP tier policy unavailable':'Unconfirmed · no current selectable mapping';
   else if(toggle.state==='unsupported'){
     // OMP resolves Claude rows to the anthropic family but realizes Fast only for a first-party provider.
     const claude=toggle.family==='anthropic';
@@ -109,14 +109,24 @@ function tierFacts(choice:ModelChoice,model:Model|undefined,tiers:Readonly<Servi
   if(preference)rows.push(['Tier preference',preference.tier && preference.delivery?
     `${tierNames[preference.tier]} · ${familyNames[preference.family]} session intent; ${deliveryNotes[preference.delivery]}`:
     `No session override · ${familyNames[preference.family]} family`]);
+  if(preference)rows.push(['Projected request tier',projectedTierLabel(preference)]);
   if(inspection?.requestedModel===choice.id)rows.push(['Last request tier',tierObservation(inspection)]);
   return rows;
 }
 
-function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog['rejections'],
-  tiers:Readonly<ServiceTierByFamily>|undefined,inspection:ModelTierInspection|undefined):Fact[] {
+function projectedTierLabel({projected,tier,delivery}:TierPreference):string {
+  if(projected && tier && delivery)return `${tierNames[projected]}${projected!==tier?` · resolves from ${tierNames[tier]}`:''} · ${deliveryNotes[delivery]}`;
+  return delivery==='withheld'?'None · withheld for GitHub Copilot':delivery==='overridden'?'Unverified · local tier override':
+    tier?'None · omitted on this mapping':'None · no session override';
+}
+
+function facts(choice:ModelChoice,registered:Model|undefined,selected:Model|undefined,cooling:boolean,
+  options:BrowserOptions,tiers:Readonly<ServiceTierByFamily>|undefined,inspection:ModelTierInspection|undefined):Fact[] {
   const {details,model,id,change}=choice;
-  if(!details || !model)return [['Status','Rejected'],['Reason',rejections.get(id)?.join(', ')??'Not mapped']];
+  const availability=options.availability(),source=modelAvailabilityLabel[availability];
+  if(!details || !model)return [['Status','Rejected'],['Reason',options.rejections.get(id)?.join(', ')??'Not mapped'],['Source',source]];
+  const effective=selected??registered;
+  const exact=effective && preservesWireId(effective)?effective:undefined;
   const {cost,limits,pricingStatus}=details;
   const rate=pricingStatus==='estimated'?`Estimated $${cost.input} in / $${cost.output} out per 1M tokens`:
     details.creditMetered?'Unknown token price · credit-metered':pricingStatus==='variable'?'Variable · depends on routed model':'Unknown';
@@ -132,18 +142,22 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
     if(support.audioInput)rows.push(['Audio input',verdictText(support.audioInput)]);
     if(support.videoRead)rows.push(['Video',verdictText(support.videoRead)]);
     if(video)rows.push(['Video input evidence',video]);
+    const vision=visionWireEvidence(exact);
+    rows.push(['Vision wire',vision]);
     rows.push(['Reasoning',verdictText(support.reasoning)],
       ['Efforts',evidence.fixedEffort?`Fixed ${evidence.fixedEffort}`:evidence.alwaysReasons?'Always reasons':evidence.selectableEfforts.join(', ')||'No selectable efforts'],
-      ...tierFacts(choice,registered,tiers,inspection),
+      ...tierFacts(choice,effective,tiers,inspection),
       ['Off',evidence.off==='none-effort'?'Can request none (serving unconfirmed)':evidence.off==='fixed-off'?'Fixed off':evidence.off==='unavailable'?'Not selectable':'Unconfirmed']);
     if(evidence.mode)rows.push(['Thinking control',evidence.mode]);
     if(evidence.advertisedEfforts?.length)rows.push(['Reported efforts',evidence.advertisedEfforts.join(', ')]);
     if(evidence.policy)rows.push(['Gateway policy',evidence.policy]);
     if(model.imageCountBudget!==undefined)rows.push(['Image budget',String(model.imageCountBudget)]);
-    if(model.maxContextWindow)rows.push(['Extended context',`${number.format(model.maxContextWindow)} tokens`]);
-    if(model.contextPromotionTarget)rows.push(['Promote to',safe(model.contextPromotionTarget)]);
-    if(model.compactionModel)rows.push(['Compact with',safe(model.compactionModel)]);
-    const diagnostics=modelDiagnostics(registered);
+    if(model.maxContextWindow)rows.push(['Extended context',`${number.format(model.maxContextWindow)} tokens · catalog mapping`]);
+    const promotion=exact?modelPolicyTarget(exact.contextPromotionTarget,model.contextPromotionTarget):model.contextPromotionTarget;
+    const compactor=exact?modelPolicyTarget(exact.compactionModel,model.compactionModel):model.compactionModel;
+    if(promotion)rows.push(['Promote to',safe(promotion)]);
+    if(compactor)rows.push(['Compact with',safe(compactor)]);
+    const diagnostics=modelDiagnostics(effective);
     if(diagnostics.wireIdOverridden)rows.push(['Wire ID','OMP can change this ID · not selectable here']);
     const manual=manualCompaction(details);
     if(manual)rows.push(['Manual compaction',manual]);
@@ -152,11 +166,30 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
     if(lifetime)rows.push(['Prompt cache lifetime',[lifetime.shortSeconds!==undefined?`short ${number.format(lifetime.shortSeconds)}s`:undefined,
       lifetime.longSeconds!==undefined?`long ${number.format(lifetime.longSeconds)}s`:undefined].filter(Boolean).join(' · ')]);
     if(diagnostics.remoteCompaction)rows.push(['Native remote compaction',diagnostics.remoteCompaction]);
+    if(diagnostics.snapcompactShape){
+      const {variant,frameSize}=diagnostics.snapcompactShape;
+      rows.push(['OMP Snapcompact shape',`${variant}${frameSize?` · edge ${frameSize}px`:''} · configured, not observed`]);
+    }
   }
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);
     const tier=cost.longContext;
     if(tier)rows.push(['Long context',`From ${tier.inputThresholdInclusive?'≥':'>'}${number.format(tier.inputThreshold)} input tokens: $${tier.input} in / $${tier.output} out per 1M`]);
+  }
+  rows.push(['Source',source],['OMP row',effective && !exact?'Wire ID overridden · not an exact choice':
+    cooling?'Cooling down · not selectable here':registered?selected?'Active and available in OMP':'Available in OMP · session --models scope not verified':
+      selected?'Active · not currently selectable':'No confirmed selectable OMP row']);
+  rows.push(['Role eligibility',registered && exact && preservesWireId(registered) && !cooling?modelRoleEvidence(exact,details):'No verified role candidate here']);
+  if(limits){
+    const policy=contextEvidence(details,exact,undefined,availability==='current'?model.maxContextWindow:undefined);
+    if(policy.declaredContext!==undefined)rows.push(['Gateway context length',`${number.format(policy.declaredContext)} tokens`]);
+    if(policy.declaredInput!==undefined)rows.push(['Gateway input cap',`${number.format(policy.declaredInput)} tokens`]);
+    if(policy.declaredOutput!==undefined)rows.push(['Gateway output cap',`${number.format(policy.declaredOutput)} tokens`]);
+    rows.push([selected && selected===exact?'OMP active window':'OMP projected window',policy.window===undefined?'Unknown':`${number.format(policy.window)} tokens`],
+      ['Usable input window',policy.usableInput===undefined?'Unknown · no verified effective ceiling':`${number.format(policy.usableInput)} tokens`]);
+    if(policy.outputCap!==undefined && policy.outputCap!==policy.mappedOutput)rows.push(['Effective output cap',`${number.format(policy.outputCap)} tokens`]);
+    const last=options.requests && availability==='current' && details.kind==='chat' && lastRoutedWindow(options.requests(),id);
+    if(last)rows.push(['Last routed window',`${number.format(last)} tokens · past observation only`]);
   }
   if(model.speechFormats?.length)rows.push(['Formats',model.speechFormats.join(', ')]);
   if(change)rows.push(['Catalog change',change==='added'?'Added':'Changed']);
@@ -298,7 +331,7 @@ export function modelBrowser(options:BrowserOptions) {
       screen('The selector cannot be displayed unambiguously. No switch made.');return;
     }
     if(!options.idle()){screen('Switch models only while the session is idle.');return;}
-    const model=exactModel(row,options.registered(),current);
+    const model=exactModel(row,options.registered(false),current);
     if(!model){screen('This model is not selectable in the current OmniRoute catalog.');return;}
     if(!controls.canSwitch(model)){screen('Catalog or credentials changed. No switch made.');return;}
     const capabilities=modelSwitchCapabilities(row,model,controls);
@@ -324,7 +357,7 @@ export function modelBrowser(options:BrowserOptions) {
     const review=confirm,{index,active,leaf,effort,tier}=review,row=choices[index];
     confirm=undefined;changeView('detail');
     if(!current()){screen(stale);return;}
-    const model=exactModel(row,options.registered(),current);
+    const model=exactModel(row,options.registered(false),current);
     if(!model || !sameModel(model,review.model)){screen('This model is not selectable in the current OmniRoute catalog.');return;}
     if(!options.idle()){screen('Switch models only while the session is idle.');return;}
     if(!controls.canSwitch(model)){screen('Catalog or credentials changed. No switch made.');return;}
@@ -353,7 +386,7 @@ export function modelBrowser(options:BrowserOptions) {
           selected && !sameModel(selected,model)?'OMP accepted the switch, but this model is no longer selected.':changed);
         return;
       }
-      const registered=exactModel(row,options.registered(),current);
+      const registered=exactModel(row,options.registered(false),current);
       if(!controls.branch || leaf===undefined || !controls.canSwitch(model) || !options.idle() || !sameModel(selected,model) ||
         !sameModel(registered,model) || (keep?controls.branch.getLeafId()!==leaf:!switchAdvancedOnBranch(controls.branch,leaf,row.selector)) ||
         (tier!==undefined && controls.tiers?.get().openai!==review.currentTier)){
@@ -443,7 +476,7 @@ export function modelBrowser(options:BrowserOptions) {
         case 's':case 'switch':if(view==='detail')switchModel();break;
         case 'p':case 'policy':{
           const row=choice();
-          if(!options.configure || view!=='detail' || !row || !exactModel(row,options.registered(),current))break;
+          if(!options.configure || view!=='detail' || !row || !exactModel(row,options.registered(false),current))break;
           if(!options.idle()){screen('Edit context policy only while idle.');break;}
           stopProbe();options.configure(row.id);break;
         }
@@ -501,11 +534,15 @@ export function modelBrowser(options:BrowserOptions) {
     return action(event.id);
   }
   function details(indices:number[],limit:number,narrow:boolean):JSXNode {
-    const models=options.registered(),active=controls.model(),tiers=controls.tiers?.get(),inspection=options.latestInspection?.();
+    const fresh=options.availability()==='current' && controls.canSwitch(),active=fresh?controls.model():undefined;
+    const models=fresh?options.registered(indices.some(index=>choices[index].details?.kind!=='chat')):[];
+    const tiers=fresh?controls.tiers?.get():undefined,inspection=fresh?options.latestInspection?.():undefined;
     const columns=indices.map(index=>{
-      const row=choices[index];
-      const selected=inspectedHostModel(active,row.id,row.speech,row.model?.api);
-      return facts(row,selected && current(selected)?selected:exactModel(row,models,current,true),options.rejections,tiers,inspection);
+      const row=choices[index],model=row.model;
+      const selected=inspectedHostModel(active,row.id,row.speech,model?.api);
+      const registered=model?exactHostModel(models,model,row.speech,candidate=>current(candidate)):undefined;
+      return facts(row,registered,selected && (selected.kind??'chat')===(model?.kind??'chat') && current(selected)?selected:undefined,
+        !!registered && options.coolingDown(registered),options,tiers,inspection);
     });
     const labels=[...new Set(columns.flatMap(items=>items.map(([label])=>label)))];
     const comparable=columns.length>1;
@@ -587,11 +624,14 @@ export function modelBrowser(options:BrowserOptions) {
     else if(view==='compare')body=details(pinned,factLimit,narrow);
     else if(view==='confirm' && confirm){
       const review=confirm,row=choices[review.index],active=review.active;
-      const inspection=options.latestInspection?.();
-      const currentLabel=active?safe(`${active.provider}/${active.id}`):'No active model';
+      const reviewCurrent=controls.canSwitch(review.model);
+      const inspection=reviewCurrent?options.latestInspection?.():undefined;
+      const currentLabel=reviewCurrent && active?safe(`${active.provider}/${active.id}`):'Unconfirmed';
       const tier=review.currentTier && Object.hasOwn(tierNames,review.currentTier)?tierNames[review.currentTier]:'No override';
       // A carried-over family preference is intent for the proposed row, not a request OMP has made.
-      const inherited=review.tiers.length?undefined:tierPreference(row,review.model,controls.tiers?.get());
+      const tiers=controls.tiers?.get();
+      const preference=reviewCurrent?tierPreference(row,review.model,review.tier?{...tiers,openai:review.tier==='clear'?undefined:review.tier}:tiers):undefined;
+      const inherited=review.tiers.length?undefined:preference;
       body=[text('Review OMP model switch','strong'),
         node('text',{spans:[{t:`Current: ${currentLabel}`,s:'muted'}],wrap:'char',lines:2}),
         node('text',{spans:[{t:`Proposed: ${row.selector}`,s:'accent'}],wrap:'char'}),
@@ -599,12 +639,14 @@ export function modelBrowser(options:BrowserOptions) {
         review.efforts.length>0 && button(`effort-${review.revision}`,'E Change thinking effort'),
         review.tiers.length>0 && text(`Tier preference: ${tier} → ${review.tier?tierNames[review.tier]:'Unchanged'}`),
         review.tiers.length>0 && node('text',{spans:[{t:'OpenAI family · session scope · serving not guaranteed'+
-          (review.tier==='priority'?' · may cost more':''),s:'muted'}],wrap:'word',lines:2}),
+          (preference?.projected==='priority' || preference?.projected==='ultrafast'?' · may cost more':''),s:'muted'}],wrap:'word',lines:2}),
         review.tiers.length>0 && button(`tier-${review.revision}`,'T Change tier'),
         !!inherited?.tier && !!inherited.delivery && node('text',{spans:[{t:`Tier preference: ${tierNames[inherited.tier]} `+
           `(${familyNames[inherited.family]}, inherited) · ${deliveryNotes[inherited.delivery]}`,s:'muted'}],wrap:'word',lines:2}),
+        preference && node('text',{spans:[{t:`Projected request tier: ${projectedTierLabel(preference)}`,s:'muted'}],wrap:'word',lines:2}),
         inspection?.requestedModel===row.id && node('text',{spans:[{t:`Last request · ${tierObservation(inspection)}`,s:'muted'}],wrap:'word',lines:2}),
-        text('Enter to apply · Esc to cancel'),button(`confirm-${review.revision}`,'Confirm model switch')];
+        text(reviewCurrent?'Enter to apply · Esc to cancel':'Catalog or credentials changed · Esc to cancel'),
+        button(`confirm-${review.revision}`,'Confirm model switch',!reviewCurrent)];
     }
     else if(view==='detail' && choice())body=[details([shown[listIndex]],factLimit,narrow),
       node('row',{gap:'xs',children:[button('health','H Health',!choice()?.model || !!probe),button('favourite','F Star',!choice()?.model || saving || loading),

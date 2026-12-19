@@ -14,7 +14,7 @@ function endpoints(legacy:()=>Response,self:()=>Response):typeof fetch{
 async function usageReport(native:boolean,key:string,payload:unknown,self?:unknown,envKey?:string){
  const settings=self===undefined?config:liveConfig;
  const fetchImpl=endpoints(()=>Response.json(payload),()=>self instanceof Response?self:Response.json(self));
- const report=native?await createUsageProvider(settings,fetchImpl,envKey,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(settings,key,fetchImpl,undefined,envKey);
+ const report=native?await createUsageProvider(settings,fetchImpl,envKey).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl}):await fetchUsageSnapshot(settings,key,fetchImpl,undefined,envKey);
  assert.ok(report);return report;
 }
 function budgetRule(id:string,window:'daily'|'weekly'|'monthly'|'total',label:string,used:number,limit:number,resetAt:string|null,exceeded=used>=limit){
@@ -44,9 +44,9 @@ function coldQuotaGateway(legacyAllowed:boolean){
    limits:[{id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},used:3,limit:10}],
   });
  };
- const poll=(live?:string,version='19.7.0')=>createUsageProvider(readConfig({
+ const poll=(live?:string)=>createUsageProvider(readConfig({
   OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_LIVE_QUOTA_REFRESH:live,
- }),undefined,undefined,undefined,version).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'fixture-key'}},{fetch:fetchImpl});
+ })).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'fixture-key'}},{fetch:fetchImpl});
  return {poll,requests,inference};
 }
 for(const live of [undefined,'false','']){
@@ -64,14 +64,8 @@ test('[H7] native polling cannot fall back to live quota refresh after legacy de
  assert.deepEqual(gateway.inference,[]);
  assert.deepEqual(gateway.requests,['/api/usage/om-usage?format=json']);
 });
-test('old and unrecognized hosts cannot passively refresh a cold account even with live enabled',async()=>{
-  for(const version of ['19.5.1','unknown']){
-   const gateway=coldQuotaGateway(true);
-   await gateway.poll('true',version);
-   assert.deepEqual(gateway.requests,['/api/usage/om-usage?format=json']);
-   assert.deepEqual(gateway.inference,[]);
-  }
-  const provider=createUsageProvider(liveConfig,undefined,undefined,undefined,'19.6.0');
+test('live quota is on demand with a refresh floor',()=>{
+  const provider=createUsageProvider(liveConfig);
   assert.equal(provider.onDemandOnly,true);
   assert.ok(provider.minRefreshIntervalMs!>=60_000);
  });
@@ -182,7 +176,7 @@ test('self:usage alone exposes key limits with the effective credential despite 
    {id:'key_quota:rpm',source:'key_quota',metric:'requests',window:'minute',scope:{type:'global',value:null},limit:8,used:2,exceeded:false,resetAt:'2026-12-08T00:01:00Z'},
   ]});
  }) as typeof fetch;
- const report=await createUsageProvider(liveConfig,undefined,undefined,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
+ const report=await createUsageProvider(liveConfig).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchImpl});
  assert.ok(report);assert.deepEqual(requests.sort(),[`/api/usage/om-usage?format=json Bearer ${key}`,`/v1/me/status Bearer ${key}`]);
  assert.deepEqual(report.limits.map(l=>[l.amount.unit,l.amount.used,l.amount.remaining,l.scope.shared]),[['requests',2,6,true]]);
  assert.match(report.notes!.join(' '),/allowUsageCommand/);assert.match(report.notes!.join(' '),/self-service totals/i);
@@ -306,7 +300,7 @@ for(const native of [false,true]){
     weeklyWindowStartIso:resetAt,weeklyResetAtIso:'2026-12-21T00:00:00Z',weeklySpentUsd:0,weeklyLimitUsd:5,weeklyExceeded:false,
    }});
   };
-  const report=native?await createUsageProvider(liveConfig,fetchImpl,undefined,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
+  const report=native?await createUsageProvider(liveConfig,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
    :await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
   assert.ok(report);
   if(native){
@@ -335,7 +329,7 @@ for(const native of [false,true]){
    t.mock.timers.tick(2_000);
    return Response.json({allowed:true,personal:{dailyWindowStartIso:resetAt,dailyResetAtIso:next,dailySpentUsd:1,dailyLimitUsd:8,dailyExceeded:false}});
   };
-  const report=native?await createUsageProvider(liveConfig,fetchImpl,undefined,undefined,'19.7.0').fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
+  const report=native?await createUsageProvider(liveConfig,fetchImpl).fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'secret'}},{fetch:fetchImpl})
    :await fetchUsageSnapshot(liveConfig,'secret',fetchImpl);
   assert.ok(report);
   assert.deepEqual(report.limits.filter(l=>native||l.scope.shared).map(l=>[l.amount.unit,l.amount.remaining,l.status,l.window?.resetsAt]),
@@ -1133,7 +1127,7 @@ test('budget rule details require live quota consent and the self-status route',
 });
 
 test('stored and live quota caches cannot reuse verbose native reports',()=>{
- const versions=[createUsageProvider(config).cacheVersion,createUsageProvider(liveConfig,undefined,undefined,undefined,'19.7.0').cacheVersion];
+ const versions=[createUsageProvider(config).cacheVersion,createUsageProvider(liveConfig).cacheVersion];
  assert.notEqual(versions[0],versions[1]);
  for(const version of versions)assert.ok(version!==undefined && version>22);
 });

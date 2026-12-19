@@ -1,4 +1,5 @@
-import {PROVIDER,isModelId,positiveInt,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {PROVIDER,positiveInt,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
 import {GatewayError,asRecord} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 

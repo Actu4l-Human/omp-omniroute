@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AuthStorage,completeSimple,embed,generateImage,synthesizeSpeech,transcribeAudio,rerank,type Model,type Api,type Effort,type FetchImpl} from '@oh-my-pi/pi-ai';
 import {speechModelSupportsFormat} from '@oh-my-pi/pi-ai/speech';
+import {sendsImageInputOnWire} from '@oh-my-pi/pi-ai/providers/vision-guard';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 import {createAgentSession,type AgentSession,type ExtensionAPI,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
@@ -12,12 +13,10 @@ import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-setti
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {ttsTool} from '@oh-my-pi/pi-coding-agent/tools/tts';
-import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
-import {installOmniRoute} from '../src/extension.ts';
+import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {installOmniRoute} from '../src/install.ts';
 
 const pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-const omp197OrLater=compareVersions(VERSION,'19.7.0')>=0;
 const forcedRoutes={
   'type-tts':{type:'audio',subtype:'speech'},'api-tts':{api:'openai-speech'},
   'type-stt':{type:'audio',subtype:'transcription'},'api-stt':{api:'openai-transcriptions'},
@@ -63,6 +62,7 @@ const offAlias='no-think/cc/claude-opus-5-5',pinnedAlias='cc/claude-opus-5-5-hig
 const fixedRows=[offAlias,pinnedAlias].map(id=>({id,owned_by:'claude',type:'chat',
   capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high']}}));
 const imageBudgetModel='fixture/vision-chat',retryModel='fixture/primary',soloModel='fixture/no-fallback',fallbackModel='fixture/fallback';
+const responsesVision='fixture/vision-responses';
 const data=[
   {id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
   {id:'fixture-tts',type:'audio',subtype:'speech'},{id:'fixture-stt',type:'audio',subtype:'transcription'},{id:'fixture-rerank',type:'rerank'},
@@ -106,6 +106,8 @@ const data=[
     capabilities:{tool_calling:true,reasoning:true,effort_tiers:['none','low','high']}})),
   ...fixedRows,
   {id:imageBudgetModel,type:'chat',input_modalities:['text','image'],capabilities:{tool_calling:true,vision:true}},
+  {id:responsesVision,type:'chat',custom:true,api_format:'responses',supported_endpoints:['chat','responses'],
+    input_modalities:['text','image'],capabilities:{vision:true}},
   ...[retryModel,soloModel,fallbackModel].map(id=>({id,type:'chat',context_length:16000,max_output_tokens:2048})),
   {id:'topaz/topaz-enhance',owned_by:'topaz',type:'image',input_modalities:['image'],output_modalities:['image']},
   {id:'untyped-image',supported_endpoints:['images-generations']},
@@ -113,8 +115,10 @@ const data=[
   ...Object.keys(forcedRoutes).map(id=>({id})),
 ];
 let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry,settings:Settings;
+let primary:ProviderConfig;
 const requests:{path:string;model:unknown;format?:unknown}[]=[];
 const chatRequests:Record<string,unknown>[]=[];
+const responsesRequests:Record<string,unknown>[]=[];
 const failures:unknown[]=[];
 const handlers=new Map<string,Function>();
 const commands=new Map<string,{handler:(args:string,ctx:unknown)=>Promise<void>}>();
@@ -152,6 +156,16 @@ beforeAll(async()=>{
         const chunk={id:'fixture-chat',object:'chat.completion.chunk',model:payload.model,
           choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:'stop'}]};
         return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,{headers:{'content-type':'text/event-stream'}});
+      }
+      if(path==='/v1/responses'&&payload.model===responsesVision){
+        responsesRequests.push(payload);
+        const item={id:'msg_vision',type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:'ok'}]};
+        const events=[{type:'response.output_item.added',output_index:0,item:{...item,content:[]}},
+          {type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:'ok'},
+          {type:'response.output_item.done',output_index:0,item},
+          {type:'response.completed',response:{id:'resp_vision',status:'completed',model:payload.model,output:[item],
+            usage:{input_tokens:8,output_tokens:2,total_tokens:10}}}];
+        return new Response(events.map(event=>`data: ${JSON.stringify(event)}\n\n`).join(''),{headers:{'content-type':'text/event-stream'}});
       }
       if(path==='/v1/audio/speech'){
         assert.equal(payload.input,'hello');
@@ -194,9 +208,11 @@ beforeAll(async()=>{
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
   const pi={on:handlers.set.bind(handlers),registerCommand:commands.set.bind(commands),
-    registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
-      ...config,...(config.apiKey?{apiKey:'fixture-key'}:{}),
-    },root)};
+    registerProvider:(name:string,config:ProviderConfig)=>{
+      const installed={...config,...(config.apiKey?{apiKey:'fixture-key'}:{})};
+      if(name==='omniroute' && config.fetchDynamicModels)primary=installed;
+      registry.registerProvider(name,installed,root);
+    }};
   await installOmniRoute(pi as unknown as ExtensionAPI,env,fetch);
   await registry.refreshRuntimeProviders('online');
 },10000);
@@ -225,13 +241,11 @@ function expectRequest(model:string,path:string,format?:string){
   expect(requests.filter(request=>request.model===model)).toEqual([{path,model,...(format?{format}:{})}]);
 }
 
-for(const [id,requested,wireEffort,wireThinking] of [
+for(const [id,requested,wireEffort] of [
   [fixedClaude,'low',undefined],[literalClaude,'low','low'],
   [`${deepseek}-none`,'high',undefined],[`${deepseek}-max`,'off',undefined],
   [deepseek,'high','high'],[deepseek,'off','none'],
-  // Earlier registries enrich the bare Flash alias with an extra enable
-  // switch. It must never contradict a request for reasoning_effort: none.
-  [deepseek41,'high','high',omp197OrLater?undefined:{type:'enabled'}],[deepseek41,'off','none'],
+  [deepseek41,'high','high'],[deepseek41,'off','none'],
   [`${deepseek41}-none`,'high',undefined],
   [`${goFlash}-high`,'low',undefined],[`${goFlash41}-max`,'low',undefined],
 ] as const){
@@ -247,8 +261,7 @@ for(const [id,requested,wireEffort,wireThinking] of [
     if(wireEffort)expect(calls[0].reasoning_effort).toBe(wireEffort);
     else expect(calls[0]).not.toHaveProperty('reasoning_effort');
     expect(calls[0]).not.toHaveProperty('reasoning');
-    if(wireThinking)expect(calls[0].thinking).toEqual(wireThinking);
-    else expect(calls[0]).not.toHaveProperty('thinking');
+    expect(calls[0]).not.toHaveProperty('thinking');
     expect(calls[0]).not.toHaveProperty('output_config.effort');
   },10000);
 }
@@ -260,8 +273,7 @@ test('new OpenAI-compatible lanes keep the entire gateway ID on discovery and Ch
     if(root==='gpt-55'||root==='claude-opus-45'){
       const isGPT=root==='gpt-55';
       expect(target.identity).toMatchObject(isGPT?{class:'openai',family:'gpt'}:{class:'anthropic',family:'opus'});
-      // The older SDK interprets the compact suffix as a two-digit major revision.
-      expect(target.identity.revision).toBe(omp197OrLater?(isGPT?'5.5.0':'4.5.0'):(isGPT?'55.0.0':'45.0.0'));
+      expect(target.identity.revision).toBe(isGPT?'5.5.0':'4.5.0');
     }
     const start=chatRequests.length;
     const result=await completeSimple(target,{messages:[{role:'user',content:'hello',timestamp:1}]},{...options(target),reasoning:'high'});
@@ -322,23 +334,35 @@ for(const useFallback of [false,true]){
         await session.waitForIdle();
         const sent=chatRequests.slice(start).map(({model})=>model);
         const answer=session.messages.findLast(message=>message.role==='assistant');
-        const forwardsHint=compareVersions(VERSION,'19.6.1')>=0;
         if(useFallback){
           expect(sent).toEqual([primary,fallbackModel]);
           expect(answer).toMatchObject({stopReason:'stop',model:fallbackModel});
-        }else if(forwardsHint){
+        }else{
           expect(sent).toEqual([primary]);
           expect(answer).toMatchObject({stopReason:'error',errorStatus:503});
-        }else{
-          expect(sent).toEqual([primary,primary]);
-          expect(answer).toMatchObject({stopReason:'stop',model:primary});
         }
       });
     }finally{refuseModelOnce=undefined;}
   },10000);
 }
 
-for(const exact of omp197OrLater?[false,true]:[false]){
+test('a vision-only custom discovery overlay keeps its original Responses image wire',async()=>{
+  const target=model(responsesVision);
+  expect(target.api).toBe('openai-responses');
+  expect(sendsImageInputOnWire(target)).toBe(true);
+  const beforeResponses=responsesRequests.length,beforeChat=chatRequests.length;
+  const result=await completeSimple(target,{messages:[{role:'user',timestamp:1,content:[
+    {type:'text',text:'Describe this pixel'},{type:'image',mimeType:'image/png',data:pngBase64},
+  ]}]},options(target));
+  expect(result).toMatchObject({model:responsesVision,stopReason:'stop',content:[{type:'text',text:'ok'}]});
+  expect(chatRequests.slice(beforeChat)).toEqual([]);
+  expect(responsesRequests.slice(beforeResponses)).toEqual([expect.objectContaining({model:responsesVision,input:[
+    expect.objectContaining({role:'user',content:[{type:'input_text',text:'Describe this pixel'},
+      expect.objectContaining({type:'input_image',image_url:`data:image/png;base64,${pngBase64}`})]}),
+  ]})]);
+});
+
+for(const exact of [false,true]){
   test(`OMP retains the newest gateway vision images with ${exact?'exact':'default'} eviction`,async()=>{
     const start=chatRequests.length;
     await withCodingSession(imageBudgetModel,exact?{'images.evictionStep':0}:{},async session=>{
@@ -354,7 +378,7 @@ for(const exact of omp197OrLater?[false,true]:[false]){
       const messages=sent[0].messages as {role:string;content:string|{type:string;text?:string;image_url?:{url:string}}[]}[];
       const imageTurns=messages.filter(({role,content})=>role==='user'&&Array.isArray(content)&&
         content.some(block=>block.type==='image_url'&&block.image_url?.url.startsWith('data:image/')));
-      const dropped=omp197OrLater&&!exact?5:1;
+      const dropped=exact?1:5;
       expect(imageTurns.map(({content})=>Array.isArray(content)&&content.find(block=>block.text?.startsWith('Image '))?.text))
         .toEqual(Array.from({length:21-dropped},(_,index)=>`Image ${index+dropped+1}`));
       const stored=session.messages.filter(message=>message.role==='user'&&Array.isArray(message.content)&&
@@ -633,8 +657,13 @@ for(const id of ['fixture-rerank','type-rerank','api-rerank','endpoint-rerank'])
 for(const change of ['disabled','replaced'])test(`a provider ${change} during the final paid credential lookup receives no queue submission`,async()=>{
   const get=registry.getApiKeyForProvider;
   const source=registry.getProviderWebSearch('omniroute')!;
-  const before=requests.length;
   let approved=false;
+  const notices:string[]=[];
+  const ctx={modelRegistry:registry,cwd:root,hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},
+    models:{current:()=>undefined},isIdle:()=>true,setInterval,clearTimer:clearInterval,
+    ui:{setStatus(){},confirm:async()=>{approved=true;return true;},notify:(message:string)=>notices.push(message)}};
+  await handlers.get('session_switch')!({type:'session_switch'},ctx);
+  const before=requests.length;
   registry.getApiKeyForProvider=async function(...args){
     const key=await get.call(this,...args);
     if(approved){
@@ -644,23 +673,21 @@ for(const change of ['disabled','replaced'])test(`a provider ${change} during th
     return key;
   };
   try{
-    const notices:string[]=[];
-    await commands.get('omniroute')!.handler('media video queue fixture/video a square',{
-      modelRegistry:registry,cwd:root,hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},
-      ui:{confirm:async()=>{approved=true;return true;},notify:(message:string)=>notices.push(message)},
-    });
+    await commands.get('omniroute')!.handler('media video queue fixture/video a square',ctx);
     expect(approved).toBe(true);
     expect(requests.slice(before)).toEqual([]);
     expect(notices.join(' ')).toMatch(/no request sent/i);
   }finally{
     registry.getApiKeyForProvider=get;
-    if(change==='replaced')registry.registerProvider('omniroute',{webSearch:source},root);
+    // A web-only replacement cannot restore the verified discovery/stream registration.
+    if(change==='replaced')registry.registerProvider('omniroute',primary,root);
     cfgDisabledProviders.set(settings,[]);
+    await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
   }
 },5000);
 
 test('primary-only picker refresh moves speech into and out of the warm companion without losing either twin',async()=>{
-  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+  const ctx={modelRegistry:registry,cwd:root,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
     sessionManager:SessionManager.inMemory(root),setInterval,clearTimer:clearInterval,
     ui:{notify:(message:string)=>failures.push(message)}};
   await handlers.get('session_start')!({type:'session_start'},ctx);
@@ -703,7 +730,7 @@ test('primary-only picker refresh moves speech into and out of the warm companio
 test('[M2] companion failures preserve primary and cached twins, then clear on recovery or disable',async()=>{
   const speech='omniroute-speech';
   const notices:{message:string;type:string}[]=[],statuses:string[]=[];
-  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:true,
+  const ctx={modelRegistry:registry,cwd:root,models:{current:()=>undefined},isIdle:()=>true,hasUI:true,
     sessionManager:{getSessionId:()=>'speech-refresh'},setInterval,clearTimer:clearInterval,
     ui:{notify:(message:string,type:string)=>notices.push({message,type}),setStatus:(_id:string,status:string)=>statuses.push(status)}};
   const command=async(name:string)=>{
@@ -799,7 +826,7 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
 },10000);
 
 test('attached image requests recheck live settings before the initial, refresh and edit fallback POSTs',async()=>{
-  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+  const ctx={modelRegistry:registry,cwd:root,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
     sessionManager:{getSessionId:()=>'image-guard'},setInterval,clearTimer:clearInterval,
     ui:{notify:(message:string)=>failures.push(message)}};
   await handlers.get('session_start')!({type:'session_start'},ctx);

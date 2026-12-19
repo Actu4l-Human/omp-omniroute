@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import {createHmac} from 'node:crypto';
+import type {ExtensionAsyncJobRunContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {MonitorManager} from '../src/background.ts';
 import test from 'node:test';
 import {asRecord,GatewayError} from '../src/gateway.ts';
 import {jobCommands} from '../src/jobs.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
+import type {Registration} from '../src/registration.ts';
 import {projectResultCard,type ResultCardDetails} from '../src/result-cards.ts';
 
 const publicModel='openai/gpt-6.2-sol';
@@ -89,6 +92,7 @@ const operator={from:'user',text:'Review the final outline.',operator:true};
 const completed={...live,status:'completed',output,usage:{input_tokens:11,input_tokens_details:{cached_tokens:3},output_tokens:8,
   total_tokens:19,cost_in_usd_ticks:250_000_000,cost:99}};
 const nextId='resp_codex_abcdef0123456789fedcba98';
+const drain=()=>{const {promise,resolve}=Promise.withResolvers<void>();setImmediate(resolve);return promise;};
 
 test('Agent Hub appends verified text and reported usage only when shared; reattach does not bill or account twice',async()=>{
   const f=fixture({cards:true,reply:path=>path==='responses'?live:completed}),h=hub(f);
@@ -160,6 +164,46 @@ test('Agent Hub never sends after approval loses scope, is stopped, or adopts no
     await assert.rejects(h.follow(operator),/session|scope|approv|stop|changed|unavailable/i);
     assert.equal(f.requests.filter(row=>row.method==='POST').length,1);
   }
+});
+
+test('a confirmed terminal failure in Agent Hub is not an invitation to reattach or a fresh submission',async()=>{
+  for(const status of ['failed','incomplete','cancelled']){
+    const f=fixture({reply:path=>path==='responses'?live:{...live,status}}),h=hub(f);
+    await f.run(`agent ${appModel} --follow-up`);
+    await assert.rejects(h.execute(),(error:Error)=>{
+      assert.match(error.message,new RegExp(status));
+      assert.doesNotMatch(error.message,/reattach|unconfirmed|do not resubmit|lost scope/i);
+      return true;
+    });
+    await assert.rejects(h.follow(operator),new RegExp(status));
+    assert.deepEqual(f.requests.map(row=>row.method),['POST','GET']);
+  }
+});
+
+test('a timed-out Hub offers reattach to the original job rather than asking for a new assignment',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture({reply:()=>live}),h=hub(f);
+  await f.run(`agent ${appModel} --follow-up`);
+  const done=assert.rejects(h.execute(),/deadline.*reattach.*original response ID/i);
+  await drain();
+  t.mock.timers.tick(30*60_000);await done;
+  await assert.rejects(h.follow(operator),/reattach.*original response ID/i);
+  assert.deepEqual(f.requests.map(r=>r.method),['POST','GET']);
+  assert.match(JSON.stringify(f.receipt.value),/in_progress/);
+});
+
+test('Hub status reads honor the gateway wait without resubmitting',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let reads=0;
+  const f=fixture({reply:path=>{
+    if(path==='responses')return live;
+    if(++reads===1)throw new GatewayError('private','http',429,undefined,undefined,20);
+    return completed;
+  }}),h=hub(f);
+  await f.run(`agent ${appModel}`);const done=h.execute();
+  await drain();t.mock.timers.tick(19_999);await drain();assert.equal(reads,1);
+  t.mock.timers.tick(1);assert.match(await done,/completed/);
+  assert.deepEqual(f.requests.map(row=>row.method),['POST','GET','GET']);
 });
 
 test('Agent Hub does not replay an ambiguous follow-up dispatch',async()=>{
@@ -652,9 +696,85 @@ test('jobs steer only live app-server turns and cancel an owned live response wi
     {path:`responses/${appId}/cancel`,method:'POST',body:undefined},
   ]);
   assert.equal(active.confirmations.length,2);
-  assert.match(active.reports.at(-1)?.rows[0]?.cells.join(' ')??'',/cancelled/);
+  assert.equal(active.messages.filter(message=>/gateway reported cancelled/i.test(message)).length,1);
+  assert.match(JSON.stringify(active.receipt.value),/cancelled/);
   const receiptId=active.op.hash(`jobs:id:${appId}`).slice(0,16);
-  assert.deepEqual(active.cards,[{kind:'job',status:'completed',receiptId},{kind:'job',status:'cancelled',receiptId}]);
+  assert.deepEqual(active.cards,[{kind:'job',status:'completed',receiptId}]);
+});
+
+test('confirmed Persistent cancellation stops only its owned watch and withholds a late completion and charge',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const mode of ['silent','native'] as const){
+    const late=Promise.withResolvers<unknown>(),controller=new AbortController();
+    let pendingFirst=true;
+    const f=fixture({cards:true,reply:(path,options)=>{
+      if(path.endsWith('/cancel'))return {...live,status:'cancelled'};
+      if(path.endsWith(publicId))return queued;
+      if(options?.timeoutMs && pendingFirst){pendingFirst=false;return late.promise;}
+      return live;
+    }});
+    const nativeStops:string[]=[],signals:AbortSignal[]=[],settled:string[]=[],evidence:unknown[]=[];
+    const ctx={mode:'tui',hasUI:true,agent:{kind:'main',id:'main'},cwd:'.',sessionManager:{getSessionId:()=> 'fixture-session'},
+      modelRegistry:{},setTimeout,clearTimer:clearTimeout,ui:{setStatus(){},notify:(text:string)=>f.messages.push(text)},
+      startAsyncJob(_label:string,run:(job:ExtensionAsyncJobRunContext)=>Promise<string>){
+        const jobId=`watch-${signals.length+1}`,job=new AbortController();
+        signals.push(job.signal);
+        void run({jobId,signal:job.signal,isShutdown:()=>false,reportProgress:async()=>{}}).then(
+          result=>settled.push(result),(error:Error)=>settled.push(error.message));
+        return jobId;
+      },cancelAsyncJob(id:string){nativeStops.push(id);return true;},
+    } as unknown as ExtensionContext;
+    const config={...f.op.config,backgroundJobs:true,monitorMode:mode};
+    const provider={inspection:{binding:Symbol(),diagnosticSignal:controller.signal},state:{config},wireSessionId:()=> 'wire',
+      ownsSource:()=>!controller.signal.aborted} as unknown as Registration;
+    const requestSignals:AbortSignal[]=[];
+    Object.assign(f.op,{ctx,config,signal:controller.signal,monitors:new MonitorManager(provider),
+      observeTerminal:(_target:string,receipt:unknown)=>evidence.push(receipt),
+      resume:(signal:AbortSignal,work:(fresh:Operation)=>Promise<unknown>)=>work({...f.op,signal,current:()=>!signal.aborted,
+        request:(...args:Parameters<Operation['request']>)=>{requestSignals.push(signal);return f.op.request(...args);}}),
+    });
+    await f.run(`recover ${appId}`);await f.run(`recover ${publicId}`);
+    await f.run(`watch ${appId}`);await drain();await f.run(`watch ${publicId}`);await drain();
+    await f.run(`cancel ${appId}`);
+    assert.deepEqual(requestSignals.map(signal=>signal.aborted),[true,false]);
+    assert.deepEqual(nativeStops,mode==='native'?['watch-1']:[]);
+    late.resolve(completed);await drain();
+    assert.equal(f.messages.filter(message=>/gateway reported cancelled/i.test(message)).length,1);
+    assert.doesNotMatch(settled.join(' '),/51caac|A remote answer|no remote cancellation/i);
+    assert.deepEqual([f.costs,f.cards],[[],[]]);
+    assert.partialDeepStrictEqual(evidence,[{operation:'job',outcome:'cancelled',route:{transport:'codex-app-server'}}]);
+    assert.equal(f.requests.filter(row=>row.method==='POST').length,1);
+    controller.abort();await drain();
+  }
+});
+
+test('completion during cancellation review is reported and accounted only once without a cancel POST',async()=>{
+  let finished=false;
+  const f=fixture({reply:()=>finished?{...queued,status:'completed',usage:{cost:0.25}}:queued});
+  await f.run(`start ${publicModel}`);
+  f.op.confirm=async()=>{finished=true;return true;};
+  await f.run(`cancel ${publicId}`);
+  assert.match(f.reports.at(-1)?.rows[0]?.cells.join(' ')??'',/completed/);
+  assert.match(f.reports.at(-1)?.notes?.join(' ')??'',/no cancellation was sent/i);
+  await f.run(`status ${publicId}`);
+  assert.deepEqual(f.costs,[{usage:{cost:0.25}}]);
+  assert.deepEqual(f.requests.filter(r=>r.method==='POST').map(r=>r.path),['responses']);
+});
+
+test('a cancellation reply arriving after authority loss cannot alter the original receipt or produce a notice',async()=>{
+  let current=true;
+  const f=fixture({current:()=>current,reply:path=>{
+    if(path.endsWith('/cancel')){current=false;return {...live,status:'cancelled'};}
+    return live;
+  }});
+  const evidence:unknown[]=[];
+  Object.assign(f.op,{observeTerminal:(_target:string,receipt:unknown)=>evidence.push(receipt)});
+  await f.run(`start ${appModel}`);
+  await f.run(`cancel ${appId}`);
+  assert.equal(f.requests.filter(r=>r.path.endsWith('/cancel')).length,1);
+  assert.match(JSON.stringify(f.receipt.value),/in_progress/);
+  assert.deepEqual([f.costs,evidence],[[],[]]);
+  assert.doesNotMatch(f.messages.join(' '),/gateway reported cancelled/i);
 });
 
 test('remote cancel does not apply consent to a different app-server turn',async()=>{

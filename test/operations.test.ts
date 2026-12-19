@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig,mapCatalog} from '../src/catalog.ts';
+import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {requestOperation,GatewayError,type OperationOptions} from '../src/gateway.ts';
 import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
@@ -30,6 +31,7 @@ function fixture(response?:(path:string)=>Response){
   const credentials={generation:1};
   Object.assign(ctx.modelRegistry,{authStorage:{credentials}});
   const provider={inspection,ownsSource:()=>active,ownsCatalog:()=>true,wireSessionId:()=>undefined,state:{config,catalog:mapCatalog({data:[]},config)}} as unknown as Registration;
+  recordCatalogAcceptance(provider.state,provider.state.catalog,ctx.modelRegistry);
   const run=(action:(op:Operation)=>Promise<void>)=>runOperation({ctx,provider,fetchImpl:async(url,init)=>{
     assert.equal(init?.redirect,'error');assert.equal(new Headers(init?.headers).get('authorization'),`Bearer ${key}`);
     calls.push(String(url));return response?.(new URL(String(url)).pathname)??Response.json({success:true});
@@ -506,6 +508,91 @@ test('specialty and comparison operations retain the gateway prefix and send fix
     assert.equal(sent.length,1);
   }
 });
+test('a key change after cancelling or deleting does not imply the mutation was never sent',async()=>{
+  for(const [path,method] of [['responses/resp_example/cancel','POST'],['files/file-000000000000000000000001','DELETE']] as const){
+    const h=fixture(()=>{
+      h.rotate();h.credentials.generation++;
+      return Response.json({error:'private reply'});
+    });
+    await h.run(async op=>{
+      assert.equal(await op.confirm('Change remote state?','One change.'),true);
+      await op.request(path,{method});
+    });
+    assert.equal(h.calls.length,1);
+    assert.match(h.notices.join(' '),/change request was sent.*check the gateway/i);
+    assert.doesNotMatch(h.notices.join(' '),/not submitted|no request sent|private reply/i);
+  }
+});
+
+for(const replacement of ['new callback','original callback restored'])test(`one-time grants expire after source replacement: ${replacement}`,async()=>{
+  const h=fixture(),original=async()=>undefined;
+  let epoch={};
+  Object.assign(h.ctx.modelRegistry,{getProviderWebSearch:()=>original});
+  if(replacement==='original callback restored')h.provider.sourceWitness=()=>epoch;
+  await h.run(async op=>{
+    assert.ok(await op.confirm('Submit?','One request.'));
+    if(replacement==='new callback')Object.assign(h.ctx.modelRegistry,{getProviderWebSearch:()=>async()=>undefined});
+    else epoch={};
+    await op.request('ocr',{method:'POST',body:{}});
+  });
+  assert.deepEqual(h.calls,[]);
+  assert.match(h.notices.join(' '),/new interactive confirmation|no request sent/i);
+});
+
+test('background outcomes distinguish local refusal, uncertain send and a failed save after a reply',async t=>{
+  for(const stage of ['admission','budget','validation','lost','reply-too-large','publication']){
+    const h=fixture(),cwd=await temp(t);
+    let runner:((job:any)=>Promise<string>)|undefined,requests=0,blocked=false;
+    Object.assign(h.ctx,{cwd,startAsyncJob:(_label:string,callback:typeof runner,options?:{intent?:string})=>{
+      if(stage==='admission')throw new Error('private job roster');
+      assert.match(options?.intent??'',/local|remote/i);
+      runner=callback;return 'job-1';
+    }});
+    h.provider.state.config={...config,backgroundJobs:true};
+    const activity=new Activity(h.provider,new UsageInsights(h.provider.state.config));
+    activity.guard=()=>blocked?'Budget reached.':undefined;
+    await runOperation({ctx:h.ctx,provider:h.provider,activity,fetchImpl:async()=>{
+      requests++;
+      if(stage==='lost')throw new Error('private upstream body');
+      return Response.json({usage:{cost:0.2}});
+    }},async op=>{
+      await op.checkOutput('saved.txt');
+      assert.ok(await op.confirm('Approve?','One call only.'));
+      await perform(op,'Document OCR',async()=>{
+        await op.request('ocr',{method:'POST',body:{data:stage==='validation'?1n:'private prompt'},...(stage==='reply-too-large'?{maxBytes:1}:{})});
+        await op.save('saved.txt',key);
+      });
+    },{background:true});
+    if(stage==='admission'){
+      assert.match(h.notices.join(' '),/not submitted|no (?:billable )?request (?:was )?sent/i);
+      assert.doesNotMatch(h.notices.join(' '),/roster|may continue/);
+    }else{
+      assert.ok(runner);
+      blocked=stage==='budget';
+      const task={signal:new AbortController().signal,reportProgress:async()=>{}};
+      await assert.rejects(runner(task),(error:Error)=>{
+        assert.doesNotMatch(error.message,/private|synthetic-operation-key|saved\.txt/);
+        if(stage==='publication')assert.match(error.message,/reply received|result received/i);
+        else if(stage==='lost'||stage==='reply-too-large')assert.match(error.message,/may continue|unconfirmed|unknown/i);
+        else assert.match(error.message,/not submitted|no (?:billable )?request (?:was )?sent/i);
+        return true;
+      });
+    }
+    assert.equal(requests,['lost','reply-too-large','publication'].includes(stage)?1:0,stage);
+    assert.equal(existsSync(join(cwd,'saved.txt')),false);
+  }
+});
+
+test('a local private report never falls back to mirrored output or a warning of possible gateway work',async()=>{
+  const h=fixture();
+  Object.assign(h.ctx.ui,{input:async()=>'',select:async()=>''});
+  await h.run(op=>op.report({title:'private text',headers:[],rows:[{cells:['hidden passage']}]},
+    {private:true,local:true,signal:new AbortController().signal}));
+  assert.match(h.notices.join(' '),/viewer unavailable/i);
+  assert.doesNotMatch(h.notices.join(' '),/private text|hidden passage|gateway|accepted|retrying/i);
+  assert.deepEqual(h.calls,[]);
+});
+
 test('handing an approved operation to OMP preserves output ownership, limits progress and releases on cancellation',async t=>{
   const cwd=await temp(t);
   for(const transition of ['complete','cancel','rotate','clear','refuse']){
@@ -577,8 +664,8 @@ test('command result cards can acknowledge a job without a duplicate notice; too
     assert.ok(start);
     if(mode==='aborted')controller.abort();
     const job=start({signal:controller.signal,reportProgress:async()=>{}});
-    if(mode==='missing'||mode==='aborted')await assert.rejects(job,/did not confirm completion/);
-    else assert.equal(await job,'omniroute · Operation completed. See the local receipt for details.');
+    if(mode==='missing'||mode==='aborted')await assert.rejects(job,/not submitted|no (?:billable )?request (?:was )?sent/i);
+    else assert.equal(await job,'omniroute · Operation completed.');
     assert.deepEqual(sent,mode==='command'?[{kind:'ocr',status:'completed'}]:[]);
     assert.equal(h.notices.includes('Legacy completion.'),mode==='tool'||mode==='no-log');
   }
@@ -603,7 +690,7 @@ test('accepted background work outlives the foreground turn and cannot report co
     },{signal:turn.signal,background:true});
     await posted.promise;turn.abort();finish.resolve();assert.ok(result);
     if(receipt){assert.match(await result,/completed/);assert.equal(count,1);}
-    else{await assert.rejects(result,/did not confirm completion/);assert.equal(count,0);}
+    else{await assert.rejects(result,/not submitted|no (?:billable )?request (?:was )?sent/i);assert.equal(count,0);}
   }
 });
 

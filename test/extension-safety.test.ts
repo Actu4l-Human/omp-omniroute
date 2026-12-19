@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, {type TestContext} from 'node:test';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 
 async function install(t:TestContext,rows:unknown[],key='fixture-key',hasUI=false) {
   const handlers=new Map<string,Function>();
@@ -38,7 +38,7 @@ async function install(t:TestContext,rows:unknown[],key='fixture-key',hasUI=fals
   await handlers.get('session_start')!({},ctx);
   const command=commands.get('omniroute');
   return {provider,notices,command,async inspect(id:string){
-    await command!.handler(`model ${id}`,ctx);
+    await command!.handler(`model --health ${id}`,ctx);
     return notices.at(-1)!;
   }};
 }

@@ -7,8 +7,11 @@ import type * as modelSettingsSdk from '@oh-my-pi/pi-coding-agent/config/model-s
 import type * as sessionSettingsSdk from '@oh-my-pi/pi-coding-agent/session/settings';
 import type * as speedSdk from '@oh-my-pi/pi-coding-agent/config/service-tier';
 import type * as presetsSdk from '@oh-my-pi/pi-coding-agent/config/model-presets';
+import type {CatalogDiff} from './changes.ts';
+import {visionEvidence,wireVision} from './vision-wire.ts';
 import {normalize} from 'node:path';
-import {isModelId,mapCatalog,PROVIDER,type Catalog,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
+import {mapCatalog,PROVIDER,type Catalog,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
 import {asRecord} from './gateway.ts';
 import type {ModelOverrides} from './overrides.ts';
 import {containsCredential} from './redaction.ts';
@@ -26,17 +29,17 @@ type Kind=(typeof kinds)[number];
 type Effort=(typeof efforts)[number];
 type Secrets=readonly (string|undefined)[];
 type RoleIssue='retired-claude-web'|'cached-not-listed'|'not-in-catalog'|'catalog-absence-unconfirmed'|
- 'discovery-rejected'|'incompatible-kind'|'vision-unsupported'|'tools-unsupported'|'effort-unsupported'|
+ 'discovery-rejected'|'incompatible-kind'|'vision-unsupported'|'vision-unverified'|'tools-unsupported'|'effort-unsupported'|
  'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp'|'wire-id-overridden';
 interface RoleTarget {provider:string;id:string;kind?:Kind}
 interface RoleSelector extends RoleTarget {
  effort?:Effort;speed?:Speed;suggestedId?:string;issues:RoleIssue[];rejections?:CatalogSkipReason[];
- scope?:'matched'|'unmatched'|'unverified';
+ scope?:'matched'|'unmatched'|'unverified';vision?:string;
 }
 type ParsedSelector=Omit<RoleSelector,'issues'> & {scopePattern?:string};
 interface RoleAssignment {
  role:string;source?:'runtime'|'overlay'|'project'|'global'|'default';selectors:RoleSelector[];
- resolved?:RoleTarget;resolution?:'omniroute'|'other-provider'|'unresolved';
+ resolved?:RoleTarget;resolution?:'omniroute'|'other-provider'|'unresolved';resolvedVision?:string;
  presetOverride?:'applied'|'cleared'|'shadowed';presetSelectors?:RoleSelector[];omittedSelectors?:number;
  hasOtherSelectors?:boolean;
 }
@@ -49,6 +52,23 @@ export interface RoleContext {ctx:ExtensionContext;provider?:Registration}
 interface RoleView {
  catalog:Catalog;catalogCurrent:boolean;hasSecret:(value:string)=>boolean;
  host:RoleSettings;onlyRole?:string;
+}
+
+const safeRoleName=/^[a-z][\w-]{0,79}$/i;
+
+export function safeRoleId(value:string):boolean {
+ return safeRoleName.test(value) && !Object.hasOwn(Object.prototype,value) && displayModelId(value,[]);
+}
+
+/** Expand aliases using OMP's precedence, with the same bounds for every diagnostic. */
+export function configuredPatterns(value:string|undefined,roles:Readonly<Record<string,unknown>>,
+ resolver:typeof resolverSdk|undefined):string[] {
+ if(!value || value.length>4096)return [];
+ let lookups=64;
+ return (resolver?.resolveConfiguredModelPatterns?.(value,{getModelRole(role){
+  const selector=Object.hasOwn(roles,role)?roles[role]:undefined;
+  return --lookups>=0 && typeof selector==='string' && selector.length<=4096?selector:undefined;
+ }})??value.split(',').map(pattern=>pattern.trim()).filter(Boolean)).slice(0,maxPatterns);
 }
 
 /** Only the consolidated API prefix changed. Don't guess or suggest a route that is not listed. */
@@ -75,11 +95,12 @@ export function displayModelId(value:unknown,secrets:Secrets):value is string {
 // not be those of the calling session (e.g. a child can inherit the registry).
 // Do not load Bun SDK code in Node adapters, or require private subpaths at startup.
 type HostModules=[typeof settingsSdk|undefined,typeof resolverSdk|undefined,typeof rolesSdk|undefined,
- typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined,typeof speedSdk|undefined,typeof presetsSdk|undefined,boolean];
+ typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined,typeof speedSdk|undefined,typeof presetsSdk|undefined];
 export interface RoleSettings {settings?:settingsSdk.Settings;source:RoleDiagnostics['settings'];modules?:HostModules}
 let sdk:Promise<HostModules>|undefined;
-export async function roleSettings(ctx:ExtensionContext,profileDir?:string):Promise<RoleSettings> {
- const modules=process.versions.bun?await (sdk??=Promise.all([
+async function roleSdk(){
+ if(!process.versions.bun)return;
+ return sdk??=Promise.all([
   import('@oh-my-pi/pi-coding-agent/config/settings').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-resolver').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-roles').catch(()=>undefined),
@@ -87,14 +108,17 @@ export async function roleSettings(ctx:ExtensionContext,profileDir?:string):Prom
   import('@oh-my-pi/pi-coding-agent/session/settings').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/service-tier').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-presets').catch(()=>undefined),
-  import('@oh-my-pi/pi-utils').then(({VERSION,compareVersions})=>compareVersions(VERSION,'19.8.3')>=0).catch(()=>false),
- ])):undefined;
+ ]);
+}
+
+export async function roleSettings(ctx:ExtensionContext,profileDir?:string):Promise<RoleSettings> {
+ const modules=await roleSdk();
  let settings:settingsSdk.Settings|undefined;
  let source:RoleDiagnostics['settings']='unavailable';
  try {
   if(ctx.cwd && typeof modules?.[0]?.findScopedSettings==='function'){
    settings=modules[0].findScopedSettings(ctx.cwd,profileDir);
-   if(settings && profileDir && (settings.getAgentDir?.()!==normalize(profileDir) || settings.getCwd?.()!==normalize(ctx.cwd)))return {source,modules};
+   if(settings && (settings.getCwd()!==normalize(ctx.cwd) || profileDir && settings.getAgentDir()!==normalize(profileDir)))return {source,modules};
    if(settings)source='effective';
   }
   if(!settings){
@@ -107,6 +131,48 @@ export async function roleSettings(ctx:ExtensionContext,profileDir?:string):Prom
   return {source:'unavailable',modules};
  }
  return {settings,source,modules};
+}
+
+/** Current exact configured references to a caller's accepted diff, not a historical settings snapshot. */
+export async function affectedCatalogRoles(ctx:ExtensionContext,profileDir:string|undefined,diff:CatalogDiff,catalog:Catalog):
+ Promise<{role:string;selectors:string[]}[]|undefined> {
+ const [host,resolver]=await roleSdk()??[];
+ if(!ctx.cwd || !host?.findScopedSettings || !resolver?.resolveConfiguredModelPatterns)return;
+ const settings=host.findScopedSettings(ctx.cwd,profileDir);
+ if(!settings || settings.getCwd()!==normalize(ctx.cwd) || profileDir && settings.getAgentDir()!==normalize(profileDir))return;
+ const primary=new Set<string>(),speech=new Set<string>();
+ for(const rows of [diff.added,diff.removed,diff.changed])for(const row of rows){
+  if(!displayModelId(row.id,[]))continue;
+  (row.selector===`${speechProvider}/${row.id}`?speech:primary).add(row.id);
+ }
+ const roles=settings.getModelRoles(),affected:{role:string;selectors:string[]}[]=[];
+ let examined=0;
+ for(const role in roles){
+  if(examined++===maxRoleInputs || affected.length===maxRoles)break;
+  if(!safeRoleId(role))continue;
+  const selectors=new Set<string>();
+  for(const pattern of configuredPatterns(roles[role],roles,resolver)){
+   if(!displayModelId(pattern,[]) || /[?*\[\]{}]/.test(pattern))continue;
+   const name=pattern.startsWith(`${speechProvider}/`)?speechProvider:PROVIDER;
+   const qualified=pattern.startsWith(`${name}/`);
+   // Without looking at other providers, a slash-qualified selector may name
+   // one of those rather than a bare gateway ID. Report exact references only.
+   if(!qualified && pattern.includes('/'))continue;
+   const changed=name===speechProvider?speech:primary;
+   const known=(id:string)=>changed.has(id) || (name===speechProvider?catalog.speechTwins?.has(id):catalog.metadata.has(id)||catalog.rejections.has(id));
+   let id=qualified?pattern.slice(name.length+1):pattern;
+   // A literal suffix ID in either accepted roster wins over a thinking modifier.
+   if(!known(id)){
+    const colon=id.lastIndexOf(':');
+    if(colon>0 && splitEffort(id.slice(colon+1)))id=id.slice(0,colon);
+   }
+   if(!changed.has(id))continue;
+   selectors.add(`${name}/${id}`);
+   if(selectors.size===maxSelectors)break;
+  }
+  if(selectors.size)affected.push({role,selectors:[...selectors]});
+ }
+ return affected;
 }
 
 function kindOf(value:unknown):Kind|undefined {
@@ -124,6 +190,12 @@ function splitEffort(value:string):Effort|undefined {
  return hits.length===1?hits[0]:undefined;
 }
 const nonChatRoles=['speech','dictation','image','web','judge'];
+/** Read the gateway declaration separately from OMP's effective image policy. */
+export function advertisedVision(details:ModelMetadata|undefined):boolean|undefined {
+ const declaration=details?.raw,modalities=declaration?.input_modalities,flag=asRecord(declaration?.capabilities)?.vision;
+ return Array.isArray(modalities)?modalities.includes('image'):typeof flag==='boolean'?flag:undefined;
+}
+
 function compatibleKind(role:string,kind:Kind){
  switch(role){
   case 'speech':return kind==='tts';
@@ -140,7 +212,7 @@ function compatibleKind(role:string,kind:Kind){
 export function roleModelEligible(role:string,model:Model,accepts?:((model:Model)=>boolean),details?:ModelMetadata):boolean {
  const kind=kindOf(model.kind??'chat');
  return !!kind && compatibleKind(role,kind) && (!accepts || accepts(model)) &&
-  (role!=='web' || kind!=='chat' || !!model.webSearch) && (role!=='vision' || model.input.includes('image')) &&
+  (role!=='web' || kind!=='chat' || !!model.webSearch) && (role!=='vision' || wireVision(model)===true) &&
   (nonChatRoles.includes(role) || model.supportsTools!==false && details?.tools!==false);
 }
 
@@ -210,21 +282,10 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   }
   if(!safeId(id) || (!qualified && !known(name,id) && !retiredClaudeWebId(id) && !replacement(id)))return;
   return {provider:name,id,...(effort?{effort}:{}),...(speed?{speed}:{}),
-   ...(modules?.[7] && qualified && id==='*' && !speed?{scopePattern:pattern}:{})};
+   ...(qualified && id==='*' && !speed?{scopePattern:pattern}:{})};
  }
  const resolver=modules?.[1];
- function patterns(value:unknown):string[]{
-  if(typeof value!=='string' || value.length>4096)return [];
-  // Configurable role aliases can branch recursively. Keep diagnostics finite,
-  // including when one alias repeats an entire list of other aliases.
-  let lookups=64;
-  const roleLookup={getModelRole(role:string){
-   const selector=Object.hasOwn(effective,role)?effective[role]:undefined;
-   return --lookups>=0 && typeof selector==='string' && selector.length<=4096?selector:undefined;
-  }};
-  const expanded=resolver?.resolveConfiguredModelPatterns?.(value,roleLookup);
-  return (expanded??value.split(',').map(pattern=>pattern.trim()).filter(Boolean)).slice(0,maxPatterns);
- }
+ const patterns=(value:unknown)=>configuredPatterns(typeof value==='string'?value:undefined,effective,resolver);
  function parseTargets(patterns:string[]){
   const entries:ParsedSelector[]=[];
   let hasOther=false;
@@ -235,12 +296,12 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   }
   return {entries,hasOther};
  }
- const safeRole=(role:string)=>/^[a-z][\w-]{0,79}$/i.test(role) && safeId(role) && !Object.hasOwn(Object.prototype,role);
+ const safeRole=(role:string)=>safeRoleId(role) && safeId(role);
  function sourceOf(role:string){
   const provenance=settings?.getModelRoleProvenance?.(role)??settings?.getModelRoleSource?.(role);
   return provenance==='runtime'||provenance==='overlay'||provenance==='project'||provenance==='global'||provenance==='default'?provenance:undefined;
  }
- const prepared:{assignment:RoleAssignment;targets:ParsedSelector[];shadowed:ParsedSelector[]}[]=[];
+ const prepared:{assignment:RoleAssignment;targets:ParsedSelector[];shadowed:ParsedSelector[];resolvedModel?:Model}[]=[];
  const ids=new Set<string>();
  if(active?.provider===PROVIDER || active?.provider===speechProvider)ids.add(active.id);
  const builtInRoles:readonly string[]=settings?modules?.[2]?.MODEL_ROLE_IDS??[]:[];
@@ -303,7 +364,8 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   const limited=routeTargets.slice(0,maxSelectors);
   const shadowed=assignment.presetOverride==='shadowed'?editedTargets.slice(0,maxSelectors):[];
   for(const {id,provider:name,scopePattern} of [...limited,...shadowed])if(!scopePattern && (name===PROVIDER || name===speechProvider))ids.add(id);
-  prepared.push({assignment,targets:limited,shadowed});
+  if(role==='vision' && resolvedTarget?.provider===PROVIDER)ids.add(resolvedTarget.id);
+  prepared.push({assignment,targets:limited,shadowed,resolvedModel:resolvedTarget?model:undefined});
  }
  if(omitted)report.omittedRoles=omitted;
  if(presetName && (view || prepared.length || active)){
@@ -328,7 +390,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   byKind.set(kind,model);
  }
  let scopes:Map<string,NonNullable<RoleSelector['scope']>>|undefined;
- function diagnose(target:ParsedSelector,role:string,unresolved=false):RoleSelector {
+ function diagnose(target:ParsedSelector,role:string,unresolved=false,model?:Model):RoleSelector {
    if(target.scopePattern){
     // Native scope matching can find candidates, but only the role resolver above can name a selected model.
     const {scopePattern,...selector}=target;
@@ -342,7 +404,8 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
     return {...selector,scope,issues:scope==='unmatched'?['not-available-in-omp']:[]};
    }
    const {provider:name,id,effort,speed}=target;
-   const registered=cached.get(name)?.get(id)??(current?.provider===name && current.id===id?current:undefined);
+   const effective=available?.find(model=>model.provider===name && model.id===id);
+   const registered=effective??cached.get(name)?.get(id)??(current?.provider===name && current.id===id?current:undefined);
    const primary=name===PROVIDER,companion=name===speechProvider;
    const byKind=liveModels.get(id);
    const twin=liveProjection?.speechTwins?.has(id)??false;
@@ -364,7 +427,14 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    }else if(!primary && !companion && !registered)issues.push('catalog-absence-unconfirmed');
    if((kind && !compatibleKind(role,kind)) || (mappedKind && !compatibleKind(role,mappedKind)) ||
     (role==='web' && registered && kind==='chat' && registered.webSearch===undefined))issues.push('incompatible-kind');
-   if(role==='vision' && row && !row.input.includes('image'))issues.push('vision-unsupported');
+   let vision:string|undefined;
+   if(role==='vision'){
+    const exact=model??effective;
+    const matchesWire=exact && preservesWireId(exact) && exact.baseUrl.replace(/\/$/,'')===config.baseUrl;
+    const sends=matchesWire?wireVision(exact):undefined;
+    vision=visionEvidence(advertisedVision((liveProjection??local)?.metadata.get(id)),sends);
+    if(sends!==true)issues.push(sends===false?'vision-unsupported':'vision-unverified');
+   }
    if(!nonChatRoles.includes(role) && (row?.supportsTools===false || mapped?.supportsTools===false || rejections?.includes('tools-required')))issues.push('tools-unsupported');
    const concrete=effort && effort!=='off' && effort!=='inherit' && effort!=='auto';
    const details=companion?(liveProjection??local)?.speechTwins?.get(id):(liveProjection??local)?.metadata.get(id);
@@ -389,10 +459,18 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    if((unresolved || view && available && !available.some(model=>model.provider===name && model.id===id)) &&
     (mappedKind || localCatalogKind) && !issues.includes('discovery-rejected'))issues.push('not-available-in-omp');
    const suggestedId=primary?replacement(id):undefined;
-   return {...target,...(kind?{kind}:{}),issues,...(rejections?.length?{rejections}:{}),...(safeId(suggestedId)?{suggestedId}:{})};
+   return {...target,...(kind?{kind}:{}),issues,...(vision?{vision}:{}),...(rejections?.length?{rejections}:{}),...(safeId(suggestedId)?{suggestedId}:{})};
  }
- for(const {assignment,targets:scoped,shadowed} of prepared){
-  for(const target of scoped)assignment.selectors.push(diagnose(target,assignment.role,assignment.resolution==='unresolved'));
+ for(const {assignment,targets:scoped,shadowed,resolvedModel} of prepared){
+  let exactVision=false;
+  for(const target of scoped){
+   const selected=target.provider===resolvedModel?.provider && target.id===resolvedModel.id?resolvedModel:undefined;
+   const selector=diagnose(target,assignment.role,assignment.resolution==='unresolved',selected);
+   if(selected && selector.vision)exactVision=true;
+   assignment.selectors.push(selector);
+  }
+  if(assignment.role==='vision' && assignment.resolved && resolvedModel && !exactVision)
+   assignment.resolvedVision=diagnose(assignment.resolved,'vision',false,resolvedModel).vision;
   if(shadowed.length)assignment.presetSelectors=shadowed.map(target=>diagnose(target,assignment.role));
   report.assignments.push(assignment);
  }

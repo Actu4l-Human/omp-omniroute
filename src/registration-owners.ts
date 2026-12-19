@@ -1,4 +1,5 @@
 import type {Model} from '@oh-my-pi/pi-ai';
+import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type OmniRouteModel} from './catalog.ts';
 import type {ImageHook,NativeHook,Session} from './session-routing.ts';
 
@@ -30,6 +31,54 @@ export function* cliOwners() {
     const owner=ref.deref();
     if(owner)yield owner;
     else owners.delete(ref);
+  }
+}
+
+/** The two callbacks are inseparable evidence from one factory, not provider-global identity. */
+export interface DiscoveryPair {
+  readonly fetcher:object;
+  readonly search:object;
+  readonly baseUrl:string;
+  readonly profile?:string;
+}
+
+const launchAuthorities=sharedOwners('discovery-launch-authorities',()=>new WeakMap<DiscoveryPair,string>());
+
+export function rememberLaunchAuthority(pair:DiscoveryPair,proof:string):void {
+  launchAuthorities.set(pair,proof);
+}
+
+export function sameDiscoveryScope(a:DiscoveryPair,b:DiscoveryPair):boolean {
+  return a.baseUrl===b.baseUrl && a.profile===b.profile && launchAuthorities.get(a)===launchAuthorities.get(b);
+}
+
+const companions=sharedOwners('companion-registrations',()=>new WeakMap<ExtensionAPI,Map<string,ProviderConfig>>());
+
+export function registerCompanion(pi:ExtensionAPI,name:string,config:ProviderConfig):void {
+  let registrations=companions.get(pi);
+  if(!registrations)companions.set(pi,registrations=new Map());
+  registrations.set(name,config);
+  pi.registerProvider(name,config);
+}
+
+export function handoffCompanions(registry:ExtensionContext['modelRegistry'],
+  departing:ExtensionAPI,surviving:ExtensionAPI,primary:DiscoveryPair):void {
+  const previous=companions.get(departing),next=companions.get(surviving);
+  if(!previous || !next)return;
+  const {snapshot:{changes},unsubscribe}=registry.subscribeMirror(()=>{});
+  unsubscribe();
+  function latest(name:string){
+    for(let i=changes.length-1;i>=0;i--){
+      const change=changes[i];
+      if(change.kind==='register' && change.name===name && change.config.fetchDynamicModels)return change;
+    }
+  }
+  const installed=latest(PROVIDER);
+  if(installed?.config.fetchDynamicModels!==primary.fetcher || installed.config.webSearch!==primary.search)return;
+  for(const [name,config] of next){
+    const active=latest(name);
+    if(active && active.sourceId===installed.sourceId && active.config.fetchDynamicModels===previous.get(name)?.fetchDynamicModels)
+      surviving.registerProvider(name,config);
   }
 }
 

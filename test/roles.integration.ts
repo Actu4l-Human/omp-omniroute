@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import {test} from 'bun:test';
-import {mkdir,mkdtemp,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
-import type {Model} from '@oh-my-pi/pi-ai';
+import type {Context,Model} from '@oh-my-pi/pi-ai';
+import * as streams from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import * as modelSettings from '@oh-my-pi/pi-coding-agent/config/model-settings';
-import {VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
+import {applyModelPreset} from '@oh-my-pi/pi-coding-agent/config/model-presets';
+import {filterAvailableModelsByEnabledPatterns} from '@oh-my-pi/pi-coding-agent/config/model-resolver';
+import {applyModelOverride} from '@oh-my-pi/pi-coding-agent/config/model-patch';
+import {getRetryFallbackChains,resolveRetryFallbackChainKey,findRetryFallbackCandidates} from '@oh-my-pi/pi-coding-agent/session/retry-fallback-chains';
 import type {ExtensionUISearchSource} from '@oh-my-pi/pi-coding-agent/extensibility/extensions/search-select';
 import type {ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
@@ -16,12 +19,13 @@ import {chooseModel,resolveModelTarget} from '../src/model-inspector.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import {kimiReplacement} from '../src/role-diagnostics.ts';
 import {roleCommands} from '../src/roles.ts';
+import {wireVision} from '../src/vision-wire.ts';
+import {createOmniRouteStream} from '../src/reported-cost.ts';
 import {routingCommands} from '../src/subagent-routing.ts';
 import {inspectionActions} from '../src/preflight.ts';
 import {createExtensionModelQuery} from '@oh-my-pi/pi-coding-agent/extensibility/extensions/model-api';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1',OMNIROUTE_REQUIRE_TOOLS:'false'});
-const structuredOptions=compareVersions(VERSION,'19.7.0')>=0;
 const base='kimi/k2-test';
 const better='kimi/k3-test';
 const literal='kimi/k2-test:fast';
@@ -30,26 +34,34 @@ const data=[{id:base,context_length:32000,capabilities:{tool_calling:true}},
  {id:literal,capabilities:{tool_calling:true}},
  {id:'kimi/cached-only',capabilities:{tool_calling:true}},
  {id:'kimi/no-tools',capabilities:{tool_calling:false}}];
-const catalog=mapCatalog({data},config);
+const catalog=mapCatalog({data},config,{},true);
 const models:Model[]=catalog.models.filter(row=>row.id!=='kimi/cached-only').map(row=>buildModel({
  ...row,provider:'omniroute',api:row.api??'openai-completions',baseUrl:config.baseUrl,
 }));
 models.push(buildModel({...models[0],provider:'other',id:'kimi/not-in-gateway'}));
 
-interface State {current:boolean;catalogCurrent:boolean;plan?:boolean}
+interface State {current:boolean;catalogCurrent:boolean;mode?:string;cooldown?:string;noAuth?:string;generation?:number;branch?:number}
 function operation(settings:Settings,select:(label:string,choices:readonly string[])=>string|undefined,confirm:Operation['confirm'],
- state:State={current:true,catalogCurrent:true},profileDir=settings.getAgentDir(),available=models) {
- const reports:OperationReport[]=[];
- const ctx={cwd:settings.getCwd(),agent:{kind:'main'},mode:'tui',hasUI:true,isIdle:()=>true,isProjectTrusted:()=>true,
-  sessionModes:{getState:()=>({plan:{status:state.plan?'active':'inactive'}})},
-  sessionManager:{getSessionId:()=> 'fixture-session'},modelRegistry:{mirrorInputs:()=>({settings}),
-   getAvailable:()=>available,getProviderModels:()=>models},models:{list:()=>available,current:()=>models[0]}} as unknown as ExtensionCommandContext;
- const op={ctx,profileDir,config,catalog,signal:new AbortController().signal,current:()=>state.current,catalogCurrent:()=>state.catalogCurrent,
-  hasSecret:()=>false,safe:(value:unknown)=>String(value),notify:()=>{},report:async(value:OperationReport)=>{reports.push(value);},
-  choose:async(label:string,choices:readonly string[])=>select(label,choices),input:async()=>'',confirm} as unknown as Operation;
+ state:State={current:true,catalogCurrent:true},profileDir=settings.getAgentDir(),available=models,roleCatalog=catalog) {
+ const reports:OperationReport[]=[],notices:string[]=[];
+ const ctx={cwd:settings.getCwd(),agent:{kind:'main'},mode:state.mode??'tui',hasUI:state.mode!=='print',isIdle:()=>true,isProjectTrusted:()=>true,
+  sessionManager:{getSessionId:()=> 'fixture-session',get branchNavigationRevision(){return state.branch??0;}},
+  modelRegistry:{mirrorInputs:()=>({settings}),authStorage:{credentials:{get generation(){return state.generation??0;}}},
+   getAvailable:()=>available,getProviderModels:(provider:string)=>available.filter(row=>row.provider===provider),
+   hasProvider:(provider:string)=>available.some(row=>row.provider===provider),
+   hasConfiguredAuth:(model:Model)=>`${model.provider}/${model.id}`!==state.noAuth,
+   find:(provider:string,id:string)=>available.find(row=>row.provider===provider && row.id===id),
+   isSelectorSuppressed:(selector:string)=>state.cooldown===selector,
+   getApiKeyForProvider:()=>assert.fail('role inspection resolved a credential')},
+  models:{list:()=>available,current:()=>models[0]}} as unknown as ExtensionCommandContext;
+ const op={ctx,profileDir,config,catalog:roleCatalog,signal:new AbortController().signal,current:()=>state.current,catalogCurrent:()=>state.catalogCurrent,
+  hasSecret:()=>false,safe:(value:unknown)=>String(value),notify:(message:string)=>notices.push(message),report:async(value:OperationReport)=>{reports.push(value);},
+  choose:async(label:string,choices:readonly string[])=>select(label,choices),input:async()=>'',confirm,
+  request:()=>assert.fail('role inspection sent a gateway request')} as unknown as Operation;
  const run=(args:string)=>withActiveSettings(settings,()=>roleCommands[0].run(op,args));
- return {reports,run};
+ return {reports,notices,run};
 }
+const noWrite=async()=>assert.fail('inspection prompted for a write');
 
 test('suggests only a visible exact API replacement, never a Coding or Web route',()=>{
  const visible=new Set(['kimi/k2-test','kimi/k3-test','moonshot/k3-test','kimi-coding/k2-test','kimi-web/k2-test']);
@@ -80,10 +92,6 @@ test('validates native provider wildcard scope independently of exact role fallb
  const [task,advisor,smol]=['task','advisor','smol'].map(role=>h.reports[0].rows.find(row=>row.cells[0]===role)!);
  assert.equal(task.cells[3],'unresolved'); // Native role resolution does not choose a winner from a glob.
  assert.equal(advisor.cells[3],'another provider');
- if(compareVersions(VERSION,'19.8.3')<0){
-  assert.match(task.cells[4],/not-in-catalog/); // The older host keeps its previous interpretation.
-  return;
- }
  for(const row of [task,advisor]){
   assert.match(row.cells[4],/omniroute\/\*.*matches local OMP scope/i);
   assert.doesNotMatch(JSON.stringify(row),/not-in-catalog|k2-test|k3-test|not-in-gateway/);
@@ -105,7 +113,6 @@ test('validates native provider wildcard scope independently of exact role fallb
 });
 
 test('wildcard comparison does not substitute a specific model that the role resolver did not choose',async()=>{
- if(compareVersions(VERSION,'19.8.3')<0)return;
  const settings=Settings.isolated({modelRoles:{task:'omniroute/*'}});
  const h=operation(settings,(_label,choices)=>choices.find(choice=>choice==='task'||choice===`omniroute/${better}`),
   async()=>assert.fail('comparison prompted for a write'));
@@ -165,83 +172,202 @@ test('compares only exact eligible models and uses effective context and honest 
  const rows=JSON.stringify(reports);
  assert.match(rows,/32000.*96000/);
  assert.match(rows,/unknown.*\$2.*\$7/i);
- assert.match(rows,/vision.*no.*yes/i);
+ assert.match(rows,/vision.*(omits|not advertised).*(would send|not verified)/i);
  assert.equal(settings.getModelRole('slow'),`omniroute/${base}`);
 });
 
-test('writes a role to the verified custom profile only with an unchanged confirmed preview',async()=>{
+test('comparison hands an omitted preset role off to native Roles without changing the session, preset or profile',async()=>{
  const root=await mkdtemp(join(tmpdir(),'omni-role-test-'));
  const cwd=join(root,'project'),profile=join(root,'custom-profile');
  await Promise.all([mkdir(cwd),mkdir(profile)]);
- const settings=await Settings.loadIsolated({cwd,agentDir:profile});
- try {
-  modelSettings.cfgModelRoles.setEntry(settings,'slow',`omniroute/${base}`);
-  const select=(_label:string,choices:readonly string[])=>choices.find(choice=>choice==='slow'||choice.includes(better)||
-   /^(review|use model default|preview)/i.test(choice));
-  const apply=(confirm:Operation['confirm'],state:State={current:true,catalogCurrent:true},dir=profile)=>operation(settings,select,confirm,state,dir).run('compare');
-  const expectUnchanged=()=>assert.equal(settings.getModelRole('slow'),`omniroute/${base}`);
-  await apply(async(_title,body)=>{
-   assert.match(body,/profile.*slow|slow.*profile/i);
-   assert.ok(body.includes(`omniroute/${better}`));
-   expectUnchanged();
-   return false;
-  });
-  expectUnchanged();
-  const state={current:true,catalogCurrent:true};
-  await apply(async()=>{state.catalogCurrent=false;return true;},state);
-  expectUnchanged();
-  await apply(async()=>assert.fail('mismatched profile prompted to write'),undefined,join(root,'another-profile'));
-  expectUnchanged();
-  await apply(async()=>assert.fail('restricted plan session prompted to write'),{current:true,catalogCurrent:true,plan:true});
-  expectUnchanged();
-  await apply(async()=>{settings.overrideModelRoles({advisor:`omniroute/${base}`});return true;});
-  expectUnchanged();
-  let approved=false;
-  await apply(async()=>{approved=true;return true;});
-  assert.equal(approved,true);
-  assert.equal(settings.getModelRole('slow'),`omniroute/${better}`);
-  await settings.flush();
-  const loaded=await Settings.loadReadOnly({cwd,agentDir:profile});
-  assert.equal(loaded.getModelRole('slow'),`omniroute/${better}`);
+ try{
+  const file=join(profile,'config.yml'),source=`modelRoles:\n  default: omniroute/${base}\n  slow: omniroute/${base}\nmodelPresets:\n  work:\n    modelRoles:\n      slow: null\n`;
+  await writeFile(file,source);
+  const settings=await Settings.loadReadOnly({cwd,agentDir:profile});
+  settings.setSessionModelPreset({preset:'work',roles:{advisor:`omniroute/${base}`}});
+  const originalPreset=structuredClone(settings.sessionModelPreset),revision=settings.revision;
+  const h=operation(settings,(_label,choices)=>choices.find(choice=>choice==='default'||choice===`omniroute/${better}`),noWrite);
+  await h.run('compare');
+  assert.match(JSON.stringify(h.reports),/\/model.*Roles.*default.*may switch the active model/i);
+  assert.match(JSON.stringify(h.reports),/\/modelpreset save/);
+  assert.equal(settings.getModelRole('default'),`omniroute/${base}`);
+  assert.deepEqual(settings.sessionModelPreset,originalPreset);
+  assert.equal(settings.revision,revision);
+  assert.equal(await readFile(file,'utf8'),source);
+ }finally{await rm(root,{force:true,recursive:true});}
+});
 
-  const preset='fixture';
-  if(modelSettings.cfgModelPresets && typeof settings.setSessionModelPreset==='function' && typeof settings.sessionPresetDecides==='function'){
-   const savedRoles={slow:`omniroute/${base}`,advisor:'omniroute/moonshot/k2-test'};
-   modelSettings.cfgModelPresets.setEntry(settings,preset,{modelRoles:savedRoles});
-   settings.setSessionModelPreset({preset});
-   const presetHarness=operation(settings,select,async(_title,body)=>{
-    assert.match(body,/session.*preset.*fixture/i);
-    assert.equal(settings.getModelRole('slow'),`omniroute/${base}`);
-    return true;
-   });
-   await presetHarness.run('validate');
-   const advisor=presetHarness.reports[0].rows.find(row=>row.cells[0]==='advisor');
-   assert.match(JSON.stringify(advisor),/shadowed.*moonshot\/k2-test.*suggest.*kimi\/k2-test/i);
-   await presetHarness.run('compare');
-   assert.equal(settings.getModelRole('slow'),`omniroute/${better}`);
-   assert.deepEqual(settings.sessionModelPreset?.roles,{slow:`omniroute/${better}`});
-   assert.deepEqual(settings.getOwnedModelPreset?.(preset)?.entry,{modelRoles:savedRoles});
-  }else{
-   modelSettings.cfgModelPresets.setEntry(settings,preset,{modelRoles:{...settings.getModelRoles()}});
-   const legacy=operation(settings,select,async()=>assert.fail('validation prompted to write'));
-   await legacy.run('validate');
-   assert.match(JSON.stringify(legacy.reports),/Preset: fixture.*matches-settings.*global/);
-   assert.match(JSON.stringify(legacy.reports),/slow.*kimi\/k3-test/);
-   assert.equal(settings.getModelRole('slow'),`omniroute/${better}`);
+test('previews switching and clearing a scoped preset, including native retry order, without applying it',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'omni-role-preview-'));
+ const cwd=join(root,'project'),profile=join(root,'profile');
+ await Promise.all([mkdir(cwd),mkdir(profile)]);
+ try{
+  const file=join(profile,'config.yml'),overlay=join(root,'override.yml');
+  const original={modelRoles:{default:`omniroute/${base}`,slow:`omniroute/${base}`,plan:'@advisor',advisor:'@default',commit:`omniroute/${literal}`},
+   enabledModels:['@plan',`omniroute/${literal}`],modelPresets:{work:{modelRoles:{slow:`omniroute/${better}`}},
+    next:{modelRoles:{default:`omniroute/${better}:high`,slow:null,task:`omniroute/${literal}`,advisor:'@default'}},clear:{modelRoles:{default:`omniroute/${literal}`}}},
+   retry:{fallbackChains:{'omniroute/*':[`omniroute/${base}`],[`omniroute/${better}:high`]:[`omniroute/${literal}`,'other/kimi/not-in-gateway'],
+    [ `omniroute/${base}`]:[],task:[]}}};
+  const raw=JSON.stringify(original);
+  await writeFile(file,raw);
+  await writeFile(overlay,JSON.stringify({modelRoles:{commit:`omniroute/${literal}`},modelPresets:{next:{modelRoles:{
+   ...original.modelPresets.next.modelRoles,vision:`omniroute/${base}`},defaultThinkingLevel:'low'}}}));
+  const settings=await Settings.loadReadOnly({cwd,agentDir:profile,configFiles:[overlay]});
+  const rows=models.map(row=>row.id===better?buildModel({...row,reasoning:true,thinking:{mode:'effort',efforts:['low','high']}}):row);
+  settings.setSessionModelPreset({preset:'work',roles:{slow:`omniroute/${literal}`}});
+  settings.overrideModelRoles({default:`omniroute/${literal}`});
+  const state:State={current:true,catalogCurrent:true,mode:'print',cooldown:`omniroute/${literal}`};
+  const h=operation(settings,()=>assert.fail('typed preview must not prompt'),noWrite,state,profile,rows);
+  const revision=settings.revision,before=structuredClone(settings.sessionModelPreset);
+  await h.run('preview next');
+  await h.run('preview clear');
+  await h.run('preview preset clear');
+  assert.equal(h.reports.length,3);
+  const [next,clear,literalClear]=h.reports;
+  const role=(report:OperationReport,name:string)=>report.rows.find(row=>row.cells[0]===name)!;
+  assert.match(role(next,'default').cells[1],/kimi\/k2-test:fast/);
+  assert.match(role(next,'default').cells[2],/kimi\/k3-test.*high.*preset.*overlay/i);
+  assert.match(JSON.stringify(role(next,'slow')),/cleared|unset/);
+  assert.match(JSON.stringify(role(next,'plan')),/kimi\/k3-test/);
+  assert.match(JSON.stringify(role(next,'vision')),/enabledModels|unavailable|not-available/);
+  assert.match(JSON.stringify(role(next,'default')),/configured candidates.*kimi\/k2-test:fast.*cooldown.*another provider.*added/i);
+  assert.doesNotMatch(JSON.stringify(next),/not-in-gateway/);
+  assert.match(role(clear,'default').cells[2],/kimi\/k2-test(?!:fast)/);
+  assert.match(JSON.stringify(role(clear,'default')),/configured candidates.*empty/i);
+  assert.match(role(literalClear,'default').cells[2],/kimi\/k2-test:fast/);
+  assert.match(next.notes!.join(' '),/session --models restrictions are not visible here/i);
+  assert.match(next.notes!.join(' '),/runtime.*override.*session.*edit|session.*edit.*runtime.*override/i);
+  assert.deepEqual(settings.sessionModelPreset,before);
+  assert.equal(settings.revision,revision);
+  assert.equal(await readFile(file,'utf8'),raw);
+  // Separate native oracle: compare the displayed configured default to what OMP applies in an unscoped session.
+  const native=await Settings.loadReadOnly({cwd,agentDir:profile,configFiles:[overlay]});
+  native.setSessionModelPreset(before);
+  const result=await applyModelPreset(native,{modelRegistry:{hasConfiguredAuth:()=>true},scopedModels:[],scopedModelsFromSettings:true,
+   getAvailableModels:lookup=>filterAvailableModelsByEnabledPatterns(rows,modelSettings.cfgEnabledModels.get(native),native,lookup),
+   setModelPreset:preset=>native.setSessionModelPreset(preset),setModel:async()=>{},setThinkingLevel:()=>{},refreshScopedModels:async()=>{},
+  } as Parameters<typeof applyModelPreset>[1],'next');
+  assert.equal(result.kind,'switched');
+  if(result.kind==='switched'){
+   assert.equal(result.model.id,better);
+   assert.equal(result.thinkingLevel,'high');
+   const selector=`omniroute/${better}:high`,lookup={find:(provider:string,id:string)=>rows.find(row=>row.provider===provider && row.id===id),
+    hasProvider:(provider:string)=>rows.some(row=>row.provider===provider)};
+   const context={chains:getRetryFallbackChains(native),modelLookup:lookup,getModelRole:(name:string)=>native.getModelRole(name)};
+   const chain=resolveRetryFallbackChainKey(context,selector,result.model,'default');
+   assert.equal(chain,selector);
+   const candidates=findRetryFallbackCandidates(context,chain!,selector,result.model);
+   assert.deepEqual(candidates.map(row=>row.raw),[`omniroute/${literal}`,'other/kimi/not-in-gateway']);
   }
- } finally {
-  await settings.flush();
-  // The isolated integration runner owns the temp directory; SQLite may hold a file open on Windows until it exits.
-  await rm(root,{force:true,recursive:true}).catch(error=>{
-   if(process.platform!=='win32' || !(error instanceof Error && 'code' in error && ['EBUSY','EPERM'].includes(String(error.code))))throw error;
-  });
+  const scoped=await applyModelPreset(native,{modelRegistry:{hasConfiguredAuth:()=>true},
+   scopedModels:rows.filter(row=>row.id===base || row.id===literal).map(model=>({model})),scopedModelsFromSettings:false,
+   setModel:async()=>assert.fail('a preset outside --models must not select a model'),
+  } as Parameters<typeof applyModelPreset>[1],'next');
+  assert.equal(scoped.kind,'unavailable');
+ }finally{await rm(root,{force:true,recursive:true});}
+});
+
+test('does not display a preview after the preset, branch, or credential changes in its picker',async()=>{
+ for(const change of ['preset','credential','branch']){
+  const settings=Settings.isolated({modelPresets:{next:{modelRoles:{default:`omniroute/${better}`}}}});
+  const state:State={current:true,catalogCurrent:true};
+  const h=operation(settings,(_label,choices)=>{
+   if(choices.includes('Preview'))return 'Preview';
+   const next=choices.find(choice=>choice==='next');
+   if(next && change==='preset')settings.setSessionModelPreset({preset:'next'});
+   if(next && change==='credential')state.generation=1;
+   if(next && change==='branch')state.branch=1;
+   return next;
+  },noWrite,state);
+  await h.run('');
+  assert.equal(h.reports.length,0,change);
+  assert.match(h.notices.join(' '),/preview is stale/i);
  }
+});
+
+test('opens a configured-only preview from the Roles picker without naming an automatic default',async()=>{
+ const settings=Settings.isolated({modelPresets:{next:{modelRoles:{}}}});
+ const h=operation(settings,(_label,choices)=>choices.find(choice=>choice==='Preview'||choice==='next'),noWrite);
+ await h.run('');
+ const row=h.reports[0].rows.find(row=>row.cells[0]==='default')!;
+ assert.match(row.cells[2],/automatic.*unconfirmed/i);
+ assert.doesNotMatch(row.cells[2],/kimi/);
+ assert.match(row.cells[2],/· default ·/);
+ // Switching to an empty preset cannot turn every built-in default into a configured role.
+ assert.equal(h.reports[0].rows.some(({cells})=>cells[1].endsWith(' · default') && cells[2].endsWith(' · configured settings')),false);
+ assert.equal(settings.sessionModelPreset,undefined);
+});
+
+test('does not confirm a preset against stale catalog rows',async()=>{
+ const settings=Settings.isolated({modelPresets:{next:{modelRoles:{default:`omniroute/${better}`}}}});
+ const h=operation(settings,()=>undefined,noWrite,{current:true,catalogCurrent:false});
+ await h.run('preview next');
+ assert.match(JSON.stringify([...h.notices,...h.reports]),/stale|current catalog/i);
+ assert.doesNotMatch(JSON.stringify(h.reports),new RegExp(better));
+});
+
+test('previews explicit defaults as unavailable if the provider is disabled or lacks configured authentication',async()=>{
+ const settings=Settings.isolated({modelPresets:{next:{modelRoles:{default:`omniroute/${better}`}}}});
+ const disabled=operation(Settings.isolated({disabledProviders:['omniroute'],modelPresets:{next:{modelRoles:{default:`omniroute/${better}`}}}}),
+  ()=>undefined,noWrite);
+ await disabled.run('preview next');
+ assert.match(JSON.stringify(disabled.reports),/unavailable.*provider disabled/i);
+ const noAuth=operation(settings,()=>undefined,noWrite,{current:true,catalogCurrent:true,noAuth:`omniroute/${better}`});
+ await noAuth.run('preview next');
+ assert.match(JSON.stringify(noAuth.reports),/no configured auth/i);
+});
+
+test('Vision alternatives exclude image declarations that OMP strips or cannot verify',async()=>{
+ const flash={id:'ds/deepseek-v4-flash',owned_by:'deepseek',input_modalities:['text','image'],capabilities:{vision:true,tool_calling:true}};
+ const mirror={...flash,id:'vendor/deepseek-v4-flash',owned_by:'vendor'};
+ const custom={...flash,id:'deepseek/deepseek-v4-flash',custom:true};
+ const text={id:'vendor/text',input_modalities:['text'],capabilities:{tool_calling:true}};
+ const responses={...flash,id:'vendor/responses',owned_by:'vendor',api_format:'responses'};
+ const legacy={...flash,id:'vendor/legacy',owned_by:'vendor'};
+ const locallyStripped={...flash,id:'vendor/locally-stripped',owned_by:'vendor'};
+ const fixtures=mapCatalog({data:[flash,mirror,custom,text,responses,legacy,locallyStripped]},config,{},true);
+ const rows=fixtures.models.map(row=>{
+  const model=buildModel({...row,provider:'omniroute',baseUrl:config.baseUrl,api:row.id===legacy.id?'omniroute-chat':row.api!});
+  return row.id===locallyStripped.id?applyModelOverride(model,{compat:{stripImageInput:true}}):model;
+ });
+ const settings=Settings.isolated({modelRoles:{vision:`omniroute/${mirror.id}`}});
+ const h=operation(settings,(_label,choices)=>{
+  if(choices.includes('vision'))return 'vision';
+  if(choices.some(value=>value.includes(flash.id))){
+   assert.deepEqual(new Set(choices),new Set([`omniroute/${flash.id}`,`omniroute/${responses.id}`]));
+   return `omniroute/${flash.id}`;
+  }
+ },noWrite,undefined,undefined,rows,fixtures);
+ await h.run('validate');
+ const row=h.reports[0].rows.find(item=>item.cells[0]==='vision')!;
+ assert.equal(row.cells[3],`omniroute/${mirror.id}`);
+ assert.match(JSON.stringify(row),/advertis.*OMP omits/i);
+ await h.run('compare');
+ assert.match(JSON.stringify(h.reports[1]),/OMP omits.*OMP would send.*untested/i);
+ const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X0XsAAAAASUVORK5CYII=';
+ const context:Context={messages:[{role:'user',timestamp:1,content:[{type:'text',text:'Describe the pixel'},
+  {type:'image',mimeType:'image/png',data:png}]}]};
+ const adapter=createOmniRouteStream({getSettings:()=>config},streams);
+ for(const [row,expected] of [[flash,true],[mirror,false],[custom,false],[text,false],[responses,true],[locallyStripped,false]] as const){
+  const model=rows.find(candidate=>candidate.id===row.id)!;
+  assert.equal(wireVision(model),expected,row.id);
+  const requests:Request[]=[];
+  const stream=adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+   requests.push(new Request(input,init));
+   return new Response('event: error\ndata: {"type":"error","error":{"message":"synthetic end"}}\n\n',{headers:{'content-type':'text/event-stream'}});
+  }});
+  for await(const _ of stream){}
+  assert.equal(requests.length,1,row.id);
+  assert.equal(new URL(requests[0].url).pathname,row===responses?'/v1/responses':'/v1/chat/completions');
+  assert.equal(JSON.stringify(await requests[0].json()).includes(`data:image/png;base64,${png}`),expected,row.id);
+ }
+ assert.equal(wireVision(rows.find(row=>row.id===legacy.id)!),undefined);
 });
 
 test('uses native icon options without changing literal lookup or the old string selector fallback',async()=>{
  const bare=resolveModelTarget(catalog,literal);
  assert.deepEqual(bare,{id:literal,speech:false});
- const live=structuredOptions?{mode:'tui',ui:{
+ const live={mode:'tui',ui:{
   select:async(_title:string,options:({label:string;icon?:string}|string)[])=>{
    assert.ok(options.some(item=>typeof item==='object' && item.label===`omniroute/${literal}` && item.icon==='model'));
    return 'Search models…';
@@ -250,12 +376,12 @@ test('uses native icon options without changing literal lookup or the old string
    const page=await source.search('',undefined,new AbortController().signal);
    return page.items.find(item=>item.label===`omniroute/${literal}`)?.value;
   },
- }} as unknown as ExtensionCommandContext:undefined;
+ }} as unknown as ExtensionCommandContext;
  const old={ui:{select:async(_title:string,rows:string[])=>{
   assert.ok(rows.every(row=>typeof row==='string'));
   return rows.find(row=>row.startsWith(`omniroute/${literal} · `));
  }}} as unknown as ExtensionCommandContext;
- for(const ctx of live?[live,old]:[old]){
+ for(const ctx of [live,old]){
   const selected=await chooseModel(ctx,catalog,undefined,()=>true);
   assert.equal(selected?.id,literal);
   assert.equal(selected?.speech,false);

@@ -6,7 +6,8 @@ import {join} from 'node:path';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
+import {startFixtureSession} from './fixture-session.ts';
 
 const model='openai/gpt-6.2-sol',key='fixture-wire-only',rotatedKey='different-key',secret='fixture private content';
 const responseId='resp_example1234567',batch='batch_000000000000000000000001';
@@ -18,6 +19,9 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   const cwd=await mkdtemp(join(tmpdir(),'omni-op-wire-'));
   t.after(()=>rm(cwd,{recursive:true,force:true}));
   const paths:string[]=[],bodies:unknown[]=[];
+  const pending='file-000000000000000000000004',missing='batch_000000000000000000000005';
+  const remote={id:missing,object:'batch',input_file_id:pending,completion_window:'24h',endpoint:'/v1/responses',status:'in_progress'};
+  let dropCreation=false;
   const server=createServer(async(req,res)=>{
     const route=req.method+' '+req.url;
     paths.push(route);
@@ -36,7 +40,7 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
       const form=await new Response(bytes,{headers:{'content-type':req.headers['content-type']!}}).formData();
       const data=form.get('file') as File;
       bodies.push({purpose:form.get('purpose'),name:data.name,content:await data.text()});
-      return send({object:'file',id:file,purpose:'batch',filename:data.name,bytes:data.size});
+      return send({object:'file',id:dropCreation?pending:file,purpose:'batch',filename:data.name,bytes:data.size});
     }
     if(bytes.length)bodies.push(JSON.parse(bytes.toString()));
     if(route==='POST /team/v1/models/query')return send({object:'list',data:[{id:'vendor/new',owned_by:'vendor',name:secret,
@@ -46,6 +50,9 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
     if(route==='GET /team/v1/me/quota/codex'){res.statusCode=403;return send({message:secret});}
     if(route==='POST /team/v1/responses')return send({id:responseId,object:'response',model,background:true,status:'queued'});
     if(route===`GET /team/v1/responses/${responseId}`)return send({id:responseId,object:'response',model,status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'job answer'}]}]});
+    if(route==='POST /team/v1/batches' && dropCreation){res.destroy();return;}
+    if(route==='GET /team/v1/batches?limit=20')return send({object:'list',data:[remote],total_count:1,has_more:false,first_id:missing,last_id:missing});
+    if(route===`GET /team/v1/batches/${missing}`)return send(remote);
     if(route==='POST /team/v1/batches'||route===`GET /team/v1/batches/${batch}`)return send({id:batch,object:'batch',input_file_id:file,completion_window:'24h',status:'completed',endpoint:'/v1/responses',output_file_id:result});
     if(route===`GET /team/v1/files/${result}/content`){res.setHeader('Content-Type','application/jsonl');res.end(output);return;}
     res.writeHead(404);res.end();
@@ -63,10 +70,12 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   async function connect(){
     let registration:ProviderConfig|undefined;
     const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
-    const pi:Pick<ExtensionAPI,'on'|'registerCommand'|'registerProvider'>={on(){},registerCommand(name,c){commands.set(name,c);},registerProvider(id,config){if(id==='omniroute')registration=config;}};
+    const events=new Map<string,Function>();
+    const pi:Pick<ExtensionAPI,'on'|'registerCommand'|'registerProvider'>={on(name,listener){events.set(name,listener);},
+      registerCommand(name,c){commands.set(name,c);},registerProvider(id,config){if(id==='omniroute')registration=config;}};
     await installOmniRoute(pi as ExtensionAPI,settings,fetch,()=>{throw new Error('Unexpected chat');},profile);
-    assert.ok(registration?.fetchDynamicModels);await registration.fetchDynamicModels(key);
-    const ctx={mode:'tui',cwd,hasUI:true,sessionManager:{getSessionId:()=> 'operation-owner'},agent:{kind:'main'},isIdle:()=>true,
+    assert.ok(registration?.fetchDynamicModels);
+    const ctx={mode:'tui',cwd,hasUI:true,models:{current:()=>undefined},sessionManager:{getSessionId:()=> 'operation-owner'},agent:{kind:'main'},isIdle:()=>true,
       modelRegistry:{getApiKeyForProvider:async()=>active,getProviderWebSearch:()=>registration!.webSearch},
       ui:{input:async(label:string)=>label.includes('response ID')?responseId:secret,
         select:async(label:string,options:string[])=>{
@@ -81,6 +90,8 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
         notify:(msg:string)=>notices.push(msg),confirm:async(title:string,info:string,options:{initialIndex:number})=>{
         assert.equal(options.initialIndex,1);confirmations.push(`${title}: ${info}`);return approve;
       }}} as unknown as ExtensionCommandContext;
+    await startFixtureSession(ctx,registration,key,events.get('session_start')!);
+    t.after(()=>events.get('session_shutdown')?.({},ctx));
     return async(name:string,args:string)=>commands.get('omniroute')!.handler(`${name} ${args}`,ctx);
   }
   await writeFile(join(cwd,'work.jsonl'),input);
@@ -130,6 +141,22 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   assert.partialDeepStrictEqual(query,{min_context:128000,limit:5});
   assert.match(notices.at(-1)!,/vendor\/new/);
   assert.equal(confirmations.length,count);
+  // Lose the creation response after upload and recover the exact durable receipt from a fresh owner.
+  dropCreation=true;
+  const lostAt=paths.length;
+  await reopened('jobs batches','submit work.jsonl');
+  assert.match(notices.at(-1)!,/creation was not confirmed.*recover.*do not resubmit/i);
+  assert.deepEqual(paths.slice(lostAt),['POST /team/v1/files','POST /team/v1/batches']);
+  const repaired=await connect(),reviewed=confirmations.length;
+  await repaired('jobs batches',`recover ${pending} /v1/responses`);
+  assert.match(notices.at(-1)!,new RegExp(missing));assert.equal(confirmations.length,reviewed);
+  await repaired('jobs batches',`link ${pending} /v1/responses ${missing}`);
+  assert.match(notices.at(-1)!,/linked locally/);
+  assert.equal(confirmations.length,reviewed+1);
+  const afterLink=await connect();
+  await afterLink('jobs batches',`status ${missing}`);
+  assert.deepEqual(paths.slice(lostAt+2),['GET /team/v1/models?limit=500','GET /team/v1/batches?limit=20',
+    `GET /team/v1/batches/${missing}`,`GET /team/v1/batches/${missing}`,'GET /team/v1/models?limit=500',`GET /team/v1/batches/${missing}`]);
   const prefs=join(profile.agentDir,'omniroute');
   const saved=await Promise.all((await readdir(prefs)).map(path=>readFile(join(prefs,path),'utf8')));
   for(const value of [...notices,...confirmations,...saved]){

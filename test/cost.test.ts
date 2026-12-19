@@ -37,6 +37,12 @@ test('keeps tiny positive estimates finite and additive when applying a reported
   assert.ok(Object.values(cost).every(Number.isFinite));
   assert.equal(cost.input+cost.output+cost.cacheRead+cost.cacheWrite,cost.total);
 });
+test('allocation uses actual priced buckets when a native total conflicts with its breakdown',()=>{
+  const cost={input:1,output:3,cacheRead:0,cacheWrite:0,total:8};
+  applyReportedCost(cost,1e-10);
+  assert.deepEqual(cost,{input:2.5e-11,output:7.5e-11,cacheRead:0,cacheWrite:0,total:1e-10});
+});
+
 test('keeps component-only aggregators additive when price was unknown',()=>{
   const cost={input:0,output:0,cacheRead:0,cacheWrite:0,total:0};
   applyReportedCost(cost,0.25);assert.deepEqual(cost,{input:0.25,output:0,cacheRead:0,cacheWrite:0,total:0.25});

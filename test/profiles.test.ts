@@ -11,19 +11,22 @@ import {registerProfileCommands,type GatewayProfile} from '../src/profiles.ts';
 function profileCommands(profile:GatewayProfile,register=registerProfileCommands) {
   const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
   const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand(id,options){commands.set(id,options);}};
-  register({pi:pi as ExtensionAPI,add:pi.registerCommand},profile);
-  let consent=false,prompts=0;
+  const names=['home','work','team','linked','lookalike','nested','a'.repeat(64)];
+  register({pi:pi as ExtensionAPI,add:pi.registerCommand},{...profile,
+    resolveProfileRoot:profile.resolveProfileRoot??(name=>names.includes(name)?join(profile.profilesDir,name):undefined),
+  });
+  let consent=false,prompts=0,address='https://work.invalid/team';
   const output:string[]=[],confirmations:string[]=[];
   const ctx={hasUI:true,ui:{
     notify:(msg:string)=>output.push(msg),
-    input:async()=>{prompts++;return 'https://work.invalid/team';},
+    input:async()=>{prompts++;return address;},
     confirm:async(_title:string,description:string)=>{confirmations.push(description);return consent;},
   }};
   const run=async(args:string,id='setup profile')=>{
     const handler=commands.get(id)!.handler;
     await handler(args,ctx as unknown as Parameters<typeof handler>[1]);
   };
-  return {run,output,confirmations,approve:()=>{consent=true;},get prompts(){return prompts;}};
+  return {run,output,confirmations,approve:()=>{consent=true;},setAddress:(value:string)=>{address=value;},get prompts(){return prompts;}};
 }
 
 test('profile creation needs consent and creates a new native launch scope without copying authentication',async t=>{
@@ -32,7 +35,7 @@ test('profile creation needs consent and creates a new native launch scope witho
   const profilesDir=join(root,'profiles'),agentDir=join(root,'agent');
   const fixture=profileCommands({agentDir,profilesDir,name:'default',broker:false});
   const {run,output}=fixture;
-  for(const name of ['..','../owned','/outside','default','Name With Spaces','CON','a/b'])await run(`add ${name}`);
+  for(const name of ['..','../owned','/outside','default','Name With Spaces','CON','con.txt','work.','work\t','work ','a/b','a'.repeat(65)])await run(`add ${name}`);
   assert.equal(fixture.prompts,0);
   await run('add work');assert.deepEqual(await readdir(root),[]);
   fixture.approve();
@@ -42,7 +45,13 @@ test('profile creation needs consent and creates a new native launch scope witho
   assert.equal(await realpath(join(work,'extensions','omniroute')),await realpath(resolve(import.meta.dirname,'..')));
   assert.deepEqual((await readdir(work)).sort(),['extensions','omniroute']);
   assert.match(output.at(-1)!,/omp --profile work/);
+  fixture.setAddress('https://other.invalid');
   await run('add work');assert.match(output.at(-1)!,/already exists/i);
+  assert.equal(await readGateway(work),'https://work.invalid/team/v1');
+  fixture.setAddress('https://work.invalid/team');
+  const freshMax='a'.repeat(64);
+  await run(`add ${freshMax}`);
+  assert.equal(await readGateway(join(profilesDir,freshMax,'agent')),'https://work.invalid/team/v1');
   await run('list');assert.match(output.at(-1)!,/work/);
   assert.ok(!output.some(s=>s.includes('work.invalid')));
   const elsewhere=await mkdtemp(join(tmpdir(),'unrelated-'));t.after(()=>rm(elsewhere,{recursive:true,force:true}));
@@ -55,6 +64,18 @@ test('profile creation needs consent and creates a new native launch scope witho
   assert.equal(png.readUInt32BE(0),0x89504e47);assert.equal(png.readUInt32BE(16),64);assert.equal(png.readUInt32BE(20),64);
   if(process.platform!=='win32')assert.equal((await stat(iconFile)).mode&0o077,0);
   assert.deepEqual(await readdir(agentDir),['omniroute']);
+});
+
+test('profile setup refuses a resolved directory outside the nominated profiles root',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'omni-escaped-profile-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const profilesDir=join(root,'profiles'),agentDir=join(root,'agent');
+  const fixture=profileCommands({agentDir,profilesDir,name:'default',broker:false,
+    resolveProfileRoot:name=>join(root,name)});
+  fixture.approve();
+  await fixture.run('add work');
+  assert.equal(fixture.prompts,0);
+  assert.deepEqual(await readdir(root),[]);
 });
 
 async function relocatedCommands(source:string,profile:GatewayProfile){

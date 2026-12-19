@@ -66,6 +66,7 @@ export function registerDiagnosticCommands(
   onDoctor:(report:DoctorReport)=>void,binding?:()=>unknown,provider?:Registration,insights?:UsageInsights,
   openPools?:(ctx:ExtensionContext,args:string)=>Promise<void>,
 ):{
+  local:(ctx:ExtensionContext)=>DiagnosticOwner;
   health:(ctx:ExtensionContext,id:string,display?:(health:unknown,key?:string)=>void,attempt?:AbortSignal)=>Promise<unknown>;
   lookup:(ctx:ExtensionContext,id:string,display:(presence:ModelPresence,key?:string)=>void,attempt?:AbortSignal)=>Promise<void>;
 } {
@@ -74,7 +75,7 @@ export function registerDiagnosticCommands(
   function session(ctx:ExtensionContext):DiagnosticOwner {
     const inspection=provider?.inspection;
     const signal=inspection?.diagnosticSignal;
-    const owner=binding?.();
+    const owner=binding?.(),source=provider?.sourceWitness?.(ctx);
     const wireId=()=>provider?provider.wireSessionId(ctx):ctx.sessionManager?.getSessionId?.();
     const sessionId=wireId(),registry=ctx.modelRegistry,baseUrl=settings().baseUrl;
     const manager=ctx.sessionManager,transcript=manager?.getSessionId?.(),branch=branchRevision(ctx);
@@ -84,7 +85,8 @@ export function registerDiagnosticCommands(
     const bound=()=>(!inspection || signal?.aborted===false) && owner===binding?.() && sessionId===wireId() &&
       manager===ctx.sessionManager && transcript===manager?.getSessionId?.() && branch===branchRevision(ctx) &&
       registry===ctx.modelRegistry && registry?.authStorage===auth && auth?.credentials===store &&
-      settings().baseUrl===baseUrl && (!provider || (provider.ownsDiagnostics?.(ctx)??provider.ownsSource(ctx)));
+      settings().baseUrl===baseUrl && source===provider?.sourceWitness?.(ctx) &&
+      (!provider || (provider.ownsDiagnostics?.(ctx)??provider.ownsSource(ctx)));
     const resolveKey=async(attempt?:AbortSignal)=>{
       if(!bound())return;
       const signals=[AbortSignal.timeout(settings().timeoutMs)];
@@ -173,7 +175,7 @@ export function registerDiagnosticCommands(
               AbortSignal.any([signal,selection.signal]),env.OMNIROUTE_API_KEY,sessionFilter(source,owner.sessionId)):
               oneShot??await reportRequest(source)(key,owner.sessionId,requestFetch,signal);
             if(selection?.signal.aborted || !current() && !await sameAccount())return;
-            const context:UsageViewContext={};
+            const context:UsageViewContext={dailyEvidence:()=>current()?insights?.signals(key):undefined};
             if('limits' in report){
               if(oneShot)context.liveRefreshNote=settings().liveQuotaRefresh===true
                 ?'One-time live check. R uses configured live refresh (may incur charges).'
@@ -215,10 +217,10 @@ export function registerDiagnosticCommands(
     try {
       if(tab && ctx.hasUI && typeof ctx.ui.custom==='function' && await dashboard(ctx,tab,key,owner))return;
       report=await request(key,sessionId,guardedFetch(current,signal));
-      if((tab==='history' || tab==='resets') && report && typeof report==='object' && 'limits' in report){
+      if((tab==='history' || tab==='resets' || tab==='overview' || tab==='budgets') && report && typeof report==='object' && 'limits' in report){
         const snapshot=report as UsageReport;
         const history=tab==='history'?await insights?.history(key,snapshot):undefined;
-        report={...snapshot,view:usageView(snapshot,tab,{history})};
+        report={...snapshot,view:usageView(snapshot,tab,{history,dailyEvidence:()=>current()?insights?.signals(key):undefined})};
       }
     }catch(error) {
       report=lookupError(error,key);level='warning';
@@ -248,7 +250,9 @@ export function registerDiagnosticCommands(
     liveAttempt?.abort();
     const attempt=liveAttempt=new AbortController();
     const signal=owner.signal?AbortSignal.any([owner.signal,attempt.signal]):attempt.signal;
-    const current=()=>!signal.aborted && transcript===ctx.sessionManager.getSessionId() && trusted(ctx,owner,baseUrl);
+    const source=ctx.modelRegistry.getProviderWebSearch?.(PROVIDER);
+    const current=()=>!signal.aborted && transcript===ctx.sessionManager.getSessionId() && trusted(ctx,owner,baseUrl) &&
+      source===ctx.modelRegistry.getProviderWebSearch?.(PROVIDER);
     try {
       const key=await owner.resolveKey(signal);
       if(!current())return;
@@ -554,6 +558,10 @@ export function registerDiagnosticCommands(
     const key=await resolveKey(attempt);
     if(!current())return;
     let health;
+    if(provider && (!key || !provider.ownsCatalog(key))){
+      show(ctx,'Refresh the catalog for the current credential before inspecting model health.','warning');
+      return;
+    }
     if(key){
       try {health=await fetchModelHealth(settings(),key,id,guardedFetch(current,signal,attempt));}
       catch { /* Health is optional; the local catalog is still useful. */ }
@@ -578,5 +586,5 @@ export function registerDiagnosticCommands(
     if(key && presence.state!=='unchecked' && await resolveKey(attempt)!==key)return;
     if(current())display(presence,key);
   }
-  return {health:modelHealth,lookup:modelLookup};
+  return {health:modelHealth,lookup:modelLookup,local:session};
 }

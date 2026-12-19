@@ -45,7 +45,11 @@ export function centerPanel(items:CenterItem[],snapshot:string,size:Size,close:(
   function key(id:string){
     switch(id){
       case 'escape':case 'q':case 'close':close(undefined);break;
-      case 'i':case 'insert':if(canDraft)close({draft:rows[index]});break;
+      case 'i':case 'insert':{
+        const item=rows[index];
+        if(canDraft && item.scope!=='Native')close({draft:item});
+        break;
+      }
       case '/':case 'search':close('search');break;
       case 'left':case 'shift+tab':section(group-1);break;
       case 'right':case 'tab':section(group+1);break;
@@ -65,7 +69,7 @@ export function centerPanel(items:CenterItem[],snapshot:string,size:Size,close:(
     const start=Math.floor(index/limit)*limit,selected=rows[index];
     return [node('row',{gap:'sm',children:[text('omniroute','accent strong'),text(snapshot,'muted',1)]}),
       size().columns<92?node('row',{gap:'sm',align:'center',children:[button('left','‹'),
-        text(`${groups[group]} · ${group+1}/${groups.length}`,'strong'),button('right','›')]}):
+        text(`${groups[group]} · ${group+1}/${groups.length}`,groups[group]==='Needs attention'?'warning strong':'strong'),button('right','›')]}):
         tabs(groups,groups[group],name=>{const n=groups.indexOf(name);if(n>=0)section(n);}),
       node('list',{key:`group-${group}`,aria:'omniroute commands',selected:String(index),
         onSelect:id=>{const n=Number(id);if(rows[n]){index=n;update();}},
@@ -74,8 +78,8 @@ export function centerPanel(items:CenterItem[],snapshot:string,size:Size,close:(
           title:invocation(item),aria:`${item.label} · ${item.scope}`,value:item.scope}))}),
       narrow && text(selected.detail),text(invocation(selected),'accent'),
       node('row',{gap:'xs',align:'center',children:[text(narrow?'←→ Tabs':'←→ Tabs · ↑↓ Choose · Enter Open · Esc Close','muted',1),
-        button('search',narrow?'/':'/ Search'),canDraft && button('insert',narrow?'I Draft':'I Insert draft'),
-        button('open','Open'),button('close','Close')]})];
+        button('search',narrow?'/':'/ Search'),canDraft && selected.scope!=='Native' && button('insert',narrow?'I Draft':'I Insert draft'),
+        button('open',selected.scope==='Native'?'Guide':'Open'),button('close','Close')]})];
   }
   return node('overlay',{key:'omniroute-center',role:'omp.overlay.omniroute.center',head:'Control center',anchor:'center',size:'lg',modal:true,
     onKey:event=>event.kind!=='release' && key(event.id),onAction:key,children:render});

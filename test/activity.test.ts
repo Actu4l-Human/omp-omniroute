@@ -6,7 +6,7 @@ import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import type {Registration} from '../src/registration.ts';
-import {sessionTag,type RequestRecord} from '../src/telemetry.ts';
+import {createRequestObserver,sessionTag,type RequestRecord} from '../src/telemetry.ts';
 import type {UsageInsights} from '../src/usage-insights.ts';
 
 const session='fixture-session',key='account-alpha-fixture',other='account-beta-fixture',baseUrl='https://localhost/v1';
@@ -26,7 +26,7 @@ function fixture(){
   activity.bind(ctx);
   const handlers=new Map<string,(event:unknown,ctx:ExtensionContext)=>unknown>();
   registerActivity({on:handlers.set.bind(handlers)} as unknown as ExtensionAPI,provider,activity);
-  const emit=(name:string,event:Record<string,unknown>={})=>handlers.get(name)!({type:name,...event},ctx);
+  const emit=(name:string,event:Record<string,unknown>={})=>handlers.get(name)?.({type:name,...event},ctx);
   async function report(name:string,extra:Partial<Operation>={}){
     let value:OperationReport|undefined;
     const op={ctx,config,catalog,activity,activityScope:activity.scope(key),sessionTag:sessionTag(session),catalogCurrent:()=>true,
@@ -84,8 +84,8 @@ test('unknown spend warnings are scoped and do not repeat when inspection has ne
 });
 test('event timeline excludes raw data and duplicated host outcomes; clearing the session retires the timeline',async()=>{
   const f=fixture(),secret='fixture-private-in-events';
-  f.emit('retry_fallback_applied',{from:'omniroute/slow',to:`other/${secret}`,reason:secret,role:secret});
-  f.emit('retry_fallback_succeeded',{model:`other/${secret}`,role:secret});
+  await f.emit('retry_fallback_applied',{from:'omniroute/slow',to:`other/${secret}`,reason:secret,role:secret});
+  await f.emit('retry_fallback_succeeded',{model:`other/${secret}`,role:secret});
   f.emit('auto_retry_start',{attempt:1,maxAttempts:2,delayMs:100,errorMessage:secret});
   f.emit('auto_retry_end',{attempt:1,success:true,finalError:secret});
   f.emit('after_provider_response',{status:503,headers:{authorization:secret},requestId:secret});
@@ -152,17 +152,75 @@ test('only a current primary rejection can warn about the selected gateway route
   inspection.cancelDiagnostics();assert.equal(hint(),false);
 });
 
-test('only the fallback destination that actually runs gets a receipt marker, never advisor arrivals or subsequent primary turns',()=>{
-  const f=fixture(),flags:boolean[]=[];
-  f.activity.onChat=(_row,_key,_wire,_revision,fallback)=>flags.push(!!fallback);
-  const observe=(id:string)=>f.activity.observe(f.inspection,sample({requestedModel:id}),key,session,()=>undefined);
-  const applied={from:'omniroute/slow',to:'omniroute/fast:high',role:'default'};
-  f.emit('retry_fallback_applied',applied);observe('fast');
-  f.emit('retry_fallback_succeeded',{model:'omniroute/fast:high',role:'default'});
-  observe('slow');observe('fast');
-  f.emit('retry_fallback_applied',{...applied,role:'advisor'});observe('fast');
-  assert.deepEqual(flags,[true,false,false,false]);
+test('only an unambiguous live primary success can mark its own fallback receipt',async()=>{
+  for(const scenario of ['success','manual','advisor','ambiguous','late','retired','rotated','other-key','non-primary'] as const){
+    const f=fixture(),confirmed:number[]=[],observed:RequestRecord[]=[];
+    f.activity.onChat=(row,_key,_wire,_revision)=>{
+      const index=observed.push(row)-1;
+      return ()=>{confirmed.push(index);return true;};
+    };
+    const role=scenario==='advisor'?'advisor':'default';
+    f.model.id='fast';
+    await f.emit('retry_fallback_applied',{from:'omniroute/slow',to:'omniroute/fast',role});
+    f.emit('auto_retry_end',{attempt:1,success:false});
+    f.emit('turn_start',{turnIndex:0});
+    const observe=()=>f.activity.observe(f.inspection,sample({requestedModel:'fast'}),scenario==='other-key'?other:key,session,
+      f.activity.capture(f.inspection,f.model as never,undefined),scenario!=='non-primary');
+    observe();
+    if(scenario==='ambiguous')observe();
+    if(scenario==='late'){f.emit('turn_start',{turnIndex:1});observe();}
+    if(scenario==='retired')f.inspection.cancelDiagnostics();
+    if(scenario==='rotated')f.credentials.generation++;
+    if(scenario!=='manual')for(let i=0;i<2;i++)await f.emit('retry_fallback_succeeded',{model:'omniroute/fast',role});
+    assert.deepEqual(confirmed,scenario==='success'?[0]:[],scenario);
+  }
 });
+
+test('wholly unpriced discards preserve the known bill but make guard and same-count reconciliation partial',async()=>{
+  const f=fixture(),i=f.inspection;
+  for(const [count,reportedUsd,unpriced] of [[2,undefined,undefined],[1,0,undefined],[2,.004,1]] as const){
+    const row=sample({reportedUsd:.001,discardedAttempts:{count,reasons:{},tokens:15,reportedUsd,unpriced}});
+    f.activity.observe(i,row,key,session);f.activity.observe(i,row,key,session);
+  }
+  f.activity.observe(i,sample({reportedUsd:.05,discardedAttempts:{count:3,reasons:{},tokens:15}}),other,session);
+  assert.match(JSON.stringify(await f.report('usage guard')),/\$0\.007.*unpriced attempts: 3/);
+  const report=await f.report('usage reconcile',{reconcileSession:async()=>({requests:3,reportedUsd:.007,unpriced:0,incomplete:false})});
+  assert.deepEqual(report.rows[0].cells,['Local inspection','3','$0.007','3']);
+  assert.match(report.notes!.join(' '),/Partial coverage/);
+});
+test('performance reports observed legacy speed and cache counters only within the active credential',async()=>{
+  const {activity,inspection,report}=fixture();
+  for(const [owner,output,read,evidence] of [
+    [key,80,120,undefined],
+    [key,160,0,undefined],
+    [key,800,900,{output:{source:'estimated'},cacheRead:{source:'unknown'}}],
+    [other,8000,9000,undefined],
+  ] as const){
+    const o=createRequestObserver('slow','unknown',0);
+    o.response({status:200,headers:{}});
+    o.delta('output',200);
+    o.sse(JSON.stringify({usage:{completion_tokens:output,prompt_tokens_details:{cached_tokens:read},usage_evidence:evidence}}));
+    activity.observe(inspection,o.finish({stopReason:'stop',usage:{output,cacheRead:read,cacheWrite:0}},1000),owner,session);
+  }
+  const performance=await report('requests performance');
+  assert.equal(performance.rows?.[0].cells.at(-1),'150');
+  assert.match(performance.headers?.at(-1)??'',/observed.*tokens\/s/i);
+  assert.match(performance.rows?.[0].details?.join(' ')??'',/120 observed tokens/i);
+});
+
+test('fresh reported amounts survive estimated tokens, but replayed prices and counts do not inflate observations',()=>{
+  const f=fixture(),i=f.inspection;
+  f.activity.observe(i,sample({reportedUsd:.001,tokenSources:{output:'estimated',cacheRead:'unknown'}}),key,session);
+  f.activity.observe(i,sample({reportedUsd:.25,idempotentReplay:true,discardedAttempts:{count:1,reasons:{},tokens:1,reportedUsd:.005}}),key,session);
+  f.activity.observe(i,sample({reportedUsd:0,cacheHit:true,reportedCostSource:'cache-hit'}),key,session);
+  const scope=f.activity.scope(key),stats=f.activity.models(i,scope).get('slow');
+  assert.equal(stats?.samples,1);
+  assert.equal(stats.cacheRead,undefined);
+  assert.equal(stats.tokensPerSecond,undefined);
+  assert.equal(f.activity.totals(scope)?.reportedUsd,.006);
+  assert.equal(f.activity.totals(scope)?.unpriced,1);
+});
+
 test('manual reconciliation compares only the current wire and credential, never an unscoped amount',async()=>{
   const f=fixture(),i=f.inspection;
   f.activity.observe(i,sample({reportedUsd:.2}),key,session);

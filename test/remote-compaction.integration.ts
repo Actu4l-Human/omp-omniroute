@@ -1,8 +1,6 @@
 import {expect,test} from 'bun:test';
 import type {CompactionPreparation,SessionEntry} from '@oh-my-pi/pi-agent-core/compaction';
 import {type Context,type Model} from '@oh-my-pi/pi-ai';
-import {VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import * as native from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
@@ -152,7 +150,7 @@ for(const mode of ['v1','v2'] as const){
 }
 
 for(const mode of ['v1','v2'] as const){
-  if(compareVersions(VERSION,'19.8.3')>=0)test(`native ${mode} compaction never sends context-excluded executions or cards`,async()=>{
+  test(`native ${mode} compaction never sends context-excluded executions or cards`,async()=>{
     const execution={exitCode:0,cancelled:false,truncated:false,timestamp:1};
     const branch:SessionEntry[]=[
       entries[0]!,
@@ -241,13 +239,15 @@ test('V2 tolerates ancillary completed items but persists only the one opaque bo
   const reasoning={type:'response.output_item.done',output_index:0,item:{type:'reasoning',id:'rs_extra',summary:[]}};
   const item={type:'response.output_item.done',output_index:1,item:compactItem};
   const assistant={type:'response.output_item.done',output_index:2,item:{type:'message',role:'assistant',content:[{type:'output_text',text:'not the new summary'}]}};
+  const tool={type:'response.output_item.done',output_index:3,item:{type:'function_call',id:'fc_private',
+    call_id:'call_private',name:'fixture_stored_tool',arguments:JSON.stringify({nested:{text:'private compaction tool argument'}}),status:'completed'}};
   const done={type:'response.completed',response:{id:'resp_compact',status:'completed',usage:{...usage,cost:.15}}};
   let attempt=0;
-  await loopback(()=>++attempt===1?sse(reasoning,item,assistant,done):sse(item,item,done),async(baseUrl,calls)=>{
+  await loopback(()=>++attempt===1?sse(reasoning,item,assistant,tool,done):sse(item,item,done),async(baseUrl,calls)=>{
     const result=await runRemoteCompaction(fixture(baseUrl,'v2'));
     expect(result.reportedUsd).toBe(.15);
     expect(result.usageMessage?.content).toEqual([]);
-    expect(JSON.stringify(result.compaction.preserveData)).not.toMatch(/rs_extra|not the new summary/);
+    expect(JSON.stringify(result.compaction)).not.toMatch(/rs_extra|not the new summary|fc_private|call_private|fixture_stored_tool|private compaction tool argument/);
     await expect(runRemoteCompaction(fixture(baseUrl,'v2'))).rejects.toThrow('nothing was applied');
     expect(calls).toHaveLength(2);
   });

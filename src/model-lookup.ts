@@ -1,4 +1,6 @@
-import {isModelId,type Catalog,type Config} from './catalog.ts';
+import type {Catalog,Config} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
+import {modelArgument} from './model-argument.ts';
 import {asRecord,classifyGatewayError,GatewayError,requestOperation} from './gateway.ts';
 import {containsCredential} from './redaction.ts';
 
@@ -57,7 +59,7 @@ export function absentReport(id:string,presence:ModelPresence,catalog:Catalog,ow
       return {
         ...local,gateway:'visible-other-case',canonicalId,
         message:`The gateway matches IDs case-insensitively and resolved this ID to "${canonicalId}". Use that exact ID.${stale}`,
-        guidance:catalog.metadata.has(canonicalId)||catalog.rejections.has(canonicalId)?`/omniroute model ${canonicalId}`:refreshGuidance,
+        guidance:ownsCatalog && (catalog.metadata.has(canonicalId)||catalog.rejections.has(canonicalId))?`/omniroute model ${modelArgument(canonicalId)}`:refreshGuidance,
       };
     }
     case 'not-visible':return {

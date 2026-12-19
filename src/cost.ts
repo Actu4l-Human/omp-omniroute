@@ -14,6 +14,7 @@ export function readReportedCost(payload: unknown): number|undefined {
   if (!payload || typeof payload!=='object' || Array.isArray(payload)) return undefined;
   return readUsageCost((payload as Record<string,unknown>).usage)?.usd;
 }
+/** For transports whose prior total can differ from the sum of their components. */
 export function applyReportedCost(cost:{input:number;output:number;cacheRead:number;cacheWrite:number;total:number},reported:number):void {
   if (!Number.isFinite(reported) || reported<0) return;
   const estimate=cost.input+cost.output+cost.cacheRead+cost.cacheWrite;

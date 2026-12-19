@@ -6,6 +6,7 @@ import {readOperationFile} from './operation-files.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {unsafeDisplayText} from './redaction.ts';
 import {displayModelId} from './role-diagnostics.ts';
+import {explainRequest,measurement,ompFallbackBadge,usd} from './request-tools.ts';
 import type {GatewayHints,RequestRecord} from './telemetry.ts';
 import {privateVideoText} from './video-input.ts';
 
@@ -65,7 +66,7 @@ export interface ReceiptScope {
 }
 type ScopedOperation=Operation & {readonly receiptLifetime?:AbortSignal};
 type RecordRow={cells:string[];details:string[];artifact?:ReceiptArtifact};
-type Bucket={authority:string;revision?:number;rows:RecordRow[]};
+type Bucket={authority:string;revision?:number;rows:RecordRow[];terminal?:Set<string>};
 type LocalResult={content:string;still?:Buffer;text?:string};
 
 function displayFilenameExtension(name:string):string|undefined {
@@ -231,7 +232,7 @@ export function createReceipts(pi:Pick<ExtensionAPI,'on'>) {
   pi.on('session_before_shutdown',reset);
   pi.on('session_shutdown',reset);
 
-  function recordScoped(scope:ReceiptScope,input:ReceiptInput):void {
+  function insert(scope:ReceiptScope,input:ReceiptInput,target?:string){
     const {lifetime,authority,revision,current,isPrivate}=scope;
     if(!authority || lifetime.aborted || !current())return;
     const row=projection(input,isPrivate);
@@ -240,23 +241,70 @@ export function createReceipts(pi:Pick<ExtensionAPI,'on'>) {
     if(!bucket || bucket.authority!==authority || bucket.revision!==revision){
       bucket={authority,revision,rows:[]};scopes.set(lifetime,bucket);
     }
+    if(target){
+      bucket.terminal??=new Set();
+      if(bucket.terminal.has(target))return;
+      bucket.terminal.add(target);
+      if(bucket.terminal.size>capacity)bucket.terminal.delete(bucket.terminal.values().next().value!);
+    }
     bucket.rows.unshift(row);
     if(bucket.rows.length>capacity)bucket.rows.pop();
+    return {row,bucket};
+  }
+  function recordScoped(scope:ReceiptScope,input:ReceiptInput):void {insert(scope,input);}
+  function operationScope(op:ScopedOperation):ReceiptScope|undefined {
+    const {receiptLifetime:lifetime,activityScope:authority}=op;
+    if(lifetime && authority)return {lifetime,authority,revision:op.ctx.modelRegistry?.authStorage?.credentials?.generation,
+      current:op.current,isPrivate:op.hasSecret};
   }
   function record(op:ScopedOperation,input:ReceiptInput):void {
-    const {receiptLifetime:lifetime,activityScope:authority}=op;
-    if(lifetime && authority)recordScoped({lifetime,authority,revision:op.ctx.modelRegistry?.authStorage?.credentials?.generation,
-      current:op.current,isPrivate:op.hasSecret},input);
+    const scope=operationScope(op);
+    if(scope)insert(scope,input);
   }
-  function recordChat(scope:ReceiptScope,row:RequestRecord,ompFallback=false):void {
-    if(row.outcome==='aborted')return;
-    recordScoped(scope,{operation:'chat',outcome:row.outcome==='error'?'failed':'completed',
-      reportedUsd:row.reportedCostSource==='cache-hit'?undefined:row.reportedUsd??(row.cost.source==='reported'?row.cost.usd:undefined),
-      incrementalHit:row.reportedCostSource==='cache-hit' && row.cacheHit && row.reportedUsd===0?true:undefined,
-      hints:{gatewayCostHeaderUsd:row.gatewayCostHeaderUsd,gatewayTokenHeaders:row.gatewayTokenHeaders},
-      route:{requestedModel:row.requestedModel,servedModel:row.servedModel??row.responseModel,gatewayFallbacks:row.fallbackAttempts,
-        accountFallbacks:row.accountFallbacks,sameAccountRetries:row.sameAccountRetries,ompFallback},
+  function terminal(op:Operation,target:string,input:ReceiptInput):void {
+    if(!/^[a-f0-9]{64}$/.test(target) || input.outcome!=='completed' && input.outcome!=='failed' && input.outcome!=='cancelled')return;
+    const scope=operationScope(op);
+    if(!scope || op.config.noLog || !op.config.inspectRequests)return;
+    const entry=insert(scope,{operation:input.operation,outcome:input.outcome,reportedUsd:input.reportedUsd},target);
+    entry?.row.details.push('Remote status observation only. This check did not add another charge.');
+  }
+  function recordChat(scope:ReceiptScope,row:RequestRecord):(()=>boolean)|undefined {
+    const {lifetime,current,isPrivate}=scope;
+    if(lifetime.aborted || !current())return;
+    const evidence=explainRequest(row,value=>receiptDisplayModel(value,isPrivate));
+    const outcome=row.outcome==='aborted'?'cancelled':row.outcome==='error'||(row.status??0)>=400?'failed':'completed';
+    const item=insert(scope,{operation:'chat',outcome,reportedUsd:evidence.final,incrementalHit:evidence.incrementalHit?true:undefined,
+      hints:{gatewayCostHeaderUsd:evidence.replay && row.gatewayCostHeaderUsd!==0?undefined:row.gatewayCostHeaderUsd,
+        gatewayTokenHeaders:row.gatewayTokenHeaders},
+      route:{gatewayFallbacks:row.fallbackAttempts,accountFallbacks:row.accountFallbacks,sameAccountRetries:row.sameAccountRetries},
     });
+    if(!item)return;
+    const {row:record,bucket}=item;
+    const route=evidence.route.map(([key,value])=>`${key}: ${value}`);
+    const tokens=evidence.tokens.map(({field,source,value})=>{
+      const count=value===undefined?'':measurement(value);
+      const status=source==='unmarked'?'observed (unmarked)':source;
+      return field==='input'||field==='output'?value===undefined?`${field} unknown`:`${count} ${field} ${status}`:
+        `${field==='cacheRead'?'cache read':'writes'} ${value===undefined?'unknown':`${count} ${status}`}`;
+    });
+    const {failed,final,other,subtotal,missing}=evidence;
+    const charge=[`${failed?'Final attempt':'Reply'} ${final===undefined?'USD unknown':usd(final)}`];
+    if(row.discardedAttempts){
+      charge.push(`Other observed attempts ${other===undefined?'USD unknown':usd(other)}`);
+      if(subtotal!==undefined)charge.push(`${missing?'Known subtotal':'Observed'} ${usd(subtotal)}`);
+      if(missing)charge.push(`${missing} ${missing===1?'amount':'amounts'} missing`);
+    }
+    record.details.unshift('Why do these differ?',`Requested model: ${evidence.requested??'unknown'}`,...route,
+      `${evidence.replay?'Replayed counters':'Tokens'}: ${tokens.join(' · ')}`,charge.join(' · '));
+    if(row.retries?.count)record.details.push(`Provider retry notices: ${measurement(row.retries.count)}`);
+    if(row.discardedAttempts)record.details.push(`Discarded attempts: ${measurement(row.discardedAttempts.count)}`);
+    if(row.providerCredits!==undefined && !evidence.replay)record.details.push(`Provider credits: ${measurement(row.providerCredits)} (not USD)`);
+    if(outcome!=='completed' || !row.hostFallback)return;
+    return ()=>{
+      if(lifetime.aborted || !current() || scopes.get(lifetime)!==bucket || !bucket.rows.includes(record))return false;
+      if(!record.details.includes(ompFallbackBadge))record.details.push(ompFallbackBadge);
+      return true;
+    };
   }
 
   const command:OperationCommand={name:'requests receipts',description:'Review local operation receipts and preview verified artifacts',
@@ -330,5 +378,5 @@ export function createReceipts(pi:Pick<ExtensionAPI,'on'>) {
     const artifact=receiptArtifact(name,data);
     if(artifact || receipt)record(op,{operation:'operation',...receipt,outcome:'completed',artifact});
   }
-  return {command,record,recordScoped,recordChat,published};
+  return {command,record,recordScoped,recordChat,terminal,published};
 }

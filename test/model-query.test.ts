@@ -8,13 +8,15 @@ import type {Operation,OperationReport} from '../src/operations.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://gateway.invalid/tenant/v1',OMNIROUTE_EXCLUDE:'local/hidden'});
 const catalog=mapCatalog({data:[{id:'local/mapped'},{id:'local/hidden'}]},config);
-function fixture(payload:unknown){
+function fixture(payload:unknown,availability:'unmarked'|'cached'|'incomplete'='unmarked'){
   const reports:OperationReport[]=[],requests:Parameters<Operation['request']>[]=[];
   const key='private-current-key';
   let active=true,roster=true;
   const op={catalog,config,signal:new AbortController().signal,current:()=>active,catalogCurrent:()=>roster,
     hasSecret:(value:string)=>value.includes(key),safe:(value:string)=>value.replaceAll(key,'[redacted]'),
-    async request(...args:Parameters<Operation['request']>){requests.push(args);if(payload instanceof Error)throw payload;return payload;},
+    async request(...args:Parameters<Operation['request']>){requests.push(args);if(payload instanceof Error)throw payload;
+      args[1]?.onCatalogAvailability?.(availability);
+      return payload;},
     async report(report:OperationReport){reports.push(report);},
   } as unknown as Operation;
   return {op,reports,requests,close(){active=false;},stale(){roster=false;}};
@@ -35,6 +37,68 @@ test('explicit model query makes one bounded POST and reports safe matches witho
   assert.deepEqual(h.reports[0].rows.map(row=>row.cells),[['local/mapped','mapped'],['local/hidden','skipped'],['local/absent','absent']]);
   assert.doesNotMatch(JSON.stringify(h.reports),/PRIVATE_UPSTREAM|private-current-key|credential-shaped|private\\\\path/);
   assert.deepEqual([...catalog.metadata.keys()],['local/mapped']);
+});
+
+test('shortlist drill-in opens the exact local target without another request or exposing server fields',async()=>{
+  const local=mapCatalog({data:[{id:'query',context_length:128000},{id:'omniroute/query',context_length:64000},
+    {id:'vendor/after.123/nested',context_length:32000},
+    ...['speech','transcription'].map(subtype=>({id:'vendor/voice',type:'audio',subtype}))]},config,{},true);
+  for(const {id,type,subtype,selector} of [
+    {id:'query',selector:'omniroute/query'},
+    {id:'omniroute/query',selector:'omniroute/omniroute/query'},
+    {id:'vendor/after.123/nested',selector:'omniroute/vendor/after.123/nested'},
+    {id:'vendor/voice',type:'audio',subtype:'speech',selector:'omniroute-speech/vendor/voice'},
+    {id:'vendor/voice',type:'audio',subtype:'transcription',selector:'omniroute/vendor/voice'},
+  ]){
+    const h=fixture({object:'list',last_id:'PRIVATE_CURSOR',data:[{id,type,subtype,owned_by:'a',name:'PRIVATE_NAME'},
+      {id:'another/missing',owned_by:'b'}]});
+    const options:string[][]=[];
+    Object.assign(h.op,{catalog:local,ctx:{},interactive:true,choose:async(_title:string,labels:string[],scope:string)=>{
+      assert.equal(scope,'private');options.push(labels);return labels[0];
+    }});
+    await runModelQuery(h.op,'');
+    assert.equal(h.requests.length,1);
+    assert.equal(options.length,1);
+    assert.match(options[0][0],new RegExp(id.replaceAll('.','\\.')));
+    assert.match(options[0][1],/another\/missing.*gateway.only/i);
+    const result=JSON.stringify(h.reports);
+    assert.ok(result.includes(selector));
+    assert.match(result,/Mapped input|Formats/i);
+    assert.doesNotMatch(result,/PRIVATE_CURSOR|PRIVATE_NAME/);
+  }
+});
+
+test('shortlists preserve owner order and both known audio directions but never drill into an untyped twin',async()=>{
+  const id='voice/shared';
+  const catalog=mapCatalog({data:['speech','transcription'].map(subtype=>({id,type:'audio',subtype}))},config,{},true);
+  const h=fixture({object:'list',data:[{id:'z/nested',owned_by:'A'},
+    {id,owned_by:'B',type:'audio',subtype:'speech'},{id,owned_by:'C',type:'audio',subtype:'transcription'}]});
+  Object.assign(h.op,{catalog});
+  await runModelQuery(h.op,'');
+  assert.deepEqual(h.reports[0].rows.map(row=>row.cells),[['z/nested','absent'],[id,'mapped'],[id,'mapped']]);
+  assert.match(JSON.stringify(h.reports[0].rows[1].details),/Speech twin/);
+  const ambiguous=fixture({object:'list',data:[{id}]});
+  Object.assign(ambiguous.op,{catalog,interactive:true,choose:()=>assert.fail('a bare ID does not identify either half of a speech twin')});
+  await runModelQuery(ambiguous.op,'');
+  assert.equal(ambiguous.requests.length,1);
+});
+
+test('marked shortlist never offers local drill-in, even with a current roster',async()=>{
+  for(const availability of ['cached','incomplete'] as const){
+    const h=fixture({object:'list',data:[{id:'local/mapped'}]},availability);
+    Object.assign(h.op,{interactive:true,choose:()=>assert.fail('degraded shortlist must not offer drill-in')});
+    await runModelQuery(h.op,'');
+    assert.match(JSON.stringify(h.reports),availability==='cached'?/fallback|cached/i:/incomplete|partial/i);
+    assert.match(h.reports[0].empty??'',/not proof of absence/i);
+  }
+});
+
+test('a local catalog retirement while reviewing the shortlist suppresses the selected detail',async()=>{
+  const h=fixture({object:'list',data:[{id:'local/mapped'}]});
+  Object.assign(h.op,{ctx:{},interactive:true,choose:async(_title:string,labels:string[])=>{h.stale();return labels[0];}});
+  await runModelQuery(h.op,'');
+  assert.equal(h.requests.length,1);
+  assert.deepEqual(h.reports,[]);
 });
 
 test('model query refuses invalid, unsafe and private filters without dispatching',async()=>{

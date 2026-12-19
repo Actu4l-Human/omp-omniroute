@@ -28,7 +28,11 @@ export function rememberHint(state:RecoveryState,kind:Reference,digest:string,st
   const tag=digest.slice(0,16),normalized=status.toLowerCase();
   const index=state.hints.findIndex(item=>item.kind===kind && item.tag===tag);
   if(index>=0){
-    if(state.hints[index].status===normalized)return false;
+    const previous=state.hints[index].status;
+    if(previous===normalized)return false;
+    // A delayed acknowledgement or older poll cannot undo a terminal resource observation.
+    if((kind==='batch' || kind==='video' || kind==='response') &&
+      ['saved','completed','failed','cancelled','canceled','expired','incomplete'].includes(previous) && normalized!=='saved')return false;
     state.hints.splice(index,1);
   }
   state.hints.unshift({kind,tag,status:normalized,at:Date.now()});
@@ -86,7 +90,7 @@ export const recoveryCommand:OperationCommand={name:'requests recovery',noArgume
   await op.report({title:'omniroute · session recovery',headers:['Kind','Local tag','Last known state','Observed (UTC)'],
     rows:state.hints.map(({kind,tag,status,at})=>({cells:[kind,tag,status,new Date(at).toISOString()],details:[actions[kind]]})),
     empty:'No operation references recorded in this branch.',notes:[
-      `Chat requests: ${state.requests} · ${state.reportedUsd===undefined?'Reported spend unknown':`$${Number(state.reportedUsd.toPrecision(8))} reported`} · Unpriced attempts: ${state.unpriced} · Fallbacks: ${state.fallbacks}`,
+      `Chat requests: ${state.requests} · ${state.reportedUsd===undefined?'Reported spend unknown':`$${Number(state.reportedUsd.toPrecision(8))} reported${state.unpriced?' (known subtotal)':''}`} · Unpriced attempts recorded: ${state.unpriced} · Gateway fallbacks: ${state.fallbacks}`,
       `Layout: ${state.layout??'launch default'} · routing: ${op.config.routingPolicy}${state.policy && state.policy!==op.config.routingPolicy?` · previously ${state.policy}; current launch permissions take precedence`:''}.`,
       'Historical observations only. No polling, resubmission, lease renewal, or model turn. A local tag is not a gateway ID.',
     ]});

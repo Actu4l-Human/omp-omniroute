@@ -1,13 +1,14 @@
 import type { ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
 import type { Effort, Model, ModelCost } from '@oh-my-pi/pi-ai';
 import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
-import {GatewayError} from './gateway.ts';
-import {catalogAvailability,getCatalogPages} from './catalog-pages.ts';
+import {catalogAvailability,GatewayError} from './gateway.ts';
+import {getCatalogPages} from './catalog-pages.ts';
+import {catalogKind,isModelId,type ModelKind} from './catalog-row.ts';
 import {parseCompressionSetting,type CompressionRequest} from './compression.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';
 import {eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
-import {isFixedChatRow,reviewedMessagesRoute,reviewedTokenizer,supportsModelMetadata} from './model-metadata.ts';
-import {stripDisplayControls,unsafeDisplayText} from './redaction.ts';
+import {isFixedChatRow,reviewedMessagesRoute,reviewedTokenizer} from './model-metadata.ts';
+import {stripDisplayControls} from './redaction.ts';
 
 export const PROVIDER = 'omniroute';
 export interface FeatureOptions extends NativeOptions {
@@ -71,7 +72,6 @@ export interface ModelMetadata {
 export type OmniRouteModel = ProviderModelConfig & Pick<Model,'tokenizer'|'promptCache'> &
   {cost:ModelCost;supportsTools?:boolean;imageCountBudget?:number;speechFormats?:SpeechFormat[];voice?:string;
     contextPromotionTarget?:string;compactionModel?:string};
-type ModelKind = 'chat' | 'embedding' | 'image' | 'tts' | 'stt' | 'rerank';
 const API_BY_KIND = {embedding: 'openai-embeddings', image: 'openai-images', tts: 'openai-speech', stt: 'openai-transcriptions', rerank: 'openrouter-rerank'} as const;
 export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' | 'unsupported-type' | 'tools-required' | 'unsupported-input';
 export const skipDescriptions:Record<CatalogSkipReason,string>={
@@ -168,9 +168,6 @@ export function usesChatAdapter(config:Pick<Config,'reportedCost'|'inspectReques
 export function compileGlob(glob: string): RegExp {
   const pattern = glob.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
   return new RegExp(`^${pattern}$`);
-}
-export function isModelId(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 512 && value.trim() !== '' && !unsafeDisplayText.test(value);
 }
 export function positiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
@@ -310,48 +307,6 @@ function claudeThinkingMode(id:string) {
   if(generation>=(family==='haiku'?505:406))return 'anthropic-adaptive';
   return family==='opus'&&generation>=405?'anthropic-budget-effort':'budget';
 }
-const endpointKinds:Record<string,ModelKind>={
-  chat:'chat','chat-completions':'chat',responses:'chat',messages:'chat','anthropic-messages':'chat',
-  embeddings:'embedding',rerank:'rerank',images:'image','images-generations':'image',
-  'audio-speech':'tts','audio-transcriptions':'stt',
-};
-const nonChatFormats=new Set(['audio','audio-translations','audio-generation','video','videos','music','ocr','decisions','systemone',
-  'image-edits','images-edits','search','web-fetch','moderation','ws:/responses']);
-
-// An explicit type wins. A conversation endpoint can coexist with media;
-// otherwise require one unambiguous specialty, never guess from a model name.
-function endpointKind(row:Record<string,unknown>):ModelKind|undefined {
-  const endpoints=row.supported_endpoints,format=row.api_format;
-  if(!Array.isArray(endpoints) || !endpoints.length){
-    if(typeof format==='string' && Object.hasOwn(endpointKinds,format))return endpointKinds[format];
-    return typeof format==='string' && nonChatFormats.has(format)?undefined:'chat';
-  }
-  let kind:ModelKind|undefined,ambiguous=false;
-  for(const endpoint of endpoints){
-    const next=typeof endpoint==='string' && Object.hasOwn(endpointKinds,endpoint)?endpointKinds[endpoint]:undefined;
-    if(next==='chat')return 'chat';
-    if(!next || kind && kind!==next)ambiguous=true;
-    kind=next;
-  }
-  return ambiguous?undefined:kind;
-}
-
-// Pagination uses the raw direction, even when a synced node emits a
-// contradictory companion that must later be filtered from the roster.
-export function catalogKind(row:Record<string,unknown>):ModelKind|undefined {
-  if(row.type==null)return endpointKind(row);
-  if(typeof row.type!=='string')return;
-  const type=row.type.toLowerCase();
-  if(type==='text' || type==='completion' || type==='chat')return 'chat';
-  if(type==='embedding' || type==='image' || type==='rerank')return type;
-  if(type!=='audio')return;
-  if(row.subtype==null){
-    const kind=endpointKind(row);
-    return kind==='tts' || kind==='stt'?kind:undefined;
-  }
-  const subtype=typeof row.subtype==='string'?row.subtype.toLowerCase():undefined;
-  return subtype==='speech'?'tts':subtype==='transcription'?'stt':undefined;
-}
 /** Route eligibility only. Enabling media still requires trusted, fresh operator evidence. */
 export function directMediaRoute(id:string,api:string|undefined,raw:Record<string,unknown>):boolean {
   if(api!=='openai-responses' || raw.api_format!=='responses' || !Array.isArray(raw.supported_endpoints) ||
@@ -361,13 +316,9 @@ export function directMediaRoute(id:string,api:string|undefined,raw:Record<strin
     !/^(?:auto|combo|no-think|codex|cx|cxa|codex-app-server)(?:\/|$)/.test(id);
 }
 
-interface NativeCapabilities {multimodalHost:boolean;trustedOverrides:boolean;fresh:boolean;hostVersion?:string}
-export function supportsMultimodalHost(version:string){
-  const match=/^(\d+)\.(\d+)\.\d+$/.exec(version);
-  return !!match && (Number(match[1])>19 || Number(match[1])===19 && Number(match[2])>=7);
-}
+interface CatalogEvidence {trustedOverrides:boolean;fresh:boolean}
 
-export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = false, capabilities?:NativeCapabilities): Catalog {
+export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = false, evidence?:CatalogEvidence): Catalog {
   const envelope = record(payload);
   if (!envelope || !Array.isArray(envelope.data)) throw new Error('OmniRoute models response must contain a data array');
   const include=config.include.map(compileGlob), exclude=config.exclude.map(compileGlob), variablePrice=config.variablePrice.map(compileGlob);
@@ -376,14 +327,14 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   let video:Catalog['video'],moderation:Catalog['moderation'];
   let speechTwins: Map<string, ModelMetadata> | undefined;
   const rejections = new Map<string, CatalogSkipReason[]>();
-  const metadataHost=capabilities?.fresh===true && envelope.lastGood!==true && supportsModelMetadata(capabilities.hostVersion);
-  const trustedMetadata=metadataHost && capabilities?.trustedOverrides===true;
+  const freshMetadata=evidence?.fresh===true && envelope.lastGood!==true;
+  const trustedMetadata=freshMetadata && evidence?.trustedOverrides===true;
   const rawIds=new Set<string>();
   let ambiguousIds:Set<string>|undefined;
-  if(metadataHost || Object.keys(overrides).length)for(const candidate of envelope.data){
+  if(freshMetadata || Object.keys(overrides).length)for(const candidate of envelope.data){
     const id=record(candidate)?.id;
     if(!isModelId(id))continue;
-    if(metadataHost && rawIds.has(id))(ambiguousIds??=new Set()).add(id);
+    if(freshMetadata && rawIds.has(id))(ambiguousIds??=new Set()).add(id);
     rawIds.add(id);
   }
   const diagnostics: Catalog['diagnostics'] = {
@@ -466,8 +417,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     if (input.length === 0 || (kind==='image' && !input.includes('text'))) { reject('unsupported-input', id); continue; }
     // Responses passthrough must be attested for this deployment, transport
     // and exact ID. An override cannot manufacture gateway capability evidence.
-    const directMedia=capabilities?.multimodalHost && capabilities.fresh && capabilities.trustedOverrides &&
-      nativeChat && config.multimodal && directMediaRoute(id,api,original);
+    const directMedia=trustedMetadata && nativeChat && config.multimodal && directMediaRoute(id,api,original);
     if(directMedia && applied?.verified_audio_input && Array.isArray(original.input_modalities) && original.input_modalities.includes('audio'))input.push('audio');
     const videoRead=directMedia && applied?.verified_video_read && record(original.capabilities)?.video_read===true &&
       tools===true && input.includes('image') && input.includes('audio');
@@ -508,7 +458,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]${creditMetered ? ' [credit-metered]' : ''}`;
     const formats=kind==='tts'?speechFormats(id,row,applied):undefined;
-    const fixedChat=metadataHost && kind==='chat' && !ambiguousIds?.has(id) && !variable && pricingStatus==='estimated' && isFixedChatRow(id,original);
+    const fixedChat=freshMetadata && kind==='chat' && !ambiguousIds?.has(id) && !variable && pricingStatus==='estimated' && isFixedChatRow(id,original);
     const tokenizer=fixedChat?(trustedMetadata?applied?.tokenizer:undefined)??reviewedTokenizer(id,original):undefined;
     const trustedNative=fixedChat && trustedMetadata && nativeChat;
     const promptCache=trustedNative && applied?.prompt_cache!==undefined && !config.bypassCache && api==='anthropic-messages' &&
@@ -549,7 +499,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     if (!existing || kind === 'stt') metadata.set(id, details);
   }
   const catalog={models,metadata,...(speechTwins?{speechTwins}:{}),...(video?{video}:{}),...(moderation?{moderation}:{}),skipped,rejections,diagnostics};
-  if(capabilities?.trustedOverrides && capabilities.fresh && diagnostics.overrides.matched)projectModelPolicy(catalog);
+  if(trustedMetadata && diagnostics.overrides.matched)projectModelPolicy(catalog);
   return catalog;
 }
 export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string,

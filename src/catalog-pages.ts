@@ -1,4 +1,5 @@
-import {catalogKind,isModelId,type Config} from './catalog.ts';
+import type {Config} from './catalog.ts';
+import {catalogKind,isModelId} from './catalog-row.ts';
 import {asRecord,GatewayError,getGatewayJson} from './gateway.ts';
 import {containsCredential,redactCredentials} from './redaction.ts';
 
@@ -30,13 +31,6 @@ function sanitizeMetadata(value:unknown,secrets:readonly (string|undefined)[]):u
 function audioSubtype(row:Record<string,unknown>){
   const kind=catalogKind(row);
   if(kind==='tts' || kind==='stt')return kind;
-}
-
-export function catalogAvailability(headers:Headers){
-  const status=headers.get('x-omniroute-catalog-status')?.toLowerCase();
-  const marker=headers.get('x-omniroute-catalog')?.toLowerCase();
-  if(status==='partial' || status==='unavailable' || marker==='build-timeout')return 'incomplete';
-  return marker==='last-good' || marker==='stale'?'cached':'unmarked';
 }
 
 interface PageOptions {

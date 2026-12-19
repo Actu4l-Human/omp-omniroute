@@ -1,25 +1,18 @@
-import {isAbsolute,normalize} from 'node:path';
 import type {Model} from '@oh-my-pi/pi-ai';
 import {PROVIDER,type ModelMetadata} from './catalog.ts';
 import {preservesWireId} from './model-diagnostics.ts';
-import type {Operation,OperationCommand,OperationReport} from './operations.ts';
-import {describeRoles,displayModelId,roleModelEligible,roleSettings,type RoleDiagnostics,type RoleSettings} from './role-diagnostics.ts';
+import type {CatalogView,OperationCommand,OperationReport} from './operations.ts';
+import {advertisedVision,describeRoles,displayModelId,roleModelEligible,roleSettings,type RoleDiagnostics,type RoleSettings} from './role-diagnostics.ts';
+import {previewRoles,previewUsage} from './role-preview.ts';
+import {visionEvidence,wireVision} from './vision-wire.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
-const defaultEffort='Use model default';
-const reviewEdit='Review edit…';
-const tabs=['Validate','Compare'] as const;
+const tabs=['Validate','Compare','Preview'] as const;
 const concreteEfforts=['minimal','low','medium','high','xhigh','max'] as const;
 type Assignment=RoleDiagnostics['assignments'][number];
 type Target={provider:string;id:string};
 type Effort=(typeof concreteEfforts)[number];
 interface Candidate {model:Model;details:ModelMetadata;efforts:Effort[];speeds?:string[]}
-interface Edit {
- scope:'active profile'|'current project'|'this session’s preset';
- settings:NonNullable<RoleSettings['settings']>;
- revision:number;
- apply:(selector:string)=>void;
-}
 
 const scopeLabels={matched:'matches local OMP scope',unmatched:'no match in local OMP scope',unverified:'local OMP scope not checked'} as const;
 function scopeLabel(item:Assignment['selectors'][number]|undefined):string|undefined {
@@ -29,17 +22,20 @@ function scopeLabel(item:Assignment['selectors'][number]|undefined):string|undef
 export function roleDetails(row:Assignment):string[]{
  return [...row.selectors.map(item=>scopeLabel(item)??(`${item.provider}/${item.id}${item.effort?` · effort ${item.effort}`:''}${item.speed?` · speed ${item.speed}`:''}`+
    `${item.issues.length?` · ${item.issues.join(', ')}`:''}${item.rejections?.length?` · ${item.rejections.join(', ')}`:''}`+
+   `${item.vision?` · ${item.vision}`:''}`+
    `${item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:''}`)),
    ...(row.presetSelectors??[]).map(item=>`Shadowed preset selector: `+(scopeLabel(item)??(`${item.provider}/${item.id}`+
     (item.issues.length?` · ${item.issues.join(', ')}`:'')+
     (item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:'')))),
+   ...(row.resolvedVision?[`Resolved Vision route: ${row.resolvedVision}`]:[]),
    ...(row.omittedSelectors?[`${row.omittedSelectors} more selectors omitted`]:[])];
 }
 
-function roleValidation(op:Operation,diagnostics:RoleDiagnostics):OperationReport {
+function roleValidation(op:CatalogView,diagnostics:RoleDiagnostics):OperationReport {
  const rows=diagnostics.assignments.map(row=>({cells:[row.role,row.source??'unknown',row.presetOverride??'—',
   row.resolved?`${row.resolved.provider}/${row.resolved.id}`:row.resolution==='other-provider'?'another provider':row.resolution??'—',
   [...row.selectors.map(item=>scopeLabel(item)??(`${item.id}${item.issues.length?`: ${item.issues.join(', ')}`:''}`+
+   (item.vision?` · ${item.vision}`:'')+
    (item.suggestedId?` · suggest ${item.provider}/${item.suggestedId}`:''))),
    ...(row.hasOtherSelectors?['other selectors not shown']:[])].join('; ')||'—'],
   details:roleDetails(row)}));
@@ -51,16 +47,17 @@ function roleValidation(op:Operation,diagnostics:RoleDiagnostics):OperationRepor
  if(diagnostics.current)notes.push(`Session model: ${diagnostics.current.provider}/${diagnostics.current.id}`+
   (diagnostics.current.issues.length?` · ${diagnostics.current.issues.join(', ')}`:''));
  if(diagnostics.omittedRoles || diagnostics.omittedRoleInputs)notes.push('Additional roles were omitted from this view.');
- if(!op.ctx.hasUI || op.ctx.mode!=='tui')notes.push('Open the OMP TUI to compare candidates or review an edit.');
+ if(!op.ctx.hasUI || op.ctx.mode!=='tui')notes.push(`Open the OMP TUI to compare candidates, or use ${previewUsage}.`);
  return {title:'omniroute role validation',headers:['Role','Source','Preset edit','OMP resolves to','Validation'],rows,notes,
   empty:'No effective OMP roles could be inspected in this session.'};
 }
 
-function alternatives(op:Operation,host:RoleSettings,role:string,targets?:readonly Target[]):Candidate[] {
+function alternatives(op:CatalogView,host:RoleSettings,role:string,targets?:readonly Target[]):Candidate[] {
  // Start with the host's available pool, never its full registry or catalog-only rows.
  const {settings,modules}=host,registry=op.ctx.modelRegistry;
- const models=typeof registry?.getAvailable==='function'?registry.getAvailable('all'):op.ctx.models?.list?.()??[];
- const accepts=settings && modules?.[2]?.getRoleInfo?.(role,settings).accepts;
+ const models=registry?.getAvailable?.('all')??op.ctx.models?.list?.()??[];
+ const accepts=settings && modules?.[2]?.getRoleInfo?.(role,settings)?.accepts;
+ const disabled=settings && modules?.[3]?.cfgDisabledProviders?.get(settings);
  const mapped=new Map<string,{details:ModelMetadata;efforts?:readonly string[]}>();
  for(const row of op.catalog.models){
   const speech=row.kind==='tts' && op.catalog.speechTwins?.has(row.id);
@@ -79,7 +76,8 @@ function alternatives(op:Operation,host:RoleSettings,role:string,targets?:readon
    !/^[^\s,?*\[\]{}]+$/.test(model.id))continue;
   const {details,efforts:gatewayEfforts}=entry;
   // A current model may be ineligible; include it in the comparison, never in the alternatives picker.
-  if(!targets && !roleModelEligible(role,model,accepts,details))continue;
+  if(!targets && (disabled?.includes(model.provider) || registry.isSelectorSuppressed?.(selector) ||
+   !roleModelEligible(role,model,accepts,details)))continue;
   const efforts=model.reasoning&&!details.fixedEffort?concreteEfforts.filter(effort=>gatewayEfforts?.includes(effort) &&
    model.thinking?.efforts?.some(level=>level===effort)):[];
   result.push({model,details,efforts,speeds:modules?.[5]?.supportedModelSpeeds?.(model)});
@@ -87,7 +85,7 @@ function alternatives(op:Operation,host:RoleSettings,role:string,targets?:readon
  return result;
 }
 
-async function pickCandidate(op:Operation,choices:readonly Candidate[]):Promise<Candidate|undefined> {
+async function pickCandidate(op:CatalogView,choices:readonly Candidate[]):Promise<Candidate|undefined> {
  const labels=choices.map(({model})=>`${model.provider}/${model.id}`);
  const answer=await op.choose(`Eligible omniroute alternatives · ${choices.length}`,labels);
  if(answer && op.current())return choices[labels.indexOf(answer)];
@@ -104,7 +102,7 @@ function comparison(row:Assignment,baseline:Target|undefined,before:Candidate|un
    (value===fallback && details.defaultsUsed.some(defaultValue=>defaultValue.startsWith(`${field}=`))?' (mapping default)':''):'—';
   return [`${model.provider}/${model.id}`,`${model.kind??'chat'}`,
    limit(model.contextWindow,'context_length',8192),limit(model.maxTokens,'max_output_tokens',2048),price,
-   `${model.supportsTools===false || details.tools===false?'no':details.tools===true?'yes':'unknown'} · vision ${model.input.includes('image')?'yes':'no'}`,
+   `${model.supportsTools===false || details.tools===false?'no':details.tools===true?'yes':'unknown'} · vision: ${visionEvidence(advertisedVision(details),wireVision(model))}`,
    details.fixedEffort?`fixed ${details.fixedEffort}`:efforts.join(', ')||'none verified',speeds?.join(', ')||'unknown'];
  }
  const selector=row.selectors[0];
@@ -114,95 +112,21 @@ function comparison(row:Assignment,baseline:Target|undefined,before:Candidate|un
  const attributes=['Selector','Kind','Context tokens','Max output tokens','USD per million tokens','Tools · vision','Selectable effort','OMP /model speeds'];
  return {title:`omniroute comparison · ${row.role}`,headers:['Attribute',baseline && !row.resolved?'Current session (no saved default)':'Current','Alternative'],
   rows:attributes.map((field,index)=>({cells:[field,current[index],proposed[index]]})),
-  notes:['Token costs are estimates, not charges. Speed modifiers are not supported in saved OMP role selectors.']};
+  notes:['Token costs are estimates, not charges. Speed modifiers are not supported in saved OMP role selectors.',
+   `To assign ${after.model.provider}/${after.model.id}, open /model → Roles and choose ${row.role}. Changing the native default may switch the active model.`,
+   'With a preset active, native role edits stay in this session until you explicitly use /modelpreset save. No settings were changed.']};
 }
 
-/** Settings setters queue native writes or record a session-local preset edit. Never resolve a path ourselves. */
-function editTarget(op:Operation,host:RoleSettings,role:string):Edit|undefined {
- const {ctx,profileDir}=op,{settings,modules,source}=host;
- if(source!=='effective' || !settings || !profileDir || !isAbsolute(profileDir) || !op.current() || !op.catalogCurrent() ||
-  !ctx.hasUI || ctx.mode!=='tui' || ctx.agent?.kind!=='main' || ctx.isIdle?.()!==true || ctx.isProjectTrusted?.()!==true ||
-  ctx.sessionModes?.getState?.().plan.status==='active' ||
-  !ctx.sessionManager?.getSessionId?.() || settings.getAgentDir?.()!==normalize(profileDir) || settings.getCwd?.()!==normalize(ctx.cwd) ||
-  typeof settings.getConfigFiles!=='function' || settings.getConfigFiles().length || typeof settings.overlayParent!=='function' ||
-  settings.overlayParent() || settings.isMirror!==false || !settings.getStorage?.() || !Number.isSafeInteger(settings.revision) ||
-  ctx.modelRegistry?.mirrorInputs?.().settings!==settings) return;
- const modelSettings=modules?.[3],roles=modelSettings?.cfgModelRoles;
- const provenance=settings.getModelRoleProvenance?.(role);
- if(!modelSettings?.cfgModelRoleStorage || !roles || !provenance || provenance==='overlay')return;
- const preset=settings.sessionModelPreset;
- if(preset && typeof settings.sessionPresetDecides!=='function')return;
- let scope:Edit['scope'];
- if(settings.sessionPresetDecides?.(roles,role)){
-  if(!preset || !/^[a-z][\w-]{0,79}$/i.test(preset.preset) || !displayModelId(preset.preset,[]) || op.hasSecret(preset.preset) ||
-   typeof settings.ownOverrideValue!=='function' || modules?.[6]?.getModelPreset?.(settings,preset.preset).kind!=='found')return;
-  scope='this session’s preset';
- }else{
-  // A global write must not silently be shadowed by project scope or a bound preset.
-  const storage=modelSettings.cfgModelRoleStorage.get(settings);
-  if(storage==='global' && provenance!=='project')scope='active profile';
-  else if(storage==='project')scope='current project';
-  else return;
- }
- const runtime=scope==='this session’s preset'?settings.ownOverrideValue?.(roles):undefined;
- if(provenance==='runtime' && (!preset || scope!=='this session’s preset' ||
-  runtime && typeof runtime==='object' && Object.hasOwn(runtime,role)) &&
-  !(scope==='current project' && settings.isProjectModelRoleRuntimeOverrideActive?.(role))) return;
- const apply=scope==='this session’s preset' && typeof settings.setModelRole==='function'?
-  (selector:string)=>settings.setModelRole(role,selector):scope==='current project' && typeof settings.setProjectModelRole==='function'?
-  (selector:string)=>settings.setProjectModelRole(role,selector):scope==='active profile' && typeof roles.setEntry==='function'?
-  (selector:string)=>roles.setEntry(settings,role,selector):undefined;
- if(apply)return {scope,settings,revision:settings.revision,apply};
-}
-
-function exactSelector(op:Operation,host:RoleSettings,role:string,candidate:Candidate,effort:Effort|undefined):string|undefined {
- const {model}=candidate;
- const selector=`${model.provider}/${model.id}${effort?`:${effort}`:''}`;
- const models=op.ctx.modelRegistry?.getAvailable?.('all');
- if(!models || !host.settings || op.hasSecret(selector) || effort && !candidate.efforts.includes(effort))return;
- const accepts=host.modules?.[2]?.getRoleInfo?.(role,host.settings).accepts;
- const resolved=host.modules?.[1]?.resolveModelRoleValue?.(selector,accepts?models.filter(accepts):models,{settings:host.settings});
- if(resolved?.model?.provider!==model.provider || resolved.model.id!==model.id || resolved.warning ||
-  resolved.model.baseUrl!==model.baseUrl || !preservesWireId(resolved.model) ||
-  (effort?!resolved.explicitThinkingLevel||resolved.thinkingLevel!==effort:resolved.explicitThinkingLevel))return;
- return selector;
-}
-
-async function review(op:Operation,host:RoleSettings,row:Assignment,candidate:Candidate):Promise<void> {
- const edit=editTarget(op,host,row.role);
- if(!edit){op.notify('Settings edits are unavailable in this scope, host or catalog snapshot.','warning');return;}
- const effort=candidate.efforts.length?await op.choose('Effort for the role selector',[defaultEffort,...candidate.efforts]):defaultEffort;
- if(effort===undefined || effort!==defaultEffort && !candidate.efforts.some(value=>value===effort) || !op.current())return;
- const selectedEffort=candidate.efforts.find(value=>value===effort);
- const selector=exactSelector(op,host,row.role,candidate,selectedEffort);
- if(!selector){op.notify('OMP does not resolve that exact model and effort for this role. Nothing changed.','warning');return;}
- const existing=edit.settings.getModelRole(row.role);
- if(existing===selector){op.notify('This role already uses that selector.');return;}
- const previous=row.selectors.map(item=>`${item.provider}/${item.id}${item.effort?`:${item.effort}`:''}${item.speed?`:${item.speed}`:''}`).join(', ');
- const current=`${previous||'no omniroute selector'}${row.hasOtherSelectors || row.omittedSelectors?' (some selectors not shown)':''}`;
- const scope=edit.scope==='this session’s preset'?`${edit.scope} (${op.safe(edit.settings.sessionModelPreset?.preset)})`:edit.scope;
- const prompt=`Replace the entire ${row.role} selector in ${scope}.\nBefore: ${op.safe(current,530)}\nAfter: ${op.safe(selector,530)}\n`+
-  (edit.scope==='this session’s preset'?'The saved preset is not changed. ':'')+'No inference or immediate model switch will be requested.';
- if(edit.settings.revision!==edit.revision || !op.current() || !op.catalogCurrent() || !await op.confirm('Apply omniroute role edit?',prompt))return;
- const liveHost=await roleSettings(op.ctx,op.profileDir);
- const liveEdit=editTarget(op,liveHost,row.role);
- const fresh=liveEdit && alternatives(op,liveHost,row.role).find(({model})=>model.provider===candidate.model.provider && model.id===candidate.model.id);
- if(!liveEdit || liveEdit.settings!==edit.settings || liveEdit.revision!==edit.revision || liveEdit.scope!==edit.scope || !fresh ||
-  exactSelector(op,liveHost,row.role,fresh,selectedEffort)!==selector || !op.current() || !op.catalogCurrent()){
-  op.notify('The preview is stale. No settings were changed.','warning');return;
- }
- liveEdit.apply(selector);
- op.notify(`Updated ${row.role} in ${scope} through OMP.${edit.scope==='this session’s preset'?' Use /modelpreset save to persist it as a saved preset.':''}`);
-}
-
-async function runRoles(op:Operation,args:string):Promise<void> {
- const action=args.trim().toLowerCase();
- if(action && action!=='validate' && action!=='compare'){
-  op.notify('Usage: /omniroute route roles [validate|compare]','warning');return;
+async function runRoles(op:CatalogView,args:string):Promise<void> {
+ const [action='',rest='']=args.trim().match(/^(\S*)(?:\s+([\s\S]*))?$/)?.slice(1)??[];
+ const typed=action.toLowerCase();
+ if(typed && !['validate','compare','preview'].includes(typed) || rest && typed!=='preview'){
+  op.notify(`Usage: /omniroute route roles [validate|compare] or ${previewUsage}`,'warning');return;
  }
  const interactive=op.ctx.hasUI && op.ctx.mode==='tui';
- const tab=action || (interactive?await op.choose('omniroute roles',tabs):'Validate')?.toLowerCase();
+ const tab=typed || (interactive?await op.choose('omniroute roles',tabs):'Validate')?.toLowerCase();
  if(!tab || !op.current())return;
+ if(tab==='preview'){await previewRoles(op,rest);return;}
  const host=await roleSettings(op.ctx,op.profileDir);
  const revision=host.settings?.revision;
  const diagnostics=await describeRoles({ctx:op.ctx},op.config,[],undefined,{host,catalog:op.catalog,
@@ -217,16 +141,18 @@ async function runRoles(op:Operation,args:string):Promise<void> {
  if(!candidates.length){op.notify('No other omniroute models are both catalog-listed and eligible for this OMP role.','warning');return;}
  const candidate=await pickCandidate(op,candidates);
  if(!candidate || !op.current())return;
- const before=baseline?alternatives(op,host,row.role,[baseline])[0]:undefined;
- await op.report(comparison(row,baseline,before,candidate));
+ const live=await roleSettings(op.ctx,op.profileDir);
  if(!op.current())return;
- if(!op.catalogCurrent() || revision!==host.settings?.revision || !editTarget(op,host,row.role)){
-  op.notify('Comparison only: writes are unavailable for this scope, host or catalog snapshot.');return;
+ if(!op.catalogCurrent() || live.settings!==host.settings || revision!==live.settings?.revision){
+  op.notify('The comparison is stale. Refresh the catalog and compare again.','warning');return;
  }
- if(await op.choose('Next step',[reviewEdit,'Done'])===reviewEdit && revision===host.settings?.revision)await review(op,host,row,candidate);
+ const fresh=alternatives(op,live,row.role).find(item=>item.model.provider===candidate.model.provider && item.model.id===candidate.model.id);
+ if(!fresh){op.notify('That alternative is no longer eligible. Compare again.','warning');return;}
+ const before=baseline?alternatives(op,live,row.role,[baseline])[0]:undefined;
+ await op.report(comparison(row,baseline,before,fresh));
 }
 
 export const roleCommands:OperationCommand[]=[{
- name:'route roles',description:'Validate OMP roles and presets, or compare exact omniroute alternatives',
- run:runRoles,complete:prefix=>['validate','compare'].filter(value=>value.startsWith(prefix)),
+ name:'route roles',scope:'catalog',description:'Validate OMP roles, preview a preset switch or clear, or compare exact alternatives',
+ run:runRoles,complete:prefix=>['validate','compare','preview','preview clear','preview preset'].filter(value=>value.startsWith(prefix)),
 }];

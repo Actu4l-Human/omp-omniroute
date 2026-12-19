@@ -402,7 +402,7 @@ test('discarded attempts accumulate across response resets and bucket unknown re
   o.response({status:200,headers:{}});
   assert.deepEqual(o.finish({stopReason:'stop'},10).discardedAttempts,{count:2,reasons:{'empty-completion':1,'provider-error':1},tokens:12,reportedUsd:0.001,unpriced:1});
   const p=createRequestObserver('m','unknown',0);p.discarded({},'something-new');
-  assert.deepEqual(p.finish({},10).discardedAttempts,{count:1,reasons:{other:1},tokens:0});
+  assert.deepEqual(p.finish({},10).discardedAttempts,{count:1,reasons:{other:1},tokens:0,unpriced:1});
   assert.equal(createRequestObserver('m','unknown',0).finish({},10).discardedAttempts,undefined);
 });
 test('a discarded attempt keeps its own reported cost',()=>{
@@ -1011,6 +1011,74 @@ test('gateway token headers are bounded per-attempt hints, never a replacement f
   const off=createRequestObserver('m','unknown',0,[],false);
   off.response({status:200,headers:{'x-omniroute-tokens-in':'123'}});
   assert.equal(off.finish({},20).gatewayTokenHeaders,undefined);
+});
+
+test('wire token sources follow cumulative counters without retaining methods or weakening cost evidence',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.payload({});
+  o.response({status:200,headers:{}});
+  o.sse(JSON.stringify({usage:{prompt_tokens:12,completion_tokens:10,prompt_tokens_details:{cached_tokens:0,cache_creation_tokens:0},
+    estimated:true,usage_evidence:{input:{source:'reported'},output:{source:'estimated',method:'PRIVATE METHOD'},
+      cacheRead:{source:'reported'},cacheCreation:{source:'unknown'}},cost:0.001}}));
+  assert.deepEqual(o.finish({},1).tokenSources,{input:'reported',output:'estimated',cacheRead:'reported',cacheWrite:'unknown'});
+  o.sse('{"usage":{"cost_in_usd_ticks":10000000}}');
+  o.sse('{"usage":{"completion_tokens":5,"usage_evidence":{"output":{"source":"reported"}}}}');
+  const latest=o.finish({},2);
+  assert.deepEqual(latest.tokenSources,{input:'reported',output:'reported',cacheRead:'reported',cacheWrite:'unknown'});
+  assert.deepEqual(latest.cost,{source:'reported',usd:0.001});
+  assert.doesNotMatch(JSON.stringify(latest),/PRIVATE METHOD|usage_evidence/);
+  o.sse('{"usage":{"prompt_tokens":12,"estimated":true,"usage_evidence":{"input":{"source":"PRIVATE"}}}}');
+  assert.equal(o.finish({},3).tokenSources?.input,'unknown');
+  o.sse('{"usage":{"prompt_tokens":14}}');
+  assert.deepEqual(o.finish({},4).tokenSources,{output:'reported',cacheRead:'reported',cacheWrite:'unknown'});
+  o.sse('{"usage":{"prompt_tokens":"private number","usage_evidence":{"input":{"source":"reported"}}}}');
+  const invalid=o.finish({},5);
+  assert.equal(invalid.tokenSources?.input,'unknown');
+  assert.doesNotMatch(JSON.stringify(invalid),/private number/);
+  o.discarded({usage:{totalTokens:19}},'provider-error');
+  o.payload({});
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"prompt_tokens":2,"completion_tokens":1,"estimated":true}}');
+  assert.deepEqual(o.finish({},10).tokenSources,{input:'estimated',output:'estimated'});
+});
+
+test('sparse native usage keeps prior sources and does not promote provisional charges',()=>{
+  const o=createRequestObserver('m','unknown',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"type":"message_start","message":{"usage":{"input_tokens":7,"usage_evidence":{"input":{"source":"reported"}}}}}');
+  o.sse('{"type":"message_delta","usage":{"output_tokens":1,"usage_evidence":{"output":{"source":"reported"},"input":{"source":"unknown"}}}}');
+  assert.deepEqual(o.finish({},1).tokenSources,{input:'reported',output:'reported'});
+  o.payload({});
+  o.response({status:200,headers:{}});
+  o.sse('{"type":"response.in_progress","response":{"usage":{"input_tokens":8,"usage_evidence":{"input":{"source":"reported"}},"cost":3}}}');
+  o.sse('{"type":"response.completed","response":{"usage":{"output_tokens":4,"usage_evidence":{"output":{"source":"estimated"}}}}}');
+  const final=o.finish({},2);
+  assert.deepEqual(final.tokenSources,{input:'reported',output:'estimated'});
+  assert.deepEqual(final.cost,{source:'unknown'});
+});
+
+test('route provenance and replay markers are bounded to the final response',()=>{
+  const o=createRequestObserver('combo','unknown',0,['private-fixture-key']);
+  o.response({status:200,headers:{'x-omniroute-provider':'gateway','x-omniroute-model':'served','x-omniroute-idempotent':'true'}});
+  o.sse('{"provider":"body","model":"combo","usage":{"cost":0.2}}');
+  const replay=o.finish({},1);
+  assert.equal(replay.providerSource,'header');
+  assert.equal(replay.upstreamProvider,'gateway');
+  assert.equal(replay.servedModel,'served');
+  assert.equal(replay.responseModel,'combo');
+  assert.equal(replay.idempotentReplay,true);
+  assert.notEqual(replay.cacheHit,true);
+  assert.deepEqual(replay.cost,{source:'reported',usd:0.2});
+  o.payload({});
+  o.response({status:200,headers:{'x-omniroute-provider':'private-fixture-key','x-omniroute-idempotent':'true, true'}});
+  o.sse('{"type":"message_start","message":{"provider":"body","model":"body-model"}}');
+  const body=o.finish({},2);
+  assert.equal(body.servedModel,undefined);
+  assert.equal(body.providerSource,'response');
+  assert.equal(body.upstreamProvider,'body');
+  assert.equal(body.responseModel,'body-model');
+  assert.equal(body.idempotentReplay,undefined);
+  assert.doesNotMatch(JSON.stringify(body),/private-fixture-key/);
 });
 
 test('zero streaming placeholders are omitted without hiding measured latency or semantic hit savings',()=>{

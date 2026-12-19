@@ -11,11 +11,10 @@ import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
-import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {resetSettingsForTest,Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {resolveJudge} from '@oh-my-pi/pi-coding-agent/judgment';
-import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
-import {installOmniRoute} from '../src/extension.ts';
+import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {installOmniRoute} from '../src/install.ts';
 
 const prefix='/proxy/v1/tenant/v1';
 const systemone='omniroute-systemone',decisions='omniroute-decisions';
@@ -265,11 +264,11 @@ test('native System One preserves array items explicitly wrapped in a state reco
 for(const [label,rejection,shouldCoolDown] of [
   ['standard unknown model',`Unknown model: ${staleDecision}.`,true],
   ['different model ID',`Unknown model: ${staleDecision}-other.`,false],
-  // 19.7.0 requires "unknown model" to be adjacent; OmniRoute inserts "Decisions".
+  // OMP requires "unknown model" to be adjacent; OmniRoute inserts "Decisions".
   ['gateway Decisions wording',`Unknown Decisions model: ${staleDecision}. POST /v1/decisions serves "${luna}"; `+
     'System One models (typesafe/…, jev-*, openrouter/…) use POST /v1/systemone.',false],
 ] as const){
-  test(`judge falls back after 400 and ${shouldCoolDown?'cools down starting with 19.7.0':'does not cool down'} for ${label}`,async()=>{
+  test(`judge falls back after 400 and ${shouldCoolDown?'cools down':'does not cool down'} for ${label}`,async()=>{
     // Use the live host judge chain rather than createNativeJudge alone: cooldown spans calls.
     const settings=Settings.isolated({modelRoles:{judge:`${decisions}/${staleDecision}`},
       'retry.fallbackChains':{judge:[`${systemone}/${jev}`]}});
@@ -283,7 +282,7 @@ for(const [label,rejection,shouldCoolDown] of [
       expect(result).toMatchObject({model:jev,answers:{ready:{type:'noul',noul:0.875}}});
     }
     const lead=`${prefix}/decisions`,fallback=`${prefix}/systemone`;
-    expect(posts).toEqual((shouldCoolDown&&compareVersions(VERSION,'19.7.0')>=0
+    expect(posts).toEqual((shouldCoolDown
       ?[lead,fallback,fallback]:[lead,fallback,lead,fallback]).map(path=>({path,
         body:expect.objectContaining({model:path===lead?staleDecision:jev})})));
   },10000);
@@ -685,6 +684,57 @@ for(const change of ['disabled','removed'])test(`a shared judge read continues o
     cfgDisabledProviders.set(runtimeSettings,[]);
   }
 },10000);
+
+test('[D15] initialized settings deny unbound chat and judge discovery without suppressing independently enabled attached settings',async()=>{
+  const global=await Settings.init({cwd:root,agentDir:root,inMemory:true});
+  try{
+    for(const disabled of [['omniroute',systemone],[decisions],[]]){
+      cfgDisabledProviders.set(global,disabled);
+      discoveryKeys.clear();chatDiscoveryKeys.clear();
+      await registry.refreshRuntimeProviders('online');
+      expect([...chatDiscoveryKeys]).toEqual(disabled.includes('omniroute')?[]:['Bearer fixture-chat']);
+      expect([...discoveryKeys].sort()).toEqual([
+        ...(!disabled.includes(decisions)?['Bearer fixture-decisions']:[]),
+        ...(!disabled.includes(systemone)?['Bearer fixture-systemone']:[]),
+      ]);
+    }
+    cfgDisabledProviders.set(global,['omniroute',systemone,decisions]);
+    await host.start();
+    discoveryKeys.clear();chatDiscoveryKeys.clear();
+    await registry.refreshRuntimeProviders('online');
+    expect([...chatDiscoveryKeys]).toEqual(['Bearer fixture-chat']);
+    expect([...discoveryKeys].sort()).toEqual(['Bearer fixture-decisions','Bearer fixture-systemone']);
+  }finally{resetSettingsForTest();}
+});
+
+for(const [provider,pathname,id] of [['omniroute',`${prefix}/models`,luna],[systemone,`${prefix}/systemone/models`,jev]] as const){
+  test(`[D15] sessionless ${provider} stops at the first page when the initialized scope disables it`,async()=>{
+    const global=await Settings.init({cwd:root,agentDir:root,inMemory:true});
+    const requests:string[]=[];
+    catalogPage=url=>{
+      requests.push(url.pathname);
+      cfgDisabledProviders.set(global,[provider]);
+      return Response.json({data:[provider==='omniroute'?{id}:first],has_more:true,last_id:id});
+    };
+    try {
+      await assert.rejects(providers.get(provider)!.fetchDynamicModels!(keys.get(provider)),/disabled|no longer active/);
+      expect(requests).toEqual([pathname]);
+    }finally{catalogPage=undefined;resetSettingsForTest();}
+  });
+}
+
+test('[D15] an unreadable attached settings scope refuses authenticated primary and judge discovery',async()=>{
+  await host.start();
+  const read=registry.mirrorInputs;
+  registry.mirrorInputs=()=>{throw new Error('Unreadable settings fixture');};
+  const before=httpRequests;
+  try {
+    for(const provider of ['omniroute',systemone,decisions]){
+      await assert.rejects(providers.get(provider)!.fetchDynamicModels!(keys.get(provider)),/provider settings could not be read/i);
+    }
+    expect(httpRequests).toBe(before);
+  }finally{registry.mirrorInputs=read;}
+});
 
 test('[PR19] disabling the live runtime chat provider stops primary catalog GETs until re-enabled',async()=>{
   await host.start();

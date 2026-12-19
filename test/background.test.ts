@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {canWatch,monitorCommand,registerMonitors,stopFalMonitor,watchFal,watchRemote} from '../src/background.ts';
+import {canWatch,holdRemoteCancellation,monitorCommand,registerMonitors,remoteMonitorTarget,reconcileRemoteCancellation,watchFal,watchRemote,type MonitorStatus} from '../src/background.ts';
 import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import type {AsyncJobSnapshot,AsyncJobSnapshotItem,ExtensionAPI,ExtensionAsyncJobRunContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
@@ -25,6 +25,45 @@ function fixture(get:()=>unknown,cards=false){
     reportProgress:async(text:string)=>{progress.push(text);}});},cancel:()=>controller.abort()};
 }
 const drain=()=>new Promise<void>(resolve=>setImmediate(resolve));
+
+// The gateway, not the local interval, sets the earliest next status read after a rate limit.
+test('watch honors bounded Retry-After and its own deadline without retrying confirmed policy refusals',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const [hint,wait] of [[20,20_000],[undefined,1_000],[86_401,1_000],[1.5,1_000]] as const){
+    let first=true;
+    const f=fixture(()=>{
+      if(first){first=false;throw new GatewayError('private', 'http',429,undefined,undefined,hint);}
+      return {id,status:'COMPLETED'};
+    });
+    const done=f.watch();await drain();
+    t.mock.timers.tick(wait-1);await drain();assert.equal(f.calls.length,1);
+    t.mock.timers.tick(1);assert.match(await done,/COMPLETED/);
+    assert.equal(f.calls.length,2);
+  }
+  for(const stop of ['deadline','operator','policy'] as const){
+    const f=fixture(()=>{throw new GatewayError('private','http',429,stop==='policy'?'budget_exceeded':undefined,undefined,3600);});
+    const done=assert.rejects(f.watch(),stop==='policy'?/policy.*refused/i:stop==='operator'?/stopped locally/i:/deadline/i);
+    await drain();
+    if(stop==='operator')f.cancel();
+    else if(stop==='deadline')t.mock.timers.tick(30*60_000);
+    else t.mock.timers.tick(1000);
+    await done;
+    assert.equal(f.calls.length,1);
+  }
+});
+
+test('a Retry-After above the backoff cap is honored and three consecutive failures stop the watch',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let phase:'waiting'|'failure'='waiting';
+  const f=fixture(()=>{if(phase==='waiting')return pending;
+    throw new GatewayError('private','http',429,undefined,undefined,60);});
+  const done=assert.rejects(f.watch(),/three consecutive attempts/);await drain();
+  for(const ms of [1000,2000,4000,8000,16000]){t.mock.timers.tick(ms);await drain();}
+  phase='failure';t.mock.timers.tick(30_000);await drain();assert.equal(f.calls.length,7);
+  t.mock.timers.tick(59_999);await drain();assert.equal(f.calls.length,7);
+  t.mock.timers.tick(1);await drain();assert.equal(f.calls.length,8);
+  t.mock.timers.tick(60_000);await done;assert.equal(f.calls.length,9);
+});
 
 test('declining a status monitor also prevents OMP auto-delivery from triggering an unapproved new model turn',async()=>{
   let review='',scheduled=false;
@@ -153,6 +192,62 @@ function terminalFixture({mode='silent',approved=true,hasManagedTimers=true,runN
 
 const uiOutput=(fixture:{notices:string[];reports:OperationReport[];statuses:(string|undefined)[]})=>
   JSON.stringify([fixture.notices,fixture.reports,fixture.statuses]);
+
+test('only valid main interactive reload aliases stop active watches and announce the local stop',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const command of ['/reload tree keep','/refresh keep TREE']){
+    const f=terminalFixture();await f.watch();await drain();
+    for(const [source,text] of [['interactive','/reload invalid'],['interactive','/refresh tree no'],['rpc','/refresh'],['interactive',' /refresh']])
+      f.emit('input',{source,text});
+    assert.match(f.statuses.at(-1)??'',/silent monitor/);
+    assert.equal(f.notices.length,1);
+    assert.equal(f.emit('input',{source:'interactive',text:command}),undefined);
+    assert.equal(f.statuses.at(-1),undefined);
+    assert.match(f.notices.at(-1)??'',/stopped locally.*no remote cancellation/i);
+    t.mock.timers.tick(1000);await drain();
+    assert.equal(f.calls.length,1);
+    f.cancel();
+  }
+});
+
+test('acknowledged cancellation stays pending during a late read and settles locally without agent delivery',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const mode of ['silent','native'] as const){
+    const f=terminalFixture({mode,runNative:true,cards:true}),late=Promise.withResolvers<unknown>();
+    const op=f.operation(),monitors=op.monitors!,target=op.hash('test:monitor');
+    f.respond(()=>late.promise);
+    await watchRemote(op,'Test job',async fresh=>await fresh.request('response') as MonitorStatus,undefined,target);await drain();
+    const scope=monitors.capture(op.ctx,op.signal,op.hash('status-monitors'))!;
+    monitors.markCancelling(scope,target);
+    f.respond(()=>({status:'cancelled',phase:'cancelled'}));
+    late.resolve({status:'queued',phase:'waiting'});await drain();
+    await f.manage('list');
+    assert.match(f.reports.at(-1)?.rows[0]?.cells.at(-1)??'',/cancelling/i);
+    t.mock.timers.tick(1000);await drain();
+    assert.equal(f.notices.filter(notice=>/test job: cancelled/i.test(notice)).length,1);
+    assert.doesNotMatch(f.settled.join(' '),/test job: cancelled/i);
+    assert.doesNotMatch(f.jobProgress.join(' '),/queued|cancelled/i);
+    assert.deepEqual(f.nativeStops,mode==='native'?[nativeId]:[]);
+    assert.deepEqual(f.resultCards,[]);
+    await f.manage('list');assert.deepEqual(f.reports.at(-1)?.rows,[]);
+    f.cancel();
+  }
+});
+
+test('a refused cancellation releases an independently observed terminal status',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=terminalFixture({mode:'native',runNative:true}),late=Promise.withResolvers<unknown>();
+  const op=f.operation(),target=op.hash('test:monitor');
+  f.respond(()=>late.promise);
+  await watchRemote(op,'Test job',async fresh=>await fresh.request('response') as MonitorStatus,undefined,target);await drain();
+  const release=holdRemoteCancellation(op,target);
+  late.resolve({status:'cancelled',phase:'cancelled'});await drain();
+  assert.deepEqual(f.settled,[]);
+  release();await drain();
+  assert.deepEqual(f.settled,['Test job: cancelled']);
+  assert.deepEqual(f.nativeStops,[]);
+  f.cancel();
+});
 
 test('silent Fal watch reads status only, shows local progress, and never submits a model result',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
@@ -345,6 +440,10 @@ test('monitor stop only accepts a local monitor ID and cancels a pending read wi
   assert.deepEqual(f.resultCards,[]);
 });
 
+function confirmFalCancellation(op:Operation,id:string){
+  return reconcileRemoteCancellation(op,remoteMonitorTarget(op,'video',id),'cancelled');
+}
+
 test('confirmed Fal cancellation stops only the exact watch even when the display tags collide',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const f=terminalFixture(),late=Promise.withResolvers<unknown>();
@@ -354,8 +453,8 @@ test('confirmed Fal cancellation stops only the exact watch even when the displa
   await f.watch(otherId);await drain();
   await f.watch();await drain();
   assert.deepEqual(f.calls.map(([path])=>path),[target,other]);
-  assert.equal(stopFalMonitor(f.operation(),id),true);
-  assert.equal(stopFalMonitor(f.operation(),id),false);
+  assert.equal(confirmFalCancellation(f.operation(),id),true);
+  assert.equal(confirmFalCancellation(f.operation(),id),false);
   assert.deepEqual(f.requestSignals.map(signal=>signal.aborted),[true,false]);
   late.resolve({id,status:'COMPLETED'});
   await drain();t.mock.timers.tick(1000);await drain();
@@ -378,7 +477,7 @@ test('a targeted Fal watch and an untargeted watch may share a display label',as
   const read=async()=>({phase:'waiting' as const,status:'unrelated'});
   await watchRemote(f.operation(),label,read);await drain();
   await watchRemote(f.operation(),label,read);await drain();
-  assert.equal(stopFalMonitor(f.operation(),id),true);
+  assert.equal(confirmFalCancellation(f.operation(),id),true);
   await f.manage('list');
   const rows=f.reports.at(-1)?.rows;
   assert.deepEqual(rows?.map(row=>row.cells.at(-1)),['unrelated']);
@@ -390,9 +489,9 @@ test('a different session or credential cannot stop an owned Fal watch',async t=
   const f=terminalFixture(),owner=f.operation();
   await f.watch();await drain();
   const otherSession={...owner,ctx:{...owner.ctx,sessionManager:{...owner.ctx.sessionManager,getSessionId:()=> 'session-2'}}};
-  assert.equal(stopFalMonitor(otherSession,id),false);
+  assert.equal(confirmFalCancellation(otherSession,id),false);
   f.replaceKey();
-  assert.equal(stopFalMonitor(f.operation(),id),false);
+  assert.equal(confirmFalCancellation(f.operation(),id),false);
   assert.equal(f.requestSignals[0].aborted,false);
   f.cancel();await drain();
 });
@@ -403,7 +502,7 @@ test('a closing terminal cannot interrupt local Fal monitor removal',async t=>{
   f.respond(()=>late.promise);
   await f.watch();await drain();
   op.ctx.ui.setStatus=()=>{throw new Error('private terminal error');};
-  assert.equal(stopFalMonitor(op,id),true);
+  assert.equal(confirmFalCancellation(op,id),true);
   assert.equal(f.requestSignals[0].aborted,true);
   late.resolve({id,status:'COMPLETED'});await drain();
   await f.manage('list');
@@ -601,7 +700,7 @@ test('confirmed Fal cancellation stops only its native job, even if host cancell
     if(throws)f.failNativeStop();
     await f.watch();await drain();
     await f.watch(otherId);await drain();
-    assert.equal(stopFalMonitor(f.operation(),id),true);
+    assert.equal(confirmFalCancellation(f.operation(),id),true);
     assert.deepEqual(f.nativeStops,[nativeId]);
     assert.deepEqual(f.requestSignals.map(signal=>signal.aborted),[true,false]);
     late.resolve({id,status:'COMPLETED'});await drain();

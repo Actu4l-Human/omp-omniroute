@@ -1,11 +1,15 @@
 import {expect,test} from 'bun:test';
 import {setImmediate as nextTurn} from 'node:timers/promises';
-import {streamSimple,type AssistantMessage,type Context,type Model,type StreamOptions} from '@oh-my-pi/pi-ai';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {AuthStorage,streamSimple,type AssistantMessage,type Context,type Model,type StreamOptions} from '@oh-my-pi/pi-ai';
 import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
-import {VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
+import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
+import {createAgentSession,type AgentSession} from '@oh-my-pi/pi-coding-agent';
+import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {CostCapError,CostGate,guardStreamFn} from '@oh-my-pi/pi-coding-agent/session/cost-gate';
 import {journalCompletion} from '@oh-my-pi/pi-coding-agent/session/model-usage-journal';
@@ -14,6 +18,7 @@ import {createSettingsAwareStreamFn} from '@oh-my-pi/pi-coding-agent/session/set
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {summarizeRequests} from '../src/history.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
+import {generateOmniRouteImage} from '../src/images.ts';
 import type {RequestRecord} from '../src/telemetry.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-key'});
@@ -123,7 +128,7 @@ function completedResponses(usage:Record<string,unknown>,target=pricedResponses)
     frame({type:'response.completed',response:{...response,status:'completed',output:[message],usage}}));
 }
 
-if(compareVersions(VERSION,'19.8.3')>=0)test('native cache replay preserves Responses and adaptive Claude probe budgets through OmniRoute',async()=>{
+test('native cache replay preserves Responses and adaptive Claude probe budgets through OmniRoute',async()=>{
   const adapter=createOmniRouteStream({getSettings:()=>({...config,stickySessions:true,inspectRequests:true})},builtins);
   const previous=getProviderHooks('omniroute');
   setProviderHooks('omniroute',{stream:adapter.native!});
@@ -169,7 +174,6 @@ for(const inspectRequests of [true,false]){
     const providerSessionState:NonNullable<StreamOptions['providerSessionState']>=new Map();
     const records:RequestRecord[]=[];
     const latches:{name:string;modelId:string}[]=[];
-    const emitsLatches=compareVersions(VERSION,'19.7.0')>=0;
     const sent:{strict?:boolean;effort?:string}[]=[];
     const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests}),
       onRequest:record=>{records.push(record);}},builtins);
@@ -189,16 +193,15 @@ for(const inspectRequests of [true,false]){
     try{
       const failed=await adapter.native!(strictModel,ctx,options).result();
       expect(failed.errorStatus).toBe(400);
-      if(emitsLatches)expect(latches).toMatchObject([{name:'strict-tools',modelId:pricedChat.id}]);
-      else expect(latches).toEqual([]);
+      expect(latches).toMatchObject([{name:'strict-tools',modelId:pricedChat.id}]);
       const success=await adapter.native!(strictModel,ctx,options).result();
       expect(success.stopReason).toBe('stop');
       expect(sent).toEqual([{strict:true,effort:'low'},{strict:undefined,effort:'none'},{strict:undefined,effort:'none'}]);
-      expect(latches).toHaveLength(emitsLatches?1:0);
+      expect(latches).toHaveLength(1);
       if(inspectRequests){
         expect(records).toHaveLength(2);
         expect(records[0]).toMatchObject({requestedReasoning:{effort:'none'},failedAttempts:2});
-        expect(records[0].providerLatches).toEqual(emitsLatches?{'strict-tools':1}:undefined);
+        expect(records[0].providerLatches).toEqual({'strict-tools':1});
         expect(records[1]?.providerLatches).toBeUndefined();
         expect(records[1]?.failedAttempts).toBeUndefined();
         expect(JSON.stringify(records)).not.toContain('PRIVATE');
@@ -249,7 +252,7 @@ test('[R14] an empty Chat discard journals exclusive cache writes once and leave
   expect(discarded).toHaveLength(1);
   expect(discarded[0]).toMatchObject({reason:'empty-completion',tokens:2100,requests:1});
   expect(discarded[0]!.usd).toBeCloseTo(0.0061,12);
-  expect(record.discardedAttempts).toEqual({count:1,reasons:{'empty-completion':1},tokens:2100});
+  expect(record.discardedAttempts).toEqual({count:1,reasons:{'empty-completion':1},tokens:2100,unpriced:1});
   expect(record.tokens).toEqual({input:8,output:1,cacheRead:0,cacheWrite:0,total:9});
   expect(record.estimatedUsd).toBeCloseTo(0.00001,12);
   expect(result.usage.cost.total).toBeCloseTo(0.00001,12);
@@ -264,7 +267,7 @@ test('[R14] an internally retried Responses failure journals inclusive writes at
   expect(discarded).toHaveLength(1);
   expect(discarded[0]).toMatchObject({reason:'provider-error',tokens:2150,requests:1});
   expect(discarded[0]!.usd).toBeCloseTo(0.00613,12);
-  expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:2150});
+  expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:2150,unpriced:1});
 },5000);
 
 test('OMP replays an interrupted Chat stream before visible output and journals its bill once',async()=>{
@@ -357,7 +360,7 @@ for(const target of [pricedChat,pricedResponses]){
       expect(discarded[0]).toMatchObject({reason,requests:1,tokens:2140,cttl:{ephemeral5m:400,ephemeral1h:1600}});
       expect(discarded[0]!.usd).toBeCloseTo(settled?0.004:0.00451,12);
       expect(ledger.getUsageStatistics().cost).toBeCloseTo(settled?0.004:0.00451,12);
-      expect(record.discardedAttempts).toEqual({count:1,reasons:{[reason]:1},tokens:2140,...(settled?{reportedUsd:0.004}:{})});
+      expect(record.discardedAttempts).toEqual({count:1,reasons:{[reason]:1},tokens:2140,...(settled?{reportedUsd:0.004}:{unpriced:1})});
       expect(result.stopReason).toBe('stop');
       expect(result.usage.totalTokens).toBe(settled?2150:9);
       expect(result.usage.cost.total).toBeCloseTo(settled?0.001:0.00001,12);
@@ -419,6 +422,192 @@ for(const explicitZero of [false,true]){
     expect(record.cost).toEqual(explicitZero?{source:'estimated',usd:0}:{source:'unknown'});
   },5000);
 }
+
+for(const inspectRequests of [false,true])for(const reportedCost of [false,true]){
+  test(`Responses internal retry matches stock delivery and journals only the opted-in bridge (inspect=${inspectRequests}, cost=${reportedCost})`,async()=>{
+    async function run(extension:boolean,journal:boolean){
+      const ledger=journal?SessionManager.inMemory():undefined;
+      const records:RequestRecord[]=[];
+      const usage={input_tokens:8,output_tokens:1,total_tokens:9,cost:0.004,usage_evidence:{input:{source:'estimated'}}};
+      const replies=[failedResponses(pricedResponses,{code:'stream_incomplete',message:'Upstream websocket closed before response.completed'},usage),
+        completedResponses({input_tokens:3,output_tokens:2,total_tokens:5,cost:0.001})];
+      const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost,inspectRequests}),onRequest:record=>records.push(record)},builtins);
+      let permits=0;
+      const common:StreamOptions={apiKey:'fixture-key',signal:AbortSignal.timeout(3500),providerRetryWait:async()=>{},
+        beforeDispatch:()=>{permits++;},maxInFlightRequests:{omniroute:1},
+        fetch:async()=>{const response=replies.shift();if(!response)throw new Error('Unexpected send');return response;},
+        ...(ledger?{onDiscardedAttempt:(message,reason)=>journalCompletion(ledger,{purpose:`stream-retry:${reason}`,usageOnly:true})?.(message)}:{})};
+      try{
+        const previous=getProviderHooks('omniroute');
+        setProviderHooks('omniroute',extension?{stream:adapter.native!}:{});
+        let result:AssistantMessage;
+        try{
+          result=await streamSimple(pricedResponses,context,{...common,preferWebsockets:false,statefulResponses:false}).result();
+        }finally{setProviderHooks('omniroute',previous);}
+        expect(replies).toEqual([]);
+        expect(permits).toBe(1);
+        const entries=ledger?.getEntries().filter(entry=>entry.type==='model_usage')??[];
+        return {result,records,entries,discardedUsd:ledger?.getUsageStatistics().cost??0};
+      }finally{await ledger?.close();}
+    }
+    const stock=await run(false,true);
+    expect(stock.entries).toHaveLength(0);
+    for(const journal of [false,true]){
+      const {result,records,entries,discardedUsd}=await run(true,journal);
+      expect(result.content).toEqual(stock.result.content);
+      expect(result.stopReason).toBe('stop');
+      expect(result.usage.totalTokens).toBe(stock.result.usage.totalTokens);
+      expect(result.usage.cost.total).toBe(reportedCost?0.001:stock.result.usage.cost.total);
+      expect(entries).toHaveLength(reportedCost&&journal?1:0);
+      expect(discardedUsd).toBe(reportedCost&&journal?0.004:0);
+      if(inspectRequests){
+        expect(records).toMatchObject([{discardedAttempts:{count:1,tokens:9,reportedUsd:0.004},reportedUsd:0.001}]);
+        expect(records[0]?.tokenSources).toBeUndefined();
+      }else expect(records).toEqual([]);
+    }
+  });
+}
+
+test('image header pricing allocates a charge even when the native body is total-only',async()=>{
+  const image=buildModel({...pricedChat,api:'openai-images',kind:'image'});
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  for(const [status,header,bodyCost,expectedTotal,expectedInput] of [
+    ['known','0.0000000001',0.02,1e-10,1e-10],['known','0',0.02,0,0],
+    ['unknown','0.2',0.02,0,0],[undefined,undefined,0.02,0.02,0],
+  ] as const){
+    const headers=new Headers();
+    if(status)headers.set('x-omniroute-cost-status',status);
+    if(header)headers.set('x-omniroute-response-cost',header);
+    const result=await generateOmniRouteImage({baseUrl:image.baseUrl,live:()=>true},image,{prompt:'fixture',count:1},
+      {apiKey:'fixture-key',fetch:async()=>Response.json({data:[{b64_json:png}],usage:{input_tokens:4,output_tokens:2,cost:bodyCost}},{headers})});
+    expect(result.images).toEqual([{data:png,mimeType:'image/png'}]);
+    expect(result.usage).toMatchObject({input:4,output:2,cost:{input:expectedInput,output:0,cacheRead:0,cacheWrite:0,total:expectedTotal}});
+  }
+});
+
+test('translated Messages error retains only supplied usage and never becomes an empty success',async()=>{
+  const first={type:'message_start',message:{id:'msg_kiro',type:'message',role:'assistant',model:messages.id,content:[],stop_reason:null,
+    usage:{input_tokens:7,output_tokens:0,usage_evidence:{input:{source:'reported'}}}}};
+  const error={type:'error',error:{type:'api_error',code:'bad_gateway',message:'PRIVATE translated failure'}};
+  const feed=sse('translated-messages',[first,{type:'content_block_start',index:0,content_block:{type:'text',text:''}},
+    {type:'content_block_delta',index:0,delta:{type:'text_delta',text:'partial text'}},error]
+    .map(event=>`event: ${event.type}\n`+frame(event)).join(''));
+  const target=buildModel({...messages,name:'Fixture [price unknown] [credit-metered]',cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
+  const {result,record,discarded}=await exchange(target,true,[feed]);
+  expect(result.stopReason).toBe('error');
+  expect(discarded).toEqual([]);
+  expect(record).toMatchObject({status:200,outcome:'error',observedResponses:1,failedAttempts:1,
+    inStreamFailure:true,streamErrorCode:'bad_gateway',tokens:{input:7},tokenSources:{input:'reported'},cost:{source:'unknown'}});
+  expect(record.providerCredits).toBeUndefined();
+  expect(JSON.stringify(record)).not.toContain('PRIVATE');
+});
+
+function claudeStop(reason:'end_turn'|'stop_sequence'|'refusal',realText?:string){
+  const events=[{type:'message_start',message:{id:'msg_clean',type:'message',role:'assistant',model:messages.id,content:[],stop_reason:null,
+    usage:{input_tokens:7,output_tokens:0,usage_evidence:{input:{source:'reported'}}}}},
+    ...(realText?[{type:'content_block_start',index:0,content_block:{type:'text',text:''}},
+      {type:'content_block_delta',index:0,delta:{type:'text_delta',text:realText}},{type:'content_block_stop',index:0}]:[]),
+    {type:'message_delta',delta:{stop_reason:reason,stop_sequence:reason==='stop_sequence'?'fixture-stop':null},
+      usage:{output_tokens:realText?2:1,cost:realText?0.001:0.004,usage_evidence:{output:{source:'reported'}}}},
+    {type:'message_stop'}];
+  return sse(realText?'replacement':'first',events.map(event=>`event: ${event.type}\n`+frame(event)).join('').trimEnd());
+}
+
+for(const reason of ['end_turn','stop_sequence','refusal'] as const)test(`Messages ${reason} keeps native replay, cache warming and cancellation distinct`,async()=>{
+  for(const scenario of (reason==='refusal'?['ordinary']:['ordinary','warm','cancel']) as readonly string[]){
+    for(const extension of [false,true]){
+      const inspect:RequestRecord[]=[];
+      const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),onRequest:r=>inspect.push(r)},builtins);
+      const abort=new AbortController();
+      const seen:number[]=[];
+      const discarded:{reason:string;tokens:number;usd:number}[]=[];
+      const warm=scenario==='warm';
+      const replies=[claudeStop(reason)];
+      if(scenario==='ordinary'&&reason!=='refusal')replies.push(claudeStop('end_turn','real reply'));
+      const opts:StreamOptions={apiKey:'fixture-key',signal:AbortSignal.any([abort.signal,AbortSignal.timeout(3500)]),
+        ...(warm?{maxTokens:1,cacheReplay:true,acceptEmptyResponse:true}:{}),
+        providerRetryWait:async()=>{if(scenario==='cancel'){abort.abort();abort.signal.throwIfAborted();}},
+        onDiscardedAttempt:({usage},why)=>discarded.push({reason:why,tokens:usage.totalTokens,usd:usage.cost.total}),
+        fetch:async(_input,init)=>{seen.push(JSON.parse(String(init?.body)).max_tokens);const response=replies.shift();
+          if(!response)throw new Error('Unexpected Messages replay');return response;}};
+      const result=await (extension?adapter.native!(messages,context,opts):builtins.streamAnthropic(messages as Model<'anthropic-messages'>,
+        context,{...opts,isOAuth:false,statefulResponses:false})).result();
+      const replacementSend=scenario==='ordinary'&&reason!=='refusal';
+      expect(seen).toHaveLength(replacementSend?2:1);
+      if(warm)expect(seen).toEqual([1]);
+      expect(result.stopReason).toBe(scenario==='cancel'?'aborted':reason==='refusal'?'error':'stop');
+      if(replacementSend)expect(result.content).toContainEqual(expect.objectContaining({type:'text',text:'real reply'}));
+      else expect(result.content).toEqual([]);
+      if(extension){
+        expect(inspect).toHaveLength(1);
+        if(replacementSend){
+          expect(discarded).toEqual([{reason:'empty-completion',tokens:8,usd:0.004}]);
+          expect(inspect[0]).toMatchObject({discardedAttempts:{count:1,tokens:8,reportedUsd:0.004},
+            reportedUsd:0.001,tokenSources:{input:'reported',output:'reported'}});
+        }else if(warm){
+          expect(discarded).toEqual([]);
+          expect(inspect[0]).toMatchObject({tokens:{input:7,output:1,total:8},reportedUsd:0.004,
+            tokenSources:{input:'reported',output:'reported'}});
+        }else{
+          expect(discarded).toEqual([]);
+          expect(inspect[0]).toMatchObject({observedResponses:1,tokens:{input:7,output:1,total:8},reportedUsd:0.004});
+          expect(inspect[0]?.discardedAttempts).toBeUndefined();
+        }
+      }
+    }
+  }
+});
+
+test('a real Messages session journals the provider empty replay without another session continuation',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-empty-messages-'));
+  const auth=await AuthStorage.create(':memory:');
+  const previous=getProviderHooks('omniroute');
+  const records:RequestRecord[]=[];
+  const bodies:{model:string;messages:unknown[]}[]=[];
+  const gateway=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+    if(new URL(request.url).pathname!=='/v1/messages'||request.method!=='POST')return new Response(null,{status:404});
+    bodies.push(await request.json() as (typeof bodies)[number]);
+    if(bodies.length===1)return claudeStop('stop_sequence');
+    if(bodies.length===2)return claudeStop('end_turn','real session reply');
+    return new Response(null,{status:400});
+  }});
+  const baseUrl=`http://127.0.0.1:${gateway.port}/v1`;
+  const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,'providers.cacheWarming':'off',
+    'prewalk.auto':'off','find.enabled':'off','retry.enabled':false});
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
+    fetch:async()=>{throw new Error('Unexpected registry request');}});
+  const manager=SessionManager.inMemory(root);
+  let session:AgentSession|undefined;
+  try{
+    const adapter=createOmniRouteStream({getSettings:()=>({...config,baseUrl,reportedCost:true,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
+    const spec=mapCatalog({data:[{id:messages.id,owned_by:'claude',pricing:{input:1,output:2,cache_creation:1.25}}]},config,{},true).models[0]!;
+    registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'anthropic-messages',models:[spec],stream:adapter.native!},root);
+    const selected=registry.find('omniroute',messages.id);
+    expect(selected?.api).toBe('anthropic-messages');
+    ({session}=await createAgentSession({cwd:root,agentDir:root,model:selected,modelRegistry:registry,settings,sessionManager:manager,
+      bindProcessState:false,restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,enableIrc:false,skipPythonPreflight:true,
+      skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,deferInteractiveStartupWork:true,systemPrompt:'Fixture assistant.',
+      deadline:Date.now()+5000,assertDispatchModel(model){expect(model.baseUrl).toBe(baseUrl);}}));
+    await session.prompt('Please reply.');
+    await session.waitForIdle();
+    expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'stop',content:[{type:'text',text:'real session reply'}],usage:{cost:{total:0.001}}});
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toEqual(bodies[1]);
+    expect(records).toMatchObject([{observedResponses:2,discardedAttempts:{count:1,tokens:8,reportedUsd:0.004},reportedUsd:0.001}]);
+    expect(manager.getEntries().filter(entry=>entry.type==='model_usage')).toMatchObject([
+      {purpose:'stream-retry:empty-completion',usage:{totalTokens:8,cost:{total:0.004}}},
+    ]);
+  }finally{
+    try{if(session)await session.dispose();else await manager.close();}
+    finally{
+      registry.clearSourceRegistrations(root);
+      setProviderHooks('omniroute',previous);
+      gateway.stop(true);
+      try{await auth.close();}
+      finally{closeModelCache();await rm(root,{recursive:true,force:true});}
+    }
+  }
+},5000);
 
 test('[R16] OMP journals both attempts but the live cost gate meters only the replacement',async()=>{
   const ledger=SessionManager.inMemory();
@@ -505,7 +694,7 @@ for(const clear of [false,true]){
     expect(attempt.cttl).toEqual(clear?undefined:{ephemeral5m:20,ephemeral1h:80});
     // $1/M input, $2/M output, $1.25/M five-minute and $2/M one-hour writes.
     expect(attempt.usd).toBeCloseTo(clear?0.00001:0.000195,12);
-    expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:clear?9:109});
+    expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:clear?9:109,unpriced:1});
   },5000);
 }
 

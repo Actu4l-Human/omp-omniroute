@@ -1,4 +1,5 @@
-import {sessionTag,type RequestRecord} from './telemetry.ts';
+import {isReplayedRequest} from './context-metrics.ts';
+import {sessionTag,suppliedTokenValue,type RequestRecord} from './telemetry.ts';
 
 function isFailed(record:RequestRecord):boolean {
   return record.outcome==='error'||record.outcome==='aborted'||(record.status??0)>=400;
@@ -9,10 +10,17 @@ const addCounts=(target:Record<string,number>,source:Record<string,number|undefi
   for(const [name,count] of Object.entries(source))if(count!==undefined)target[name]=(target[name]??0)+count;
 };
 
+/** Also handles older groups that omitted `unpriced` when no amount was known. */
+export function unpricedDiscards(group:RequestRecord['discardedAttempts']):number {
+  return group===undefined?0:group.reportedUsd===undefined?group.count:group.unpriced??0;
+}
+
 /** Roll up only caller-selected local records; never treat retry notifications, estimates, or savings as extra charges. */
 export function summarizeRequests(rows:readonly RequestRecord[]) {
   const cache:{hits:number;misses:number;bypassed:number;ineligible:number;unknown:number;readTokens:number;readObservations:number;
-    writeTokens:number;writeObservations:number;savedUsd?:number;savingsObservations:number;savedTokens?:number;syntheticLatency?:number}=
+    writeTokens:number;writeObservations:number;estimatedReadTokens?:number;estimatedReadObservations?:number;
+    estimatedWriteTokens?:number;estimatedWriteObservations?:number;
+    savedUsd?:number;savingsObservations:number;savedTokens?:number;syntheticLatency?:number}=
     {hits:0,misses:0,bypassed:0,ineligible:0,unknown:0,readTokens:0,readObservations:0,writeTokens:0,writeObservations:0,savingsObservations:0};
   const providerLatches:Record<string,number>={};
   const retries={count:0,requests:0,delayMs:0,reasons:{} as Record<string,number>};
@@ -28,13 +36,14 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
     failedAttempts+=row.failedAttempts??0;
     const final=failed?failedFinal:delivered;
     const {source,usd}=row.cost;
-    if(source==='unknown'||usd===undefined)final.unknown++;
+    const semanticHit=row.cacheStatus==='hit'||row.cacheHit===true;
+    if(source==='unknown'||usd===undefined||row.idempotentReplay||semanticHit&&row.reportedCostSource!=='cache-hit')final.unknown++;
     else {
       const bucket=final[source];
       bucket.count++;
       bucket.usd=(bucket.usd??0)+usd;
     }
-    if(row.cacheStatus==='hit'||row.cacheHit===true){
+    if(semanticHit){
       cache.hits++;
       if(row.cacheSavedTokens!==undefined)cache.savedTokens=(cache.savedTokens??0)+row.cacheSavedTokens;
       if(row.cacheSyntheticLatency)cache.syntheticLatency=(cache.syntheticLatency??0)+1;
@@ -45,10 +54,21 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
     // Semantic cache hits replay prior token counters; do not count them as
     // fresh upstream prompt-cache reads/writes. Unknown gateway status can
     // still have observed prompt-cache counters on the final attempt.
-    if(row.cacheHit!==true){
-      const {cacheRead,cacheWrite}=row.tokens??{};
-      if(cacheRead!==undefined){cache.readObservations++;cache.readTokens+=cacheRead;}
-      if(cacheWrite!==undefined){cache.writeObservations++;cache.writeTokens+=cacheWrite;}
+    if(!isReplayedRequest(row)){
+      const cacheRead=suppliedTokenValue(row,'cacheRead'),cacheWrite=suppliedTokenValue(row,'cacheWrite');
+      const readSource=row.tokenSources?.cacheRead,writeSource=row.tokenSources?.cacheWrite;
+      if(cacheRead!==undefined&&readSource!=='unknown'){
+        if(readSource==='estimated'){
+          cache.estimatedReadObservations=(cache.estimatedReadObservations??0)+1;
+          cache.estimatedReadTokens=(cache.estimatedReadTokens??0)+cacheRead;
+        }else{cache.readObservations++;cache.readTokens+=cacheRead;}
+      }
+      if(cacheWrite!==undefined&&writeSource!=='unknown'){
+        if(writeSource==='estimated'){
+          cache.estimatedWriteObservations=(cache.estimatedWriteObservations??0)+1;
+          cache.estimatedWriteTokens=(cache.estimatedWriteTokens??0)+cacheWrite;
+        }else{cache.writeObservations++;cache.writeTokens+=cacheWrite;}
+      }
     }
     if(row.costSavedUsd!==undefined){
       cache.savingsObservations++;
@@ -68,7 +88,8 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
       addCounts(retries.reasons,row.retries.reasons);
     }
     if(row.discardedAttempts){
-      const {count,reasons,tokens,reportedUsd,unpriced=reportedUsd===undefined?count:0}=row.discardedAttempts;
+      const {count,reasons,tokens,reportedUsd}=row.discardedAttempts;
+      const unpriced=unpricedDiscards(row.discardedAttempts);
       discarded.count+=count;
       discarded.tokens+=tokens;
       discarded.unpriced+=unpriced;
@@ -98,14 +119,16 @@ export interface RequestInspection {
 // The observer has already redacted and bounded these fields. Project typed
 // Codex quota evidence, not the raw rate-limit header map reserved for /last.
 function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry {
-  const {requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,gatewayVersion,
-    status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,gatewayErrorCode,tokens,cost,estimatedUsd,reportedUsd,
+  const {requestedModel,servedModel,responseModel,upstreamProvider,providerSource,hostFallback,tokenSources,idempotentReplay,requestId,routingDecision,gatewayVersion,
+    status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,gatewayErrorCode,tokens,suppliedTokens,cost,estimatedUsd,reportedUsd,
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,codexQuota,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
     gatewayLatencyMs,requestedCompression,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
-    ...(record.measurement?{measurement:record.measurement}:{}),
+    ...(providerSource?{providerSource}:{}),...(tokenSources?{tokenSources}:{}),...(idempotentReplay?{idempotentReplay}:{}),
+    ...(suppliedTokens!==undefined?{suppliedTokens}:{}),
+    ...(hostFallback?{hostFallback}:{}),...(record.measurement?{measurement:record.measurement}:{}),
     gatewayVersion,status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,
     ...(fallbackAttempts!==undefined?{fallbackAttempts}:{}),
     ...(inStreamFailure?{inStreamFailure}:{}),

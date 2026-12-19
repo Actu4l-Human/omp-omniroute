@@ -3,6 +3,7 @@ import type {FeatureOptions} from './catalog.ts';
 import {nativeTextLimit,type NativeAction,type NativeCall,type NativeField} from './native-api.ts';
 import {runOperation,type OperationHost,type OperationReport} from './operations.ts';
 import {inspectionActions} from './preflight.ts';
+import {imageEditDescriptor,videoDescriptor} from './media-descriptors.ts';
 import {ToolVisibility} from './tool-visibility.ts';
 
 export interface ToolDetails {
@@ -56,9 +57,10 @@ export async function registerNativeTools(pi:ExtensionAPI,flags:FeatureOptions,s
   const approved=flags.nativeTools==='approved';
   const actions=new Map([...inspectionActions,...(approved?services:[])].map(action=>[action.name,action]));
   const descriptors:Descriptor[]=[...actions.values()];
-  if(approved && flags.imageEdit)descriptors.push((await import('./image-edit.ts')).imageEditDescriptor);
-  if(approved && flags.video)descriptors.push((await import('./video.ts')).videoDescriptor);
-  const card=process.versions.bun?(await import('./tool-card.ts')).toolCard:undefined;
+  if(approved && flags.imageEdit)descriptors.push(imageEditDescriptor);
+  if(approved && flags.video)descriptors.push(videoDescriptor);
+  const rendering=process.versions.bun?await import('./tool-card.ts'):undefined;
+  const card=rendering?.toolCard,remember=rendering?.registerLocalToolPresenter(pi);
   let host:OperationHost|undefined;
   for(const descriptor of descriptors){
     const {name,label,description,access}=descriptor;
@@ -83,7 +85,8 @@ export async function registerNativeTools(pi:ExtensionAPI,flags:FeatureOptions,s
         const action=actions.get(name);
         if(!action || !host)return result('Not completed','Sign in using /login omniroute before invoking this tool.');
         if(signal?.aborted)return result('Not completed','Operation cancelled.');
-        let message='',failed=false,queued=false;
+        let message='',failed=false,queued=false,submitted=false;
+        let localReport:OperationReport|undefined;
         const invalid='Invalid omniroute arguments. Supply only the documented fields and no credentials.';
         try{
           const checked=schema.safeParse(params);
@@ -98,10 +101,16 @@ export async function registerNativeTools(pi:ExtensionAPI,flags:FeatureOptions,s
           if(name==='omniroute_models' && input.source==='gateway')callAccess='metadata';
           const tool:NativeCall={access:callAccess,proposal,
             notify(text,level){
+              localReport=undefined;
               if(level!=='info'){failed=true;message=text.slice(0,1024);}
               else if(!failed)message=text.slice(0,2048);
             },
-            report(report){if(!failed)message=responseText(report);},
+            report(report){
+              if(failed)return;
+              message=responseText(report);
+              if(callAccess==='local' && message.length<nativeTextLimit)localReport=report;
+            },
+            submitted(){submitted=true;},
             charge(usd){charge=(charge??0)+usd;},
             progress(stage){
               try{update?.(result('Running',stage,stage));}catch{/* A renderer cannot interrupt an approved request. */}
@@ -111,8 +120,12 @@ export async function registerNativeTools(pi:ExtensionAPI,flags:FeatureOptions,s
           tool.progress('Checking access');
           await runOperation({...host,ctx},op=>action.run(op,input),{tool,signal,background});
         }catch{return result('Not completed','The operation could not be confirmed. Check its status before any retry.');}
-        if(signal?.aborted)return result('Not completed','Interrupted. Remote work may continue; do not resubmit without checking.');
-        return result(failed || !message?'Not completed':queued?'Queued':'Completed',message||'No completion receipt. Check before trying again.');
+        if(signal?.aborted && !queued)return result('Not completed',submitted?
+          'Interrupted after submission. Remote work may continue; do not resubmit without checking.':
+          paid?'Interrupted. No billable request sent.':'Operation cancelled.');
+        const final=result(failed || !message?'Not completed':queued?'Queued':'Completed',message||'No completion receipt. Check before trying again.');
+        if(localReport && !paid && callAccess==='local' && final.details.state==='Completed')remember?.(name,final.details,localReport,_id);
+        return final;
       },
     });
   }

@@ -1,7 +1,9 @@
 import type {Model} from '@oh-my-pi/pi-ai';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {isExplicitLegacyGeminiRow,modelTokenizers} from './model-metadata.ts';
-import {PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {positiveInt,PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {RequestRecord,Tier} from './telemetry.ts';
+import {wireVision} from './vision-wire.ts';
 
 export type ModelTierInspection=Pick<RequestRecord,'requestedModel'|'requestedTier'|'servedTier'>;
 
@@ -36,7 +38,9 @@ export function preservesWireId(model:Model):boolean {
 /** Diagnostics describe the OMP mapping, not gateway behavior. Never expose endpoint overrides or alternate model IDs. */
 export function modelDiagnostics(model:Model|undefined) {
   if(!model)return {};
-  const {tokenizer,promptCache,remoteCompaction}=model;
+  const {tokenizer,promptCache,remoteCompaction,snapcompactShape}=model;
+  const variant=snapcompactShape?.variant;
+  const frameSize=positiveInt(snapcompactShape?.frameSize);
   const short=promptCache?.short,long=promptCache?.long;
   const shortSeconds=typeof short==='number' && Number.isFinite(short) && short>0?short:undefined;
   const longSeconds=typeof long==='number' && Number.isFinite(long) && long>0?long:undefined;
@@ -45,6 +49,8 @@ export function modelDiagnostics(model:Model|undefined) {
     remoteCompaction.enabled===true || remoteCompaction.endpoint?'configured endpoint':'model policy');
   return {...(!preservesWireId(model)?{wireIdOverridden:true}:{}),
     ...(tokenizer && modelTokenizers.includes(tokenizer)?{tokenizer}:{}),
+    ...(variant && /^(?:\d+(?:x|on)\d+|cjk\d+|doc-\d+on\d+)[a-z]?-(?:bw|sent|dim|sent-dim)$/.test(variant)?
+      {snapcompactShape:{variant,...(frameSize!==undefined?{frameSize}:{})}}:{}),
     ...(shortSeconds!==undefined || longSeconds!==undefined?{promptCache:{...(shortSeconds!==undefined?{shortSeconds}:{}),
       ...(longSeconds!==undefined?{longSeconds}:{})}}:{}),...(remote?{remoteCompaction:remote}:{})};
 }
@@ -75,4 +81,86 @@ export function manualCompaction(details:ModelMetadata) {
 
 export function inspectedHostModel(model:Model|undefined,id:string,speech:boolean,api:string|undefined) {
   if(model && model.provider===(speech?'omniroute-speech':PROVIDER) && model.id===id && model.api===api)return model;
+}
+
+export type ModelAvailability='current'|'cached'|'incomplete'|'unverified';
+export const modelAvailabilityLabel:Readonly<Record<ModelAvailability,string>>={
+  current:'Current local discovery · no live probe',cached:'Cached local roster · freshness unverified',
+  incomplete:'Incomplete local discovery · not a current roster',unverified:'Local roster · current authority or freshness unverified',
+};
+
+/** Check the provider, protocol and kind, then require a unique row before treating it as selectable. */
+export function exactHostModel(models:readonly Model[],model:OmniRouteModel,speech:boolean,current:(candidate:Model)=>boolean):Model|undefined {
+  const provider=speech?'omniroute-speech':PROVIDER;
+  let found:Model|undefined;
+  for(const candidate of models){
+    if(candidate.provider!==provider || candidate.id!==model.id)continue;
+    if(found)return;
+    found=candidate;
+  }
+  if(found && found.api===model.api && (found.kind??'chat')===(model.kind??'chat') && current(found))return found;
+}
+
+export function localHostModels(ctx:ExtensionContext,includeSpecialty:boolean):Model[] {
+  // ctx.models.list() normally returns chat only. Specialty views need the scoped, no-refresh registry query.
+  if(includeSpecialty && ctx.modelRegistry?.getAvailableForProviders)return ctx.modelRegistry.getAvailableForProviders(hostProviders,'all');
+  return ctx.models?.list?.()??[];
+}
+const hostProviders=new Set([PROVIDER,'omniroute-speech']);
+
+export function modelCoolingDown(ctx:ExtensionContext,model:Model):boolean {
+  // These are exact OmniRoute rows, not aggregator models with a host upstream pin.
+  return ctx.modelRegistry?.isSelectorSuppressed?.(`${model.provider}/${model.id}`)===true;
+}
+
+export function visionWireEvidence(model:Model|undefined):string {
+  if(!model || !preservesWireId(model))return 'Not verified · no exact native wire evidence';
+  const sends=wireVision(model);
+  return sends===true?'OMP can send images · gateway acceptance untested':sends===false?'OMP omits images on this route':
+    'Not verified · native wire policy unavailable';
+}
+
+/** Only repeat a target already reviewed for this mapping. Local OMP overrides may name an unrelated provider or private identifier. */
+export function modelPolicyTarget(effective:string|undefined,mapped:string|undefined):string|undefined {
+  return effective===undefined?undefined:effective===mapped?mapped:'Different target configured in OMP';
+}
+
+export function modelRoleEvidence(model:Model,details:ModelMetadata):string {
+  switch(model.kind??'chat'){
+    case 'chat':return model.supportsTools===false || details.tools===false?'Native tools unavailable for chat roles':'Chat role candidate';
+    case 'image':return 'Image generation candidate';
+    case 'tts':return 'Speech candidate';
+    case 'stt':return 'Dictation candidate';
+    default:return 'Specialty model · not a standard chat role candidate';
+  }
+}
+
+/** A host window is an effective policy value, not an upstream declaration or proof of usable input. */
+export function contextEvidence(details:ModelMetadata,model?:Model,activeWindow?:number|null,mappedMaximum?:number) {
+  const {limits,raw,appliedOverrides}=details;
+  const declaredContext=positiveInt(raw?.context_length),declaredInput=positiveInt(raw?.max_input_tokens),
+    declaredOutput=positiveInt(raw?.max_output_tokens);
+  const mappedInput=limits?.maxInputTokens;
+  const verifiedInputCap=declaredInput===undefined?mappedInput:mappedInput===undefined?declaredInput:Math.min(declaredInput,mappedInput);
+  const window=positiveInt(activeWindow)??positiveInt(model?.contextWindow);
+  const verifiedContext=!!(declaredContext || declaredInput || limits?.contextLength || limits?.maxInputTokens);
+  const explicitStandard=positiveInt(appliedOverrides?.context_length);
+  // An arbitrary host override is not fresh gateway evidence for a wider limit.
+  const verifiedMaximum=positiveInt(mappedMaximum);
+  // A separate input ceiling always wins. A declared standard window can be
+  // exceeded only by an independently mapped, verified maximum.
+  const advertisedMaximum=explicitStandard===undefined?declaredContext??limits?.contextLength:
+    Math.min(explicitStandard,declaredContext??Infinity);
+  const ceiling=verifiedMaximum===undefined?advertisedMaximum:Math.max(advertisedMaximum??0,verifiedMaximum);
+  const usableInput=window!==undefined && verifiedContext?Math.min(window,verifiedInputCap??Infinity,ceiling??Infinity):undefined;
+  const hostOutput=positiveInt(model?.maxTokens);
+  const mappedOutput=limits?.maxTokens;
+  const output=hostOutput??mappedOutput;
+  const outputCap=output===undefined?undefined:Math.min(output,declaredOutput??Infinity,limits?.maxOutputTokens??Infinity);
+  return {declaredContext,declaredInput,declaredOutput,verifiedInputCap,mappedWindow:limits?.contextWindow,mappedOutput,
+    window,usableInput,outputCap,verifiedContext};
+}
+
+export function lastRoutedWindow(requests:readonly Pick<RequestRecord,'requestedModel'|'contextWindow'|'cacheHit'|'cacheStatus'>[],id:string):number|undefined {
+  return requests.find(row=>row.requestedModel===id && !row.cacheHit && row.cacheStatus!=='hit' && positiveInt(row.contextWindow)!==undefined)?.contextWindow;
 }

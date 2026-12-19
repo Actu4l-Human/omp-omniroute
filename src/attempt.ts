@@ -161,6 +161,7 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
   }
   function charge(result:AssistantMessage) {
     const reported=observer.reportedCost;
+    // Native Messages can sum priced iterations independently of each bucket.
     if(reportedCost&&reported!==undefined)applyReportedCost(result.usage.cost,reported);
   }
   function account(result:AssistantMessage,estimateUsage=false) {
@@ -180,31 +181,33 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     evidence=undefined;
     sawCounters=false;
   }
-  function journalDiscard(result:AssistantMessage,reason:DiscardedAttemptReason) {
+  function retireDiscard(result:AssistantMessage,reason:DiscardedAttemptReason,original?:AssistantMessage) {
     charge(result);
     reset();
     observer.discarded(result,reason);
-    try{onDiscardedAttempt?.(result,reason);}catch{/* Like OMP, don't fail inference on journal errors. */}
+    const journal=reportedCost?result:original;
+    if(journal)try{onDiscardedAttempt?.(journal,reason);}catch{/* Like OMP, don't fail inference on journal errors. */}
   }
-  function discarded(result:AssistantMessage,reason:DiscardedAttemptReason) {
+  function discarded(original:AssistantMessage,reason:DiscardedAttemptReason) {
+    let result=original;
     const snapshot=inspectOpenAI(result.usage.totalTokens===0);
     if(snapshot){
       result={...result,usage:{...result.usage,...snapshot.usage}};
       calculateCost(model,result.usage,result.timestamp);
     }
-    journalDiscard(result,reason);
+    retireDiscard(result,reason,original);
   }
   const begin:AttemptDispatch['begin']=(serializedBody)=>{
-    // A host discard already consumed both its usage and its observed cost. A
-    // cancelled backoff never reaches this point, so it keeps the original bill.
+    // A genuine host discard has already cleared its snapshot. A cancelled
+    // backoff never reaches this point, so it keeps the final attempt's bill.
     const prior=observed??(evidence&&openAISnapshot(evidence));
-    if((observer.reportedCost??0)>0||(prior?.usage.totalTokens??0)>0){
+    if(observer.reportedCost!==undefined||(prior?.usage.totalTokens??0)>0){
       const result=prior??message();
       const reason=observer.discardReason;
       if(reason==='empty-completion')result.stopReason='stop';
-      // The internal replay did not emit a host discard; price this snapshot once.
-      if(prior)calculateCost(model,result.usage,result.timestamp);
-      journalDiscard(result,reason);
+      // An internal retry gets a synthetic journal entry only in accounting mode.
+      if(prior&&reportedCost&&onDiscardedAttempt)calculateCost(model,result.usage,result.timestamp);
+      retireDiscard(result,reason);
     }else reset();
     timestamp=Date.now();
     observer.payload(undefined,serializedBody);

@@ -1,30 +1,38 @@
 import {createHmac,randomBytes} from 'node:crypto';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {Model,StreamOptions} from '@oh-my-pi/pi-ai';
-import {calibration,measureContext} from './context-metrics.ts';
-import {recoveryJournal,rememberHint,type RecoveryState,type Reference} from './recovery.ts';
+import type * as retryFallbackSdk from '@oh-my-pi/pi-coding-agent/session/retry-fallback-chains';
+import {calibration,isReplayedRequest,measureContext} from './context-metrics.ts';
+import {branchRevision,recoveryJournal,rememberHint,type RecoveryState,type Reference} from './recovery.ts';
 import {PROVIDER} from './catalog.ts';
 import {nonnegative} from './cost.ts';
 import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
-import type {RequestInspection} from './history.ts';
+import {unpricedDiscards,type RequestInspection} from './history.ts';
+import {describeDailyEvidence} from './usage-evidence.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 import type {Registration} from './registration.ts';
 import {displayModelId} from './role-diagnostics.ts';
-import {sessionTag,type RequestRecord} from './telemetry.ts';
+import {sessionTag,suppliedTokenValue,type RequestRecord} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
 
 interface Sample {
-  scope:string;id:string;failed:boolean;elapsed:number;ttft?:number;speed?:number;cacheRead:number;retries:number;
-  measurement?:RequestRecord['measurement'];route?:string;
+  scope:string;id:string;failed:boolean;elapsed:number;ttft?:number;speed?:number;cacheRead?:number;retries:number;
+  measurement?:RequestRecord['measurement'];route?:string;routeProvider?:string;
 }
 interface Stats {
-  samples:number;completed:number;failureRate:number;latencyMs?:number;ttftMs?:number;tokensPerSecond?:number;retries:number;cacheRead:number;
+  samples:number;completed:number;failureRate:number;latencyMs?:number;ttftMs?:number;tokensPerSecond?:number;retries:number;cacheRead?:number;
 }
 interface Totals {requests:number;reportedUsd?:number;estimatedUsd?:number;unpriced:number}
 interface Ledger extends RecoveryState {wires:Map<string,Totals>;warned:Set<string>}
-type Capture=(row:RequestRecord)=>RequestRecord['measurement'];
+type Capture={measure?:(row:RequestRecord)=>RequestRecord['measurement'];turn?:FallbackTurn;arm?:FallbackArm};
+interface FallbackArm {model:string;role:string;lifetime:AbortSignal;observed?:true}
+interface FallbackTurn {
+  current:()=>boolean;
+  inFlight:number;
+  ambiguous?:true;
+  candidate?:{arm:FallbackArm;confirm:()=>void};
+}
 interface Timeline {
-  fallbackTarget?:string;
   modelRejection?:{model:string;wire:string;generation:number|undefined};
   rows:{cells:string[]}[];samples:Sample[];timers:Map<string,number>;fallback?:string;mode?:string;lastTurn?:number;lastScope?:string;
 }
@@ -36,14 +44,29 @@ function median(values:number[]){
   const at=Math.floor(values.length/2);
   return values.length%2?values[at]:(values[at]+values[at-1])/2;
 }
+
+export function incrementalCacheHit(row:RequestRecord):boolean {
+  return !row.idempotentReplay && (row.cacheHit===true || row.cacheStatus==='hit') && row.reportedCostSource==='cache-hit' && row.reportedUsd===0;
+}
+
+export function reportedReplyUsd(row:RequestRecord):number|undefined {
+  return isReplayedRequest(row)?incrementalCacheHit(row)?0:undefined:
+    nonnegative(row.reportedUsd)??(row.cost.source==='reported'?nonnegative(row.cost.usd):undefined);
+}
+
+function observedTokenValue(row:RequestRecord,field:'output'|'cacheRead'):number|undefined {
+  const source=row.tokenSources?.[field];
+  if(source===undefined || source==='reported')return suppliedTokenValue(row,field);
+}
+
 function add(totals:Totals,row:RequestRecord){
   totals.requests++;
-  const reported=nonnegative(row.reportedUsd)??(row.cost.source==='reported'?nonnegative(row.cost.usd):undefined);
+  const reported=reportedReplyUsd(row);
   const discarded=nonnegative(row.discardedAttempts?.reportedUsd);
-  const estimate=nonnegative(row.estimatedUsd)??(row.cost.source==='estimated'?nonnegative(row.cost.usd):undefined);
+  const estimate=isReplayedRequest(row)?undefined:nonnegative(row.estimatedUsd)??(row.cost.source==='estimated'?nonnegative(row.cost.usd):undefined);
   if(reported!==undefined || discarded!==undefined)totals.reportedUsd=(totals.reportedUsd??0)+(reported??0)+(discarded??0);
   if(estimate!==undefined)totals.estimatedUsd=(totals.estimatedUsd??0)+estimate;
-  totals.unpriced+=Number(reported===undefined)+(row.discardedAttempts?.unpriced??0);
+  totals.unpriced+=Number(reported===undefined)+unpricedDiscards(row.discardedAttempts);
 }
 
 /** Spend survives /clear within a binding. The activity pane and timers do not. */
@@ -57,10 +80,14 @@ export class Activity {
   readonly #pi?:ExtensionAPI;
   #ctx?:ExtensionContext;
   #journal?:ReturnType<typeof recoveryJournal>;
-  onChat?:(row:RequestRecord,key:string,wire?:string,revision?:number,ompFallback?:boolean)=>void;
+  #turn?:FallbackTurn;
+  #fallbackArm?:FallbackArm;
+  onChat?:(row:RequestRecord,key:string,wire?:string,revision?:number)=>(()=>boolean)|undefined;
   onLayout?:(layout:RecoveryState['layout'],ctx?:ExtensionContext)=>void;
   constructor(provider:Registration,insights:UsageInsights,pi?:ExtensionAPI){this.#provider=provider;this.#insights=insights;this.#pi=pi;}
   bind(ctx:ExtensionContext){
+    this.#turn=undefined;
+    this.#fallbackArm=undefined;
     this.#ctx=ctx;
     this.#journal=this.#pi && this.#provider.state.config.sessionRecovery?recoveryJournal(this.#pi,this.#provider,ctx):undefined;
     if(this.#journal)this.onLayout?.(undefined);
@@ -70,7 +97,36 @@ export class Activity {
     this.#ledgers.delete(this.#provider.inspection);
     this.bind(ctx);
   }
-  release(){this.#ctx=undefined;this.#journal=undefined;}
+  release(){this.#ctx=undefined;this.#journal=undefined;this.#turn=undefined;this.#fallbackArm=undefined;}
+  armFallback(model:string|undefined,role:string,lifetime:AbortSignal):void {
+    this.#fallbackArm=model?{model,role,lifetime}:undefined;
+  }
+  startFallbackTurn(ctx:ExtensionContext):void {
+    this.endFallbackTurn();
+    const provider=this.#provider,inspection=provider.inspection,signal=inspection.diagnosticSignal;
+    const revision=branchRevision(ctx),registry=ctx.modelRegistry,credentials=registry?.authStorage?.credentials;
+    const generation=credentials?.generation,state=provider.state;
+    if(!signal || signal.aborted || ctx.agent?.kind!=='main' || !provider.ownsSource(ctx))return;
+    this.#turn={inFlight:0,current:()=>!signal.aborted && inspection===provider.inspection && state===provider.state &&
+      !state.config.noLog && state.config.inspectRequests && branchRevision(ctx)===revision && registry===ctx.modelRegistry &&
+      credentials===registry?.authStorage?.credentials && generation===credentials?.generation && provider.ownsSource(ctx)};
+  }
+  endFallbackTurn():void {
+    this.#turn=undefined;
+    // Once a candidate has completed, a later turn cannot disambiguate a delayed event.
+    if(this.#fallbackArm?.observed) this.#fallbackArm=undefined;
+  }
+  async confirmFallback(ctx:ExtensionContext,role:string,model:Promise<string|undefined>):Promise<void> {
+    const turn=this.#turn,candidate=turn?.candidate,arm=this.#fallbackArm;
+    if(!turn || !candidate || arm!==candidate.arm || arm.role!==role || turn.inFlight || turn.ambiguous || !turn.current())return;
+    const id=await model;
+    if(this.#turn!==turn || this.#fallbackArm!==arm || turn.inFlight || turn.ambiguous || !turn.current() || arm.model!==id)return;
+    const selected=ctx.models?.current();
+    if(selected?.provider!==PROVIDER || selected.id!==id || selected.baseUrl!==this.#provider.state.config.baseUrl)return;
+    this.#fallbackArm=undefined;
+    turn.candidate=undefined;
+    candidate.confirm();
+  }
   recover(key:string):Ledger|undefined{
     if(this.#journal?.live())return this.#ledger(this.#provider.inspection,key);
   }
@@ -86,8 +142,10 @@ export class Activity {
   capture(inspection:RequestInspection,model:Model,retention:StreamOptions['cacheRetention']):Capture|undefined{
     const ctx=this.#ctx,provider=this.#provider,{catalog,config}=provider.state;
     if(!ctx || inspection!==provider.inspection || !config.inspectRequests || model.baseUrl!==config.baseUrl)return;
+    const turn=this.#turn,arm=this.#fallbackArm;
+    if(turn && ++turn.inFlight>1)turn.ambiguous=true;
     const meta=catalog.metadata.get(model.id);
-    if(!meta || meta.kind!=='chat')return;
+    if(!meta || meta.kind!=='chat')return turn?{turn,arm}:undefined;
     let estimated:number|undefined;
     try{
       const selected=ctx.models.current();
@@ -96,10 +154,10 @@ export class Activity {
     const compat=model.compat;
     const tier=retention==='long' && model.api==='anthropic-messages' &&
       !(compat && 'supportsLongCacheRetention' in compat && compat.supportsLongCacheRetention)?'short':retention;
-    return row=>{
+    return {turn,arm,measure:row=>{
       if(catalog!==provider.state.catalog || provider.state.lastError || provider.state.lastGood || row.requestedModel!==model.id)return;
       return measureContext(row,estimated,meta,config.bypassCache?undefined:model.promptCache,tier);
-    };
+    }};
   }
   calibration(id:string,scope:string|undefined){
     if(this.#provider.state.config.inspectRequests)return calibration(this.timeline().samples,id,scope);
@@ -158,6 +216,14 @@ export class Activity {
   observe(inspection:RequestInspection,row:RequestRecord,key?:string,wire?:string,capture?:Capture,primary=false):void{
     if(!inspection.binding || !this.#provider.state.config.inspectRequests || this.#seen.has(row))return;
     this.#seen.add(row);
+    const turn=capture?.turn;
+    if(turn)turn.inFlight--;
+    const successful=(row.outcome==='stop' || row.outcome==='toolUse' || row.outcome==='length') && (row.status??200)<400;
+    const arm=capture?.arm;
+    if(turn && successful && (!key || !primary || turn!==this.#turn)){
+      turn.ambiguous=true;
+      if(arm && arm.model===row.requestedModel && this.#fallbackArm===arm)this.#fallbackArm=undefined;
+    }
     const modelRejected=row.gatewayErrorCode==='model_not_supported';
     if(modelRejected)this.note('chat_failure',MODEL_UNAVAILABLE_MESSAGE,inspection);
     if(primary && inspection===this.#provider.inspection){
@@ -175,25 +241,38 @@ export class Activity {
     ledger.fallbacks+=row.fallbackAttempts??row.accountFallbacks??0;
     if(inspection===this.#provider.inspection){
       this.#journal?.save(key,ledger);
-      if(capture && this.#provider.ownsCatalog(key))row.measurement=capture(row);
-      const timeline=this.timeline(inspection);
-      const fallback=!!capture && timeline.fallbackTarget===row.requestedModel;
-      if(capture)timeline.fallbackTarget=undefined;
-      this.onChat?.(row,key,wire,this.#ctx?.modelRegistry?.authStorage?.credentials?.generation,fallback);
+      const ctx=this.#ctx;
+      const matchingTurn=primary && turn && turn===this.#turn && !turn.ambiguous && turn.current();
+      if(capture?.measure && this.#provider.ownsCatalog(key))row.measurement=capture.measure(row);
+      const eligible=matchingTurn && ctx && wire && this.#provider.wireSessionId(ctx)===wire && successful &&
+        arm && arm===this.#fallbackArm && arm.lifetime===inspection.diagnosticSignal && !arm.lifetime.aborted && arm.model===row.requestedModel;
+      // An applied arm can survive cancellation, but never relabel a later reply once a candidate completed.
+      const catalog=this.#provider.state.catalog;
+      const evidence:{confirmed?:true}|undefined=eligible && !arm.observed && this.onChat && this.#provider.ownsCatalog(key)?(row.hostFallback={}):undefined;
+      const confirm=this.onChat?.(row,key,wire,ctx?.modelRegistry?.authStorage?.credentials?.generation);
+      if(eligible){
+        if(arm.observed)turn.ambiguous=true;
+        arm.observed=true;
+        turn.candidate=evidence && confirm?{arm,confirm:()=>{
+          if(catalog===this.#provider.state.catalog && confirm())evidence.confirmed=true;
+        }}:undefined;
+      }
     }
     if(wire){
       const tag=sessionTag(wire),totals=ledger.wires.get(tag)??{requests:0,unpriced:0};
       add(totals,row);ledger.wires.set(tag,totals);
       if(ledger.wires.size>64)ledger.wires.delete(ledger.wires.keys().next().value!);
     }
-    if(row.outcome==='aborted' || row.cacheSyntheticLatency || !displayModelId(row.requestedModel,[key,wire]))return;
+    if(row.outcome==='aborted' || isReplayedRequest(row) || !displayModelId(row.requestedModel,[key,wire]))return;
     const {samples}=this.timeline(inspection);
     const failed=row.outcome==='error' || (row.status??0)>=400;
     const generation=row.ttftMs===undefined?0:row.elapsedMs-row.ttftMs;
+    const output=generation>0?observedTokenValue(row,'output'):undefined;
     samples.push({scope,id:row.requestedModel,failed,elapsed:row.elapsedMs,ttft:row.ttftMs,
-      speed:generation>0 && row.tokens?.output?1000*row.tokens.output/generation:undefined,
-      cacheRead:row.cacheHit?0:row.tokens?.cacheRead??0,retries:row.retries?.count??0,measurement:row.measurement,
-      route:row.measurement?JSON.stringify([row.upstreamProvider,row.servedModel??row.responseModel]):undefined});
+      speed:output?1000*output/generation:undefined,
+      cacheRead:observedTokenValue(row,'cacheRead'),retries:row.retries?.count??0,
+      measurement:row.measurement,route:row.measurement?row.servedModel:undefined,
+      routeProvider:row.providerSource==='header'?row.upstreamProvider:undefined});
     if(samples.length>100)samples.shift();
   }
   models(inspection:RequestInspection,scope:string|undefined){
@@ -207,9 +286,11 @@ export class Activity {
     }
     for(const [id,rows] of groups){
       const successful=rows.filter(row=>!row.failed);
+      let cacheRead:number|undefined;
+      for(const row of successful)if(row.cacheRead!==undefined)cacheRead=(cacheRead??0)+row.cacheRead;
       result.set(id,{samples:rows.length,completed:successful.length,failureRate:(rows.length-successful.length)/rows.length,
         latencyMs:median(successful.map(row=>row.elapsed)),ttftMs:median(successful.flatMap(row=>row.ttft??[])),
-        tokensPerSecond:median(successful.flatMap(row=>row.speed??[])),cacheRead:successful.reduce((n,row)=>n+row.cacheRead,0),
+        tokensPerSecond:median(successful.flatMap(row=>row.speed??[])),cacheRead,
         retries:rows.reduce((n,row)=>n+row.retries,0)});
     }
     return result;
@@ -262,7 +343,8 @@ function comparable(op:Operation,id:string,other:string){
     a.input.every(value=>b.input.includes(value)) && b.contextWindow>=a.contextWindow && !op.spendSignals?.blockedModels.has(other);
 }
 async function performanceReport(op:Operation){
-  const stats=op.activity!.currentModels(op.activityScope),notes=['Per requested model · last 100 measured attempts in this session. Medians exclude failed, aborted and synthetic cache timings.'];
+  const stats=op.activity!.currentModels(op.activityScope),notes=['Per requested model · last 100 measured attempts in this session. Medians exclude failed, aborted and synthetic cache timings.',
+    'Token statistics include observed unmarked counters, not estimates or unknown counts. They do not verify metering.'];
   const selected=op.ctx.models.current(),id=selected?.provider===PROVIDER?selected.id:undefined;
   const current=id?stats.get(id):undefined;
   if(id && current && current.samples>=3 && op.catalogCurrent() && !op.spendSignals?.keyBlocked){
@@ -271,18 +353,18 @@ async function performanceReport(op:Operation){
     if(best && (best[1].failureRate<current.failureRate || current.latencyMs && best[1].latencyMs!<current.latencyMs*.8))
       notes.push(`Consider ${best[0]}: ${best[1].failureRate<current.failureRate?'lower observed failure rate':'lower median latency'}. Verify availability and quality; no model was changed.`);
   }
-  await op.report({title:'omniroute · model performance',headers:['Model','Samples','Failure %','Latency ms','TTFT ms','Tokens/s'],
+  await op.report({title:'omniroute · model performance',headers:['Model','Samples','Failure %','Latency ms','TTFT ms','Observed tokens/s'],
     rows:[...stats].map(([model,row])=>({cells:[model,String(row.samples),stat(100*row.failureRate),stat(row.latencyMs),stat(row.ttftMs),stat(row.tokensPerSecond)],
-      details:[`Retries: ${row.retries} · prompt cache read: ${row.cacheRead} tokens`]})),notes,empty:'No measured chat requests for the active credential.'});
+      details:[`Retries: ${row.retries} · prompt cache read: ${row.cacheRead===undefined?'not observed':`${row.cacheRead} observed tokens`}`]})),notes,empty:'No measured chat requests for the active credential.'});
 }
 export const activityCommands:OperationCommand[]=[
   {name:'requests performance',noArguments:true,description:'Compare measured per-model performance and compatible alternatives',run:performanceReport},
   {name:'requests timeline',noArguments:true,description:'Inspect recent OMP and gateway retries, fallback and tool activity',run:op=>op.activity!.reportTimeline(op)},
   {name:'usage guard',noArguments:true,description:'Review observed session and daily spend and new-action policy',async run(op){
-    const total=op.activity!.totals(op.activityScope);
+    const total=op.activity!.totals(op.activityScope),daily=op.spendSignals;
     await op.report({title:`omniroute · budget · ${op.config.budgetGuard}`,headers:['Scope','Reported','Warning threshold'],rows:[
       {cells:['Session',money(total?.reportedUsd),money(op.config.sessionBudgetUsd)],details:[`Estimates: ${money(total?.estimatedUsd)}; unpriced attempts: ${total?.unpriced??0}`]},
-      {cells:['Daily',money(op.spendSignals?.dailyUsd),money(op.config.dailyBudgetUsd)]}],
+      {cells:['Daily',money(daily?.dailyUsd),money(op.config.dailyBudgetUsd)],details:[describeDailyEvidence(daily)]}],
       notes:['Only observed charges for this credential count. Estimates are not a bill. No reservation, host-wide limit or hidden polling.',
         'Read /omniroute usage spend 1d or /omniroute usage for a daily observation. Missing spend is unknown.']});
   }},
@@ -293,30 +375,50 @@ export const activityCommands:OperationCommand[]=[
     await op.report({title:'omniroute · reconciliation',headers:['Current key and wire','Requests','Reported','Unpriced'],rows:[
       {cells:['Local inspection',String(local?.requests??0),money(local?.reportedUsd),String(local?.unpriced??0)]},
       {cells:['Gateway sessions',stat(gateway.requests),money(gateway.reportedUsd),stat(gateway.unpriced)]}],
-      notes:[`${gateway.incomplete || !local || local.unpriced || local.requests!==gateway.requests?'Partial coverage. ':''}Gateway request-time spend and locally observed charges are not settled billing. Untagged requests are excluded.`]});
+      notes:[`${gateway.incomplete || !local || local.unpriced || local.requests!==gateway.requests?'Partial coverage. ':''}Gateway request-time spend and locally observed charges are not settled billing. Untagged requests are excluded.`,
+        ...(op.config.webSearch?['Search-response subtotals are key-wide and separate. See /omniroute online search stats.']:[])]});
   }},
 ];
 
 export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:Activity){
   const live=(ctx:ExtensionContext)=>provider.ownsSource(ctx) && provider.state.config.inspectRequests && ctx.agent?.kind!=='sub';
   const selected=(ctx:ExtensionContext)=>ctx.models?.current?.()?.provider===PROVIDER;
-  const selector=(pattern:string)=>{
-    const raw=pattern.slice(PROVIDER.length+1);
-    const id=provider.state.catalog.metadata.has(raw)?raw:raw.replace(/:(?:off|auto|minimal|low|medium|high|xhigh|max|fast|slow)$/,'');
-    return pattern.startsWith(`${PROVIDER}/`) && provider.state.catalog.metadata.has(id) && displayModelId(id,[])?id:'another model';
-  };
-  pi.on('retry_fallback_applied',(e,ctx)=>{
-    if(!live(ctx) || ![e.from,e.to].some(value=>value.startsWith(`${PROVIDER}/`)))return;
+  let parser:Promise<typeof retryFallbackSdk|undefined>|undefined;
+  const routed=(value:string)=>value.startsWith(`${PROVIDER}/`);
+  async function selector(pattern:string,ctx:ExtensionContext):Promise<string|undefined>{
+    if(!routed(pattern))return;
+    const {catalog}=provider.state,raw=pattern.slice(PROVIDER.length+1);
+    if(catalog.metadata.has(raw) && displayModelId(raw,[]))return raw;
+    if(!process.versions.bun)return;
+    const parse=(await (parser??=import('@oh-my-pi/pi-coding-agent/session/retry-fallback-chains').catch(()=>undefined)))?.parseRetryFallbackSelector;
+    if(!parse || !live(ctx) || catalog!==provider.state.catalog)return;
+    const target=parse(pattern,{find:(name,id)=>{
+      if(name!==PROVIDER || !catalog.metadata.has(id))return;
+      const model=ctx.modelRegistry.find(name,id);
+      if(model?.id===id && model.provider===name && model.baseUrl===provider.state.config.baseUrl)return model;
+    }});
+    if(target?.provider===PROVIDER && catalog.metadata.has(target.id) && displayModelId(target.id,[]))return target.id;
+  }
+  pi.on('turn_start',(_e,ctx)=>{if(live(ctx))activity.startFallbackTurn(ctx);});
+  pi.on('agent_end',(_e,ctx)=>{if(live(ctx))activity.endFallbackTurn();});
+  pi.on('retry_fallback_applied',async(e,ctx)=>{
+    if(!live(ctx) || ![e.from,e.to].some(routed))return;
+    const lifetime=provider.inspection.diagnosticSignal;
     const reason=/rate.limit|429/i.test(e.reason??'')?'rate limit':/timeout|timed out/i.test(e.reason??'')?'timeout':'OMP retry policy';
-    const destination=selector(e.to),text=`${selector(e.from)} → ${destination} · ${reason}`;
-    const timeline=activity.timeline();
-    if(e.role!=='advisor')timeline.fallbackTarget=destination==='another model'?undefined:destination;
-    timeline.fallback=text;activity.note(e.type,text);
+    const [from,to]=await Promise.all([selector(e.from,ctx),selector(e.to,ctx)]);
+    if(!lifetime || lifetime.aborted || !live(ctx))return;
+    if(e.role!=='advisor')activity.armFallback(to,e.role,lifetime);
+    const text=`${from??'another model'} → ${to??'another model'} · ${reason}`;
+    activity.timeline().fallback=text;activity.note(e.type,text);
   });
-  pi.on('retry_fallback_succeeded',(e,ctx)=>{
-    if(!live(ctx) || !activity.timeline().fallback)return;
-    if(e.role!=='advisor')activity.timeline().fallbackTarget=undefined;
-    const text=`Recovered on ${selector(e.model)}`;
+  pi.on('retry_fallback_succeeded',async(e,ctx)=>{
+    if(!live(ctx) || !routed(e.model) && !activity.timeline().fallback)return;
+    const lifetime=provider.inspection.diagnosticSignal;
+    const model=selector(e.model,ctx);
+    if(e.role!=='advisor')await activity.confirmFallback(ctx,e.role,model);
+    const id=await model;
+    if(!lifetime || lifetime.aborted || !live(ctx))return;
+    const text=`Recovered on ${id??'another model'}`;
     activity.timeline().fallback=text;activity.note(e.type,text);
   });
   pi.on('credential_disabled',(e,ctx)=>{

@@ -65,7 +65,8 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     const result=await (interrupted?Promise.race([work,interrupted.promise]):work);
     // OMP resizes every returned image concurrently and saves each one.
     if(result.images.length>count)throw new ImagePolicyError('OmniRoute returned more images than requested. Check charges before retrying.');
-    // OMP exposes a numeric cost only; an explicitly unpriced image supplies no charge.
+    // OMP may have a body-only total with no component prices. Discard that
+    // allocation when the header owns the price, including the unknown case.
     if(bill!==undefined)applyReportedCost(result.usage.cost,bill??0);
     return result;
   }catch(error){

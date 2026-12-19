@@ -1,6 +1,6 @@
 import {createHmac} from 'node:crypto';
 import type {UsageLimit,UsageReport} from '@oh-my-pi/pi-ai';
-import {evidenceFor,type KeySignals} from './usage-evidence.ts';
+import {evidenceFor,type DailyReading,type KeySignals,type LiveReading,type UsageEvidence} from './usage-evidence.ts';
 import type {SpendReport} from './spend.ts';
 import type {Config} from './catalog.ts';
 import {asRecord} from './gateway.ts';
@@ -16,6 +16,7 @@ type StoredPoint=QuotaPoint & {polled?:true};
 type HistoryFile=Record<string,StoredPoint[]>;
 type Listener=(key:string,summary:string,warning?:string)=>void;
 type QuotaSummary=Readonly<{text:string;expiresAt:number;meters:{name:string;used:number}[]}>;
+type Readings=Omit<UsageEvidence,'owner'|'live'> & {live?:Omit<LiveReading,'blocks'> & {blocks:Map<string|undefined,number>}};
 const retainedMs=30*24*60*60_000,summaryMs=5*60_000,maxSeries=128,maxPoints=32,maxAliases=128;
 const digestPattern=/^[0-9a-f]{64}$/;
 const aliasPattern=/^[\p{L}\p{N}][\p{L}\p{N} -]{0,31}$/u;
@@ -72,7 +73,7 @@ function personalSeries(row:UsageLimit){
 export class UsageInsights {
  readonly #listeners=new Set<Listener>();
  readonly #summaries=new Map<string,QuotaSummary>();
- readonly #evidence=new Map<string,NonNullable<ReturnType<typeof evidenceFor>>>();
+ readonly #evidence=new Map<string,Readings>();
  readonly #pressure=new Map<string,{at:number;high:boolean;reset?:number;cached:boolean;warnedAt?:number}>();
  #samples:HistoryFile={};
  #pending:HistoryFile={};
@@ -117,40 +118,81 @@ export class UsageInsights {
   if(this.#pressure.size>maxSeries)this.#pressure.delete(this.#pressure.keys().next().value!);
   return crossed;
  }
- #remember(key:string,category:'quota'|'spend',report:UsageReport|SpendReport){
+ #remember(key:string,report:UsageReport|SpendReport){
   const current=evidenceFor(report,key,this.#config.baseUrl);
   if(!current)return false;
-  const id=this.#selector(key,category);
-  const last=this.#evidence.get(id);
-  if(last && last.signals.at>current.signals.at)return false;
-  this.#evidence.delete(id);this.#evidence.set(id,current);
+  const id=this.#selector(key,'evidence'),last=this.#evidence.get(id)??{},now=Date.now();
+  let changed=false;
+  for(const source of ['stored','statusDaily','clearStored','spend','shares'] as const){
+   const reading=current[source];
+   if(!reading || reading.at>now || reading.expires<=now || reading.at<=(last[source]?.at??-Infinity))continue;
+   // These measurements never renew one another, even when the periods match.
+   if(source==='shares')last.shares=current.shares;
+   else if(source==='clearStored')last.clearStored=current.clearStored;
+   else last[source]=current[source];
+   changed=true;
+  }
+  const live=current.live;
+  if(live && live.at<=now && live.expires>now && live.at>(last.live?.at??-Infinity)){
+   const blocks=live.complete?new Map<string|undefined,number>():last.live?.blocks??new Map<string|undefined,number>();
+   for(const [model,expiry] of blocks)if(expiry<=now)blocks.delete(model);
+   for(const {model,expires} of live.blocks){
+    if(expires<=now || model!==undefined && blocks.size>=512 && !blocks.has(model))continue;
+    blocks.set(model,Math.max(expires,blocks.get(model)??0));
+   }
+   last.live={at:live.at,expires:live.expires,complete:live.complete,blocks};changed=true;
+  }
+  if(!changed)return false;
+  // Retain observation order even after a window expires; an out-of-order response must not restore it.
+  this.#evidence.delete(id);this.#evidence.set(id,last);
   if(this.#evidence.size>32)this.#evidence.delete(this.#evidence.keys().next().value!);
   return true;
  }
- #reading(key:string,category:'quota'|'spend'){
-  const id=this.#selector(key,category),proof=this.#evidence.get(id);
-  if(proof && proof.expires>Date.now())return proof;
-  this.#evidence.delete(id);
+ /** An open menu can recheck expiry without retaining the credential or triggering a refresh. */
+ dailyReview(key:string,limit:number){
+  const id=this.#selector(key,'evidence');
+  return ()=>{
+   const reading=this.#signals(id);
+   return reading?.dailyUsd===undefined || reading.dailyUsd>=limit ||
+    reading.dailyExpiresAt===undefined || reading.dailyExpiresAt-Date.now()<=60_000;
+  };
  }
  signals(key:string):KeySignals|undefined{
-  const quota=this.#reading(key,'quota')?.signals;
-  if(quota?.dailyUsd!==undefined)return quota;
-  const spend=this.#reading(key,'spend')?.signals;
-  if(spend?.dailyUsd===undefined)return quota;
-  return quota?{...quota,dailyUsd:spend.dailyUsd,dailyReset:spend.dailyReset,at:Math.min(quota.at,spend.at)}:spend;
+  return this.#signals(this.#selector(key,'evidence'));
+ }
+ #signals(id:string):KeySignals|undefined{
+  const proof=this.#evidence.get(id);
+  if(!proof)return;
+  const now=Date.now(),fresh=(reading:DailyReading|undefined)=>reading && reading.at<=now && reading.expires>now?reading:undefined;
+  const stored=fresh(proof.stored),status=fresh(proof.statusDaily),utc=fresh(proof.spend);
+  const daily=status && (!stored || status.reset>stored.reset || status.reset===stored.reset && status.at>=stored.at)?status:stored??utc;
+  const blocks=proof.live?.at!==undefined && proof.live.at<=now?proof.live.blocks:undefined;
+  const blockedModels=new Set<string>();
+  const clear=proof.clearStored;
+  let blocked=stored?.blocked;
+  if(blocked && stored && clear && clear.reset===stored.reset && clear.at>=stored.at && clear.at<=now && clear.expires>now)blocked=undefined;
+  if(blocks)for(const [model,expires] of blocks){
+   if(expires<=now)continue;
+   if(model===undefined)blocked=true;
+   else blockedModels.add(model);
+  }
+  if(!daily && !blocked && !blockedModels.size)return;
+  return {at:daily?.at??proof.live!.at,blockedModels,...(blocked?{keyBlocked:true}:{}),
+   ...(daily?{dailyUsd:daily.usd,dailyLimit:daily.limit,dailyReset:daily.reset,dailyObservedAt:daily.at,dailyExpiresAt:daily.expires,dailySource:daily.source}:{})};
  }
  modelShares(key:string){
-  return this.#reading(key,'spend')?.shares??[];
+  const shares=this.#evidence.get(this.#selector(key,'evidence'))?.shares,now=Date.now();
+  return shares && shares.at<=now && shares.expires>now?shares.limits:[];
  }
  observeSpend(key:string,report:SpendReport):void{
-  if(!this.#remember(key,'spend',report))return;
+  if(!this.#remember(key,report))return;
   const summary=this.cachedSummary(key)?.text??'';
   for(const callback of this.#listeners){
    try{callback(key,summary);}catch{/* A display cannot fail a spend query. */}
   }
  }
  observe(key:string,report:UsageReport):void {
-  this.#remember(key,'quota',report);
+  this.#remember(key,report);
   const history=this.#config.usageHistory,alerts=this.#config.quotaAlerts;
   const summary=this.#config.statusWidget || this.#listeners.size>0;
   if(!history && !alerts && !summary)return;

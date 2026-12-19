@@ -1,9 +1,11 @@
-import {THINKING_EFFORTS,realizesPriorityServiceTier,resolveModelServiceTier,serviceTierFamily,shouldSendServiceTier,type Effort,type Model,
-  type ServiceTier,type ServiceTierByFamily,type ServiceTierFamily} from '@oh-my-pi/pi-ai';
+import type {Effort,Model,ServiceTier,ServiceTierByFamily,ServiceTierFamily} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {OmniRouteModel} from './catalog.ts';
 import type {ModelChoice} from './model-inspector.ts';
 import {preservesWireId} from './model-diagnostics.ts';
+
+// Plain Node metadata consumers cannot load OMP's Bun SDK runtime.
+const sdk=process.versions.bun?await import('@oh-my-pi/pi-ai'):undefined;
 
 export type BrowserEffort=Effort|'off';
 export type BrowserTier='priority'|'flex'|'clear';
@@ -34,55 +36,64 @@ export function tierRouteEvidence(choice:ModelChoice):TierRouteEvidence {
 
 export function gatewayTierRoute(choice:ModelChoice,model:Model|undefined): model is Model {
   // Host classification alone cannot establish that a relay accepts the tier.
-  return !!model && model.id===choice.id && tierRouteEvidence(choice)==='codex' && serviceTierFamily(model)==='openai' &&
+  return !!model && model.id===choice.id && tierRouteEvidence(choice)==='codex' && sdk?.serviceTierFamily(model)==='openai' &&
     (model.api==='openai-responses' || model.api==='openai-completions');
 }
 
 /** What OMP's own /fast and /slow realize on the exact registered mapping: host facts only, never gateway evidence. */
 export type NativeTierToggle=
-  |{state:'unconfirmed';reason:'no-mapping'|'wire-id'}
+  |{state:'unconfirmed';reason:'no-mapping'|'wire-id'|'host-policy'}
   |{state:'unsupported';family?:ServiceTierFamily}
   |{state:'supported';family:ServiceTierFamily;priority:boolean;flex:boolean};
 export function nativeTierToggle(model:Model|undefined):NativeTierToggle {
   if(!model)return {state:'unconfirmed',reason:'no-mapping'};
   if(!preservesWireId(model))return {state:'unconfirmed',reason:'wire-id'};
-  const family=serviceTierFamily(model);
+  if(!sdk)return {state:'unconfirmed',reason:'host-policy'};
+  const family=sdk.serviceTierFamily(model);
   // Claude rows resolve to the anthropic family, but OMP realizes Fast only for a first-party provider.
-  const priority=!!family && realizesPriorityServiceTier('priority',model),flex=!!family && shouldSendServiceTier('flex',model);
+  const priority=!!family && sdk.realizesPriorityServiceTier('priority',model),flex=!!family && sdk.shouldSendServiceTier('flex',model);
   return family && (priority || flex)?{state:'supported',family,priority,flex}:{state:'unsupported',family};
 }
 
 /** The session's tier intent for this mapping's family and whether OMP would serialize it. Intent is never wire evidence. */
-export type TierDelivery='codex'|'unverified'|'withheld'|'not-sent';
-export function tierPreference(choice:ModelChoice,model:Model|undefined,tiers:Readonly<ServiceTierByFamily>|undefined):
-  {family:ServiceTierFamily;tier?:ServiceTier;delivery?:TierDelivery}|undefined {
-  if(!model || !tiers || !preservesWireId(model))return;
-  const family=serviceTierFamily(model);
+export type TierDelivery='codex'|'unverified'|'withheld'|'not-sent'|'overridden';
+export interface TierPreference {
+  family:ServiceTierFamily;
+  tier?:ServiceTier;
+  projected?:ServiceTier;
+  delivery?:TierDelivery;
+}
+export function tierPreference(choice:ModelChoice,model:Model|undefined,tiers:Readonly<ServiceTierByFamily>|undefined):TierPreference|undefined {
+  if(!sdk || !model || !tiers || !preservesWireId(model))return;
+  const family=sdk.serviceTierFamily(model);
   if(!family)return;
-  const tier=tiers[family];
+  const tier=tiers[family],route=tierRouteEvidence(choice);
+  const compat=model.compat;
+  const extraBody=model.api==='openai-completions' && compat && 'extraBody' in compat?compat.extraBody:undefined;
+  if(extraBody && Object.hasOwn(extraBody,'service_tier'))return {family,tier,delivery:'overridden'};
   if(!tier)return {family};
-  const wire=resolveModelServiceTier(tiers,model);
-  const sent=wire==='priority'?realizesPriorityServiceTier(wire,model):shouldSendServiceTier(wire,model);
-  const route=tierRouteEvidence(choice);
-  return {family,tier,delivery:!sent?'not-sent':route==='copilot-withheld'?'withheld':route};
+  const wire=sdk.resolveModelServiceTier(tiers,model);
+  const sent=wire==='priority'?sdk.realizesPriorityServiceTier(wire,model):sdk.shouldSendServiceTier(wire,model);
+  return {family,tier,projected:route==='copilot-withheld'||!sent?undefined:wire,
+    delivery:route==='copilot-withheld'?'withheld':!sent?'not-sent':route};
 }
 
 export function modelSwitchCapabilities(choice:ModelChoice,model:Model|undefined,host:ModelControlHost) {
   const mapped=choice.model;
   const efforts:BrowserEffort[]=[];
-  if(host.branch && host.thinking && model?.reasoning && mapped?.reasoning && !choice.details?.fixedEffort && !choice.details?.alwaysReasons){
+  if(sdk && host.branch && host.thinking && model?.reasoning && mapped?.reasoning && !choice.details?.fixedEffort && !choice.details?.alwaysReasons){
     const reviewed=mapped.thinking?.efforts,available=model.thinking?.efforts;
     if(reviewed && available){
-      for(const effort of THINKING_EFFORTS)if(reviewed.includes(effort) && available.includes(effort))efforts.push(effort);
+      for(const effort of sdk.THINKING_EFFORTS)if(reviewed.includes(effort) && available.includes(effort))efforts.push(effort);
       const compatOff=(candidate:OmniRouteModel|Model)=>candidate.compat && 'reasoningDisableMode' in candidate.compat &&
         candidate.compat.reasoningDisableMode==='none-effort';
       if(efforts.length && (model.api==='anthropic-messages' || compatOff(mapped) && compatOff(model)))efforts.push('off');
     }
   }
   const tiers:BrowserTier[]=[];
-  if(host.branch && host.tiers && gatewayTierRoute(choice,model)){
-    if(realizesPriorityServiceTier('priority',model))tiers.push('priority');
-    if(shouldSendServiceTier('flex',model))tiers.push('flex');
+  if(sdk && host.branch && host.tiers && gatewayTierRoute(choice,model)){
+    if(sdk.realizesPriorityServiceTier('priority',model))tiers.push('priority');
+    if(sdk.shouldSendServiceTier('flex',model))tiers.push('flex');
     if(tiers.length)tiers.push('clear');
   }
   return {efforts,tiers};
