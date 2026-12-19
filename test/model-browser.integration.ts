@@ -63,7 +63,7 @@ async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],healt
       notify:(message:string)=>{notices.push(message);},
       custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{
         const {promise,resolve}=Promise.withResolvers<void>();
-        const root=await factory({size},undefined,undefined,resolve);
+        const root=await factory({size},undefined,undefined,resolve).catch(error=>{failure=error;throw error;});
         const term=createTestTerminal(()=>({layer:root}),size());
         try{
           term.focus(root);
@@ -273,6 +273,56 @@ test('details separate the native tier toggle, gateway evidence, session intent 
   },{inspection:{requestedModel:atlas,requestedTier:'priority',servedTier:'default'}});
 });
 
+test('the local browser distinguishes effective Vision from mapped Vision and predicts the tier without a request',async()=>{
+  await display(async({term,screen,state,resize,switched,healthIds,changes})=>{
+    resize(180,40);state.openai='ultrafast';
+    const atlasModel=state.models.find(model=>model.id===atlas)!;
+    state.models=state.models.map(model=>model===atlasModel?{...model,api:'openai-responses',contextWindow:64000}:model);
+    term.press('enter');
+    const facts=allFacts(term,screen);
+    expect(facts).toMatch(/Vision wire: OMP can send images.*acceptance untested/i);
+    expect(facts).toContain('OMP projected window: 64,000 tokens');
+    expect(facts).toMatch(/Projected request tier: Priority/);
+    expect(facts).toContain('Last request tier: Requested: priority · Reported: default · Mismatch: not confirmed');
+    state.credential=false;term.press('home');
+    expect(allFacts(term,screen)).not.toContain('Projected request tier: Priority');
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
+  },{inspection:{requestedModel:atlas,requestedTier:'priority',servedTier:'default'}});
+});
+
+test('an unverified OpenAI relay distinguishes no session override from a projected but unverified request',async()=>{
+  const relay='another/gpt-6.2';
+  await display(async({term,screen,state,resize,changes,switched,healthIds})=>{
+    resize(180,40);state.openai=undefined;
+    query(term,relay);term.press('enter');
+    const clear=allFacts(term,screen);
+    expect(clear).toContain('Projected request tier: None · no session override');
+    state.openai='ultrafast';term.press('home');
+    const projected=allFacts(term,screen);
+    expect(projected).toContain('Projected request tier: Priority · resolves from Ultrafast · gateway support unverified');
+    expect(projected).not.toContain('Eligible to request');
+    expect(changes).toEqual([]);expect(switched).toEqual([]);expect(healthIds).toEqual([]);
+  },{extra:[{id:relay,owned_by:'vendor'}]});
+});
+
+test('comparison keeps mapped Vision visible when the exact native guard omits images',async()=>{
+  const mirror='vendor/deepseek-v4-flash';
+  await display(async({term,screen,state,resize,switched,healthIds})=>{
+    resize(180,40);
+    state.models=state.models.map(model=>model.id===mirror && model.api==='openai-completions'?
+      {...model,compat:{...model.compat,stripImageInput:true}}:model);
+    query(term,mirror);term.press('enter');
+    const mirrorFacts=allFacts(term,screen);
+    expect(mirrorFacts).toContain('Vision: Native mapped');
+    expect(mirrorFacts).toContain('Vision wire: OMP omits images on this route');
+    term.press('escape');term.press('c');
+    query(term,atlas);term.press('c');term.press('v');
+    const comparison=allFacts(term,screen);
+    expect(comparison).toMatch(/Vision wire\s+OMP omits images.*OMP can send images/);
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);
+  },{extra:[{id:mirror,owned_by:'vendor',input_modalities:['text','image'],capabilities:{vision:true}}]});
+});
+
 test('a Copilot relay shows inherited tier intent as withheld rather than as a wire request',async()=>{
   await display(async({term,screen,resize,state,switched,changes})=>{
     state.openai='priority';resize(180,40);
@@ -282,6 +332,7 @@ test('a Copilot relay shows inherited tier intent as withheld rather than as a w
     expect(relay).toContain('Native tier toggle: Host supported · OpenAI family · /fast Priority, /slow Flex');
     expect(relay).toContain('Gateway tier evidence: Withheld · extension strips service_tier for GitHub Copilot');
     expect(relay).toContain('Tier preference: Priority · OpenAI session intent; withheld for GitHub Copilot');
+    expect(relay).toContain('Projected request tier: None · withheld for GitHub Copilot');
     expect(relay).not.toContain('Last request tier');
     term.press('s');
     expect(screen()).toContain('Tier preference: Priority (OpenAI, inherited) · withheld for GitHub Copilot');

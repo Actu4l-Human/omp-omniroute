@@ -1,6 +1,7 @@
 export const modelQueryCapabilities=['attachment','reasoning','structured_output','temperature','thinking','tool_calling','vision'] as const;
 export const modelQueryKinds=['chat','audio','embedding','image','moderation','music','rerank','video'] as const;
 export const modelQueryDefaultLimit=20,modelQueryMaxLimit=100;
+export type ModelQueryAvailability='unmarked'|'cached'|'incomplete';
 
 interface ModelQueryBody {
   capabilities?:typeof modelQueryCapabilities[number][];

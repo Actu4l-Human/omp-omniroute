@@ -4,9 +4,13 @@ import {directMediaRoute,PROVIDER,type Catalog,type ModelMetadata,type OmniRoute
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {hasVerifiedVideoRead,videoInputEvidence,inspectedHostModel,manualCompaction,modelDiagnostics,structuredOutputCaution,type ModelTierInspection} from './model-diagnostics.ts';
+import {contextEvidence,exactHostModel,hasVerifiedVideoRead,inspectedHostModel,lastRoutedWindow,localHostModels,manualCompaction,
+  modelAvailabilityLabel,modelCoolingDown,modelDiagnostics,modelPolicyTarget,modelRoleEvidence,preservesWireId,structuredOutputCaution,
+  tierObservation,videoInputEvidence,visionWireEvidence,type ModelAvailability,type ModelTierInspection} from './model-diagnostics.ts';
 import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
-import type {ModelControlHost} from './model-switch.ts';
+import {nativeTierToggle,tierPreference,tierRouteEvidence,type ModelControlHost} from './model-switch.ts';
+import {branchRevision} from './recovery.ts';
+import type {RequestRecord} from './telemetry.ts';
 
 const speechPrefix='omniroute-speech/';
 const primaryPrefix=`${PROVIDER}/`;
@@ -29,13 +33,19 @@ export function resolveModelTarget(catalog:Catalog,input:string):Target {
   return {id:input.startsWith(primaryPrefix)?input.slice(primaryPrefix.length):input,speech:false};
 }
 
-export function inspectedModel(catalog:Catalog,{id,speech}:Target,registered?:Model) {
+function modelChoice(catalog:Catalog,{id,speech}:Target):ModelChoice {
   const details=speech?catalog.speechTwins?.get(id):catalog.metadata.get(id);
-  const reasons=speech?undefined:catalog.rejections.get(id);
-  if(!details && !reasons)return;
   const model=details && catalog.models.find(row=>row.id===id && row.kind===details.kind);
-  const selector=(speech?speechPrefix:primaryPrefix)+id;
-  if(!model || !details)return {selector,reasons};
+  return {id,speech,selector:(speech?speechPrefix:primaryPrefix)+id,details,model};
+}
+
+export function inspectedModel(catalog:Catalog,target:Target,registered?:Model) {
+  return inspectionEntry(catalog,modelChoice(catalog,target),registered);
+}
+
+function inspectionEntry(catalog:Catalog,{id,speech,selector,details,model}:ModelChoice,registered?:Model) {
+  const reasons=speech?undefined:catalog.rejections.get(id);
+  if(!model || !details)return reasons?{selector,reasons}:undefined;
   const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel}=model;
   const video=videoInputEvidence(model,details);
   const mapping={api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,
@@ -46,6 +56,54 @@ export function inspectedModel(catalog:Catalog,{id,speech}:Target,registered?:Mo
   const manual=manualCompaction(details),caution=structuredOutputCaution(model,details);
   return {selector,details,reasons,mapping:{...mapping,...(caution?{structuredOutputCaution:caution}:{}),reasoning:reasoningEvidence(id,details,model),
     capabilitySupport:capabilitySupport(model,details),...(manual?{manualCompaction:manual}:{})}};
+}
+
+interface LocalInspectionOptions {
+  baseUrl:string;
+  current:()=>boolean;
+  availability?:ModelAvailability;
+  latestInspection?:()=>ModelTierInspection|undefined;
+  getServiceTiers?:ExtensionAPI['getServiceTiers'];
+  requests?:readonly RequestRecord[];
+}
+
+/** This projection consults only the passed discovery snapshot and read-only native session APIs. */
+export function inspectLocalModel(ctx:ExtensionContext,catalog:Catalog,target:Target,options:LocalInspectionOptions) {
+  if(!options.current())return;
+  const choice=modelChoice(catalog,target),{id,speech,model,details}=choice;
+  const availability=options.availability??'unverified';
+  const source=modelAvailabilityLabel[availability];
+  if(!model || !details){
+    const entry=inspectionEntry(catalog,choice);
+    if(entry)return {...entry,mapping:{source,hostRow:'Skipped by local catalog policy'}};
+    return;
+  }
+  const active=availability==='current'?(ctx.models?.current?.()??ctx.model):undefined;
+  const match=(candidate:Model)=>candidate.baseUrl===options.baseUrl;
+  const selected=inspectedHostModel(active,id,speech,model.api);
+  const available=availability==='current'?exactHostModel(localHostModels(ctx,details.kind!=='chat'),model,speech,match):undefined;
+  const activeExact=selected && match(selected) && (selected.kind??'chat')===(model.kind??'chat')?selected:undefined;
+  const effective=activeExact??available;
+  const exact=effective && preservesWireId(effective)?effective:undefined;
+  const cooling=available && modelCoolingDown(ctx,available);
+  const vision=details.kind==='chat'?visionWireEvidence(exact):undefined;
+  const observed=availability==='current' && !speech && details.kind==='chat'?options.latestInspection?.():undefined;
+  const preference=exact && details.kind==='chat'?tierPreference(choice,exact,options.getServiceTiers?.()):undefined;
+  const context=details.limits?contextEvidence(details,exact,undefined,availability==='current'?model.maxContextWindow:undefined):undefined;
+  const entry=inspectionEntry(catalog,choice,effective)!;
+  if(!options.current())return;
+  return {...entry,mapping:{...entry.mapping,source,
+    hostRow:effective && !exact?'Wire ID overridden · not an exact choice':cooling?'Cooling down · not selectable here':
+      available?activeExact?'Active and available in OMP':'Available in OMP · session --models scope not verified':
+      activeExact?'Active · not currently selectable':'No confirmed selectable OMP row',
+    effectiveContext:context && {...context,source:exact?(activeExact?'active':'projection'):'unknown',
+      lastRouted:availability==='current' && details.kind==='chat' && options.requests?lastRoutedWindow(options.requests,id):undefined},
+    ...(vision?{visionWire:vision}:{}),
+    ...(exact?{effectivePromotionTarget:modelPolicyTarget(exact.contextPromotionTarget,model.contextPromotionTarget),
+      effectiveCompactionModel:modelPolicyTarget(exact.compactionModel,model.compactionModel)}:{}),
+    roleEligibility:available && exact && preservesWireId(available) && !cooling?modelRoleEvidence(exact,details):'Not verified for a selectable exact route',
+    ...(details.kind==='chat'?{nativeTierToggle:nativeTierToggle(exact),gatewayTierEvidence:tierRouteEvidence(choice)}:{}),
+    ...(preference?{tierPreference:preference}:{}),...(observed?.requestedModel===id?{lastRequestTier:tierObservation(observed)}:{})}};
 }
 
 /** `host-gated`: OMP has a lane for this route, but only after deployment, freshness and trust checks pass. */
@@ -260,6 +318,9 @@ export interface ModelBrowserOptions {
   latestInspection?:()=>ModelTierInspection|undefined;
   /** Recheck credential generation, discovery authority and ownership before each native change. */
   canSwitch?:(model?:Model)=>boolean;
+  /** Effective scoped discovery evidence; cached details must not authorize a switch. */
+  availability?:()=>ModelAvailability;
+  requests?:()=>readonly RequestRecord[];
 }
 
 /** RPC can expose custom UI yet decline to mount its factory. Do not load pi-tui in that case. */
@@ -270,11 +331,14 @@ export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,cata
   if(signal?.aborted || !current())return true;
   const manager=ctx.sessionManager,owner=manager?.getSessionId?.(),registry=ctx.modelRegistry;
   const credentialGeneration=registry?.authStorage?.credentials?.generation;
+  const branch=branchRevision(ctx);
   const dialog=new AbortController();
   const active=signal?AbortSignal.any([signal,dialog.signal]):dialog.signal;
-  const live=(model?:Model)=>!active.aborted && ctx.modelRegistry===registry && ctx.sessionManager===manager && owner===manager?.getSessionId?.() && current(model);
-  const canSwitch=(model?:Model)=>live(model) && registry?.authStorage?.credentials?.generation===credentialGeneration &&
-    options?.canSwitch?.(model)!==false;
+  const live=(model?:Model)=>!active.aborted && ctx.modelRegistry===registry && ctx.sessionManager===manager && owner===manager?.getSessionId?.() &&
+    branch===branchRevision(ctx) && registry?.authStorage?.credentials?.generation===credentialGeneration && current(model);
+  const available=()=>options?.availability?.()??(options?.canSwitch?.()!==false?'current':'unverified');
+  const canSwitch=(model?:Model)=>live(model) && available()==='current' && options?.canSwitch?.(model)!==false &&
+    (!model || !modelCoolingDown(ctx,model));
   let mounted=false,policyId:string|undefined;
   try {
     await ctx.ui.custom<void>(async(ui,_theme,_keys,done)=>{
@@ -289,8 +353,9 @@ export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,cata
         tiers:typeof pi.getServiceTiers==='function' && typeof pi.setServiceTier==='function'?
           {get:()=>pi.getServiceTiers(),set:value=>pi.setServiceTier('openai',value==='clear'?undefined:value)}:undefined};
       return modelBrowser({choices:modelChoices(catalog,diff),rejections:catalog.rejections,size:()=>ui.size(),signal:active,current:live,store,health,
-        controls,latestInspection:options?.latestInspection,
-        registered:()=>ctx.models?.list()??[],idle:()=>!!owner && !!registry && ctx.isIdle?.()===true && !ctx.hasPendingMessages?.(),
+        controls,latestInspection:options?.latestInspection,availability:available,
+        coolingDown:model=>modelCoolingDown(ctx,model),requests:options?.requests,
+        registered:includeSpecialty=>localHostModels(ctx,includeSpecialty),idle:()=>!!owner && !!registry && ctx.isIdle?.()===true && !ctx.hasPendingMessages?.(),
         configure:store?.update && policy?id=>{policyId=id;done();}:undefined,
         select:model=>pi.setModel(model),close:done});
     },{overlay:true,signal:active});

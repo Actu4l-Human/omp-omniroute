@@ -1,6 +1,9 @@
+import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
+import {catalogKind,skipDescriptions,type Catalog} from './catalog.ts';
 import {commandWords} from './command-args.ts';
-import {asRecord,GatewayError} from './gateway.ts';
-import {isQueryModelId,modelQueryDefaultLimit,validModelQuery} from './model-query-input.ts';
+import {asRecord,GatewayError,type OperationOptions} from './gateway.ts';
+import {inspectLocalModel} from './model-inspector.ts';
+import {isQueryModelId,modelQueryDefaultLimit,validModelQuery,type ModelQueryAvailability} from './model-query-input.ts';
 import type {Operation,OperationReport} from './operations.ts';
 
 const usage='Usage: /omniroute model query [--vision] [--tools] [--context <tokens|Nk>] [--capability <name[,name]>] '+
@@ -42,6 +45,86 @@ function modelQueryArgs(args:string):unknown{
 
 const refreshNotice='Refresh the live catalog for the active credential before querying gateway models with this tool.';
 
+interface ShortlistRow {id:string;local:'mapped'|'skipped'|'absent'|'unverified';speech:boolean;mappable:boolean}
+const localLabels:Record<ShortlistRow['local'],string>={mapped:'mapped locally',skipped:'skipped by local policy',absent:'gateway only',unverified:'local mapping unverified'};
+
+function localMatch(row:Record<string,unknown>,id:string,catalog:Catalog|undefined):ShortlistRow {
+  const kind=catalogKind(row);
+  const speech=kind==='tts' && !!catalog?.speechTwins?.has(id);
+  const primary=catalog?.metadata.get(id),details=speech?catalog?.speechTwins?.get(id):primary;
+  const mapped=!!details && (kind===details.kind || row.type===undefined && row.api_format===undefined && row.supported_endpoints===undefined);
+  // A bare twin ID is not evidence for either specialty direction. Keep it in the report but don't choose for the operator.
+  const ambiguous=!!catalog?.speechTwins?.has(id) && kind!=='tts' && kind!=='stt';
+  return {id,speech,mappable:mapped && !ambiguous,local:!catalog?'unverified':mapped?'mapped':catalog.rejections.has(id)?'skipped':'absent'};
+}
+
+function observedShortlistNote(availability:ModelQueryAvailability|undefined):string {
+  if(availability==='incomplete')return 'Gateway marked this shortlist incomplete or partial. Local drill-in is unavailable.';
+  if(availability==='cached')return 'Gateway marked this shortlist cached or fallback. Local drill-in is unavailable.';
+  return availability==='unmarked'?'Gateway supplied no fallback marker; this is not proof of freshness or completeness.':
+    'Gateway shortlist freshness was not verified. Local drill-in is unavailable.';
+}
+
+async function drillIn(op:Operation,catalog:Catalog,selected:ShortlistRow):Promise<void>{
+  const current=()=>!op.signal.aborted && op.current() && op.catalogCurrent() && op.catalog===catalog;
+  if(!current() || !op.interactive || !selected.mappable)return;
+  const requests=op.requests;
+  const entry=inspectLocalModel(op.ctx,catalog,selected,{baseUrl:op.config.baseUrl,current,availability:'current',
+    latestInspection:()=>requests?.[0],getServiceTiers:(op as Operation & {getServiceTiers?:ExtensionAPI['getServiceTiers']}).getServiceTiers,
+    requests});
+  if(!entry?.details || !current())return;
+  const {mapping,selector,details}=entry;
+  const rows:OperationReport['rows']=[{cells:['Exact selector',selector]},{cells:['Kind',details.kind]}];
+  const add=(label:string,value:string|number|undefined)=>{if(value!==undefined)rows.push({cells:[label,String(value)]});};
+  if(mapping && 'input' in mapping){
+    add('Source',mapping.source);
+    add('OMP row',mapping.hostRow);
+    add('Mapped input',mapping.input.join(', '));
+    add('API',mapping.api);
+    add('Pricing',details.pricingStatus==='estimated'?`Estimated $${details.cost.input} input / $${details.cost.output} output per 1M tokens`:
+      details.creditMetered?'Unknown · provider credits':details.pricingStatus==='variable'?'Variable · depends on routed model':'Unknown');
+    add('Vision wire',mapping.visionWire);
+    add('Role eligibility',mapping.roleEligibility);
+    add('Formats',mapping.speechFormats?.join(', '));
+    add('Mapped promotion target',mapping.contextPromotionTarget);
+    add('Mapped compactor',mapping.compactionModel);
+    if('effectivePromotionTarget' in mapping && mapping.effectivePromotionTarget!==mapping.contextPromotionTarget)
+      add('OMP promotion target',mapping.effectivePromotionTarget??'Not configured');
+    if('effectiveCompactionModel' in mapping && mapping.effectiveCompactionModel!==mapping.compactionModel)
+      add('OMP compactor',mapping.effectiveCompactionModel??'Not configured');
+    if(mapping.snapcompactShape){
+      const {variant,frameSize}=mapping.snapcompactShape;
+      add('OMP Snapcompact shape',`${variant}${frameSize?` · edge ${frameSize}px`:''} · configured, not observed`);
+    }
+    const limits=mapping.effectiveContext;
+    if(limits){
+      add('Gateway declared context length',limits.declaredContext);
+      add('Gateway declared input cap',limits.declaredInput);
+      add('Gateway declared output cap',limits.declaredOutput);
+      add('Mapped input window',limits.verifiedContext?limits.mappedWindow:`${limits.mappedWindow} · fallback; not verified`);
+      add('Configured output cap',limits.outputCap);
+      add(limits.source==='active'?'OMP active window':limits.source==='projection'?'OMP projected window':'OMP window',limits.window??'Unknown');
+      add('Usable input window',limits.usableInput??'Unknown');
+      add('Last routed window',limits.lastRouted);
+    }
+    if(details.kind==='chat'){
+      const preference=mapping.tierPreference;
+      const toggle=mapping.nativeTierToggle;
+      if(toggle)add('Native tier toggle',toggle.state==='supported'?
+        [toggle.priority?'Priority':undefined,toggle.flex?'Flex':undefined].filter(Boolean).join(' · '):
+        toggle.state==='unsupported'?'Unsupported on this exact mapping':'Unconfirmed');
+      add('Gateway tier evidence',mapping.gatewayTierEvidence==='codex'?'Codex route · key or connection may override':
+        mapping.gatewayTierEvidence==='copilot-withheld'?'GitHub Copilot · extension withholds session tier':'Not verified for this route');
+      add('Tier preference',preference?`${preference.family} · ${preference.tier??'no session override'}`:'Unverified');
+      add('Projected request tier',preference?.projected??(preference?.delivery==='withheld'?'None · withheld for GitHub Copilot':
+        preference?.delivery==='overridden'?'Unverified · local request fields override the tier':preference?'None':'Unverified'));
+      add('Last request tier',mapping.lastRequestTier);
+    }
+  }
+  await op.report({title:'omniroute · local model details',headers:['Measure','Value'],rows,
+    notes:['Opened from the gateway shortlist using the current exact local mapping. No extra lookup or model switch.']});
+}
+
 async function query(op:Operation,body:unknown,native:boolean):Promise<void>{
   if(!op.current() || op.signal.aborted)return;
   if(!validModelQuery(body))throw new GatewayError(native?'Invalid gateway model filters. Supply only documented structured filters.':usage,'config');
@@ -53,8 +136,11 @@ async function query(op:Operation,body:unknown,native:boolean):Promise<void>{
   const currentCatalog=()=>op.catalogCurrent();
   if(native && !currentCatalog())throw new GatewayError(refreshNotice,'config');
   let payload:unknown;
+  let availability:ModelQueryAvailability|undefined;
+  const request:OperationOptions & {onCatalogAvailability:(value:ModelQueryAvailability)=>void}={method:'POST',body,maxBytes:2*1024*1024,
+    onCatalogAvailability:value=>{availability=value;}};
   try{
-    payload=await op.request('models/query',{method:'POST',body,maxBytes:2*1024*1024},native?currentCatalog:undefined);
+    payload=await op.request('models/query',request,native?currentCatalog:undefined);
   }catch(error){
     if(!op.current() || op.signal.aborted)return;
     if(error instanceof GatewayError){
@@ -76,25 +162,44 @@ async function query(op:Operation,body:unknown,native:boolean):Promise<void>{
   if(root?.object!=='list' || root.error!==undefined || root.allowed===false || !Array.isArray(data) ||
     data.length>(body.limit??modelQueryDefaultLimit))throw invalid();
   const rows:OperationReport['rows']=[],seen=new Set<string>();
+  const choices:ShortlistRow[]|undefined=!native && op.interactive && availability==='unmarked' && catalog?[]:undefined;
   let clipped=false;
-  for(const row of data){
-    const id=asRecord(row)?.id;
-    if(!isQueryModelId(id) || op.hasSecret(id) || op.safe(id,300)!==id || seen.has(id))continue;
-    const mapped=catalog?.metadata.has(id)===true;
+  for(const value of data){
+    const row=asRecord(value),id=row?.id;
+    if(!row || !isQueryModelId(id) || op.hasSecret(id) || op.safe(id,300)!==id)continue;
+    const match=localMatch(row,id,catalog),identity=!native && match.speech?`/${id}`:id;
+    if(seen.has(identity))continue;
     if(native){
       // A gateway row never grants OMP visibility or supplies tool-visible metadata.
-      if(!mapped)continue;
+      if(match.local!=='mapped')continue;
       if(rows.length===25){clipped=true;break;}
       rows.push({cells:[id]});
     }else{
-      const local=!catalog?'unverified':mapped?'mapped':catalog.rejections.has(id)?'skipped':'absent';
-      rows.push({cells:[id,local]});
+      const reasons=match.local==='skipped'?catalog?.rejections.get(id):undefined;
+      let notes:string[]|undefined;
+      if(reasons?.length)notes=reasons.map(reason=>skipDescriptions[reason]);
+      else if(match.speech)notes=['Speech twin · distinct from the same-ID transcription row.'];
+      else if(match.local==='mapped' && !match.mappable)notes=['Audio direction is ambiguous. No exact local detail can be selected.'];
+      rows.push({cells:[id,match.local],...(notes?{details:notes}:{})});
+      choices?.push(match);
     }
-    seen.add(id);
+    seen.add(identity);
+  }
+  if(catalog && choices?.some(choice=>choice.mappable)){
+    const labels=choices.map(({id,speech,local,mappable},index)=>`${index+1}. ${id}${speech?' [speech]':''} · `+
+      (local==='mapped' && !mappable?'audio direction unverified':localLabels[local]));
+    const choice=await op.choose('Gateway shortlist · choose a row to inspect local details',labels,'private');
+    if(!op.current() || op.signal.aborted || !op.catalogCurrent() || op.catalog!==catalog)return;
+    if(choice===undefined)return;
+    const selected=choices[labels.indexOf(choice)];
+    if(!selected)return;
+    if(selected.mappable){await drillIn(op,catalog,selected);return;}
+    op.notify('No exact local mapping can be inspected for this shortlist row. No extra request was sent.','info');
   }
   await op.report({title:'omniroute · gateway model shortlist',headers:native?['Gateway ID']:['Gateway ID','Local catalog'],rows,
-    empty:native?'No currently mapped models matched the gateway shortlist.':'No displayable models matched for the active gateway credential.',
-    notes:['Matches are scoped to the active gateway credential. This does not change the OMP catalog.',
+    empty:native?'No currently mapped models matched the gateway shortlist. This is not proof of absence.':
+      'No displayable matches in this shortlist. This is not proof of absence.',
+    notes:['Matches are scoped to the active gateway credential. This does not change the OMP catalog.',observedShortlistNote(availability),
       ...(native?['Only currently mapped models are shown.']:!catalog?['Local mapping not verified for the active credential.']:[]),
       ...(clipped?['Additional mapped results did not fit. Use a narrower gateway query.']:[])]});
 }

@@ -3,6 +3,8 @@ import {modelTokenizers} from './model-metadata.ts';
 import {cacheLifetime} from './context-metrics.ts';
 import {explorerCommands} from './explorer.ts';
 import {GatewayError} from './gateway.ts';
+import {contextEvidence,exactHostModel,inspectedHostModel,lastRoutedWindow,localHostModels,modelCoolingDown,preservesWireId} from './model-diagnostics.ts';
+import {sameModel} from './model-switch.ts';
 import {runGatewayModelTool} from './model-query.ts';
 import {modelQueryCapabilities,modelQueryKinds,modelQueryMaxLimit} from './model-query-input.ts';
 import {nativeTextLimit,type NativeAction} from './native-api.ts';
@@ -56,22 +58,30 @@ export async function countLocalText(input:string,encoding:unknown){
 
 /** All numbers here come from OMP and the current key's catalog, not a tokenizer POST. */
 export async function showPreflight(op:Operation,model?:string,outputTokens?:number):Promise<void>{
-  const {ctx}=op,{exact,meta,selected,current}=preflightTarget(op,model);
+  const {ctx,catalog}=op,{exact,meta,selected}=preflightTarget(op,model);
+  const selectedNow=()=>ctx.models?.current?.()??ctx.model;
   const usage=ctx.getContextUsage?.(),breakdown=await ctx.getContextBreakdown?.();
-  if(!op.current() || !op.catalogCurrent())return;
-  const sameModel=!breakdown?.model || breakdown.model.id===selected?.id && breakdown.model.provider===selected?.provider;
-  const tokens=sameModel?breakdown?.usedTokens??usage?.tokens:usage?.tokens;
+  const live=selectedNow();
+  if(!op.current() || !op.catalogCurrent() || op.catalog!==catalog || !sameModel(live,selected) ||
+    live?.contextWindow!==selected?.contextWindow || live?.tokenizer!==selected?.tokenizer ||
+    breakdown?.model && !sameModel(breakdown.model,selected))return;
+  const tokens=breakdown?.usedTokens??usage?.tokens;
   if(!count(tokens))throw new GatewayError('The host has no current context estimate. No token-counting request sent.','config');
   const rows:OperationReport['rows']=[],notes:string[]=[];
   const add=(key:string,value:string|number)=>rows.push({cells:[key,String(value)]});
   add('Estimated context',tokens);
-  if(current && selected?.tokenizer)add('OMP tokenizer',selected.tokenizer);
+  const mapped=catalog.models.find(row=>row.id===exact && row.kind==='chat');
+  const sameSource=(row:NonNullable<typeof selected>)=>row.baseUrl===op.config.baseUrl && preservesWireId(row);
+  const active=inspectedHostModel(live,exact,false,mapped?.api);
+  const exactActive=active && sameSource(active)?active:undefined;
+  const exactRow=exactActive??(mapped && exactHostModel(localHostModels(ctx,false),mapped,false,row=>sameSource(row) && !modelCoolingDown(ctx,row)));
+  if(exactActive?.tokenizer)add('OMP tokenizer',exactActive.tokenizer);
   const reading=op.activity?.calibration(exact,op.activityScope);
   if(reading){
     const {latest,factor,affinityChanged}=reading;
     if(latest.estimate!==undefined)add('Last estimate → measured prompt',`${latest.estimate} → ${latest.reported} tokens`);
     if(affinityChanged)notes.push('Serving route changed. Earlier tokenizer estimates and prompt-cache affinity may no longer apply.');
-    if(factor && current){
+    if(factor && exactActive){
       add('Cautious input estimate',Math.ceil(tokens*factor));
       notes.push(`Three recent prompts exceeded their local estimates. Median difference: +${Math.round((factor-1)*100)}%. OMP’s limits are unchanged.`);
     }
@@ -81,29 +91,38 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
     if(latest.writeUsd!==undefined)add('Last cache write · estimate',amount(latest.writeUsd));
     if(latest.netSavedUsd!==undefined)add('Net vs uncached · estimate',amount(latest.netSavedUsd));
   }
-  if(breakdown && sameModel){
+  if(breakdown){
     for(const item of breakdown.categories)if(Object.hasOwn(categories,item.id)&&count(item.tokens))add(categories[item.id],item.tokens);
     if(count(breakdown.freeTokens))add('Active free tokens',breakdown.freeTokens);
     if(count(breakdown.thresholdTokens))add('Auto-compaction threshold',breakdown.thresholdTokens);
     if(count(breakdown.autoCompactBufferTokens))add('Compaction reserve',breakdown.autoCompactBufferTokens);
-    if(count(breakdown.snapcompact?.savedTokens))add('Estimated wire savings',breakdown.snapcompact.savedTokens);
+    if(count(breakdown.snapcompact?.savedTokens))add('Estimated local compaction savings',breakdown.snapcompact.savedTokens);
   }
-  const limits=meta.limits;
-  if(limits?.contextLength || limits?.maxInputTokens){
-    add('Target input window',limits.contextWindow);
-    if(tokens>limits.contextWindow)notes.push('Current context exceeds the target input window.');
-  }else notes.push('Target input capacity is unknown; the host fallback is not a verified ceiling.');
-  const last=op.requests.find(row=>row.requestedModel===exact && row.contextWindow!==undefined);
-  if(last?.contextWindow && (last.contextWindowBelowRequested || limits && last.contextWindow<limits.contextWindow)){
-    add('Last routed window',last.contextWindow);
-    notes.push(`The last observed route reported a smaller window${tokens>last.contextWindow?' and current context exceeds it':''}. A future route may differ.`);
+  const sameBreakdown=breakdown?.model && exactActive && sameModel(breakdown.model,exactActive);
+  const limits=contextEvidence(meta,exactRow,exactActive?(sameBreakdown && breakdown.contextWindow>0?breakdown.contextWindow:usage?.contextWindow):undefined,
+    mapped?.maxContextWindow);
+  if(limits.declaredContext!==undefined)add('Gateway declared context length',limits.declaredContext);
+  if(limits.declaredInput!==undefined)add('Gateway declared input cap',limits.declaredInput);
+  if(limits.declaredOutput!==undefined)add('Gateway declared output cap',limits.declaredOutput);
+  if(limits.mappedWindow!==undefined)add('Mapped input window',limits.verifiedContext?limits.mappedWindow:`${limits.mappedWindow} · fallback; not verified`);
+  if(limits.window!==undefined)add(exactActive?'OMP active window':'OMP projected window',limits.window);
+  if(limits.usableInput!==undefined){
+    add('Usable input window',limits.usableInput);
+    if(tokens>limits.usableInput)notes.push('Estimated context exceeds the usable input window.');
+  }else notes.push('Effective input capacity is unknown. A mapped or host fallback is not a verified ceiling.');
+  if(limits.outputCap!==undefined)add('Configured output cap',limits.outputCap);
+  const last=lastRoutedWindow(op.requests,exact);
+  if(last!==undefined){
+    add('Last routed window',last);
+    notes.push(`The last observed route reported a ${last}-token window${tokens>last?' that estimated context exceeds':''}. A future route may differ.`);
   }
-  if(!current)notes.push('Occupancy and compaction are for the active model. Target tokenization may differ.');
+  if(!exactActive)notes.push('Occupancy and compaction are for the active model. Target tokenization may differ.');
+  if(outputTokens!==undefined && limits.outputCap!==undefined && outputTokens>limits.outputCap)
+    notes.push('Requested output exceeds the model’s configured output cap.');
   const rate=rates(meta,tokens);
   if(rate){
     add('Next input · uncached',amount(tokens*rate.input/1e6));
     if(outputTokens!==undefined){
-      if(limits && outputTokens>limits.maxTokens)notes.push('Requested output exceeds the model’s configured output cap.');
       add('Input + proposed output',amount((tokens*rate.input+outputTokens*rate.output)/1e6));
     }else add('Per 1,000 output tokens',amount(rate.output/1000));
     notes.push('Catalog estimate only. Excludes retries, cache effects and uncounted new input.');

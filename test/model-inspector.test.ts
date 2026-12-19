@@ -3,7 +3,7 @@ import test from 'node:test';
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
-import {chooseModel,inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
+import {chooseModel,inspectLocalModel,inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
 import {tierObservation,type ModelTierInspection} from '../src/model-diagnostics.ts';
 import type {ModelOverride} from '../src/overrides.ts';
 
@@ -26,6 +26,36 @@ test('text model inspection reports only exact selected host diagnostics without
   assert.doesNotMatch(JSON.stringify(mapping),/private/);
   for(const model of [{...registered,id:`${id}-other`},{...registered,provider:'openai'},{...registered,api:'openai-completions'}] as Model[]){
     assert.equal(inspectedModel(catalog,target,model)?.mapping?.tokenizer,undefined);
+  }
+});
+
+test('the native snapcompact preference in inspection is not a new remote compaction capability',()=>{
+  const target={id,speech:false};
+  const model={...registered,remoteCompaction:undefined,snapcompactShape:{variant:'8x8u-bw',frameSize:768}};
+  const mapping=inspectedModel(catalog,target,model)?.mapping;
+  assert.match(JSON.stringify(mapping),/snapcompactShape.*8x8u-bw.*768/);
+  assert.equal(mapping?.remoteCompaction,undefined);
+});
+
+test('local inspection does not project a cached, foreign or duplicate host row',()=>{
+  const target={id,speech:false};
+  const ctx={models:{list:()=>[registered]}} as unknown as ExtensionContext;
+  const base={baseUrl:config.baseUrl,current:()=>true};
+  for(const availability of ['cached','incomplete','unverified'] as const){
+    const entry=inspectLocalModel(ctx,catalog,target,{...base,availability,
+      latestInspection:()=>assert.fail('degraded catalog cannot confirm recent request evidence')});
+    assert.match(entry?.mapping?.hostRow??'',/No confirmed/);
+    assert.doesNotMatch(JSON.stringify(entry?.mapping),/configured streaming|o200k/);
+  }
+  ctx.models.list=()=>[{...registered,contextPromotionTarget:'foreign/private-target',compactionModel:'foreign/private-compactor'}];
+  const effective=inspectLocalModel(ctx,catalog,target,{...base,availability:'current'});
+  assert.match(JSON.stringify(effective?.mapping),/Different target configured in OMP/);
+  assert.doesNotMatch(JSON.stringify(effective?.mapping),/foreign|private-target|private-compactor/);
+  for(const rows of [[{...registered,baseUrl:'https://other.invalid'}],[registered,registered]]){
+    ctx.models.list=()=>rows;
+    const entry=inspectLocalModel(ctx,catalog,target,{...base,availability:'current'});
+    assert.match(entry?.mapping?.hostRow??'',/No confirmed/);
+    assert.doesNotMatch(JSON.stringify(entry?.mapping),/other\.invalid|o200k/);
   }
 });
 
