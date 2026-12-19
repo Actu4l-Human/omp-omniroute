@@ -1,5 +1,16 @@
 # Changelog
 
+## [6.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v5.0.0...v6.0.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* Upgrade OMP from the former 19.5.1 minimum to 19.8.4 or later before installing. Role comparison is now read-only: edit assignments in /model → Roles and apply presets with /modelpreset. Keep one extension installation and relaunch OMP; existing credentials, overrides and model IDs do not need migration.
+
+### Features
+
+* require OMP 19.8.4 and expand native OmniRoute workflows ([#54](https://github.com/Actu4l-Human/omp-omniroute/issues/54)) ([82fe369](https://github.com/Actu4l-Human/omp-omniroute/commit/82fe3692c172e6e606593ce7a8353ea486ad0047))
+
 ## [5.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.4.1...v5.0.0) (2026-12-19)
 
 
