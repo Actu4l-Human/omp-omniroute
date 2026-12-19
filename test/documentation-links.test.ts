@@ -7,16 +7,16 @@ import {applyOverridesToRow,loadOverrides,type ModelOverrides} from '../src/over
 
 const root=new URL('../',import.meta.url);
 const local=(path:string)=>new URL(path.split('/').map(encodeURIComponent).join('/'),root);
-const files=['README.md','CHANGELOG.md',...readdirSync(local('docs'),{withFileTypes:true})
+const files=['README.md','AGENTS.md','CHANGELOG.md',...readdirSync(local('docs'),{withFileTypes:true})
   .filter(entry=>entry.isFile()&&entry.name.endsWith('.md')).map(entry=>`docs/${entry.name}`).sort()];
 
 type Line={number:number;text:string};
-type Block={line:number;language:string;section:string;body:Line[]};
+type Block={line:number;language:string;schema?:string;body:Line[]};
 const heading=/^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/;
 
 function markdown(source:string):{prose:Line[];blocks:Block[]} {
   const prose:Line[]=[],blocks:Block[]=[];
-  let open:{marker:string;block:Block}|undefined,section='';
+  let open:{marker:string;block:Block}|undefined;
   for(const [i,text] of source.split(/\r?\n/).entries()) {
     const line={number:i+1,text};
     const fence=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(text);
@@ -24,14 +24,11 @@ function markdown(source:string):{prose:Line[];blocks:Block[]} {
       if(fence&&fence[1][0]===open.marker[0]&&fence[1].length>=open.marker.length&&!fence[2].trim())open=undefined;
       else open.block.body.push(line);
     } else if(fence) {
-      const block={line:line.number,language:fence[2].trim().split(/\s+/,1)[0].toLowerCase(),section,body:[]};
+      const [language,schema]=fence[2].trim().toLowerCase().split(/\s+/,2);
+      const block={line:line.number,language,schema,body:[]};
       blocks.push(block);
       open={marker:fence[1],block};
-    } else {
-      const title=heading.exec(text);
-      if(title&&title[1].length<=2)section=title[2];
-      prose.push(line);
-    }
+    } else prose.push(line);
   }
   return {prose,blocks};
 }
@@ -84,12 +81,7 @@ test('local Markdown links lead to existing destinations and headings',()=>{
         const {target,fragment}=resolveLink(file,href);
         if(!existsSync(local(target)))throw new Error(`missing destination ${target}`);
         if(fragment&&/\.md$/i.test(target)) {
-          let targetHeadings=headings.get(target);
-          if(!targetHeadings) {
-            targetHeadings=anchors(markdown(readFileSync(local(target),'utf8')).prose);
-            headings.set(target,targetHeadings);
-          }
-          if(!targetHeadings.has(fragment))throw new Error(`missing heading #${fragment} in ${target}`);
+          if(!headings.get(target)?.has(fragment))throw new Error(`missing heading #${fragment} in ${target}`);
         }
       } catch(error) {
         issues.push(`${file}:${number}: ${href} — ${error instanceof Error?error.message:String(error)}`);
@@ -105,7 +97,7 @@ test('fenced JSON examples parse and model override examples meet the production
     if(block.language!=='json')continue;
     try {
       const example:unknown=JSON.parse(block.body.map(line=>line.text).join('\n'));
-      if(file==='docs/configuration.md'&&block.section==='Exact-ID overrides') {
+      if(block.schema==='overrides') {
         assert.ok(example&&typeof example==='object'&&!Array.isArray(example),'expected an object keyed by exact model ID');
         // Application validates each exact-ID entry using the same schema as loadOverrides.
         for(const id of Object.keys(example))applyOverridesToRow({id},example as ModelOverrides);
@@ -127,13 +119,14 @@ const sourcePath=/(?<![\w./\\:@%-])((?:\.\.?[/\\])?(?:src|test)[/\\](?:[\w.-]+[/
 test('current docs and command examples reference existing repository TypeScript files',()=>{
   const issues:string[]=[];
   for(const {file,prose,blocks} of documents) {
-    if(file==='CHANGELOG.md')continue;
-    // The compatibility ledger below this heading cites old and upstream files as bare paths.
-    // Explicit links in that ledger still have to work.
-    const historical=file==='docs/compatibility.md'?prose.find(({text})=>text==='## Historical scope and baseline')?.number:undefined;
+    // Historical records cite old and upstream paths. Their explicit links are still checked.
+    if(file==='CHANGELOG.md'||file==='docs/compatibility.md')continue;
     for(const {number,text} of [...prose,...blocks.flatMap(block=>block.body)]) {
-      if(historical!==undefined&&number>=historical)continue;
       const line=text.replace(/(?:[a-z][a-z\d+.-]*:\/\/|\/\/)[^\s<>"'`)]+/gi,'');
+      // The layout and contributor guide use short module names inside code spans.
+      if(file==='docs/development.md'||file==='AGENTS.md')for(const [,name] of line.matchAll(/`([\w.-]+\.ts)`/g)) {
+        if(!['','src/','test/'].some(dir=>existsSync(local(dir+name))))issues.push(`${file}:${number}: missing module ${name}`);
+      }
       for(const [,reference] of line.matchAll(sourcePath)) {
         const path=reference.replaceAll('\\','/');
         // A bare path or ./ in a command is relative to the checkout, not docs/.

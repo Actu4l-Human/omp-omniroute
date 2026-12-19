@@ -10,7 +10,8 @@ Root `index.ts` only re-exports the default factory from `src/extension.ts`. Kee
 |---|---|
 | Provider lifecycle and trust | `extension.ts`, `registration.ts`, `registry-guard.ts` and `lifecycle.ts` own provider installation, refresh and session/registry ownership. `login.ts`, `profiles.ts` and `setup-config.ts` handle sign-in, private profiles and setup. |
 | Catalog and chat | `catalog-pages.ts`, `catalog.ts` and `overrides.ts` handle bounded discovery and model mapping. `model-browser.ts` and `model-lookup.ts` inspect rows. `reported-cost.ts` dispatches Chat Completions, Responses and Messages through OMP; `attempt.ts`, `telemetry.ts`, `cost.ts` and `history.ts` account for attempts and retain bounded, sanitized inspection metadata. |
-| Commands and approvals | `command-router.ts` and `command-menu.ts` route `/omniroute` and apply feature gates. `native-tools.ts` registers model-callable tools; `operations.ts` handles session ownership, per-operation approval and request permits. `gateway.ts` bounds authenticated transport and allowlists operation methods and paths. |
+| Commands and approvals | `command-router.ts` and `command-menu.ts` route `/omniroute` and apply feature gates. `control-center.ts` provides the interactive menu. `native-tools.ts` registers model-callable tools; `operations.ts` handles session ownership, per-operation approval and request permits. `gateway.ts` bounds authenticated transport and allowlists operation methods and paths. |
+| Session policy | `native-options.ts` defines opt-ins and protected launch settings. `activity.ts` tracks observed charges and budget thresholds. `model-policy.ts`, `subagent-routing.ts` and `compression.ts` cover trusted context settings, permitted routing pools and compression directives. |
 | Usage and diagnostics | `doctor.ts` reports health; `usage.ts`, `sessions.ts`, `session-query.ts` and `spend.ts` cover scoped usage, sessions and spend. `transcript-panel.ts` renders consented session text in a private viewer. `usage-pools.ts` reads quota pools and makes confirmed lending or withdrawal changes via PATCH. |
 | Jobs and media | `jobs.ts`, `batches.ts`, `background.ts` and `leases.ts` cover remote work, local monitoring and exclusive sessions. `video.ts`, `image-edit.ts`, `documents.ts` and `audio-tools.ts` implement media commands; `media-billing.ts` reads reported image and music costs, and `media-receipts.ts`, `receipts.ts` and `result-cards.ts` handle receipts, previews and optional transcript result cards. |
 | Specialty workflows | `online-tools.ts`, `web-search.ts`, `retrieval.ts` and `judgments.ts` cover text preflight, gateway search, retrieval and judge integrations. `memory.ts` and `memory-host.ts` review and manage native Mnemopi setup and migration; `compact-command.ts` and `compaction.ts` fence and dispatch approved remote compaction. |
@@ -217,10 +218,9 @@ POSIX shell:
 ```sh
 (
   set -eu
-  version=$(node -p "require('./package.json').version")
-  tarball="./dist/actu4l-human-omp-omniroute-$version.tgz"
   mkdir -p dist
-  npm pack --ignore-scripts --pack-destination dist
+  filename=$(npm pack --ignore-scripts --pack-destination dist)
+  tarball="./dist/$filename"
   npm run test:cli -- "$tarball"
   npm publish "$tarball" --dry-run --offline --ignore-scripts
 )
@@ -230,12 +230,10 @@ PowerShell on Windows:
 
 ```powershell
 & {
-    $version = node -p "require('./package.json').version"
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the package version' }
-    $tarball = "./dist/actu4l-human-omp-omniroute-$version.tgz"
     New-Item -ItemType Directory -Force -Path dist -ErrorAction Stop | Out-Null
-    npm.cmd pack --ignore-scripts --pack-destination dist
+    $filename = npm.cmd pack --ignore-scripts --pack-destination dist
     if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }
+    $tarball = Join-Path dist $filename
     npm.cmd run test:cli -- $tarball
     if ($LASTEXITCODE -ne 0) { throw 'Packed CLI smoke failed' }
     npm.cmd publish $tarball --dry-run --offline --ignore-scripts

@@ -169,7 +169,7 @@ These features are **off by default**. Set only the environment variables you ne
 
 See [optional operations](docs/configuration.md#optional-operations) for the commands and their data, cost and recovery boundaries. **Do not repeat an uncertain submission** just because a request timed out or a local save failed.
 
-`/omniroute online segment -- sample text` sends only the supplied text to Jina through the gateway after confirmation. It counts tokens by default; add `--length 1000` before `--` to request chunks. The report shows counts and lengths, not chunk text; add `--out result.json` to save the result locally. The `omniroute_segment` tool requires `OMNIROUTE_AGENT_TOOLS=approved` and one-time consent, too.
+`/omniroute online segment -- sample text` sends only the supplied text to Jina through the gateway after confirmation. It counts tokens by default; add `--length 1000` before `--` to request chunks. The report shows counts and lengths, not chunk text; add `--out result.json` to save the result locally. The `omniroute_segment` tool requires `OMNIROUTE_AGENT_TOOLS=approved` and separate approval for each call.
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Chat controls do not cover these operations. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
