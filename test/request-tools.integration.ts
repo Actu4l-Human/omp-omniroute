@@ -8,6 +8,8 @@ import {signal,type Signal,type UiNode} from '@oh-my-pi/pi-tui';
 import {readConfig} from '../src/catalog.ts';
 import {RequestHistory,type RequestInspection} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
+import {createReceipts} from '../src/receipts.ts';
+import type {Operation,OperationReport} from '../src/operations.ts';
 import type {Activity} from '../src/activity.ts';
 import {openRequestInspector,registerUsageWidget,updateUsageWidget} from '../src/request-tools.ts';
 import {createRequestObserver} from '../src/telemetry.ts';
@@ -27,7 +29,8 @@ function observed(requested:string,failed=false) {
   }});
   if(!failed){
     observer.sse(JSON.stringify({model:'response-model',service_tier:'default',choices:[{delta:{tool_calls:[{function:{arguments:'private-tool-args'}}]}}],
-      usage:{cost:0.013,completion_tokens_details:{reasoning_tokens:23}}}));
+      usage:{prompt_tokens:132,completion_tokens:45,prompt_tokens_details:{cached_tokens:19,cache_creation_tokens:2},
+        cost:0.013,completion_tokens_details:{reasoning_tokens:23}}}));
     observer.delta('text',120);
   }
   return observer.finish(failed?{stopReason:'error'}:{stopReason:'stop',usage:{input:111,output:45,cacheRead:19,cacheWrite:2,totalTokens:177}},250,failed?null:0.02);
@@ -191,6 +194,51 @@ test('the narrow explanation separates response labels, estimated tokens, and un
     expect(screen()).toMatch(/Known subtotal.*\$0\.001/i);
     expect(screen()).toMatch(/Amounts missing.*1/i);
   });
+});
+
+test('the request explanation and widget distinguish missing cache values from a later explicit legacy zero',async()=>{
+  const h=widget();
+  const o=createRequestObserver('requested-model','unknown',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"prompt_tokens":12,"completion_tokens":5,"usage_evidence":{"input":{"source":"reported"},"output":{"source":"reported"}}}}');
+  const native={stopReason:'stop',usage:{input:12,output:5,cacheRead:0,cacheWrite:0,totalTokens:17}};
+  h.inspection.record(o.finish(native,10));
+  await h.command('expanded');
+  try{
+    expect(h.visible).not.toContain('Cache read · 0');
+    await display(h.inspection,(term,screen)=>{
+      term.press('w');
+      expect(screen()).toMatch(/Input tokens[^\n]*12 · reported/);
+      expect(screen()).toMatch(/Output tokens[^\n]*5 · reported/);
+      expect(screen()).toMatch(/Cache read tokens[^\n]*Unknown/);
+      expect(screen()).toMatch(/Cache write tokens[^\n]*Unknown/);
+      term.press('s');term.press('end');
+      expect(screen()).toMatch(/Cache read tokens[^\n]*1 unknown/);
+      expect(screen()).toMatch(/Cache write tokens[^\n]*1 unknown/);
+    });
+    o.sse('{"usage":{"prompt_tokens_details":{"cached_tokens":0}}}');
+    h.inspection.record(o.finish(native,20));
+    h.tick();
+    expect(h.visible).toContain('Cache read · 0 observed tokens');
+  }finally{
+    updateUsageWidget(h.provider,h.ctx,'shutdown');
+  }
+});
+
+test('scoped chat receipts retain certified USD while an absent cache field remains unknown',async()=>{
+  const receipts=createReceipts({on:()=>{}} as unknown as ExtensionAPI);
+  const lifetime=new AbortController().signal,scope={authority:'fixture-receipts',lifetime,current:()=>true,isPrivate:()=>false};
+  const o=createRequestObserver('requested-model','unknown',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"prompt_tokens":12,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":0},"usage_evidence":{"input":{"source":"reported"},"output":{"source":"estimated"}},"cost":0.013}}');
+  receipts.recordChat(scope,o.finish({stopReason:'stop',usage:{input:12,output:5,cacheRead:0,cacheWrite:0}},10));
+  let report:OperationReport|undefined;
+  const op={ctx:{hasUI:false},signal:lifetime,receiptLifetime:lifetime,activityScope:scope.authority,current:scope.current,hasSecret:scope.isPrivate,
+    report:async(value:OperationReport)=>{report=value;}} as Operation & {receiptLifetime:AbortSignal};
+  await receipts.command.run(op,'');
+  const [row]=report!.rows;
+  expect(row.cells[2]).toBe('Reported $0.013');
+  expect(row.details?.join(' ')).toMatch(/12 input reported.*5 output estimated.*cache read 0 observed \(unmarked\).*writes unknown/i);
 });
 
 test('the explanation labels retained cache routes without implying a fresh upstream call or losing discarded charges',async()=>{

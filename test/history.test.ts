@@ -136,12 +136,13 @@ test('bounded summaries distinguish delivered, failed and discarded amounts with
   estimate.payload({temperature:0});
   estimate.latch({name:'cache-control'});
   estimate.response({status:200,headers:{'x-omniroute-cache':'MISS'}});
+  estimate.sse('{"usage":{"cache_read_input_tokens":12,"cache_creation_input_tokens":4}}');
   parent.record(estimate.finish({stopReason:'toolUse',usage:{cacheRead:12,cacheWrite:4,cost:{total:0.5}}},10));
   parent.record(request('unknown'));
   const failed=createRequestObserver('m','estimated',0);
   failed.payload({});
   failed.response({status:200,headers:{}});
-  failed.sse('{"usage":{"cost":0.25}}');
+  failed.sse('{"usage":{"cost":0.25,"cache_read_input_tokens":0}}');
   child.record(failed.finish({stopReason:'aborted',usage:{cacheRead:0,cost:{total:1}}},10));
   const all=summarizeRequests(parent.select('last 50')!);
   assert.deepEqual(all,{
@@ -191,6 +192,35 @@ test('history separates reported cache measurements, estimates, placeholders and
   assert.equal(cache.writeObservations,0);
   assert.equal(cache.estimatedReadTokens,5);
   assert.equal(cache.estimatedWriteTokens,3);
+});
+
+test('history only counts valid cache fields supplied by the final wire attempt, including legacy zero',()=>{
+  const history=new RequestHistory().bind('fixture','main');
+  for(const [read,write] of [[undefined,undefined],[0,-1],[null,0],[1.5,'0']] as const){
+    const o=createRequestObserver('model','unknown',0);
+    o.response({status:200,headers:{}});
+    o.sse(JSON.stringify({usage:{prompt_tokens:12,completion_tokens:5,usage_evidence:{input:{source:'reported'},output:{source:'reported'}},
+      prompt_tokens_details:{cached_tokens:read,cache_write_tokens:write}}}));
+    history.record(o.finish({stopReason:'stop',usage:{input:12,output:5,cacheRead:0,cacheWrite:0,totalTokens:17}},10));
+  }
+  const rows=history.select('current')!;
+  const mixed=rows.at(-1)!;
+  assert.deepEqual(mixed.tokens,{input:12,output:5,cacheRead:0,cacheWrite:0,total:17});
+  const noCache=summarizeRequests([mixed]).cache;
+  assert.equal(noCache.readObservations,0);
+  assert.equal(noCache.writeObservations,0);
+  const {cache}=summarizeRequests(rows);
+  assert.equal(cache.readObservations,1);
+  assert.equal(cache.writeObservations,1);
+});
+
+test('DeepSeek cache misses paired with hits do not report a cache write count',()=>{
+  const o=createRequestObserver('model','unknown',0);
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"prompt_tokens":12,"completion_tokens":5,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":8}}');
+  const {cache}=summarizeRequests([o.finish({stopReason:'stop',usage:{input:8,output:5,cacheRead:4,cacheWrite:0}},10)]);
+  assert.equal(cache.readTokens,4);
+  assert.equal(cache.writeObservations,0);
 });
 
 test('known replacement charge leaves wholly unpriced attempts missing, including old history groups',()=>{

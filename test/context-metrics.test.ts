@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {measureContext,cacheLifetime,calibration} from '../src/context-metrics.ts';
 import type {ModelMetadata} from '../src/catalog.ts';
-import type {RequestRecord} from '../src/telemetry.ts';
+import {createRequestObserver,type RequestRecord} from '../src/telemetry.ts';
 
 const prices:ModelMetadata={kind:'chat',pricingStatus:'estimated',raw:{},tools:true,defaultsUsed:[],
   cost:{input:4,output:10,cacheRead:1,cacheWrite:5},missingPriceFields:[]};
@@ -54,6 +54,19 @@ test('explicitly uncertain prompt buckets cannot calibrate, but an output estima
     assert.equal(result?.reported,undefined);
   }
   assert.equal(measureContext(sample({idempotentReplay:true}),1000,prices,{},'short'),undefined);
+});
+
+test('prompt comparison requires reported cache fields even when OMP supplies zero defaults',()=>{
+  const observer=createRequestObserver('cc/direct','unknown',at-500);
+  observer.response({status:200,headers:{}});
+  const usage_evidence={input:{source:'reported'},output:{source:'estimated'},cacheRead:{source:'reported'},cacheCreation:{source:'reported'}};
+  const native={stopReason:'stop',usage:{input:1200,output:30,cacheRead:0,cacheWrite:0,totalTokens:1230}};
+  const measure=(usage:object)=>{
+    observer.sse(JSON.stringify({usage}));
+    return measureContext(observer.finish(native,at),1000,prices,{},'short');
+  };
+  assert.equal(measure({input_tokens:1200,output_tokens:30,usage_evidence})?.reported,undefined);
+  assert.deepEqual(measure({cache_read_input_tokens:0,cache_creation_input_tokens:0,usage_evidence}),{estimate:1000,reported:1200});
 });
 
 test('non-measurements are neutral but a measurement without comparable route or estimate breaks calibration',()=>{

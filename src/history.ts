@@ -1,4 +1,5 @@
-import {sessionTag,type RequestRecord} from './telemetry.ts';
+import {isReplayedRequest} from './context-metrics.ts';
+import {sessionTag,suppliedTokenValue,type RequestRecord} from './telemetry.ts';
 
 function isFailed(record:RequestRecord):boolean {
   return record.outcome==='error'||record.outcome==='aborted'||(record.status??0)>=400;
@@ -53,8 +54,8 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
     // Semantic cache hits replay prior token counters; do not count them as
     // fresh upstream prompt-cache reads/writes. Unknown gateway status can
     // still have observed prompt-cache counters on the final attempt.
-    if(!semanticHit&&!row.idempotentReplay){
-      const {cacheRead,cacheWrite}=row.tokens??{};
+    if(!isReplayedRequest(row)){
+      const cacheRead=suppliedTokenValue(row,'cacheRead'),cacheWrite=suppliedTokenValue(row,'cacheWrite');
       const readSource=row.tokenSources?.cacheRead,writeSource=row.tokenSources?.cacheWrite;
       if(cacheRead!==undefined&&readSource!=='unknown'){
         if(readSource==='estimated'){
@@ -119,13 +120,14 @@ export interface RequestInspection {
 // Codex quota evidence, not the raw rate-limit header map reserved for /last.
 function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry {
   const {requestedModel,servedModel,responseModel,upstreamProvider,providerSource,hostFallback,tokenSources,idempotentReplay,requestId,routingDecision,gatewayVersion,
-    status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,gatewayErrorCode,tokens,cost,estimatedUsd,reportedUsd,
+    status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,gatewayErrorCode,tokens,suppliedTokens,cost,estimatedUsd,reportedUsd,
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,codexQuota,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
     gatewayLatencyMs,requestedCompression,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
     ...(providerSource?{providerSource}:{}),...(tokenSources?{tokenSources}:{}),...(idempotentReplay?{idempotentReplay}:{}),
+    ...(suppliedTokens!==undefined?{suppliedTokens}:{}),
     ...(hostFallback?{hostFallback}:{}),...(record.measurement?{measurement:record.measurement}:{}),
     gatewayVersion,status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,
     ...(fallbackAttempts!==undefined?{fallbackAttempts}:{}),

@@ -6,7 +6,7 @@ import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import type {Registration} from '../src/registration.ts';
-import {sessionTag,type RequestRecord} from '../src/telemetry.ts';
+import {createRequestObserver,sessionTag,type RequestRecord} from '../src/telemetry.ts';
 import type {UsageInsights} from '../src/usage-insights.ts';
 
 const session='fixture-session',key='account-alpha-fixture',other='account-beta-fixture',baseUrl='https://localhost/v1';
@@ -188,6 +188,26 @@ test('wholly unpriced discards preserve the known bill but make guard and same-c
   assert.deepEqual(report.rows[0].cells,['Local inspection','3','$0.007','3']);
   assert.match(report.notes!.join(' '),/Partial coverage/);
 });
+test('performance reports observed legacy speed and cache counters only within the active credential',async()=>{
+  const {activity,inspection,report}=fixture();
+  for(const [owner,output,read,evidence] of [
+    [key,80,120,undefined],
+    [key,160,0,undefined],
+    [key,800,900,{output:{source:'estimated'},cacheRead:{source:'unknown'}}],
+    [other,8000,9000,undefined],
+  ] as const){
+    const o=createRequestObserver('slow','unknown',0);
+    o.response({status:200,headers:{}});
+    o.delta('output',200);
+    o.sse(JSON.stringify({usage:{completion_tokens:output,prompt_tokens_details:{cached_tokens:read},usage_evidence:evidence}}));
+    activity.observe(inspection,o.finish({stopReason:'stop',usage:{output,cacheRead:read,cacheWrite:0}},1000),owner,session);
+  }
+  const performance=await report('requests performance');
+  assert.equal(performance.rows?.[0].cells.at(-1),'150');
+  assert.match(performance.headers?.at(-1)??'',/observed.*tokens\/s/i);
+  assert.match(performance.rows?.[0].details?.join(' ')??'',/120 observed tokens/i);
+});
+
 test('fresh reported amounts survive estimated tokens, but replayed prices and counts do not inflate observations',()=>{
   const f=fixture(),i=f.inspection;
   f.activity.observe(i,sample({reportedUsd:.001,tokenSources:{output:'estimated',cacheRead:'unknown'}}),key,session);

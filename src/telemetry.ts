@@ -100,7 +100,9 @@ export interface RequestRecord extends GatewayHints {
   /** Allowlisted sticky OMP serialization changes, including flips during a replay. */
   providerLatches?:Partial<Record<ProviderLatchName,number>>;
   tokens?:{input?:number;output?:number;reasoning?:number;cacheRead?:number;cacheWrite?:number;total?:number};
-  /** Explicit wire evidence, independent of native counts and price. Missing dimensions are unmarked. */
+  /** Valid wire counters on the final attempt (bit mask). Older records omit this witness. */
+  suppliedTokens?:number;
+  /** Explicit wire evidence, independent of native counts and price. Supplied dimensions without a source are unmarked. */
   tokenSources?:TokenSources;
   cost:{source:'reported'|'estimated'|'unknown';usd?:number};
   /** Catalog estimate before any accounting override, explicit incremental bill, and final OMP total. */
@@ -140,6 +142,15 @@ export function confirmedCacheHit(cache:unknown,hit:unknown):boolean {
 // Preserve explicit null as invalid rather than mistaking it for an omitted counter.
 const counter=(fields:Record<string,unknown>,key:string):unknown=>fields[key]===null?false:fields[key];
 const validTokenCounter=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
+
+/** The SDK can normalize an absent wire counter to zero; keep that value for
+ * diagnostics, but require a wire witness before using it as token evidence. */
+export function suppliedTokenValue(row:RequestRecord,field:TokenField):number|undefined {
+  if(row.suppliedTokens!==undefined && !(row.suppliedTokens&(1<<TOKEN_FIELDS.indexOf(field))))return;
+  const value=row.tokens?.[field];
+  return validTokenCounter(value)?value:undefined;
+}
+
 function cacheTierCounter(value:unknown,five:string,hour:string):unknown {
   if(value===undefined)return;
   const tiers=obj(value);
@@ -154,11 +165,11 @@ function wireToken(fields:Record<string,unknown>,name:TokenField):unknown {
   const details=obj(fields.prompt_tokens_details??fields.input_tokens_details);
   if(name==='cacheRead')return counter(details,'cached_tokens')??counter(fields,'cache_read_input_tokens')??
     counter(fields,'cached_tokens')??counter(fields,'prompt_cache_hit_tokens')??counter(fields,'cachedContentTokenCount');
+  // Unlike Responses cache-write buckets, the Anthropic TTL breakdown only
+  // partitions an existing write count; DeepSeek misses are uncached input.
   return counter(details,'cache_creation_tokens')??counter(details,'cache_write_tokens')??counter(fields,'cache_creation_input_tokens')??
     counter(fields,'cache_created_input_tokens')??counter(fields,'cache_write_tokens')??
-    cacheTierCounter(fields.cache_creation??details.cache_creation,'ephemeral_5m_input_tokens','ephemeral_1h_input_tokens')??
-    cacheTierCounter(details.cache_write_tokens_details??fields.cache_write_tokens_details,'ttl_30m_tokens','ttl_12h_tokens')??
-    (fields.prompt_cache_hit_tokens!==undefined?counter(fields,'prompt_cache_miss_tokens'):undefined);
+    cacheTierCounter(details.cache_write_tokens_details??fields.cache_write_tokens_details,'ttl_30m_tokens','ttl_12h_tokens');
 }
 function nonemptyError(value:unknown):Record<string,unknown>|undefined {
   if(!value||typeof value!=='object'||Array.isArray(value))return;
@@ -372,10 +383,14 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         if(!(suppliedTokens&bit)&&hasMarker&&(!valid||source==='unknown'))(tokenSources??={})[name]='unknown';
         continue;
       }
-      suppliedTokens|=bit;
-      if(invalidEvidence||(!validTokenCounter(count)&&(hasMarker||fields.estimated===true||tokenSources?.[name]!==undefined))){
+      if(!validTokenCounter(count)){
+        suppliedTokens&=~bit;
         (tokenSources??={})[name]='unknown';
-      }else if(hasMarker)(tokenSources??={})[name]=valid?source:'unknown';
+        continue;
+      }
+      suppliedTokens|=bit;
+      if(invalidEvidence)(tokenSources??={})[name]='unknown';
+      else if(hasMarker)(tokenSources??={})[name]=valid?source:'unknown';
       else if((name==='input'||name==='output')&&fields.estimated!==undefined&&fields.estimated!==false){
         (tokenSources??={})[name]=fields.estimated===true?'estimated':'unknown';
       }else if(tokenSources)delete tokenSources[name];
@@ -706,6 +721,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
           input:nonnegative(usage.input),output:nonnegative(usage.output),cacheRead:nonnegative(usage.cacheRead),cacheWrite:nonnegative(usage.cacheWrite),total:nonnegative(usage.totalTokens),
           ...(reasoningTokens!==undefined?{reasoning:reasoningTokens}:{}),
         },
+        ...(inspect?{suppliedTokens}:{}),
         ...(tokenSources&&Object.keys(tokenSources).length?{tokenSources:{...tokenSources}}:{}),
         ompTotalUsd,estimatedUsd,
         ...(discardedCount>0?{discardedAttempts:{count:discardedCount,reasons:{...discardedReasons},tokens:discardedTokens,

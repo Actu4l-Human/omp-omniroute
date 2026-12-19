@@ -3,6 +3,7 @@ import type {AssistantMessage,Context,Model} from '@oh-my-pi/pi-ai';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {readConfig} from '../src/catalog.ts';
+import {summarizeRequests} from '../src/history.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import type {RequestRecord} from '../src/telemetry.ts';
 
@@ -13,6 +14,8 @@ function model(api:'openai-completions'|'openai-responses'){
     cost:{input:1,output:2,cacheRead:0.25,cacheWrite:3},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
 }
 const chat=model('openai-completions'),responses=model('openai-responses');
+const messages=buildModel({api:'anthropic-messages',id:'fixture',name:'Fixture',provider:'omniroute',baseUrl:config.baseUrl,
+  reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0.25,cacheWrite:3},contextWindow:8192,maxTokens:2048});
 const frame=(data:unknown)=>`data: ${JSON.stringify(data)}\n\n`;
 const sse=(id:string,...events:object[])=>new Response(events.map(frame).join('')+'data: [DONE]\n\n',{
   headers:{'content-type':'text/event-stream','x-omniroute-request-id':id},
@@ -25,9 +28,11 @@ const translated={cache_creation_tokens:1200,cache_creation_in_prompt:false};
 const expiresInFiveMinutes={ephemeral_5m_input_tokens:1200};
 test('Chat replays a billed server stream interruption before output exactly once',async()=>{
   const {result,record,discarded,deltas}=await exchange(chat,
-    sse('interrupted',chatDelta({role:'assistant'}),{...chatChunk,choices:[],usage:{prompt_tokens:50,completion_tokens:0,total_tokens:50,cost:0.02}},chatInterrupted),
+    sse('interrupted',chatDelta({role:'assistant'}),{...chatChunk,choices:[],usage:{prompt_tokens:50,completion_tokens:0,total_tokens:50,
+      prompt_tokens_details:{cached_tokens:0},usage_evidence:{cacheRead:{source:'reported'}},cost:0.02}},chatInterrupted),
     sse('replacement',chatDelta({content:'replacement'},'stop'),{...chatChunk,choices:[],usage:{prompt_tokens:8,completion_tokens:2,total_tokens:10,cost:0.01}}));
-  expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'replacement'}],usage:{totalTokens:10,cost:{total:0.01}}});
+  expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'replacement'}],usage:{totalTokens:10,cost:{total:0.01},cacheRead:0,cacheWrite:0}});
+  expect(summarizeRequests([record]).cache).toMatchObject({readObservations:0,writeObservations:0});
   expect(deltas).toEqual(['text_delta']);
   expect(record).toMatchObject({status:200,outcome:'stop',observedResponses:2,failedAttempts:1,requestId:'replacement',
     discardedAttempts:{count:1,reasons:{'provider-error':1},tokens:50,reportedUsd:0.02},reportedUsd:0.01});
@@ -201,6 +206,35 @@ test('Responses completes with a sparse cache receipt and ignores provisional co
   expect(record.cost.source).toBe('estimated');
   expect(result.usage.totalTokens).toBe(0);
   expect(result.usage.cost.total).toBe(0);
+});
+
+test('partial native Messages and Responses report only supplied cache counters, including a later frame',async()=>{
+  const inputSource={input:{source:'reported'}};
+  const outputSource={output:{source:'reported'}};
+  for(const laterRead of [false,true]){
+    const msgEvents=[
+      {type:'message_start',message:{type:'message',id:'msg_fixture',model:messages.id,role:'assistant',content:[],stop_reason:null,
+        usage:{input_tokens:12,usage_evidence:inputSource}}},
+      {type:'content_block_start',index:0,content_block:{type:'text',text:''}},
+      {type:'content_block_delta',index:0,delta:{type:'text_delta',text:'ok'}},
+      {type:'content_block_stop',index:0},
+      {type:'message_delta',delta:{stop_reason:'end_turn'},usage:{output_tokens:5,usage_evidence:outputSource,
+        cache_creation:{ephemeral_5m_input_tokens:0},...(laterRead?{cache_read_input_tokens:0}:{})}},
+      {type:'message_stop'},
+    ];
+    const messageWire=new Response(msgEvents.map(event=>`event: ${event.type}\n`+frame(event)).join(''),{
+      headers:{'content-type':'text/event-stream','x-omniroute-request-id':'partial-messages'},
+    });
+    for(const [target,wire] of [[messages,messageWire],
+      [responses,completed('partial-responses',{input_tokens:12,output_tokens:5,total_tokens:17,usage_evidence:outputSource,
+        cache_creation:{ephemeral_5m_input_tokens:0},
+        ...(laterRead?{input_tokens_details:{cached_tokens:0}}:{})},
+      {type:'response.in_progress',response:{...response,status:'in_progress',usage:{input_tokens:12,usage_evidence:inputSource}}})]] as const){
+      const {result,record}=await exchange(target,wire);
+      expect(result).toMatchObject({stopReason:'stop',usage:{input:12,output:5,cacheRead:0,cacheWrite:0,totalTokens:17}});
+      expect(summarizeRequests([record]).cache).toMatchObject({readObservations:Number(laterRead),writeObservations:0});
+    }
+  }
 });
 
 test('Chat-to-Responses delivers real trailing usage in the completion without a client DONE',async()=>{

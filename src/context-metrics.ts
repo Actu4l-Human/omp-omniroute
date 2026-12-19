@@ -1,5 +1,5 @@
 import type {ModelMetadata} from './catalog.ts';
-import type {RequestRecord} from './telemetry.ts';
+import {suppliedTokenValue,type RequestRecord} from './telemetry.ts';
 
 export interface ContextMeasurement {
   estimate?:number;
@@ -31,7 +31,7 @@ export function measureContext(row:RequestRecord,estimate:number|undefined,meta:
   const reported=input+cacheRead+cacheWrite;
   if(!reported || !count(reported))return;
   // Keep the streak break without presenting a legacy counter or synthesized zero as measured.
-  if(!promptBuckets.every(field=>row.tokenSources?.[field]==='reported' && count(row.tokens?.[field])))return unverifiedPrompt;
+  if(!promptBuckets.every(field=>row.tokenSources?.[field]==='reported' && suppliedTokenValue(row,field)!==undefined))return unverifiedPrompt;
   const result:ContextMeasurement={reported};
   if(count(estimate) && estimate>0 && !row.discardedAttempts && !row.retries?.count && !row.emergencyFallback)result.estimate=estimate;
   if(!cacheRead && !cacheWrite)return result;

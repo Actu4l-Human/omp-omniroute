@@ -5,7 +5,7 @@ import {summarizeRequests,type RequestInspection} from './history.ts';
 import {redactCredentials} from './redaction.ts';
 import {operatorKey} from './registry-guard.ts';
 import type {Registration} from './registration.ts';
-import {redactText,routeLabel,type RequestRecord} from './telemetry.ts';
+import {redactText,routeLabel,suppliedTokenValue,type RequestRecord} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
 import {incrementalCacheHit,reportedReplyUsd,unpricedDiscards,type Activity} from './activity.ts';
 import type {WidgetSnapshot} from './native-ui.ts';
@@ -50,7 +50,7 @@ export const tokenLabels={input:'Input tokens',output:'Output tokens',cacheRead:
 export const ompFallbackBadge='OMP fallback: host-confirmed (separate from gateway retries)';
 interface TokenEvidence {source:'reported'|'estimated'|'unknown'|'unmarked';value?:number}
 export function tokenEvidence(row:RequestRecord,field:TokenBucket):TokenEvidence {
-  const source=row.tokenSources?.[field]??'unmarked',value=row.tokens?.[field];
+  const source=row.tokenSources?.[field]??'unmarked',value=suppliedTokenValue(row,field);
   return source==='unknown'||value===undefined?{source:'unknown'}:{source,value};
 }
 

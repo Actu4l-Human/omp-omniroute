@@ -11,7 +11,7 @@ import type {RequestInspection} from './history.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 import type {Registration} from './registration.ts';
 import {displayModelId} from './role-diagnostics.ts';
-import {sessionTag,type RequestRecord} from './telemetry.ts';
+import {sessionTag,suppliedTokenValue,type RequestRecord} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
 
 interface Sample {
@@ -54,6 +54,11 @@ export function incrementalCacheHit(row:RequestRecord):boolean {
 export function reportedReplyUsd(row:RequestRecord):number|undefined {
   return isReplayedRequest(row)?incrementalCacheHit(row)?0:undefined:
     nonnegative(row.reportedUsd)??(row.cost.source==='reported'?nonnegative(row.cost.usd):undefined);
+}
+
+function observedTokenValue(row:RequestRecord,field:'output'|'cacheRead'):number|undefined {
+  const source=row.tokenSources?.[field];
+  if(source===undefined || source==='reported')return suppliedTokenValue(row,field);
 }
 
 function add(totals:Totals,row:RequestRecord){
@@ -264,9 +269,10 @@ export class Activity {
     const {samples}=this.timeline(inspection);
     const failed=row.outcome==='error' || (row.status??0)>=400;
     const generation=row.ttftMs===undefined?0:row.elapsedMs-row.ttftMs;
+    const output=generation>0?observedTokenValue(row,'output'):undefined;
     samples.push({scope,id:row.requestedModel,failed,elapsed:row.elapsedMs,ttft:row.ttftMs,
-      speed:generation>0 && row.tokenSources?.output==='reported' && row.tokens?.output?1000*row.tokens.output/generation:undefined,
-      cacheRead:row.tokenSources?.cacheRead==='reported'?row.tokens?.cacheRead:undefined,retries:row.retries?.count??0,
+      speed:output?1000*output/generation:undefined,
+      cacheRead:observedTokenValue(row,'cacheRead'),retries:row.retries?.count??0,
       measurement:row.measurement,route:row.measurement?row.servedModel:undefined,
       routeProvider:row.providerSource==='header'?row.upstreamProvider:undefined});
     if(samples.length>100)samples.shift();
@@ -339,7 +345,8 @@ function comparable(op:Operation,id:string,other:string){
     a.input.every(value=>b.input.includes(value)) && b.contextWindow>=a.contextWindow && !op.spendSignals?.blockedModels.has(other);
 }
 async function performanceReport(op:Operation){
-  const stats=op.activity!.currentModels(op.activityScope),notes=['Per requested model · last 100 measured attempts in this session. Medians exclude failed, aborted and synthetic cache timings.'];
+  const stats=op.activity!.currentModels(op.activityScope),notes=['Per requested model · last 100 measured attempts in this session. Medians exclude failed, aborted and synthetic cache timings.',
+    'Token statistics include observed unmarked counters, not estimates or unknown counts. They do not verify metering.'];
   const selected=op.ctx.models.current(),id=selected?.provider===PROVIDER?selected.id:undefined;
   const current=id?stats.get(id):undefined;
   if(id && current && current.samples>=3 && op.catalogCurrent() && !op.spendSignals?.keyBlocked){
@@ -348,9 +355,9 @@ async function performanceReport(op:Operation){
     if(best && (best[1].failureRate<current.failureRate || current.latencyMs && best[1].latencyMs!<current.latencyMs*.8))
       notes.push(`Consider ${best[0]}: ${best[1].failureRate<current.failureRate?'lower observed failure rate':'lower median latency'}. Verify availability and quality; no model was changed.`);
   }
-  await op.report({title:'omniroute · model performance',headers:['Model','Samples','Failure %','Latency ms','TTFT ms','Tokens/s'],
+  await op.report({title:'omniroute · model performance',headers:['Model','Samples','Failure %','Latency ms','TTFT ms','Observed tokens/s'],
     rows:[...stats].map(([model,row])=>({cells:[model,String(row.samples),stat(100*row.failureRate),stat(row.latencyMs),stat(row.ttftMs),stat(row.tokensPerSecond)],
-      details:[`Retries: ${row.retries} · prompt cache read: ${row.cacheRead===undefined?'not reported':`${row.cacheRead} reported tokens`}`]})),notes,empty:'No measured chat requests for the active credential.'});
+      details:[`Retries: ${row.retries} · prompt cache read: ${row.cacheRead===undefined?'not observed':`${row.cacheRead} observed tokens`}`]})),notes,empty:'No measured chat requests for the active credential.'});
 }
 export const activityCommands:OperationCommand[]=[
   {name:'requests performance',noArguments:true,description:'Compare measured per-model performance and compatible alternatives',run:performanceReport},
