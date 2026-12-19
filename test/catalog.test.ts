@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readConfig, mapCatalog, fetchCatalog, isModelId, type OmniRouteModel } from '../src/catalog.ts';
+import { readConfig, mapCatalog, fetchCatalog, type OmniRouteModel } from '../src/catalog.ts';
+import {isModelId} from '../src/catalog-row.ts';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const env = { OMNIROUTE_BASE_URL: 'https://router.example.com/v1/', OMNIROUTE_API_KEY: 'test-key' };
@@ -13,17 +14,16 @@ const chat = (extra = {}) => ({ id: 'vendor/chat', context_length: 32000, max_ou
   capabilities: { reasoning: true, tool_calling: true, vision: true, effort_tiers: ['low', 'medium', 'high'] },
   input_modalities: ['text', 'image'], pricing: { input: 2, output: 8, cached: 0.5, cache_creation: 2.5 }, ...extra });
 
-const modelEvidence = {hostVersion:'19.7.1',trustedOverrides:true,fresh:true,multimodalHost:true};
+const modelEvidence = {trustedOverrides:true,fresh:true};
 
 test('reviewed OpenAI GPT-6.3 Astra and GPT-5.6 alias keep exact tokenizer and Responses evidence',()=>{
   const astra=chat({id:'openai/gpt-6.3-astra',owned_by:'openai',root:'gpt-6.3-astra',parent:null,
     context_length:1050000,max_input_tokens:922000,max_output_tokens:128000,
     capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','medium','high','xhigh','max']}});
   const alias={...astra,id:'openai/gpt-5.6',root:'gpt-5.6'};
-  const proof={...modelEvidence,hostVersion:'19.8.1'};
   const settings={...config(),remoteCompaction:true};
   const route={api:'openai-responses',remote_compaction:'v2'} as const;
-  const {models,metadata}=mapCatalog({data:[astra,alias]},settings,{[alias.id]:route},true,proof);
+  const {models,metadata}=mapCatalog({data:[astra,alias]},settings,{[alias.id]:route},true,modelEvidence);
   assert.deepEqual(models.map(row=>[row.id,row.api,row.tokenizer]),[
     ['openai/gpt-6.3-astra','openai-completions','o200k'],['openai/gpt-5.6','openai-responses','o200k'],
   ]);
@@ -32,20 +32,20 @@ test('reviewed OpenAI GPT-6.3 Astra and GPT-5.6 alias keep exact tokenizer and R
   assert.deepEqual(models[0].thinking,{mode:'effort',efforts:['low','medium','high','xhigh','max']});
   assert.equal(metadata.get(astra.id)?.remoteCompaction,undefined);
   assert.equal(metadata.get(alias.id)?.remoteCompaction,'v2');
-  assert.equal(mapCatalog({data:[astra]},settings,{[astra.id]:route},true,proof).metadata.get(astra.id)?.remoteCompaction,'v2');
+  assert.equal(mapCatalog({data:[astra]},settings,{[astra.id]:route},true,modelEvidence).metadata.get(astra.id)?.remoteCompaction,'v2');
   for(const row of [
     {...astra,id:'openai/gpt-6.4-sol',root:'gpt-6.4-sol',api_format:'responses'},
     {...astra,id:'openrouter/openai/gpt-6.3-astra',owned_by:'openrouter',root:'openai/gpt-6.3-astra'},
     {...astra,root:'gpt-6.2-astra'},
   ]){
-    const catalog=mapCatalog({data:[row]},settings,{[row.id]:route},true,proof);
+    const catalog=mapCatalog({data:[row]},settings,{[row.id]:route},true,modelEvidence);
     assert.equal(catalog.models[0].tokenizer,undefined,row.id);
     assert.equal(catalog.metadata.get(row.id)?.remoteCompaction,undefined,row.id);
   }
   const contradictory={...astra,supported_endpoints:['chat']};
-  assert.equal(mapCatalog({data:[contradictory]},settings,{[astra.id]:route},true,proof).metadata.get(astra.id)?.remoteCompaction,undefined);
+  assert.equal(mapCatalog({data:[contradictory]},settings,{[astra.id]:route},true,modelEvidence).metadata.get(astra.id)?.remoteCompaction,undefined);
   const later={...astra,id:'openai/gpt-6.4-sol',root:'gpt-6.4-sol',api_format:'responses'};
-  assert.equal(mapCatalog({data:[later]},settings,{},true,proof).models[0].api,'openai-responses');
+  assert.equal(mapCatalog({data:[later]},settings,{},true,modelEvidence).models[0].api,'openai-responses');
 });
 
 test('renamed Claude catalog rows retain native cache and tokenizer metadata',()=>{
@@ -60,7 +60,7 @@ test('renamed Claude catalog rows retain native cache and tokenizer metadata',()
     chat({id:'openrouter/anthropic/claude-opus-4-7',owned_by:'openrouter',root:'anthropic/claude-opus-4-7',parent:null}),
   ];
   const overrides=Object.fromEntries(rows.map(({id})=>[id,{prompt_cache:{short:300}}]));
-  const {models}=mapCatalog({data:rows},config(),overrides,true,{...modelEvidence,hostVersion:'19.8.1'});
+  const {models}=mapCatalog({data:rows},config(),overrides,true,modelEvidence);
   assert.deepEqual(models.map(({api,tokenizer,promptCache})=>[api,tokenizer,promptCache?.short]),[
     ['anthropic-messages','claude-v47',300],['anthropic-messages','claude-v47',300],
     ['anthropic-messages','claude-v3',300],['anthropic-messages','claude-v3',300],
@@ -102,10 +102,10 @@ test('projects tokenizer only from exact reviewed chat identities or a trusted e
     ['glm/glm-5.3','glm5'],['minimax/MiniMax-M3.1-Flash','minimax'],['qwen-cloud/qwen3.8-max','qwen3'],
     ['mimotp/mimo-v2.6-flash','qwen2'],['relay/local-chat','cl100k'],
   ]);
-  for (const proof of [{...modelEvidence,trustedOverrides:false},{...modelEvidence,fresh:false},{...modelEvidence,hostVersion:'19.5.0'},
-    {...modelEvidence,hostVersion:'19.7.1-dev'},undefined])
+  for (const proof of [{...modelEvidence,trustedOverrides:false},{...modelEvidence,fresh:false},undefined])
     assert.equal(mapCatalog({data},config(),overrides,false,proof).models.find(row=>row.id==='relay/local-chat')?.tokenizer,undefined);
-  assert.equal(mapCatalog({data},config(),overrides,false,{...modelEvidence,hostVersion:'19.5.1'}).models[0].tokenizer,'o200k');
+  assert.equal(mapCatalog({data,lastGood:true},config(),overrides,false,modelEvidence).models[0].tokenizer,undefined);
+  assert.equal(mapCatalog({data},config(),overrides,false,{...modelEvidence,trustedOverrides:false}).models[0].tokenizer,'o200k');
 });
 
 test('prompt-cache lifetime requires exact trusted native Messages proof and retains explicit zero without defaults',()=>{
@@ -348,6 +348,16 @@ test('uses Responses only on routes advertising it or explicitly overridden',()=
     ['openai/gpt-6.1-sol','openai-responses'],['openrouter/openai/gpt-6.1-sol','openai-completions'],
   ]);
   assert.ok(mapCatalog(rows,config(),overrides).models.every(row=>row.api==='omniroute-chat'));
+});
+test('a vision-only gateway overlay keeps the advertised Responses transport without granting attested media',()=>{
+  const row=chat({id:'relay/vision',owned_by:'relay',api_format:'responses',supported_endpoints:['chat','responses'],input_modalities:['text']});
+  const overlay={...row,custom:true,input_modalities:['text','image'],capabilities:{...row.capabilities,vision:true,video_read:true}};
+  const legacy={...overlay,api_format:'chat',supported_endpoints:['chat']};
+  const disabled={...overlay,input_modalities:['text'],capabilities:{...overlay.capabilities,vision:false}};
+  const mapping=(row:typeof overlay)=>mapCatalog({data:[row]},{...config(),multimodal:true},{},true,modelEvidence).models[0];
+  assert.deepEqual([mapping(overlay),mapping(legacy),mapping(disabled)].map(({api,input,compat})=>[api,input,compat?.supportsVideoRead]),[
+    ['openai-responses',['text','image'],undefined],['openai-completions',['text','image'],undefined],['openai-responses',['text'],undefined],
+  ]);
 });
 test('uses native Messages for verified Claude routes without converting lookalikes or mirrors',()=>{
   const rows={data:[chat({id:'cc/claude-opus-5-5',owned_by:'claude'}),

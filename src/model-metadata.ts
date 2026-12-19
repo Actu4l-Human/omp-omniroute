@@ -1,6 +1,6 @@
 import type {ModelPromptCache,ModelTokenizer} from '@oh-my-pi/pi-ai';
 
-// pi-catalog/src/types.ts (19.5.1 and 19.7.1). Keep the SDK import type-only:
+// Keep the SDK import type-only:
 // a metadata lookup must not load Bun's tokenizer or the OMP catalog runtime.
 export const modelTokenizers=[
   'claude-v3','claude-v47','claude-v5','claude-v5-sonnet','qwen3','deepseek-v3','kimi-k2','glm5',
@@ -63,11 +63,6 @@ add('xiaomi-mimo-token-plan','qwen2',['mimo-v2.5','mimo-v2.5-pro','mimo-v2.6-pro
 add('gemini','gemma3',['gemini-2.5-pro','gemini-2.5-flash','gemini-2.5-flash-lite','gemini-3-flash-preview']);
 add('gemini','gemma4',['gemini-3.1-pro-preview','gemini-3.1-flash-lite']);
 add('gemini','gemini4',['gemini-4-argon','gemini-4-hydrogen','gemini-4-carbon','gemini-4-neon']);
-
-export function supportsModelMetadata(version:string|undefined):boolean{
-  const match=version===undefined?undefined:/^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.exec(version);
-  return !!match && (+match[1]>19 || +match[1]===19 && (+match[2]>5 || +match[2]===5 && +match[3]>=1));
-}
 
 export function isFixedChatRow(id:string,row:Record<string,unknown>):boolean{
   if(row.type!=null && row.type!=='chat' && row.type!=='text' && row.type!=='completion')return false;

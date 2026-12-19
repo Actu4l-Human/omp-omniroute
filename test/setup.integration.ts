@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import {chmod,link,mkdir,mkdtemp,readFile,readdir,realpath,rm,stat,symlink,writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {homedir,tmpdir} from 'node:os';
+import {isAbsolute,join,relative} from 'node:path';
 import {afterEach,test} from 'bun:test';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
-import {pinGateway} from '../src/local-store.ts';
+import {__saveDirsForTests,getActiveProfile,getAgentDir,setProfile} from '@oh-my-pi/pi-utils';
+import {pinGateway,readGateway} from '../src/local-store.ts';
+import {activeProfile,registerProfileCommands} from '../src/profiles.ts';
 import {inspectSetup,registerSetup} from '../src/setup.ts';
 
 const baseUrl='https://gateway.invalid/team/v1';
@@ -56,6 +58,55 @@ async function fixture(name='models.yml') {
   return {agentDir,profile,file,settings,controls,notices,dialogs,
     run:(args:string)=>handler!(args,ctx),write:(text:string)=>writeFile(file,text,{mode:0o600})};
 }
+
+test('a named gateway profile uses the native config root without changing the active profile or environment',async()=>{
+  root=await mkdtemp(join(await realpath(tmpdir()),'omniroute-profile-root-'));
+  const restoreDirs=__saveDirsForTests();
+  const configRoot=join(root,'.custom-omp'),xdg=join(root,'xdg');
+  const configDir=relative(homedir(),configRoot);
+  assert.ok(!isAbsolute(configDir));
+  const env={PI_CONFIG_DIR:configDir,XDG_CONFIG_HOME:xdg,XDG_DATA_HOME:xdg};
+  const original=Object.keys(env).map(key=>[key,process.env[key]] as const);
+  for(const [key,value] of Object.entries(env))process.env[key]=value;
+  try{
+    const profiles=join(configRoot,'profiles'),agentDir=join(profiles,'current','agent');
+    const xdgTarget=join(xdg,'omp','profiles','work');
+    await mkdir(agentDir,{recursive:true});
+    await mkdir(xdgTarget,{recursive:true});
+    const malformedEntry=join(profiles,'bad name','agent');
+    await mkdir(malformedEntry,{recursive:true});
+    await pinGateway(malformedEntry,baseUrl);
+    setProfile('current');
+    const profile=await activeProfile();
+    assert.equal(profile.agentDir,agentDir);
+    const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
+    const pi={registerCommand:(name:string,opts:Parameters<ExtensionAPI['registerCommand']>[1])=>{commands.set(name,opts);}} as ExtensionAPI;
+    registerProfileCommands({pi,add:pi.registerCommand},profile);
+    let approved=false,prompts=0;
+    const notices:string[]=[],ctx={hasUI:true,ui:{notify:(message:string)=>notices.push(message),
+      input:async()=>{prompts++;return baseUrl;},confirm:async()=>approved}} as unknown as ExtensionCommandContext;
+    const run=(args:string)=>commands.get('setup profile')!.handler(args,ctx);
+    for(const name of ['default','work\t','work ','Name','com4.txt','a'.repeat(65)])await run(`add ${name}`);
+    assert.equal(prompts,0);
+    assert.ok(notices.every(message=>!message.includes('com4.txt')));
+    await run('add work');
+    assert.deepEqual((await readdir(profiles)).sort(),['bad name','current']);
+    approved=true;
+    await run('add work');
+    assert.equal(await readGateway(join(profiles,'work','agent')),baseUrl);
+    assert.deepEqual(await readdir(xdgTarget),[]);
+    await run('list');
+    assert.match(notices.at(-1)!,/Active OMP profile: current\nomp --profile work/);
+    assert.doesNotMatch(notices.at(-1)!,/bad name/);
+    assert.equal(getActiveProfile(),'current');
+    assert.equal(getAgentDir(),agentDir);
+    assert.equal(process.env.OMP_PROFILE,'current');
+    assert.equal(process.env.PI_CODING_AGENT_DIR,agentDir);
+  }finally{
+    for(const [key,value] of original){if(value===undefined)delete process.env[key];else process.env[key]=value;}
+    restoreDirs();
+  }
+});
 
 test('inspection honors host YAML precedence and the default legacy JSON fallback, not icons or model overrides',async()=>{
   const f=await fixture();

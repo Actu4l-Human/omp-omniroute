@@ -1,4 +1,5 @@
-import {catalogKind,isModelId,type Config} from './catalog.ts';
+import type {Config} from './catalog.ts';
+import {catalogKind,isModelId} from './catalog-row.ts';
 import {asRecord,GatewayError,getGatewayJson} from './gateway.ts';
 import {containsCredential,redactCredentials} from './redaction.ts';
 
