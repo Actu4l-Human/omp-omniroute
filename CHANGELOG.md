@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.4.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.4.0...v4.4.1) (2026-12-19)
+
+
+### Documentation
+
+* align OmniRoute guidance and add offline drift checks ([#45](https://github.com/Actu4l-Human/omp-omniroute/issues/45)) ([e66e8cb](https://github.com/Actu4l-Human/omp-omniroute/commit/e66e8cbbbad896df64ccc929bf939580051f9de6))
+
 ## [4.4.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.3.1...v4.4.0) (2026-12-18)
 
 
