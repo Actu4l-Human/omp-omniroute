@@ -1,14 +1,62 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {RequestHistory} from '../src/history.ts';
-import type {Registration} from '../src/registration.ts';
+import {registerOmniRouteProvider,sameCatalogAuthority,type Registration} from '../src/registration.ts';
 import {ToolVisibility} from '../src/tool-visibility.ts';
 import {sessionAccess} from '../src/session-access.ts';
 import {completeOmniRouteArguments} from '../src/composer.ts';
 
 const key='sensitive-fixture-identity';
+test('separate catalogs without a credential witness are not one discovery authority',()=>{
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://loopback.invalid'});
+  const catalog=mapCatalog({data:[{id:'model'}]},config);
+  assert.equal(sameCatalogAuthority(catalog,catalog),true);
+  assert.equal(sameCatalogAuthority(catalog,mapCatalog({data:[{id:'model'}]},config)),false);
+});
+test('offline discovery authority observes a failed credential change without resolving an operator key',async()=>{
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://loopback.invalid'});
+  let registration:ProviderConfig|undefined,failed=false,reads=0;
+  const pi={registerProvider:(_name:string,source:ProviderConfig)=>{registration=source;}} as unknown as ExtensionAPI;
+  const credentials={generation:1};
+  const ctx={models:{current:()=>undefined},sessionManager:{getSessionId:()=> 'authority-fixture'},modelRegistry:{
+    getProviderWebSearch:()=>registration?.webSearch,authStorage:{credentials,keys:{source:()=>({kind:'config'})}},
+    getApiKeyForProvider:async()=>assert.fail('Offline authority cannot resolve another key'),
+  }} as unknown as ExtensionContext;
+  const provider=await registerOmniRouteProvider(pi,config,async()=>{
+    reads++;
+    return failed?new Response(null,{status:503}):Response.json({data:[{id:'provider/known'}]});
+  },{},()=>assert.fail('Offline authority cannot start inference'));
+  provider.attach(ctx);
+  try {
+    const discover=registration!.fetchDynamicModels!;
+    await discover('fixture-a');
+    const first=provider.state.catalog,revision=provider.state.catalogScopeRevision;
+    assert.equal(provider.catalogAuthority(ctx,first),'current');
+    credentials.generation++;
+    assert.equal(provider.catalogAuthority(ctx,first),'unknown');
+    await discover('fixture-a');
+    assert.equal(sameCatalogAuthority(provider.state.catalog,first),true);
+    assert.equal(provider.state.catalogScopeRevision,revision);
+    assert.equal(provider.catalogAuthority(ctx,first),'current');
+    failed=true;
+    await assert.rejects(discover('fixture-a'));
+    assert.equal(provider.catalogAuthority(ctx,first),'current');
+    await assert.rejects(discover('fixture-b'));
+    assert.equal(provider.catalogAuthority(ctx,first),'different');
+    assert.equal(provider.state.catalogScopeRevision,revision+1);
+    failed=false;
+    await discover('fixture-b');
+    const second=provider.state.catalog;
+    assert.equal(sameCatalogAuthority(first,second),false);
+    assert.equal(provider.catalogAuthority(ctx,second),'current');
+    await discover('fixture-a');
+    assert.equal(provider.state.catalogScopeRevision,revision+2);
+    assert.equal(reads,6);
+  }finally{provider.detach();}
+});
+
 function setup(){
   let active=['read','omniroute_models','omniroute_ocr','unrelated'],credential=key,blocked=false;
   const events=new Map<string,Function>(),config=readConfig({OMNIROUTE_BASE_URL:'https://loopback.invalid',OMNIROUTE_COMPOSER:'true'});

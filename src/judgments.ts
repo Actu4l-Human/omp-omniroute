@@ -3,7 +3,7 @@ import type {ExtensionAPI,ProviderConfig,ProviderModelConfig} from '@oh-my-pi/pi
 import {PROVIDER,compileGlob,isModelId,positiveInt,type Config} from './catalog.ts';
 import {catalogAvailability,getCatalogPages} from './catalog-pages.ts';
 import {asRecord,GatewayError,safeLabel} from './gateway.ts';
-import {sharedOwners} from './registration-owners.ts';
+import {registerCompanion,sharedOwners} from './registration-owners.ts';
 import {DECISIONS,decisionsSurvive,rememberJudgment} from './registry-guard.ts';
 
 export const judgmentProviders=[`${PROVIDER}-systemone`,DECISIONS] as const;
@@ -150,6 +150,6 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
         read.controller.abort();
       }
     },format==='decisions'?restore:undefined);
-    pi.registerProvider(provider,registration);
+    registerCompanion(pi,provider,registration);
   }
 }

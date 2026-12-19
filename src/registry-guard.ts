@@ -2,13 +2,11 @@ import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import {GatewayError} from './gateway.ts';
 import {validCredential} from './redaction.ts';
-import {sharedOwners,type CliHook} from './registration-owners.ts';
+import {sameDiscoveryScope,sharedOwners,type CliHook,type DiscoveryPair} from './registration-owners.ts';
 
 type Registry=ExtensionContext['modelRegistry'];
 type Batch=Parameters<Parameters<Registry['subscribeMirror']>[0]>[0];
-const {discoveries,searches}=sharedOwners('callbacks',()=>({
-  discoveries:new WeakSet<object>(),searches:new WeakSet<object>(),
-}));
+const discoveries=sharedOwners('discovery-pairs',()=>new WeakMap<object,DiscoveryPair>());
 
 // Node adapters have no OMP settings singleton. Standalone hosts can omit
 // SDK subpaths; uninitialized settings mean no disabled IDs, as in OMP.
@@ -23,12 +21,11 @@ const none:readonly string[]=[];
 export const settingsWarning='OMP provider settings could not be read. Authenticated discovery was skipped. Check settings and run /omniroute status refresh.';
 
 /** An unavailable SDK has no list; a throwing read must not authorize discovery. */
-export function readDisabledProviders(registry:Registry):readonly string[]|undefined {
+export function readDisabledProviders(registry?:Registry):readonly string[]|undefined {
   if(!settingsSdk)return none;
   const [{cfgDisabledProviders},{settings,isSettingsInitialized}]=settingsSdk;
   try {
-    if(typeof registry.mirrorInputs!=='function')return none;
-    const scope=registry.mirrorInputs().settings??(isSettingsInitialized()?settings:undefined);
+    const scope=registry?.mirrorInputs?.().settings??(isSettingsInitialized()?settings:undefined);
     return scope?cfgDisabledProviders.get(scope):none;
   }catch {return undefined;}
 }
@@ -94,9 +91,8 @@ const {sources,judges,decisions}=sharedOwners('judgments',()=>({
   decisions:new Set<WeakRef<object>>(),
 }));
 
-export function rememberDiscovery(fetcher:object,search:object,pi:ExtensionAPI,hook?:CliHook):void {
-  discoveries.add(fetcher);
-  searches.add(search);
+export function rememberDiscovery(pair:DiscoveryPair,pi:ExtensionAPI,hook?:CliHook):void {
+  discoveries.set(pair.fetcher,pair);
   if(hook)sources.set(pi,hook.registered);
 }
 
@@ -113,14 +109,16 @@ export function rememberJudgment(pi:ExtensionAPI,id:string,fetcher:object,retire
     const registry=binding.registry?.deref();
     if(registry) {
       if(!ownsJudgment(registry,id,fetcher))return true;
-      const disabled=readDisabledProviders(registry);
-      if(!disabled)throw new GatewayError(settingsWarning,'cancelled');
-      return disabled.includes(id);
+    }else {
+      if(binding.registry)return true;
+      if(binding.registered?.())binding.witnessed=true;
+      else if(binding.witnessed)return true;
     }
-    if(binding.registry)return true;
-    if(binding.registered?.())binding.witnessed=true;
-    else if(binding.witnessed)return true;
-    return false;
+    // A sessionless models command has no attached registry. An initialized
+    // global disable can veto its GET, but never overrides an attached scope.
+    const disabled=readDisabledProviders(registry);
+    if(!disabled)throw new GatewayError(settingsWarning,'cancelled');
+    return disabled.includes(id);
   };
 }
 
@@ -186,7 +184,8 @@ function removedBy(change:Batch['changes'][number],id:string,source?:string):boo
 export class RegistryGuard {
   #unsubscribe?:()=>void;
   #source?:string;
-  #fetcher?:object;
+  #lineage?:{source:string|undefined;pair:DiscoveryPair};
+  #installed?:DiscoveryPair;
   #registry?:Registry;
   witnessedHook?:object;
   readonly #judges=new Map<string,JudgeBinding>();
@@ -200,25 +199,35 @@ export class RegistryGuard {
   // Unlike the process-wide hook, the web callback belongs to this registry.
   // OMP deletes it synchronously on source clear, before the mirror can run.
   get ownsWebSearch():boolean {
-    const search=this.#registry?.getProviderWebSearch?.(PROVIDER);
-    return !!search && searches.has(search);
+    return !!this.#installed && this.#registry?.getProviderWebSearch?.(PROVIDER)===this.#installed.search;
+  }
+  get installed():DiscoveryPair|undefined {
+    return this.ownsWebSearch?this.#installed:undefined;
   }
   get registered():boolean {
-    return !!this.#registry && (!this.#unsubscribe || !!this.#fetcher &&
-      (typeof this.#registry.getProviderWebSearch!=='function' || this.ownsWebSearch));
+    return !!this.#registry && (!this.#unsubscribe || !!this.installed);
   }
-  owns(fetcher:object):boolean {
-    return this.registered && (!this.#unsubscribe || this.#fetcher===fetcher);
+  owns(pair:DiscoveryPair):boolean {
+    return this.registered && (!this.#unsubscribe || this.installed===pair);
+  }
+  confirm():DiscoveryPair|undefined {
+    const registry=this.#registry;
+    if(!registry?.subscribeMirror)return this.installed;
+    // A fetch-only replacement can leave the old web callback installed.
+    // Flush the real mirror before granting operator authority in that window.
+    const {unsubscribe}=registry.subscribeMirror(()=>{});
+    unsubscribe();
+    return this.installed;
   }
   canRestore():boolean {
     // A second removal in this same turn may still be waiting for its batch.
-    return this.registered && (this.#registry!.hasProvider?.(PROVIDER)??true);
+    return this.registered && !providerDisabled(this.#registry!,PROVIDER) && (this.#registry!.hasProvider?.(PROVIDER)??true);
   }
-  start(registry:Registry,removed:()=>void,refresh:()=>void):void {
+  start(registry:Registry,expected:DiscoveryPair,removed:()=>void,refresh:()=>void):void {
     this.#registry=registry;
     if(!registry.subscribeMirror)return;
     const apply=({changes,discovery}:Batch,initial=false)=>{
-      let cleared=false;
+      let cleared=false,displaced=false;
       for(const change of changes) {
         for(const judge of this.#judges.values()){
           if(removedBy(change,judge.id,judge.source) || change.kind==='register' && change.name===judge.id &&
@@ -247,20 +256,30 @@ export class RegistryGuard {
         }
         if(change.kind==='register' && change.name===PROVIDER) {
           const fetcher=change.config.fetchDynamicModels;
-          if(change.sourceId!==this.#source || fetcher) {
+          if(change.sourceId!==this.#source || fetcher || change.config.webSearch) {
+            const pair=fetcher && discoveries.get(fetcher);
             this.#source=change.sourceId;
-            this.#fetcher=fetcher && discoveries.has(fetcher)?fetcher:undefined;
+            if(!this.#lineage && pair===expected && change.config.webSearch===expected.search)
+              this.#lineage={source:change.sourceId,pair};
+            const lineage=this.#lineage;
+            if(pair && lineage && change.config.webSearch===pair.search && change.sourceId===lineage.source &&
+              (pair===lineage.pair || !!lineage.source && sameDiscoveryScope(pair,lineage.pair))) {
+              this.#installed=pair;
+            }else {
+              if(this.#installed || lineage && (fetcher || change.config.webSearch))displaced=true;
+              this.#installed=undefined;
+            }
           }
-        } else if(this.#fetcher && removedBy(change,PROVIDER,this.#source)) {
+        } else if(this.#installed && removedBy(change,PROVIDER,this.#source)) {
           this.#source=undefined;
-          this.#fetcher=undefined;
+          this.#installed=undefined;
           cleared=true;
         }
       }
       // A task can clear and replace the same source in one batch. Never
       // register from a registration notification or revive a removed source.
       if(initial)return;
-      if(cleared && !this.registered)removed();
+      if(displaced || cleared && !this.registered)removed();
       if(this.registered && (discovery || changes.some(change=>change.kind==='reload' || change.kind==='invalidateProjections')))refresh();
     };
     const {snapshot,unsubscribe}=registry.subscribeMirror(apply);
@@ -273,7 +292,8 @@ export class RegistryGuard {
     for(const judge of this.#judges.values())this.#retire(judge);
     this.#unsubscribe=undefined;
     this.#registry=undefined;
-    this.#fetcher=undefined;
+    this.#installed=undefined;
+    this.#lineage=undefined;
     this.#source=undefined;
   }
 }

@@ -1,8 +1,8 @@
 import type {Model,StreamOptions} from '@oh-my-pi/pi-ai';
-import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import type {RequestInspection} from './history.ts';
-import {cliOwner,sharedOwners,type CliOwner} from './registration-owners.ts';
+import {cliOwner,sharedOwners,type CliOwner,type DiscoveryPair} from './registration-owners.ts';
 import {providerDisabled,RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
@@ -20,6 +20,7 @@ export interface Session {
   stateful?:boolean;
   wireState?:{map:StateMap;key:string;close():void};
   ensureNative?:(force?:boolean)=>boolean;
+  registration?:{callbacks:DiscoveryPair;api:ExtensionAPI;manager:ExtensionContext['sessionManager'];restore():void};
   synthetic:boolean;
   agent:ExtensionContext['agent']['kind'];
   selected?:()=>Model|undefined;
@@ -91,11 +92,11 @@ function guardHeaders(resolve:Resolver,owner:WeakRef<SessionRoutes>,image:boolea
   return guarded;
 }
 
-export function* activeRoutes() {
+export function* activeRoutes(includeUnverified=false) {
   for(const ref of active) {
     const routes=ref.deref();
     if(!routes)active.delete(ref);
-    else if(routes.guard.registered)yield routes;
+    else if(includeUnverified || routes.guard.registered)yield routes;
   }
 }
 
@@ -126,10 +127,10 @@ export class SessionRoutes {
     this.sessions.add(session);
     if(session.stream)active.add(this.#ref);
   }
-  detach(session:Session):void {
+  detach(session:Session,reattaching:boolean):void {
     this.sessions.delete(session);
     session.stateful=false;
-    if(!this.sessions.size) {
+    if(!this.sessions.size && !reattaching) {
       active.delete(this.#ref);
       this.guard.stop();
       this.#registry=undefined;
@@ -207,9 +208,8 @@ function refuse():never {
   throw new Error('OmniRoute cannot safely identify the request session; refusing dispatch.');
 }
 
-// OMP >=19.6.1 gives detached auto-learn its own UUID and state map, plus
-// the primary's live map for read-only effort controls. Affinity and the
-// UUID alone cannot prove ownership on earlier hosts.
+// Detached auto-learn has its own UUID and state map. Only the live parent
+// map can identify its owner; cache affinity and a UUID are not enough.
 function routeDetached(model:Model,id:string|undefined,parent:string|undefined,map:StateMap|undefined,parentMap:StateMap):Session {
   if(!id || !uuidV7.test(id) || !parent || id===parent || !map || mapOwners.has(map))return refuse();
   const source=mapOwners.get(parentMap)?.deref();
@@ -269,8 +269,8 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   }
   const direct=primary?candidates.filter(session=>matches(session,primary)):[];
   if(identified && !direct.length)return refuse(); // Registry and session disagree.
-  // On old hosts the capture's only clue was a different cache key. An
-  // untraced detached UUID must not borrow an attached session through it.
+  // An untraced detached UUID must not borrow an attached session through
+  // prompt-cache affinity, even when the two share a configured gateway.
   if(map && !mapped && !loop && !direct.length && id && uuidV7.test(id) &&
     (parent || options?.promptCacheKey && options.promptCacheKey!==id))return refuse();
   // /tan inherits the parent's cache affinity, but uses a new provider map
