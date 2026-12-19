@@ -8,20 +8,20 @@ This TypeScript extension registers a self-hosted OmniRoute gateway as OMP provi
 
 - Root `index.ts` re-exports the default factory from `src/extension.ts`. Keep this single entry point and `package.json`'s `omp.extensions: ["./index.ts"]`; helpers are not independently loadable extensions.
 - `extension.ts` coordinates registration, commands, session events, and refreshes. Discovery loads validated overrides, fetches `/v1/models`, then calls `catalog.ts`'s `mapCatalog` to produce OMP models plus in-memory raw/mapping metadata. `changes.ts` compares successful catalogs for alerts.
-- Chat uses native `openai-completions` when interception features are off. Otherwise `reported-cost.ts` delegates through provider-owned `omniroute-chat`, using `telemetry.ts` for controls/inspection and `cost.ts` for reported accounting. Embeddings, images, speech, transcription and rerank retain the native `openai-embeddings`/`openai-images`/`openai-speech`/`openai-transcriptions`/`openrouter-rerank` APIs.
+- The three native chat lanes are Chat Completions (`openai-completions`), Responses over HTTP/SSE (`openai-responses`), and Messages (`anthropic-messages`). `reported-cost.ts` wraps OMP's native adapters for routing, inspection and cost, and supports the scoped `omniroute-chat` compatibility lane via Chat Completions. Embeddings, images, speech, transcription and rerank retain their native model-kind APIs.
 - Preserve the inner delegation guard in `reported-cost.ts`: OMP's outer dispatcher already owns the provider permit and dispatch callback. Acquiring them twice can deadlock at concurrency one. Keep the scoped adapter registered for cached custom-API rows.
-- `gateway.ts` implements bounded authenticated GETs and prefix-preserving URLs for `doctor.ts` and `usage.ts`. Usage is a sibling `/api/usage/om-usage` route, not under `/v1`; preserve friendly 403 handling for keys without `allowUsageCommand`.
+- `gateway.ts` bounds authenticated transport, preserves URL prefixes and allowlists gateway operations by method, path, query and body rules. GET handles supported reads, POST handles supported requests and submissions, DELETE is restricted to single-resource operations, and PATCH is limited to quota-pool lending consent. Legacy usage is a sibling `/api/usage/om-usage` route, not under `/v1`; preserve friendly 403 handling for keys without `allowUsageCommand`.
 
 ## Key Directories
 
-- `src/`: flat runtime modules; keep transport, mapping, and lifecycle responsibilities separate.
-- `test/`: Node unit/lifecycle suites, Bun SDK integrations, and standalone actual-CLI smoke orchestration. There is no separate scripts directory.
+- `src/`: provider lifecycle and catalog; chat and inspection; command and tool approvals (`operations.ts`, `native-tools.ts`); usage and quota-pool consent (`usage-pools.ts`); remote jobs and media billing (`media-billing.ts`); native memory and remote compaction. See the [runtime map](docs/development.md#layout) for entry files. Keep transport, mapping and lifecycle responsibilities separate.
+- `test/`: `node:test` unit/lifecycle and offline documentation checks, `bun:test` SDK integrations, and actual-CLI smoke with isolated profiles. There is no separate scripts directory.
 - `docs/`: operational reference and source-backed compatibility evidence; update relevant documentation when behavior changes.
 - `.github/workflows/`: reusable CI and Release Please/GitHub Packages publishing. Keep write permissions confined to release metadata and publishing jobs.
 
 ## Development Commands
 
-Run from the repository root. Use `npm.cmd` on this Windows host; use `npm` on POSIX.
+Run from the repository root. Use `npm.cmd` on Windows (for example, in PowerShell); use `npm` on POSIX.
 
 ```sh
 npm.cmd ci
@@ -64,14 +64,14 @@ There is no build, lint, or formatter script. TypeScript checking uses `noEmit`;
 
 ## Runtime/Tooling Preferences
 
-Development requires Node >=24; npm scripts use package-local Bun **1.4.4** and TypeScript **7.0.2**. Both OMP SDK development pins must track each published stable npm `latest` release, including breaking releases; exact pins and the lockfile record the validated snapshot, not a frozen compatibility target. Migrate public API callers rather than adding old-API shims. Preserve unrelated tool pins; update Bun and its version-specific installer approval only when SDK engine requirements require it. Do not substitute an older global Bun or upgrade the user's host/profile.
+Development requires Node **24.15+ (24.x) or 26+** for npm **12.2.2**; npm scripts use package-local Bun **1.4.4** and TypeScript **7.0.2**. The package's runtime Node declaration remains `>=24`, and the minimum OMP host is **19.5.1**. Both OMP SDK development pins must track each published stable npm `latest` release, including breaking releases; the exact pins and lockfile record the validated snapshot, not the host floor. Migrate public API callers rather than adding old-API shims. Preserve unrelated tool pins; update Bun and its version-specific installer approval only when SDK engine requirements require it. Do not substitute an older global Bun or upgrade the user's host/profile.
 
-Runtime installation needs `index.ts`, `package.json`, and `src/`, not extension-local dependencies. OMP supplies SDK imports. Configuration comes from process environment; `.env` is ignored by Git and is **not automatically loaded**. Never disclose credentials/private deployment data. Live checks require authorization; live inference needs explicit model/scope authorization, not merely access to `.env`.
+Runtime installation needs `index.ts`, `package.json`, and `src/`, not extension-local dependencies. OMP supplies SDK imports. Set the gateway URL and key together in a trusted launch environment or the active profile's `agent/.env`. OMP and Bun can load project dotenv, but the extension refuses protected values supplied or shadowed by project files, including gateway credentials and launch controls. Remove project overrides and relaunch from a clean trusted shell rather than using `/restart`. See [Environment](docs/configuration.md#environment) for precedence and the protected settings. Never disclose credentials or private deployment data. Live checks require authorization; live inference needs explicit model/scope authorization, not merely access to `.env`.
 
 ## Testing & QA
 
 - `test/*.test.ts`: `node:test` with `node:assert/strict`; injected fetch/lifecycle fixtures plus temporary-file override cases.
-- `test/*.integration.ts`: `bun:test`; real SDK streaming/cost/concurrency checks, the thinking-off and image-budget registry check, and authenticated loopback embedding/image/speech/transcription/rerank calls.
+- `test/*.integration.ts`: `bun:test` through `test/run-bun.ts`; real SDK streaming/cost/concurrency checks, the thinking-off and image-budget registry check, and authenticated loopback embedding/image/speech/transcription/rerank calls.
 - `test/cli-smoke.ts`: real OMP CLI in a disposable profile, without extension-local dependencies. With an optional tarball path, extract and test the packaged extension instead of source copies. Preserve fresh-profile automatic discovery, explicit loading, both real read-tool round trips, controls/overrides, and outage fallback.
 
 For runtime changes, run unit tests and typecheck, then the affected integration/CLI paths. Keep fixtures credential-free, loopback-only, bounded by timeouts, and cleaned up in `finally`/teardown hooks. Assert consumer-visible behavior and failure boundaries; mock registration alone does not prove transport or agent-loop compatibility. Fixtures do not prove live availability, settled billing, or native usage UI rendering. For documentation-only changes, validate referenced commands, paths, and links without contacting the gateway.
