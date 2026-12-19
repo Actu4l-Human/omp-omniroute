@@ -61,7 +61,7 @@ function rank({role,patterns,ctx,config,catalog,signals,stats,allowed}:Selection
     if(selector.includes(':') && ctx.models?.resolve){
       const target=ctx.models.resolve(selector);
       if(target && (target.provider!==PROVIDER || target.id!==id))return;
-      if(!target || target.baseUrl!==config.baseUrl || !preservesWireId(target))continue;
+      if(!target || target.baseUrl!==config.baseUrl || !preservesWireId(target) || !roleModelEligible(role,target,undefined,details))continue;
     }
     const limits=details.limits;
     const window=current.contextWindow && (limits?.contextLength || limits?.maxInputTokens)?Math.min(limits.contextWindow,current.contextWindow):undefined;

@@ -2,9 +2,9 @@ import {test,expect} from 'bun:test';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
-import {VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
-import {readConfig} from '../src/catalog.ts';
+import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {diffCatalog} from '../src/changes.ts';
+import * as roleDiagnostics from '../src/role-diagnostics.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
 import type {DoctorReport} from '../src/doctor.ts';
 import {doctorView} from '../src/doctor-view.ts';
@@ -57,13 +57,11 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   settings.setModelRole('slow','omniroute/configured');
   settings.setModelRole('tiny','omniroute/configured');
   settings.setModelRole('smol','omniroute/runtime');
-  const presets=compareVersions(VERSION,'19.6.1')>=0;
-  if(presets)settings.setSessionModelPreset({preset:'work',roles:{task:'omniroute/edited',commit:null,advisor:'omniroute/edited'},defaultThinkingLevel:'low'});
-  const wildcards=compareVersions(VERSION,'19.8.3')>=0;
+  settings.setSessionModelPreset({preset:'work',roles:{task:'omniroute/edited',commit:null,advisor:'omniroute/edited'},defaultThinkingLevel:'low'});
   settings.overrideModelRoles({advisor:'omniroute/runtime',plan:'@slow',vision:'foreign/private,omniroute/preset',
-    ...(wildcards?{wildcard:'omniroute/*',wildfallback:'omniroute/*,omniroute/example/family/chat',missing:'omniroute-speech/*'}:{})});
+    wildcard:'omniroute/*',wildfallback:'omniroute/*,omniroute/example/family/chat',missing:'omniroute-speech/*'});
   const other=Settings.isolated({modelRoles:{slow:'omniroute/wrong-scope'}});
-  const catalog=['preset','edited','runtime','configured',...(wildcards?['example/family/chat']:[])];
+  const catalog=['preset','edited','runtime','configured','example/family/chat'];
   const models=[...catalog.map(id=>({id,provider:'omniroute'})),{id:'private',provider:'foreign'}].map(({id,provider})=>buildModel({
     id,provider,name:id,api:'openai-completions',baseUrl:'https://localhost/v1',reasoning:false,input:['text'],
     contextWindow:8192,maxTokens:2048,cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
@@ -83,31 +81,27 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
     return path==='/v1/models'?Response.json({data:catalog.map(id=>({id}))}):new Response(null,{status:404});
   },{},()=>{},value=>{report=value;});
   await withActiveSettings(settings,()=>command!('',ctx));
-  if(presets)expect(report?.roles?.preset).toMatchObject({name:'work',state:'selected',defaultThinkingLevel:'low'});
-  else expect(report?.roles?.preset).toBeUndefined();
+  expect(report?.roles?.preset).toMatchObject({name:'work',state:'selected',defaultThinkingLevel:'low'});
   expect(report?.native?.tools.tts).toMatchObject({enabled:false,registered:false,active:false});
   expect(report?.native?.tools.generate_image).toMatchObject({enabled:true,registered:true,active:false});
   expect(report?.native?.agentTools.active).toEqual(['omniroute_models','omniroute_health','omniroute_embed']);
   expect(report?.native?.credentials).toBe('unconfirmed');
   expect(report?.native?.attachments.audio).toBe(false);
   const rows=Object.fromEntries(report!.roles!.assignments.map(assignment=>[assignment.role,assignment]));
-  const selected=presets?'preset':'configured';
   expect(rows).toMatchObject({
-    slow:{selectors:[{id:selected}],resolved:{id:selected}},
-    ...(presets?{task:{selectors:[{id:'edited'}],presetOverride:'applied'},commit:{selectors:[],presetOverride:'cleared'}}:{}),
-    advisor:{selectors:[{id:'runtime'}],...(presets?{presetOverride:'shadowed'}:{})},
-    plan:{selectors:[{id:selected}],resolved:{id:selected}},
+    slow:{selectors:[{id:'preset'}],resolved:{id:'preset'}},
+    task:{selectors:[{id:'edited'}],presetOverride:'applied'},commit:{selectors:[],presetOverride:'cleared'},
+    advisor:{selectors:[{id:'runtime'}],presetOverride:'shadowed'},
+    plan:{selectors:[{id:'preset'}],resolved:{id:'preset'}},
     tiny:{selectors:[{id:'configured'}]},
     vision:{selectors:[{id:'preset'}],resolution:'other-provider'},
   });
-  if(wildcards){
-    expect(rows.wildcard).toMatchObject({selectors:[{provider:'omniroute',id:'*',scope:'matched',issues:[]}],resolution:'unresolved'});
-    expect(rows.wildcard?.resolved).toBeUndefined();
-    expect(rows.wildfallback).toMatchObject({selectors:[{id:'*',scope:'matched',issues:[]},{id:'example/family/chat'}],
-      resolved:{provider:'omniroute',id:'example/family/chat'}});
-    expect(rows.missing).toMatchObject({selectors:[{provider:'omniroute-speech',scope:'unmatched'}],resolution:'unresolved'});
-    expect(rows.missing?.selectors[0].issues).not.toContain('not-in-catalog');
-  }
+  expect(rows.wildcard).toMatchObject({selectors:[{provider:'omniroute',id:'*',scope:'matched',issues:[]}],resolution:'unresolved'});
+  expect(rows.wildcard?.resolved).toBeUndefined();
+  expect(rows.wildfallback).toMatchObject({selectors:[{id:'*',scope:'matched',issues:[]},{id:'example/family/chat'}],
+    resolved:{provider:'omniroute',id:'example/family/chat'}});
+  expect(rows.missing).toMatchObject({selectors:[{provider:'omniroute-speech',scope:'unmatched'}],resolution:'unresolved'});
+  expect(rows.missing?.selectors[0].issues).not.toContain('not-in-catalog');
   expect(JSON.stringify(report)).not.toMatch(/wrong-scope|foreign|private|not-for-reporting/);
   const pages=doctorView(report!,['fixture-key']).pages;
   const tools=JSON.stringify(pages.find(page=>page.id==='tools'));
@@ -115,15 +109,34 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(tools).not.toMatch(/private|not-for-reporting/);
   const roles=JSON.stringify(pages.find(page=>page.id==='roles'));
   expect(roles).toContain('advisor');expect(roles).toContain('omniroute/runtime');
-  if(wildcards)expect(roles).toMatch(/omniroute\/\*.*matches local OMP scope/);
+  expect(roles).toMatch(/omniroute\/\*.*matches local OMP scope/);
   expect(roles).not.toMatch(/wrong-scope|foreign|private/);
   expect(requests).toEqual(['/v1/models','/v1/models/health','/v1/me/sessions','/v1/me/usage','/api/usage/om-usage']);
-  if(presets){
-    // Clearing an explicit role masks configuration but not OMP's built-in role inheritance.
-    settings.setSessionModelPreset({preset:'work',roles:{tiny:null}});
-    await withActiveSettings(settings,()=>command!('',ctx));
-    expect(report?.roles?.assignments.find(entry=>entry.role==='tiny')).toMatchObject({
-      presetOverride:'cleared',selectors:[{id:'runtime'}],resolved:{id:'runtime'},
-    });
-  }
+  // Clearing an explicit role masks configuration but not OMP's built-in role inheritance.
+  settings.setSessionModelPreset({preset:'work',roles:{tiny:null}});
+  await withActiveSettings(settings,()=>command!('',ctx));
+  expect(report?.roles?.assignments.find(entry=>entry.role==='tiny')).toMatchObject({
+    presetOverride:'cleared',selectors:[{id:'runtime'}],resolved:{id:'runtime'},
+  });
+});
+
+test('affected roles uses scoped exact current references and expands saved role aliases without model or credential lookups',async()=>{
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});
+  const row={id:'team/chat',context_length:8192},literal={id:'team/chat:fast'};
+  const before=mapCatalog({data:[row,literal,{id:'retired'}]},config);
+  const next=mapCatalog({data:[{...row,context_length:16384},literal]},config);
+  const diff=diffCatalog(before,next)!;
+  const settings=Settings.isolated({modelRoles:{slow:'omniroute/team/chat:high',team:'@slow',
+    plan:'@team',task:'omniroute/retired,omniroute/team/chat:fast',commit:'omniroute/team/chat:fast',
+    vision:'foreign/team/chat',wild:'omniroute/*'},modelPresets:{now:{modelRoles:{advisor:'@plan'}}}});
+  settings.setSessionModelPreset({preset:'now'});
+  const ctx={cwd:settings.getCwd(),get modelRegistry(){throw new Error('affected roles must not look up registry models or credentials');}} as ExtensionCommandContext;
+  expect(typeof roleDiagnostics.affectedCatalogRoles).toBe('function');
+  const result=await withActiveSettings(settings,()=>roleDiagnostics.affectedCatalogRoles(ctx,settings.getAgentDir(),diff,next));
+  expect(result?.toSorted((a,b)=>a.role.localeCompare(b.role))).toEqual([
+    {role:'advisor',selectors:['omniroute/team/chat']},{role:'plan',selectors:['omniroute/team/chat']},
+    {role:'slow',selectors:['omniroute/team/chat']},{role:'task',selectors:['omniroute/retired']},
+    {role:'team',selectors:['omniroute/team/chat']},
+  ]);
+  await withActiveSettings(settings,async()=>expect(await roleDiagnostics.affectedCatalogRoles(ctx,'wrong-profile',diff,next)).toBeUndefined());
 });

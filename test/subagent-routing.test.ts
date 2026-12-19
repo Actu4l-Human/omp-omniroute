@@ -5,9 +5,9 @@ import {registerSubagentRouting} from '../src/subagent-routing.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 
-function fixture(policy:string){
+function fixture(policy:string,role='task'){
   const config=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid',OMNIROUTE_ROUTING_POLICY:policy,
-    OMNIROUTE_ROUTING_MODELS:'{"task":["a","b","c","unknown"]}',OMNIROUTE_SUBSCRIPTION_MODELS:'c'});
+    OMNIROUTE_ROUTING_MODELS:JSON.stringify({[role]:['a','b','c','unknown']}),OMNIROUTE_SUBSCRIPTION_MODELS:'c'});
   const catalog=mapCatalog({data:['a','b','c','unknown','other'].map((id,index)=>({id,context_length:1000*(index+1),max_output_tokens:100,
     capabilities:{tool_calling:true},pricing:index===3?undefined:{input:[3,1,2,0,0][index],output:1}}))},config);
   const inspection=new RequestHistory().bind('session-a','main'),state={config,catalog,lastSuccess:Date.now(),lastGood:false};
@@ -20,8 +20,18 @@ function fixture(policy:string){
   registerSubagentRouting({on(name:string,callback:Function){if(name==='before_subagent_spawn')handler=callback;}} as ExtensionAPI,
     provider as any,{signals:()=>({at:Date.now(),blockedModels})} as any,
     {scope:()=>key,models:()=>new Map([['a',{samples:4,latencyMs:950,failureRate:0}],['c',{samples:6,latencyMs:120,failureRate:0}]])} as any);
-  return {state,ctx,blockedModels,rotate(){key='other-key';},run:(extra:object={})=>handler({agent:'task',modelRole:'task',patterns:['omniroute/a:high','omniroute/b'],...extra},ctx)};
+  return {state,ctx,blockedModels,rotate(){key='other-key';},run:(extra:object={})=>handler({agent:'task',modelRole:role,patterns:['omniroute/a:high','omniroute/b'],...extra},ctx)};
 }
+
+test('strict Vision routing does not treat advertised images on a legacy or unverified wire as eligible',async()=>{
+  const h=fixture('strict','vision'),models=h.ctx.modelRegistry.getAvailable();
+  Object.assign(models[0],{api:'omniroute-chat',input:['text','image']});
+  assert.equal(h.state.config.routingPolicy,'strict');
+  h.ctx.modelRegistry.getAvailable=()=>models;
+  const patterns=['omniroute/a'];
+  assert.equal((await h.run({patterns}))?.block,true);
+  assert.equal(await h.run({patterns,modelRole:undefined}),undefined);
+});
 
 test('non-manual policies rank only authorized available gateway selectors with scoped evidence',async()=>{
   for(const [policy,id] of [['balanced','a:high'],['economy','b'],['performance','c'],['subscription-first','c'],['context-aware','c'],['quota-aware','b']]){
