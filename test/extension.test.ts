@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import { installOmniRoute } from '../src/extension.ts';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 const env = { OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1', OMNIROUTE_API_KEY:'test-key' };
@@ -9,21 +12,23 @@ function harness(fetchImpl:DiscoveryFetch,selectModel:(model:any)=>Promise<boole
   const handlers = new Map<string,Function>(); const commands = new Map<string,any>();
   let provider:any; let registrations=0; const notices:string[]=[];const noticeTypes:string[]=[];const statuses:string[]=[]; const timers:Function[]=[];let clears=0;
   const timeouts=new Map<number,Function>();let timeoutId=0;let registry:any[]=[];const selections:any[]=[];
+  let discoveryKey=settings.OMNIROUTE_API_KEY??env.OMNIROUTE_API_KEY;
   const ctx:any={ui:{notify:(s:string,type:string)=>{notices.push(s);noticeTypes.push(type);},setStatus:(_id:string,status:string)=>statuses.push(status)},isIdle:()=>true,
     models:{current:()=>ctx.model},
     setInterval:(f:Function)=>{timers.push(f);return -timers.length;},
     setTimeout:(f:Function)=>{const id=++timeoutId;timeouts.set(id,()=>{timeouts.delete(id);return f();});return id;},
     clearTimer:(id:number)=>{clears++;timeouts.delete(id);},
     sessionManager:{getSessionId:()=>'fixture-session'},
-    modelRegistry:{getApiKeyForProvider:async()=>settings.OMNIROUTE_API_KEY??env.OMNIROUTE_API_KEY,
+    modelRegistry:{getApiKeyForProvider:async()=>discoveryKey,
       refreshDiscoverableProviders:async(ids:string[],strategy:string)=>{
         assert.deepEqual(ids,['omniroute']);assert.equal(strategy,'online');
-        try {registry=(await provider.fetchDynamicModels(settings.OMNIROUTE_API_KEY??env.OMNIROUTE_API_KEY)).map((model:any)=>({...model,provider:'omniroute'}));} catch { /* OMP retains last-good rows. */ }
+        try {registry=(await provider.fetchDynamicModels(discoveryKey)).map((model:any)=>({...model,provider:'omniroute'}));} catch { /* OMP retains last-good rows. */ }
       },find:(provider:string,id:string)=>registry.find(model=>model.provider===provider && model.id===id)}, hasUI:true};
   const pi:any={on:(name:string,fn:Function)=>handlers.set(name,fn),registerCommand:(name:string,opts:any)=>commands.set(name,opts),
     setModel:async(model:any)=>{if(!await selectModel(model))return false;selections.push(model);ctx.model=model;return true;},
     registerProvider:(name:string,p:any)=>{assert.equal(name,'omniroute');provider=p;registrations++;}};
-  return {install:()=>installOmniRoute(pi as ExtensionAPI,{...env,...settings},fetchImpl as typeof fetch,(()=>{throw new Error('not used in lifecycle tests');})),handlers,commands,ctx,notices,noticeTypes,statuses,timers,timeouts,selections,get registry(){return registry;},get provider(){return provider;},get registrations(){return registrations;},get clears(){return clears;}};
+  return {install:()=>installOmniRoute(pi as ExtensionAPI,{...env,...settings},fetchImpl as typeof fetch,(()=>{throw new Error('not used in lifecycle tests');})),handlers,commands,ctx,notices,noticeTypes,statuses,timers,timeouts,selections,
+    setDiscoveryKey:(key:string)=>{discoveryKey=key;},get registry(){return registry;},get provider(){return provider;},get registrations(){return registrations;},get clears(){return clears;}};
 }
 test('registers exactly one env-auth provider and uses scoped periodic refresh with cleanup',async()=>{
   const requests:string[]=[];
@@ -144,6 +149,187 @@ test('a stale snapshot cannot advance the unmarked GET timestamp or establish th
   assert.doesNotMatch(h.statuses.at(-1)!,/missing/i);assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
+for(const idle of [true,false])test(`a last-good ${idle?'refresh':'F5 during a queued refresh'} cannot write selected model metadata`,async t=>{
+  let marked=false,rate=1,isIdle=true;
+  const id='relay/exact:high';
+  const h=harness(async()=>Response.json({data:[{id,pricing:{input:rate,output:2}}]},
+    {headers:marked?{'X-OmniRoute-Catalog':'last-good'}:{}}));
+  h.ctx.isIdle=()=>isIdle;
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  const selected=h.ctx.model=h.registry[0];
+  const command=h.commands.get('omniroute').handler;
+  if(!idle){
+    isIdle=false;rate=2;
+    await h.timers[0]();
+    assert.equal(h.timeouts.size,1);
+  }
+  marked=true;rate=3;
+  if(idle)await command('status refresh',h.ctx);
+  else {
+    await h.ctx.modelRegistry.refreshDiscoverableProviders(['omniroute'],'online');
+    isIdle=true;await [...h.timeouts.values()][0]();
+  }
+  assert.equal(h.registry[0].cost.input,3);
+  assert.equal(h.ctx.model,selected);
+  assert.deepEqual(h.selections,[]);assert.equal(h.timeouts.size,0);
+  await command('status',h.ctx);
+  assert.match(h.notices.at(-1)!,/last-good.*|server fallback/i);
+  assert.match(h.notices.at(-1)!,/metadata.*(not applied|deferred)/i);
+  assert.doesNotMatch(h.notices.at(-1)!,/waiting for the session/i);
+  assert.ok(!(h.commands.get('omniroute').getArgumentCompletions('model relay/')??[]).length,'last-good cannot authorize fresh suggestions');
+  marked=false;rate=1;
+  await command('status refresh',h.ctx);
+  assert.deepEqual(h.selections,[]);
+});
+
+test('identical last-good payload does not replace the selected model or authorize fresh-only policy',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-catalog-policy-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const overrides=join(root,'overrides.json'),id='relay/verified';
+  await writeFile(overrides,JSON.stringify({[id]:{max_context_window:16000}}));
+  const body={data:[{id,context_length:8192,pricing:{input:1,output:2}}]};
+  let marked=false;
+  const h=harness(async()=>Response.json(body,{headers:marked?{'X-OmniRoute-Catalog':'last-good'}:{}}),undefined,
+    {OMNIROUTE_OVERRIDES_FILE:overrides});
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  const selected=h.ctx.model=h.registry[0],command=h.commands.get('omniroute');
+  assert.equal(selected.maxContextWindow,16000);
+  marked=true;await h.timers[0]();
+  assert.equal(h.registry[0].maxContextWindow,undefined);
+  assert.equal(h.ctx.model,selected);
+  assert.deepEqual(command.getArgumentCompletions('model relay/')??[],[]);
+  marked=false;await h.timers[0]();
+  assert.equal(h.registry[0].maxContextWindow,16000);
+  assert.equal(h.ctx.model,selected);
+  assert.deepEqual(h.selections,[]);
+  await command.handler('status changes',h.ctx);
+  assert.match(h.notices.at(-1)!,/No catalog changes observed/);
+});
+
+test('a fallback page retains the timestamped comparable diff and recovery compares to the unmarked roster',async t=>{
+  let rows=['baseline'],fallback=false;
+  const h=harness(async url=>{
+    if(!fallback)return Response.json({data:rows.map(id=>({id}))});
+    return new URL(String(url)).searchParams.has('after')
+      ?Response.json({data:[{id:'other-replica'}]},{headers:{'X-OmniRoute-Catalog':'unmarked, stale'}})
+      :Response.json({data:[{id:'replica-page-one'}],has_more:true,last_id:'replica-page-one'});
+  });
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  const command=h.commands.get('omniroute').handler;
+  rows.push('confirmed');await h.timers[0]();
+  await command('status changes',h.ctx);
+  const {at,changes}=JSON.parse(h.notices.at(-1)!);
+  assert.deepEqual(changes.added.map(({id}:any)=>id),['confirmed']);
+  fallback=true;await command('status refresh',h.ctx);
+  assert.match(h.notices.at(-1)!,/last-good/i);
+  await command('status changes',h.ctx);
+  assert.deepEqual(JSON.parse(h.notices.at(-1)!),{at,changes});
+  fallback=false;rows.push('recovered');await h.timers[0]();
+  await command('status changes',h.ctx);
+  assert.deepEqual(JSON.parse(h.notices.at(-1)!).changes,{added:[{id:'recovered',name:'recovered [price unknown]'}],removed:[],changed:[]});
+  rows=[];await h.timers[0]();
+  await command('status changes',h.ctx);
+  assert.deepEqual(JSON.parse(h.notices.at(-1)!).changes.removed.map(({id}:any)=>id),['baseline','confirmed','recovered']);
+});
+
+test('first complete discovery after a fallback is a silent comparison baseline',async t=>{
+  let fallback=true;
+  const h=harness(async()=>Response.json({data:[{id:fallback?'replica':'live-model'}]},
+    {headers:fallback?{'X-OmniRoute-Catalog':'last-good'}:{}}));
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  fallback=false;
+  await h.commands.get('omniroute').handler('status refresh',h.ctx);
+  await h.commands.get('omniroute').handler('status changes',h.ctx);
+  assert.doesNotMatch(h.notices.join('\n'),/catalog changed:|replica|live-model/i);
+});
+
+test('offline change details hide an unverified rotation, then a new key starts a new comparison baseline',async t=>{
+  let rows=['key-a/one'],reads=0,failed=false;
+  const credentials={generation:1};
+  const h=harness(async()=>{
+    reads++;
+    return failed?new Response(null,{status:503}):Response.json({data:rows.map(id=>({id}))});
+  });
+  h.ctx.modelRegistry.authStorage={credentials};
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  const command=h.commands.get('omniroute').handler;
+  rows.push('key-a/changed');await h.timers[0]();
+  await command('status changes',h.ctx);assert.match(h.notices.at(-1)!,/key-a\/changed/);
+  credentials.generation++;
+  await command('status changes',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/key-a\//);assert.equal(reads,2);
+  await h.timers[0]();
+  await command('status changes',h.ctx);assert.match(h.notices.at(-1)!,/key-a\/changed/);
+  credentials.generation++;h.setDiscoveryKey('synthetic-b');failed=true;
+  await command('status refresh',h.ctx);
+  await command('status changes',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/key-a\//);assert.equal(reads,4);
+  failed=false;rows=['key-b/one'];await h.timers[0]();
+  await command('status changes',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/key-[ab]\//);
+  rows.push('key-b/changed');await h.timers[0]();
+  await command('status changes',h.ctx);assert.match(h.notices.at(-1)!,/key-b\/changed/);
+  assert.doesNotMatch(h.notices.at(-1)!,/key-a\//);
+  credentials.generation++;h.setDiscoveryKey(env.OMNIROUTE_API_KEY);rows=['key-a/returned'];await h.timers[0]();
+  await command('status changes',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/key-[ab]\//);
+});
+test('delegated F5 compares only accepted rosters and retires old key badges',async t=>{
+  let rows=['account-a/one'],mark:string|undefined,accept=true,reads=0;
+  const h=harness(async()=>{
+    reads++;
+    return Response.json({data:rows.map(id=>({id}))},{headers:mark?{'X-OmniRoute-Catalog':mark}:{}});
+  });
+  const registry=h.ctx.modelRegistry,refresh=registry.refreshDiscoverableProviders,credentials={generation:1};
+  registry.authStorage={credentials};
+  registry.getProviderWebSearch=()=>h.provider?.webSearch;
+  let receipt:object|undefined;
+  registry.getProviderDiscoveryState=()=>receipt;
+  registry.refreshDiscoverableProviders=async(ids:string[],strategy:string)=>{
+    // OMP can receive the callback's rows but not publish a successful host receipt.
+    await refresh(ids,strategy);
+    receipt=accept?{provider:'omniroute',status:'ok',stale:false,source:'provider',models:h.registry.map(row=>row.id)}:
+      {provider:'omniroute',status:'cached',stale:true,source:'cache',error:'fixture refusal'};
+  };
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  const command=h.commands.get('omniroute').handler,picker=()=>registry.refreshDiscoverableProviders(['omniroute'],'online');
+  async function badge(expected:string[]){
+    let labels:string[]=[];
+    h.ctx.ui.searchSelect=async(_title:string,source:any)=>{
+      const {items}=await source.search('change:added',undefined,new AbortController().signal);
+      labels=items.map(({label}:any)=>label);
+      return undefined;
+    };
+    await command('model',h.ctx);
+    assert.deepEqual(labels,expected);
+  }
+  rows.push('account-a/two');await picker();
+  await badge(['omniroute/account-a/two']);
+  await command('status changes',h.ctx);
+  assert.match(h.notices.at(-1)!,/account-a\/two/);
+  assert.equal(reads,2);
+  credentials.generation++;await badge([]);
+  await command('status changes',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/account-a\//);
+  h.setDiscoveryKey('synthetic-b');accept=false;rows=['account-b/rejected'];await picker();
+  await badge([]);
+  await command('status changes',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/account-[ab]\//);
+  await command('status',h.ctx);assert.match(h.notices.at(-1)!,/catalog freshness: unknown|catalog freshness: stale/i);
+  accept=true;mark='stale';rows=['account-b/fallback'];await picker();await badge([]);
+  mark=undefined;rows=['account-b/one'];await picker();await badge([]);
+  rows.push('account-b/two');await picker();await badge(['omniroute/account-b/two']);
+  await command('status changes',h.ctx);
+  assert.match(h.notices.at(-1)!,/account-b\/two/);assert.doesNotMatch(h.notices.at(-1)!,/account-a\/|rejected|fallback/);
+  // Two native F5 passes can complete between local observations. Returning
+  // to the old bearer must not resurrect its previously retired diff.
+  h.setDiscoveryKey('synthetic-c');rows=['account-c/one'];await picker();
+  h.setDiscoveryKey('synthetic-b');rows=['account-b/returned'];await picker();
+  await badge([]);
+  await command('status changes',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/account-[bc]\//);
+  assert.equal(reads,8);assert.deepEqual(h.selections,[]);
+});
+
 test('[PR19] repeated unmarked catalog GETs advance the request timestamp without confirming cache freshness',async(t)=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
   const requests:string[]=[];
@@ -842,6 +1028,36 @@ test('a busy refresh applies changed metadata on becoming idle without another d
   await h.timers[0]();assert.equal(h.selections.length,1);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
+for(const path of ['manual','queued','already suppressed while busy'] as const)test(`a ${path} metadata refresh respects host cooldown for a literal selector`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:1000});
+  const id='vendor/exact:high',selector=`omniroute/${id}`;
+  let rate=1,idle=true,suppressedUntil=0,requests=0;
+  const h=harness(async(url)=>{
+    assert.equal(new URL(String(url)).pathname,'/v1/models');
+    requests++;return Response.json({data:[{id,pricing:{input:rate,output:2}}]});
+  },async()=>{suppressedUntil=0;return true;});
+  h.ctx.isIdle=()=>idle;
+  h.ctx.modelRegistry.isSelectorSuppressed=(candidate:string)=>candidate===selector && Date.now()<suppressedUntil;
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  const selected=h.ctx.model=h.registry[0],command=h.commands.get('omniroute').handler;
+  rate=3;
+  if(path==='queued'){
+    idle=false;await h.timers[0]();assert.equal(h.timeouts.size,1);
+    suppressedUntil=2000;idle=true;await [...h.timeouts.values()][0]();
+  }else{
+    idle=path==='manual';suppressedUntil=2000;await command('status refresh',h.ctx);idle=true;
+  }
+  assert.equal(h.registry[0].cost.input,3);
+  assert.equal(h.ctx.model,selected);assert.deepEqual(h.selections,[]);assert.equal(h.timeouts.size,0);
+  assert.equal(h.ctx.modelRegistry.isSelectorSuppressed(selector),true);
+  await command('status',h.ctx);assert.match(h.notices.at(-1)!,/cooldown/i);
+  t.mock.timers.tick(1000);
+  await command('status',h.ctx);assert.doesNotMatch(h.notices.at(-1)!,/cooldown/i);
+  assert.equal(h.ctx.model,selected);assert.equal(requests,2);
+  await h.timers[0]();
+  assert.equal(h.ctx.model.cost.input,3);assert.equal(h.selections.length,1);assert.equal(requests,3);
+});
 test('/clear cancels a queued metadata update and removes its pending status',async t=>{
   let rate=1,idle=true;
   const h=harness(async()=>Response.json({data:[{id:'m',pricing:{input:rate,output:2}}]}));
@@ -926,13 +1142,17 @@ for(const [outcome,rateAfterPicker,writes,selectedRate] of [
   ['unchanged',3,[3],3],
   ['reversion',1,[3,1],1],
   ['new role',5,[3],3],
+  ['cooldown',5,[3],3],
+  ['last-good',5,[3],3],
+  ['new credential',5,[3],3],
   ['new owner',5,[3],1],
 ] as const)test(`[REV-09] F5 overtakes a fired idle write: ${outcome}`,{timeout:5000},async t=>{
   const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  let rate=1,idle=true,gets=0;
+  let rate=1,idle=true,gets=0,marked=false,suppressed=false;
   const attempts:number[]=[];
   const h=harness(async()=>{
-    gets++;return Response.json({data:[{id:'m',pricing:{input:rate,output:2}}]});
+    gets++;return Response.json({data:[{id:'m',pricing:{input:rate,output:2}}]},
+      {headers:marked?{'X-OmniRoute-Catalog':'last-good'}:{}});
   },async next=>{
     attempts.push(next.cost.input);
     if(attempts.length!==1)return true;
@@ -941,6 +1161,7 @@ for(const [outcome,rateAfterPicker,writes,selectedRate] of [
     return outcome!=='rejection' && outcome!=='new owner';
   });
   h.ctx.isIdle=()=>idle;
+  h.ctx.modelRegistry.isSelectorSuppressed=(selector:string)=>suppressed && selector==='omniroute/m';
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
   t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
   h.ctx.model=structuredClone(h.registry[0]);rate=3;idle=false;await h.timers[0]();
@@ -949,7 +1170,10 @@ for(const [outcome,rateAfterPicker,writes,selectedRate] of [
   let statuses=0,notices=0;
   try {
     await entered.promise;
+    marked=outcome==='last-good';
+    if(outcome==='new credential')h.setDiscoveryKey('synthetic-other');
     rate=rateAfterPicker;await h.ctx.modelRegistry.refreshDiscoverableProviders(['omniroute'],'online');
+    suppressed=outcome==='cooldown';
     if(outcome==='new role')h.ctx.sessionManager.getBranch=()=>[{type:'model_change',role:'analyst'}];
     if(outcome==='new owner') {
       h.ctx.sessionManager.getSessionId=()=> 'replacement-session';
@@ -958,11 +1182,13 @@ for(const [outcome,rateAfterPicker,writes,selectedRate] of [
     statuses=h.statuses.length;notices=h.notices.length;
   } finally {release.resolve();await write;}
   assert.deepEqual(attempts,writes);assert.equal(h.ctx.model.cost.input,selectedRate);
-  assert.equal(gets,3);assert.equal(h.timeouts.size,0);assert.equal(h.notices.length,notices);
+  assert.equal(gets,3);assert.equal(h.timeouts.size,0);assert.equal(h.notices.length,notices+(outcome==='cooldown'?1:0));
   if(outcome==='new owner')assert.equal(h.statuses.length,statuses);
   assert.doesNotMatch(h.statuses.at(-1)!,/selected model (pending|rejected|failed)/i);
   await h.commands.get('omniroute').handler('status',h.ctx);
-  assert.doesNotMatch(h.notices.at(-1)!,/waiting for the session|metadata (was not applied|could not be applied)/i);
+  assert.doesNotMatch(h.notices.at(-1)!,/waiting for the session|metadata (was not applied because|could not be applied)/i);
+  if(outcome==='cooldown')assert.match(h.notices.at(-1)!,/cooldown/i);
+  if(outcome==='last-good')assert.match(h.notices.at(-1)!,/metadata was not applied from.*last-good/i);
 });
 test('[REV-09] a fired idle write reconciles after the pending F5 catalog arrives',{timeout:5000},async t=>{
   const writing=Promise.withResolvers<void>(),releaseWrite=Promise.withResolvers<void>();

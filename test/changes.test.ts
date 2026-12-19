@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { diffCatalog } from '../src/changes.ts';
 import { mapCatalog, readConfig } from '../src/catalog.ts';
+import {projectModelPolicy} from '../src/model-policy.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://router.example'});
 const row=(id:string, extra={})=>({id,name:id,pricing:{input:1,output:2},...extra});
 const catalog=(rows:unknown[])=>mapCatalog({data:rows},config);
@@ -125,4 +126,53 @@ test('reports a switch to Responses without reporting wrapper-only configuration
   const before=mapCatalog({data:[row('a')]},config,{},true);
   const after=mapCatalog({data:[row('a',{api_format:'responses'})]},config,{},true);
   assert.deepEqual(diffCatalog(before,after)?.changed,[{id:'a',name:'a',categories:['transport']}]);
+});
+const videoId='relay/one';
+const videoEvidence={trustedOverrides:true,multimodalHost:true,fresh:true,hostVersion:'19.8.4'};
+const videoRow={...row(videoId),owned_by:'relay',custom:true,api_format:'responses',supported_endpoints:['responses'],
+  context_length:8000,input_modalities:['text','image','audio']};
+const attestation={api:'openai-responses' as const,verified_audio_input:true,verified_video_read:true};
+const video=(video_read:boolean,fields=attestation,evidence=videoEvidence,lastGood=false)=>mapCatalog({data:[{
+  ...videoRow,capabilities:{tool_calling:true,video_read},
+}],lastGood},{...config,multimodal:true},{[videoId]:fields},true,lastGood?{...evidence,fresh:false}:evidence);
+
+test('verified video-read appearance and loss are capability changes independent of audio input',()=>{
+  const enabled=video(true),disabled=video(false);
+  assert.deepEqual(enabled.models[0].input,disabled.models[0].input);
+  assert.equal(enabled.models[0].compat?.supportsVideoRead,true);
+  assert.notEqual(disabled.models[0].compat?.supportsVideoRead,true);
+  for(const [before,after] of [[disabled,enabled],[enabled,disabled]]){
+    assert.deepEqual(diffCatalog(before,after)?.changed,[{id:videoId,name:videoId,categories:['capabilities']}]);
+  }
+});
+
+test('local video attestation and expanded context preference are not gateway changes',()=>{
+  assert.equal(diffCatalog(video(true),video(true,{...attestation,verified_video_read:false})),undefined);
+  assert.equal(diffCatalog(video(true),video(true,{...attestation,verified_audio_input:false})),undefined);
+  const preferred=video(true);
+  projectModelPolicy(preferred,[{id:videoId,field:'maxContextWindow',value:16000}]);
+  assert.equal(preferred.models[0].maxContextWindow,16000);
+  assert.equal(diffCatalog(video(true),preferred),undefined);
+  for(const evidence of [{...videoEvidence,trustedOverrides:false},{...videoEvidence,fresh:false}]){
+    assert.equal(diffCatalog(video(false,attestation,evidence),video(true,attestation,evidence)),undefined);
+  }
+  assert.equal(diffCatalog(video(false,attestation,videoEvidence,true),video(true,attestation,videoEvidence,true)),undefined);
+});
+
+test('a vision-only gateway overlay retains discovered Responses unless an explicit wire or API selection differs',()=>{
+  const base=row('relay/vision',{owned_by:'relay',api_format:'responses',supported_endpoints:['chat','responses'],
+    context_length:16000,max_output_tokens:2048,capabilities:{tool_calling:true,vision:false},input_modalities:['text']});
+  const overlays={custom:true,capabilities:{tool_calling:true,vision:true},input_modalities:['text','image']};
+  const map=(entry:object,api?:'openai-completions')=>mapCatalog({data:[entry]},config,api?{[base.id]:{api}}:{},true);
+  const before=map(base),after=map({...base,...overlays});
+  assert.equal(after.models[0].api,'openai-responses');
+  assert.deepEqual(after.models[0].input,['text','image']);
+  assert.deepEqual(diffCatalog(before,after)?.changed,[{id:base.id,name:base.id,categories:['capabilities']}]);
+  const legacy=map({...base,...overlays,api_format:'chat',supported_endpoints:['chat']});
+  assert.deepEqual(diffCatalog(before,legacy)?.changed,[{id:base.id,name:base.id,categories:['capabilities','transport']}]);
+  const disabled=map({...base,custom:true});
+  assert.deepEqual(disabled.models[0].input,['text']);
+  assert.equal(disabled.models[0].api,'openai-responses');
+  assert.equal(diffCatalog(before,disabled),undefined);
+  assert.equal(map({...base,...overlays},'openai-completions').models[0].api,'openai-completions');
 });
