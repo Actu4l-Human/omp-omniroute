@@ -7,9 +7,9 @@ import {operatorKey} from './registry-guard.ts';
 import type {Registration} from './registration.ts';
 import {redactText,routeLabel,type RequestRecord} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
-import type {Activity} from './activity.ts';
+import {incrementalCacheHit,reportedReplyUsd,unpricedDiscards,type Activity} from './activity.ts';
 import type {WidgetSnapshot} from './native-ui.ts';
-import {cacheLifetime} from './context-metrics.ts';
+import {cacheLifetime,isReplayedRequest,tokenBuckets,type TokenBucket} from './context-metrics.ts';
 import {currentAuthority} from './session-access.ts';
 import {branchRevision} from './recovery.ts';
 
@@ -44,6 +44,36 @@ export function tierLabel(tier:RequestRecord['requestedTier']):string {
 }
 export function reportedTier(tier:RequestRecord['servedTier']):string {
   return tier===undefined || tier==='unknown'?'Not reported':tier;
+}
+
+export const tokenLabels={input:'Input tokens',output:'Output tokens',cacheRead:'Cache read tokens',cacheWrite:'Cache write tokens'};
+export const ompFallbackBadge='OMP fallback: host-confirmed (separate from gateway retries)';
+interface TokenEvidence {source:'reported'|'estimated'|'unknown'|'unmarked';value?:number}
+export function tokenEvidence(row:RequestRecord,field:TokenBucket):TokenEvidence {
+  const source=row.tokenSources?.[field]??'unmarked',value=row.tokens?.[field];
+  return source==='unknown'||value===undefined?{source:'unknown'}:{source,value};
+}
+
+/** One bounded projection of one attempt group. Labels are filtered again at the receipt boundary. */
+export function explainRequest(row:RequestRecord,label:(value:unknown)=>string|undefined){
+  const replay=isReplayedRequest(row),requested=label(row.requestedModel),gatewayModel=label(row.servedModel),bodyModel=label(row.responseModel);
+  const provider=label(row.upstreamProvider),gatewayProvider=row.providerSource==='header'?provider:undefined;
+  const bodyProvider=row.providerSource==='response'?provider:undefined;
+  const route:[string,string][]=[];
+  if(replay)route.push(['Replay',row.idempotentReplay?'Idempotent replay; not evidence of a new charge or upstream call.':
+    'Gateway cache hit; not a new upstream call.']);
+  if(gatewayModel)route.push([replay?'Cached gateway model':'Gateway model',gatewayModel]);
+  if(gatewayProvider)route.push([replay?'Cached gateway provider':'Gateway provider',gatewayProvider]);
+  if(bodyModel)route.push([replay?'Replayed response model':'Response model',bodyModel]);
+  if(bodyProvider)route.push([replay?'Replayed response provider':'Response provider',bodyProvider]);
+  if(!gatewayModel && !gatewayProvider && !replay)route.push(['Route evidence',bodyModel && bodyModel===requested?
+    'Gateway did not report a route; response repeated the requested alias.':'Gateway did not report a route.']);
+  const tokens=tokenBuckets.map(field=>({field,label:tokenLabels[field],...tokenEvidence(row,field)}));
+  const final=reportedReplyUsd(row),other=row.discardedAttempts?.reportedUsd;
+  const missing=Number(final===undefined)+unpricedDiscards(row.discardedAttempts);
+  const subtotal=final===undefined && other===undefined?undefined:(final??0)+(other??0);
+  const failed=row.outcome==='aborted'||row.outcome==='error'||(row.status??0)>=400;
+  return {replay,requested,route,tokens,final,failed,other,subtotal,missing,incrementalHit:incrementalCacheHit(row)};
 }
 
 const WIDGET='omniroute-usage';
@@ -203,14 +233,20 @@ export function registerUsageWidget({pi,add}:ActionHost,provider:Registration,in
     const data:WidgetSnapshot={mode,model:modelName,connection:status,cost:cost?.replace('Retained session costs · last 50 registry requests · ','Recent · '),
       context,meters:quota?.meters??[],fallback};
     if(request){
-      const upstream=routeLabel(request.upstreamProvider),model=routeLabel(request.servedModel)??routeLabel(request.responseModel);
-      if(upstream||model){
-        data.route=[upstream,model].filter(Boolean).join(' / ');
-        lines.push(`Latest upstream · ${data.route}`);
-      }
+      const replay=isReplayedRequest(request),model=routeLabel(request.servedModel);
+      const upstream=request.providerSource==='header'?routeLabel(request.upstreamProvider):undefined;
+      const gateway=[upstream,model].filter(Boolean).join(' / ');
+      const body=routeLabel(request.responseModel);
+      if(replay)data.route=request.idempotentReplay?'Idempotent replay':'Cached reply';
+      else if(gateway)data.route=`Gateway reported · ${gateway}`;
+      else if(body)data.route=`Response label only · ${body}`;
+      if(data.route)lines.push(data.route);
       data.latency=`${measurement(request.elapsedMs)} ms${request.ttftMs===undefined?'':` · TTFT ${measurement(request.ttftMs)} ms`}`;
-      if(!request.cacheHit && request.tokens?.cacheRead!==undefined)data.cache=`Cache read · ${measurement(request.tokens.cacheRead)} tokens`;
-      if(request.cacheHit)data.cache='Gateway response cache hit';
+      if(!replay){
+        const cacheRead=tokenEvidence(request,'cacheRead');
+        if(cacheRead.value!==undefined)data.cache=`Cache read · ${measurement(cacheRead.value)} ${cacheRead.source==='unmarked'?'observed':cacheRead.source} tokens`;
+      }
+      if(replay)data.cache=request.idempotentReplay?'Idempotent replay':'Gateway response cache hit';
       else if(lifetime)data.cache=[data.cache,lifetime].filter(Boolean).join(' · ');
       if(request.fallbackAttempts!==undefined)data.fallback=`Gateway fallbacks: ${request.fallbackAttempts}${fallback?` · OMP: ${fallback}`:''}`;
       if(request.requestedTier!==undefined || request.servedTier && request.servedTier!=='unknown'){

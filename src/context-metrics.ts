@@ -3,7 +3,7 @@ import type {RequestRecord} from './telemetry.ts';
 
 export interface ContextMeasurement {
   estimate?:number;
-  reported:number;
+  reported?:number;
   expiresAt?:number;
   readUsd?:number;
   writeUsd?:number;
@@ -11,16 +11,27 @@ export interface ContextMeasurement {
 }
 
 const count=(v:unknown):v is number=>typeof v==='number' && Number.isSafeInteger(v) && v>=0;
+const promptBuckets=['input','cacheRead','cacheWrite'] as const;
+const unverifiedPrompt:ContextMeasurement=Object.freeze({});
+export function isReplayedRequest(row:RequestRecord):boolean {
+  return !!(row.cacheHit || row.cacheStatus==='hit' || row.cacheSyntheticLatency || row.idempotentReplay);
+}
+export const tokenBuckets=['input','output','cacheRead','cacheWrite'] as const;
+export type TokenBucket=typeof tokenBuckets[number];
+
 /** Native usage normalizes non-cached input, reads and writes into disjoint
  * buckets. A gateway response-cache replay does not measure a new prompt. */
 export function measureContext(row:RequestRecord,estimate:number|undefined,meta:ModelMetadata,
   ttl:{short?:number;long?:number}|undefined,retention:'none'|'short'|'long'|undefined):ContextMeasurement|undefined{
-  if(row.cacheHit || row.cacheStatus==='hit' || row.cacheSyntheticLatency || row.outcome==='error' || row.outcome==='aborted' ||
+  if(isReplayedRequest(row) || row.outcome==='error' || row.outcome==='aborted' ||
     (row.status??0)>=400 || row.compression && row.compression.beforeTokens!==row.compression.afterTokens)return;
+  if(!promptBuckets.every(field=>row.tokenSources?.[field]===undefined || row.tokenSources[field]==='reported'))return;
   const {input,cacheRead=0,cacheWrite=0}=row.tokens??{};
   if(!count(input)||!count(cacheRead)||!count(cacheWrite))return;
   const reported=input+cacheRead+cacheWrite;
   if(!reported || !count(reported))return;
+  // Keep the streak break without presenting a legacy counter or synthesized zero as measured.
+  if(!promptBuckets.every(field=>row.tokenSources?.[field]==='reported' && count(row.tokens?.[field])))return unverifiedPrompt;
   const result:ContextMeasurement={reported};
   if(count(estimate) && estimate>0 && !row.discardedAttempts && !row.retries?.count && !row.emergencyFallback)result.estimate=estimate;
   if(!cacheRead && !cacheWrite)return result;
@@ -45,7 +56,7 @@ export function cacheLifetime(observation:ContextMeasurement|undefined,now=Date.
   return seconds<=0?'Estimated lifetime elapsed':`Estimated TTL · ${seconds>=60?`${Math.floor(seconds/60)}m `:''}${seconds%60}s`;
 }
 
-interface Point {scope:string;id:string;measurement?:ContextMeasurement;route?:string}
+interface Point {scope:string;id:string;measurement?:ContextMeasurement;route?:string;routeProvider?:string}
 /** Require three consecutive comparable undercounts on the current route.
  * Do not rewrite the host's token count, billing data or compaction limits. */
 export function calibration(history:readonly Point[],id:string,scope:string|undefined){
@@ -56,9 +67,13 @@ export function calibration(history:readonly Point[],id:string,scope:string|unde
     const point=history[i];
     if(point.scope!==scope || point.id!==id || !point.measurement)continue;
     latest??=point;
-    if(point.route!==latest.route){affinityChanged=true;break;}
     const {estimate,reported}=point.measurement;
-    if(estimate)ratios.push(reported/estimate);
+    if(!point.route || !latest.route || reported===undefined || latest.measurement?.reported===undefined)break;
+    if(point.route!==latest.route || point.routeProvider && latest.routeProvider && point.routeProvider!==latest.routeProvider){
+      affinityChanged=true;break;
+    }
+    if(!estimate || point.routeProvider!==latest.routeProvider)break;
+    ratios.push(reported/estimate);
     if(ratios.length===3)break;
   }
   if(!latest)return;

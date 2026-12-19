@@ -7,6 +7,7 @@ import {RequestHistory} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
 import type {UsageInsights} from '../src/usage-insights.ts';
 import {credentialDigest} from '../src/redaction.ts';
+import type {RequestRecord} from '../src/telemetry.ts';
 
 const endpoint='https://example.invalid/prefix/v1',key='fixture-memory-owner',id='private-session-01';
 const tag=credentialDigest(key,endpoint,'jobs:id:resp_private123');
@@ -65,4 +66,14 @@ test('checkpoints coalesce repeated statuses, ignore foreign data and refuse wri
   }
   const c=open(branch);c.inspection.detach();c.activity.saveLayout(key,'standard');
   assert.equal(branch.length,before);
+});
+
+test('new checkpoints restore the known subtotal and count all missing attempt prices without restoring wire totals',()=>{
+  const branch:Entry[]=[],a=open(branch);
+  const row={requestedModel:'fixture',cost:{source:'reported',usd:.001},reportedUsd:.001,outcome:'stop',elapsedMs:3,
+    discardedAttempts:{count:2,reasons:{},tokens:8}} as RequestRecord;
+  a.activity.observe(a.inspection,row,key,id);
+  const b=open(branch),restored=b.activity.recover(key);
+  assert.deepEqual([restored?.requests,restored?.reportedUsd,restored?.unpriced],[1,.001,2]);
+  assert.equal(restored?.wires.size,0);
 });

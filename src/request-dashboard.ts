@@ -1,15 +1,16 @@
 import {signal,type JSXNode} from '@oh-my-pi/pi-tui';
-import {cacheLifetime} from './context-metrics.ts';
+import {cacheLifetime,isReplayedRequest,tokenBuckets} from './context-metrics.ts';
+import {unpricedDiscards} from './activity.ts';
 import {button,node,tabs,text} from './dashboard-ui.ts';
 import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import {summarizeRequests,type RequestInspection} from './history.ts';
-import {measurement,reportedTier,tierLabel,usd} from './request-tools.ts';
+import {explainRequest,measurement,reportedTier,tierLabel,tokenEvidence,tokenLabels,usd} from './request-tools.ts';
 import {codexActiveLimitLabels,codexReachedTypeLabels,routeLabel,type RequestRecord} from './telemetry.ts';
 
 const scopes=['recent','current','failed'] as const;
 type Scope=typeof scopes[number];
 type Details=[label:string,value:string][];
-const detailPanels=['detail','route','reasoning','cache'] as const;
+const detailPanels=['detail','why','route','reasoning','cache'] as const;
 type DetailPanel=typeof detailPanels[number];
 type Panel='list'|'summary'|DetailPanel;
 const cacheLabels={hit:'Hit · token counters may be replayed',miss:'Miss · eligible request; lookup not confirmed',bypass:'Bypassed',ineligible:'Ineligible',unknown:'Lookup not confirmed'};
@@ -30,12 +31,8 @@ function requestDetails(row:RequestRecord):Details {
   const tally=(key:string,value?:number)=>{if(value!==undefined)items.push([key,measurement(value)]);};
   add('Requested model',routeLabel(row.requestedModel)??'Unavailable');
   add('Requested provider','omniroute');
-  const gatewayModel=routeLabel(row.servedModel),responseModel=routeLabel(row.responseModel);
-  if(gatewayModel || responseModel){
-    add('Gateway model',gatewayModel);
-    add('Response model',responseModel);
-  }else add('Actual model','Not reported');
-  add('Upstream provider',routeLabel(row.upstreamProvider)??'Not reported');
+  const evidence=explainRequest(row,routeLabel);
+  items.push(...evidence.route);
   add('Outcome',outcome(row));
   if(row.gatewayErrorCode==='model_not_supported')add('Failure',MODEL_UNAVAILABLE_MESSAGE);
   add('Completed (UTC)',time(row.finishedAt));
@@ -43,17 +40,21 @@ function requestDetails(row:RequestRecord):Details {
   add('TTFT',row.ttftMs===undefined?'Not observed':duration(row.ttftMs));
   add('Requested tier',tierLabel(row.requestedTier));
   add('Reported tier',reportedTier(row.servedTier));
-  const {input,output,reasoning,cacheRead,cacheWrite,total}=row.tokens??{};
-  tally('Input tokens',input);tally('Output tokens',output);tally('Reasoning tokens',reasoning);
-  tally('Cache read tokens',cacheRead);tally('Cache write tokens',cacheWrite);tally('Total tokens',total);
+  for(const token of evidence.tokens)if(token.value!==undefined || row.tokenSources?.[token.field]!==undefined)
+    add(token.label,token.value===undefined?'Unknown':`${measurement(token.value)} · ${token.source==='unmarked'?'unmarked':token.source}`);
+  const {reasoning,total}=row.tokens??{};
+  tally('Reasoning tokens',reasoning);tally('Total tokens',total);
   tally('Gateway input hint',row.gatewayTokenHeaders?.input);
   tally('Gateway output hint',row.gatewayTokenHeaders?.output);
   if(row.cacheStatus!==undefined)add('Gateway cache',cacheLabels[row.cacheStatus]);
-  const reported=row.reportedUsd??(row.cost.source==='reported'?row.cost.usd:undefined);
-  amount('Gateway-reported USD',reported);
-  amount('Catalog estimate USD',row.estimatedUsd??(row.cost.source==='estimated'?row.cost.usd:undefined));
-  if(row.gatewayCostHeaderUsd!==reported)amount('Gateway cost hint USD',row.gatewayCostHeaderUsd);
-  if(row.cost.source==='unknown')add('Final cost','Unknown');
+  const reported=evidence.final;
+  amount(evidence.incrementalHit?'Incremental cache cost USD':'Gateway-reported USD',reported);
+  if(!evidence.replay){
+    amount('Catalog estimate USD',row.estimatedUsd??(row.cost.source==='estimated'?row.cost.usd:undefined));
+    if(row.gatewayCostHeaderUsd!==reported)amount('Gateway cost hint USD',row.gatewayCostHeaderUsd);
+  }else if(reported===undefined)amount('Replayed amount · not a new charge',row.reportedUsd);
+  if(reported===undefined && (row.cost.source==='unknown'||evidence.replay))add('Final cost','Unknown');
+  if(!evidence.replay)tally('Provider credits (not USD)',row.providerCredits);
   amount('Reported savings USD',row.costSavedUsd);
   tally('Fallback attempts',row.fallbackAttempts);
   tally('Failed attempts',row.failedAttempts);
@@ -63,11 +64,33 @@ function requestDetails(row:RequestRecord):Details {
     add('Retry reasons',attemptReasons(reasons));
   }
   if(row.discardedAttempts){
-    const {count,tokens,reportedUsd,unpriced=reportedUsd===undefined?count:0,reasons}=row.discardedAttempts;
+    const {count,tokens,reportedUsd,reasons}=row.discardedAttempts;
+    const unpriced=unpricedDiscards(row.discardedAttempts);
     add('Discarded attempts',`${measurement(count)} · ${measurement(tokens)} tokens`);
     add('Discard reasons',attemptReasons(reasons));
     amount('Discarded reported USD',reportedUsd);
     if(unpriced)tally('Discards with unknown cost',unpriced);
+  }
+  return items;
+}
+
+function whyDetails(row:RequestRecord):Details {
+  const evidence=explainRequest(row,routeLabel);
+  const {final,failed,other,subtotal,missing,replay}=evidence;
+  const items:Details=[['Requested model',evidence.requested??'Unavailable'],...evidence.route,
+    ['Tier sent / reported',`${tierLabel(row.requestedTier)} / ${reportedTier(row.servedTier)}`]];
+  if(row.hostFallback?.confirmed)items.push(['OMP fallback','Host-confirmed success']);
+  if(row.retries)items.push(['Provider retry notices',measurement(row.retries.count)]);
+  if(row.accountFallbacks!==undefined)items.push(['Gateway account changes',measurement(row.accountFallbacks)]);
+  if(row.fallbackAttempts!==undefined)items.push(['Gateway fallback attempts',measurement(row.fallbackAttempts)]);
+  if(row.discardedAttempts)items.push(['Discarded attempts',measurement(row.discardedAttempts.count)]);
+  for(const {label,source,value} of evidence.tokens)items.push([label,value===undefined?'Unknown':
+    `${measurement(value)} · ${source==='unmarked'?'unmarked':source}${replay?' · replayed':''}`]);
+  items.push([failed?'Final attempt':'Reply',final===undefined?'USD unknown':`${usd(final)}${evidence.incrementalHit?' · incremental cache cost':''}`]);
+  if(row.discardedAttempts){
+    items.push(['Other observed attempts',other===undefined?'USD unknown':usd(other)]);
+    if(subtotal!==undefined)items.push([missing?'Known subtotal':'Observed USD',usd(subtotal)]);
+    if(missing)items.push(['Amounts missing',measurement(missing)]);
   }
   return items;
 }
@@ -85,13 +108,11 @@ function addCodexQuota(items:Details,quota:NonNullable<RequestRecord['codexQuota
 }
 
 function routeDetails(row:RequestRecord):Details {
-  const items:Details=[['Requested model',routeLabel(row.requestedModel)??'Unavailable'],['Outcome',outcome(row)],
-    ['Gateway model',routeLabel(row.servedModel)??'Not reported'],['Upstream provider',routeLabel(row.upstreamProvider)??'Not reported']];
-  const responseModel=routeLabel(row.responseModel);
-  if(responseModel&&responseModel!==row.servedModel)items.push(['Response model',responseModel]);
+  const evidence=explainRequest(row,routeLabel);
+  const items:Details=[['Requested model',evidence.requested??'Unavailable'],['Outcome',outcome(row)],...evidence.route];
   if(row.fallbackAttempts!==undefined)items.push(['Route fallback attempts',measurement(row.fallbackAttempts)]);
   if(row.accountFallbacks!==undefined)items.push(['Account fallbacks',measurement(row.accountFallbacks)]);
-  if(row.accountFallbackReasons){
+  if(row.accountFallbackReasons && !evidence.replay){
     const reasons=Object.entries(row.accountFallbackReasons).map(([reason,count])=>{
       const label=reason.startsWith('http_')?`HTTP ${reason.slice(5)}`:reason.replaceAll('_',' ');
       return `${label} ×${measurement(count)}`;
@@ -99,12 +120,12 @@ function routeDetails(row:RequestRecord):Details {
     if(reasons.length)items.push(['Account fallback reasons',reasons.join(' · ')]);
   }
   if(row.sameAccountRetries!==undefined)items.push(['Same-account retries',measurement(row.sameAccountRetries)]);
-  if(row.routingWaitMs!==undefined)items.push(['Gateway routing wait',duration(row.routingWaitMs)]);
-  if(row.emergencyFallback)items.push(['Emergency fallback',`${row.emergencyFallback.from} → ${row.emergencyFallback.to}`]);
-  if(row.contextWindow!==undefined)items.push(['Served context window',`${measurement(row.contextWindow)} tokens${row.contextWindowBelowRequested?' · smaller than requested model':''}`]);
-  if(row.gatewayLatencyMs!==undefined&&!row.cacheSyntheticLatency)items.push(['Gateway latency',duration(row.gatewayLatencyMs)]);
-  if(row.routingDecision?.startsWith('strategy='))items.push(['Gateway decision',row.routingDecision]);
-  if(row.codexQuota)addCodexQuota(items,row.codexQuota);
+  if(row.routingWaitMs!==undefined && !evidence.replay)items.push(['Gateway routing wait',duration(row.routingWaitMs)]);
+  if(row.emergencyFallback && !evidence.replay)items.push(['Emergency fallback',`${row.emergencyFallback.from} → ${row.emergencyFallback.to}`]);
+  if(row.contextWindow!==undefined)items.push([evidence.replay?'Cached context window':'Reported context window',`${measurement(row.contextWindow)} tokens${row.contextWindowBelowRequested?' · smaller than requested model':''}`]);
+  if(row.gatewayLatencyMs!==undefined&&!evidence.replay)items.push(['Gateway latency',duration(row.gatewayLatencyMs)]);
+  if(row.routingDecision?.startsWith('strategy='))items.push([evidence.replay?'Cached gateway decision':'Gateway decision',row.routingDecision]);
+  if(row.codexQuota && !evidence.replay)addCodexQuota(items,row.codexQuota);
   if(row.droppedFields){
     const {names,omitted}=row.droppedFields;
     items.push(['Gateway dropped fields','Translated upstream names']);
@@ -145,11 +166,13 @@ function cacheDetails(row:RequestRecord):Details {
   if(evidence?.readUsd!==undefined)items.push(['Estimated read cost',usd(evidence.readUsd)]);
   if(evidence?.writeUsd!==undefined)items.push(['Estimated write cost',usd(evidence.writeUsd)]);
   if(evidence?.netSavedUsd!==undefined)items.push(['Estimated net savings vs uncached',usd(evidence.netSavedUsd)]);
-  if(evidence?.estimate!==undefined)items.push(['Prompt estimate → measured',`${measurement(evidence.estimate)} → ${measurement(evidence.reported)} tokens`]);
-  if(row.accountFallbacks || row.fallbackAttempts)items.push(['Cache affinity','Upstream routing changed; earlier expiry may not apply']);
-  const {cacheRead,cacheWrite}=row.tokens??{};
-  if(cacheRead!==undefined)items.push(['Provider prompt cache · read',`${measurement(cacheRead)} tokens${row.cacheHit?' · may be replayed':''}`]);
-  if(cacheWrite!==undefined)items.push(['Provider prompt cache · write',`${measurement(cacheWrite)} tokens${row.cacheHit?' · may be replayed':''}`]);
+  if(evidence?.estimate!==undefined && evidence.reported!==undefined)items.push(['Prompt estimate → measured',`${measurement(evidence.estimate)} → ${measurement(evidence.reported)} tokens`]);
+  if(!isReplayedRequest(row) && (row.accountFallbacks || row.fallbackAttempts))items.push(['Cache affinity','Upstream routing changed; earlier expiry may not apply']);
+  for(const [field,label] of [['cacheRead','read'],['cacheWrite','write']] as const){
+    const {source,value}=tokenEvidence(row,field);
+    if(value!==undefined || row.tokenSources?.[field]!==undefined)items.push([`Provider prompt cache · ${label}`,value===undefined?'Unknown':
+      `${measurement(value)} ${source==='unmarked'?'unmarked':source} tokens${isReplayedRequest(row)?' · replayed':''}`]);
+  }
   const {requestedCompression,compression}=row;
   if(requestedCompression!==undefined||compression){
     const requested=requestedCompression==='inherit'?'inherit · no override':requestedCompression==='other'?'Unrecognized header':requestedCompression??'Not observed';
@@ -163,7 +186,7 @@ function cacheDetails(row:RequestRecord):Details {
   return items;
 }
 
-const detailView={detail:requestDetails,route:routeDetails,reasoning:reasoningDetails,cache:cacheDetails};
+const detailView={detail:requestDetails,why:whyDetails,route:routeDetails,reasoning:reasoningDetails,cache:cacheDetails};
 
 function attemptReasons(reasons:Record<string,number>):string|undefined {
   // Names are generated by the observer; keep this presentation allowlist so
@@ -189,8 +212,6 @@ function requestSummary(rows:readonly RequestRecord[]):Details {
   if(requests)items.push(['Gateway cache',`${cache.hits} hits · ${cache.misses} eligible misses · ${cache.bypassed} bypassed · ${cache.ineligible} ineligible · ${cache.unknown} unknown`]);
   if(cache.savedTokens!==undefined)items.push(['Reported tokens saved',measurement(cache.savedTokens)]);
   if(cache.syntheticLatency)items.push(['Synthetic cache latency',`${measurement(cache.syntheticLatency)} responses`]);
-  if(cache.readObservations)items.push(['Cache read tokens',measurement(cache.readTokens)]);
-  if(cache.writeObservations)items.push(['Cache write tokens',measurement(cache.writeTokens)]);
   if(failedAttempts)items.push(['Failed attempts',measurement(failedAttempts)]);
   if(retries.count)items.push(['Retries',`${retries.count} · ${duration(retries.delayMs)} scheduled wait`]);
   if(droppedFields){
@@ -207,14 +228,20 @@ function requestSummary(rows:readonly RequestRecord[]):Details {
     if(count)items.push([label,`${field==='routingWaitMs'?duration(total):measurement(total)} · ${count} responses`]);
   }
   if(Object.keys(providerLatches).length)items.push(['Provider latches',Object.entries(providerLatches).map(([name,count])=>`${name} ×${measurement(count)}`).join(' · ')]);
-  for(const [field,label] of [['input','Input tokens'],['output','Output tokens'],['reasoning','Reasoning tokens']] as const){
-    let total=0,count=0;
+  for(const field of tokenBuckets){
+    const totals={reported:0,estimated:0,unmarked:0},counts={reported:0,estimated:0,unmarked:0,unknown:0};
     for(const row of rows){
-      // Semantic cache hits can echo the original request's token counts.
-      const observed=row.cacheHit===true?undefined:row.tokens?.[field];
-      if(observed!==undefined){total+=observed;count++;}
+      if(isReplayedRequest(row))continue;
+      const {source,value}=tokenEvidence(row,field);
+      counts[source]++;
+      if(source!=='unknown' && value!==undefined)totals[source]+=value;
     }
-    if(count)items.push([label,`${measurement(total)} · ${count} observed`]);
+    const fields=[];
+    for(const source of ['reported','estimated','unmarked'] as const){
+      if(counts[source])fields.push(`${measurement(totals[source])} ${source}`);
+    }
+    if(counts.unknown)fields.push(`${counts.unknown} unknown`);
+    if(fields.length)items.push([tokenLabels[field],fields.join(' · ')]);
   }
   return items;
 }
@@ -224,7 +251,8 @@ function records(rows:readonly RequestRecord[],start:number,limit:number,index:n
     actions:{click:'select',dblclick:'activate'},onSelect:id=>choose(id,false),onActivate:id=>choose(id,true),
     children:rows.slice(start,start+limit).map((row,i)=>{
       const model=routeLabel(row.requestedModel)??'Unavailable model';
-      const route=routeLabel(row.upstreamProvider)??routeLabel(row.servedModel)??routeLabel(row.responseModel);
+      const route=isReplayedRequest(row)?row.idempotentReplay?'Idempotent replay':'Cached reply':
+        routeLabel(row.servedModel)??(row.providerSource==='header'?routeLabel(row.upstreamProvider):undefined);
       const status=narrow?(row.inStreamFailure?streamFailureLabel:outcome(row).split(' · ')[0]):
         `${time(row.finishedAt)}  ·  ${outcome(row)}  ·  ${duration(row.elapsedMs)}`;
       return node('item',{key:`row-${start+i}`,label:[{t:model,s:start+i===index?'strong':''},
@@ -283,6 +311,7 @@ export function requestDashboard(inspection:RequestInspection,size:()=>{columns:
       case 'end':move(Infinity);break;
       case 'enter':if(panel!=='list')show('list');else if(rows[index])show('detail');break;
       case 's':case 'summary':show(panel==='summary'?'list':'summary');break;
+      case 'w':case 'why':show('why');break;
       case 'r':case 'route':show('route');break;
       case 'g':case 'reasoning':show('reasoning');break;
       case 'c':case 'cache':show('cache');break;
@@ -300,7 +329,7 @@ export function requestDashboard(inspection:RequestInspection,size:()=>{columns:
     const top=node('row',{key:'scope',gap:'sm',align:'center',children:[tabs(scopes,scope,select),node('spacer',{grow:1}),
       !compact&&button('summary',panel==='summary'?'Requests':'Summary')]});
     const shownScope=scope==='recent'?'Registry · recent':scope==='current'?'Current session':'Registry · failed';
-    const title=panel==='list'?shownScope:panel==='detail'?'Request detail':`${panel[0].toUpperCase()+panel.slice(1)} · ${shownScope}`;
+    const title=panel==='list'?shownScope:panel==='detail'?'Request detail':panel==='why'?'Why do these differ?':`${panel[0].toUpperCase()+panel.slice(1)} · ${shownScope}`;
     const from=Math.min(offset,Math.max(0,details.length-pageSize));
     const progress=panel==='list'?(rows.length?`${index+1} / ${rows.length}`:'0 requests'):
       details.length>pageSize?`${from+1}–${Math.min(from+pageSize,details.length)} / ${details.length}`:'';
@@ -317,7 +346,7 @@ export function requestDashboard(inspection:RequestInspection,size:()=>{columns:
     return [top,node('row',{key:'title',justify:'between',children:[text(title,'strong',1),text(progress)]}),
       panel!=='list'&&panel!=='summary'&&!compact&&node('row',{key:'subviews',children:tabs(detailPanels,panel,action)}),body,
       panel==='summary'&&!compact&&text('Retained observations only · Estimates and savings are not charges.'),
-      text('R Route   G Reasoning   C Cache'),foot];
+      text('W Why   R Route   G Reasoning   C Cache'),foot];
   }
   return node('overlay',{key:'omniroute-requests',role:'omp.overlay.omniroute.requests',head:'omniroute · Requests',anchor:'center',size:'lg',modal:true,
     onKey:key=>key.kind!=='release' && action(key.id),onAction:action,children:render});

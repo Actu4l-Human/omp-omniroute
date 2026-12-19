@@ -10,7 +10,8 @@ const at=Date.parse('2026-12-15T13:00:00Z');
 function sample(attrs:Partial<RequestRecord>={}):RequestRecord{
   return {requestedModel:'cc/direct',upstreamProvider:'claude',outcome:'stop',elapsedMs:500,observedResponses:1,
     cost:{source:'unknown'},startedAt:new Date(at-500).toISOString(),finishedAt:new Date(at).toISOString(),
-    tokens:{input:500,cacheRead:600,cacheWrite:100,output:30,total:1230},...attrs};
+    tokens:{input:500,cacheRead:600,cacheWrite:100,output:30,total:1230},
+    tokenSources:{input:'reported',cacheRead:'reported',cacheWrite:'reported'},...attrs};
 }
 test('preflight compares only prompt buckets, not output, and separates provider cache reads from gateway hits',()=>{
   const observed=measureContext(sample(),1000,prices,{short:300,long:3600},'short')!;
@@ -38,4 +39,31 @@ test('only persistent underestimation triggers headroom advice; a changed servin
   const next=calibration(evidence,'cc/direct','active');
   assert.equal(next?.factor,undefined);assert.equal(next?.affinityChanged,true);
   assert.equal(calibration(evidence,'cc/direct','missing'),undefined);
+});
+
+test('explicitly uncertain prompt buckets cannot calibrate, but an output estimate does not disqualify a verified prompt',()=>{
+  const reported={input:'reported',cacheRead:'reported',cacheWrite:'reported'} as const;
+  const measure=(tokenSources:RequestRecord['tokenSources'])=>measureContext(sample({tokenSources}),1000,prices,{},'short');
+  assert.equal(measure({...reported,output:'estimated'})?.estimate,1000);
+  for(const field of ['input','cacheRead','cacheWrite']){
+    for(const source of ['estimated','unknown'])assert.equal(measure({...reported,[field]:source}),undefined,`${field}/${source}`);
+  }
+  for(const unmarked of [undefined,{input:'reported',cacheRead:'reported'}] as const){
+    const result=measure(unmarked);
+    assert.equal(result?.estimate,undefined);
+    assert.equal(result?.reported,undefined);
+  }
+  assert.equal(measureContext(sample({idempotentReplay:true}),1000,prices,{},'short'),undefined);
+});
+
+test('non-measurements are neutral but a measurement without comparable route or estimate breaks calibration',()=>{
+  const point={id:'cc/direct',scope:'active',route:'named-provider/exact-model',measurement:{reported:1200,estimate:1000}};
+  const history=[point,point,point];
+  for(const breaker of [{...point,route:undefined},{...point,measurement:{reported:1200}}]){
+    const result=calibration([...history,breaker,point],'cc/direct','active');
+    assert.equal(result?.factor,undefined);
+    assert.equal(result?.affinityChanged,false);
+  }
+  assert.equal(calibration([...history,{...point,route:'different',measurement:undefined}],'cc/direct','active')?.factor,1.2);
+  assert.equal(calibration(history.map(row=>({...row,route:undefined})),'cc/direct','active')?.factor,undefined);
 });
