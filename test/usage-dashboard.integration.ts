@@ -13,10 +13,9 @@ import type {Registration} from '../src/registration.ts';
 import {usageDashboard} from '../src/usage-dashboard.ts';
 import {createCommandRouter} from '../src/command-router.ts';
 import {createUsageProvider,fetchUsageSnapshot} from '../src/usage.ts';
+import {usageView} from '../src/usage-view.ts';
 import {quotaFromReports} from '@oh-my-pi/pi-coding-agent/modes/interactive/status-quota';
 import {buildProviderCards} from '@oh-my-pi/pi-coding-agent/ui/overlays/panels/usage-dashboard-model';
-import {VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
 
 const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'env-secret'};
 const usage='/api/usage/om-usage?format=json';
@@ -49,13 +48,46 @@ test('native status line recognizes the rolling five hours without scheduling an
     ]});
     return Response.json({allowed:true,personal:{fiveHourLimitUsd:8,fiveHourSpentUsd:4,fiveHourResetAtIso:iso(1),weeklyLimitUsd:12,weeklySpentUsd:3,weeklyResetAtIso:iso(24)}});
   });
-  const live=compareVersions(VERSION,'19.6.0')>=0;
-  expect(provider.onDemandOnly===true).toBe(live);
+  expect(provider.onDemandOnly).toBe(true);
   const report=await provider.fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:'fixture-key'}},{fetch});
   const view=quotaFromReports([report],{provider:'omniroute'},{limitMatchesActiveAccount:()=>true},now);
   expect(view?.fiveHour).toEqual({percent:50});
-  expect(view?.sevenDay).toEqual(live?{percent:25,resetHours:24}:undefined);
-  expect(paths.includes('/v1/me/status')).toBe(live);
+  expect(view?.sevenDay).toEqual({percent:25,resetHours:24});
+  expect(paths.includes('/v1/me/status')).toBe(true);
+});
+test('native footer uses the tightest eligible cap per key and class without hiding other caps from cards',async()=>{
+  const now=Date.now(),iso=(hours:number)=>new Date(now+hours*3600000).toISOString();
+  const limit=(id:string,window:string,duration:number,offset:number,used:number,extra:object={})=>({id,source:'token_limit',metric:'tokens',
+    scope:{type:'global',value:null},window,used,limit:100,exceeded:false,periodStartAt:iso(offset-duration),resetAt:iso(offset),...extra});
+  const get:typeof fetch=async(request,init)=>{
+    const a=new Headers(init?.headers).get('authorization')==='Bearer fixture-a';
+    if(String(request).endsWith('/me/status'))return Response.json({apiKey:{id:a?'status-a':'status-b'},generatedAt:iso(0),limits:[
+      limit('daily','daily',24,2,a?95:100),limit('weekly','weekly',168,10,91),
+      limit('opaque','daily',24,3,99,{periodStartAt:null}),limit('monthly','monthly',720,4,100,{exceeded:true}),
+      limit('not-started','daily',24,25,98,{exceeded:true}),
+      limit('expired','daily',24,-1,100,{exceeded:true}),
+      limit('scoped','daily',24,1,100,{exceeded:true,scope:{type:'model',value:'test/model'}}),
+      limit('budget','daily',24,1,100,{source:'budget',metric:'usd',exceeded:true}),
+    ]});
+    return Response.json({allowed:true,personal:{dailySpentUsd:1,dailyLimitUsd:10,dailyResetAtIso:iso(5),
+      fiveHourSpentUsd:3,fiveHourLimitUsd:8,fiveHourResetAtIso:iso(1)},
+      provider:{provider:'upstream',connectionId:'sample',quotas:{daily:{usedPercentage:99}}}});
+  };
+  const settings=readConfig({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true',OMNIROUTE_USAGE_IDENTITY:'true'});
+  const provider=createUsageProvider(settings,get);
+  const reports=await Promise.all(['fixture-a','fixture-b'].map(apiKey=>provider.fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey}},{fetch:get})));
+  const [a,b]=reports;
+  const host={limitMatchesActiveAccount:(report:typeof a,_limit:unknown,identity:{accountId?:string})=>report?.metadata?.accountId===identity.accountId};
+  const quota=(report:typeof a)=>quotaFromReports(reports,{provider:'omniroute',identity:{accountId:report?.metadata?.accountId as string}},host,now);
+  expect(quota(a)?.daily).toEqual({percent:95,resetMinutes:120});
+  expect(quota(b)?.daily).toEqual({percent:10,resetMinutes:300});
+  expect(quota(a)?.sevenDay).toEqual({percent:91,resetHours:10});
+  expect(quota(a)?.fiveHour).toEqual({percent:37.5});
+  const [card]=buildProviderCards([a!],now);
+  expect(card.windows.some(row=>row.label==='Personal daily' && row.fraction===.1)).toBe(true);
+  expect(card.windows.some(row=>row.label.toLowerCase().includes('monthly'))).toBe(true);
+  const manual=await fetchUsageSnapshot(settings,'fixture-a',get);
+  expect(usageView(manual,'budgets').notes.join(' ')).toContain('Daily tokens · 5% left on this cap');
 });
 const snapshot={allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:8},providers:[
   {provider:'zai',connectionId:'private-a',quotas:{weekly:{usedPercentage:92},session:{usedPercentage:1}}},
@@ -623,6 +655,31 @@ test('live quotas are shared between tabs; rounded counters are not reported exh
       term.press('left');term.press('left');
       expect(paths.toSorted()).toEqual([usage,'/v1/me/status']);
     },{live:true});
+});
+
+test('dashboard details recheck private guard freshness without another usage read',async()=>{
+  const config=readConfig(env),key='fixture-key',now=Date.now();
+  let reads=0,active=true;
+  const insights=new UsageInsights(config);
+  const first=await fetchUsageSnapshot(config,key,async()=>Response.json({allowed:true,personal:{dailySpentUsd:0,dailyLimitUsd:null,
+    dailyWindowStartIso:new Date(now-3600_000).toISOString(),dailyResetAtIso:new Date(now+3600_000).toISOString()}}));
+  insights.observe(key,first);
+  const size=()=>({columns:108,rows:34});
+  const root=usageDashboard({tab:'budgets',size,signal:new AbortController().signal,close:()=>{},load:async()=>{
+    reads++;
+    return {report:first,context:{dailyEvidence:()=>active?insights.signals(key):undefined}};
+  }});
+  const term=createTestTerminal(()=>({layer:root}),size());
+  try{
+    term.focus(root);await setImmediate();
+    term.render();expect(term.screen().join('\n')).toContain('No configured cap');
+    term.press('enter');term.render();expect(term.screen().join('\n')).toContain('Stored personal daily window');
+    term.press('escape');active=false;
+    term.press('enter');term.render();
+    expect(term.screen().join('\n')).toMatch(/Daily guard evidence unavailable/);
+    expect(term.screen().join('\n')).not.toContain('Stored personal daily window');
+    expect(reads).toBe(1);
+  }finally{term.dispose();}
 });
 
 test('an approved one-time live dashboard does not repeat the live check on tab changes or refresh',async()=>{

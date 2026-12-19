@@ -2,7 +2,9 @@ import type {UsageLimit,UsageReport} from '@oh-my-pi/pi-ai';
 import type {AgentSessionDetail,AgentSessionRequest,AgentSessionSummary,AgentSessionsReport} from './sessions.ts';
 import {usageTimestamp,type SpendRange,type SpendReport} from './spend.ts';
 import type {QuotaHistory} from './usage-insights.ts';
-import {accountProvider,aliasAccountId,isAccountNotice,usageFreshness,CACHED_QUOTA_CONTEXT,SELF_STATUS_SKIPPED} from './usage.ts';
+import {describeDailyEvidence,type KeySignals} from './usage-evidence.ts';
+import {accountProvider,aliasAccountId,isAccountNotice,isUncappedSpend,quotaFooterClass,quotaWindowSource,tightestQuotaWindows,
+  upstreamSampleTimes,usageFreshness,CACHED_QUOTA_CONTEXT,SELF_STATUS_SKIPPED} from './usage.ts';
 
 export const usageTabs=['overview','accounts','budgets','spend','sessions','history','resets'] as const;
 export type UsageTab=typeof usageTabs[number];
@@ -23,6 +25,7 @@ export interface UsageViewContext {
   history?:QuotaHistory;
   localRequests?:LocalCacheSummary;
   liveRefreshNote?:string;
+  dailyEvidence?:()=>KeySignals|undefined;
   spendDisplay?:SpendDisplay;
   spendMetric?:SpendMetric;
   spendModel?:string;
@@ -117,13 +120,23 @@ function quotaRow(row:UsageLimit,now:number,account?:string,limitIndex?:number):
   // Upstream totals may be counts even when the denominator happens to be 100.
   const left=remaining??(account && used!==undefined && limit!==undefined?Math.max(0,limit-used):undefined);
   const available=freshness?capitalize(freshness):left!==undefined?`${format(left)}${unit==='percent'?'%':''} left`:
-    row.status==='exhausted'?'Exceeded':isAccountNotice(row)?'Not reported':'Unknown';
+    row.status==='exhausted'?'Exceeded':isUncappedSpend(row)?'No configured cap':isAccountNotice(row)?'Not reported':'Unknown';
   const label=singleLine(row.label.replace(/ \(status\)$/,''));
   const kind=account?(isAccountNotice(row)?'Account info':windowName(row)):metered?'Metered':row.scope.shared?'Key':row.scope.modelId?'Model':'Scoped';
   const timing=freshness?capitalize(freshness):resetLabel?resetMeaning(row,now).kind:date(resetsAt);
   const details=[...(row.notes??[])];
+  const source=quotaWindowSource(row);
+  const sample=source?.at;
+  if(source)details.unshift(`Source: ${source.kind} · ${sample!==undefined && sample<=now?`sample ${new Date(sample).toISOString()}`:'sample time unconfirmed'}.`);
+  else if(account){
+    const observed=upstreamSampleTimes.get(row);
+    details.unshift(`Source: Cached upstream account · ${typeof observed==='number'?`sample ${new Date(observed).toISOString()}`:'sample time unconfirmed'}.`);
+  }
   if(resetsAt!==undefined)details.push(`${freshness?'Last reported time':capitalize(resetLabel??'Reset')}: ${new Date(resetsAt).toISOString()}`);
-  if(resetLabel || (resetsAt!==undefined && freshness))details.push(resetMeaning(row,now).description);
+  if(!account || resetLabel || freshness)details.push(resetMeaning(row,now).description);
+  if(row.scope.shared && !metered && !freshness && !quotaFooterClass(row)){
+    details.push(usedFraction===undefined?'No confirmed fraction for the OMP footer.':'Outside the five-hour, daily and seven-day OMP footer classes.');
+  }
   if(metered)details.push('Priced counter on metered routes, not a key-wide allowance.');
   if(!freshness && row.status && row.status!=='unknown')details.push(`Status: ${capitalize(row.status)}`);
   const tone=freshness?'muted':row.status==='exhausted'?'error':row.status==='warning'?'warning':row.status==='ok'?'success':'muted';
@@ -141,9 +154,20 @@ function quotas(report:UsageReport,tab:UsageTab,context:UsageViewContext):UsageV
     return tab==='history'?historyView(report,names,context.history,refresh):resetTimeline(report,names,now,refresh);
   }
   const budgets=report.limits.filter(row=>!row.scope.accountId);
+  const guard=context.dailyEvidence && {title:'Daily guard evidence',lines:[describeDailyEvidence(context.dailyEvidence())]};
+  const leadingWindows=tab==='accounts'?undefined:tightestQuotaWindows(report,now);
+  const keyCaps=[...(leadingWindows??[])].map(([slot,row])=>{
+    const period=slot==='5h'?'Five-hour':slot==='7d'?'Seven-day':'Daily';
+    const unit=row.amount.unit==='usd'?'USD':row.amount.unit;
+    const metric=/\b(input|output) tokens\b/.exec(row.label)?.[1];
+    const left=(row.amount.remainingFraction??1-row.amount.usedFraction!)*100;
+    return `${period} ${metric?metric+' ':''}${unit} · ${left>0 && left<.01?'<0.01':Number(left.toFixed(2))}% left on this cap`;
+  });
+  const capsNote=keyCaps.length?keyCaps.join(' / ')+'.':'No confirmed key-wide fraction for the OMP footer.';
   if(tab==='budgets')return {
     title:'Limits & budgets',headers:['Limit','Scope','Used / cap','Remaining','Reset UTC'],
-    rows:budgets.map(row=>quotaRow(row,now)),notes:[`${refresh} ${checked}`,...notes],empty:'No limits or budgets reported for this key.',
+    rows:budgets.map(row=>quotaRow(row,now)),section:guard,notes:[capsNote,`${refresh} ${checked}`,...notes,
+      'These are separate caps; the tightest reading in each period does not guarantee acceptance of the next request.'],empty:'No limits or budgets reported for this key.',
   };
   const accounts=accountDisplays(report,context.aliases),leading=new Map<string,{row:DisplayRow;score:number}>();
   const rows:DisplayRow[]=[];
@@ -170,8 +194,8 @@ function quotas(report:UsageReport,tab:UsageTab,context:UsageViewContext):UsageV
       ['Accounts',count(accounts.size)],['Windows',count(windows)],['Warnings',count(warnings),warnings?'warning':'muted'],
       ['Exhausted',count(exhausted),exhausted?'error':'muted'],
     ]:undefined,
-    headers:['Provider','Window','Used','Remaining','Reset UTC'],rows,
-    notes:[`${refresh} ${checked} ${status}Cached snapshots, not key-wide limits.${gateway}`,...notes],
+    headers:['Provider','Window','Used','Remaining','Reset UTC'],rows,section:overview?guard:undefined,
+    notes:[`${refresh} ${checked} ${status}Cached snapshots, not key-wide limits.${gateway}`,...(overview && budgets.length?[capsNote]:[]),...notes],
     empty:'No upstream account quotas available.',
   };
 }
@@ -270,6 +294,7 @@ function spend(report:SpendReport,context:UsageViewContext):UsageView {
         ['Provider and model rows overlap; do not add them together.',
           ...(breakdown?[`Bars: each model’s share of recorded ${breakdown.metric==='costUsd'?'billed USD':'tokens'} for this range, not remaining quota.`]:[])])],
     section:{title:'Local session cache and report details',lines:[...localNotes,
+      ...(context.dailyEvidence?[describeDailyEvidence(context.dailyEvidence())]:[]),
       ...(report.generatedAt?[`Generated: ${report.generatedAt}`]:[]),
       ...(coverage?[`Requested coverage: ${coverage.from??'—'} to ${coverage.to??'—'}. Retention: ${coverage.retentionDays===undefined?'unknown':`${count(coverage.retentionDays)} days`}.`]:[]),
       `First request: ${summary.firstRequest??'—'} · Last request: ${summary.lastRequest??'—'}`,

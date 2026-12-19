@@ -12,6 +12,7 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {roleCandidatePool} from '@oh-my-pi/pi-coding-agent/config/model-roles';
 import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import type {MainThreadLink} from '@oh-my-pi/pi-coding-agent/thread/protocol';
 import {type RpcFrame,RpcLink} from '@oh-my-pi/pi-coding-agent/thread/rpc';
 import {authService} from '@oh-my-pi/pi-coding-agent/thread/services/auth';
@@ -166,9 +167,21 @@ test('search stats account for cached and billed results without retaining the q
   const search=webSearchConfig(config,fetch,launchKey,metrics).webSearch!;
   registry.registerProvider('omniroute',{baseUrl:chat.baseUrl,webSearch:search},root);
   const respond=(cached:boolean):FetchImpl=>async()=>Response.json({cached,provider:'brave-search',query:'private-query',
-    results:[{url:'https://example.test/result',title:'private-query'}],usage:cached?{queries_used:0,search_cost_usd:0}:
-      {queries_used:2,llm_tokens:17,search_cost_usd:0.005}});
-  for(const cached of [false,true])await search({...context(),model:chat,query:'private-query',systemPrompt:'',fetch:respond(cached)});
+    results:[{url:'https://example.test/result',title:'private-query'}],usage:{queries_used:2,llm_tokens:17,search_cost_usd:0.005,cost_source:'provider_reported'}});
+  const usageLedger=SessionManager.inMemory(root);
+  try{
+    let cached=false;
+    registry.registerProvider('omniroute',{baseUrl:chat.baseUrl,webSearch:webSearchConfig(config,async()=>respond(cached)(''),launchKey,metrics).webSearch},root);
+    const native=()=>runSearchQuery({query:'private-query'},{...context(),usageLedger});
+    const uncached=await native();
+    expect(uncached.details.response.usage).toEqual({searchRequests:2,totalTokens:17});
+    cached=true;
+    const replay=await native();
+    expect(replay.details.response.sources[0]?.url).toBe('https://example.test/result');
+    expect(replay.details.response.usage).toBeUndefined();
+    expect(usageLedger.getEntries().filter(entry=>entry.type==='model_usage')).toEqual([]);
+  }finally{await usageLedger.close();}
+  registry.registerProvider('omniroute',{baseUrl:chat.baseUrl,webSearch:search},root);
   auth.keys.setRuntime('omniroute',alternateKey);
   await search({...context(),model:chat,query:'alternate-private-query',systemPrompt:'',fetch:respond(true)});
   const stats=searchCommands(metrics)[0];
@@ -179,11 +192,11 @@ test('search stats account for cached and billed results without retaining the q
     return report;
   };
   const report=await readStats(effectiveKey);
-  expect(report?.rows[0]?.cells).toEqual(['2','1','2','17','$0.005']);
+  expect(report?.rows[0]?.cells).toEqual(['2','1','2','17','$0.005','—','0']);
   expect(JSON.stringify(report)).not.toMatch(/private-query|fixture-session|brave-search/);
-  expect((await readStats(alternateKey))?.rows[0]?.cells).toEqual(['1','1','0','—','$0']);
+  expect((await readStats(alternateKey))?.rows[0]?.cells).toEqual(['1','1','—','—','—','—','0']);
   await expect(search({...context(),model:chat,query:'no matching results'})).rejects.toThrow(/found no matching results/i);
-  expect((await readStats(alternateKey))?.rows[0]?.cells).toEqual(['2','1','1','—','$0']);
+  expect((await readStats(alternateKey))?.rows[0]?.cells).toEqual(['2','1','1','—','—','$0','0']);
   const delayed:FetchImpl=async(input,init)=>{
     metrics.clear();
     return respond(false)(input,init);

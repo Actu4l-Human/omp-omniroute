@@ -3,11 +3,29 @@ import {readConfig} from '../src/catalog.ts';import {gatewayUrl} from '../src/ga
 import {fetchSpend,mapSpend} from '../src/spend.ts';
 import {scopedSpend} from '../src/session-query.ts';
 import {buildRequestHeaders} from '../src/telemetry.ts';
+import {UsageInsights} from '../src/usage-insights.ts';
+import {describeDailyEvidence} from '../src/usage-evidence.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/prefix/v1'});
 const payload=(extra:Record<string,unknown>={})=>({
   range:'7d',generatedAt:'2026-11-29T00:00:00Z',coverage:{from:'a',to:'b',retentionDays:30,truncatedByRetention:false},
   summary:{requests:3,promptTokens:10,completionTokens:5,totalTokens:15,costUsd:1.5,listPriceUsd:4,successRatePct:100,uniqueModels:1,avgLatencyMs:20,firstRequest:null,lastRequest:'2026-11-28T00:00:00Z'},
   byProvider:[{provider:'p',requests:3,costUsd:1.5}],byModel:[{model:'m',provider:'p',requests:3,costUsd:1.5,lastUsed:null}],byModelTruncated:false,...extra,
+});
+test('UTC spend fallback expires at midnight even when its scoped rolling share is still fresh',async t=>{
+  const reset=Date.parse('2026-11-29T00:00:00Z'),at=reset-30_000;
+  t.mock.timers.enable({apis:['Date'],now:at});
+  const settings={...config,usageShares:true},insights=new UsageInsights(settings),key='fixture-key';
+  const report=await fetchSpend(settings,key,'1d',async()=>Response.json(payload({range:'1d',generatedAt:new Date(at).toISOString(),
+    coverage:{from:new Date(at-86400_000).toISOString(),to:new Date(at).toISOString(),truncatedByRetention:false},
+    summary:{costUsd:1.5,requests:3},daily:[{date:'2026-11-28',costUsd:0,listPriceUsd:9}]})));
+  insights.observeSpend(key,report);
+  assert.equal(insights.signals(key)?.dailyUsd,0);
+  assert.equal(insights.signals(key)?.dailyExpiresAt,reset);
+  assert.match(describeDailyEvidence(insights.signals(key)),/Billed UTC day-to-date.*expires 2026-11-29T00:00:00.000Z/i);
+  t.mock.timers.tick(30_000);
+  assert.equal(insights.signals(key),undefined);
+  assert.equal(insights.modelShares(key)[0]?.modelUsages?.[0]?.usedPercentage,100);
+  assert.equal(insights.modelShares('another-key').length,0);
 });
 test('spend endpoint preserves the proxy prefix and range query',()=>{
   assert.equal(gatewayUrl(config,'meUsage','','?range=7d'),'http://127.0.0.1:20128/prefix/v1/me/usage?range=7d');

@@ -55,7 +55,7 @@ test('native and manual observations chart personal spend only for the same key,
  const native=createUsageProvider(config,async url=>{
   urls.push(String(url));
   return Response.json(read(0));
- },undefined,insights,'19.7.1');
+ },undefined,insights);
  await native.fetchUsage({provider:'omniroute',credential:{type:'api_key',apiKey:key}},{fetch:fetchFixture({})});
  assert.deepEqual(urls,['http://127.0.0.1:20128/api/usage/om-usage?format=json']);
  t.mock.timers.tick(10_000);
@@ -302,14 +302,20 @@ test('local alias adds a private display name without modifying identity or cros
  assert.equal(usageView(report,'accounts',{aliases:cleared}).rows[0].cells[0],'Claude 1');
 });
 
-test('alias command chooses an opaque account locally and never uses the independent live setting',async()=>{
+test('alias command chooses an opaque account without refreshing or clearing the live block',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
  const settings=readConfig({...env,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
  const {store}=memoryStore(),insights=new UsageInsights(settings,store),paths:string[]=[],notices:unknown[]=[];
  let usage:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
  const pi:Pick<ExtensionAPI,'registerCommand'>={registerCommand:(name,cmd)=>{if(name==='usage')usage=cmd.handler;}};
- const payload=fixture(41),fetchImpl:typeof fetch=async input=>{
+ const stored={...fixture(41),personal:{dailySpentUsd:3,dailyLimitUsd:8,dailyWindowStartIso:'2026-12-17T00:00:00Z',dailyResetAtIso:'2026-12-18T00:00:00Z'}};
+ const live={generatedAt:new Date(start).toISOString(),limits:[{id:'global-tokens',scope:{type:'global'},source:'token_limit',
+  metric:'tokens',window:'daily',used:100,limit:100,exceeded:true,periodStartAt:'2026-12-17T00:00:00Z',resetAt:'2026-12-18T00:00:00Z'}]};
+ insights.observe(key,await fetchUsageSnapshot(settings,key,async url=>Response.json(String(url).endsWith('/me/status')?live:stored)));
+ t.mock.timers.tick(1_000);
+ const fetchImpl:typeof fetch=async input=>{
   paths.push(new URL(String(input)).pathname);
-  return Response.json(payload);
+  return Response.json({...stored,personal:{...stored.personal,dailySpentUsd:4}});
  };
  const provider={state:{config:settings},wireSessionId:()=> 'test-session',ownsSource:()=>true} as unknown as Registration;
  registerDiagnosticCommands({pi:pi as ExtensionAPI,add:pi.registerCommand},settings,fetchImpl,{},(_ctx,msg)=>notices.push(msg),()=>{},undefined,provider,insights);
@@ -338,5 +344,7 @@ test('alias command chooses an opaque account locally and never uses the indepen
  assert.equal(confirmed,true);
  assert.equal((await insights.aliases(key,report)).get(id),undefined);
  assert.deepEqual(paths,['/api/usage/om-usage','/api/usage/om-usage']);
+ assert.equal(insights.signals(key)?.dailyUsd,4);
+ assert.equal(insights.signals(key)?.keyBlocked,true);
  assert.doesNotMatch(JSON.stringify(notices),/private-|Main plan/);
 });
