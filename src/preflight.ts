@@ -3,11 +3,15 @@ import {modelTokenizers} from './model-metadata.ts';
 import {cacheLifetime} from './context-metrics.ts';
 import {explorerCommands} from './explorer.ts';
 import {GatewayError} from './gateway.ts';
+import {runGatewayModelTool} from './model-query.ts';
+import {modelQueryCapabilities,modelQueryKinds,modelQueryMaxLimit} from './model-query-input.ts';
 import {nativeTextLimit,type NativeAction} from './native-api.ts';
 import type {Operation,OperationReport} from './operations.ts';
 import {inspectRole} from './subagent-routing.ts';
 
 const categories={systemPrompt:'System prompt',systemContext:'System context',systemTools:'Tool schemas',instructionFiles:'Instructions',skills:'Skills',messages:'Messages'};
+const cachedKinds=['chat','embedding','image','tts','stt','rerank'] as const;
+const catalogToolKinds=[...new Set([...cachedKinds,...modelQueryKinds])];
 const count=(value:unknown):value is number=>typeof value==='number' && Number.isSafeInteger(value) && value>=0;
 const amount=(n:number)=>Number.isFinite(n)?`$${Number(n.toPrecision(8))}`:'not available';
 export function isPreflightModelId(id:string){
@@ -108,17 +112,26 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
 }
 
 export const inspectionActions:NativeAction[]=[{
-  name:'omniroute_models',label:'Model catalog',access:'local',description:'Search public model IDs, OMP providers and capabilities in the current credential’s cached catalog. Continue with the returned offset and same filters. No inference.',
-  fields:{query:{type:'string',description:'Case-insensitive ID substring',optional:true,max:128},
-    kind:{type:'string',enum:['chat','embedding','image','tts','stt','rerank'],description:'Limit to one model kind',optional:true},
-    limit:{type:'integer',min:1,max:25,optional:true,description:'Maximum rows (default 12)'},
-    offset:{type:'integer',min:0,max:10000,optional:true,description:'Matching public rows to skip (default 0). Use the next offset from the previous page.'},
-    minContext:{type:'integer',min:1,optional:true,description:'Require at least this many mapped input tokens, excluding fallback-only windows.'},
-    minOutput:{type:'integer',min:1,optional:true,description:'Require at least this many mapped output tokens, excluding fallback-only output limits.'},
-    pricing:{type:'string',enum:['estimated','unknown','variable'],optional:true,description:'Filter by the evidence for token pricing. Estimated is not a final charge.'},
+  name:'omniroute_models',label:'Model catalog',access:'local',description:'Search the current credential’s cached catalog (default, no network; page with offset), or explicitly query gateway discovery with source:"gateway" (one metadata request, mapped IDs only). No inference.',
+  fields:{source:{type:'string',enum:['cached','gateway'],optional:true,description:'Use the local cached catalog, or explicitly request a gateway shortlist.'},
+    query:{type:'string',description:'Cached only: case-insensitive ID substring',optional:true,max:128},
+    kind:{type:'string',enum:catalogToolKinds,description:`Cached kinds: ${cachedKinds.join(', ')}. Gateway kinds: ${modelQueryKinds.join(', ')}.`,optional:true},
+    limit:{type:'integer',min:1,max:modelQueryMaxLimit,optional:true,description:'Cached: 1–25 (default 12). Gateway shortlist: 1–100 (default 20); shows at most 25 locally mapped IDs.'},
+    offset:{type:'integer',min:0,max:10000,optional:true,description:'Cached only: skip matching rows (default 0). Use the next offset from the previous page.'},
+    minContext:{type:'integer',min:1,optional:true,description:'Require at least this many input tokens. Cached uses mapped evidence; gateway uses advertised context length.'},
+    minOutput:{type:'integer',min:1,optional:true,description:'Cached only: require at least this many mapped output tokens, excluding fallback-only limits.'},
+    maxOutput:{type:'integer',min:1,optional:true,description:'Gateway only: require an advertised maximum output capacity of at least this many tokens.'},
+    pricing:{type:'string',enum:['estimated','unknown','variable'],optional:true,description:'Cached only: filter by pricing evidence. Estimated is not a final charge.'},
     capability:{type:'string',enum:['tools','reasoning','image','audio','structured'],optional:true,
-      description:'Require a capability from the cached catalog. Structured means declared output support, not verified strict schemas, strict tools or route support.'}},
-  async run(op,{query,kind,limit,offset,minContext,minOutput,pricing,capability}){
+      description:'Cached only: require a mapped capability. Structured means declared output support, not verified strict schemas, strict tools or route support.'},
+    capabilities:{type:'strings',min:1,max:modelQueryCapabilities.length,optional:true,
+      description:`Gateway only: require every named capability: ${modelQueryCapabilities.join(', ')}.`}},
+  async run(op,input){
+    if(input.source==='gateway')return runGatewayModelTool(op,input);
+    const {query,kind,limit,offset,minContext,minOutput,pricing,capability}=input;
+    if(Object.hasOwn(input,'capabilities') || Object.hasOwn(input,'maxOutput') || typeof limit==='number' && limit>25 ||
+      kind!==undefined && !cachedKinds.some(candidate=>candidate===kind))
+      throw new GatewayError('That filter is not available with the cached catalog source.','config');
     const {catalog}=op,search=String(query??'').toLowerCase(),rows:OperationReport['rows']=[];
     const start=Number(offset??0),size=Number(limit??12);
     // Reserve room for the fixed title, headings and notes. Never cut a long

@@ -143,6 +143,66 @@ test('native tools require both launch authorization and the specific service, r
   }
 });
 
+test('explicit gateway model discovery returns only current mapped IDs without changing the cached catalog',async()=>{
+  const blocked='example/hidden-by-local-config',unknown='example/never-mapped';
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read',OMNIROUTE_EXCLUDE:blocked},[{id:blocked}],{
+    serve(path,init){
+      if(path!=='/org/v1/models/query')return;
+      expect(init?.method).toBe('POST');
+      expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${key}`);
+      return Response.json({object:'list',data:[{id:'example/chat',name:'PRIVATE_NAME',internal_note:session},
+        {id:blocked},{id:unknown},{id:`example/${key}`}]});
+    },
+  });
+  Object.assign(h.ctx,{hasUI:false,toolContext:{hasUI:false},mode:'print'});
+  const result=await h.run('models',{source:'gateway',capabilities:['vision','tool_calling'],kind:'chat',minContext:128000,maxOutput:4096,limit:4});
+  expect(result.isError).toBe(false);
+  expect(result.details?.cost).toBe('Metadata only');
+  expect(result.content[0].text).toMatch(/^example\/chat\s*$/m);
+  expect(JSON.stringify(result)).not.toMatch(/hidden-by-local|never-mapped|PRIVATE_NAME|private-fixture-session|fixture-dispatch-authority/);
+  expect(h.calls).toEqual([{path:'/org/v1/models/query',body:{capabilities:['vision','tool_calling'],kind:'chat',min_context:128000,max_output:4096,limit:4}}]);
+  expect(h.prompts).toEqual([]);
+  const cached=await h.run('models',{query:'example'});
+  expect(cached.isError).toBe(false);expect(cached.details?.cost).toBe('Local only');
+  expect(cached.content[0].text).toContain('example/structured');
+  expect(h.discoveries).toBe(1);expect(h.calls).toHaveLength(1);
+});
+
+test('gateway model discovery refuses unsupported or free-text tool filters and stale roster access before dispatch',async()=>{
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read'});
+  for(const params of [{source:'gateway',query:'untrusted text'},{source:'gateway',q:'untrusted text'},
+    {source:'gateway',owned_by:'private'},{source:'gateway',exclude:['hidden/model']},
+    {source:'gateway',capabilities:['vision','arbitrary-data']},{source:'gateway',kind:'tts'},
+    {source:'gateway',offset:1},{source:'gateway',pricing:'estimated'},
+    {source:'gateway',minOutput:4096},{source:'gateway',capability:'tools'},
+    {capabilities:['vision']},{source:'cached',maxOutput:4096},{source:'cached',limit:26}]){
+    const result=await h.run('models',params);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toMatch(/untrusted text|arbitrary-data|hidden\/model/);
+  }
+  h.rotate();
+  const stale=await h.run('models',{source:'gateway'});
+  expect(stale.isError).toBe(true);expect(stale.content[0].text).not.toContain('example/chat');
+  expect(h.calls).toEqual([]);expect(h.prompts).toEqual([]);
+});
+
+test('gateway model discovery withholds the entire shortlist if the effective credential changes during the request',async()=>{
+  let rotate:()=>void;
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read'},[],{
+    serve(path){
+      if(path!=='/org/v1/models/query')return;
+      rotate();
+      return Response.json({object:'list',data:[{id:'example/chat'}]});
+    },
+  });
+  rotate=h.rotate;
+  const result=await h.run('models',{source:'gateway',limit:1});
+  expect(result.isError).toBe(true);
+  expect(result.content[0].text).toMatch(/credential changed|results withheld/i);
+  expect(result.content[0].text).not.toContain('example/chat');
+  expect(h.calls).toEqual([{path:'/org/v1/models/query',body:{limit:1}}]);
+});
+
 test('local model tool filters structured output independently of tools, reasoning and specialty kinds',async()=>{
   const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read',OMNIROUTE_REQUIRE_TOOLS:'false'});
   Object.assign(h.ctx,{hasUI:false,toolContext:{hasUI:false},mode:'print'});
