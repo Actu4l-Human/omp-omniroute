@@ -3,6 +3,8 @@ import {createHash} from 'node:crypto';
 import test from 'node:test';
 import {setImmediate} from 'node:timers/promises';
 import {batchCommands} from '../src/batches.ts';
+import {MonitorManager} from '../src/background.ts';
+import type {Registration} from '../src/registration.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
@@ -39,6 +41,8 @@ function fixtures(options:{content?:string; request?:Request; approve?:boolean|(
   const saves:[string,Uint8Array|string][]=[];
   const reads:string[]=[],outputChecks:string[]=[];
   const checkpoints:Parameters<NonNullable<Operation['checkpoint']>>[]=[];
+  const terminalEvidence=new Map<string,Parameters<NonNullable<Operation['observeTerminal']>>[1]>(),charges:unknown[]=[];
+  let approvedUntil=0;
   const menus:(readonly string[])[]=[];
   const existing=new Set<string>();
   const op={catalog,config,ctx:{hasUI:true,mode:'tui',agent:{kind:'main'},ui:{confirm:async()=>true},
@@ -63,10 +67,18 @@ function fixtures(options:{content?:string; request?:Request; approve?:boolean|(
     read:async(name:string)=>{reads.push(name);return Buffer.from(options.content??row());},
     checkOutput:async(name:string)=>{outputChecks.push(name);if(existing.has(name))throw new Error('Output already exists');},
     checkpoint:(...parts:Parameters<NonNullable<Operation['checkpoint']>>)=>checkpoints.push(parts),
+    observeTerminal:(target:string,evidence:Parameters<NonNullable<Operation['observeTerminal']>>[1])=>{
+      if(!terminalEvidence.has(target))terminalEvidence.set(target,evidence);
+    },
+    recordCost:(payload:unknown)=>{charges.push(payload);},
+    localApprovalCurrent:()=>Date.now()<approvedUntil,
+    revalidate:async()=>{},
     save:async(name:string,bytes:Uint8Array|string)=>{saves.push([name,bytes]);},
     confirm:async(...args:Parameters<Operation['confirm']>)=>{
       approvals.push(args);
-      return typeof options.approve==='function'?options.approve(args[0]):options.approve??true;
+      const yes=typeof options.approve==='function'?options.approve(args[0]):options.approve??true;
+      approvedUntil=yes?Date.now()+60_000:0;
+      return yes;
     },
     request:async(...args:Parameters<Request>)=>{
       calls.push(args);
@@ -89,6 +101,7 @@ function fixtures(options:{content?:string; request?:Request; approve?:boolean|(
   };
   return {op,run:(args:string)=>batchCommands[0].run(op,args),calls,approvals,reports,notices,noticeLevels,saves,reads,outputChecks,checkpoints,existing,menus,cards,cardDenials,
     receipts:()=>receipts,setReceipts:(value:unknown)=>{receipts=value;},get receiptReads(){return receiptReads;},get receiptWrites(){return receiptWrites;},
+    terminalEvidence,charges,expireApproval:()=>{approvedUntil=0;},
     changeOwner:()=>{owner='second-credential';},invalidate:()=>{current=false;},abort:()=>controller.abort(),
     leaveIdleScope:()=>{interactive=false;},setBusy:()=>{idle=false;},activatePlan:()=>{plan=true;}};
 }
@@ -120,6 +133,282 @@ function nativeWatch(op:Operation){
 }
 
 const requestMethods=(f:{calls:readonly Parameters<Request>[]})=>f.calls.map(([path,options])=>[path,options?.method??'GET']);
+const recover=`recover ${file} ${endpoint}`;
+const link=`link ${file} ${endpoint} ${batch}`;
+const linkedGet=`batches/${batch}`;
+
+function managedWatches(f:ReturnType<typeof fixtures>,mode:'silent'|'native'){
+  type Job=Parameters<NonNullable<Operation['ctx']['startAsyncJob']>>[1];
+  const context={sessionManager:{getSessionId:()=> 'test-session'},modelRegistry:{},cwd:'/workspace',
+    agent:{kind:'main',id:'operator'},setTimeout,clearTimer:clearTimeout};
+  const inspection={binding:Symbol(),diagnosticSignal:f.op.signal};
+  const manager=new MonitorManager({inspection,state:{config},wireSessionId:()=>undefined,ownsSource:()=>true} as unknown as Registration);
+  const started:string[]=[],stopped:string[]=[],delivery:string[]=[],jobs:Promise<unknown>[]=[];
+  function attach(fixture:ReturnType<typeof fixtures>){
+    const {op,notices}=fixture;
+    Object.assign(op,{monitors:manager,config:{...config,backgroundJobs:true,monitorMode:mode},
+      resume:async(signal:AbortSignal,work:(fresh:Operation)=>Promise<unknown>)=>
+        !signal.aborted && op.current()?work({...op,signal}):undefined});
+    const running=new Map<string,AbortController>();
+    Object.assign(op.ctx,context,{ui:{...op.ctx.ui,setStatus:()=>{},notify:(text:string)=>notices.push(text)},
+      startAsyncJob(_label:string,run:Job){
+        const id=`watch-${started.length+1}`,controller=new AbortController();running.set(id,controller);started.push(id);
+        jobs.push(Promise.resolve().then(()=>run({jobId:id,signal:controller.signal,reportProgress:async()=>{},
+          isShutdown:()=>false} as Parameters<Job>[0])).then(result=>{if(!controller.signal.aborted)delivery.push(result);},
+          (error:unknown)=>{if(!controller.signal.aborted)delivery.push(String(error));}));
+        return id;
+      },
+      cancelAsyncJob(id:string){stopped.push(id);running.get(id)?.abort();return true;},
+    });
+  }
+  attach(f);
+  return {attach,started,stopped,delivery,jobs,rows(fixture=f){
+    const {op}=fixture,scope=manager.capture(op.ctx,op.signal,op.hash('status-monitors'));
+    assert.ok(scope);
+    return manager.rows(scope).map(row=>row.cells);
+  },close:()=>{manager.invalidate();}};
+}
+
+test('an uncertain create can be linked after review without uploading or submitting again',async()=>{
+  let created=false;
+  const f=fixtures({request:async(path,args)=>{
+    if(path==='files')return upload;
+    if(path==='batches' && args?.method==='POST'){created=true;throw new GatewayError(secret,'network');}
+    if(path==='batches')return inventoryPage([state({status:'completed',metadata:{name:'private prompt text'}})]);
+    if(path===linkedGet)return state({status:'completed',usage:{cost_in_usd_ticks:20_000_000,cost:99}});
+    assert.fail(`Unexpected request ${path}`);
+  },approve:title=>{
+    if(title.startsWith('Link')){
+      assert.ok(created);
+      assert.deepEqual(f.receipts(),[savedReceipt(f.op,null)]);
+      assert.equal(f.calls.filter(([path])=>path===linkedGet).length,1);
+    }
+    return true;
+  }});
+  await f.run('submit test.jsonl');
+  await f.run(`${recover} --limit 2`);
+  assert.deepEqual(f.receipts(),[savedReceipt(f.op,null)]);
+  assert.deepEqual(f.reports.flatMap(report=>report.rows.map(row=>row.cells)),[[batch,'completed']]);
+  assert.match(f.reports[0].notes!.join('\n'),/page.*unique|uniqueness/i);
+  await f.run(link);
+  assert.deepEqual(f.receipts(),[savedReceipt(f.op,batch)]);
+  const review=f.approvals.at(-1)![1];
+  for(const exact of [batch,file,endpoint,'completed'])assert.ok(review.includes(exact));
+  assert.match(review,/local/i);
+  assert.doesNotMatch(JSON.stringify([f.reports,f.notices,f.approvals,f.receipts()]),/private prompt text|fixture-key/);
+  await f.run(`status ${batch}`);
+  assert.deepEqual(requestMethods(f),[['files','POST'],['batches','POST'],['batches','GET'],[linkedGet,'GET'],[linkedGet,'GET'],[linkedGet,'GET']]);
+  assert.deepEqual(f.calls[2][1]?.query,{limit:'2'});
+  assert.deepEqual([...f.terminalEvidence.values()],[{operation:'batch',outcome:'completed',reportedUsd:0.002}]);
+  assert.deepEqual(f.charges,[]);
+});
+
+ test('no-log recovery can link an expired batch without adding terminal history or spending',async()=>{
+   const f=fixtures({request:async()=>state({status:'expired',usage:{cost:0.25},metadata:{name:'private prompt text'}})});
+   Object.assign(f.op,{config:{...config,noLog:true}});
+   f.setReceipts([savedReceipt(f.op,null)]);
+   await f.run(link);
+   assert.deepEqual(f.receipts(),[savedReceipt(f.op,batch)]);
+   assert.deepEqual(requestMethods(f),[[linkedGet,'GET'],[linkedGet,'GET']]);
+   assert.deepEqual([f.terminalEvidence.size,f.charges.length,f.checkpoints.length],[0,0,0]);
+ });
+ 
+test('explicit recovery scans only the requested page for exact matches and never silently links',async()=>{
+  const cursor='batch_333333333333333333333333';
+  for(const [scenario,page,expected] of [
+    ['ambiguous',inventoryPage([state(),state({id:foreign,status:'failed'})]),[batch,foreign]],
+    ['incomplete',inventoryPage([state()],{has_more:true,total_count:5}),[batch]],
+    ['no match',inventoryPage([state({endpoint:'/v1/embeddings'}),state({id:foreign,input_file_id:output})]),[]],
+    ['bad later row',inventoryPage([state(),state({id:foreign,input_file_id:undefined})]),[]],
+    ['repeated cursor',inventoryPage([state({id:cursor})]),[]],
+    ['missing rows',inventoryPage([state()],{total_count:2}),[]],
+  ] as const){
+    const f=fixtures({catalogCurrent:()=>false,request:async()=>page});
+    const original=[savedReceipt(f.op,null)];f.setReceipts(original);
+    Object.assign(f.op.ctx,{mode:'print',hasUI:false});
+    const continuation=scenario!=='missing rows';
+    await f.run(`${recover} --limit 3${continuation?` --after ${cursor}`:''}`);
+    assert.deepEqual(requestMethods(f),[['batches','GET']],scenario);
+    assert.deepEqual(f.calls[0][1]?.query,continuation?{limit:'3',after:cursor}:{limit:'3'},scenario);
+    assert.deepEqual(f.reports.flatMap(report=>report.rows.map(row=>row.cells[0])),expected,scenario);
+    assert.deepEqual([f.approvals,f.checkpoints,f.receiptWrites],[[],[],0],scenario);
+    assert.equal(f.receipts(),original,scenario);
+    const presented=JSON.stringify([f.reports,f.notices]);
+    assert.match(presented,scenario==='ambiguous'?/Multiple.*exact batch ID/i:scenario==='incomplete'?/--after.*not.*uniqu/i:
+      scenario==='no match'?/does not prove.*creation/i:/invalid|incomplete/i,scenario);
+  }
+});
+
+test('recovery refuses non-owned, ambiguous local and unsafe selections before any gateway read',async()=>{
+  const other=fixtures();other.changeOwner();
+  for(const [verb,condition] of [[recover,'other key'],[link,'other endpoint'],[link,'duplicate pending'],[link,'already linked'],
+    [`recover ${file} ${endpoint} --limit 101`,'too large'],[link,'no approval surface'],[recover,'tool'],[link,'plan']] as const){
+    const f=fixtures();
+    const mine=savedReceipt(f.op,null);
+    f.setReceipts(condition==='other key'?[savedReceipt(other.op,null)]:condition==='other endpoint'?[savedReceipt(f.op,null,file,'/v1/embeddings')]:
+      condition==='duplicate pending'?[mine,mine]:condition==='already linked'?[mine,savedReceipt(f.op,foreign)]:[mine]);
+    if(condition==='no approval surface')Object.assign(f.op.ctx,{mode:'rpc'});
+    if(condition==='plan')f.activatePlan();
+    if(condition==='tool')Object.assign(f.op,{fromTool:true});
+    await f.run(verb);
+    assert.deepEqual([f.calls,f.approvals,f.reports,f.receiptWrites],[[],[],[],0],condition);
+    assert.doesNotMatch(f.notices.join(' '),new RegExp(`${file}|${batch}`),condition);
+  }
+});
+
+test('link requires current one-time consent and a matching detailed reread and receipt at commit',async()=>{
+  for(const scenario of ['declined','removed at review','wrong initial ID','wrong file','wrong endpoint','state changed','missing','timeout',
+    'malformed','key changed','credential removed','forced revalidation','expired in queue','replaced in queue','write failed','reuse'] as const){
+    let detailReads=0;
+    const f=fixtures({request:async path=>{
+      assert.equal(path,linkedGet);
+      if(++detailReads===1)return state({id:scenario==='wrong initial ID'?foreign:batch});
+      if(scenario==='wrong file')return state({input_file_id:output});
+      if(scenario==='wrong endpoint')return state({endpoint:'/v1/embeddings'});
+      if(scenario==='state changed')return state({status:'completed'});
+      if(scenario==='missing')throw new GatewayError(secret,'http',404);
+      if(scenario==='timeout')throw new GatewayError(secret,'timeout');
+      if(scenario==='malformed')return state({completion_window:null});
+      if(scenario==='key changed')f.changeOwner();
+      if(scenario==='credential removed')f.invalidate();
+      return state();
+    },approve:()=>{
+      if(scenario==='removed at review')f.setReceipts([]);
+      return scenario!=='declined';
+    },beforeUpdate:()=>{
+      if(scenario==='expired in queue')f.expireApproval();
+      if(scenario==='replaced in queue')f.setReceipts([savedReceipt(f.op,foreign)]);
+      if(scenario==='write failed')throw new Error(secret);
+    }});
+    f.setReceipts(scenario==='reuse'?[savedReceipt(f.op,null),savedReceipt(f.op,batch,output)]:[savedReceipt(f.op,null)]);
+    if(scenario==='forced revalidation')f.op.revalidate=async options=>{
+      if(options?.force)f.invalidate();
+    };
+    await f.run(link);
+    const count=scenario==='reuse'?0:['declined','removed at review','wrong initial ID'].includes(scenario)?1:2;
+    assert.deepEqual(requestMethods(f),Array.from({length:count},()=>[linkedGet,'GET']),scenario);
+    assert.equal(f.receiptWrites,0,scenario);
+    assert.deepEqual(f.checkpoints,[],scenario);
+    assert.equal(f.terminalEvidence.size,0,scenario);
+    assert.doesNotMatch(JSON.stringify(f.notices),/fixture-key|Batch .* linked/,scenario);
+    if(scenario==='missing')assert.match(f.notices.join(' '),/not found/i);
+    if(scenario==='timeout')assert.match(f.notices.join(' '),/not be confirmed|timed out/i);
+    if(scenario==='write failed')assert.match(f.notices.join(' '),/could not be saved/i);
+    if(scenario==='expired in queue')assert.match(f.notices.join(' '),/approval expired/i);
+    if(scenario==='replaced in queue')assert.deepEqual(f.receipts(),[savedReceipt(f.op,foreign)]);
+  }
+});
+
+test('the pending-upload menu performs no I/O until the operator explicitly requests a gateway page',async()=>{
+  for(const name of [undefined,'Scan a gateway page']){
+    const f=fixtures({choose:(choices,step)=>{
+      assert.deepEqual(f.calls,[]);
+      return step===0?'Recover a pending upload':step===1?choices[0]:name;
+    },request:async()=>inventoryPage([])});
+    f.setReceipts([savedReceipt(f.op,null)]);
+    await f.run('');
+    assert.deepEqual(requestMethods(f),name?[['batches','GET']]:[]);
+    assert.equal(f.receiptWrites,0);
+    assert.deepEqual(f.approvals,[]);
+  }
+});
+
+test('acknowledged batch cancellation preserves only the exact watch intent without regressing its status',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const mode of ['silent','native'] as const){
+    const poll=Promise.withResolvers<unknown>();
+    let reply='in_progress',first=true;
+    const f=fixtures({cards:true,request:async path=>{
+      if(path===`${linkedGet}/cancel`)return state({status:'cancelling'});
+      if(path===`batches/${foreign}`)return state({id:foreign,status:'in_progress'});
+      if(first){first=false;return poll.promise;}
+      return state({status:reply});
+    }});
+    const sameIdOtherKey=fixtures({request:async()=>state({status:'in_progress'})});sameIdOtherKey.changeOwner();
+    const watches=managedWatches(f,mode);watches.attach(sameIdOtherKey);
+    try{
+      await f.run(`watch ${batch}`);
+      await f.run(`watch ${foreign}`);
+      await sameIdOtherKey.run(`watch ${batch}`);
+      await setImmediate();
+      await f.run(`cancel ${batch}`);
+      assert.equal(watches.rows().length,2);
+      assert.match(watches.rows()[0].at(-1)!,/Cancelling/);
+      assert.match(watches.rows()[1].at(-1)!,/in_progress/);
+      poll.resolve(state({status:'in_progress'}));await setImmediate();
+      assert.match(watches.rows()[0].at(-1)!,/Cancelling/);
+      assert.deepEqual(f.checkpoints.map(parts=>parts[2]),['in_progress','cancelling']);
+      reply='cancelled';t.mock.timers.tick(1000);await setImmediate();
+      assert.equal(watches.rows().length,1);
+      assert.equal(watches.rows(sameIdOtherKey).length,1);
+      assert.deepEqual(watches.stopped,mode==='native'?[watches.started[0]]:[]);
+      assert.deepEqual(watches.delivery,[]);
+      assert.equal(f.notices.filter(notice=>/cancelled.*not a refund/i.test(notice)).length,1);
+      assert.deepEqual(f.cards,[]);
+      assert.deepEqual([...f.terminalEvidence.values()],[{operation:'batch',outcome:'cancelled'}]);
+      assert.deepEqual(f.calls.filter(([,options])=>options?.method==='POST').map(([path])=>path),[`${linkedGet}/cancel`]);
+      assert.doesNotMatch(watches.delivery.join(' '),new RegExp(`${batch}|${file}|${foreign}`));
+    }finally{watches.close();await Promise.all(watches.jobs);}
+  }
+});
+
+test('a cancelled poll racing a cancel POST cannot create a second delivery, but a lost POST remains uncertain',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const outcome of ['confirmed','pending ack','lost','already complete'] as const){
+    const poll=Promise.withResolvers<unknown>(),ack=Promise.withResolvers<unknown>();
+    let first=true;
+    const f=fixtures({cards:true,request:async path=>{
+      if(path===`${linkedGet}/cancel`)return ack.promise;
+      if(first){first=false;return poll.promise;}
+      return state({status:'in_progress'});
+    }});
+    const watches=managedWatches(f,'native');
+    try{
+      await f.run(`watch ${batch}`);await setImmediate();
+      const cancel=f.run(`cancel ${batch}`);await setImmediate();
+      const final=state({status:outcome==='already complete'?'completed':'cancelled'});
+      poll.resolve(final);await setImmediate();
+      assert.equal(watches.delivery.length,outcome==='already complete'?1:0,outcome);
+      if(outcome==='lost')ack.reject(new GatewayError(secret,'timeout'));
+      else ack.resolve(outcome==='pending ack'?state({status:'cancelling'}):final);
+      await cancel;await setImmediate();
+      const operatorCancelled=outcome==='confirmed' || outcome==='pending ack';
+      assert.equal(watches.delivery.length,operatorCancelled?0:1,outcome);
+      assert.deepEqual(watches.stopped,operatorCancelled?[watches.started[0]]:[],outcome);
+      assert.equal(f.cards.length,operatorCancelled?0:1,outcome);
+      assert.equal(f.terminalEvidence.size,1,outcome);
+      assert.equal(f.checkpoints.at(-1)?.[2],outcome==='already complete'?'completed':'cancelled',outcome);
+      assert.doesNotMatch(JSON.stringify([watches.delivery,f.notices]),/No remote cancellation was sent|fixture-key/i,outcome);
+      assert.match(f.notices.at(-1)!,outcome==='lost'?/not confirmed/:outcome==='already complete'?/completed.*not cancel/i:/cancelled/i);
+    }finally{watches.close();await Promise.all(watches.jobs);}
+  }
+});
+
+test('refused, malformed or stale cancellation replies do not alter an active batch watch',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const outcome of ['refused','malformed','old scope'] as const){
+    const f=fixtures({request:async path=>{
+      if(path===linkedGet)return state({status:'in_progress'});
+      assert.equal(path,`${linkedGet}/cancel`);
+      if(outcome==='refused')throw new GatewayError(secret,'http',403);
+      if(outcome==='old scope')f.invalidate();
+      return state({status:'cancelled',input_file_id:outcome==='malformed'?output:file});
+    }});
+    const watches=managedWatches(f,'native');
+    try{
+      await f.run(`watch ${batch}`);await setImmediate();
+      await f.run(`cancel ${batch}`);
+      assert.match(watches.rows()[0].at(-1)!,/in_progress/);
+      assert.deepEqual(watches.stopped,[]);
+      assert.equal(f.terminalEvidence.size,0);
+      assert.deepEqual(requestMethods(f),[[linkedGet,'GET'],[linkedGet,'GET'],[`${linkedGet}/cancel`,'POST']]);
+      const notice=f.notices.at(-1)!;
+      assert.match(notice,outcome==='refused'?/rejected/:outcome==='malformed'?/not confirmed/:/Watching/);
+      assert.doesNotMatch(notice,/fixture-key/);
+    }finally{watches.close();await Promise.all(watches.jobs);}
+  }
+});
+
 const deleteGate='Delete remote batches or files from the idle main OMP terminal outside plan mode. No request sent.';
 
 test('remote batch inventory lists exact IDs with credential-scoped tracking and a validated cursor',async()=>{
@@ -418,7 +707,7 @@ test('batch dialogs list pending receipts locally but can select only exact owne
   await f.run('list');
   assert.deepEqual(f.menus,[]);
   assert.deepEqual(f.reports.at(-1)?.rows,[
-    {cells:[batch,file,endpoint,'Submitted']},{cells:['—',errorOutput,endpoint,'File uploaded; check dashboard']},
+    {cells:[batch,file,endpoint,'Submitted']},{cells:['—',errorOutput,endpoint,'File uploaded; creation unconfirmed']},
     {cells:[another,output,embedding,'Submitted']},
   ]);
   await f.run('  ');
@@ -620,14 +909,14 @@ test('an untracked watch is approved before its first scoped status read and bin
       await setImmediate();
       assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET']],change);
       assert.match(watch.progress[0],/in_progress/);
-      assert.deepEqual(f.cards,[],change);
+      assert.equal(f.cards.length,0,change);
       t.mock.timers.tick(1000);
       await setImmediate();
       assert.ok(finished,'a terminal or invalid poll must settle the native monitor');
       await settled;
       assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET'],[`batches/${foreign}`,'GET']],change);
       assert.doesNotMatch(JSON.stringify([watch.progress,f.notices]),new RegExp(`${foreign}|file-|private batch name`));
-      assert.deepEqual(f.checkpoints.map(parts=>parts[2]),change==='none'?['in_progress','completed']:['in_progress']);
+      assert.deepEqual(f.checkpoints.map(parts=>parts[2]),change==='none'?['completed']:[]);
       if(change==='none'){
         assert.equal(f.cards.length,1);
         assert.partialDeepStrictEqual(f.cards[0],{kind:'batch',status:'completed'});
@@ -756,11 +1045,11 @@ test('a malformed successful batch creation is unconfirmed and keeps the uploade
     const notice=f.notices.join(' ');
     assert.match(notice,/Batch creation was not confirmed/);
     assert.match(notice,new RegExp(file));
-    assert.match(notice,/Check Batches/);
+    assert.match(notice,/recover .*\/v1.*check Batches/i);
     assert.match(notice,/Do not resubmit/);
     assert.doesNotMatch(notice,new RegExp(`no batch creation request was sent|${secret}`,'i'));
     await f.run('list');
-    assert.deepEqual(f.reports.at(-1)?.rows,[{cells:['—',file,endpoint,'File uploaded; check dashboard']}]);
+    assert.deepEqual(f.reports.at(-1)?.rows,[{cells:['—',file,endpoint,'File uploaded; creation unconfirmed']}]);
   }
 });
 
@@ -886,10 +1175,11 @@ test('untracked cancellation sends one approved POST and requires a matching bat
     }});
     await f.run(`cancel ${foreign}`);
     assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET'],[`batches/${foreign}/cancel`,'POST']],reason);
-    const expected=reason==='matching'?`Batch ${foreign}: cancelled.`:reason==='pending'?`Batch ${foreign}: cancelling.`:
+    const expected=reason==='matching'?`Batch ${foreign}: cancelled. Cancellation is not a refund.`:
+      reason==='pending'?`Batch ${foreign}: cancelling. The gateway has not confirmed cancellation yet.`:
       `Cancellation was not confirmed. Use /omniroute jobs batches status ${foreign} before trying again.`;
     assert.deepEqual(f.notices,[expected],reason);
-    assert.deepEqual(f.cards,reason==='matching'?[{kind:'batch',status:'cancelled'}]:[],reason);
+    assert.deepEqual(f.cards,[],reason);
     assert.deepEqual(f.checkpoints.map(parts=>parts[2]),reason==='matching'?['in_progress','cancelled']:
       reason==='pending'?['in_progress','cancelling']:['in_progress'],reason);
     assert.equal(f.receipts(),undefined,reason);
@@ -901,7 +1191,7 @@ test('untracked cancellation stops at the item GET for a terminal or already can
   for(const status of ['completed','expired','cancelled','failed','cancelling']){
     const f=fixtures({cards:true,request:async()=>state({id:foreign,status})});
     await f.run(`cancel ${foreign}`);
-    assert.deepEqual(f.cards,status==='cancelling'?[]:[{kind:'batch',status}]);
+    assert.deepEqual(f.cards,[]);
     assert.deepEqual(requestMethods(f),[[`batches/${foreign}`,'GET']]);
     assert.deepEqual(f.approvals,[]);
     assert.deepEqual(f.notices,[`Batch ${foreign} is ${status}; no cancellation request was sent.`]);
