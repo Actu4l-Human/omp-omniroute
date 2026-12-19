@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.0.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v5.0.0...v5.0.1) (2026-12-19)
+
+### Documentation
+
+* Temporary automation verification only. Do not merge.
+
 ## [5.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.4.1...v5.0.0) (2026-12-19)
 
 
