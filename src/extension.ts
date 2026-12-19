@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {nativeLaunchControls} from './native-options.ts';
+import {launchControls} from './native-options.ts';
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,readConfig,readFeatureOptions,skipDescriptions,type Config,type ModelMetadata} from './catalog.ts';
@@ -56,15 +56,6 @@ async function readLaunchConfig():Promise<ConfigReader> {
   const recovery='Remove project overrides, quit OMP and relaunch from a clean trusted shell, not /restart.';
   if(process.env[refused]!==undefined)throw new Error(`OmniRoute launch settings were refused. ${recovery}`);
   const {OMNIROUTE_BASE_URL:url,OMNIROUTE_API_KEY:key}=process.env;
-  const launchControls=[
-    ...nativeLaunchControls,'OMNIROUTE_OVERRIDES_FILE','OMNIROUTE_MNEMOPI_API_KEY',
-    'OMNIROUTE_NO_LOG','OMNIROUTE_INSPECT_REQUESTS','OMNIROUTE_STICKY_SESSIONS',
-    'OMNIROUTE_BYPASS_CACHE','OMNIROUTE_BYPASS_MEMORY','OMNIROUTE_LIVE_QUOTA_REFRESH',
-    'OMNIROUTE_ALLOW_INSECURE_HTTP','OMNIROUTE_WEB_SEARCH','OMNIROUTE_JUDGMENTS','OMNIROUTE_VIDEO','OMNIROUTE_IMAGE_EDIT',
-    'OMNIROUTE_USAGE_HISTORY','OMNIROUTE_QUOTA_ALERTS','OMNIROUTE_QUOTA_WARNING_PERCENT','OMNIROUTE_STATUS_WIDGET',
-    'OMNIROUTE_COMPRESSION','OMNIROUTE_MEDIA','OMNIROUTE_ONLINE_TOOLS','OMNIROUTE_JOBS','OMNIROUTE_BATCHES','OMNIROUTE_LEASES',
-    'PI_CODING_AGENT_DIR','PI_CONFIG_DIR','OMP_PROFILE','PI_PROFILE','OMP_AUTH_BROKER_URL','XDG_DATA_HOME','XDG_CACHE_HOME','XDG_STATE_HOME',
-  ];
   let filtered:Record<string,string>,projectLoaded:boolean;
   try {
     const [{filterChildShellEnv},{getDotenvProjectDir}]=await Promise.all([

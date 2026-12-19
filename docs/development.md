@@ -4,114 +4,21 @@
 
 ## Layout
 
-```text
-index.ts                    Root loader; the only extension entry point
-package.json                omp.extensions manifest and pinned development tools
-package-lock.json           Locked development dependency graph
-tsconfig.json               Strict runtime checking: index.ts and src/**/*.ts
-.env.example                Environment reference, not automatically loaded
-overrides.example.json      Exact-ID override example
-src/
-  extension.ts              Factory, registration, feature selection and inspection
-  command-router.ts         One /omniroute entry, local help, action dispatch and completion
-  command-menu.ts           Launch-time capability gates for actions and tools
-  controls.ts               Native settings chooser and registry-wide request controls
-  setup.ts                  Provider conflict checks and migration preview
-  setup-config.ts           Bounded profile reads, YAML edits and private backup
-  operations.ts             Session checks, confirmations and gateway commands
-  operation-files.ts        Explicit input and exclusive output handling
-  operation-picker.ts       Local search and paging for long operation choices
-  report-panel.ts           Keyboard and terminal report viewer
-  explorer.ts               Combo, candidate and recent routing views
-  roles.ts                  Effective role comparison and reviewed changes
-  online-tools.ts           Token preflight, web, moderation and classification
-  jobs.ts                   Background Responses job lifecycle
-  batches.ts                File-backed batch submission and receipts
-  leases.ts                 Fenced exclusive sessions and release
-  documents.ts              OCR and image upscaling
-  document-formats.ts       Bounded document and still-image checks
-  audio-tools.ts            Translation, voices, music and sound
-  audio-formats.ts          Audio container checks and inline decoding
-  login.ts                  Provider sign-in and key-scope validation
-  profiles.ts               Gateway bootstrap and isolated named OMP profiles
-  local-store.ts            Private provider preferences and gateway binding
-  provider-icon.ts          Tern-compatible mark and profile icon controls
-  dashboard-ui.ts           Shared pi-tui controls
-  model-inspector.ts        Local search, exact selectors and reasoning diagnostics
-  model-browser.ts          Native browsing, comparison and chat selection
-  request-tools.ts          Request inspection and passive widget lifecycle
-  request-dashboard.ts      Interactive request detail and summaries
-  image-edit.ts             Confirmed multi-reference edits and optional PNG masks
-  registration.ts           Main and speech providers, discovery and chat dispatch
-  registration-owners.ts    Sessionless registration and model ownership
-  registry-guard.ts         Source removal and roster updates from OMP mirror batches
-  lifecycle.ts              Session events, refresh, selection updates and status
-  catalog.ts                Configuration, model filtering, mapping and metadata
-  catalog-pages.ts          Bounded cursor pagination for main and judge catalogs
-  changes.ts                Meaningful catalog diffs
-  commands.ts               Diagnostic, usage, session and spend commands
-  attempt.ts                Per-POST usage, replay and discarded-attempt accounting
-  cost.ts                   Reported USD parsing and additive accounting
-  doctor.ts                 Local override and read-only gateway diagnostics
-  doctor-view.ts            Check, model, tool and role evidence for display
-  doctor-dashboard.ts       Interactive diagnostics and same-snapshot JSON
-  role-diagnostics.ts       Effective roles, presets, stale selections and capability diagnostics
-  gateway.ts                Bounded authenticated gateway requests, errors and URLs
-  history.ts                Session inspection and bounded registry request history
-  judgments.ts              System One and Decisions companion judge providers
-  overrides.ts              Bounded file loading, strict validation and ID auditing
-  redaction.ts              Credential detection and redaction before clipping
-  reported-cost.ts          Scoped chat wrapper delegating to OMP's native adapter
-  session-query.ts          Session filters and session/project spend lookups
-  session-routing.ts        Match chat requests to registry and session owners
-  sessions.ts               Key-scoped agent-session reports (OmniRoute 3.8.54+)
-  spend.ts                  Key-scoped usage/cost totals (OmniRoute release/v3.8.55 line)
-  telemetry.ts              Request-control headers and sanitized request metadata
-  usage.ts                  Optional key-scoped usage fetching and normalization
-  usage-insights.ts         Quota observations, aliases and warning policy
-  usage-view.ts             Account, limit, spend and session presentation
-  usage-dashboard.ts        Interactive usage overlay and per-dialog reads
-  usage-pools.ts            Confirmed read-only pool allocation reports
-  video.ts                  Video command, confirmation, Fal jobs and receipts
-  video-input.ts            Catalog generation options and structured Fal input
-  video-output.ts           Gateway media downloads, staging and exclusive publication
-  video-container.ts        Bounded MP4 and WebM track and media checks
-  web-search.ts             Native provider webSearch hook for gateway queries
-test/
-  *.test.ts                 Node unit/lifecycle, configuration and safety fixtures
-  video-fixtures.ts         Synthetic MP4 and WebM inputs
-  reported-cost.integration.ts       SDK chat, controls, accounting and cache upgrades
-  primary-wire.integration.ts        Primary attribution, credentials and /fresh
-  request-boundaries.integration.ts  Retry costs, sticky IDs and pricing snapshots
-  native-replay.integration.ts       Interrupted streams, cancellation and discarded charges
-  attempt.integration.ts             Sparse token counters and cache writes across SSE frames
-  profile-trust.integration.ts       Disposable project, profile and launcher environments
-  role-doctor.integration.ts         Scoped settings and effective role diagnostics
-  doctor-dashboard.integration.ts    Diagnostic navigation, evidence and Tern layout
-  usage-dashboard.integration.ts     Interactive report navigation on OMP's terminal renderer
-  login.integration.ts               Actual provider picker, setup conflicts, sign-in and logout
-  setup.integration.ts               OMP's native YAML/JSONC parsers, conflict checks and safe migration
-  roles.integration.ts               Scoped roles, editing guards and preset behavior
-  report-panel.integration.ts        Table order, compact view and detail scrolling
-  served-model.integration.ts        Native attribution, signed reasoning and final attempts
-  operation-wire.test.ts             Local HTTP submissions, credential rotation and recovery
-  model-browser.integration.ts       Model filtering, inspection and selection
-  request-tools.integration.ts       Interactive request inspection and status
-  sdk-metadata.ts            Trusted release-metadata update for grouped SDK PRs
-  judgment.integration.ts            Native judge loopback cases
-  search.integration.ts              Web role, worker RPC and per-model cooldown
-  specialty.integration.ts           Chat effort and specialty HTTP transports
-  cli-smoke.ts              Actual OMP CLI in disposable profiles
-  run-bun.ts                Node launcher isolating Bun before startup
-  run-bun.test.ts           Launcher isolation and standalone selection regressions
-docs/                       Configuration, compatibility, and this guide
-.github/workflows/          CI and release/package publishing automation
-release-please-config.json  SemVer policy and generated documentation updates
-.release-please-manifest.json  Last release version tracked by Release Please
-CHANGELOG.md                Generated, reviewable release notes
-```
-
 Root `index.ts` only re-exports the default factory from `src/extension.ts`. Keep helper modules out of the extension discovery root. The package manifest stays `omp.extensions: ["./index.ts"]`; no `main` or `exports` entry is required. Runtime users need the folder, not development dependencies.
+
+| Runtime area | Where to start in `src/` |
+|---|---|
+| Provider lifecycle and trust | `extension.ts`, `registration.ts`, `registry-guard.ts` and `lifecycle.ts` own provider installation, refresh and session/registry ownership. `login.ts`, `profiles.ts` and `setup-config.ts` handle sign-in, private profiles and setup. |
+| Catalog and chat | `catalog-pages.ts`, `catalog.ts` and `overrides.ts` handle bounded discovery and model mapping. `model-browser.ts` and `model-lookup.ts` inspect rows. `reported-cost.ts` dispatches Chat Completions, Responses and Messages through OMP; `attempt.ts`, `telemetry.ts`, `cost.ts` and `history.ts` account for attempts and retain bounded, sanitized inspection metadata. |
+| Commands and approvals | `command-router.ts` and `command-menu.ts` route `/omniroute` and apply feature gates. `control-center.ts` provides the interactive menu. `native-tools.ts` registers model-callable tools; `operations.ts` handles session ownership, per-operation approval and request permits. `gateway.ts` bounds authenticated transport and allowlists operation methods and paths. |
+| Session policy | `native-options.ts` defines opt-ins and protected launch settings. `activity.ts` tracks observed charges and budget thresholds. `model-policy.ts`, `subagent-routing.ts` and `compression.ts` cover trusted context settings, permitted routing pools and compression directives. |
+| Usage and diagnostics | `doctor.ts` reports health; `usage.ts`, `sessions.ts`, `session-query.ts` and `spend.ts` cover scoped usage, sessions and spend. `transcript-panel.ts` renders consented session text in a private viewer. `usage-pools.ts` reads quota pools and makes confirmed lending or withdrawal changes via PATCH. |
+| Jobs and media | `jobs.ts`, `batches.ts`, `background.ts` and `leases.ts` cover remote work, local monitoring and exclusive sessions. `video.ts`, `image-edit.ts`, `documents.ts` and `audio-tools.ts` implement media commands; `media-billing.ts` reads reported image and music costs, and `media-receipts.ts`, `receipts.ts` and `result-cards.ts` handle receipts, previews and optional transcript result cards. |
+| Specialty workflows | `online-tools.ts`, `web-search.ts`, `retrieval.ts` and `judgments.ts` cover text preflight, gateway search, retrieval and judge integrations. `memory.ts` and `memory-host.ts` review and manage native Mnemopi setup and migration; `compact-command.ts` and `compaction.ts` fence and dispatch approved remote compaction. |
+
+In `test/`, `*.test.ts` runs under `node:test`, `*.integration.ts` uses `bun:test` with the actual OMP SDK, and `cli-smoke.ts` drives the package CLI or a standalone OMP executable through disposable profiles. `run-bun.ts` isolates the Bun integration and CLI runs; `sdk-metadata.ts` is release automation, not a suite.
+
+`package.json` and `package-lock.json` pin development tools; `tsconfig.json` checks runtime source. `.env.example` and `overrides.example.json` are configuration examples. `docs/` contains operational guidance and upstream evidence. `.github/workflows/` runs CI and publication; Release Please tracks versions in `release-please-config.json` and `.release-please-manifest.json` and generates `CHANGELOG.md`.
 
 ## Prerequisites and commands
 
@@ -189,6 +96,7 @@ npm 12 initially blocked Bun's required installer. The manifest now contains a v
 ## What the checks exercise
 
 - `test`: Node suites cover catalog paging and mapping, overrides, late discovery, deferred selection updates, gateway bounds, costs, telemetry, usage, doctor evidence, video receipts and file safety. Reject restarted pages but allow the ordered audio-twin suffix replay. Check twin selectors and effective image-budget changes, explicit budget flags at equality, expired readings and sliding bucket edges. Launcher regressions exercise a symlinked entry point, argument and exit-status forwarding, synthetic dotenv isolation, standalone selection and a fetch barrier that records attempted discovery destinations.
+- `npm test` also runs offline documentation checks. Run just those with `node --test test/documentation.test.ts test/documentation-links.test.ts`. They check release markers, documented options and defaults, protected dotenv keys, tool names, JSON examples, and relative file paths, links and anchors. No gateway or network access is needed.
 - `typecheck`: strict checking of the root loader and runtime modules against the pinned public SDK. Test files are not included in this compiler target.
 - `test:integration`: exercises OMP's real SDK with controlled streams and loopback HTTP:
   - Check overlapping sessionless registries and a private chat queued behind a one-request cap while another source is removed. After a same-path neighbor unloads, a third registration must not claim the surviving private warm-cache row. Require protected dispatch or refusal, never an unguarded request. Exercise `streamSimple` and `stream` across a legacy-cache upgrade, plus exact-ID selection when OMP collapses variants.
@@ -286,13 +194,14 @@ The initial manifest is `1.1.0`, matching the pre-automation source version; the
 
 - `ci.yml` runs on PRs, manual/reusable invocation and daily at 00:17 UTC (`17 0 * * *`). Ordinary merges do not start another compatibility matrix. It uses npm **12.2.2**, the Node lanes above, and package-local Bun. Unit tests, typechecking, SDK integration tests, package-content checks, and the real CLI against each packed tarball must pass. The verified canonical tarball is retained as the `npm-package` Actions artifact for 14 days. Stale SDK pins or failures against a new breaking release block publication until migration passes; polling is not instantaneous adaptation.
 - `.github/dependabot.yml` checks the two OMP SDKs every six hours in UTC, excludes them from cooldown, and groups major/minor/patch updates with the lockfile in one `build(deps-dev)` PR. Review and migrate breaking changes; automatic merging is not configured. An SDK bump must also add the new version to `omp.compatibility.tested` in `package.json` (`test/manifest.test.ts` fails otherwise). See the [Dependabot options reference](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference) for schedule, grouping, and cooldown semantics.
-- **SDK release metadata** (`sdk-metadata.yml`) runs at `47 */6 * * *` UTC and can be launched manually on `main`. It only amends a signed Dependabot commit directly based on the default-branch revision, in this repository, changing only the two SDK pins and lockfile. Both pins, both lock entries and both public `latest` tags must agree. The metadata job reads PR blobs as data without checking out or executing PR code. It proposes the version in `omp.compatibility.tested` **on the PR**, with a head-SHA precondition and a [Dependabot rebase marker](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/manage-your-dependency-security/manage-dependabot-prs#allowing-dependabot-to-rebase-and-force-push-over-extra-commits). An outdated base, unsigned commit, unrelated edits or mismatched versions require review. It never merges, publishes or certifies the change. Approve any pending Actions run and require green CI on the latest head before merging.
+- **SDK release metadata** (`sdk-metadata.yml`) runs at `47 */6 * * *` UTC and can be launched manually on `main`. It accepts a verified, signed Dependabot head commit in this repository, directly based on the default-branch revision, whose change is limited to the two SDK pins and lockfile. Both pins, both lock entries and both public `latest` tags must agree. The metadata job reads PR blobs as data without checking out or executing PR code. It adds a **new commit** to the PR branch that records the version in `omp.compatibility.tested`. It leaves the Dependabot commit intact and uses a head-SHA precondition and a [Dependabot rebase marker](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/manage-your-dependency-security/manage-dependabot-prs#allowing-dependabot-to-rebase-and-force-push-over-extra-commits). An outdated base, unsigned commit, unrelated edits or mismatched versions require review. It never merges, publishes or certifies the change. Approve any pending Actions run and require green CI on the latest head before merging.
 - The metadata job scans open PRs targeting `main` before proposing any changes. If all five pages of 100 PRs are full, it reports an incomplete scan and makes no proposals. Review the grouped update manually rather than interpreting that result as “no update.”
 - `release.yml` runs on pushes to `main`. For an ordinary merge, check the Release Please result rather than waiting for another CI run. Merging a Release Please PR creates `vX.Y.Z` and a GitHub release. It calls the same CI workflow at the **release commit SHA**, checks the tag against the packed version, then publishes that exact tested tarball to GitHub Packages. A GitHub release may exist even if verification or publication fails; check the workflow before announcing package availability.
 - The canonical lane records the SHA-256 of the packed `.tgz` separately from the Actions archive digest. Both host checks and publication require a matching, single tarball after download. If either integrity check fails, investigate the producing run and its artifact rather than bypassing the check or repacking for publication.
 - Before installing the development npm pin, the read-only `minimum-host` job dry-runs publication offline with the npm bundled with Node 26. The publish job selects that exact Node release and checks both versions before exposing the package token. A mismatch stops publication; do not install a replacement package manager in the write-capable job.
 - Under [GitHub's current event rules](https://docs.github.com/en/actions/how-tos/writing-workflows/choosing-when-your-workflow-runs/triggering-a-workflow), `GITHUB_TOKEN`-created or updated PRs generate **approval-required** runs for `opened`, `synchronize`, and `reopened`. A user with write access must select **Approve workflows to run** on the PR before merging. Other bot-triggered PR activity types, including `edited`, do not create runs; bot-created release/tag events also do not trigger a separate publication workflow. Publishing therefore stays in the same workflow. A manual **CI → Run workflow** on the release branch runs verification but **does not run the PR-title job** and is not a substitute for that required PR check. If approval-free automatic PR checks are needed, use an approved GitHub App token as a separately reviewed configuration change; no personal token is required by this setup.
-- On a failed publish, rerun **failed jobs** in that release run while its artifact is available. Do not rerun all jobs after a release has already been created: Release Please will no longer emit `release_created`. Never reuse a published version for different contents; ship a new patch release instead.
+- For a transient workflow failure, rerun **failed jobs** in the original release run. A publish retry requires that run's original verified `npm-package` artifact to still be available. Do not rerun all jobs after a release has already been created: Release Please will no longer emit `release_created`. If the artifact has expired, use the normal release process for a new version; do not substitute a tarball from another run or repack the tagged source for publication.
+- Verification always checks out the fixed release SHA. If its SDK pins become stale or a new stable SDK exposes a compatibility failure, rerunning cannot change that source. Update both SDK pins and the lockfile, migrate any affected code, and land the fix through a reviewed PR with passing CI. Cut a new release from the corrected source. Do not move the existing tag or reuse the version for different contents.
 
 ### Missing grouped SDK update PR
 
@@ -302,16 +211,37 @@ The initial manifest is `1.1.0`, matching the pre-automation source version; the
 
 ### Local packaging smoke
 
-These commands require no credentials and do not publish:
+From the repository root, pack and test the exact tarball for the current manifest version, even if `dist` contains older tarballs. These commands require no credentials and do not publish.
+
+POSIX shell:
 
 ```sh
-mkdir -p dist
-npm pack --ignore-scripts --pack-destination dist
-npm run test:cli -- dist/*.tgz
-npm publish ./dist/*.tgz --dry-run --ignore-scripts
+(
+  set -eu
+  mkdir -p dist
+  filename=$(npm pack --ignore-scripts --pack-destination dist)
+  tarball="./dist/$filename"
+  npm run test:cli -- "$tarball"
+  npm publish "$tarball" --dry-run --offline --ignore-scripts
+)
 ```
 
-Use the filename printed by `npm pack` after a version bump. On PowerShell, create the directory with `New-Item -ItemType Directory -Force dist` and use `npm.cmd`. Keep registry credentials in the user-level npm login/secret store; never commit tokens or copy the gateway `.env` into a package.
+PowerShell on Windows:
+
+```powershell
+& {
+    New-Item -ItemType Directory -Force -Path dist -ErrorAction Stop | Out-Null
+    $filename = npm.cmd pack --ignore-scripts --pack-destination dist
+    if ($LASTEXITCODE -ne 0) { throw 'npm pack failed' }
+    $tarball = Join-Path dist $filename
+    npm.cmd run test:cli -- $tarball
+    if ($LASTEXITCODE -ne 0) { throw 'Packed CLI smoke failed' }
+    npm.cmd publish $tarball --dry-run --offline --ignore-scripts
+    if ($LASTEXITCODE -ne 0) { throw 'Offline publish dry run failed' }
+}
+```
+
+Keep registry credentials in the user-level npm login/secret store; never commit tokens or copy the gateway `.env` into a package.
 
 ## Authorized read-only deployment check
 
