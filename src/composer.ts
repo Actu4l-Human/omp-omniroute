@@ -1,6 +1,7 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import {skipDescriptions,type Catalog} from './catalog.ts';
-import {imageEditDescriptor} from './image-edit.ts';
+import {imageEditModels} from './media-descriptors.ts';
+import {modelArgument} from './model-argument.ts';
 import {acceptsTextModel} from './online-tools.ts';
 import {isPreflightModelId} from './preflight.ts';
 import {displayModelId} from './role-diagnostics.ts';
@@ -25,13 +26,12 @@ export function registerOmniRouteComposer(pi:ExtensionAPI,enabled:boolean):void 
 }
 
 type Item={label:string;value:string;description?:string;state?:string};
-type Candidate=string|Omit<Item,'label'>;
+type Candidate=string|Omit<Item,'label'>&{label?:string};
 type Options={choices:Iterable<Candidate>;prefix?:string;head?:string};
 const handled={
   model:true,'media video':true,'media edit':true,'media voices':true,
   jobs:true,'context local':true,'context count':true,'online moderate':true,
 } as const;
-const imageEditModels=imageEditDescriptor.fields.model.enum??[];
 const voices=['elevenlabs','fishaudio','pick','default','favourite','favourites','defaults','clear','remove'];
 const videoActions=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','--background'];
 const jobActions=['start','agent','reattach','watch','status','cancel','steer','result','recover','recoveries','recovery'];
@@ -46,10 +46,11 @@ function safeModel(id:string,snapshot:ComposerSnapshot):boolean {
 }
 
 const count=new Intl.NumberFormat('en-US');
-function* inspector(snapshot:ComposerSnapshot,prefix:string):Iterable<Candidate> {
+function* inspector(snapshot:ComposerSnapshot,prefix:string,mode:'normal'|'literal'|'health',isReserved?:(first:string)=>boolean):Iterable<Candidate> {
   const {catalog}=snapshot;
   function selector(id:string,speech=false) {
     if(!speech && id.startsWith(prefix))return safeModel(id,snapshot)?id:undefined;
+    if(mode==='literal')return;
     const provider=speech?'omniroute-speech/':'omniroute/';
     if(!provider.startsWith(prefix) && !prefix.startsWith(provider))return;
     const value=provider+id;
@@ -58,8 +59,9 @@ function* inspector(snapshot:ComposerSnapshot,prefix:string):Iterable<Candidate>
   }
   for(const model of catalog.models){
     const speech=model.kind==='tts' && catalog.speechTwins?.has(model.id);
-    const value=selector(model.id,speech);
-    if(!value)continue;
+    const label=selector(model.id,speech);
+    if(!label)continue;
+    const value=mode==='normal' && label===model.id?modelArgument(label,isReserved):label;
     const meta=catalog.metadata.get(model.id),limits=meta?.limits;
     const state=limits && (limits.contextLength || limits.maxInputTokens)?`${model.kind} · ${count.format(limits.contextWindow)} ctx`:model.kind;
     const details=[speech?'Speech companion':model.api];
@@ -67,12 +69,13 @@ function* inspector(snapshot:ComposerSnapshot,prefix:string):Iterable<Candidate>
       if(meta?.structuredOutput)details.push('structured output');
       if(model.reasoning && model.thinking?.efforts.length)details.push(`Reasoning efforts: ${model.thinking.efforts.join(', ')}`);
     }
-    yield {value,state,description:details.join(' · ')};
+    yield {value,label,state,description:details.join(' · ')};
   }
   for(const [id,reasons] of catalog.rejections){
     if(catalog.metadata.has(id))continue;
-    const value=selector(id);
-    if(value)yield {value,state:'Skipped',description:reasons.map(reason=>skipDescriptions[reason]).join('; ')};
+    const label=selector(id);
+    if(label)yield {value:mode==='normal' && label===id?modelArgument(label,isReserved):label,label,state:'Skipped',
+      description:reasons.map(reason=>skipDescriptions[reason]).join('; ')};
   }
 }
 
@@ -162,17 +165,43 @@ function imageEdit(words:string[],partial:string,snapshot?:ComposerSnapshot):Opt
   },{repeated:'--image'});
 }
 
+function completeModel(prefix:string,snapshot?:ComposerSnapshot,isReserved?:(first:string)=>boolean):Item[]{
+  const match=/^( *)(?:(--health +(?:-- +)?|-- +))?([^ ]*)$/.exec(prefix);
+  if(!match)return [];
+  const [,spaces,flags='',partial]=match;
+  const mode=flags.trimEnd().endsWith('--')?'literal':flags?'health':'normal';
+  const head=spaces+flags;
+  const items:Item[]=[];
+  if(mode==='normal'){
+    for(const item of [
+      {label:'-- <literal-id>',value:'-- ',description:'Inspect an exact gateway ID, not an action or OMP selector'},
+      {label:'--health <id>',value:'--health ',description:'Explicit gateway health read · no inference'},
+    ])if(item.value.startsWith(partial))items.push({...item,value:head+item.value});
+  }
+  if(!snapshot)return items;
+  const seen=new Set<string>();
+  for(const candidate of inspector(snapshot,partial,mode,isReserved)){
+    if(typeof candidate==='string' || seen.has(candidate.value))continue;
+    const value=head+candidate.value;
+    if(snapshot.isPrivate(value))continue;
+    items.push({...candidate,label:candidate.label??candidate.value,value});
+    if(items.length===30)break;
+    seen.add(candidate.value);
+  }
+  return items;
+}
+
 /** `null` delegates to an existing command; an empty list suppresses its own unsafe alternatives. */
-export function completeOmniRouteArguments(command:string,prefix:string,snapshot?:ComposerSnapshot):Item[]|null {
+export function completeOmniRouteArguments(command:string,prefix:string,snapshot?:ComposerSnapshot,isReserved?:(first:string)=>boolean):Item[]|null {
   if(!Object.hasOwn(handled,command))return null;
   if(prefix.length>4096 || terminalEscape.test(prefix) || privateVideoText(prefix,[]) || snapshot?.isPrivate(prefix))return [];
+  if(command==='model')return completeModel(prefix,snapshot,isReserved);
   const state=argumentsAtCursor(prefix);
   if(!state)return [];
   const {words,partial,head}=state;
   const catalog=snapshot?.catalog;
   let result:Options;
   switch(command){
-    case 'model':result={choices:!words.length && snapshot?inspector(snapshot,partial):[]};break;
     case 'media video':result=video(words,partial,snapshot);break;
     case 'media edit':result=imageEdit(words,partial,snapshot);break;
     case 'media voices':result={choices:!words.length?voices:

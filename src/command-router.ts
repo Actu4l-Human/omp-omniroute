@@ -1,5 +1,6 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {FeatureOptions} from './catalog.ts';
+import {actionEffect,effectDescription} from './action-effects.ts';
 import {completeOmniRouteArguments,type ComposerSnapshot} from './composer.ts';
 
 const topics={
@@ -51,6 +52,7 @@ const retired:Readonly<Record<string,ActionPath>>={
 };
 const unknown='Unknown or unavailable action. Use /omniroute help for the enabled actions.';
 const rootHelp='Use /omniroute help <topic> for actions. Native OMP: /login omniroute, /model and /usage.';
+const modelHelp='/omniroute model -- <literal-id> · Inspect the exact gateway ID\n/omniroute model --health <id> · Explicit gateway health read · no inference';
 
 /** OMP snapshots command definitions before first login. Keep one stable
  * callback and bind the authenticated actions to this installation only. */
@@ -59,7 +61,7 @@ export function createCommandRouter(pi:ExtensionAPI){
   const available=new Set<string>();
   let open:((ctx:ExtensionContext)=>Promise<void>)|undefined;
   let snapshot:(()=>ComposerSnapshot|undefined)|undefined;
-  let features:FeatureOptions|undefined;
+  let features:(FeatureOptions & {liveQuotaRefresh?:boolean})|undefined;
   let inactive='Connect with /login omniroute.';
   const add:ActionHost['add']=(path,action)=>{
     if(actions.has(path))throw new Error(`Duplicate omniroute action: ${path}`);
@@ -69,9 +71,13 @@ export function createCommandRouter(pi:ExtensionAPI){
   const groups=()=>Object.entries(topics).filter(([name])=>available.has(name));
   function help(ctx:ExtensionContext,topic=''){
     if(topic&&!available.has(topic)){ctx.ui.notify(open?unknown:inactive,'warning');return;}
-    const rows=topic?[...actions].filter(([path])=>split(path)[0]===topic).map(([path,action])=>[path,action.description]):groups();
+    const rows=topic?[...actions].filter(([path])=>split(path)[0]===topic).map(([path,action])=>{
+      const effect=actionEffect(path,!!features?.liveQuotaRefresh);
+      return [path,effect?`${action.description} · ${effectDescription[effect]}`:action.description];
+    }):groups();
     const intro=topic?`/omniroute ${topic}`:open?rootHelp:inactive;
-    ctx.ui.notify([intro,...rows.map(([path,description])=>`/omniroute ${path}  ${description}`)].join('\n'),'info');
+    ctx.ui.notify([intro,...rows.map(([path,description])=>`/omniroute ${path}  ${description}`),
+      ...(topic==='model' && actions.has('model')?[modelHelp]:[])].join('\n'),'info');
   }
   async function invoke(path:string,args:string,ctx:ExtensionContext){
     const action=actions.get(path);
@@ -85,7 +91,11 @@ export function createCommandRouter(pi:ExtensionAPI){
     if(group==='help')return help(ctx,tail?.trim());
     if(tail){
       const [sub,args]=split(tail),path=`${group} ${sub}`;
+      if(group==='model' && (sub==='--' || sub==='--health'))return invoke(group,tail,ctx);
       if(actions.has(path))return invoke(path,args??'',ctx);
+      if(path==='memory check' || group==='memory' && !actions.has('memory search') && sub==='search' && args?.trim()==='local'){
+        ctx.ui.notify('Use native /memory for status and /settings → Memory for configuration.','info');return;
+      }
     }
     return invoke(group,tail??'',ctx);
   }
@@ -109,20 +119,30 @@ export function createCommandRouter(pi:ExtensionAPI){
     }
     if(!available.has(group))return null;
     const [sub,rest]=split(tail),pair=`${group} ${sub}`;
-    const nested=rest!==undefined&&actions.has(pair);
+    const nested=rest!==undefined&&actions.has(pair) && !(group==='model' && (sub==='--' || sub==='--health'));
     const path=nested?pair:group,argument=nested?rest:tail;
     const items:NonNullable<ReturnType<Complete>>=[];
     if(rest===undefined){
       for(const [name,action] of actions){
-        if(name.startsWith(pair))items.push({value:name,label:name.slice(group.length+1),description:action.description});
+        if(name.startsWith(pair)){
+          const effect=actionEffect(name,!!features?.liveQuotaRefresh);
+          items.push({value:name,label:name.slice(group.length+1),description:effect?`${action.description} · ${effectDescription[effect]}`:action.description});
+        }
       }
     }
     const action=actions.get(path);
     if(action){
       const scoped=features?.composer || path==='model' || path==='online moderate';
-      const matches=(scoped?completeOmniRouteArguments(path,argument,snapshot?.()):null)??action.getArgumentCompletions?.(argument);
+      const matches=(scoped?completeOmniRouteArguments(path,argument,snapshot?.(),
+        path==='model'?first=>actions.has(`model ${first}`):undefined):null)??action.getArgumentCompletions?.(argument);
       // OMP replaces the whole argument prefix, including the group and action.
-      if(matches)for(const item of matches)if(enabled(path,item.value.trim()))items.push({...item,value:`${path} ${item.value}`});
+      if(matches)for(const item of matches)if(enabled(path,item.value.trim())){
+        const effect=path==='model'?undefined:actionEffect(path,!!features?.liveQuotaRefresh,item.value.trim());
+        const describe=effect && (effect==='May bill' || effect==='Review' || path==='memory search');
+        items.push({...item,value:`${path} ${item.value}`,...(describe?{
+          description:item.description?`${item.description} · ${effectDescription[effect]}`:effectDescription[effect],
+        }:{})});
+      }
     }
     return items.length?items:null;
   };
@@ -150,9 +170,23 @@ export function createCommandRouter(pi:ExtensionAPI){
     ctx.ui.notify(`That command was retired. Nothing sent. ${hint}See /omniroute help.`,'warning');
     return {handled:true};
   });
-  return {pi,add,invoke,actions:actions as ReadonlyMap<string,MenuAction>,
+  // Scan at most the namespace + two short verbs. Never pass the rest of the
+  // draft to a parser, snapshot, logger, hint, picker, or submit transform.
+  function decorate(text:string){
+    const prefix=/^\/omniroute +([a-z][a-z-]{0,23})(?= |$)(?: +([a-z][a-z-]{0,23})(?= |$))?/.exec(text.slice(0,65));
+    if(!prefix || (prefix[0].length===65 && text.length>65))return [];
+    const [,group,leaf]=prefix,path=`${group} ${leaf}`;
+    const nested=leaf!==undefined && actions.has(path);
+    const liveQuota=group==='usage' && leaf==='live';
+    if(!nested && (!actions.has(group) || leaf!==undefined && group!=='model' && !liveQuota))return [];
+    const effect=actionEffect(nested?path:group,!!features?.liveQuotaRefresh,liveQuota?'live':undefined);
+    const tone=effect==='May bill' || effect==='Review'?'warning':'accent';
+    const end=nested || liveQuota?prefix[0].length:prefix[0].indexOf(group,'/omniroute'.length)+group.length;
+    return [{from:0,to:end,s:`${tone} strong`}];
+  }
+  return {pi,add,invoke,decorate,actions:actions as ReadonlyMap<string,MenuAction>,
     unavailable(message:string){inactive=message;},
-    connect(landing:(ctx:ExtensionContext)=>Promise<void>,options:FeatureOptions,catalog?:()=>ComposerSnapshot|undefined){
+    connect(landing:(ctx:ExtensionContext)=>Promise<void>,options:FeatureOptions & {liveQuotaRefresh?:boolean},catalog?:()=>ComposerSnapshot|undefined){
       open=landing;features=options;snapshot=catalog;
     },
   };

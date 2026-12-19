@@ -1,8 +1,22 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
-import type {Catalog,OmniRouteModel} from '../src/catalog.ts';
+import {mapCatalog,readConfig,type Catalog,type OmniRouteModel} from '../src/catalog.ts';
 import {completeOmniRouteArguments,registerOmniRouteComposer,type ComposerSnapshot} from '../src/composer.ts';
+
+test('reserved and provider-shaped literal suggestions remain distinct from gateway actions',()=>{
+  const data=['query','omniroute/query','cx/query','omniroute-speech/query'].map(id=>({id}));
+  const literal={...snapshot,catalog:mapCatalog({data},readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1'}))};
+  const suggested=(input:string)=>complete('model',input,literal)?.map(item=>item.value);
+  assert.deepEqual(suggested('qu'),['-- query']);
+  assert.deepEqual(suggested('omniroute/q'),['-- omniroute/query']);
+  assert.deepEqual(suggested('-- cx/q'),['-- cx/query']);
+  assert.deepEqual(suggested('-- omniroute-speech/q'),['-- omniroute-speech/query']);
+  assert.deepEqual(suggested('--health cx/q'),['--health cx/query']);
+  assert.deepEqual(suggested('--health -- omniroute/q'),['--health -- omniroute/query']);
+  assert.deepEqual(suggested('--health cx/query private-prefix'),[]);
+  assert.deepEqual(suggested('-- cx/query private-prefix'),[]);
+});
 
 const model=(id:string,kind:OmniRouteModel['kind'],extra:Partial<OmniRouteModel>={}):OmniRouteModel=>(
   {id,kind,api:'openai-completions',input:['text'],reasoning:false,...extra} as OmniRouteModel);

@@ -9,7 +9,8 @@ type UI=ExtensionContext['ui'];
 const label=(item:Parameters<UI['select']>[1][number])=>typeof item==='string'?item:item.label;
 
 async function fixture(settings:Record<string,string>={}){
-  const events=new Map<string,(event:unknown,ctx:ExtensionContext)=>unknown>();
+  type Listener=(event:unknown,ctx:ExtensionContext)=>unknown;
+  const events=new Map<string,Listener[]>();
   const notices:string[]=[];
   let command!:Command,provider!:ProviderConfig,model:Model|undefined;
   let requests=0,refreshes=0,authenticated=true,owns=true,idle=true,session='fixture-session';
@@ -34,14 +35,18 @@ async function fixture(settings:Record<string,string>={}){
         const [row]=await provider.fetchDynamicModels!('test-key');
         model={...row,provider:'omniroute'} as typeof model;
       }},setInterval:()=>0,clearTimer:()=>{}};
-  const pi={on:(name:string,handler:(event:unknown,ctx:ExtensionContext)=>unknown)=>events.set(name,handler),
+  const pi={on:(name:string,handler:Listener)=>{
+    const list=events.get(name);
+    if(list)list.push(handler);else events.set(name,[handler]);
+  },
     registerCommand:(name:string,def:Command)=>{if(name==='omniroute')command=def;},
     registerProvider:(_name:string,def:ProviderConfig)=>{provider=def;},setModel:async()=>true};
   const context=ctx as unknown as Parameters<Command['handler']>[1];
   await installOmniRoute(pi as unknown as ExtensionAPI,{
     OMNIROUTE_BASE_URL:'https://fixture.invalid/v1',OMNIROUTE_API_KEY:'test-key',OMNIROUTE_INSPECT_REQUESTS:'false',...settings,
   },async()=>{requests++;await beforeFetch?.();return Response.json({data:[{id:'fixture-model'}]});},()=>{throw new Error('unexpected stream');});
-  await events.get('session_start')!({},context);
+  async function emit(name:string){for(const handler of events.get(name)??[])await handler({},context);}
+  await emit('session_start');
   notices.length=0;
   const run=(args='')=>command.handler('setup controls '+args,context);
   return {ctx,ui,notices,run,complete:(prefix:string)=>command.getArgumentCompletions?.('setup controls '+prefix),
@@ -55,7 +60,8 @@ async function fixture(settings:Record<string,string>={}){
       if(kind==='busy')idle=false;
       if(kind==='unauthenticated')authenticated=false;
     },
-    navigate:()=>events.get('session_tree')!({},context),
+    navigate:()=>emit('session_tree'),
+    shutdown:()=>emit('session_shutdown'),
     interceptFetch(hook:()=>Promise<void>){beforeFetch=hook;},
   };
 }
@@ -138,6 +144,36 @@ for(const kind of ['session','branch','credentials','source','busy','unauthentic
     assert.deepEqual(h.notices,[]);
     assert.equal((await h.report()).noLog,false);
   });
+
+for(const authority of ['replaced source','foreign registry','detached','unconfirmed credential','unavailable credential API'])
+  test(`typed controls refuse when authority is ${authority} without resolving credentials`,async()=>{
+    const h=await fixture({OMNIROUTE_NO_LOG:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true'});
+    if(authority==='replaced source')h.stale('source');
+    if(authority==='unconfirmed credential')h.stale('unauthenticated');
+    if(authority==='detached')await h.shutdown();
+    if(authority==='unavailable credential API')Reflect.deleteProperty(h.ctx.modelRegistry,'hasConcreteAuth');
+    if(authority==='foreign registry')h.ctx.modelRegistry={...h.ctx.modelRegistry,getProviderWebSearch:()=>async()=>undefined};
+    const before=h.snapshot();
+    for(const change of ['private off','inspect on','alerts off','compression safe']){
+      await h.run(change);
+      assert.match(h.notices.at(-1)!,/live authenticated OmniRoute provider/);
+    }
+    assert.equal((await h.report()).private,true);
+    assert.equal((await h.report()).interceptionReady,false);
+    assert.deepEqual(h.snapshot(),before);
+  });
+
+test('typed private off clears the three requested flags in the live RPC registry only',async()=>{
+  const settings={OMNIROUTE_NO_LOG:'true',OMNIROUTE_BYPASS_CACHE:'true',OMNIROUTE_BYPASS_MEMORY:'true'};
+  const h=await fixture(settings),independent=await fixture(settings);
+  h.ctx.mode='rpc';
+  await h.run('private off');
+  const current=await h.report();
+  assert.deepEqual([current.private,current.noLog,current.bypassCache,current.bypassMemory],[false,false,false,false]);
+  assert.equal((await independent.report()).private,true);
+  assert.match(current.scope,/\/reload and \/refresh do not restore launch defaults/);
+  assert.match(current.scope,/\/omniroute setup controls json/);
+});
 
 test('a pending native selection is aborted by session tree navigation',async()=>{
   const h=await fixture(),before=h.snapshot(),{promise,resolve}=Promise.withResolvers<AbortSignal>();
@@ -311,6 +347,18 @@ test('a registry-wide approval cannot report into a different branch after refre
   assert.deepEqual(h.notices,[]);
   // The approved change happened before navigation and belongs to the registry, not the retired branch.
   assert.equal((await h.report()).noLog,true);
+});
+
+test('a typed control never reports a finished refresh under a changed credential generation',async()=>{
+  const h=await fixture(),entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  h.interceptFetch(()=>{entered.resolve();return release.promise;});
+  const applying=h.run('inspect on');
+  assert.equal(await Promise.race([entered.promise.then(()=>true),applying.then(()=>false)]),true);
+  h.stale('credentials');
+  release.resolve();
+  await applying;
+  assert.deepEqual(h.notices,[]);
+  assert.equal((await h.report()).inspectRequests,true); // already applied before the credential changed
 });
 
 test('enabling Private never hides individual Off choices or turns off inspection',async()=>{
