@@ -5,12 +5,13 @@ import type {Catalog} from './catalog.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import {recoveryCompletions,runQuotaRecovery} from './quota-recovery.ts';
 import {stripTerminalText} from './redaction.ts';
 import type {ResultCardDetails} from './result-cards.ts';
 
 const actions=['start','agent','reattach','watch','status','cancel','steer','result','recover'] as const;
 type LifecycleAction=Exclude<typeof actions[number],'start'|'agent'|'reattach'>;
-const usage='/omniroute jobs [start [provider/model] | agent [provider/model] [--share] [--follow-up] | reattach <id> [--share] [--follow-up] | watch <id> | status <id> | cancel <id> | steer <id> | result <id> [file.txt] | recover <id>]';
+const usage='/omniroute jobs [start [provider/model] | agent [provider/model] [--share] [--follow-up] | reattach <id> [--share] [--follow-up] | watch <id> | status <id> | cancel <id> | steer <id> | result <id> [file.txt] | recover <id> | recoveries | recovery [start <model> | status <id> | watch <id> | result <id> | cancel <id>]]';
 const receiptNotes=[usage,'Listed receipts show last known status. Use the original response ID for lifecycle commands.'];
 const states=['queued','in_progress','completed','incomplete','failed','cancelled'] as const;
 type Status=typeof states[number];
@@ -727,6 +728,7 @@ async function runJob(op:Operation,args:string){
     return;
   }
   const [verb,id,file,extra]=input.split(/\s+/,4);
+  if(verb==='recovery' || verb==='recoveries'){await runQuotaRecovery(op,input);return;}
   const action=actions.find(candidate=>candidate===verb);
   if(action==='start' && !file){await start(op,id);return;}
   if(action==='agent' || action==='reattach'){
@@ -748,6 +750,6 @@ async function runJob(op:Operation,args:string){
 }
 
 export const jobCommands:OperationCommand[]=[{
-  name:'jobs',description:'Start, inspect, reattach, or recover a Persistent Responses job',run:runJob,
-  complete:prefix=>actions.filter(action=>action.startsWith(prefix)),
+  name:'jobs',description:'Manage Persistent Responses jobs and standalone quota recoveries',run:runJob,
+  complete:prefix=>[...actions.filter(action=>action.startsWith(prefix)),...recoveryCompletions(prefix)],
 }];

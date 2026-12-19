@@ -297,6 +297,13 @@ test('Agent Hub steering rejects broadcasts and peers and checks the same live C
   h.stop();await assert.rejects(result,/local|cancel/i);
 });
 
+test('quota recovery completion stays separate from Persistent job recovery and never completes a ticket',()=>{
+  const {complete}=jobCommands[0];
+  assert.deepEqual(complete?.('rec'),['recover','recoveries','recovery']);
+  assert.deepEqual(complete?.('recovery st'),['recovery start','recovery status']);
+  assert.deepEqual(complete?.('recovery cancel '),[]);
+});
+
 test('jobs submit confirmed Responses payloads with only the requested input and route-specific persistent fields',async()=>{
   const publicJob=fixture();
   await publicJob.run(`start ${publicModel}`);
