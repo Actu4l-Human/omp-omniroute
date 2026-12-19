@@ -11,7 +11,8 @@ import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
-import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {createAgentSession,type ExtensionAPI,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type {SessionHeader} from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
@@ -207,9 +208,9 @@ for(const promptCacheKey of [ownerId,'shared-prompt-cache']){
   },5000);
 }
 
-type Bind=(discover:typeof fetch,adapter?:ProviderConfig['streamSimple'])=>Promise<Registration>;
+type Bind=(discover:typeof fetch,adapter?:ProviderConfig['streamSimple'],environment?:typeof env)=>Promise<Registration>;
 type RegisterProvider=(name:string,provider:ProviderConfig)=>void;
-async function withRegistry(run:(registry:ModelRegistry,bind:Bind,registerProvider:RegisterProvider)=>Promise<void>){
+async function withRegistry(run:(registry:ModelRegistry,bind:Bind,registerProvider:RegisterProvider,root:string)=>Promise<void>){
   const root=await mkdtemp(join(tmpdir(),'omp-request-boundaries-'));
   const restoreDirs=__saveDirsForTests();
   const sourceId=join(root,'index.ts');
@@ -227,12 +228,12 @@ async function withRegistry(run:(registry:ModelRegistry,bind:Bind,registerProvid
     },sourceId)};
     let registration:Registration|undefined;
     const clear=()=>{registration?.detach();registry.clearSourceRegistrations(sourceId);};
-    const bind:Bind=async(discover,adapter)=>{
+    const bind:Bind=async(discover,adapter,environment=env)=>{
       clear();
-      registration=await registerOmniRouteProvider(pi as unknown as ExtensionAPI,readConfig(env),discover,env,adapter);
+      registration=await registerOmniRouteProvider(pi as unknown as ExtensionAPI,readConfig(environment),discover,environment,adapter);
       return registration;
     };
-    try {await run(registry,bind,pi.registerProvider);}
+    try {await run(registry,bind,pi.registerProvider,root);}
     finally {clear();}
   } finally {
     try {auth?.close();}
@@ -587,6 +588,121 @@ for(const [name,promptCacheKey,expected] of [
     });
   },10000);
 }
+
+if(compareVersions(VERSION,'19.8.3')>=0)test('a real fork retains inherited cache affinity through staged model and thinking reversals, until a change is sent',async()=>{
+  await withRegistry(async(registry,bind,_registerProvider,root)=>{
+    const a={id:'openai/gpt-5.5',owned_by:'openai',api_format:'responses',pricing:priced.pricing,
+      capabilities:{reasoning:true,effort_tiers:['low','medium','high']}};
+    const b={...a,id:'codex/gpt-6.1-sol',owned_by:'codex'};
+    const discovery=async()=>Response.json({data:[a,b]});
+    const origin=SessionManager.create(root,root);
+    origin.appendModelChange(`omniroute/${a.id}`);
+    origin.appendThinkingLevelChange('low');
+    origin.appendMessage({role:'user',content:'This information belongs in the shared prefix.',timestamp:1});
+    const inherited=origin.getSessionId();
+    const originFile=origin.getSessionFile()!;
+    await origin.ensureOnDisk();
+    await origin.close();
+    const forked=await SessionManager.forkFrom(originFile,root,root);
+    const calls:{path:string;model:unknown;effort:unknown;cacheKey:unknown;tag:string|null;wire:string}[]=[];
+    const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+      const path=new URL(request.url).pathname;
+      if(request.method==='GET')return discovery();
+      const body=await request.json() as {model:string;reasoning?:{effort?:string};reasoning_effort?:string;prompt_cache_key?:string};
+      calls.push({path,model:body.model,effort:body.reasoning?.effort??body.reasoning_effort,cacheKey:body.prompt_cache_key,
+        tag:request.headers.get('x-omniroute-session-id'),wire:JSON.stringify({body,headers:[...request.headers]})});
+      if(path==='/v1/responses')return responsesReply(body.model);
+      if(path==='/v1/chat/completions')return chatReply('fixture-real-fork','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10},body.model);
+      return new Response(null,{status:404});
+    }});
+    try{
+      const baseUrl=`http://127.0.0.1:${server.port}/v1`;
+      const environment={...env,OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_STICKY_SESSIONS:'true'};
+      await bind(discovery,undefined,environment);
+      await registry.refreshRuntimeProviders('online');
+      registry.clearSourceRegistrations(join(root,'index.ts'));
+      const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,'providers.cacheRetention':'short',
+        'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off','retry.enabled':false});
+      const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:root,agentDir:root,modelRegistry:registry,
+        settings,sessionManager:forked,bindProcessState:false,hasUI:true,enableMCP:false,enableLsp:false,enableIrc:false,
+        skipPythonPreflight:true,skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,
+        extensions:[pi=>installOmniRoute(pi,environment,fetch)],deadline:Date.now()+3500,
+        assertDispatchModel(model){expect(model.baseUrl).toBe(baseUrl);}});
+      try{
+        // This SDK entry point is only needed on hosts with staged request shapes.
+        const {initializeExtensions}=await import('@oh-my-pi/pi-coding-agent/modes/runtime-init');
+        await initializeExtensions(session,{reportSendError:(_,error)=>{throw error;},reportRuntimeError:error=>{throw new Error(error.error);}});
+        await startBackgroundModelDiscovery?.();
+        const find=(id:string)=>registry.find('omniroute',id)!;
+        const ask=async(prompt:string)=>{
+          await session.prompt(prompt);
+          await session.waitForIdle();
+          expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
+        };
+        expect(session.model?.id).toBe(a.id);
+        await ask('Read the shared prefix.');
+        const stateMap=session.agent.providerSessionState!;
+        const stateKey='openai-responses:omniroute';
+        const originalState=stateMap.get(stateKey) as {closeCount:number}|undefined;
+        expect(originalState?.closeCount).toBe(0);
+        await session.setModel(find(b.id));
+        session.setThinkingLevel('high');
+        expect(stateMap.has(stateKey)).toBe(false);
+        await session.setModel(find(a.id));
+        session.setThinkingLevel('low');
+        expect(calls).toHaveLength(1);
+        await ask('Continue with the same model and effort.');
+        expect(stateMap.get(stateKey)).toBe(originalState);
+        // Use the catalog mapper's fresh projections with the same registered credentials.
+        const repriced={...a,pricing:{input:4,output:6}};
+        const refreshed=mapCatalog({data:[repriced]},readConfig(environment),{},true).models[0]!;
+        const priceRefresh={...find(a.id),cost:refreshed.cost};
+        await session.setModel(priceRefresh);
+        await ask('Continue after a pricing-only refresh.');
+        expect(session.getLastAssistantMessage()?.usage.cost.total).toBeCloseTo(.000044,12);
+        expect(stateMap.get(stateKey)).toBe(originalState);
+        expect(originalState?.closeCount).toBe(0);
+
+        // Same ID but a different wire route. The host parks the old state immediately
+        // and retires it only once the new route sends. This is separate from inherited affinity.
+        const chatRoute=mapCatalog({data:[{...repriced,api_format:'chat'}]},readConfig(environment),{},true).models[0]!;
+        await session.setModel(buildModel({...chatRoute,api:'openai-completions',provider:'omniroute',baseUrl}));
+        expect(stateMap.has(stateKey)).toBe(false);
+        expect(originalState?.closeCount).toBe(0);
+        await ask('Use the refreshed Chat route for the same model ID.');
+        expect(originalState?.closeCount).toBe(1);
+        await session.setModel(priceRefresh);
+        await ask('Return to Responses after it was retired.');
+        const refreshedState=stateMap.get(stateKey) as {closeCount:number}|undefined;
+        expect(refreshedState?.closeCount).toBe(0);
+        expect(refreshedState).not.toBe(originalState);
+
+        await session.setModel(find(b.id));
+        session.setThinkingLevel('high');
+        await ask('Commit the new model and effort.');
+        expect(refreshedState?.closeCount).toBe(1);
+        await session.setModel(find(a.id));
+        session.setThinkingLevel('low');
+        await ask('Return after the committed divergence.');
+        const tag=expectedTag(session.sessionId),inheritedTag=expectedTag(inherited);
+        expect(calls.map(({path,model,tag})=>({path,model,tag}))).toEqual([
+          {path:'/v1/responses',model:a.id,tag},
+          {path:'/v1/responses',model:a.id,tag},
+          {path:'/v1/responses',model:a.id,tag},
+          {path:'/v1/chat/completions',model:a.id,tag},
+          {path:'/v1/responses',model:a.id,tag},
+          {path:'/v1/responses',model:b.id,tag},
+          {path:'/v1/responses',model:a.id,tag},
+        ]);
+        const responseCalls=calls.filter(call=>call.path==='/v1/responses');
+        expect(responseCalls.map(row=>row.effort)).toEqual(['low','low','low','low','high','low']);
+        expect(responseCalls.map(row=>row.cacheKey)).toEqual([inheritedTag,inheritedTag,inheritedTag,inheritedTag,tag,tag]);
+        for(const {wire} of calls){expect(wire).not.toContain(inherited);expect(wire).not.toContain(session.sessionId);}
+        expect(forked.getHeader()?.providerPromptCacheKey).toBeUndefined();
+      } finally {await session.dispose();}
+    } finally {server.stop(true);await forked.close();}
+  });
+},10000);
 
 async function checkFoldedClaude(id:string,root:string,owned_by:string,effort_tiers:string[]){
   await withRegistry(async(registry,bind)=>{
