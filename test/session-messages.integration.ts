@@ -78,6 +78,7 @@ async function runViewer(options:{
   await commands.get('omniroute')!('usage sessions messages as_abc --limit 2 --order desc',ctx);
   if(exerciseError)throw exerciseError;
   expect(forbidden).toEqual([]);
+  expect(inspection.select('current')).toEqual([]);
   const outsideViewer=JSON.stringify({confirmations,notices,forbidden});
   for(const text of privateText)expect(outsideViewer).not.toContain(text);
   return {requests,notices,confirmations,customCalls};
@@ -103,6 +104,26 @@ test('session transcripts require one confirmation and page privately, with cach
   expect(confirmations[0].message).toMatch(/prompt and reply text/);
   expect(confirmations[0].message).toMatch(/not saved/);
   expect(requests).toEqual(expectedRequests);expect(notices).toEqual([]);
+});
+
+test('the private viewer renders bounded tool labels without exposing or replaying stored tool calls',async()=>{
+  const storedArgument='nested private tool instruction';
+  const storedCall={id:'call_private',type:'function',function:{name:'private_function_name',
+    arguments:JSON.stringify({request:{content:storedArgument}})}};
+  const {requests,notices,confirmations}=await runViewer({
+    respond:()=>Response.json({sessionId:'as_abc',capturing:true,nextCursor:null,
+      messages:[{...turn(5,privateText[0],privateText[1]),tools:['read',storedCall]}]}),
+    exercise:async({term,screen})=>{
+      const text=screen();
+      expect(text).toContain(privateText[1]);
+      expect(text).toContain('Tools: read');
+      expect(text).not.toMatch(/call_private|private_function_name|nested private tool instruction/);
+      term.press('escape');
+    },
+  });
+  expect(requests).toEqual(expectedRequests.slice(0,1));
+  expect(notices).toEqual([]);
+  expect(JSON.stringify(confirmations)).not.toMatch(/call_private|private_function_name|nested private tool instruction/);
 });
 
 test('transcripts scroll long turns and stop paging at ten cached pages',async()=>{

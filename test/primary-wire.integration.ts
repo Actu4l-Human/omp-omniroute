@@ -9,15 +9,13 @@ import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {RequestTrace} from '@oh-my-pi/pi-coding-agent/session/request-trace';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
+import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {installOmniRoute} from '../src/extension.ts';
 
 const primary='01965a7d-0800-7000-8000-000000000001';
 const fresh='01965a7d-0800-7000-8000-000000000002';
 const child='01965a7d-0800-7000-8000-000000000005';
 const capture='01965a7d-0800-7000-8000-000000000006';
-const forwardsParentMap=compareVersions(VERSION,'19.6.1')>=0;
 const lineage='lineage';
 const keyFor=(id?:string)=>id===primary?'fixture-primary':id===fresh?'fixture-fresh':id===child?'fixture-child':
   id===lineage?'fixture-lineage':'fixture-auxiliary';
@@ -124,14 +122,15 @@ async function withTranscript(run:Scenario,noLog=false,sticky=false){
         await startAgent();
       };
       const exchange=(sessionId:string,options:DispatchOptions,credentialId:string)=>{
-        const calls:{path:string;tag:string|null;authorization:string|null;noLog:string|null;nativeTag?:string|null;cacheKey?:string}[]=[];
+        const calls:{path:string;tag:string|null;authorization:string|null;noLog:string|null;nativeTag:string|null;cacheKey?:string}[]=[];
         const response=completeSimple(selected!,{messages:[{role:'user',content:'Hello',timestamp:1}]},{
           ...options,sessionId,apiKey:registry.resolver(selected!,credentialId),signal:AbortSignal.timeout(2500),cacheRetention:'short',
           fetch:async(input,init)=>{
             const request=new Request(input,init);
+            expect(request.headers.get('commandcode-session-id')).toBeNull();
             calls.push({path:new URL(request.url).pathname,tag:request.headers.get('x-omniroute-session-id'),
               authorization:request.headers.get('authorization'),noLog:request.headers.get('x-omniroute-no-log'),
-              ...(sticky?{nativeTag:request.headers.get('x-session-id'),cacheKey:(await request.json()).prompt_cache_key}:{})});
+              nativeTag:request.headers.get('x-session-id'),cacheKey:(await request.json()).prompt_cache_key});
             const chunk={id:'r',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],
               usage:{prompt_tokens:8,completion_tokens:2,total_tokens:10}};
             return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,{headers:{'content-type':'text/event-stream'}});
@@ -143,7 +142,8 @@ async function withTranscript(run:Scenario,noLog=false,sticky=false){
         const {calls,response}=exchange(sessionId,options,credentialId);
         expect((await response).stopReason).toBe('stop');
         expect(calls).toEqual([{path:'/v1/chat/completions',tag:tagFor(sessionId),authorization:`Bearer ${keyFor(credentialId)}`,
-          noLog:noLog?'true':null,...(sticky?{nativeTag:tagFor(sessionId),cacheKey:tagFor(options.promptCacheKey??sessionId)}:{})}]);
+          noLog:noLog?'true':null,nativeTag:sticky?tagFor(sessionId):options.parentSessionId??sessionId,
+          cacheKey:sticky?tagFor(options.promptCacheKey??sessionId):undefined}]);
         credentialIds.length=0;
       };
       const refuse=async(id:string,options:DispatchOptions,credentialId=id)=>{
@@ -222,12 +222,12 @@ async function withTranscript(run:Scenario,noLog=false,sticky=false){
   }
 }
 
-async function withPrimary(run:Scenario){
+async function withPrimary(run:Scenario,sticky=false){
   await withTranscript(async(session,retainChild)=>{
     await session.beginTurn();
     await session.dispatchPrimary(primary);
     await run(session,retainChild);
-  });
+  },false,sticky);
 }
 
 test('a resumed transcript alone cannot authorize current diagnostics before primary dispatch',async()=>{
@@ -313,27 +313,33 @@ for(const side of ['handoff','btw'] as const){
   },10000);
 }
 
-test('/btw after /fresh belongs to the parent state map even with a retained task child in the registry',async()=>{
+for(const sticky of [false,true])test(`/btw reuses its named topic but not its pre-/fresh identity (sticky ${sticky?'on':'off'})`,async()=>{
   await withPrimary(async(parent,retainChild)=>{
     const task=await retainChild();
     await task.beginTurn();
     await task.dispatchPrimary(child);
+    const ask=(owner:string)=>parent.dispatch(`${owner}:side:conversation:topic`,{
+      promptCacheKey:owner,parentSessionId:owner,providerSessionState:parent.state,
+    },owner);
+    await ask(primary);
     await parent.checkCurrent(primary);
     parent.freshSession();
     await parent.checkCurrent();
-    const side=`${fresh}:side:conversation:topic`;
-    await parent.dispatch(side,{promptCacheKey:fresh,parentSessionId:fresh,providerSessionState:parent.state},fresh);
+    await ask(fresh);
+    await ask(fresh);
     await parent.checkCurrent();
     await task.checkCurrent(child);
     expect(await parent.history()).toMatchObject([
-      {agent:'main',sessionTag:tagFor(side)},
+      {agent:'main',sessionTag:tagFor(`${fresh}:side:conversation:topic`)},
+      {agent:'main',sessionTag:tagFor(`${fresh}:side:conversation:topic`)},
+      {agent:'main',sessionTag:tagFor(`${primary}:side:conversation:topic`)},
       {agent:'main',sessionTag:tagFor(primary)},
     ]);
     expect(await task.history()).toMatchObject([{agent:'sub',sessionTag:tagFor(child)}]);
     await parent.beginTurn();
     await parent.dispatchPrimary(fresh);
     await task.checkCurrent(child);
-  });
+  },sticky);
 },10000);
 
 test('[R8] /tan can be the first request on resume without claiming the parent wire or provider map',async()=>{
@@ -505,7 +511,7 @@ for(const current of [true,false]){
   },10000);
 }
 
-test(`detached auto-learn ${forwardsParentMap?'uses child history and sticky affinity':'fails closed when the SDK cannot forward ownership'}`,async()=>{
+test('detached auto-learn uses child history and sticky affinity',async()=>{
   await withTranscript(async parent=>{
     await parent.beginTurn();
     await parent.dispatchPrimary(lineage);
@@ -514,15 +520,13 @@ test(`detached auto-learn ${forwardsParentMap?'uses child history and sticky aff
     try {
       await withTranscript(async neighbor=>{
         const options={providerSessionState:state,parentProviderSessionState:parent.state,parentSessionId:lineage,promptCacheKey:lineage};
-        // 19.5.1 drops parentProviderSessionState in mapOptionsForApi.
-        if(forwardsParentMap)await parent.dispatch(capture,options,lineage);
-        else await parent.refuse(capture,options,lineage);
+        await parent.dispatch(capture,options,lineage);
         await parent.checkCurrent(lineage);
         await parent.checkSpend(lineage);
         expect(await neighbor.history('')).toEqual([]);
         expect(await parent.history()).toMatchObject([{agent:'main',sessionTag:tagFor(lineage)}]);
         expect(await parent.history('')).toMatchObject([
-          ...(forwardsParentMap?[{agent:'sub',sessionTag:tagFor(capture)}]:[]),
+          {agent:'sub',sessionTag:tagFor(capture)},
           {agent:'main',sessionTag:tagFor(lineage)},
         ]);
       });
@@ -534,7 +538,7 @@ test(`detached auto-learn ${forwardsParentMap?'uses child history and sticky aff
   },true,true);
 },10000);
 
-test('capture cannot run before a primary wire binding, with or without the newer parent fields',async()=>{
+test('capture cannot run before a primary wire binding, even with parent identity and state',async()=>{
   await withTranscript(async parent=>{
     const options={providerSessionState:new Map(),promptCacheKey:primary};
     await parent.refuse(capture,options,primary);
@@ -555,13 +559,14 @@ test('detached capture refuses unproven ownership without changing either foregr
     const state:ProviderState=new Map();
     const match={providerSessionState:state,parentProviderSessionState:parent.state,parentSessionId:primary,promptCacheKey:primary};
     for(const options of [
-      {providerSessionState:state,promptCacheKey:primary}, // Old hosts supply no parent evidence.
+      {providerSessionState:state,promptCacheKey:primary},
       {...match,parentProviderSessionState:undefined},
       {...match,parentProviderSessionState:new Map()},
       {...match,parentProviderSessionState:task.state},
       // Without the separate parent map these are legitimate mapless or
       // same-map side calls, not a malformed detached capture.
-      ...(forwardsParentMap?[{...match,providerSessionState:undefined},{...match,providerSessionState:parent.state}]:[]),
+      {...match,providerSessionState:undefined},
+      {...match,providerSessionState:parent.state},
       {...match,providerSessionState:task.state},
       {...match,parentSessionId:fresh},
     ]) await parent.refuse(capture,options,primary);

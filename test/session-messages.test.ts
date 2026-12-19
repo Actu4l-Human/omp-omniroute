@@ -6,6 +6,7 @@ import {createCommandRouter} from '../src/command-router.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
 import type {Registration} from '../src/registration.ts';
 import {parseMessageArgs} from '../src/session-query.ts';
+import {mapTranscript} from '../src/sessions.ts';
 import {sessionTag} from '../src/telemetry.ts';
 
 const usage='Usage: /omniroute usage sessions messages <session-id|current> [--limit 1-100] [--cursor n] [--order asc|desc]';
@@ -48,6 +49,18 @@ function fixture(serve:(url:URL)=>Response|Promise<Response>=()=>assert.fail('Un
   const complete=(prefix:string)=>command.getArgumentCompletions?.(prefix)?.map(item=>item.value);
   return {ctx,state,run,complete,notices,requests,confirmations,lookups};
 }
+
+test('stored tool details cannot turn into transcript labels',()=>{
+  const payload={sessionId:'as_abc',capturing:true,nextCursor:null,messages:[{
+    id:1,sessionId:'as_abc',user:'Question',assistant:'Reply',success:true,truncated:false,
+    tools:['read',{id:'call_private',type:'function',function:{name:'private-param-tool',
+      arguments:JSON.stringify({nested:{text:'private argument'}})}},
+    `/tmp/private-file`, 'x'.repeat(80),...Array.from({length:16},(_,i)=>`tool_${i}`),'past-limit'],
+  }]};
+  const page=mapTranscript(payload,'as_abc',{},[key,envKey]);
+  assert.deepEqual(page.turns.map(turn=>turn.tools),[['read','x'.repeat(60),...Array.from({length:16},(_,i)=>`tool_${i}`)]]);
+  assert.doesNotMatch(JSON.stringify(page),/call_private|private-param-tool|private argument|private-file|past-limit/);
+});
 
 test('transcript arguments accept bounded limits, safe cursors and both option separators',()=>{
   assert.deepEqual(parseMessageArgs('current'),{target:'current',query:{}});
