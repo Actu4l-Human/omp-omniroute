@@ -29,7 +29,7 @@ type Leaf={type:string;id:string;parentId:string|null;model?:string;thinkingLeve
 interface Harness {
   term:TestTerminal; screen:()=>string; resize:(columns:number,rows:number)=>void; root:UiNode;
   state:{live:boolean;credential:boolean;idle:boolean;session:string;models:Model[];accept:boolean;selected:Model|undefined;
-    effort:Thinking;openai:ServiceTier|undefined;rejectEffort:boolean;leaf:Leaf;beforeSelect?:()=>Promise<void>;
+    effort:Thinking;openai:ServiceTier|undefined;anthropic?:ServiceTier;rejectEffort:boolean;leaf:Leaf;beforeSelect?:()=>Promise<void>;
     afterSelect?:()=>void;afterEffort?:()=>void};
   switched:Model[]; healthIds:string[]; changes:string[];
 }
@@ -55,7 +55,7 @@ async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],healt
     state.selected=model;advance('model_change',{model:`omniroute/${model.id}`});state.afterSelect?.();return true;
   },getThinkingLevel:()=>state.effort,setThinkingLevel:(value:Thinking)=>{
     changes.push(`effort:${value}`);if(!state.rejectEffort){state.effort=value;advance('thinking_level_change',{thinkingLevel:value});state.afterEffort?.();}
-  },getServiceTiers:()=>({openai:state.openai}),setServiceTier:(family:string,value:ServiceTier|undefined)=>{
+  },getServiceTiers:()=>({openai:state.openai,...(state.anthropic?{anthropic:state.anthropic}:{})}),setServiceTier:(family:string,value:ServiceTier|undefined)=>{
     changes.push(`${family}:${value}`);state.openai=value;advance('service_tier_change');
   }} as ExtensionAPI;
   const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>state.session,getLeafId:()=>state.leaf.id,getEntry:(id:string)=>entries.get(id)},modelRegistry:{},
@@ -86,6 +86,20 @@ async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],healt
 
 function query(term:TestTerminal,value:string) {
   term.press('/');term.press('ctrl+u');term.paste(value);term.press('escape');
+}
+
+/** Collect every fact page of the open detail or comparison, proving each page advance. */
+function allFacts(term:TestTerminal,screen:()=>string):string {
+  let page=screen(),all=page;
+  let position=page.match(/Facts (\d+)\/(\d+)/);
+  while(position && Number(position[1])<Number(position[2])){
+    term.press('pageDown');
+    page=screen();all+='\n'+page;
+    const next=page.match(/Facts (\d+)\/(\d+)/);
+    expect(next?.[1]).not.toBe(position[1]);
+    position=next;
+  }
+  return all;
 }
 
 test('live search combines mapped capability, context and pricing filters without leaking metadata',async()=>{
@@ -153,7 +167,7 @@ test('keyboard filters and details distinguish structured output declarations fr
     focusStructured();term.press('right');term.press('enter');
     expect(screen()).toContain('Relay');
     expect(screen()).not.toMatch(/Atlas|Luna|Embedding/);
-    term.press('enter');expect(screen()).toMatch(/Structured.*unknown/i);
+    term.press('enter');expect(screen()).toContain('Structured output: Not reported');
     expect(switched).toEqual([]);expect(healthIds).toEqual([]);
   });
 });
@@ -165,10 +179,10 @@ test('Gemini details add a conditional schema caution without changing the struc
     query(term,id);term.press('enter');
     const details=screen();
     expect(details).toContain(`omniroute/${id}`);
-    expect(details).toContain('Structured output: Reported yes · route unverified');
+    expect(details).toContain('Structured output: Gateway advertised only · reported yes · route unverified');
     expect(details).toContain('Structured output caution: structured output may be omitted when tools are present');
     term.press('escape');query(term,atlas);term.press('enter');
-    expect(screen()).toContain('Structured output: Reported yes · route unverified');
+    expect(screen()).toContain('Structured output: Gateway advertised only · reported yes · route unverified');
     expect(screen()).not.toContain('Structured output caution');
     expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
   },{extra:[{id,owned_by:'gemini',root:'gemini-2.5-flash',parent:null,api_format:'chat',supported_endpoints:['chat'],
@@ -181,36 +195,124 @@ test('advertised Chat video input is a read-only fact in details and comparison'
   const common={name:'Example chat',api_format:'chat',input_modalities:['text','image']};
   await display(async({term,screen,resize,switched,healthIds,changes})=>{
     resize(180,32);
-    const facts=()=>{
-      let page=screen(),all=page;
-      let position=page.match(/Facts (\d+)\/(\d+)/);
-      while(position && Number(position[1])<Number(position[2])){
-        term.press('pageDown');
-        page=screen();all+='\n'+page;
-        const next=page.match(/Facts (\d+)\/(\d+)/);
-        expect(next?.[1]).not.toBe(position[1]);
-        position=next;
-      }
-      return all;
-    };
     query(term,advertised);term.press('enter');
-    const advertisedDetails=facts();
+    const advertisedDetails=allFacts(term,screen);
     expect(advertisedDetails).toContain(`omniroute/${advertised}`);
     expect(advertisedDetails).toContain(`Video input evidence: ${label}`);
     expect(advertisedDetails).not.toContain('Native video_read');
     term.press('escape');term.press('c');
     query(term,plain);term.press('enter');
-    const plainDetails=facts();
+    const plainDetails=allFacts(term,screen);
     expect(plainDetails).toContain(`omniroute/${plain}`);
     expect(plainDetails).not.toContain('Video input evidence');
     term.press('escape');term.press('c');term.press('v');
-    const comparison=facts();
+    const comparison=allFacts(term,screen);
     expect(comparison).toContain('Comparison · pinned models');
     expect(comparison).toContain(`omniroute/${advertised}`);
     expect(comparison).toContain(`omniroute/${plain}`);
     expect(comparison.split(label)).toHaveLength(2);
     expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
   },{extra:[{...common,id:advertised,input_modalities:['text','image','video']},{...common,id:plain}]});
+});
+
+test('details classify capability support without implying unverified availability',async()=>{
+  const relay='lab/media-relay',chat='lab/chat-audio';
+  await display(async({term,screen,resize,switched,healthIds,changes})=>{
+    resize(180,40);
+    query(term,'lab/');
+    const list=screen();
+    expect(list).toMatch(/Media relay[^\n]*Tools · Vision/);
+    expect(list).not.toMatch(/Media relay[^\n]*Audio|Media relay[^\n]*Video/);
+    query(term,relay);term.press('enter');
+    const media=allFacts(term,screen);
+    expect(media).toContain('Tools: Native mapped · reported by gateway');
+    expect(media).toContain('Vision: Native mapped · reported by gateway');
+    expect(media).toContain('Structured output: Not reported');
+    expect(media).toContain('Audio input: Override required · trusted verified_audio_input; host gates apply');
+    expect(media).toContain('Video: Override required · trusted verified_video_read and verified audio');
+    term.press('escape');query(term,chat);term.press('enter');
+    const translated=allFacts(term,screen);
+    expect(translated).toContain('Audio input: Gateway advertised only · no OMP audio lane on this route');
+    expect(translated).toContain('Vision: Unsupported · text only · reported by gateway');
+    expect(translated).toContain('Tools: Not reported · OMP may still send tools; route unverified');
+    expect(translated).not.toContain('Override required');
+    term.press('escape');query(term,atlas);term.press('enter');
+    const reported=allFacts(term,screen);
+    expect(reported).toContain('Structured output: Gateway advertised only · reported yes · route unverified');
+    expect(reported).toContain('Reasoning: Native mapped · reported by gateway');
+    expect(reported).not.toMatch(/Audio input|Video:/);
+    term.press('escape');query(term,luna);term.press('enter');
+    expect(allFacts(term,screen)).toContain('Vision: Unsupported · text only · reported by gateway');
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
+  },{extra:[{id:relay,name:'Media relay',owned_by:'lab',api_format:'responses',supported_endpoints:['responses'],
+    input_modalities:['text','image','audio'],capabilities:{tool_calling:true,video_read:true}},
+  {id:chat,name:'Chat audio',api_format:'chat',input_modalities:['text','audio']}]});
+});
+
+test('details separate the native tier toggle, gateway evidence, session intent and a reported mismatch',async()=>{
+  await display(async({term,screen,resize,state,switched,healthIds,changes})=>{
+    resize(180,40);
+    term.press('enter');
+    const codex=allFacts(term,screen);
+    expect(codex).toContain(`omniroute/${atlas}`);
+    expect(codex).toContain('Fast / Flex: Eligible to request Priority and Flex · serving not confirmed');
+    expect(codex).toContain('Native tier toggle: Host supported · OpenAI family · /fast Priority, /slow Flex');
+    expect(codex).toContain('Gateway tier evidence: Codex route · forwarded; key/connection may override');
+    expect(codex).toContain('Tier preference: Default · OpenAI session intent; not wire evidence');
+    expect(codex).toContain('Last request tier: Requested: priority · Reported: default · Mismatch: not confirmed');
+    expect(codex).not.toMatch(/Priority (?:served|confirmed)|private-/);
+    term.press('escape');state.anthropic='priority';
+    query(term,luna);term.press('enter');
+    const claude=allFacts(term,screen);
+    expect(claude).toContain('Fast / Flex: Unavailable · OMP does not send Claude Fast to this relay');
+    expect(claude).toContain('Native tier toggle: Unsupported · Claude Fast is first-party Anthropic only');
+    expect(claude).toContain('Gateway tier evidence: Not applicable · OMP sends no tier on this mapping');
+    expect(claude).toContain('Tier preference: Priority · Anthropic session intent; not sent on this mapping');
+    expect(claude).not.toContain('Last request tier');
+    expect(switched).toEqual([]);expect(healthIds).toEqual([]);expect(changes).toEqual([]);
+  },{inspection:{requestedModel:atlas,requestedTier:'priority',servedTier:'default'}});
+});
+
+test('a Copilot relay shows inherited tier intent as withheld rather than as a wire request',async()=>{
+  await display(async({term,screen,resize,state,switched,changes})=>{
+    state.openai='priority';resize(180,40);
+    query(term,'gh/gpt');term.press('enter');
+    const relay=allFacts(term,screen);
+    expect(relay).toContain('Fast / Flex: Unavailable · extension withholds service_tier for GitHub Copilot');
+    expect(relay).toContain('Native tier toggle: Host supported · OpenAI family · /fast Priority, /slow Flex');
+    expect(relay).toContain('Gateway tier evidence: Withheld · extension strips service_tier for GitHub Copilot');
+    expect(relay).toContain('Tier preference: Priority · OpenAI session intent; withheld for GitHub Copilot');
+    expect(relay).not.toContain('Last request tier');
+    term.press('s');
+    expect(screen()).toContain('Tier preference: Priority (OpenAI, inherited) · withheld for GitHub Copilot');
+    expect(screen()).not.toMatch(/Change tier|Requested:/);
+    expect(switched).toEqual([]);expect(changes).toEqual([]);
+  },{inspection:{requestedModel:atlas,requestedTier:'priority',servedTier:'default'}});
+});
+
+test('a narrow terminal keeps capability and tier verdicts readable without leaking unrecognized wire values',async()=>{
+  await display(async({term,screen,resize})=>{
+    resize(48,18);term.press('enter');
+    const narrow=allFacts(term,screen);
+    expect(narrow).toContain('Tools: Native mapped');
+    expect(narrow).toContain('Native tier toggle');
+    // Two-line wrapping may split a fact; the closed literal still appears and the forged values never do.
+    expect(narrow).toContain('unrecognized');
+    expect(narrow).toMatch(/Gateway tier evidence: Codex route/);
+    expect(narrow).not.toMatch(/sk-live|private|…/);
+  },{inspection:{requestedModel:atlas,requestedTier:'sk-live-private-token',servedTier:'Bearer private'} as unknown as ModelTierInspection});
+  await display(async({term,screen,resize,state})=>{
+    state.openai='priority';state.anthropic='priority';resize(48,18);
+    for(const target of [atlas,luna,'gh/gpt-6.2']){
+      query(term,target);term.press('enter');
+      const narrow=allFacts(term,screen);
+      expect(narrow).toContain(`omniroute/${target}`);
+      // Every tier verdict fits the two-line narrow fact without an ellipsis.
+      expect(narrow).not.toContain('…');
+      if(target===atlas)expect(narrow).toContain('Mismatch: not confirmed');
+      term.press('escape');
+    }
+  },{inspection:{requestedModel:atlas,requestedTier:'priority',servedTier:'default'}});
 });
 
 test('comparison requires two explicit pins and keeps both exact selectors visible',async()=>{
@@ -327,6 +429,8 @@ test('switch review exposes current and proposed choices and applies only eligib
     expect(screen()).toContain(`Proposed: omniroute/${atlas}`);
     expect(screen()).toMatch(/openai.*session/i);
     expect(screen()).toMatch(/Requested: priority.*Reported: default/i);
+    expect(screen()).toContain('Mismatch: not confirmed');
+    expect(screen()).toContain('Tier preference: Default → Unchanged');
     term.press('e');term.press('e');
     expect(screen()).toMatch(/Thinking.*low.*high/i);
     expect(screen()).not.toMatch(/private-tier/);
