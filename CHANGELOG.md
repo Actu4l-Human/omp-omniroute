@@ -1,5 +1,16 @@
 # Changelog
 
+## [5.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.4.1...v5.0.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* PI_PROXY and PI_PROXY_OMNIROUTE are now protected launch settings. If project dotenv files supply or shadow either proxy, OmniRoute refuses registration. Move required values to a trusted launch environment or the active OMP profile’s agent/.env, remove the project definitions, then quit and relaunch OMP. /restart retains the refusal.
+
+### Features
+
+* support OMP 19.8.3 and extend native OmniRoute integrations ([#48](https://github.com/Actu4l-Human/omp-omniroute/issues/48)) ([36f6eee](https://github.com/Actu4l-Human/omp-omniroute/commit/36f6eee10ec6db6b3f741a05aac23f4e8e71de64))
+
 ## [4.4.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v4.4.0...v4.4.1) (2026-12-19)
 
 
