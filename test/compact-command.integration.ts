@@ -10,7 +10,8 @@ import {RequestHistory} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
 
 function fixture(change:string,protocol?:'v1'|'v2'){
-  const key='compact-consent-fixture-key',config=readConfig({OMNIROUTE_BASE_URL:'https://mock.invalid/team',OMNIROUTE_REMOTE_COMPACTION:'true'});
+  const key='compact-consent-fixture-key',config=readConfig({OMNIROUTE_BASE_URL:'https://mock.invalid/team',OMNIROUTE_REMOTE_COMPACTION:'true',
+    ...(change==='reported-cost'?{OMNIROUTE_REPORTED_COST:'true'}:{})});
   const raw={id:'openai/gpt-5.5',owned_by:'openai',api_format:'responses',supported_endpoints:['responses'],context_length:128000,pricing:{input:1,output:3}};
   const mode=protocol??(change==='v2'?'v2':'v1');
   const credentials={generation:1};
@@ -75,7 +76,8 @@ function fixture(change:string,protocol?:'v1'|'v2'){
     if(change==='oversized')return new Response('private oversized error',{headers:{'content-length':'5242881',
       'content-type':mode==='v1'?'application/json':'text/event-stream'}});
     const item={type:'compaction',id:'cmp_fixture',encrypted_content:'opaque-replacement'};
-    const response={id:'resp_confirmation',output:[item],usage:{input_tokens:8,output_tokens:2,total_tokens:10}};
+    const response={id:'resp_confirmation',output:[item],usage:{input_tokens:8,output_tokens:2,total_tokens:10,
+      ...(change==='reported-cost'?{cost_in_usd_ticks:1,cost:0.01}:{})}};
     if(mode==='v1')return Response.json({...response,object:'response.compaction',created_at:1});
     const events=[{type:'response.output_item.done',output_index:0,item},{type:'response.completed',response:{...response,status:'completed'}}];
     return new Response(events.map(event=>`data: ${JSON.stringify(event)}\n\n`).join(''),{headers:{'content-type':'text/event-stream'}});
@@ -113,6 +115,15 @@ for(const mode of ['v1','v2'])test(`an approved ${mode} command displays progres
   assertForegroundProgress(result.progress);
 });
 
+for(const mode of ['v1','v2'] as const)test(`approved ${mode} compaction journals one exact tick instead of its estimate`,async()=>{
+  const {journal}=await fixture('reported-cost',mode).run();
+  assert.equal(journal.length,1);
+  const entry=journal[0] as {usage:{cost:{input:number;output:number;cacheRead:number;cacheWrite:number;total:number}}};
+  const {input,output,cacheRead,cacheWrite,total}=entry.usage.cost;
+  assert.equal(total,1e-10);
+  assert.equal(input+output+cacheRead+cacheWrite,total);
+  assert.ok(input>output&&output>0);
+});
 for(const mode of ['v1','v2'] as const)for(const change of ['host-reject','host-abort','oversized'])test(`an approved ${mode} command clears progress on ${change} without replay or a success notice`,async()=>{
   const result=await fixture(change,mode).run();
   assert.equal(result.compactions,1);

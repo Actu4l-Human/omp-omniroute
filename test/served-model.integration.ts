@@ -41,6 +41,49 @@ for(const inspectRequests of [false,true]){
   });
 }
 
+for(const inspectRequests of [false,true])test(`semantic HIT never injects gateway route labels into native attribution (inspection=${inspectRequests})`,async()=>{
+  const records:RequestRecord[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests,reportedCost:true}),onRequest:r=>records.push(r)},builtins);
+  for(const provider of [undefined,'native-provider']){
+    const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+      fetch:async()=>reply('cached',{'x-omniroute-model':'prior-model','x-omniroute-provider':'prior-provider',
+        'x-omniroute-cache':'HIT','x-omniroute-cache-latency':'synthetic','x-omniroute-response-cost':'0'},provider),
+    }).result();
+    expect(result).toMatchObject({model:model.id,usage:{cost:{total:0}},stopReason:'stop'});
+    expect(result.upstreamModel).toBeUndefined();
+    expect(result.upstreamProvider).toBe(provider);
+  }
+  if(inspectRequests)expect(records).toEqual(Array.from({length:2},()=>expect.objectContaining({cacheHit:true,cacheSyntheticLatency:true,
+    servedModel:'prior-model',upstreamProvider:'prior-provider',providerSource:'header',responseModel:'untrusted-body-model',reportedCostSource:'cache-hit'})));
+  else expect(records).toEqual([]);
+});
+
+test('concurrent requests for the same route keep each reply and its evidence bound to its own stream',async()=>{
+  const records:RequestRecord[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
+  const waiting=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const first=adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+    fetch:async()=>{waiting.resolve();await release.promise;return reply('first',{'x-omniroute-request-id':'first','x-omniroute-model':'first-model'},'body-provider');},
+  });
+  const settled=first.result();
+  try{
+    await waiting.promise;
+    const second=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+      fetch:async()=>reply('second',{'x-omniroute-request-id':'second','x-omniroute-model':'cached-model','x-omniroute-provider':'cached-provider',
+        'x-omniroute-idempotent':'true'}),
+    }).result();
+    expect(second).toMatchObject({content:[{type:'text',text:'second'}],stopReason:'stop'});
+    expect(second.upstreamModel).toBeUndefined();
+    expect(second.upstreamProvider).toBeUndefined();
+  }finally{release.resolve();await settled;}
+  expect(await settled).toMatchObject({content:[{type:'text',text:'first'}],upstreamModel:'first-model',upstreamProvider:'body-provider'});
+  expect(records).toMatchObject([
+    {requestId:'second',servedModel:'cached-model',upstreamProvider:'cached-provider',providerSource:'header',idempotentReplay:true},
+    {requestId:'first',servedModel:'first-model',upstreamProvider:'body-provider',providerSource:'response'},
+  ]);
+  expect(records[1]?.idempotentReplay).toBeUndefined();
+});
+
 test('Chat keepalive with empty identity leaves the real completion and response model intact',async()=>{
   const records:RequestRecord[]=[];
   const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);

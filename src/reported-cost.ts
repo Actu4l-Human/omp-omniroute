@@ -7,7 +7,7 @@ import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {asRecord,MODEL_UNAVAILABLE_MESSAGE,readChatModelRejection} from './gateway.ts';
-import {buildRequestHeaders,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
+import {buildRequestHeaders,confirmedCacheHit,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
 export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;compression?:CompressionRequest;}
 export interface AdapterDependencies {
@@ -396,6 +396,8 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
           }
           return;
         }
+        if(confirmedCacheHit(response.headers.get('x-omniroute-cache'),response.headers.get('x-omniroute-cache-hit'))||
+          response.headers.get('x-omniroute-idempotent')==='true')return;
         const rawModel=response.headers.get('x-omniroute-model'),rawProvider=response.headers.get('x-omniroute-provider');
         if(!rawModel&&!rawProvider)return;
         if(!settings.inspectRequests)noteAuth(new Headers(init?.headers??(input instanceof Request?input.headers:undefined)));

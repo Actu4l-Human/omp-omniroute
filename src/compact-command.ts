@@ -1,8 +1,8 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {applyReportedUsageCost} from '@oh-my-pi/pi-ai/providers/openai-shared';
 import type {ExtensionContext,SessionBeforeCompactEvent,SessionBeforeCompactResult} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER} from './catalog.ts';
-import {applyReportedCost} from './cost.ts';
 import type {runRemoteCompaction as runNative} from './compaction.ts';
 import {runOperation,withWorkingMessage,type OperationHost} from './operations.ts';
 import {containsCredential,credentialDigest} from './redaction.ts';
@@ -126,7 +126,8 @@ export function registerCompaction({pi,add}:ActionHost,host:OperationHost){
       if(result){
         const {usageMessage,reportedUsd}=result;
         if(usageMessage){
-          if(config.reportedCost && reportedUsd!==undefined)applyReportedCost(usageMessage.usage.cost,reportedUsd);
+          // Native compaction prices all components and their sum together.
+          if(config.reportedCost && reportedUsd!==undefined)applyReportedUsageCost(usageMessage.usage,reportedUsd);
           journal?.(usageMessage);
         }
         if(reportedUsd!==undefined)op.recordCost?.({usage:{cost:reportedUsd}});

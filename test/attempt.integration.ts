@@ -2,8 +2,6 @@ import {expect,test} from 'bun:test';
 import type {AssistantMessage,Context,Model} from '@oh-my-pi/pi-ai';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
-import {VERSION} from '@oh-my-pi/pi-utils';
-import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {readConfig} from '../src/catalog.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import type {RequestRecord} from '../src/telemetry.ts';
@@ -25,9 +23,7 @@ const chatInterrupted={error:{type:'server_error',code:'stream_interrupted',mess
 const chatDelta=(delta:object,finish_reason:string|null=null)=>({...chatChunk,choices:[{index:0,delta,finish_reason}]});
 const translated={cache_creation_tokens:1200,cache_creation_in_prompt:false};
 const expiresInFiveMinutes={ephemeral_5m_input_tokens:1200};
-const modernChatRetry=compareVersions(VERSION,'19.8.3')>=0;
-
-test.skipIf(!modernChatRetry)('Chat replays a billed server stream interruption before output exactly once',async()=>{
+test('Chat replays a billed server stream interruption before output exactly once',async()=>{
   const {result,record,discarded,deltas}=await exchange(chat,
     sse('interrupted',chatDelta({role:'assistant'}),{...chatChunk,choices:[],usage:{prompt_tokens:50,completion_tokens:0,total_tokens:50,cost:0.02}},chatInterrupted),
     sse('replacement',chatDelta({content:'replacement'},'stop'),{...chatChunk,choices:[],usage:{prompt_tokens:8,completion_tokens:2,total_tokens:10,cost:0.01}}));
@@ -46,7 +42,7 @@ for(const [event,delta] of [
   ['text_delta',{content:'partial visible text'}],
   ['toolcall_delta',{tool_calls:[{index:0,id:'call_fixture',type:'function',function:{name:'example',arguments:'{"x":'}}]}],
 ] as const){
-  test.skipIf(!modernChatRetry)(`Chat does not replay a server stream interruption after ${event}`,async()=>{
+  test(`Chat does not replay a server stream interruption after ${event}`,async()=>{
     const {result,record,discarded,deltas}=await exchange(chat,sse('interrupted',chatDelta(delta),chatInterrupted));
     expect(result).toMatchObject({stopReason:'error',errorStatus:500});
     expect(deltas).toContain(event);
@@ -56,6 +52,43 @@ for(const [event,delta] of [
     expect(JSON.stringify(record)).not.toContain('PRIVATE');
   });
 }
+test('Kiro-derived Chat failure retains a usage-only pre-error tail without converting credits to USD',async()=>{
+  const target=buildModel({...chat,id:'kr/fixture',name:'Fixture [price unknown] [credit-metered]',cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
+  const {result,record,discarded,deltas}=await exchange(target,sse('kiro',
+    chatDelta({role:'assistant',content:'partial text'}),
+    {...chatChunk,choices:[],usage:{prompt_tokens:11,completion_tokens:7,total_tokens:18,provider_credits:0.2,
+      usage_evidence:{input:{source:'reported'},output:{source:'estimated'}}}},
+    {error:{type:'server_error',code:'bad_gateway',message:'PRIVATE Kiro failure'}}));
+  expect(result.stopReason).toBe('error');
+  expect(result.content).toEqual([expect.objectContaining({type:'text',text:'partial text'})]);
+  expect(deltas).toEqual(['text_delta']);
+  expect(discarded).toEqual([]);
+  expect(record).toMatchObject({status:200,outcome:'error',observedResponses:1,failedAttempts:1,inStreamFailure:true,
+    streamErrorCode:'bad_gateway',tokens:{input:11,output:7,total:18},tokenSources:{input:'reported',output:'estimated'},
+    providerCredits:0.2,cost:{source:'unknown'}});
+  expect(record.discardedAttempts).toBeUndefined();
+  expect(JSON.stringify(record)).not.toContain('PRIVATE');
+});
+
+test('translated Responses failure without terminal usage does not create a metering receipt',async()=>{
+  const target=buildModel({...responses,id:'kr/fixture-responses',name:'Fixture [price unknown] [credit-metered]'});
+  const assistant={type:'message',id:'msg_partial',role:'assistant',status:'in_progress',content:[]};
+  const upstream={id:'resp_partial',model:target.id,status:'in_progress',output:[]};
+  const {result,record,discarded,deltas}=await exchange(target,sse('translated-responses',
+    {type:'response.created',response:upstream},
+    {type:'response.output_item.added',output_index:0,item:assistant},
+    {type:'response.output_text.delta',item_id:assistant.id,output_index:0,content_index:0,delta:'partial text'},
+    {type:'response.failed',response:{...upstream,status:'failed',error:{type:'server_error',code:'bad_gateway',message:'PRIVATE relay error'}}}));
+  expect(result.stopReason).toBe('error');
+  expect(deltas).toEqual(['text_delta']);
+  expect(discarded).toEqual([]);
+  expect(record).toMatchObject({status:200,outcome:'error',inStreamFailure:true,streamErrorCode:'bad_gateway',observedResponses:1,
+    failedAttempts:1,cost:{source:'unknown'}});
+  expect(record.tokens).toBeUndefined();
+  expect(record.providerCredits).toBeUndefined();
+  expect(JSON.stringify(record)).not.toContain('PRIVATE');
+});
+
 const observedTokens={input:4700,output:100,cacheRead:300,cacheWrite:1200,total:6300};
 const response={id:'resp_fixture',model:responses.id,output:[]};
 const created={type:'response.created',response:{...response,status:'in_progress'}};
@@ -221,7 +254,7 @@ test('Responses prices split TTL evidence on the discarded attempt, not the repl
   }});
   // The one-hour bucket is 2× input price; the five-minute bucket uses the flat $3/M write rate.
   expect(discarded[0]!.usage.cost.total).toBeCloseTo(0.007775,12);
-  expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:6300});
+  expect(record.discardedAttempts).toEqual({count:1,reasons:{'provider-error':1},tokens:6300,unpriced:1});
   expect(record).toMatchObject({status:200,outcome:'stop',observedResponses:2,failedAttempts:1,requestId:'replacement'});
   expect(record).not.toHaveProperty('inStreamFailure');
   expect(record).not.toHaveProperty('streamErrorCode');
