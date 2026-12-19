@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   # release.yml calls this workflow for the exact release SHA after merging.
   schedule:
     - cron: '17 0 * * *'
@@ -28,10 +28,10 @@ on:
         value: ${{ jobs.verify.outputs.sha256 }}
       node:
         description: Exact Node version whose bundled npm dry-ran the canonical tarball
-        value: ${{ jobs.minimum-host.outputs.node }}
+        value: ${{ jobs.integrity.outputs.node }}
       npm:
         description: Exact npm version that dry-ran the canonical tarball
-        value: ${{ jobs.minimum-host.outputs.npm }}
+        value: ${{ jobs.integrity.outputs.npm }}
 
 permissions:
   contents: read
@@ -41,33 +41,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  title:
-    timeout-minutes: 2
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '26'
-          check-latest: true
-          package-manager-cache: false
-      - name: Require a Conventional Commit PR title
-        shell: bash
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
-          assert.match(process.env.PR_TITLE, /^(feat|fix|perf|docs|refactor|test|build|ci|chore|style|revert)(\([^()\r\n]+\))?!?: \S[^\r\n]*$/, 'Use a Conventional Commit title, e.g. feat: add model support');
-          NODE
-
   sdk-policy:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.strategy.outputs.mode || 'full' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -101,7 +89,34 @@ jobs:
           }
           NODE
 
+      # Never evaluate PR code with the evidence token. Read the verifier from
+      # the base commit; the candidate's five files are only ever treated as data.
+      - name: Check release metadata and prior verification
+        id: strategy
+        if: >-
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+           github.event.pull_request.user.id == 41898282 && github.event.pull_request.head.repo.full_name == github.repository &&
+           github.head_ref == 'release-please--branches--main--components--omp-omniroute') ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.release-tag != '')
+        env:
+          TRUSTED_REF: ${{ github.event.pull_request.base.sha || inputs.ref }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_SHA: ${{ inputs.ref }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/release-evidence.XXXXXXXX")
+          for module in release-evidence release-metadata; do
+            if ! git show "$TRUSTED_REF:test/$module.ts" > "$dir/$module.ts"; then
+              echo 'No trusted verifier; using full verification.'
+              exit 0
+            fi
+          done
+          node "$dir/release-evidence.ts"
+
+  # A singleton matrix keeps the pack and smoke steps identical across lanes
+  # without forcing either host check to wait for Windows.
   verify:
+    needs: sdk-policy
     name: Verify (${{ matrix.os }}, Node ${{ matrix.node }}, sdk:${{ matrix.sdk }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -114,35 +129,11 @@ jobs:
             shell: bash
             npm: npm
             canonical: true
-          - os: windows-latest
-            node: '26'
-            shell: pwsh
-            sdk: locked
-            npm: npm.cmd
-            canonical: false
-          - os: ubuntu-latest
-            node: '24'
-            sdk: locked
-            shell: bash
-            npm: npm
-            canonical: false
-          - os: ubuntu-latest
-            node: '26'
-            sdk: latest
-            shell: bash
-            npm: npm
-            canonical: false
-          - os: windows-latest
-            node: '26'
-            sdk: latest
-            shell: pwsh
-            npm: npm.cmd
-            canonical: false
-    defaults:
+    defaults: &lane-defaults
       run:
         shell: ${{ matrix.shell }}
     timeout-minutes: 15
-    steps:
+    steps: &lane-steps
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.ref || github.sha }}
@@ -155,15 +146,23 @@ jobs:
       - name: Install pinned package manager
         run: ${{ matrix.npm }} install --global npm@12.2.2
       - name: Install dependencies
+        if: needs.sdk-policy.outputs.mode == 'full'
         run: ${{ matrix.npm }} ci
       - name: Install latest stable SDKs without changing the lockfile
         if: matrix.sdk == 'latest'
         run: ${{ matrix.npm }} install --no-save --package-lock=false @oh-my-pi/pi-ai@latest @oh-my-pi/pi-coding-agent@latest
       - name: Report installed SDK versions
+        if: needs.sdk-policy.outputs.mode == 'full'
         run: node --input-type=module -e "import {readFileSync} from 'node:fs'; for (const name of ['@oh-my-pi/pi-ai', '@oh-my-pi/pi-coding-agent']) console.log(name, JSON.parse(readFileSync('node_modules/' + name + '/package.json', 'utf8')).version);"
-      - run: ${{ matrix.npm }} test
-      - run: ${{ matrix.npm }} run typecheck
-      - run: ${{ matrix.npm }} run test:integration
+      - if: needs.sdk-policy.outputs.mode == 'full'
+        run: ${{ matrix.npm }} test
+      - if: needs.sdk-policy.outputs.mode == 'full'
+        run: ${{ matrix.npm }} run typecheck
+      - if: needs.sdk-policy.outputs.mode == 'full'
+        run: ${{ matrix.npm }} run test:integration
+      - name: Validate release markers, documentation and compatibility declarations
+        if: needs.sdk-policy.outputs.mode == 'metadata'
+        run: node --test test/manifest.test.ts test/documentation.test.ts test/documentation-links.test.ts test/release-metadata.test.ts
       - name: Pack and check publishable contents
         id: pack
         shell: bash
@@ -195,6 +194,7 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `filename=${pack.filename}\n`);
           NODE
       - name: Exercise the packed extension with the real OMP CLI
+        if: needs.sdk-policy.outputs.mode == 'full'
         run: ${{ matrix.npm }} run test:cli -- "dist/${{ steps.pack.outputs.filename }}"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: matrix.canonical
@@ -207,9 +207,27 @@ jobs:
       filename: ${{ matrix.canonical && steps.pack.outputs.filename || '' }}
       sha256: ${{ steps.pack.outputs.sha256 }}
 
+  compatibility:
+    needs: sdk-policy
+    if: needs.sdk-policy.outputs.mode == 'full'
+    name: Verify (${{ matrix.os }}, Node ${{ matrix.node }}, sdk:${{ matrix.sdk }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, node: '26', sdk: locked, shell: pwsh, npm: npm.cmd, canonical: false}
+          - {os: ubuntu-latest, node: '24', sdk: locked, shell: bash, npm: npm, canonical: false}
+          - {os: ubuntu-latest, node: '26', sdk: latest, shell: bash, npm: npm, canonical: false}
+          - {os: windows-latest, node: '26', sdk: latest, shell: pwsh, npm: npm.cmd, canonical: false}
+    defaults: *lane-defaults
+    timeout-minutes: 15
+    steps: *lane-steps
+
   host-binary:
     name: Host binary smoke (OMP release, linux-x64)
-    needs: verify
+    needs: [sdk-policy, verify]
+    if: needs.sdk-policy.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -280,11 +298,11 @@ jobs:
           VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
         run: npm run test:cli -- "$VERIFIED_TARBALL"
 
-  minimum-host:
-    name: Minimum supported OMP host (linux-x64)
+  integrity:
+    name: Release integrity
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
     outputs:
       node: ${{ steps.dry-run.outputs.node }}
       npm: ${{ steps.dry-run.outputs.npm }}
@@ -297,7 +315,7 @@ jobs:
           package-manager-cache: false
       - *package
       - *integrity
-      # Exercise the publisher's bundled npm here, before installing the development pin.
+      # Record the publisher's bundled npm, not the development pin.
       - name: Dry-run the verified package without credentials
         id: dry-run
         shell: bash
@@ -309,6 +327,22 @@ jobs:
           [[ "$node_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$npm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           npm publish "./$VERIFIED_TARBALL" --dry-run --offline --ignore-scripts --registry=https://npm.pkg.github.com
           printf 'node=%s\nnpm=%s\n' "$node_version" "$npm_version" >> "$GITHUB_OUTPUT"
+
+  minimum-host:
+    name: Minimum supported OMP host (linux-x64)
+    needs: [sdk-policy, verify]
+    if: needs.sdk-policy.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26'
+          check-latest: true
+          package-manager-cache: false
+      - *package
+      - *integrity
       - name: Resolve the declared host minimum
         id: floor
         run: |
@@ -342,3 +376,31 @@ jobs:
         env:
           VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
         run: npm run test:cli -- "$VERIFIED_TARBALL"
+
+  verification:
+    name: Verification
+    if: always()
+    needs: [sdk-policy, verify, compatibility, host-binary, minimum-host, integrity]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Reject a cancelled workflow
+        if: cancelled()
+        run: exit 1
+      # The successful step binds the strategy to the actual PR merge commit.
+      - name: Verified ${{ needs.sdk-policy.outputs.mode }} ${{ github.sha }}
+        id: gate
+        env:
+          MODE: ${{ needs.sdk-policy.outputs.mode }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          const { MODE, RESULTS } = process.env;
+          assert.ok(MODE === 'full' || MODE === 'metadata', 'Missing verification strategy');
+          const jobs = JSON.parse(RESULTS);
+          for (const name of ['sdk-policy', 'verify', 'integrity']) assert.equal(jobs[name].result, 'success', name);
+          const required = MODE === 'full' ? 'success' : 'skipped';
+          for (const name of ['compatibility', 'host-binary', 'minimum-host']) assert.equal(jobs[name].result, required, name);
+          NODE

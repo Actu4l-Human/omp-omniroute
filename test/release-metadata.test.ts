@@ -11,10 +11,14 @@ const notes='\n\n### ⚠ BREAKING CHANGES\n\n* PI_PROXY is now a protected launc
   `* support OMP 19.8.3 ([#48](${repo}/issues/48)) ([36f6eee](${repo}/commit/36f6eee10ec6db6b3f741a05aac23f4e8e71de64))\n\n`;
 
 function metadata(version:string,entries:string):Record<string,string>{
+  const json=(object:object)=>JSON.stringify(object,null,2)+'\n';
+  const name='@actu4l-human/omp-omniroute',devDependencies={bun:'1.4.4'};
   return {
-    'package.json':`{\n  "name": "@actu4l-human/omp-omniroute",\n  "version": "${version}",\n  "scripts": {"test": "node --test"},\n  "devDependencies": {"bun": "1.4.4"}\n}\n`,
-    'package-lock.json':`{\n  "name": "@actu4l-human/omp-omniroute",\n  "version": "${version}",\n  "lockfileVersion": 3,\n  "requires": true,\n  "packages": {\n    "": {\n      "name": "@actu4l-human/omp-omniroute",\n      "version": "${version}",\n      "devDependencies": {"bun": "1.4.4"}\n    },\n    "node_modules/bun": {"version": "4.4.1", "integrity": "sha512-unchanged"}\n  }\n}\n`,
-    '.release-please-manifest.json':`{\n  ".": "${version}"\n}\n`,
+    'package.json':json({name,version,scripts:{test:'node --test'},devDependencies}),
+    'package-lock.json':json({name,version,lockfileVersion:3,requires:true,packages:{
+      '':{name,version,devDependencies},'node_modules/bun':{version:'4.4.1',integrity:'sha512-unchanged'},
+    }}),
+    '.release-please-manifest.json':json({'.':version}),
     'README.md':`# OmniRoute\n\nPackage version: **${version}**. <!-- x-release-please-version -->\n\n**Upgrading from 4.4.1 or earlier?** Read the migration guide.\n`,
     'CHANGELOG.md':changelogTitle+entries,
   };

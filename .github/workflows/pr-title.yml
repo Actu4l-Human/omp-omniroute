@@ -1,0 +1,28 @@
+name: PR title
+
+# An edit must never cancel a running matrix or replace it with skipped checks.
+# Revalidate the current title even on a body edit: a skipped check could otherwise
+# supersede a failed title check for the same commit.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+concurrency:
+  group: title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require a Conventional Commit PR title
+        id: conventional
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          assert.match(process.env.PR_TITLE, /^(feat|fix|perf|docs|refactor|test|build|ci|chore|style|revert)(\([^()\r\n]+\))?!?: \S[^\r\n]*$/, 'Use a Conventional Commit title, e.g. feat: add model support');
+          NODE

@@ -50,6 +50,34 @@ async function run(body:string,env:Record<string,string>,files:Record<string,str
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 }
 
+test('the isolated title check accepts breaking releases and rejects invalid edits',async()=>{
+  const title=program('pr-title','title','conventional');
+  for(const PR_TITLE of ['chore(main): release 5.0.0','feat!: update compatibility','ci: reuse verification']){
+    assert.equal((await run(title,{PR_TITLE},{})).code,0,PR_TITLE);
+  }
+  assert.notEqual((await run(title,{PR_TITLE:'not a conventional title'},{})).code,0);
+});
+
+test('the required verification gate accepts only the completed strategy and rejects missing or cancelled work',async()=>{
+  const gate=program('ci','verification','gate');
+  const full={'sdk-policy':'success',verify:'success',integrity:'success',compatibility:'success','host-binary':'success','minimum-host':'success'};
+  const reduced={...full,compatibility:'skipped','host-binary':'skipped','minimum-host':'skipped'};
+  async function accepted(mode:string,results:Record<string,string>){
+    const needs=Object.fromEntries(Object.entries(results).map(([name,result])=>[name,{result}]));
+    return (await run(gate,{MODE:mode,RESULTS:JSON.stringify(needs)},{})).code===0;
+  }
+  assert.equal(await accepted('full',full),true);
+  assert.equal(await accepted('metadata',reduced),true);
+  assert.equal(await accepted('',full),false);
+  assert.equal(await accepted('full',reduced),false);
+  assert.equal(await accepted('metadata',{}),false);
+  for(const job of Object.keys(full)){
+    assert.equal(await accepted('full',{...full,[job]:'skipped'}),false,job);
+    assert.equal(await accepted('metadata',{...reduced,[job]:'cancelled'}),false,job);
+    assert.equal(await accepted('full',{...full,[job]:'failure'}),false,job);
+  }
+});
+
 test('only the canonical pack emits the SHA-256 of the package before smoke',async()=>{
   for(const canonical of [true,false]){
     const result=await run(pack,{CANONICAL:String(canonical)},{'pack.json':metadata,[filename]:bytes});
@@ -61,7 +89,7 @@ test('only the canonical pack emits the SHA-256 of the package before smoke',asy
   assert.deepEqual(missing.outputs,{});
 });
 
-for(const [workflow,job] of [['ci','host-binary'],['ci','minimum-host'],['release','publish']]){
+for(const [workflow,job] of [['ci','host-binary'],['ci','minimum-host'],['ci','integrity'],['release','publish']]){
   const check=program(workflow,job,'integrity');
   const expected={EXPECTED_FILENAME:filename,EXPECTED_SHA256:sha256};
   const valid={[filename]:bytes};

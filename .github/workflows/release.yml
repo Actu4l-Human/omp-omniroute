@@ -41,6 +41,9 @@ jobs:
       release-tag: ${{ needs.release.outputs.tag }}
     permissions:
       contents: read
+      actions: read
+      checks: read
+      pull-requests: read
 
   publish:
     needs: [release, verify]

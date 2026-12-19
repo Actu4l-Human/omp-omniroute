@@ -1,51 +1,14 @@
 const files=['package.json','package-lock.json','.release-please-manifest.json','README.md','CHANGELOG.md'] as const;
 const stable=/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 
-interface VersionSlot {start:number;version:string}
-interface JsonObject {keys:Set<string>;kind?:'root'|'packages'|'root-package'}
-
-function versionSlots(text:string,field:'version'|'.',lock=false):VersionSlot[]|undefined{
-  if(!/^[ \t\r\n]*\{/.test(text))return;
-  try{JSON.parse(text);}catch{return;}
-  // JSON.parse validates syntax but silently accepts duplicate keys. Scan the
-  // original tokens for decoded key uniqueness and exact version positions.
-  const stack:(JsonObject|undefined)[]=[],slots:VersionSlot[]=[];
-  let previous='',key:string|undefined;
-  for(const match of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:,]|[^"{}\[\]:, \t\r\n]+/g)){
-    const token=match[0],object=stack.at(-1);
-    if(token===':'){
-      key=JSON.parse(previous) as string;
-      if(!object||object.keys.has(key))return;
-      object.keys.add(key);
-      continue;
-    }
-    if(key!==undefined && (object?.kind==='root' && key===field || object?.kind==='root-package' && key==='version')){
-      const version=token.slice(1,-1);
-      if(previous!==`"${key}"`||token[0]!=='"'||!stable.test(version))return;
-      slots.push({start:match.index!+1,version});
-    }
-    if(token==='{'){
-      const kind=stack.length===0?'root':lock && object?.kind==='root' && key==='packages'?'packages':
-        object?.kind==='packages' && key===''?'root-package':undefined;
-      stack.push({keys:new Set(),kind});
-    }
-    else if(token==='[')stack.push(undefined);
-    else if(token==='}'||token===']')stack.pop();
-    previous=token;
-    key=undefined;
-  }
-  if(slots.length===(lock?2:1))return slots;
-}
-
-function onlyVersions(before:string,after:string,slots:VersionSlot[]|undefined,old:string,next:string):boolean{
-  if(!slots)return false;
-  let cursor=0,expected='';
-  for(const {start,version} of slots){
-    if(version!==old)return false;
-    expected+=before.slice(cursor,start)+next;
-    cursor=start+old.length;
-  }
-  return after===expected+before.slice(cursor);
+// Release Please writes these JSON files in the repository's canonical format.
+// Exact serialization rejects duplicate keys and any edits outside the slots we set.
+const encode=(value:unknown)=>JSON.stringify(value,null,2)+'\n';
+function parse(text:string){
+  try{
+    const value=JSON.parse(text);
+    if(value && typeof value==='object' && !Array.isArray(value) && encode(value)===text)return value;
+  }catch{return;}
 }
 
 function increases(old:string,next:string):boolean{
@@ -59,12 +22,9 @@ function increases(old:string,next:string):boolean{
 
 const readmeMarker='<!-- x-release-please-version -->';
 function readmeChanged(before:string,after:string,old:string,next:string):boolean{
-  const marker=before.indexOf(readmeMarker);
-  if(marker<0||before.indexOf(readmeMarker,marker+readmeMarker.length)!==-1)return false;
-  const line=`Package version: **${old}**. `+readmeMarker;
-  const start=marker-(line.length-readmeMarker.length),end=marker+readmeMarker.length;
-  return start>=0 && (start===0||before[start-1]==='\n') && (end===before.length||before[end]==='\n') &&
-    before.startsWith(line,start) && onlyVersions(before,after,[{start:start+'Package version: **'.length,version:old}],old,next);
+  const marker=(version:string)=>`Package version: **${version}**. ${readmeMarker}`;
+  return before.split(readmeMarker).length===2 && before.includes(`\n${marker(old)}\n`) &&
+    after===before.replace(marker(old),marker(next));
 }
 
 const changelogTitle='# Changelog\n\n';
@@ -106,15 +66,14 @@ function changelogChanged(before:string,after:string,old:string,next:string):boo
 export function releaseVersion(before:Record<string,string>,after:Record<string,string>):string|undefined{
   if(Object.keys(before).length!==files.length||Object.keys(after).length!==files.length||
     files.some(file=>!Object.hasOwn(before,file)||!Object.hasOwn(after,file)||typeof before[file]!=='string'||typeof after[file]!=='string'))return;
-  const pkg=before['package.json'],updatedPkg=after['package.json'];
-  const pkgSlots=versionSlots(pkg,'version'),old=pkgSlots?.[0].version,next=versionSlots(updatedPkg,'version')?.[0].version;
-  if(!old||!next||!increases(old,next)||!onlyVersions(pkg,updatedPkg,pkgSlots,old,next))return;
-  // Replacing only validated version digits preserves JSON syntax and key
-  // uniqueness, so the lockfile and manifest need only one structural scan.
-  const lock=before['package-lock.json'],manifest=before['.release-please-manifest.json'];
-  if(!onlyVersions(lock,after['package-lock.json'],versionSlots(lock,'version',true),old,next)||
-    !onlyVersions(manifest,after['.release-please-manifest.json'],versionSlots(manifest,'.'),old,next)||
-    !readmeChanged(before['README.md'],after['README.md'],old,next)||
+  const pkg=parse(before['package.json']),lock=parse(before['package-lock.json']);
+  const manifest=parse(before['.release-please-manifest.json']);
+  const old=pkg?.version,next=parse(after['package.json'])?.version;
+  if(typeof old!=='string'||typeof next!=='string'||!stable.test(old)||!stable.test(next)||!increases(old,next))return;
+  if(lock?.version!==old||lock.packages?.['']?.version!==old||manifest?.['.']!==old)return;
+  pkg.version=lock.version=lock.packages[''].version=manifest['.']=next;
+  if(encode(pkg)!==after['package.json']||encode(lock)!==after['package-lock.json']||
+    encode(manifest)!==after['.release-please-manifest.json']||!readmeChanged(before['README.md'],after['README.md'],old,next)||
     !changelogChanged(before['CHANGELOG.md'],after['CHANGELOG.md'],old,next))return;
   return next;
 }
