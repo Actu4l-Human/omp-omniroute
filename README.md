@@ -21,15 +21,19 @@ omp plugin install omniroute@actu4l-human
 
 Quit and relaunch `omp`, then run `/login omniroute` and `/omniroute status`. Use the [sign-in guide](#sign-in-from-omp) for credential and gateway details. To browse inside OMP instead, run `/marketplace add Actu4l-Human/omp-marketplace`, then `/marketplace`.
 
-To update, refresh the catalog, preview available changes and install the selected version. Restart OMP to load the new code.
+To update, refresh the **marketplace catalog**, then preview and apply the change for the same plugin and install scope. Restart OMP to load the new code.
 
 ```sh
 omp plugin marketplace update actu4l-human
-omp plugin upgrade --dry-run
+omp plugin upgrade --scope user --dry-run omniroute@actu4l-human
 omp plugin upgrade --scope user omniroute@actu4l-human
 ```
 
-`omp plugin uninstall --scope user omniroute@actu4l-human` removes the user install, not your gateway credentials. Use `--scope project` for a project install. Each [named profile](docs/configuration.md#switch-to-the-marketplace) manages its own install. The [marketplace test](https://github.com/Actu4l-Human/omp-marketplace/blob/main/scripts/smoke-install.mjs) exercises real installation, an authenticated loopback gateway, a tool call, upgrades and removal.
+`marketplace update` refreshes marketplace listings; it does not install code and takes no install scope. A named `plugin upgrade` forces installation of the version pinned by the refreshed listing: it can upgrade, reinstall the same version or downgrade. If the preview shows a downgrade you don't want, stop there. Omitting `--scope` from a named upgrade targets every scope where that plugin is installed in the active profile and project. Omitting the plugin ID instead previews or upgrades outdated marketplace installs, and ignores `--scope`.
+
+`--scope user` is the default for install. Use `--scope project` from the intended trusted project for a project install, preview, upgrade or removal. Each [named profile](docs/configuration.md#switch-to-the-marketplace) manages its own user install; put `--profile <name>` before `plugin`. `omp plugin uninstall --scope user omniroute@actu4l-human` removes the user install, not your gateway credentials. The [marketplace test](https://github.com/Actu4l-Human/omp-marketplace/blob/main/scripts/smoke-install.mjs) exercises real installation, an authenticated loopback gateway, a tool call, upgrades and removal.
+
+`/omniroute status refresh` is separate: it refreshes the gateway's **model catalog**, not the marketplace catalog or plugin code.
 
 ## GitHub Packages
 
@@ -85,7 +89,9 @@ $env:OMNIROUTE_API_KEY = Read-Host 'OmniRoute API key' -MaskInput
 omp models find omniroute --kind all --json --no-extensions -e "$HOME/omp-extensions/omp-omniroute/index.ts"
 ```
 
-These prompts keep the key out of shell history, not the process environment. For persistence, use a secret manager or put **both** settings in the trusted active profile's `agent/.env`. Remove conflicting shell exports and project dotenv entries before launching. Existing nonempty process variables take precedence. Set unwanted optional features explicitly to `false` in the trusted configuration. [.env.example](.env.example) is a reference, not a project `.env` to copy. See [environment precedence](docs/configuration.md#environment).
+These prompts keep the key out of shell history, not the process environment. For persistence, use a secret manager or put **both** settings in the trusted active profile's `agent/.env`. Remove conflicting shell exports and project dotenv entries before launching. Existing nonempty process variables take precedence. Boolean settings accept literal `true` or `false`; unset or empty uses the default. Mode settings use their own values: for example, `OMNIROUTE_AGENT_TOOLS=off`, `OMNIROUTE_RESULT_CARDS=off` or `OMNIROUTE_COMPRESSION=inherit`. [.env.example](.env.example) is a reference, not a project `.env` to copy. See [environment precedence](docs/configuration.md#environment).
+
+Set `OMNIROUTE_OVERRIDES_FILE` only in trusted launch settings. Ordinary [exact-ID overrides](docs/configuration.md#exact-id-overrides), such as prices, can use a relative path resolved from OMP's working directory. Native tokenizer and prompt-cache metadata, context policy, verified media attachments and remote compaction require a trusted absolute path.
 
 An omitted key allows native sign-in. Blank keys, `N/A`, the literal `OMNIROUTE_API_KEY` and keys containing ASCII controls or invisible formatting are rejected. `/omniroute doctor` explains local configuration failures. Passing these checks does not prove that the gateway accepts the key.
 
@@ -126,7 +132,7 @@ Use OMP’s **`/login`**, **`/model`**, **`/usage`** and **`/jobs`** as usual. O
 
 Use `/omniroute requests receipts` to review recent operations and preview verified output files. For status updates **without waking the model**, use `OMNIROUTE_MONITOR_MODE=silent` with `OMNIROUTE_BACKGROUND_JOBS=true` and the relevant job service. This changes `watch`, not the delivery of `--background` jobs or Agent Hub results.
 
-For [native agent tools and job tracking](docs/configuration.md#native-omp-integrations), start with `OMNIROUTE_AGENT_TOOLS=read`. This enables model discovery, route inspection and context preflight. `approved` adds only the operations enabled individually below. It **does not** approve a charge. An operator must review each proposed request in the main TUI. Set `OMNIROUTE_BACKGROUND_JOBS=true` for `/jobs` tracking, or `OMNIROUTE_REMOTE_AGENTS=true` with `OMNIROUTE_JOBS=true` to start a confirmed remote assignment in Agent Hub.
+For [native agent tools and job tracking](docs/configuration.md#native-omp-integrations), start with `OMNIROUTE_AGENT_TOOLS=read`. It exposes cached model discovery, local context preflight and route inspection (which can read gateway metadata), not paid inference. `approved` adds tools for the features you enable individually. With `OMNIROUTE_RETRIEVAL=true`, that includes `omniroute_health`, an authenticated, metadata-only read for an exact model; it neither runs inference nor needs paid-action approval. Paid tools still require one-time operator confirmation in the main TUI. Set `OMNIROUTE_BACKGROUND_JOBS=true` for `/jobs` tracking, or `OMNIROUTE_REMOTE_AGENTS=true` with `OMNIROUTE_JOBS=true` to start a confirmed remote assignment in Agent Hub.
 
 **A public catalog can list models without verifying your key.** `/omniroute doctor` checks credentials, models, health, overrides and usage permissions. The [diagnostics panel](docs/configuration.md#doctor-and-health) puts issues first; press **J** to print the same report as JSON without repeating the checks. An unavailable range-spend endpoint does not rule out session or project reports. These checks do not establish that your selected model works.
 
@@ -151,7 +157,7 @@ These features are **off by default**. Set only the environment variables you ne
 | `OMNIROUTE_VIDEO=true` | Run `/omniroute media video models` to browse models. [Generation and structured Fal submissions](docs/configuration.md#video) require TUI confirmation. [Queue receipt recovery](docs/configuration.md#queue-receipt-recovery) can submit a new paid job. Keep any receipt. |
 | `OMNIROUTE_IMAGE_EDIT=true` | Run [`/omniroute media edit`](docs/configuration.md#advanced-image-editing) for multiple local references, optional PNG masks and output options. Review the upload and cost warning before confirming. Native image generation does not require this switch. |
 | `OMNIROUTE_MEDIA=true` | OCR, image upscaling, audio translation, voice selection, music and sound effects |
-| `OMNIROUTE_ONLINE_TOOLS=true` | Gateway web fetch and mapping, moderation, classification and upstream token counting |
+| `OMNIROUTE_ONLINE_TOOLS=true` | Gateway web fetch and mapping, moderation, classification, upstream token counting and [Jina segmentation](docs/configuration.md#text-preflight-web-and-classification) |
 | `OMNIROUTE_JOBS=true` | Submit and manage background Responses jobs. This is not OMP's built-in Persistent mode. |
 | `OMNIROUTE_BATCHES=true` | Submit a reviewed JSONL file, monitor a batch and retrieve results |
 | `OMNIROUTE_LEASES=true` | Reserve an upstream connection for the active session using a key with `lease:exclusive` |
@@ -162,6 +168,8 @@ These features are **off by default**. Set only the environment variables you ne
 | `OMNIROUTE_MEMORY_SETUP=true` | Prepare a separately launched native Mnemopi configuration without copying a key or starting a migration |
 
 See [optional operations](docs/configuration.md#optional-operations) for the commands and their data, cost and recovery boundaries. **Do not repeat an uncertain submission** just because a request timed out or a local save failed.
+
+`/omniroute online segment -- sample text` sends only the supplied text to Jina through the gateway after confirmation. It counts tokens by default; add `--length 1000` before `--` to request chunks. The report shows counts and lengths, not chunk text; add `--out result.json` to save the result locally. The `omniroute_segment` tool requires `OMNIROUTE_AGENT_TOOLS=approved` and one-time consent, too.
 
 Discovery is read-only. Actual requests can incur charges and send judgment inputs, search queries or prompts to upstream services. Chat controls do not cover these operations. Check [role settings, permissions and video output restrictions](docs/configuration.md#optional-judgments-web-search-and-video) before use.
 
@@ -182,7 +190,7 @@ Discovery is read-only. Actual requests can incur charges and send judgment inpu
 
 Run `/omniroute setup controls` while idle to review a change, or append `json` to check settings and interception readiness without opening a dialog. Changes affect subsequent chat requests across conversations sharing the **same registry**. Reloading restores the launch defaults. Even with all controls off, chat sent through the extension rejects redirects. [Sessionless CLI and worker requests](docs/configuration.md#cache-limitations-and-troubleshooting) can be refused if the extension cannot establish which live registry owns the request.
 
-- `/omniroute setup controls private on` requests `no-log`, `memory-bypass` and `cache-bypass` together. The gateway may ignore these headers. This does **not** enable sticky mode or turn off local inspection.
+- `/omniroute setup controls private on` requests `no-log`, `memory-bypass` and `cache-bypass` together. The gateway may ignore these headers. This does **not** enable sticky mode or turn off local inspection. Local no-log suppresses new inspection receipts, result cards and session recovery checkpoints; it does not erase existing records or suppress separate lifecycle receipts such as batch tracking. It blocks starting or steering Persistent jobs and attaching to Agent Hub.
 - `/omniroute setup controls compression off` requests no gateway compression. `default` requests the gateway default; `inherit` removes the override. These settings do not force a prompt-cache hit.
 - `/omniroute setup controls inspect off` stops future inspection. Inspection is on by default and records metadata, not prompts or replies. It does not erase existing history. Use `/omniroute setup controls alerts off` to silence catalog alerts.
 - `/omniroute setup controls sticky on` masks recognized OMP session headers, session-derived Responses cache keys (including inherited affinity) and session identifiers in automatic Messages metadata. With sticky off, raw IDs can travel in those fields. Opaque tags remain linkable; unrelated caller keys and prompt text are not scrubbed. See [retention and privacy limits](docs/configuration.md#inspector-alerts-and-request-controls).
@@ -190,6 +198,8 @@ Run `/omniroute setup controls` while idle to review a change, or append `json` 
 `/omniroute usage sessions current`, `/omniroute usage spend session` and `/omniroute usage spend project` without a name require a **verified primary provider session**. After opening or resuming a session, `/fresh` or `/clear`, wait for OMP to dispatch a foreground OmniRoute chat request with the session's provider state map. A transcript ID, starting a turn or sending a side request is not enough. Without that identity, unscoped commands such as video can use the provider-wide credential rather than a session-pinned key. Check which key you intend to charge.
 
 OMP's `/usage` summarizes upstream quotas. Its [native bars and resets](docs/configuration.md#reading-limits-and-resets) use actionable key-wide caps only. For individual windows, run `/omniroute usage accounts` and press Enter on a row. Without an interactive dashboard, the commands return JSON. [Chat estimates](docs/configuration.md#pricing-and-reported-costs) use the effective input rate when no cache rate is supplied; explicit zero is preserved. Neither estimates nor inspection are a settled bill.
+
+The extension's [`OMNIROUTE_SESSION_BUDGET_USD` threshold](docs/configuration.md#usage-and-accounting) needs request inspection on to accumulate observed charges. `OMNIROUTE_BUDGET_GUARD=block` refuses new paid extension operations only on measured exhaustion; it does not cap chat or enforce a gateway budget.
 
 **`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), stock OMP through 19.7.0 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). The live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
 
