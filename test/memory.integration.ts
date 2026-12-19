@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type {Server} from 'bun';
 import {test} from 'bun:test';
 import {Database} from 'bun:sqlite';
-import {mkdir,mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readdir,readFile,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {AuthStorage} from '@oh-my-pi/pi-ai';
@@ -14,12 +14,15 @@ import {extractProfileFlags} from '@oh-my-pi/pi-coding-agent/cli/profile-bootstr
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {lookup} from '@oh-my-pi/pi-coding-agent/config/registry';
 import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {createSessionMemoryRuntimeContext} from '@oh-my-pi/pi-coding-agent/memory-backend/runtime';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {Mnemopi} from '@oh-my-pi/pi-mnemopi';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
+import type {ActionHost,MenuAction} from '../src/command-router.ts';
+import * as memory from '../src/memory.ts';
 import {memoryCommand,memoryKeyReference} from '../src/memory.ts';
-import type {Operation} from '../src/operations.ts';
+import type {Operation,OperationHost} from '../src/operations.ts';
 import {removeFixtureProfile} from './profile-cleanup.ts';
 
 test('reviewed overlay wins native parser precedence, binds a dedicated key to the reviewed loopback endpoint, and reindexes via Mnemopi on open',async()=>{
@@ -45,9 +48,8 @@ test('reviewed overlay wins native parser precedence, binds a dedicated key to t
   process.env[memoryKeyReference]=key;
   await Promise.all([mkdir(dirname(dbPath),{recursive:true,mode:0o700}),mkdir(join(cwd,'.omp'),{recursive:true,mode:0o700})]);
   setAgentDir(profile);
-  // On 19.5.1 the SDK otherwise detaches backend startup and neither
-  // waitForIdle nor disposal waits for it. This fixture runs no agent turns.
-  // Offline mode permits the chat model's loopback origin, but forbids local model downloads.
+  // This fixture runs no agent turns. Offline mode permits the chat model's loopback origin,
+  // but forbids local model downloads.
   const profileConfig=JSON.stringify({autolearn:{enabled:true},models:{offline:true},memory:{backend:'off'},mnemopi:{scoping:'per-project',dbPath:base}});
   await writeFile(join(profile,'config.yml'),profileConfig);
   await writeFile(join(cwd,'.omp','config.yml'),JSON.stringify({mnemopi:{embeddingApiUrl:`http://127.0.0.1:${server.port}/project-swapped/v1`,
@@ -94,6 +96,10 @@ test('reviewed overlay wins native parser precedence, binds a dedicated key to t
   assert.equal(read('mnemopi.embeddingApiKey'),memoryKeyReference);
   assert.equal(read('mnemopi.autoRecall'),false);assert.equal(read('mnemopi.autoRetain'),false);assert.equal(read('mnemopi.llmMode'),'none');
   assert.equal(lookup('mnemopi.embeddingApiUrl')?.get(settings),`http://127.0.0.1:${server.port}/project-swapped/v1`);
+  const configuredCtx={...ctx,modelRegistry:{mirrorInputs:()=>({settings:configured})}} as unknown as ExtensionContext;
+  await withActiveSettings(configured,()=>memoryCommand.run({...op,ctx:configuredCtx,request:async()=>assert.fail('Unexpected setup request with active overlay')},`reindex ${model}`));
+  assert.match(notices.at(-1)??'',/active.*--config.*relaunch/i);
+  assert.doesNotMatch(notices.at(-1)??'',/19\.7\.1|upgrade/i);
   const auth=await AuthStorage.create(':memory:');
   try{
    const registry=new ModelRegistry(auth,join(profile,'models.yml'),{settings:configured,ignoreLocalModelConfig:true,
@@ -104,8 +110,97 @@ test('reviewed overlay wins native parser precedence, binds a dedicated key to t
     sessionManager:SessionManager.inMemory(cwd),bindProcessState:false,enableMCP:false,enableLsp:false,enableIrc:false,
     skipPythonPreflight:true,skills:[],promptTemplates:[],noContextFiles:true,systemPrompt:'Memory fixture assistant.',
     assertDispatchModel(target){assert.equal(target.baseUrl,root);},deadline:Date.now()+5000});
-   try{await session.waitForIdle();}
-   finally{await session.dispose();}
+   try{
+    await session.waitForIdle();
+    const started=session.getMnemopiSessionState();
+    assert.ok(started,'The deliberate launch must initialize native memory');
+    await started.memory.flushExtractions();
+    assert.ok(requests.some(req=>Array.isArray(req.input)&&req.input.includes('Synthetic prior memory fixture.')));
+    assert.equal(typeof memory.registerMemoryCheck,'function','The operator must be able to check effective native settings');
+    const native=createSessionMemoryRuntimeContext(session,profile,cwd);
+    const effect=()=>assert.fail('The check must not enter an effectful native status or gateway/credential operation');
+    let owns=true;
+    const checkHost={provider:{state:{config},inspection:{diagnosticSignal:new AbortController().signal},ownsSource:()=>owns},profileDir:profile,
+     fetchImpl:effect} as unknown as OperationHost;
+    let action:MenuAction|undefined;
+    memory.registerMemoryCheck({add:(_path,command)=>{action=command;}} as ActionHost,checkHost);
+    const invoke=async(current:Settings,revoke=false)=>{
+     const scoped={...ctx,sessionManager:session.sessionManager,modelRegistry:{mirrorInputs:()=>({settings:current}),getApiKeyForProvider:effect},
+      memory:{...native,status:effect,search:effect,save:effect},ui:{notify:(text:string)=>notices.push(text)}} as unknown as ExtensionContext;
+     const previous=notices.length;
+     await withActiveSettings(current,()=>{
+      const pending=action!.handler('',scoped);
+      if(revoke)owns=false;
+      return pending;
+     });
+     const text=notices.length>previous?notices.at(-1)!:'';
+     for(const hidden of [profile,cwd,dbPath,bank,model,root,key,'fixture-ambient-prefix','secret-surprise-model','secret-extra-bank',
+      'fixture-project-key','Synthetic prior memory fixture.'])assert.ok(!text.includes(hidden));
+     return text;
+    };
+    // Read file sizes and modification timestamps only. Include the WAL and all subdirectories so
+    // a new bank, marker, sidecar or changed overlay cannot satisfy a read-only check.
+    const snapshot=async()=>{
+     const paths=(await readdir(dir,{recursive:true})).sort();
+     return Promise.all(paths.map(async path=>{const info=await stat(join(dir,path),{bigint:true});return [path,info.size,info.mtimeNs,info.ctimeNs];}));
+    };
+    const changedFile=join(cwd,'changed.yml'),lookalike=join(dirname(overlay),'mnemopi-setup-c329dcf0-79f2-45c9-a606-633f7b7d846e.yaml');
+    await writeFile(changedFile,JSON.stringify({mnemopi:{embeddingApiUrl:'https://alternative.invalid/v1',embeddingModel:'secret-surprise-model'}}));
+    await writeFile(lookalike,JSON.stringify({memory:{backend:'mnemopi'},mnemopi:{embeddingModel:'secret-surprise-model'}}),{mode:0o600});
+    const shifted=await Settings.loadReadOnly({cwd,agentDir:profile,configFiles:[overlay,changedFile]});
+    const unverified=await Settings.loadReadOnly({cwd,agentDir:profile,configFiles:[lookalike]});
+    // Simulate different runtime settings without reconfiguring the already-open fixture bank.
+    const overridden=await Settings.loadReadOnly({cwd,agentDir:profile,configFiles:[overlay]});
+    const before=await snapshot(),network=requests.length;
+    const healthy=await invoke(configured);
+    if(process.platform==='win32')assert.match(healthy,/ownership.*unverified/i);
+    else {
+     assert.match(healthy,/Overlay:.*matches/i);
+     assert.match(healthy,/Embedding API root: matches/i);
+     assert.match(healthy,/Embedding model: matches/i);
+     assert.match(healthy,/Dedicated credential reference: matches/i);
+     const shadowed=await invoke(shifted);
+     assert.match(shadowed,/Overlay:.*not last/i);
+     assert.match(shadowed,/Embedding API root: changed/i);
+     assert.match(shadowed,/Embedding model: changed/i);
+     const shape=await invoke(unverified);
+     assert.match(shape,/Overlay: file shape or private ownership could not be verified/i);
+     assert.doesNotMatch(shape,/Embedding model: matches/i);
+    }
+    assert.match(healthy,/Mnemopi.*status unsupported.*worker readiness unverified/i);
+    assert.match(healthy,/does not prove.*review.*embedding/i);
+    const prefix='MNEMOPI_EMBEDDING_QUERY_PREFIX',batch='MNEMOPI_EMBEDDING_BATCH_SIZE';
+    const oldPrefix=process.env[prefix],oldBatch=process.env[batch];
+    try{
+     process.env[prefix]='fixture-ambient-prefix';process.env[batch]='99176';delete process.env[memoryKeyReference];
+     lookup('mnemopi.autoRecall')!.override(overridden,true);
+     lookup('mnemopi.scoping')!.override(overridden,'per-project-tagged');
+     lookup('mnemopi.bank')!.override(overridden,'secret-extra-bank');
+     const inherited=await invoke(overridden);
+     assert.match(inherited,/Query prefix: inherited.*MNEMOPI_EMBEDDING_QUERY_PREFIX/i);
+     assert.match(inherited,/MNEMOPI_EMBEDDING_BATCH_SIZE.*present/i);
+     assert.doesNotMatch(inherited,/99176/);
+     assert.match(inherited,/Dedicated credential: missing.*literal/i);
+     lookup('mnemopi.embeddingQueryPrefix')!.override(overridden,'fixture-native-prefix');
+     const explicit=await invoke(overridden);
+     assert.match(explicit,/Query prefix: a nonblank native setting is in effect.*ambient variable present/i);
+     assert.doesNotMatch(explicit,/fixture-native-prefix|Query prefix: inherited/);
+     if(process.platform!=='win32'){
+      assert.match(inherited,/Bank scope: changed.*runtime/i);
+      assert.match(inherited,/Automatic recall: changed.*runtime/i);
+     }
+    }finally{
+     if(oldPrefix===undefined)delete process.env[prefix];else process.env[prefix]=oldPrefix;
+     if(oldBatch===undefined)delete process.env[batch];else process.env[batch]=oldBatch;
+     process.env[memoryKeyReference]=key;
+    }
+    const other=await invoke(settings);
+    assert.match(other,/Native backend: not Mnemopi.*status skipped/i);
+    assert.equal(await invoke(configured,true),'','Revocation during the read must suppress stale evidence');
+    assert.match(await invoke(configured),/scope.*unavailable/i);
+    assert.equal(requests.length,network);
+    assert.deepEqual(await snapshot(),before);
+   }finally{await session.dispose();}
   }finally{
    try{await auth.close();}
    // The registry uses the profile's shared cache, which outlives session.dispose().
@@ -116,7 +211,6 @@ test('reviewed overlay wins native parser precedence, binds a dedicated key to t
    assert.deepEqual(indexed.query('SELECT model, embedding_json FROM memory_embeddings WHERE memory_id=?').get(memoryId),
     {model,embedding_json:'[1,2,3]'});
   }finally{indexed.close();}
-  assert.ok(requests.some(req=>Array.isArray(req.input)&&req.input.includes('Synthetic prior memory fixture.')));
   assert.ok(requests.every(req=>req.path==='/tenant/v1/embeddings' && req.auth===`Bearer ${key}` && req.model===model));
  }finally{
   try{await server?.stop(true);}

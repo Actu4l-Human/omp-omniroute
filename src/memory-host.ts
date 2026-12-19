@@ -1,10 +1,22 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {closeSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,realpathSync,unlinkSync,writeFileSync,type BigIntStats} from 'node:fs';
+import {closeSync,constants,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readSync,realpathSync,unlinkSync,writeFileSync,type BigIntStats} from 'node:fs';
 import {basename,dirname,isAbsolute,join,normalize,relative,resolve,sep} from 'node:path';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {asRecord} from './gateway.ts';
+import {trustedRoot} from './login.ts';
 import type {Operation} from './operations.ts';
 import type {MemoryHost,MemoryIndex,MemoryTarget} from './memory.ts';
 
-const directoryMode=0o700,fileMode=0o600;
+export const memoryKeyReference='OMNIROUTE_MNEMOPI_API_KEY';
+export const memoryPrefixVariable='MNEMOPI_EMBEDDING_QUERY_PREFIX';
+export const memoryAmbientOptions=[
+ ['MNEMOPI_EMBEDDING_MAX_INPUT_CHARS','can change how much text is embedded'],
+ ['MNEMOPI_EMBEDDING_BATCH_SIZE','can change embedding request batch size'],
+ ['MNEMOPI_DENSE_MIN_COSINE','can change the minimum similarity for dense recall'],
+] as const;
+const directoryMode=0o700,fileMode=0o600,overlayLimit=16*1024;
+const overlayName=/^mnemopi-(setup|reindex)-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.yaml$/;
+const safeId=/^[a-z0-9][a-z0-9_.-]*(?:\/[a-z0-9][a-z0-9_.-]*)*$/i;
 const uid=process.platform==='win32'?undefined:process.getuid?.();
 const maxDbBytes=128n*1024n*1024n;
 const maxRows=20000;
@@ -38,6 +50,148 @@ function pathEntries(anchor:string,path:string){
   if(!own(stat) || stat.isSymbolicLink() || i<children.length-1 && !stat.isDirectory())throw new Error('Unsafe memory path');
  }
  return stat;
+}
+
+export function memoryModelIsSafe(id:unknown):id is string {
+ return typeof id==='string' && id.length<=300 && safeId.test(id) && !/^omniroute(?:-speech)?\//i.test(id) && !/\b(?:sk-|oma_live_|olx_)[\w-]{8,}/i.test(id);
+}
+
+const overlayDefaults={scoping:'global',noEmbeddings:false,embeddingApiKey:memoryKeyReference,embeddingQueryPrefix:'',embeddingInputType:false,
+ autoRecall:false,autoRetain:false,llmMode:'none',polyphonicRecall:false,enhancedRecall:false,proactiveLinking:false,recallRelevance:'off',debug:false} as const;
+interface MemoryOverlay {
+ memory:{backend:'mnemopi'};
+ mnemopi:typeof overlayDefaults & {dbPath:string;bank:string;embeddingApiUrl:string;embeddingModel:string};
+}
+
+export function memoryOverlaySettings(dbPath:string,bank:string,root:string,model:string):MemoryOverlay {
+ return {memory:{backend:'mnemopi'},mnemopi:{dbPath,bank,embeddingModel:model,embeddingApiUrl:root,...overlayDefaults}};
+}
+
+async function memoryScope(ctx:ExtensionContext,profileDir:string|undefined,current:()=>boolean){
+ if(!process.versions.bun || !profileDir)return;
+ // These OMP SDK subpaths load Bun-native modules and are unavailable to the Node adapter.
+ const [{findScopedSettings},{lookup},{getAgentDir,getActiveProfile,getMemoriesDir}]=await Promise.all([
+  import('@oh-my-pi/pi-coding-agent/config/settings'),import('@oh-my-pi/pi-coding-agent/config/registry'),import('@oh-my-pi/pi-utils'),
+ ]);
+ const profile=normalize(profileDir),cwd=normalize(ctx.cwd),profileName=getActiveProfile()??'default';
+ const dir=join(profile,'omniroute');
+ if(!current() || !safePath(profile) || !safePath(cwd) || getAgentDir()!==profile || realpathSync(profile)!==profile)return;
+ const project=realpathSync(cwd),linkedProfile=entry(profile);
+ if(!linkedProfile?.isDirectory() || !own(linkedProfile) || project===dir || within(project,dir) || within(dir,project))return;
+ const registry=ctx.modelRegistry,settings=findScopedSettings(cwd,profile);
+ if(!settings || settings.getAgentDir()!==profile || settings.getCwd()!==cwd || settings!==registry?.mirrorInputs?.().settings ||
+  settings.isMirror!==false || typeof settings.overlayParent!=='function' || settings.overlayParent() || typeof settings.getConfigFiles!=='function')return;
+ const revision=settings.revision;
+ if(!Number.isSafeInteger(revision))return;
+ const ready=()=>{
+  const now=entry(profile);
+  return current() && findScopedSettings(cwd,profile)===settings && registry.mirrorInputs?.().settings===settings && settings.revision===revision &&
+   getAgentDir()===profile && (getActiveProfile()??'default')===profileName &&
+   now?.isDirectory()===true && now.dev===linkedProfile.dev && now.ino===linkedProfile.ino && own(now) && realpathSync(profile)===profile;
+ };
+ return {profile,cwd,profileName,dir,settings,lookup,ready,getMemoriesDir};
+}
+
+function readPrivateOverlay(profile:string,dir:string,path:string){
+ const directory=pathEntries(profile,dir),before=pathEntries(profile,path);
+ if(!directory?.isDirectory() || !before?.isFile() || before.nlink!==1n || before.size>overlayLimit ||
+  (directory.mode&0o077n)!==0n || (before.mode&0o077n)!==0n)return;
+ const matches=(now:BigIntStats|undefined)=>now?.dev===before.dev && now.ino===before.ino && now.uid===before.uid &&
+  now.mode===before.mode && now.nlink===before.nlink && now.size===before.size && now.mtimeNs===before.mtimeNs && now.ctimeNs===before.ctimeNs;
+ const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+ try {
+  if(!matches(fstatSync(fd,{bigint:true})))return;
+  const bytes=Buffer.allocUnsafe(Number(before.size)+1);
+  let offset=0;
+  while(offset<bytes.length){
+   const n=readSync(fd,bytes,offset,bytes.length-offset,offset);
+   if(!n)break;
+   offset+=n;
+  }
+  const afterDir=pathEntries(profile,dir);
+  if(offset!==bytes.length-1 || !matches(fstatSync(fd,{bigint:true})) || !matches(pathEntries(profile,path)) ||
+   afterDir?.dev!==directory.dev || afterDir.ino!==directory.ino || afterDir.mode!==directory.mode)return;
+  // Our overlays are a bounded JSON mapping, also valid YAML. Do not process arbitrary YAML directives.
+  return asRecord(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,offset))));
+ }finally{closeSync(fd);}
+}
+
+const checkFields=[['Embedding API root','embeddingApiUrl'],['Embedding model','embeddingModel'],['Dedicated credential reference','embeddingApiKey'],
+ ['Bank scope','scoping'],['Retain/recall bank','bank'],['Database binding','dbPath'],['Automatic recall','autoRecall'],['Automatic retention','autoRetain'],
+ ['Memory LLM mode','llmMode'],['Embeddings disabled','noEmbeddings'],['Embedding input type','embeddingInputType'],['Polyphonic recall','polyphonicRecall'],
+ ['Enhanced recall','enhancedRecall'],['Proactive linking','proactiveLinking'],['Recall relevance','recallRelevance'],['Memory debug','debug']] as const;
+
+/** Never open a bank or call status: on 19.8.4 even native Mnemopi status can reopen a failed worker. */
+export async function inspectMemorySettings(ctx:ExtensionContext,profileDir:string|undefined,apiRoot:string,current:()=>boolean):Promise<string|undefined>{
+ try {
+  const scope=await memoryScope(ctx,profileDir,current);
+  if(!scope?.ready())return;
+  const {profile,dir,settings,lookup,getMemoriesDir}=scope;
+  function reading(id:string){
+   const handle=lookup(id);
+   if(!handle)return;
+   const source=handle.provenance(settings),raw=settings.rawValue(handle);
+   // Avoid calling Setting.get on a malformed raw value; the SDK would log the raw value.
+   if(source!=='env' && raw!==undefined && !handle.accepts(raw))return {source,value:undefined};
+   return {source,value:handle.get(settings)};
+  }
+  const backend=reading('memory.backend'),prefix=reading('mnemopi.embeddingQueryPrefix');
+  if(!backend || !prefix)return;
+  const lines=['Native memory check · local configuration evidence only'];
+  const files=settings.getConfigFiles(),candidates=files.filter(file=>dirname(file)===dir && overlayName.test(basename(file)));
+  const candidate=candidates[0];
+  const pattern=candidate && overlayName.exec(basename(candidate));
+  let expected:MemoryOverlay|undefined;
+  if(uid===undefined)lines.push('Overlay: private ownership unverified on this platform.');
+  else if(!pattern || candidates.length!==1)lines.push(candidates.length>1?'Overlay: multiple candidates; provenance unverified.':
+   files.length?'Overlay: active settings files do not include the expected local launch file.':'Overlay: no settings overlay is active.');
+  else {
+   let shape:Record<string,unknown>|undefined;
+   try{shape=readPrivateOverlay(profile,dir,candidate);}catch{/* A moved, unsafe or unreadable file is not evidence. */}
+   const mnemopi=asRecord(shape?.mnemopi),memory=asRecord(shape?.memory);
+   const db=mnemopi?.dbPath,bank=mnemopi?.bank,model=mnemopi?.embeddingModel,root=mnemopi?.embeddingApiUrl;
+   let canonical=false;
+   if(typeof root==='string')try{canonical=trustedRoot(root)===root;}catch{/* Not a credential-free canonical root. */}
+   if(typeof db==='string' && safePath(db) && normalize(db)===db && typeof bank==='string' && /^[a-z0-9_-]{1,64}$/i.test(bank) &&
+    memoryModelIsSafe(model) && typeof root==='string' && canonical &&
+    (pattern[1]==='setup'?bank==='default' && db===join(dir,`mnemopi-${pattern[2]}`,'mnemopi.db'):
+     within(profile,db) || within(normalize(getMemoriesDir(profile)),db))){
+    const shapeExpected=memoryOverlaySettings(db,bank,root,model);
+    if(shape && Object.keys(shape).length===2 && memory && Object.keys(memory).length===1 && memory.backend==='mnemopi' && mnemopi &&
+     Object.keys(mnemopi).length===Object.keys(shapeExpected.mnemopi).length &&
+     Object.entries(shapeExpected.mnemopi).every(([key,value])=>Object.hasOwn(mnemopi,key) && mnemopi[key]===value))expected=shapeExpected;
+   }
+   if(!expected)lines.push('Overlay: file shape or private ownership could not be verified.');
+   else if(files.at(-1)!==candidate)lines.push('Overlay: expected file shape, but it is not last; later settings can override it.');
+   else lines.push('Overlay: active profile file matches the expected launch shape and is last.');
+  }
+  if(backend.value==='mnemopi'){
+   lines.push(`Native backend: Mnemopi (${backend.source}); read-only live status unsupported here; worker readiness unverified.`);
+   lines.push(`Native memory interface: ${typeof ctx.memory?.status==='function'?'available':'unavailable'}. Open /memory for deliberate native status.`);
+  }else lines.push(backend.value===undefined?'Native backend: unverified; status skipped.':'Native backend: not Mnemopi; status skipped.');
+  if(expected){
+   for(const [label,key] of checkFields){
+    const read=reading(`mnemopi.${key}`);
+    if(!read){lines.push(`${label}: unsupported.`);continue;}
+    if(read.value===undefined){lines.push(`${label}: unset or unverified (${read.source}).`);continue;}
+    const same=read.value===expected.mnemopi[key];
+    const result=!same?'changed':key==='embeddingApiUrl' && read.value!==apiRoot?'changed from the configured OmniRoute root':
+     read.source==='overlay'?'matches':'same value outside the overlay';
+    lines.push(`${label}: ${result} (${read.source}).`);
+   }
+  }else lines.push('Embedding and bank settings: comparison unavailable without the expected private launch file.');
+  const inherited=process.env[memoryPrefixVariable]!==undefined;
+  lines.push(prefix.value===undefined||prefix.value===''?
+   (inherited?`Query prefix: inherited from ${memoryPrefixVariable} (present; can prepend text to recall queries).`:
+    'Query prefix: no ambient prefix detected.'): `Query prefix: a nonblank native setting is in effect (${prefix.source}); ambient variable ${inherited?'present':'absent'}.`);
+  for(const [name,effect] of memoryAmbientOptions)lines.push(`${name}: ${process.env[name]===undefined?'absent':`present; ${effect}`}.`);
+  // Like OMP, require exact casing on Windows. Do not invoke a key resolver.
+  const keyPresent=!!process.env[memoryKeyReference] && (process.platform!=='win32' || Object.keys(process.env).includes(memoryKeyReference));
+  lines.push(keyPresent?'Dedicated credential: present; value not checked.':
+   'Dedicated credential: missing or empty. With the expected reference configured, Mnemopi can use the literal reference instead of a key; that reference does not fall back to another account.');
+  lines.push('This check does not prove prior review, enrollment, live embedding connectivity, key validity, or vector dimensions. Use /settings → Memory to review native settings.');
+  if(scope.ready())return lines.join('\n');
+ }catch{return;}
 }
 
 function bankTarget(base:string,cwd:string,scope:MemoryTarget['scoping'],bank:string,hash:(text:string)=>bigint):MemoryTarget {
@@ -103,7 +257,7 @@ function readIndex(Database:ReadonlyDatabase,anchor:string,target:MemoryTarget):
 }
 
 function publishOverlay(anchor:string,dir:string,runId:string,content:string,reindex:boolean,current:()=>boolean){
- if(!current() || Buffer.byteLength(content)>16*1024)throw new Error('Stale memory overlay');
+ if(!current() || Buffer.byteLength(content)>overlayLimit)throw new Error('Stale memory overlay');
  const present=pathEntries(anchor,dir);
  if(!present)mkdirSync(dir,{mode:directoryMode});
  const owned=pathEntries(anchor,dir);
@@ -123,37 +277,19 @@ function publishOverlay(anchor:string,dir:string,runId:string,content:string,rei
  }
 }
 
-export async function loadMemoryHost(op:Operation):Promise<MemoryHost|undefined>{
- if(!process.versions.bun || !op.profileDir)return;
- const {ctx}=op;
+export async function loadMemoryHost(op:Operation):Promise<MemoryHost|'active-overlay'|undefined>{
  try {
-  const [{findScopedSettings},{lookup},{getAgentDir,getActiveProfile,getMemoriesDir},sqlite]=await Promise.all([
-   import('@oh-my-pi/pi-coding-agent/config/settings'),import('@oh-my-pi/pi-coding-agent/config/registry'),
-   import('@oh-my-pi/pi-utils'),import(sqliteModule) as Promise<{Database:ReadonlyDatabase}>,
-  ]);
-  const profile=normalize(op.profileDir),cwd=normalize(ctx.cwd),profileName=getActiveProfile()??'default';
-  const dir=join(profile,'omniroute'),project=realpathSync(cwd);
-  if(!op.current() || !safePath(profile) || !safePath(cwd) || getAgentDir()!==profile || realpathSync(profile)!==profile ||
-   !entry(profile)?.isDirectory() || project===dir || within(project,dir) || within(dir,project))return;
-  const settings=findScopedSettings(cwd,profile);
-  if(!settings || settings.getAgentDir()!==profile || settings.getCwd()!==cwd ||
-   settings!==ctx.modelRegistry?.mirrorInputs?.().settings || settings.isMirror!==false || settings.overlayParent?.() ||
-   typeof settings.getConfigFiles!=='function' || settings.getConfigFiles().length!==0)return;
-  const handles=new Map(['memory.backend','mnemopi.dbPath','mnemopi.scoping','mnemopi.bank','mnemopi.embeddingApiUrl','mnemopi.embeddingApiKey',
-   'mnemopi.embeddingModel','mnemopi.noEmbeddings','mnemopi.embeddingInputType','mnemopi.embeddingQueryPrefix','mnemopi.autoRecall','mnemopi.autoRetain',
-   'mnemopi.llmMode','mnemopi.polyphonicRecall','mnemopi.enhancedRecall','mnemopi.proactiveLinking','mnemopi.recallRelevance','mnemopi.debug'].map(key=>[key,lookup(key)]));
-  if([...handles.values()].some(handle=>!handle))return;
-  const revision=settings.revision,linkedProfile=entry(profile);
-  if(!Number.isSafeInteger(revision) || !linkedProfile || !own(linkedProfile))return;
-  const ready=()=>{
-   const current=entry(profile);
-   return op.current() && findScopedSettings(cwd,profile)===settings && settings.revision===revision &&
-    getAgentDir()===profile && (getActiveProfile()??'default')===profileName &&
-    current?.isDirectory()===true && current.dev===linkedProfile.dev && current.ino===linkedProfile.ino && own(current) && realpathSync(profile)===profile;
-  };
+  const host=await memoryScope(op.ctx,op.profileDir,op.current);
+  if(!host?.ready())return;
+  const {profile,cwd,profileName,dir,settings,lookup,ready,getMemoriesDir}=host;
+  if(settings.getConfigFiles().length)return 'active-overlay';
+  const sqlite=await import(sqliteModule) as {Database:ReadonlyDatabase};
+  if(!ready())return;
+  const scopeHandle=lookup('mnemopi.scoping'),bankHandle=lookup('mnemopi.bank'),dbHandle=lookup('mnemopi.dbPath');
+  if(!scopeHandle || !bankHandle || !dbHandle || !lookup('memory.backend') || !lookup('mnemopi.embeddingQueryPrefix') ||
+   checkFields.some(([,key])=>!lookup(`mnemopi.${key}`)))return;
   // Do not clone/read settings files or resolve the existing embedding credential. Only these three
   // effective nonsecret settings are needed to locate the currently selected primary bank.
-  const scopeHandle=handles.get('mnemopi.scoping')!,bankHandle=handles.get('mnemopi.bank')!,dbHandle=handles.get('mnemopi.dbPath')!;
   const observed=[scopeHandle,bankHandle,dbHandle];
   const privateScope=observed.every(handle=>['global','default'].includes(handle.provenance(settings)));
   const configured=privateScope?dbHandle.get(settings):undefined;
