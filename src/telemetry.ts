@@ -34,7 +34,7 @@ type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REA
 const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.failed','response.done'] as const;
 const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','permission_denied','model_not_found',
   'model_not_supported','model_shutdown','rate_limit_exceeded','client_disconnected','internal_server_error',
-  'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error',
+  'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error','stream_interrupted',
   'context_length_exceeded','rate_limit_error','content_filter','data_inspection_failed','sensitive_words_detected',
   'moderation_blocked','billing_api_budget_exhausted'] as const;
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.

@@ -56,7 +56,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
   const recovery='Remove project overrides, quit OMP and relaunch from a clean trusted shell, not /restart.';
   if(process.env[refused]!==undefined)throw new Error(`OmniRoute launch settings were refused. ${recovery}`);
   const {OMNIROUTE_BASE_URL:url,OMNIROUTE_API_KEY:key}=process.env;
-  let filtered:Record<string,string>,projectLoaded:boolean;
+  let filtered:Record<string,string>,blocked:string[];
   try {
     const [{filterChildShellEnv},{getDotenvProjectDir}]=await Promise.all([
       import('@oh-my-pi/pi-utils/env'),import('@oh-my-pi/pi-utils/dotenv-pin'),
@@ -71,16 +71,19 @@ async function readLaunchConfig():Promise<ConfigReader> {
     const probe:Record<string,string>={OMNIROUTE_BASE_URL:randomUUID(),OMNIROUTE_API_KEY:randomUUID()};
     for(const name of launchControls)probe[name]=randomUUID();
     const checked=filterChildShellEnv(probe,dir);
-    projectLoaded=Object.keys(probe).some(name=>checked[name]!==probe[name]);
+    // Report only names from the fixed allowlist, never dotenv values or proxy URLs.
+    blocked=Object.keys(probe).filter(name=>{
+      const original=name==='OMNIROUTE_BASE_URL'?url:name==='OMNIROUTE_API_KEY'?key:process.env[name];
+      return checked[name]!==probe[name] || filtered[name]!==original;
+    });
   } catch {
     throw new Error('Cannot verify the source of OmniRoute settings. Use an OMP host with project dotenv filtering (19.5.1 or later).');
   }
   // Filtering a project name cannot recover the profile value it shadowed.
   // Defaulting a missing control could enable inspection or drop no-log.
-  if(projectLoaded || filtered.OMNIROUTE_BASE_URL!==url || filtered.OMNIROUTE_API_KEY!==key ||
-    launchControls.some(name=>filtered[name]!==process.env[name])) {
+  if(blocked.length) {
     process.env[refused]='1';
-    throw new Error(`Project dotenv cannot supply or shadow protected omniroute gateway, credential, privacy, quota, compression, media, job, lease or other opt-in settings, the OMP profile, directories or auth broker. ${recovery}`);
+    throw new Error(`Project dotenv cannot supply or shadow protected settings: ${blocked.join(', ')}. ${recovery}`);
   }
   // A new profile may not have a URL until /login. Capture only the trusted
   // controls now; never consult fresh project variables during sign-in.
@@ -158,7 +161,15 @@ export async function installOmniRoute(pi:ExtensionAPI,settings:Record<string,st
   }
   try {
     load=settings===process.env?await launchConfig():(input,url)=>readConfig({...input,OMNIROUTE_BASE_URL:input.OMNIROUTE_BASE_URL||url});
-    if(settings===process.env)profile=await activeProfile();
+    if(settings===process.env){
+      profile=await activeProfile();
+      // Extension discovery receives only the key, not OMP's provider-aware
+      // transport. Apply the same proxy selection to our own gateway calls.
+      if(process.versions.bun && (settings.PI_PROXY_OMNIROUTE || settings.PI_PROXY)){
+        const {wrapFetchForProxy}=await import('@oh-my-pi/pi-ai/utils/proxy');
+        fetchImpl=wrapFetchForProxy(fetchImpl,PROVIDER);
+      }
+    }
     env.OMNIROUTE_API_KEY=validCredential(settings.OMNIROUTE_API_KEY);
     if(isLaunchCredential(env.OMNIROUTE_API_KEY)){
       const note='The gateway launcher owns omniroute for this session. Temporary credentials cannot be saved. Open OMP directly for /login omniroute.';

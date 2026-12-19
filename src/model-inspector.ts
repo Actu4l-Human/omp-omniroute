@@ -1,6 +1,6 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {directMediaRoute,PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
@@ -44,7 +44,58 @@ export function inspectedModel(catalog:Catalog,{id,speech}:Target,registered?:Mo
     ...(hasVerifiedVideoRead(model)?{videoRead:true}:video?{videoInputEvidence:video}:{})};
   if(details.kind!=='chat')return {selector,details,reasons,mapping};
   const manual=manualCompaction(details),caution=structuredOutputCaution(model,details);
-  return {selector,details,reasons,mapping:{...mapping,...(caution?{structuredOutputCaution:caution}:{}),reasoning:reasoningEvidence(id,details,model),...(manual?{manualCompaction:manual}:{})}};
+  return {selector,details,reasons,mapping:{...mapping,...(caution?{structuredOutputCaution:caution}:{}),reasoning:reasoningEvidence(id,details,model),
+    capabilitySupport:capabilitySupport(model,details),...(manual?{manualCompaction:manual}:{})}};
+}
+
+/** `host-gated`: OMP has a lane for this route, but only after deployment, freshness and trust checks pass. */
+export type CapabilityClass='native-mapped'|'gateway-advertised'|'host-gated'|'override-required'|'unsupported'|'not-reported';
+export const capabilityClassLabels:Readonly<Record<CapabilityClass,string>>={'native-mapped':'Native mapped',
+  'gateway-advertised':'Gateway advertised only','host-gated':'Host supported if verified','override-required':'Override required',
+  unsupported:'Unsupported','not-reported':'Not reported'};
+export interface CapabilityVerdict {class:CapabilityClass;evidence?:string}
+export interface CapabilitySupport {
+  tools:CapabilityVerdict;structuredOutput:CapabilityVerdict;vision:CapabilityVerdict;reasoning:CapabilityVerdict;
+  audioInput?:CapabilityVerdict;videoRead?:CapabilityVerdict;
+}
+
+/** What OMP receives on this mapping, kept apart from what the gateway reports. Never inferred from model names or vendor flags. */
+export function capabilitySupport(model:OmniRouteModel,details:ModelMetadata):CapabilitySupport {
+  const {raw,appliedOverrides:applied,tools,structuredOutput}=details;
+  const caps=asRecord(raw.capabilities),modalities=Array.isArray(raw.input_modalities)?raw.input_modalities:undefined;
+  const visionSource=visionEvidence(details),overrideReasoning=reportedReasoning(applied?.capabilities),gatewayReasoning=reportedReasoning(caps);
+  const direct=directMediaRoute(model.id,model.api,raw);
+  const support:CapabilitySupport={
+    tools:tools===null?{class:'not-reported',evidence:'OMP may still send tools; route unverified'}:
+      {class:tools?'native-mapped':'unsupported',evidence:applied?.capabilities?.tool_calling===undefined?'reported by gateway':'override'},
+    // OMP has no structured-output model capability; the extension never maps the report.
+    structuredOutput:structuredOutput===undefined?{class:'not-reported'}:
+      structuredOutput?{class:'gateway-advertised',evidence:'reported yes · route unverified'}:{class:'unsupported',evidence:'reported no'},
+    vision:model.input.includes('image')?{class:'native-mapped',evidence:visionSource==='override'?'override':'reported by gateway'}:
+      visionSource==='override'?((modalities?modalities.includes('image'):caps?.vision===true)?
+        {class:'gateway-advertised',evidence:'override removes image input'}:{class:'unsupported',evidence:'text only · override'}):
+      visionSource==='reported'?{class:'unsupported',evidence:'text only · reported by gateway'}:{class:'not-reported',evidence:'text only'},
+    reasoning:model.reasoning?{class:'native-mapped',evidence:overrideReasoning!==null?'override':gatewayReasoning!==null?'reported by gateway':'effort tiers reported'}:
+      details.fixedEffort==='none'?{class:'unsupported',evidence:'fixed off'}:
+      overrideReasoning===false?{class:'unsupported',evidence:'override'}:
+      details.fixedEffort || details.alwaysReasons?{class:'gateway-advertised',evidence:'gateway applies reasoning · not adjustable in OMP'}:
+      gatewayReasoning===true?{class:'gateway-advertised',evidence:'reported yes · no OMP effort mapping'}:
+      gatewayReasoning===false?{class:'unsupported',evidence:'reported no'}:{class:'not-reported'},
+  };
+  if(model.input.includes('audio'))support.audioInput={class:'native-mapped',evidence:'verified direct Responses'};
+  else if(modalities?.includes('audio'))support.audioInput=!direct?{class:'gateway-advertised',evidence:'no OMP audio lane on this route'}:
+    applied?.verified_audio_input?{class:'host-gated',evidence:'override set; multimodal or freshness gate unmet'}:
+    {class:'override-required',evidence:'trusted verified_audio_input; host gates apply'};
+  if(hasVerifiedVideoRead(model))support.videoRead={class:'native-mapped',evidence:'video_read with frame and audio extraction'};
+  else if(caps?.video_read===true){
+    // video_read also needs explicit tools, image input and an advertised audio input on the same route.
+    const eligible=direct && tools===true && model.input.includes('image') && !!modalities?.includes('audio');
+    support.videoRead=!direct?{class:'gateway-advertised',evidence:'no OMP video_read lane on this route'}:
+      !eligible?{class:'gateway-advertised',evidence:'video_read also needs tools, image and audio input'}:
+      applied?.verified_video_read?{class:'host-gated',evidence:'override set; multimodal, freshness or audio gate unmet'}:
+      {class:'override-required',evidence:'trusted verified_video_read and verified audio'};
+  }
+  return support;
 }
 
 function reportedReasoning(caps:Record<string,unknown>|undefined): boolean|null {

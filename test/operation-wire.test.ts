@@ -39,6 +39,8 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
       return send({object:'file',id:file,purpose:'batch',filename:data.name,bytes:data.size});
     }
     if(bytes.length)bodies.push(JSON.parse(bytes.toString()));
+    if(route==='POST /team/v1/models/query')return send({object:'list',data:[{id:'vendor/new',owned_by:'vendor',name:secret,
+      type:'chat',context_length:256000,capabilities:{vision:true,tool_calling:true}}]});
     if(route==='POST /team/v1/search')return send({provider:'deepseek-search',results:[{title:'Search hit',url:'https://example.com/doc'}],usage:{queries_used:1}});
     if(route==='POST /team/v1/web/fetch')return send({provider:'jina-reader',content:'',links:['https://example.com/doc','https://example.com/doc','http://localhost/bad']});
     if(route==='GET /team/v1/me/quota/codex'){res.statusCode=403;return send({message:secret});}
@@ -119,6 +121,15 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
     {url:'https://example.com/',format:'links',provider:'jina-reader',depth:0,include_metadata:true},
   ]);
   assert.equal(await readFile(join(cwd,'links.txt'),'utf8'),'https://example.com/doc\n');
+  const count=confirmations.length;
+  await reopened('model','query --vision --tools --context 128k --limit 5');
+  assert.equal(paths.at(-1),'POST /team/v1/models/query');
+  const query=bodies.at(-1);
+  assert.ok(query && typeof query==='object' && 'capabilities' in query && Array.isArray(query.capabilities));
+  assert.deepEqual(new Set(query.capabilities),new Set(['vision','tool_calling']));
+  assert.partialDeepStrictEqual(query,{min_context:128000,limit:5});
+  assert.match(notices.at(-1)!,/vendor\/new/);
+  assert.equal(confirmations.length,count);
   const prefs=join(profile.agentDir,'omniroute');
   const saved=await Promise.all((await readdir(prefs)).map(path=>readFile(join(prefs,path),'utf8')));
   for(const value of [...notices,...confirmations,...saved]){

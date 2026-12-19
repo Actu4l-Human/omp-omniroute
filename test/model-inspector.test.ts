@@ -4,6 +4,7 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {chooseModel,inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
+import {tierObservation,type ModelTierInspection} from '../src/model-diagnostics.ts';
 import type {ModelOverride} from '../src/overrides.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid'});
@@ -143,6 +144,98 @@ test('only fresh verified Responses video read supersedes the advertised input w
       assert.equal(mapping.videoInputEvidence,advertisedVideoInput);
     }
   }
+});
+
+test('capability support separates native mappings, gateway-only reports, unsupported and missing evidence',()=>{
+  const cases:[string,Record<string,unknown>,Record<string,unknown>,ModelOverride?][]=[
+    ['reported support',{id,api_format:'responses',capabilities:{tool_calling:true,vision:true,structured_output:true,reasoning:true,effort_tiers:['low','high']}},{
+      tools:{class:'native-mapped',evidence:'reported by gateway'},
+      structuredOutput:{class:'gateway-advertised',evidence:'reported yes · route unverified'},
+      vision:{class:'native-mapped',evidence:'reported by gateway'},
+      reasoning:{class:'native-mapped',evidence:'reported by gateway'}}],
+    ['missing evidence',{id:'lab/plain'},{
+      tools:{class:'not-reported',evidence:'OMP may still send tools; route unverified'},
+      structuredOutput:{class:'not-reported'},vision:{class:'not-reported',evidence:'text only'},reasoning:{class:'not-reported'}}],
+    ['reported absence',{id:'lab/none',capabilities:{tool_calling:false,vision:false,structured_output:false,reasoning:false}},{
+      tools:{class:'unsupported',evidence:'reported by gateway'},structuredOutput:{class:'unsupported',evidence:'reported no'},
+      vision:{class:'unsupported',evidence:'text only · reported by gateway'},reasoning:{class:'unsupported',evidence:'reported no'}}],
+    ['overrides',{id:'lab/override',capabilities:{tool_calling:true,reasoning:true,effort_tiers:['high']}},{
+      tools:{class:'unsupported',evidence:'override'},vision:{class:'native-mapped',evidence:'override'},
+      reasoning:{class:'unsupported',evidence:'override'}},{capabilities:{tool_calling:false,vision:true,reasoning:false}}],
+    ['override removes advertised images',{id:'lab/images',input_modalities:['text','image']},{
+      vision:{class:'gateway-advertised',evidence:'override removes image input'}},{input_modalities:['text']}],
+    ['fixed-off route',{id:'no-think/lab-model',capabilities:{reasoning:true,effort_tiers:['high']}},{
+      reasoning:{class:'unsupported',evidence:'fixed off'}}],
+  ];
+  for(const [label,row,expected,override] of cases){
+    const catalog=mapCatalog({data:[row]},{...config,requireTools:false},override?{[row.id as string]:override}:{},true);
+    const mapping=inspectedModel(catalog,{id:row.id as string,speech:false})?.mapping;
+    assert.ok(mapping && 'capabilitySupport' in mapping,label);
+    for(const [name,verdict] of Object.entries(expected))
+      assert.deepEqual((mapping.capabilitySupport as Record<string,unknown>)[name],verdict,`${label}: ${name}`);
+    assert.equal('audioInput' in mapping.capabilitySupport,false,label);
+    assert.equal('videoRead' in mapping.capabilitySupport,false,label);
+  }
+  const embedding=mapCatalog({data:[{id:'lab/embed',type:'embedding',capabilities:{tool_calling:true}}]},config,{},true);
+  assert.equal('capabilitySupport' in (inspectedModel(embedding,{id:'lab/embed',speech:false})?.mapping??{}),false);
+});
+
+test('audio and video support require a verifiable direct Responses lane before suggesting an override',()=>{
+  const relay='relay/media';
+  const media={owned_by:'relay',api_format:'responses',supported_endpoints:['responses'],context_length:8000,
+    input_modalities:['text','image','audio','video'],capabilities:{tool_calling:true,video_read:true}};
+  const support=(rows:Record<string,unknown>[],target:string,overrides:Record<string,ModelOverride>={},fresh=true,native=true)=>{
+    const catalog=mapCatalog({data:rows},{...config,multimodal:true},overrides,native,{trustedOverrides:true,multimodalHost:true,fresh});
+    const mapping=inspectedModel(catalog,{id:target,speech:false})?.mapping;
+    assert.ok(mapping && 'capabilitySupport' in mapping);
+    return mapping.capabilitySupport as Record<string,unknown>;
+  };
+  const verified={[relay]:{verified_audio_input:true,verified_video_read:true}};
+  const unverified=support([{id:relay,...media}],relay);
+  assert.deepEqual([unverified.audioInput,unverified.videoRead],[
+    {class:'override-required',evidence:'trusted verified_audio_input; host gates apply'},
+    {class:'override-required',evidence:'trusted verified_video_read and verified audio'}]);
+  const stale=support([{id:relay,...media}],relay,verified,false);
+  assert.deepEqual([stale.audioInput,stale.videoRead],[
+    {class:'host-gated',evidence:'override set; multimodal or freshness gate unmet'},
+    {class:'host-gated',evidence:'override set; multimodal, freshness or audio gate unmet'}]);
+  // Without explicit tools the route cannot read video even with an override, so none is suggested.
+  const toolless=support([{id:relay,...media,capabilities:{video_read:true}}],relay,{},true);
+  assert.deepEqual(toolless.videoRead,{class:'gateway-advertised',evidence:'video_read also needs tools, image and audio input'});
+  const active=support([{id:relay,...media}],relay,verified);
+  assert.deepEqual([active.audioInput,active.videoRead],[
+    {class:'native-mapped',evidence:'verified direct Responses'},
+    {class:'native-mapped',evidence:'video_read with frame and audio extraction'}]);
+  // Codex, Chat and translated lanes have no OMP audio or video_read path, so an override would not help.
+  const advertised={class:'gateway-advertised',evidence:'no OMP audio lane on this route'};
+  const video={class:'gateway-advertised',evidence:'no OMP video_read lane on this route'};
+  for(const [label,row,native] of [
+    ['codex',{...media,id:'cx/gpt-media',owned_by:'codex'},true],
+    ['chat lane',{...media,id:'relay/chat',api_format:'chat',supported_endpoints:['chat']},true],
+    ['translated lane',{...media,id:'relay/legacy'},false],
+  ] as const){
+    const result=support([row],row.id,{[row.id]:{verified_audio_input:true,verified_video_read:true}},true,native);
+    assert.deepEqual(result.audioInput,advertised,label);
+    assert.deepEqual(result.videoRead,video,label);
+  }
+});
+
+test('tier observations keep requested, reported and missing evidence apart and never echo unrecognized values',()=>{
+  const cases:[ModelTierInspection,string][]=[
+    [{requestedModel:id,requestedTier:'priority',servedTier:'default'},'Requested: priority · Reported: default · Mismatch: not confirmed'],
+    [{requestedModel:id,requestedTier:'default',servedTier:'priority'},'Requested: default · Reported: priority · Mismatch: not confirmed'],
+    [{requestedModel:id,requestedTier:'priority',servedTier:'priority'},'Requested: priority · Reported: priority · not proof of service'],
+    [{requestedModel:id,requestedTier:'flex',servedTier:'unknown'},'Requested: flex · Reported: not reported · not confirmed'],
+    [{requestedModel:id,requestedTier:'not-requested',servedTier:'default'},'Requested: none · Reported: default'],
+    [{requestedModel:id,servedTier:'unknown'},'Requested: unobserved · Reported: not reported'],
+    [{requestedModel:id,requestedTier:'other',servedTier:'flex'},'Requested: unrecognized · Reported: flex'],
+    [{requestedModel:id,requestedTier:'priority',servedTier:'standard'},'Requested: priority · Reported: standard · not comparable'],
+    [{requestedModel:id,requestedTier:'fast',servedTier:'standard'},'Requested: fast · Reported: standard · Mismatch: not confirmed'],
+    [{requestedModel:id,requestedTier:'auto',servedTier:'default'},'Requested: auto · Reported: default'],
+    [{requestedModel:id,requestedTier:'sk-live-private-token',servedTier:'Bearer private-secret'} as unknown as ModelTierInspection,
+      'Requested: unrecognized · Reported: not reported'],
+  ];
+  for(const [inspection,expected] of cases)assert.equal(tierObservation(inspection),expected);
 });
 
 test('fallback picker distinguishes reported structured output from missing and inapplicable metadata',async()=>{

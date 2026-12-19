@@ -1,11 +1,14 @@
 import {expect,test} from 'bun:test';
 import type {CompactionPreparation,SessionEntry} from '@oh-my-pi/pi-agent-core/compaction';
 import {type Context,type Model} from '@oh-my-pi/pi-ai';
+import {VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import * as native from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {buildSessionContext} from '@oh-my-pi/pi-coding-agent/session/session-context';
-import {defaultConvertToLlm} from '@oh-my-pi/pi-agent-core/compaction';
+import {defaultConvertToLlm,prepareCompaction} from '@oh-my-pi/pi-agent-core/compaction';
+import {convertToLlm} from '@oh-my-pi/pi-coding-agent/session/messages';
 import {guardRemoteCompactionReplay,runRemoteCompaction,type RemoteCompactionInput} from '../src/compaction.ts';
 
 const key='fixture-current-key',id='openai/gpt-5.5',path='/relay/v1/responses';
@@ -144,6 +147,67 @@ for(const mode of ['v1','v2'] as const){
       expect(again.filter(item=>item.type==='compaction')).toEqual([expect.objectContaining({encrypted_content:compactItem.encrypted_content})]);
       expect(JSON.stringify(again)).not.toContain('omnirouteCompactionScope');
       expect(again.filter(item=>item.type==='compaction_trigger')).toEqual(mode==='v1'?[]:[{type:'compaction_trigger'}]);
+    });
+  });
+}
+
+for(const mode of ['v1','v2'] as const){
+  if(compareVersions(VERSION,'19.8.3')>=0)test(`native ${mode} compaction never sends context-excluded executions or cards`,async()=>{
+    const execution={exitCode:0,cancelled:false,truncated:false,timestamp:1};
+    const branch:SessionEntry[]=[
+      entries[0]!,
+      {type:'message',id:'visible-bash',parentId:'user-old',timestamp,
+        message:{...execution,role:'bashExecution',command:'echo diagnostic',output:'Visible shell output'}},
+      {type:'message',id:'hidden-bash',parentId:'visible-bash',timestamp,
+        message:{...execution,role:'bashExecution',command:'echo hidden shell command',output:'Hidden shell output',excludeFromContext:true}},
+      {type:'message',id:'hidden-python',parentId:'hidden-bash',timestamp,
+        message:{...execution,role:'pythonExecution',code:'print("hidden Python command")',output:'Hidden Python output',excludeFromContext:true}},
+      {type:'custom_message',id:'hidden-card',parentId:'hidden-python',timestamp,customType:'omniroute-result',
+        content:'Hidden card contents',details:{path:'hidden-card-path'},display:true,excludeFromContext:true},
+      {...entries[1]!,parentId:'hidden-card'},
+    ];
+    await loopback(()=>compactResponse(mode),async(baseUrl,calls)=>{
+      const input=fixture(baseUrl,mode);
+      const prepared=prepareCompaction(branch,preparation.settings,input.model);
+      if(!prepared)throw new Error('Fixture did not produce a compaction boundary');
+      await runRemoteCompaction({...input,preparation:prepared,convertToLlm:messages=>convertToLlm(messages,input.model)});
+      expect(calls.map(call=>call.path)).toEqual([mode==='v1'?`${path}/compact`:path]);
+      const wire=JSON.stringify(calls[0]!.body.input);
+      expect(wire).toContain(user.content);
+      expect(wire).toContain(retained.content);
+      expect(wire).toContain('Visible shell output');
+      expect(wire).not.toMatch(/hidden (shell|Python|card)|hidden-card-path/i);
+    });
+  });
+
+  test(`native ${mode} cancellation after dispatch discards the remote reply and never replays`,async()=>{
+    const abort=new AbortController();
+    await loopback(()=>{
+      abort.abort();
+      return compactResponse(mode);
+    },async(baseUrl,calls)=>{
+      await expect(runRemoteCompaction(fixture(baseUrl,mode,{signal:AbortSignal.any([abort.signal,AbortSignal.timeout(2500)])})))
+        .rejects.toThrow(/cancelled or timed out after dispatch.*nothing was applied/);
+      expect(calls.map(call=>call.path)).toEqual([mode==='v1'?`${path}/compact`:path]);
+    });
+  });
+
+  test(`native ${mode} rejects an oversized streamed body without replaying or rendering it`,async()=>{
+    const encoder=new TextEncoder();
+    // Padding is valid JSON whitespace or SSE comments: without the byte cap, the response can compact.
+    const chunk=encoder.encode(mode==='v1'?' '.repeat(1024*1024):': private-oversized-material'.padEnd(1024*1024,' ')+'\n\n');
+    await loopback(async()=>{
+      let count=0;
+      const tail=encoder.encode(await compactResponse(mode).text());
+      return new Response(new ReadableStream({pull(controller){
+        if(count++<6)controller.enqueue(chunk);
+        else {controller.enqueue(tail);controller.close();}
+      }}),{headers:{'content-type':mode==='v1'?'application/json':'text/event-stream'}});
+    },async(baseUrl,calls)=>{
+      const error=await runRemoteCompaction(fixture(baseUrl,mode)).then(()=>undefined,String);
+      expect(error).toMatch(/did not produce safe native history.*nothing was applied/);
+      expect(error).not.toContain('private-oversized-material');
+      expect(calls.map(call=>call.path)).toEqual([mode==='v1'?`${path}/compact`:path]);
     });
   });
 }

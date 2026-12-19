@@ -12,7 +12,7 @@ import {scopedSpend} from './session-query.ts';
 import type {UsageInsights} from './usage-insights.ts';
 import type {Catalog,Config} from './catalog.ts';
 import {stableOperatorKey} from './registry-guard.ts';
-import {asRecord,GatewayError,requestOperation,type OperationOptions} from './gateway.ts';
+import {asRecord,GatewayError,isRecoveryTicket,requestOperation,type OperationOptions} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {reserveOperationOutput,readOperationFile,saveOperationFile} from './operation-files.ts';
 import {pickOperationLabel} from './operation-picker.ts';
@@ -71,7 +71,7 @@ export interface Operation {
   hasSecret(value:string):boolean;
   safe(value:unknown,max?:number):string;
   notify(message:string,level?:Level):void;
-  report(report:OperationReport):Promise<void>;
+  report(report:OperationReport,options?:{private:true}):Promise<void>;
   input(label:string,placeholder?:string):Promise<string|undefined>;
   choose(label:string,choices:readonly string[],scope?:'private'):Promise<string|undefined>;
   confirm(title:string,description:string,requests?:number):Promise<boolean>;
@@ -327,18 +327,21 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       receipt=undefined;
     }
     async function request(path:string,options:OperationOptions={},ready?:()=>boolean,leaseOwner?:string){
-      const charged=path.startsWith('me/quota/') && options.method!=='PATCH' || options.method==='POST' && !path.endsWith('/cancel') &&
-        (path!=='session-leases' || asRecord(options.body)?.action==='acquire');
-      const guarded=charged||options.method==='POST'||options.method==='PATCH'||options.method==='DELETE'||path.endsWith('/content')||path==='images/upscale';
+      const shortlist=options.method==='POST' && path==='models/query';
+      const ticket=isRecoveryTicket(path),recovery=options.recovery!==undefined;
       const readOnly=(options.method??'GET')==='GET';
+      const charged=path.startsWith('me/quota/') && options.method!=='PATCH' || !shortlist && options.method==='POST' && !path.endsWith('/cancel') &&
+        (path!=='session-leases' || asRecord(options.body)?.action==='acquire');
+      const guarded=charged||options.method==='POST'&&!shortlist||options.method==='PATCH'||options.method==='DELETE'||path.endsWith('/content')||path==='images/upscale';
       const monitorPath=followUp
         ? readOnly?/^responses\/[\w-]+$/.test(path):path==='responses' && options.method==='POST' && !sentTurn
-        : readOnly?/^(?:responses|batches|fal\/jobs)\/[\w-]+$/.test(path):options.method==='POST' && /^responses\/[\w-]+\/steer$/.test(path);
-      const metadata=readOnly && (/^auto-combo\/[\w:-]+\/candidates$/.test(path) || path==='models/health' && config.retrieval);
+        : readOnly?ticket || /^(?:responses|batches|fal\/jobs)\/[\w-]+$/.test(path):options.method==='POST' && /^responses\/[\w-]+\/steer$/.test(path);
+      const metadata=shortlist || readOnly && (/^auto-combo\/[\w:-]+\/candidates$/.test(path) || path==='models/health' && config.retrieval);
       if(monitor && !monitorPath || tool && (tool.access==='local' || tool.access==='metadata' && !metadata) ||
         path==='search' && !readOnly && (!config.webSearch || !!tool) ||
         path==='embeddings' && !config.retrieval && !config.memorySetup ||
-        (path==='rerank'||path==='chat/completions') && !config.retrieval)
+        (ticket || recovery) && (!config.jobs || !!tool || !!background || !!followUp) ||
+        (path==='rerank'||path==='chat/completions' && !recovery) && !config.retrieval)
         throw refused('That operation is not available in this context.');
       const permit=guarded?approval:undefined;
       if(guarded){
@@ -356,6 +359,12 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
         if(config!==state.config || Date.now()>=permit.expires || !authorized())
           throw refused('Approval expired, settings changed or the agent became busy. No request sent.');
       }
+      if((ticket || recovery) && (state.config!==config || !monitor && (!authorized() || ctx.sessionModes?.getState().plan.status==='active') ||
+        recovery && (config.noLog || !op.catalogCurrent()))){
+        if(monitor)throw cancelled();
+        throw refused('The current settings or session no longer permit this quota recovery action. No request sent.');
+      }
+      if(shortlist && tool && !op.catalogCurrent())throw cancelled();
       const restriction=charged && activity?.guard(ctx,key);
       if(restriction)throw refused(restriction);
       if(charged && (tool || followUp) && insights?.signals(key)?.keyBlocked)throw refused('The latest key-wide allowance is exhausted.');
@@ -366,10 +375,14 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       if(charged && (followUp || tool || inspectedRoute) && !op.catalogCurrent())throw cancelled();
       if(followUp && charged)sentTurn=true;
       flushReceipt();
-      const operation=charged && !monitor && host.receipts && config.inspectRequests && !config.noLog?receiptKinds.get(path):undefined;
+      const operation=charged && !recovery && !monitor && host.receipts && config.inspectRequests && !config.noLog?receiptKinds.get(path):undefined;
       const music=charged && path==='music/generations';
-      let hints:GatewayHints|undefined,bill:number|null|undefined;
-      const transport=operation || music?{...options}:options;
+      let hints:GatewayHints|undefined,bill:number|null|undefined,direct=false;
+      const transport=operation || music || recovery?{...options}:options;
+      if(recovery)transport.onRecoveryResponse=(status,completed)=>{
+        direct=status===200;
+        options.onRecoveryResponse?.(status,completed);
+      };
       if(operation)transport.onHints=value=>{hints=value;};
       // Collect explicit music billing even when the receipt is not visible.
       if(music)transport.onMediaBill=value=>{bill=value;};
@@ -377,7 +390,8 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       // A change to another provider must not lose this receipt or its charge.
       if(generation!==revision())await verify();
       guard();
-      const account=charged && path!=='responses' && !path.endsWith('/steer');
+      // A 202 ticket is not the model result. Its eventual cost belongs to the tracked receipt.
+      const account=recovery?direct:charged && path!=='responses' && !path.endsWith('/steer');
       const reportedUsd=bill===null?undefined:bill??(account || operation?readReportedCost(result):undefined);
       if(account && reportedUsd!==undefined)recordCharge(reportedUsd);
       if(operation){
@@ -503,21 +517,35 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
         if(index<0 || labels.lastIndexOf(choice)!==index || labels[index]!==choices[index])throw refused('This choice is ambiguous or unsafe.');
         return choices[index];
       },
-      async report(data){
-        guard();const report=project(data);let mounted=false;
+      async report(data,options){
+        guard();
         flushReceipt();
+        const privateWarning='Private viewer unavailable. Check the gateway before retrying; a request may already have been accepted.';
+        const privateReady=()=>op.interactive && ctx.sessionModes?.getState().plan.status!=='active';
+        if(options?.private && !privateReady()){
+          if(!tool && !monitor && !job)notify(privateWarning,'warning');
+          return;
+        }
+        const report=project(data);let mounted=false;
         if(job){notify(report.title);return;}
         if(tool){tool.report(report);return;}
         if(interactive() && typeof ctx.ui.custom==='function'){
           try {
             await ctx.ui.custom<void>(async(ui,_theme,_keys,done)=>{
               const {reportPanel}=await import('./report-panel.ts');
+              if(options?.private){
+                await verify();
+                if(!privateReady())throw cancelled();
+              }
               guard();mounted=true;
               return reportPanel(report,()=>ui.size(),done);
             },{overlay:true,signal});
           } catch {if(mounted){notify('The report closed unexpectedly. Reopen it to inspect the results.','warning');return;}}
         }
-        if(!mounted && current())ctx.ui.notify(JSON.stringify(report,null,2),'info');
+        if(!mounted && current()){
+          if(options?.private)notify(privateWarning,'warning');
+          else ctx.ui.notify(JSON.stringify(report,null,2),'info');
+        }
       },
       async read(name,maxBytes){
         requireUi();

@@ -34,7 +34,7 @@ const handled={
 const imageEditModels=imageEditDescriptor.fields.model.enum??[];
 const voices=['elevenlabs','fishaudio','pick','default','favourite','favourites','defaults','clear','remove'];
 const videoActions=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','--background'];
-const jobActions=['start','agent','reattach','watch','status','cancel','steer','result','recover'];
+const jobActions=['start','agent','reattach','watch','status','cancel','steer','result','recover','recoveries','recovery'];
 const terminalEscape=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 // Deliberately narrower than the raw catalog. Suggestions are literal command tokens,
 // not host/file/search syntax, URLs, private handles, or rendered gateway labels.
@@ -177,7 +177,9 @@ export function completeOmniRouteArguments(command:string,prefix:string,snapshot
     case 'media edit':result=imageEdit(words,partial,snapshot);break;
     case 'media voices':result={choices:!words.length?voices:
       words.length===1 && ['pick','default','favourite'].includes(words[0])?voices.slice(0,2):[]};break;
-    case 'jobs':result={choices:words.length?[]:jobActions};break;
+    case 'jobs':
+      if(words[0]==='recovery' && words.length===1)return null;
+      result={choices:words.length?[]:jobActions};break;
     case 'context local':
       result={choices:!words.length && snapshot?chatIds(snapshot,false):[]};break;
     case 'context count':{

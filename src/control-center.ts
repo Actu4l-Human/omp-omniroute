@@ -26,6 +26,7 @@ function choices(menu:CommandRouter,provider:Registration){
   add('overview','usage reconcile','Reconcile costs','Compare this session with gateway records','Read');
   add('overview','doctor','Diagnostics','Check credentials, tools, roles and gateway permissions',usage);
   add('models','model','Model browser','Compare models, select thinking effort and tier, or set context policy');
+  add('models','model query','Gateway shortlist','Read the first matching gateway rows without changing the catalog','Read');
   add('models','context local','Context preflight','Current occupancy, compaction and estimated input price');
   add('models','context count','Count tokens','Use the OMP tokenizer on text you supply, without uploading it');
   add('models','route roles','Model roles','Inspect role assignments and review edits');
@@ -65,6 +66,7 @@ function choices(menu:CommandRouter,provider:Registration){
   add('jobs','jobs monitors','Active monitors','Check local watches and their delivery mode');
   add('jobs','jobs monitors','Stop watching','Stop a local monitor without cancelling remote work','Session','stop');
   add('jobs','jobs','Persistent Responses',config.remoteAgents?'Receipts, remote job actions and Agent Hub':'Receipts and reviewed background Responses jobs','Review');
+  add('jobs','jobs','Quota recoveries','Inspect local receipts for standalone recovery requests','Local','recoveries');
   add('jobs','jobs batches','Batch jobs','Review local receipts, submit work or save batch files','Review');
   add('setup','setup','Connection','Check for a competing gateway configuration');
   add('setup','status','Provider status','Inspect discovery, model and last diagnostic results');

@@ -59,9 +59,11 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   settings.setModelRole('smol','omniroute/runtime');
   const presets=compareVersions(VERSION,'19.6.1')>=0;
   if(presets)settings.setSessionModelPreset({preset:'work',roles:{task:'omniroute/edited',commit:null,advisor:'omniroute/edited'},defaultThinkingLevel:'low'});
-  settings.overrideModelRoles({advisor:'omniroute/runtime',plan:'@slow',vision:'foreign/private,omniroute/preset'});
+  const wildcards=compareVersions(VERSION,'19.8.3')>=0;
+  settings.overrideModelRoles({advisor:'omniroute/runtime',plan:'@slow',vision:'foreign/private,omniroute/preset',
+    ...(wildcards?{wildcard:'omniroute/*',wildfallback:'omniroute/*,omniroute/example/family/chat',missing:'omniroute-speech/*'}:{})});
   const other=Settings.isolated({modelRoles:{slow:'omniroute/wrong-scope'}});
-  const catalog=['preset','edited','runtime','configured'];
+  const catalog=['preset','edited','runtime','configured',...(wildcards?['example/family/chat']:[])];
   const models=[...catalog.map(id=>({id,provider:'omniroute'})),{id:'private',provider:'foreign'}].map(({id,provider})=>buildModel({
     id,provider,name:id,api:'openai-completions',baseUrl:'https://localhost/v1',reasoning:false,input:['text'],
     contextWindow:8192,maxTokens:2048,cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
@@ -98,6 +100,14 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
     tiny:{selectors:[{id:'configured'}]},
     vision:{selectors:[{id:'preset'}],resolution:'other-provider'},
   });
+  if(wildcards){
+    expect(rows.wildcard).toMatchObject({selectors:[{provider:'omniroute',id:'*',scope:'matched',issues:[]}],resolution:'unresolved'});
+    expect(rows.wildcard?.resolved).toBeUndefined();
+    expect(rows.wildfallback).toMatchObject({selectors:[{id:'*',scope:'matched',issues:[]},{id:'example/family/chat'}],
+      resolved:{provider:'omniroute',id:'example/family/chat'}});
+    expect(rows.missing).toMatchObject({selectors:[{provider:'omniroute-speech',scope:'unmatched'}],resolution:'unresolved'});
+    expect(rows.missing?.selectors[0].issues).not.toContain('not-in-catalog');
+  }
   expect(JSON.stringify(report)).not.toMatch(/wrong-scope|foreign|private|not-for-reporting/);
   const pages=doctorView(report!,['fixture-key']).pages;
   const tools=JSON.stringify(pages.find(page=>page.id==='tools'));
@@ -105,6 +115,7 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(tools).not.toMatch(/private|not-for-reporting/);
   const roles=JSON.stringify(pages.find(page=>page.id==='roles'));
   expect(roles).toContain('advisor');expect(roles).toContain('omniroute/runtime');
+  if(wildcards)expect(roles).toMatch(/omniroute\/\*.*matches local OMP scope/);
   expect(roles).not.toMatch(/wrong-scope|foreign|private/);
   expect(requests).toEqual(['/v1/models','/v1/models/health','/v1/me/sessions','/v1/me/usage','/api/usage/om-usage']);
   if(presets){

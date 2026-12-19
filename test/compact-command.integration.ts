@@ -72,6 +72,8 @@ function fixture(change:string,protocol?:'v1'|'v2'){
     if(change==='peer' || change==='after-rotate')credentials.generation++;
     if(change==='after-rotate' || change==='override')authorized='rotated-fixture-key';
     if(change==='after-branch')leaf='later-entry';
+    if(change==='oversized')return new Response('private oversized error',{headers:{'content-length':'5242881',
+      'content-type':mode==='v1'?'application/json':'text/event-stream'}});
     const item={type:'compaction',id:'cmp_fixture',encrypted_content:'opaque-replacement'};
     const response={id:'resp_confirmation',output:[item],usage:{input_tokens:8,output_tokens:2,total_tokens:10}};
     if(mode==='v1')return Response.json({...response,object:'response.compaction',created_at:1});
@@ -111,13 +113,18 @@ for(const mode of ['v1','v2'])test(`an approved ${mode} command displays progres
   assertForegroundProgress(result.progress);
 });
 
-for(const mode of ['v1','v2'] as const)for(const change of ['host-reject','host-abort'])test(`an approved ${mode} command clears progress on ${change} without replay or a success notice`,async()=>{
+for(const mode of ['v1','v2'] as const)for(const change of ['host-reject','host-abort','oversized'])test(`an approved ${mode} command clears progress on ${change} without replay or a success notice`,async()=>{
   const result=await fixture(change,mode).run();
   assert.equal(result.compactions,1);
   assertForegroundProgress(result.progress);
   assert.deepEqual(result.notices,['Native compaction was not confirmed. Check the history and gateway before retrying; the request may have been billed.']);
-  if(change==='host-abort')assert.deepEqual(result.results,[{cancel:true}]);
-  else assert.match(JSON.stringify(result.results[0]),/opaque-replacement/);
+  if(change==='host-reject'){
+    assert.match(JSON.stringify(result.results[0]),/opaque-replacement/);
+    assert.equal(result.journal.length,1);
+  }else{
+    assert.deepEqual(result.results,[{cancel:true}]);
+    assert.deepEqual(result.journal,[]);
+  }
 });
 
 for(const mode of ['v1','v2'] as const)test(`paid ${mode} replies survive unrelated credential activity but cannot replace history after a key or branch switch`,async()=>{

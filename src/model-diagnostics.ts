@@ -1,9 +1,25 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import {isExplicitLegacyGeminiRow,modelTokenizers} from './model-metadata.ts';
 import {PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
-import type {RequestRecord} from './telemetry.ts';
+import type {RequestRecord,Tier} from './telemetry.ts';
 
 export type ModelTierInspection=Pick<RequestRecord,'requestedModel'|'requestedTier'|'servedTier'>;
+
+// Typed against telemetry's closed Tier union so a new literal must be classified here too.
+const tierProtocols:Readonly<Record<Tier,'openai'|'claude'>>={auto:'openai',default:'openai',flex:'openai',scale:'openai',
+  priority:'openai',ultrafast:'openai',fast:'claude',standard:'claude'};
+
+/** Requested is the observed wire field; reported is the response's own field. Neither proves service, and only allowlisted literals are shown. */
+export function tierObservation({requestedTier,servedTier}:ModelTierInspection):string {
+  const sent=requestedTier!==undefined && Object.hasOwn(tierProtocols,requestedTier)?requestedTier as Tier:undefined;
+  const reported=servedTier!==undefined && Object.hasOwn(tierProtocols,servedTier)?servedTier as Tier:undefined;
+  const parts=[`Requested: ${sent??(requestedTier===undefined?'unobserved':requestedTier==='not-requested'?'none':'unrecognized')}`,
+    `Reported: ${reported??'not reported'}`];
+  // `auto` asks the gateway to choose, so any reported tier is consistent with it.
+  if(sent && sent!=='auto')parts.push(!reported?'not confirmed':tierProtocols[sent]!==tierProtocols[reported]?
+    'not comparable':sent===reported?'not proof of service':'Mismatch: not confirmed');
+  return parts.join(' · ');
+}
 
 /** A displayed registry ID is not proof of what OMP will serialize. A role
  * can also inherit its effort, so every selectable backing ID must agree. */

@@ -27,6 +27,10 @@ for(const choice of ['enter','escape','retired','search','rotated','invalid','dr
       const {items}=await source.search('model browse',undefined,opts.signal);
       expect(items.map((row:any)=>row.label)).toEqual(['Model browser']);
       expect(items[0].description).toContain('/omniroute model');
+      const query=await source.search('gateway shortlist',undefined,opts.signal);
+      expect(query.items[0].description).toContain('/omniroute model query · Read');
+      const receipts=await source.search('quota recoveries',undefined,opts.signal);
+      expect(receipts.items[0].description).toContain('/omniroute jobs recoveries · Local');
       const online=await source.search('classify text',undefined,opts.signal);
       expect(online.items[0].description).toContain('/omniroute online classify');
       expect(online.items[0].description).toMatch(/review/i);
@@ -57,7 +61,7 @@ for(const choice of ['enter','escape','retired','search','rotated','invalid','dr
       }finally{visible=false;term.dispose();}
     }}} as unknown as ExtensionContext;
   const menu=createCommandRouter(pi);
-  for(const name of ['usage','model','online classify','setup widget'] as ActionPath[])menu.add(name,{description:'Inspect '+name,handler:async()=>{
+  for(const name of ['usage','model','model query','jobs','online classify','setup widget'] as ActionPath[])menu.add(name,{description:'Inspect '+name,handler:async()=>{
     expect(visible).toBe(false);actions.push(name);
   }});
   registerControlCenter(menu,provider as any,{overview:()=>({requests:0})} as any);

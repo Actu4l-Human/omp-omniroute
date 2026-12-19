@@ -1,6 +1,7 @@
 import {expect,test} from 'bun:test';
 import {setImmediate as nextTurn} from 'node:timers/promises';
-import type {AssistantMessage,Context,Model,StreamOptions} from '@oh-my-pi/pi-ai';
+import {streamSimple,type AssistantMessage,type Context,type Model,type StreamOptions} from '@oh-my-pi/pi-ai';
+import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {VERSION} from '@oh-my-pi/pi-utils';
@@ -112,15 +113,56 @@ for(const [included,native] of [[false,false],[true,false],[true,true]] as const
 const inclusiveUsage={input_tokens:2140,output_tokens:10,total_tokens:2150,
   input_tokens_details:{cached_tokens:40,cache_creation_tokens:2000,cache_creation_in_prompt:true}};
 
-function completedResponses(usage:Record<string,unknown>){
+function completedResponses(usage:Record<string,unknown>,target=pricedResponses){
   const message={type:'message',id:'msg_fixture',role:'assistant',status:'completed',content:[{type:'output_text',text:'ok'}]};
-  const response={id:'resp_fixture',model:pricedResponses.id};
+  const response={id:'resp_fixture',model:target.id};
   return sse('translated',frame({type:'response.created',response:{...response,status:'in_progress'}})+
     frame({type:'response.output_item.added',output_index:0,item:{...message,content:[]}})+
     frame({type:'response.output_text.delta',item_id:message.id,output_index:0,content_index:0,delta:'ok'})+
     frame({type:'response.output_item.done',output_index:0,item:message})+
     frame({type:'response.completed',response:{...response,status:'completed',output:[message],usage}}));
 }
+
+if(compareVersions(VERSION,'19.8.3')>=0)test('native cache replay preserves Responses and adaptive Claude probe budgets through OmniRoute',async()=>{
+  const adapter=createOmniRouteStream({getSettings:()=>({...config,stickySessions:true,inspectRequests:true})},builtins);
+  const previous=getProviderHooks('omniroute');
+  setProviderHooks('omniroute',{stream:adapter.native!});
+  try{
+    const claude=model({id:'cc/claude-sonnet-5-5',owned_by:'claude',root:'claude-sonnet-5-5',api_format:'messages',
+      max_output_tokens:8192,capabilities:{reasoning:true,effort_tiers:['low','medium','high']}});
+    const claims:{path:string;body:Record<string,unknown>}[]=[];
+    const replayUsage={input_tokens:8,output_tokens:1,total_tokens:9};
+    const anthropicReply=()=>{
+      const event=(type:string,data:object)=>`event: ${type}\n${frame({type,...data})}`;
+      return sse('claude-replay',event('message_start',{message:{id:'msg_fixture',type:'message',role:'assistant',model:claude.id,
+        content:[],usage:{input_tokens:8,output_tokens:0}}})+
+        event('content_block_start',{index:0,content_block:{type:'text',text:''}})+
+        event('content_block_delta',{index:0,delta:{type:'text_delta',text:'ok'}})+event('content_block_stop',{index:0})+
+        event('message_delta',{delta:{stop_reason:'end_turn'},usage:{output_tokens:1}})+event('message_stop',{}));
+    };
+    const sessionId='01965a7d-0800-7000-8000-000000000041';
+    for(const [target,reply] of [[responses,()=>completedResponses(replayUsage,responses)],[claude,anthropicReply]] as const){
+      for(const cacheReplay of [false,true]){
+        const stream=streamSimple(target,context,{cacheReplay,maxTokens:1,reasoning:'low',sessionId,cacheRetention:'short',
+          apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+            const request=new Request(input,init);
+            const body=await request.json() as Record<string,unknown>;
+            claims.push({path:new URL(request.url).pathname,body});
+            expect(JSON.stringify(body)).not.toContain(sessionId);
+            return reply();
+          }});
+        expect(await stream.result()).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
+      }
+    }
+    expect(claims).toMatchObject([
+      {path:'/v1/responses',body:{model:responses.id,max_output_tokens:1,prompt_cache_key:'omp-c3b4f1f2acfeb456c11b95a498c67185'}},
+      {path:'/v1/responses',body:{model:responses.id,max_output_tokens:16,prompt_cache_key:'omp-c3b4f1f2acfeb456c11b95a498c67185'}},
+      {path:'/v1/messages',body:{model:claude.id,max_tokens:4097,thinking:{type:'adaptive'},output_config:{effort:'low'}}},
+      {path:'/v1/messages',body:{model:claude.id,max_tokens:1,thinking:{type:'adaptive'},output_config:{effort:'low'}}},
+    ]);
+    for(const {body} of claims.slice(2))expect(body.thinking).not.toHaveProperty('budget_tokens');
+  }finally{setProviderHooks('omniroute',previous);}
+},5000);
 
 for(const inspectRequests of [true,false]){
   test(`native strict-tool latch reaches the original callback even when the replay fails (inspection=${inspectRequests})`,async()=>{

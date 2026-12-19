@@ -403,14 +403,14 @@ test('credential-bearing catalog IDs never reach OMP cache rows or accepted and 
   const models=await h.discover();
   assert.deepEqual(models.map(model=>model.id),['safe']);
   const choices=()=>h.command().getArgumentCompletions!('model ');
-  assert.equal(choices(),null,'unbound discovery has no current session to authorize suggestions');
+  assert.deepEqual(choices()?.map(choice=>choice.value),['model query'],'unbound discovery may offer the static action but no catalog IDs');
   const statuses:string[]=[];
   h.ctx.ui.setStatus=(_id,status)=>{if(status)statuses.push(status);};
   Object.assign(h.ctx,{hasUI:true,mode:'tui',setInterval:()=>1,clearTimer:()=>{}});
   await h.emitSession('session_switch');
   t.after(()=>h.shutdown());
-  assert.deepEqual(choices()?.map(choice=>choice.value),['model safe']);
-  for(const secret of secrets)assert.ok(!statuses.join(' ').includes(secret));
+  assert.deepEqual(choices()?.map(choice=>choice.value),['model query','model safe']);
+  for(const secret of secrets)assert.ok(!JSON.stringify([statuses,choices()]).includes(secret));
 });
 
 function echoedCatalog(url:URL) {

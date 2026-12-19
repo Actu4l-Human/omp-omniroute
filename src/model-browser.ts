@@ -1,13 +1,15 @@
 import {createHash} from 'node:crypto';
-import {realizesPriorityServiceTier,serviceTierFamily,type Model,type ServiceTier} from '@oh-my-pi/pi-ai';
+import type {Model,ServiceTier,ServiceTierByFamily,ServiceTierFamily} from '@oh-my-pi/pi-ai';
 import {signal,type JSXNode,type KeyEvent,type TextEdit} from '@oh-my-pi/pi-tui';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import {button,node,text} from './dashboard-ui.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {hasVerifiedVideoRead,videoInputEvidence,inspectedHostModel,manualCompaction,modelDiagnostics,structuredOutputCaution,preservesWireId,type ModelTierInspection} from './model-diagnostics.ts';
-import {modelFilters,modelProviders,reasoningEvidence,visionEvidence,type ModelChoice} from './model-inspector.ts';
-import {gatewayTierRoute,modelSwitchCapabilities,sameModel,switchAdvancedOnBranch,type BrowserEffort,type BrowserTier,type ModelControlHost} from './model-switch.ts';
+import {hasVerifiedVideoRead,videoInputEvidence,inspectedHostModel,manualCompaction,modelDiagnostics,structuredOutputCaution,preservesWireId,
+  tierObservation,type ModelTierInspection} from './model-diagnostics.ts';
+import {capabilityClassLabels,capabilitySupport,modelFilters,modelProviders,reasoningEvidence,type CapabilityVerdict,type ModelChoice} from './model-inspector.ts';
+import {gatewayTierRoute,modelSwitchCapabilities,nativeTierToggle,sameModel,switchAdvancedOnBranch,tierPreference,tierRouteEvidence,
+  type BrowserEffort,type BrowserTier,type ModelControlHost,type TierDelivery} from './model-switch.ts';
 import {redactText} from './telemetry.ts';
 
 interface BrowserOptions {
@@ -36,6 +38,9 @@ const searchHint='Name, ID · e.g. structured:yes';
 const nonRepeatingKeys={enter:true,s:true,c:true,f:true,b:true,g:true,v:true,h:true,p:true,e:true,t:true,escape:true};
 const tierNames:Record<ServiceTier|BrowserTier,string>={auto:'Auto',default:'Default',flex:'Flex',scale:'Scale',
   priority:'Priority',ultrafast:'Ultrafast',clear:'Clear override'};
+const familyNames:Record<ServiceTierFamily,string>={openai:'OpenAI',anthropic:'Anthropic',google:'Google',devin:'Devin'};
+const deliveryNotes:Record<TierDelivery,string>={codex:'not wire evidence',unverified:'gateway support unverified',
+  withheld:'withheld for GitHub Copilot','not-sent':'not sent on this mapping'};
 const healthStates=['ok','cooling','disabled','unavailable','unknown','blocked'];
 const number=new Intl.NumberFormat('en-US');
 type View='list'|'filters'|'detail'|'compare'|'confirm';
@@ -72,35 +77,64 @@ function exactModel(choice:ModelChoice,models:Model[],current:BrowserOptions['cu
   if(found && found.api===choice.model.api && (found.kind??'chat')==='chat' && current(found) && (inspectOnly || preservesWireId(found)))return found;
 }
 
-function fastLabel(choice:ModelChoice,model:Model|undefined):string {
-  if(choice.details?.kind!=='chat')return 'Not applicable';
-  if(/^(?:claude\/)?(?:gh|github|ghe-copilot)\//.test(choice.id))return 'Unavailable · gateway adapter strips the tier';
-  if(!model)return 'Unconfirmed · no current selectable mapping';
-  if(!preservesWireId(model))return 'Unconfirmed · OMP can change the wire ID';
-  if(!serviceTierFamily(model) || !realizesPriorityServiceTier('priority',model))return 'Unavailable on this OMP mapping';
-  return gatewayTierRoute(choice,model)?'Eligible to request Priority · serving not confirmed':'Unavailable · gateway tier support is unverified';
+function verdictText({class:kind,evidence}:CapabilityVerdict):string {
+  return evidence?`${capabilityClassLabels[kind]} · ${evidence}`:capabilityClassLabels[kind];
 }
 
-function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog['rejections']):Fact[] {
+/** Host toggle, gateway route evidence, session intent and the last observation stay separate facts. */
+function tierFacts(choice:ModelChoice,model:Model|undefined,tiers:Readonly<ServiceTierByFamily>|undefined,
+  inspection:ModelTierInspection|undefined):Fact[] {
+  const toggle=nativeTierToggle(model),route=tierRouteEvidence(choice);
+  let host:string,verdict:string;
+  if(toggle.state==='unconfirmed')host=verdict=toggle.reason==='wire-id'?'Unconfirmed · OMP can change the wire ID':'Unconfirmed · no current selectable mapping';
+  else if(toggle.state==='unsupported'){
+    // OMP resolves Claude rows to the anthropic family but realizes Fast only for a first-party provider.
+    const claude=toggle.family==='anthropic';
+    host=claude?'Unsupported · Claude Fast is first-party Anthropic only':
+      toggle.family?`Unsupported · OMP sends no ${familyNames[toggle.family]} tier here`:'Unsupported · no OMP tier family for this mapping';
+    verdict=claude?'Unavailable · OMP does not send Claude Fast to this relay':'Unavailable on this OMP mapping';
+  }else{
+    host=`Host supported · ${familyNames[toggle.family]} family · `+[toggle.priority && '/fast Priority',toggle.flex && '/slow Flex'].filter(Boolean).join(', ');
+    const offered=gatewayTierRoute(choice,model)?[toggle.priority && 'Priority',toggle.flex && 'Flex'].filter(Boolean).join(' and '):'';
+    verdict=offered?`Eligible to request ${offered} · serving not confirmed`:'Not offered · gateway tier support is unverified';
+  }
+  const rows:Fact[]=[
+    ['Fast / Flex',route==='copilot-withheld'?'Unavailable · extension withholds service_tier for GitHub Copilot':verdict],
+    ['Native tier toggle',host],
+    ['Gateway tier evidence',route==='copilot-withheld'?'Withheld · extension strips service_tier for GitHub Copilot':
+      route==='codex'?'Codex route · forwarded; key/connection may override':
+      toggle.state==='unsupported'?'Not applicable · OMP sends no tier on this mapping':'Unverified for this route'],
+  ];
+  const preference=tierPreference(choice,model,tiers);
+  if(preference)rows.push(['Tier preference',preference.tier && preference.delivery?
+    `${tierNames[preference.tier]} · ${familyNames[preference.family]} session intent; ${deliveryNotes[preference.delivery]}`:
+    `No session override · ${familyNames[preference.family]} family`]);
+  if(inspection?.requestedModel===choice.id)rows.push(['Last request tier',tierObservation(inspection)]);
+  return rows;
+}
+
+function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog['rejections'],
+  tiers:Readonly<ServiceTierByFamily>|undefined,inspection:ModelTierInspection|undefined):Fact[] {
   const {details,model,id,change}=choice;
   if(!details || !model)return [['Status','Rejected'],['Reason',rejections.get(id)?.join(', ')??'Not mapped']];
-  const {cost,limits,tools,structuredOutput,pricingStatus}=details;
+  const {cost,limits,pricingStatus}=details;
   const rate=pricingStatus==='estimated'?`Estimated $${cost.input} in / $${cost.output} out per 1M tokens`:
     details.creditMetered?'Unknown token price · credit-metered':pricingStatus==='variable'?'Variable · depends on routed model':'Unknown';
-  const vision=model.input.includes('image'),visionSource=visionEvidence(details);
   const rows:Fact[]=[['Pricing',rate],['Kind / API',`${kinds[details.kind]} · ${model.api}`],
     ['Context',!limits?'Not reported':`${number.format(limits.contextWindow)} tokens${limits.contextLength || limits.maxInputTokens?' (mapped from limits)':' (fallback; not reported)'}`]];
   if(limits)rows.push(['Output',`${number.format(limits.maxTokens)} max tokens${limits.maxOutputTokens?' (mapped from limits)':' (fallback; not reported)'}`]);
   if(details.kind==='chat'){
     const evidence=reasoningEvidence(id,details,model),caution=structuredOutputCaution(model,details);
-    rows.push(['Tools',tools===null?'Unknown':`${tools?'Yes':'No'} (${details.appliedOverrides?.capabilities?.tool_calling===undefined?'reported':'override'})`],
-      ['Structured output',structuredOutput===undefined?'Unknown':structuredOutput?'Reported yes · route unverified':'Reported no']);
+    const support=capabilitySupport(model,details),video=videoInputEvidence(model,details);
+    rows.push(['Tools',verdictText(support.tools)],['Structured output',verdictText(support.structuredOutput)]);
     if(caution)rows.push(['Structured output caution',caution]);
-    rows.push(
-      ['Vision',`${vision?'Image input':'Text only'} (${visionSource==='override'?'override':visionSource==='reported'?'mapped from catalog':'vision not reported'})`],
-      ['Reasoning',`${model.reasoning?'Mapped on':'Not mapped on'} · ${evidence.advertised===null?'not reported':evidence.advertised?'reported yes':'reported no'}`],
+    rows.push(['Vision',verdictText(support.vision)]);
+    if(support.audioInput)rows.push(['Audio input',verdictText(support.audioInput)]);
+    if(support.videoRead)rows.push(['Video',verdictText(support.videoRead)]);
+    if(video)rows.push(['Video input evidence',video]);
+    rows.push(['Reasoning',verdictText(support.reasoning)],
       ['Efforts',evidence.fixedEffort?`Fixed ${evidence.fixedEffort}`:evidence.alwaysReasons?'Always reasons':evidence.selectableEfforts.join(', ')||'No selectable efforts'],
-      ['Fast',fastLabel(choice,registered)],
+      ...tierFacts(choice,registered,tiers,inspection),
       ['Off',evidence.off==='none-effort'?'Can request none (serving unconfirmed)':evidence.off==='fixed-off'?'Fixed off':evidence.off==='unavailable'?'Not selectable':'Unconfirmed']);
     if(evidence.mode)rows.push(['Thinking control',evidence.mode]);
     if(evidence.advertisedEfforts?.length)rows.push(['Reported efforts',evidence.advertisedEfforts.join(', ')]);
@@ -118,10 +152,6 @@ function facts(choice:ModelChoice,registered:Model|undefined,rejections:Catalog[
     if(lifetime)rows.push(['Prompt cache lifetime',[lifetime.shortSeconds!==undefined?`short ${number.format(lifetime.shortSeconds)}s`:undefined,
       lifetime.longSeconds!==undefined?`long ${number.format(lifetime.longSeconds)}s`:undefined].filter(Boolean).join(' · ')]);
     if(diagnostics.remoteCompaction)rows.push(['Native remote compaction',diagnostics.remoteCompaction]);
-    if(model.input.includes('audio'))rows.push(['Audio input','Verified direct Responses']);
-    const video=videoInputEvidence(model,details);
-    if(hasVerifiedVideoRead(model))rows.push(['Video','Native video_read · frame and audio extraction']);
-    else if(video)rows.push(['Video input evidence',video]);
   }
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);
@@ -471,11 +501,11 @@ export function modelBrowser(options:BrowserOptions) {
     return action(event.id);
   }
   function details(indices:number[],limit:number,narrow:boolean):JSXNode {
-    const models=options.registered(),active=controls.model();
+    const models=options.registered(),active=controls.model(),tiers=controls.tiers?.get(),inspection=options.latestInspection?.();
     const columns=indices.map(index=>{
       const row=choices[index];
       const selected=inspectedHostModel(active,row.id,row.speech,row.model?.api);
-      return facts(row,selected && current(selected)?selected:exactModel(row,models,current,true),options.rejections);
+      return facts(row,selected && current(selected)?selected:exactModel(row,models,current,true),options.rejections,tiers,inspection);
     });
     const labels=[...new Set(columns.flatMap(items=>items.map(([label])=>label)))];
     const comparable=columns.length>1;
@@ -560,18 +590,20 @@ export function modelBrowser(options:BrowserOptions) {
       const inspection=options.latestInspection?.();
       const currentLabel=active?safe(`${active.provider}/${active.id}`):'No active model';
       const tier=review.currentTier && Object.hasOwn(tierNames,review.currentTier)?tierNames[review.currentTier]:'No override';
-      const requested=inspection?.requestedTier,reported=inspection?.servedTier;
+      // A carried-over family preference is intent for the proposed row, not a request OMP has made.
+      const inherited=review.tiers.length?undefined:tierPreference(row,review.model,controls.tiers?.get());
       body=[text('Review OMP model switch','strong'),
         node('text',{spans:[{t:`Current: ${currentLabel}`,s:'muted'}],wrap:'char',lines:2}),
         node('text',{spans:[{t:`Proposed: ${row.selector}`,s:'accent'}],wrap:'char'}),
         review.efforts.length>0 && text(`Thinking: ${safe(review.currentEffort??'No concrete effort')} → ${review.effort??'Let OMP choose'}`),
         review.efforts.length>0 && button(`effort-${review.revision}`,'E Change thinking effort'),
-        review.tiers.length>0 && text(`Tier: ${tier} → ${review.tier?tierNames[review.tier]:'Unchanged'}`),
+        review.tiers.length>0 && text(`Tier preference: ${tier} → ${review.tier?tierNames[review.tier]:'Unchanged'}`),
         review.tiers.length>0 && node('text',{spans:[{t:'OpenAI family · session scope · serving not guaranteed'+
           (review.tier==='priority'?' · may cost more':''),s:'muted'}],wrap:'word',lines:2}),
         review.tiers.length>0 && button(`tier-${review.revision}`,'T Change tier'),
-        inspection?.requestedModel===row.id && node('text',{spans:[{t:`Last request · Requested: ${safe(requested==='not-requested'?'none':requested??'unobserved')} · `+
-          `Reported: ${safe(!reported || reported==='unknown'?'not reported':reported)}`,s:'muted'}],wrap:'word',lines:2}),
+        !!inherited?.tier && !!inherited.delivery && node('text',{spans:[{t:`Tier preference: ${tierNames[inherited.tier]} `+
+          `(${familyNames[inherited.family]}, inherited) · ${deliveryNotes[inherited.delivery]}`,s:'muted'}],wrap:'word',lines:2}),
+        inspection?.requestedModel===row.id && node('text',{spans:[{t:`Last request · ${tierObservation(inspection)}`,s:'muted'}],wrap:'word',lines:2}),
         text('Enter to apply · Esc to cancel'),button(`confirm-${review.revision}`,'Confirm model switch')];
     }
     else if(view==='detail' && choice())body=[details([shown[listIndex]],factLimit,narrow),

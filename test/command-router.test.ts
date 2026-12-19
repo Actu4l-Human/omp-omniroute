@@ -81,6 +81,7 @@ test('whole-prefix argument completion preserves nested filters and dispatches t
   assert.ok(values('usage se').some(value=>value.trim()==='usage sessions'));
   assert.deepEqual(values('usage sessions --sort cost --or'),['usage sessions --sort cost --order']);
   assert.deepEqual(values('usage spend 3'),['usage spend 30d']);
+  assert.ok(values('model qu').includes('model query'));
   assert.ok(values('setup controls compression o').includes('setup controls compression off'));
   assert.equal(h.credentials,0);assert.deepEqual(h.requests,[]);
   await h.run('  usage   sessions  --limit 10 --sort cost --order asc');
@@ -94,13 +95,16 @@ test('leaf suggestions do not advertise unavailable background, remote-agent or 
     const h=await session({...environment,OMNIROUTE_COMPOSER:enhanced,OMNIROUTE_JOBS:'true',OMNIROUTE_BATCHES:'true',OMNIROUTE_VIDEO:'true'});
     const values=(prefix:string)=>h.complete(prefix).map(item=>item.value.trim());
     assert.ok(values('jobs ').includes('jobs start'));
+    assert.ok(values('jobs rec').includes('jobs recoveries'));
+    assert.ok(values('jobs recovery sta').includes('jobs recovery status'));
+    assert.ok(!values('jobs recovery ').includes('jobs recovery watch'));
     assert.ok(values('context count g').includes('context count gateway'));
     for(const topic of ['jobs ','jobs batches ','media video ','context count ']){
       assert.ok(!values(topic).some(value=>/ (?:--background|agent|reattach|watch|messages)$/.test(value)),topic);
     }
   }
   const enabled=await session({...environment,...optional});
-  for(const value of ['jobs watch','jobs agent','jobs reattach','jobs batches watch','media video --background','context count messages']){
+  for(const value of ['jobs watch','jobs recovery watch','jobs agent','jobs reattach','jobs batches watch','media video --background','context count messages']){
     assert.ok(enabled.complete(value).some(item=>item.value.trim()===value),value);
   }
 });

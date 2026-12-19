@@ -212,8 +212,9 @@ test('quota views share a snapshot, keep distinct accounts and refresh only on r
 });
 
 test('Tern receives safe per-window values when a native tab is selected, without refetching',async()=>{
-  await display('usage','overview',()=>Response.json(snapshot),async(term,_screen,paths)=>{
-    const wire=new Reconciler(term.surface,'usage',{cols:()=>108,rows:()=>32,hasFeature:()=>false},()=>{});
+  await display('usage','overview',()=>Response.json(snapshot),async(term,screen,paths,resize)=>{
+    let cols=108,rows=32;
+    const wire=new Reconciler(term.surface,'usage',{cols:()=>cols,rows:()=>rows,hasFeature:()=>false},()=>{});
     try{
       const summary=JSON.stringify(wire.reconcile().ops);
       expect(summary).toContain('8% left');
@@ -226,6 +227,10 @@ test('Tern receives safe per-window values when a native tab is selected, withou
       expect(details).toContain('6,999');
       expect(details).toContain('90% left');
       expect(details).not.toContain('private-');
+      cols=48;rows=18;resize(cols,rows);
+      const narrow=JSON.stringify(wire.reconcile().ops);
+      expect(narrow).not.toContain('private-');
+      expect(screen()).toContain('90% left');
       expect(paths).toEqual([usage]);
     }finally{wire.dispose();}
   });

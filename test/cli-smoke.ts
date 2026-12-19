@@ -250,6 +250,7 @@ async function gatewayResponse(request:Request){
       const beta=headers.get('anthropic-beta')??'';
       assert.ok(!/claude-code|oauth-|cch=/.test(beta),'Relay must not carry Claude Code/OAuth betas: '+beta);
       assert.equal(headers.get('x-app'),null);
+      assert.equal(headers.get('anthropic-dangerous-direct-browser-access'),null);
       assert.equal(headers.get('anthropic-version'),'2023-06-01');
       assert.deepEqual(records(body.tools).map(tool=>tool.name).filter(name=>name!=='report_issue'),['read']);
       const messages=records(body.messages);
@@ -566,6 +567,18 @@ async function exerciseCli(){
     await rpc.promptAndWait('/omniroute usage json',undefined,5000);
     assert.deepEqual(calls.slice(before),['/api/usage/om-usage'],'Grouped report runs locally, using stored quota only');
     assert.deepEqual(await rpc.setFastMode(true),{enabled:true,active:true});
+    if(satisfiesHost(version.slice(4),'>=19.8.3')){
+      const state=await rpc.getState();
+      assert.equal(state.fastModeSupported,true);
+      assert.equal(state.fastModeEnabled,true);
+      assert.equal(state.fastModeActive,true);
+      assert.equal(state.slowModeSupported,true);
+      assert.equal(state.planModeEnabled,false);
+      assert.equal(state.extendedContextEnabled,false);
+      assert.equal(state.computerActive,false);
+      assert.equal(state.dictationAvailable,false);
+      assert.ok(!state.advisorEnabled || state.advisors.every(item=>!item.model || !('headers' in item.model)));
+    }
     const fast=await rpc.promptAndWait('Run on the fast tier.',undefined,5000);
     assert.ok(JSON.stringify(fast).includes('0.0123'),'Reported cost missing on Fast turn');
     assert.deepEqual(await rpc.setFastMode(false),{enabled:false,active:false});
@@ -573,6 +586,12 @@ async function exerciseCli(){
     assert.equal(await rpc.setSlowMode(true),true);
     await rpc.promptAndWait('Run on the flex tier.',undefined,5000);
     await rpc.setModel('omniroute','fixture-chat');
+    if(satisfiesHost(version.slice(4),'>=19.8.3')){
+      const state=await rpc.getState();
+      assert.equal(state.fastModeSupported,false);
+      assert.equal(state.fastModeActive,false);
+      assert.equal(state.slowModeEnabled,false);
+    }
     await assert.rejects(rpc.setFastMode(true),/Fast mode is unavailable/);
   } finally {await rpc.stop();}
   assertIsolated();
@@ -680,7 +699,7 @@ try{
       const proxy=`http://127.0.0.1:${denyProxy.port}`;
       const address=`127.0.0.1:${server.port}`;
       gatewayUrl=`http://${address}`;
-      proxyEnv={HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,NO_PROXY:address};
+      proxyEnv={HTTP_PROXY:proxy,HTTPS_PROXY:proxy,ALL_PROXY:proxy,PI_PROXY_OMNIROUTE:proxy,NO_PROXY:address};
       await exerciseCli();
     }finally{await denyProxy.stop(true);}
   }finally{await server.stop(true);}

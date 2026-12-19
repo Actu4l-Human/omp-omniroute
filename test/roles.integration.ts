@@ -38,12 +38,12 @@ models.push(buildModel({...models[0],provider:'other',id:'kimi/not-in-gateway'})
 
 interface State {current:boolean;catalogCurrent:boolean;plan?:boolean}
 function operation(settings:Settings,select:(label:string,choices:readonly string[])=>string|undefined,confirm:Operation['confirm'],
- state:State={current:true,catalogCurrent:true},profileDir=settings.getAgentDir()) {
+ state:State={current:true,catalogCurrent:true},profileDir=settings.getAgentDir(),available=models) {
  const reports:OperationReport[]=[];
  const ctx={cwd:settings.getCwd(),agent:{kind:'main'},mode:'tui',hasUI:true,isIdle:()=>true,isProjectTrusted:()=>true,
   sessionModes:{getState:()=>({plan:{status:state.plan?'active':'inactive'}})},
   sessionManager:{getSessionId:()=> 'fixture-session'},modelRegistry:{mirrorInputs:()=>({settings}),
-   getAvailable:()=>models,getProviderModels:()=>models},models:{list:()=>models,current:()=>models[0]}} as unknown as ExtensionCommandContext;
+   getAvailable:()=>available,getProviderModels:()=>models},models:{list:()=>available,current:()=>models[0]}} as unknown as ExtensionCommandContext;
  const op={ctx,profileDir,config,catalog,signal:new AbortController().signal,current:()=>state.current,catalogCurrent:()=>state.catalogCurrent,
   hasSecret:()=>false,safe:(value:unknown)=>String(value),notify:()=>{},report:async(value:OperationReport)=>{reports.push(value);},
   choose:async(label:string,choices:readonly string[])=>select(label,choices),input:async()=>'',confirm} as unknown as Operation;
@@ -70,6 +70,49 @@ test('validates missing API selectors, literal suffix IDs and unsupported modifi
  assert.match(JSON.stringify(reports[0].rows.find(row=>row.cells[0]==='smol')),/speed/i);
  assert.match(JSON.stringify(reports[0].rows.find(row=>row.cells[0]==='task')),/effort.*unsupported/i);
  assert.equal(settings.getModelRole('advisor'),'omniroute/moonshot/k2-test');
+});
+
+test('validates native provider wildcard scope independently of exact role fallbacks',async()=>{
+ const settings=Settings.isolated({modelRoles:{task:'omniroute/*',advisor:'omniroute/*,other/kimi/not-in-gateway',smol:'omniroute/*:high'}});
+ const confirm=async()=>assert.fail('validation prompted for a write');
+ const h=operation(settings,()=>undefined,confirm);
+ await h.run('validate');
+ const [task,advisor,smol]=['task','advisor','smol'].map(role=>h.reports[0].rows.find(row=>row.cells[0]===role)!);
+ assert.equal(task.cells[3],'unresolved'); // Native role resolution does not choose a winner from a glob.
+ assert.equal(advisor.cells[3],'another provider');
+ if(compareVersions(VERSION,'19.8.3')<0){
+  assert.match(task.cells[4],/not-in-catalog/); // The older host keeps its previous interpretation.
+  return;
+ }
+ for(const row of [task,advisor]){
+  assert.match(row.cells[4],/omniroute\/\*.*matches local OMP scope/i);
+  assert.doesNotMatch(JSON.stringify(row),/not-in-catalog|k2-test|k3-test|not-in-gateway/);
+ }
+ assert.match(smol.cells[4],/omniroute\/\*:high.*matches local OMP scope/i);
+ const unavailable=operation(settings,()=>undefined,confirm,undefined,undefined,models.filter(model=>model.provider==='other'));
+ await unavailable.run('validate');
+ const missing=unavailable.reports[0].rows.find(row=>row.cells[0]==='task')!;
+ assert.equal(missing.cells[3],'unresolved');
+ assert.match(missing.cells[4],/omniroute\/\*.*no match in local OMP scope/i);
+ assert.doesNotMatch(JSON.stringify(missing),/not-in-catalog|k2-test/);
+ const other=buildModel({...models[0],provider:'other',id:'omniroute/private-matching-id'});
+ const mixed=operation(settings,()=>undefined,confirm,undefined,undefined,[other]);
+ await mixed.run('validate');
+ const nativeScope=mixed.reports[0].rows.find(row=>row.cells[0]==='task')!;
+ assert.equal(nativeScope.cells[3],'unresolved');
+ assert.match(nativeScope.cells[4],/matches local OMP scope/i); // OMP's ordinary bare-ID glob can match another provider.
+ assert.doesNotMatch(JSON.stringify(nativeScope),/private-matching-id/);
+});
+
+test('wildcard comparison does not substitute a specific model that the role resolver did not choose',async()=>{
+ if(compareVersions(VERSION,'19.8.3')<0)return;
+ const settings=Settings.isolated({modelRoles:{task:'omniroute/*'}});
+ const h=operation(settings,(_label,choices)=>choices.find(choice=>choice==='task'||choice===`omniroute/${better}`),
+  async()=>assert.fail('comparison prompted for a write'));
+ await h.run('compare');
+ const selector=h.reports[0].rows.find(row=>row.cells[0]==='Selector')!;
+ assert.match(selector.cells[1],/omniroute\/\*.*matches local OMP scope/i);
+ assert.equal(selector.cells[2],`omniroute/${better}`);
 });
 
 test('native role inspection follows the host fallback and never exposes unverified routes without a configured pool',async()=>{

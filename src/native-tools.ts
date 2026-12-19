@@ -74,10 +74,11 @@ export async function registerNativeTools(pi:ExtensionAPI,flags:FeatureOptions,s
       async execute(_id,params,signal,update,ctx){
         const start=performance.now();
         let charge:number|undefined;
+        let callAccess=access;
         const result=(state:ToolDetails['state'],message:string,stage?:string)=>({
           content:[{type:'text' as const,text:message}],isError:state==='Not completed',
           details:{state,elapsedMs:Math.max(0,Math.round(performance.now()-start)),cost:paid?
-            charge===undefined?'Charge not reported':`Reported $${Number(charge.toPrecision(8))}`:access==='local'?'Local only':'Metadata only',stage},
+            charge===undefined?'Charge not reported':`Reported $${Number(charge.toPrecision(8))}`:callAccess==='local'?'Local only':'Metadata only',stage},
         });
         const action=actions.get(name);
         if(!action || !host)return result('Not completed','Sign in using /login omniroute before invoking this tool.');
@@ -94,7 +95,8 @@ export async function registerNativeTools(pi:ExtensionAPI,flags:FeatureOptions,s
           const input=JSON.parse(proposal) as Record<string,unknown>;
           const background=input.background===true;
           delete input.background;
-          const tool:NativeCall={access,proposal,
+          if(name==='omniroute_models' && input.source==='gateway')callAccess='metadata';
+          const tool:NativeCall={access:callAccess,proposal,
             notify(text,level){
               if(level!=='info'){failed=true;message=text.slice(0,1024);}
               else if(!failed)message=text.slice(0,2048);

@@ -1135,13 +1135,13 @@ for(const composer of ['true','false'])test(`model and moderation suggestions ex
   assert.deepEqual(visible('online moderate --model pri'),['online moderate --model primary/moderate']);
   assert.equal(reads,before);assert.equal(requests,1);
   credentials.generation++;
-  assert.deepEqual(visible('model '),[]);
+  assert.deepEqual(visible('model '),['model query']);
   assert.deepEqual(visible('online moderate --model '),[]);
   key='new';await h.timers[0]();
   assert.deepEqual(visible('model new/s'),['model new/safe']);
   assert.deepEqual(visible('model primary/'),[]);
   failed=true;await h.timers[0]();
-  assert.deepEqual(visible('model '),[]);
+  assert.deepEqual(visible('model '),['model query']);
   assert.deepEqual(visible('online moderate --model '),[]);
 });
 test('model inspection explains skipped IDs, fallback limits, and qualified selectors',async()=>{

@@ -29,7 +29,11 @@ type RoleIssue='retired-claude-web'|'cached-not-listed'|'not-in-catalog'|'catalo
  'discovery-rejected'|'incompatible-kind'|'vision-unsupported'|'tools-unsupported'|'effort-unsupported'|
  'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp'|'wire-id-overridden';
 interface RoleTarget {provider:string;id:string;kind?:Kind}
-interface RoleSelector extends RoleTarget {effort?:Effort;speed?:Speed;suggestedId?:string;issues:RoleIssue[];rejections?:CatalogSkipReason[]}
+interface RoleSelector extends RoleTarget {
+ effort?:Effort;speed?:Speed;suggestedId?:string;issues:RoleIssue[];rejections?:CatalogSkipReason[];
+ scope?:'matched'|'unmatched'|'unverified';
+}
+type ParsedSelector=Omit<RoleSelector,'issues'> & {scopePattern?:string};
 interface RoleAssignment {
  role:string;source?:'runtime'|'overlay'|'project'|'global'|'default';selectors:RoleSelector[];
  resolved?:RoleTarget;resolution?:'omniroute'|'other-provider'|'unresolved';
@@ -71,7 +75,7 @@ export function displayModelId(value:unknown,secrets:Secrets):value is string {
 // not be those of the calling session (e.g. a child can inherit the registry).
 // Do not load Bun SDK code in Node adapters, or require private subpaths at startup.
 type HostModules=[typeof settingsSdk|undefined,typeof resolverSdk|undefined,typeof rolesSdk|undefined,
- typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined,typeof speedSdk|undefined,typeof presetsSdk|undefined];
+ typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined,typeof speedSdk|undefined,typeof presetsSdk|undefined,boolean];
 export interface RoleSettings {settings?:settingsSdk.Settings;source:RoleDiagnostics['settings'];modules?:HostModules}
 let sdk:Promise<HostModules>|undefined;
 export async function roleSettings(ctx:ExtensionContext,profileDir?:string):Promise<RoleSettings> {
@@ -83,6 +87,7 @@ export async function roleSettings(ctx:ExtensionContext,profileDir?:string):Prom
   import('@oh-my-pi/pi-coding-agent/session/settings').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/service-tier').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-presets').catch(()=>undefined),
+  import('@oh-my-pi/pi-utils').then(({VERSION,compareVersions})=>compareVersions(VERSION,'19.8.3')>=0).catch(()=>false),
  ])):undefined;
  let settings:settingsSdk.Settings|undefined;
  let source:RoleDiagnostics['settings']='unavailable';
@@ -185,7 +190,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  }
  // Always try the exact ID before OMP's optional routing/effort suffixes. An
  // unqualified selector is in scope only if we have evidence it names this gateway.
- function parse(pattern:string):Omit<RoleSelector,'issues'>|undefined {
+ function parse(pattern:string):ParsedSelector|undefined {
   if(!safeId(pattern))return;
   const slash=pattern.indexOf('/');
   const prefix=slash===-1?'':pattern.slice(0,slash).toLowerCase();
@@ -204,7 +209,8 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    id=id.slice(0,colon);
   }
   if(!safeId(id) || (!qualified && !known(name,id) && !retiredClaudeWebId(id) && !replacement(id)))return;
-  return {provider:name,id,...(effort?{effort}:{}),...(speed?{speed}:{})};
+  return {provider:name,id,...(effort?{effort}:{}),...(speed?{speed}:{}),
+   ...(modules?.[7] && qualified && id==='*' && !speed?{scopePattern:pattern}:{})};
  }
  const resolver=modules?.[1];
  function patterns(value:unknown):string[]{
@@ -220,7 +226,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   return (expanded??value.split(',').map(pattern=>pattern.trim()).filter(Boolean)).slice(0,maxPatterns);
  }
  function parseTargets(patterns:string[]){
-  const entries:Omit<RoleSelector,'issues'>[]=[];
+  const entries:ParsedSelector[]=[];
   let hasOther=false;
   for(const pattern of patterns){
    const target=parse(pattern);
@@ -234,7 +240,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   const provenance=settings?.getModelRoleProvenance?.(role)??settings?.getModelRoleSource?.(role);
   return provenance==='runtime'||provenance==='overlay'||provenance==='project'||provenance==='global'||provenance==='default'?provenance:undefined;
  }
- const prepared:{assignment:RoleAssignment;targets:Omit<RoleSelector,'issues'>[];shadowed:Omit<RoleSelector,'issues'>[]}[]=[];
+ const prepared:{assignment:RoleAssignment;targets:ParsedSelector[];shadowed:ParsedSelector[]}[]=[];
  const ids=new Set<string>();
  if(active?.provider===PROVIDER || active?.provider===speechProvider)ids.add(active.id);
  const builtInRoles:readonly string[]=settings?modules?.[2]?.MODEL_ROLE_IDS??[]:[];
@@ -296,7 +302,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   if(routeTargets.length>maxSelectors)assignment.omittedSelectors=routeTargets.length-maxSelectors;
   const limited=routeTargets.slice(0,maxSelectors);
   const shadowed=assignment.presetOverride==='shadowed'?editedTargets.slice(0,maxSelectors):[];
-  for(const {id,provider:name} of [...limited,...shadowed])if(name===PROVIDER || name===speechProvider)ids.add(id);
+  for(const {id,provider:name,scopePattern} of [...limited,...shadowed])if(!scopePattern && (name===PROVIDER || name===speechProvider))ids.add(id);
   prepared.push({assignment,targets:limited,shadowed});
  }
  if(omitted)report.omittedRoles=omitted;
@@ -321,7 +327,20 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   if(!byKind)liveModels.set(model.id,byKind=new Map());
   byKind.set(kind,model);
  }
- function diagnose(target:Omit<RoleSelector,'issues'>,role:string,unresolved=false):RoleSelector {
+ let scopes:Map<string,NonNullable<RoleSelector['scope']>>|undefined;
+ function diagnose(target:ParsedSelector,role:string,unresolved=false):RoleSelector {
+   if(target.scopePattern){
+    // Native scope matching can find candidates, but only the role resolver above can name a selected model.
+    const {scopePattern,...selector}=target;
+    scopes??=new Map();
+    let scope=scopes.get(scopePattern);
+    if(!scope){
+     scope=available && resolver?.filterAvailableModelsByEnabledPatterns?
+      resolver.filterAvailableModelsByEnabledPatterns(available,[scopePattern],settings).length?'matched':'unmatched':'unverified';
+     scopes.set(scopePattern,scope);
+    }
+    return {...selector,scope,issues:scope==='unmatched'?['not-available-in-omp']:[]};
+   }
    const {provider:name,id,effort,speed}=target;
    const registered=cached.get(name)?.get(id)??(current?.provider===name && current.id===id?current:undefined);
    const primary=name===PROVIDER,companion=name===speechProvider;
