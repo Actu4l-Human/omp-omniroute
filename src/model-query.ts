@@ -1,9 +1,9 @@
-import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
-import {catalogKind,skipDescriptions,type Catalog} from './catalog.ts';
+import {skipDescriptions,type Catalog} from './catalog.ts';
+import {catalogKind} from './catalog-row.ts';
 import {commandWords} from './command-args.ts';
-import {asRecord,GatewayError,type OperationOptions} from './gateway.ts';
+import {asRecord,GatewayError,type CatalogAvailability} from './gateway.ts';
 import {inspectLocalModel} from './model-inspector.ts';
-import {isQueryModelId,modelQueryDefaultLimit,validModelQuery,type ModelQueryAvailability} from './model-query-input.ts';
+import {isQueryModelId,modelQueryDefaultLimit,validModelQuery} from './model-query-input.ts';
 import type {Operation,OperationReport} from './operations.ts';
 
 const usage='Usage: /omniroute model query [--vision] [--tools] [--context <tokens|Nk>] [--capability <name[,name]>] '+
@@ -58,7 +58,7 @@ function localMatch(row:Record<string,unknown>,id:string,catalog:Catalog|undefin
   return {id,speech,mappable:mapped && !ambiguous,local:!catalog?'unverified':mapped?'mapped':catalog.rejections.has(id)?'skipped':'absent'};
 }
 
-function observedShortlistNote(availability:ModelQueryAvailability|undefined):string {
+function observedShortlistNote(availability:CatalogAvailability|undefined):string {
   if(availability==='incomplete')return 'Gateway marked this shortlist incomplete or partial. Local drill-in is unavailable.';
   if(availability==='cached')return 'Gateway marked this shortlist cached or fallback. Local drill-in is unavailable.';
   return availability==='unmarked'?'Gateway supplied no fallback marker; this is not proof of freshness or completeness.':
@@ -70,8 +70,7 @@ async function drillIn(op:Operation,catalog:Catalog,selected:ShortlistRow):Promi
   if(!current() || !op.interactive || !selected.mappable)return;
   const requests=op.requests;
   const entry=inspectLocalModel(op.ctx,catalog,selected,{baseUrl:op.config.baseUrl,current,availability:'current',
-    latestInspection:()=>requests?.[0],getServiceTiers:(op as Operation & {getServiceTiers?:ExtensionAPI['getServiceTiers']}).getServiceTiers,
-    requests});
+    latestInspection:()=>requests?.[0],getServiceTiers:op.getServiceTiers,requests});
   if(!entry?.details || !current())return;
   const {mapping,selector,details}=entry;
   const rows:OperationReport['rows']=[{cells:['Exact selector',selector]},{cells:['Kind',details.kind]}];
@@ -136,11 +135,10 @@ async function query(op:Operation,body:unknown,native:boolean):Promise<void>{
   const currentCatalog=()=>op.catalogCurrent();
   if(native && !currentCatalog())throw new GatewayError(refreshNotice,'config');
   let payload:unknown;
-  let availability:ModelQueryAvailability|undefined;
-  const request:OperationOptions & {onCatalogAvailability:(value:ModelQueryAvailability)=>void}={method:'POST',body,maxBytes:2*1024*1024,
-    onCatalogAvailability:value=>{availability=value;}};
+  let availability:CatalogAvailability|undefined;
   try{
-    payload=await op.request('models/query',request,native?currentCatalog:undefined);
+    payload=await op.request('models/query',{method:'POST',body,maxBytes:2*1024*1024,
+      onCatalogAvailability:value=>{availability=value;}},native?currentCatalog:undefined);
   }catch(error){
     if(!op.current() || op.signal.aborted)return;
     if(error instanceof GatewayError){

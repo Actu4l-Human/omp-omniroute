@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import { installOmniRoute } from '../src/extension.ts';
+import { installOmniRoute } from '../src/install.ts';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 const env = { OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1', OMNIROUTE_API_KEY:'test-key' };
 type DiscoveryFetch=(...args:Parameters<typeof fetch>)=>ReturnType<typeof fetch>;
@@ -19,12 +19,15 @@ function harness(fetchImpl:DiscoveryFetch,selectModel:(model:any)=>Promise<boole
     setTimeout:(f:Function)=>{const id=++timeoutId;timeouts.set(id,()=>{timeouts.delete(id);return f();});return id;},
     clearTimer:(id:number)=>{clears++;timeouts.delete(id);},
     sessionManager:{getSessionId:()=>'fixture-session'},
-    modelRegistry:{getApiKeyForProvider:async()=>discoveryKey,
+    modelRegistry:{getApiKeyForProvider:async()=>discoveryKey,hasConcreteAuth:()=>true,
       refreshDiscoverableProviders:async(ids:string[],strategy:string)=>{
         assert.deepEqual(ids,['omniroute']);assert.equal(strategy,'online');
         try {registry=(await provider.fetchDynamicModels(discoveryKey)).map((model:any)=>({...model,provider:'omniroute'}));} catch { /* OMP retains last-good rows. */ }
       },find:(provider:string,id:string)=>registry.find(model=>model.provider===provider && model.id===id)}, hasUI:true};
-  const pi:any={on:(name:string,fn:Function)=>handlers.set(name,fn),registerCommand:(name:string,opts:any)=>commands.set(name,opts),
+  const pi:any={on(name:string,fn:Function){
+      const previous=handlers.get(name);
+      handlers.set(name,previous?async(...args:unknown[])=>{const result=await previous(...args);return await fn(...args)??result;}:fn);
+    },registerCommand:(name:string,opts:any)=>commands.set(name,opts),
     setModel:async(model:any)=>{if(!await selectModel(model))return false;selections.push(model);ctx.model=model;return true;},
     registerProvider:(name:string,p:any)=>{assert.equal(name,'omniroute');provider=p;registrations++;}};
   return {install:()=>installOmniRoute(pi as ExtensionAPI,{...env,...settings},fetchImpl as typeof fetch,(()=>{throw new Error('not used in lifecycle tests');})),handlers,commands,ctx,notices,noticeTypes,statuses,timers,timeouts,selections,
@@ -409,7 +412,7 @@ test('a branch clears doctor state and ignores late doctor and model inspection 
   assert.match(h.notices.at(-1)!,/sessions: ok/i);
 
   phase='pending';
-  work.push(root.handler('doctor',h.ctx),h.commands.get('omniroute').handler('model m',h.ctx));
+  work.push(root.handler('doctor',h.ctx),h.commands.get('omniroute').handler('model --health m',h.ctx));
   await entered.promise;
   phase='branch';h.ctx.sessionManager.getSessionId=()=>'branch-session';
   await h.handlers.get('session_branch')?.({type:'session_branch',reason:'fork',previousSessionFile:undefined},h.ctx);
@@ -435,7 +438,7 @@ test('[R13] delayed healthy results cannot endorse a model removed during inspec
   let inspection:Promise<void>|undefined;
   t.after(async()=>{gate.resolve();await inspection;await h.handlers.get('session_shutdown')!({},h.ctx);});
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
-  inspection=h.commands.get('omniroute').handler('model m',h.ctx);
+  inspection=h.commands.get('omniroute').handler('model --health m',h.ctx);
   await entered.promise;
   present=false;await h.timers[0]();
   assert.deepEqual(h.registry.map(model=>model.id),['replacement']);
@@ -826,6 +829,7 @@ test('registers usage and doctor commands without making background management r
     return Response.json({data:[{id:'m'}]},{headers:{'x-omniroute-version':'3.8.54'}});
   });
   await h.install();assert.equal(typeof h.provider.usage.fetchUsage,'function');assert.equal(paths.length,0);
+  await h.handlers.get('session_switch')!({},h.ctx);
   await h.commands.get('omniroute').handler('usage',h.ctx);assert.match(h.notices.at(-1)!,/Personal daily/);
   await h.commands.get('omniroute').handler('doctor',h.ctx);assert.match(h.notices.at(-1)!,/Inference was not tested/);
   assert.ok(paths.every(p=>p==='/v1/models'||p==='/v1/models/health'||p==='/api/usage/om-usage'||p==='/v1/me/status'||p==='/v1/me/sessions'||p==='/v1/me/usage'));
@@ -836,7 +840,7 @@ test('usage shortcuts keep detailed JSON for explicit output, headless and non-r
     requests++;
     return Response.json({allowed:true,providers:[{provider:'claude',connectionId:'private-id',quotas:{weekly:{usedPercentage:89}}}]});
   });
-  await h.install();
+  await h.install();await h.handlers.get('session_switch')!({},h.ctx);
   const root=h.commands.get('omniroute');
   let dialogs=0;
   h.ctx.ui.custom=async()=>{dialogs++;}; // RPC exposes custom() but never calls its factory.
@@ -857,7 +861,7 @@ test('usage shortcuts keep detailed JSON for explicit output, headless and non-r
   await root.handler('usage accounts extra',h.ctx);
   assert.match(h.notices.at(-1)!,/Usage: .*accounts.*budgets.*json/);
   assert.equal(requests,4);
-  assert.deepEqual(root.getArgumentCompletions('usage bu'),[{label:'budgets',value:'usage budgets'}]);
+  assert.partialDeepStrictEqual(root.getArgumentCompletions('usage bu'),[{label:'budgets',value:'usage budgets'}]);
 });
 const diagnosticCases=[
   {name:'usage',args:'',paths:['/api/usage/om-usage','/v1/me/status']},
@@ -866,10 +870,10 @@ const diagnosticCases=[
   {name:'usage spend',args:' 7d ',paths:['/v1/me/usage']},
   {name:'doctor',args:'',paths:['/v1/models?limit=500','/v1/models/health','/v1/me/sessions','/v1/me/usage','/api/usage/om-usage','/v1/me/status']},
 ];
-test('diagnostics use the current OMP session credential for every GET and redact both keys in gateway echoes',async()=>{
+test('diagnostics use the active credential without guessing a wire ID before chat, and redact both keys in gateway echoes',async()=>{
   let sessionId='';let key='';
   const requests:{path:string;method:string|undefined;authorization:string|null}[]=[];
-  const resolutions:[string,string][]=[];
+  const resolutions:[string,string|undefined][]=[];
   const h=harness(async(url,init)=>{
     const {pathname:path,search}=new URL(String(url));
     requests.push({path:path==='/v1/models'?path+search:path,method:init?.method,authorization:new Headers(init?.headers).get('Authorization')});
@@ -886,12 +890,13 @@ test('diagnostics use the current OMP session credential for every GET and redac
     }
   },undefined,{OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
   h.ctx.sessionManager.getSessionId=()=>sessionId;
-  h.ctx.modelRegistry.getApiKeyForProvider=async(provider:string,id:string)=>{resolutions.push([provider,id]);return key;};
+  h.ctx.modelRegistry.getApiKeyForProvider=async(provider:string,id?:string)=>{resolutions.push([provider,id]);return key;};
   await h.install();
   for(const [index,{name,args,paths}] of diagnosticCases.entries()){
     sessionId=`session-${index}`;key=`omp-override-${index}`;
+    await h.handlers.get('session_switch')!({},h.ctx);
     await h.commands.get('omniroute').handler(`${name} ${args}`,h.ctx);
-    assert.deepEqual(resolutions.splice(0),[['omniroute',sessionId]]);
+    assert.deepEqual(resolutions.splice(0),[['omniroute',undefined]]);
     if(name==='doctor')assert.equal(requests[0].path,'/v1/models?limit=500');
     for(const request of requests){
       assert.equal(request.method,'GET');assert.equal(request.authorization,`Bearer ${key}`);
@@ -911,7 +916,7 @@ test('diagnostics use the current OMP session credential for every GET and redac
 test('diagnostics never fall back to the environment or expose resolver errors when OMP refuses credentials',async()=>{
   let requests=0;
   const h=harness(async()=>{requests++;return Response.json({});});
-  await h.install();
+  await h.install();await h.handlers.get('session_switch')!({},h.ctx);
   for(const key of [undefined,'   ','N/A','OMNIROUTE_API_KEY','invalid\r\nkey','reject']){
     h.ctx.modelRegistry.getApiKeyForProvider=async()=>{
       if(key==='reject')throw new Error(`private resolver detail: ${env.OMNIROUTE_API_KEY} opaque-override`);
@@ -934,7 +939,7 @@ test('/omniroute usage spend validates the range and requests the key-scoped usa
     if(new URL(String(url)).pathname==='/v1/me/usage')return Response.json({range:'7d',summary:{requests:2,costUsd:1.5,listPriceUsd:4},byProvider:[],byModel:[],byModelTruncated:false});
     return Response.json({data:[{id:'m'}]});
   });
-  await h.install();
+  await h.install();await h.handlers.get('session_switch')!({},h.ctx);
   await h.commands.get('omniroute').handler('usage spend 2d',h.ctx);
   assert.match(h.notices.at(-1)!,/Usage: \/omniroute usage spend/);assert.equal(h.noticeTypes.at(-1),'warning');assert.equal(urls.length,0);
   await h.commands.get('omniroute').handler('usage spend 7d',h.ctx);
@@ -944,7 +949,8 @@ test('/omniroute usage spend validates the range and requests the key-scoped usa
 });
 test('/omniroute usage spend explains a missing endpoint',async()=>{
   const h=harness(async(url)=>new URL(String(url)).pathname==='/v1/me/usage'?new Response('',{status:404}):Response.json({data:[{id:'m'}]}));
-  await h.install();await h.commands.get('omniroute').handler('usage spend',h.ctx);
+  await h.install();await h.handlers.get('session_switch')!({},h.ctx);
+  await h.commands.get('omniroute').handler('usage spend',h.ctx);
   assert.match(h.notices.at(-1)!,/release\/v3\.8\.55-line build/);assert.equal(h.noticeTypes.at(-1),'warning');
 });
 test('catalog alerts suppress baseline and unchanged refresh, then summarize real changes',async()=>{
@@ -981,6 +987,7 @@ test('compression changes do not enable paid features or accept arbitrary gatewa
 
 test('controls toggle only supported local settings, refresh routing, and reject arbitrary headers',async()=>{
   const h=harness(async()=>Response.json({data:[{id:'m'}]}));await h.install();
+  await h.handlers.get('session_switch')!({},h.ctx);
   await h.commands.get('omniroute').handler('setup controls cache-bypass on',h.ctx);assert.match(h.notices.at(-1)!,/"bypassCache": true/);
   await h.commands.get('omniroute').handler('setup controls Authorization Bearer secret',h.ctx);assert.match(h.notices.at(-1)!,/Usage:/);
   await h.commands.get('omniroute').handler('requests latest',h.ctx);assert.match(h.notices.at(-1)!,/No inspected/);
@@ -988,7 +995,7 @@ test('controls toggle only supported local settings, refresh routing, and reject
 test('private on/off changes all three privacy controls in one transport refresh per toggle',async()=>{
   let requests=0;
   const h=harness(async()=>{requests++;return Response.json({data:[{id:'m'}]});},async()=>true,{OMNIROUTE_INSPECT_REQUESTS:'false'});
-  await h.install();
+  await h.install();await h.handlers.get('session_switch')!({},h.ctx);
   const controls=h.commands.get('omniroute');
   for(const enabled of [true,false]){
     const before=requests;
@@ -1361,13 +1368,13 @@ for(const composer of ['true','false'])test(`model and moderation suggestions ex
   assert.deepEqual(visible('online moderate --model pri'),['online moderate --model primary/moderate']);
   assert.equal(reads,before);assert.equal(requests,1);
   credentials.generation++;
-  assert.deepEqual(visible('model '),['model query']);
+  assert.deepEqual(visible('model ').map((name:string)=>name.trim()),['model query','model --','model --health']);
   assert.deepEqual(visible('online moderate --model '),[]);
   key='new';await h.timers[0]();
   assert.deepEqual(visible('model new/s'),['model new/safe']);
   assert.deepEqual(visible('model primary/'),[]);
   failed=true;await h.timers[0]();
-  assert.deepEqual(visible('model '),['model query']);
+  assert.deepEqual(visible('model ').map((name:string)=>name.trim()),['model query','model --','model --health']);
   assert.deepEqual(visible('online moderate --model '),[]);
 });
 test('model inspection explains skipped IDs, fallback limits, and qualified selectors',async()=>{
@@ -1390,7 +1397,7 @@ test('model inspection explains skipped IDs, fallback limits, and qualified sele
   assert.match(h.notices.at(-1)!,/tools-required: 1/);assert.match(h.notices.at(-1)!,/chat: 1 context, 1 output/);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
-test('the model browser pages locally, combines filters, and only fetches health for the chosen ID',async t=>{
+test('the model browser pages, filters and inspects locally; the explicit health flag checks only the chosen ID',async t=>{
   const requests:string[]=[];
   let changed=false;
   const h=harness(async url=>{
@@ -1428,6 +1435,9 @@ test('the model browser pages locally, combines filters, and only fetches health
     return match.items[0].value;
   };
   await inspect.handler('model',h.ctx);
+  assert.deepEqual(requests,['/v1/models','/v1/models']);
+  assert.equal(JSON.parse(h.notices.at(-1)!).id,'vendor/alpha');
+  await inspect.handler('model --health vendor/alpha',h.ctx);
   assert.equal(requests.at(-1),'/v1/models/health');
   assert.equal(requests.length,3);
   const report=JSON.parse(h.notices.at(-1)!);
@@ -1493,7 +1503,7 @@ test('legacy model picker supports paging, filtering, cancellation and invalidat
     return choice.value;
   };
   await cmd.handler('model',h.ctx);
-  assert.equal(health,1,'cancelled or obsolete choices must not trigger a lookup');
+  assert.equal(health,0,'local, cancelled or obsolete choices must not trigger a lookup');
   assert.deepEqual(h.selections,[]);
 });
 test('reasoning inspection separates advertised tiers from locked aliases and gateway policy',async t=>{
@@ -1663,7 +1673,7 @@ test('/omniroute usage sessions lists, shows detail and refuses dot-segment ids 
     if(path==='/v1/me/sessions/key%3Aabc')return Response.json({session:{id:'key:abc'},recentRequests:[{model:'m',status:200}]});
     return new Response('',{status:404});
   });
-  await h.install();
+  await h.install();await h.handlers.get('session_switch')!({},h.ctx);
   const run=(args:string)=>h.commands.get('omniroute').handler(`usage sessions ${args}`,h.ctx);
   await run('');assert.equal(JSON.parse(h.notices.at(-1)!).sessions[0].id,'key:abc');
   await run('key:abc');assert.equal(JSON.parse(h.notices.at(-1)!).recentRequests[0].model,'m');

@@ -9,9 +9,11 @@ import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {RequestTrace} from '@oh-my-pi/pi-coding-agent/session/request-trace';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
-import {installOmniRoute} from '../src/extension.ts';
+import {__saveDirsForTests,setAgentDir,Snowflake} from '@oh-my-pi/pi-utils';
+import {installOmniRoute} from '../src/install.ts';
 
+// Use the SDK's real hexadecimal suffix. All-digit IDs miss a routed clone's normal wire format.
+const suffix=(seq:number)=>Snowflake.formatParts(0xabcdef,seq);
 const primary='01965a7d-0800-7000-8000-000000000001';
 const fresh='01965a7d-0800-7000-8000-000000000002';
 const child='01965a7d-0800-7000-8000-000000000005';
@@ -302,7 +304,7 @@ for(const side of ['handoff','btw'] as const){
       freshSession();
       if(side==='handoff'){
         await compacting(fresh);
-        await dispatch(`${fresh}:side:731842596014382080`,{promptCacheKey:fresh,initiatorOverride:'agent'},fresh);
+        await dispatch(`${fresh}:side:${suffix(0)}`,{promptCacheKey:fresh,initiatorOverride:'agent'},fresh);
       } else {
         await dispatch(`${fresh}:side:conversation:topic`,{promptCacheKey:fresh,parentSessionId:fresh,providerSessionState:state},fresh);
       }
@@ -345,7 +347,7 @@ for(const sticky of [false,true])test(`/btw reuses its named topic but not its p
 test('[R8] /tan can be the first request on resume without claiming the parent wire or provider map',async()=>{
   await withTranscript(async parent=>{
     await parent.reload();
-    const id=`${primary}:tan:731842596014382082`,clone:ProviderState=new Map();
+    const id=`${primary}:tan:${suffix(2)}`,clone:ProviderState=new Map();
     try {
       await parent.dispatchLoop(id,clone,primary);
       await parent.checkCurrent();
@@ -363,10 +365,23 @@ test('[R8] /tan can be the first request on resume without claiming the parent w
   },true);
 },10000);
 
+test('an unrecognized /tan suffix cannot claim a resumed parent’s first turn',async()=>{
+  await withTranscript(async parent=>{
+    await parent.reload();
+    for(const malformed of ['123','12345678901234567','0123456789abcdeg','0123456789ABCDEF']){
+      await parent.refuseLoop(`${primary}:tan:${malformed}`,new Map(),primary);
+    }
+    await parent.checkCurrent();
+    expect(await parent.history('')).toEqual([]);
+    await parent.beginTurn();
+    await parent.dispatchPrimary(primary);
+  });
+},10000);
+
 test('[R8] a /tan clone with a separate provider map dispatches as a child without displacing the mapped parent',async()=>{
   await withPrimary(async parent=>{
     // The clone inherits cache affinity, not the parent's map or an ordinary Task session_start.
-    const id=`${primary}:tan:731842596014382080`,clone:ProviderState=new Map();
+    const id=`${primary}:tan:${suffix(0)}`,clone:ProviderState=new Map();
     await parent.dispatchLoop(id,clone,primary);
     await parent.checkCurrent(primary);
     expect(await parent.history('')).toMatchObject([
@@ -391,7 +406,7 @@ test('[R8] a /tan keeps its own registry privacy and history across a native hoo
     await parent.dispatchPrimary(primary);
     // The other registry owns the latest hook, not this clone or its parent's controls.
     await withTranscript(async neighbor=>{
-      const id=`${primary}:tan:731842596014382081`;
+      const id=`${primary}:tan:${suffix(1)}`;
       await parent.dispatchLoop(id,new Map(),primary);
       expect(await neighbor.history('')).toEqual([]);
       expect(await parent.history('')).toMatchObject([
@@ -410,7 +425,7 @@ test('[PR19] /tan immediately after /fresh stays private and child-only until th
     parent.freshSession();
     await parent.checkCurrent();
     // /tan copies the rotated cache affinity, not the transcript ID or the parent's state map.
-    const id=`${fresh}:tan:731842596014382083`,clone:ProviderState=new Map();
+    const id=`${fresh}:tan:${suffix(3)}`,clone:ProviderState=new Map();
     try {
       await parent.dispatchLoop(id,clone,fresh);
       await parent.checkCurrent();
@@ -437,7 +452,7 @@ test('[PR19] /tan immediately after /fresh stays private and child-only until th
 
 test('[PR19] a reset parent rejects a /tan on its own map, an untraced clone and an unknown foreground map',async()=>{
   await withPrimary(async parent=>{
-    const id=`${fresh}:tan:731842596014382084`;
+    const id=`${fresh}:tan:${suffix(4)}`;
     await parent.refuseLoop(id,new Map(),fresh);
     await parent.checkCurrent(primary);
     parent.freshSession();
@@ -458,7 +473,7 @@ test('[PR19] a traced /tan cannot choose between two reset main sessions sharing
     await other.dispatchPrimary(child);
     parent.freshSession();
     other.freshSession();
-    await parent.refuseLoop(`${fresh}:tan:731842596014382085`,new Map(),fresh);
+    await parent.refuseLoop(`${fresh}:tan:${suffix(5)}`,new Map(),fresh);
     await parent.checkCurrent();
     await other.checkCurrent();
     await parent.beginTurn();
@@ -475,7 +490,7 @@ for(const current of [true,false]){
       await task.dispatchPrimary(child);
       const handoff=(owner:string,state=parent.state):DispatchOptions=>({promptCacheKey:owner,initiatorOverride:'agent',
         ...(current?{parentSessionId:owner,providerSessionState:state}:{})});
-      const before=`${primary}:side:731842596014382080`;
+      const before=`${primary}:side:${suffix(0)}`;
       await parent.dispatch(before,handoff(primary),primary);
       await parent.checkCurrent(primary);
       if(current){
@@ -487,15 +502,15 @@ for(const current of [true,false]){
       // The old transcript ID does not become a live wire ID again on reset.
       await parent.refuse(before,handoff(primary),primary);
       if(!current){
-        await parent.refuse(`${fresh}:side:731842596014382080`,handoff(fresh),fresh);
+        await parent.refuse(`${fresh}:side:${suffix(0)}`,handoff(fresh),fresh);
         await parent.compacting(fresh);
       }
-      const side=`${fresh}:side:731842596014382081`;
+      const side=`${fresh}:side:${suffix(1)}`;
       await parent.dispatch(side,handoff(fresh),fresh);
       await parent.checkCurrent();
       if(!current){
         await parent.compacted();
-        await parent.refuse(`${fresh}:side:731842596014382082`,handoff(fresh),fresh);
+        await parent.refuse(`${fresh}:side:${suffix(2)}`,handoff(fresh),fresh);
       }
       await task.checkCurrent(child);
       expect(await parent.history()).toMatchObject([

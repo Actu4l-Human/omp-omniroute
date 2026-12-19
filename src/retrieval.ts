@@ -1,3 +1,4 @@
+import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import type {Catalog,ModelMetadata,OmniRouteModel} from './catalog.ts';
 import {asRecord,classifyGatewayError,GatewayError,MODEL_UNAVAILABLE_MESSAGE,type OperationOptions} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
@@ -17,11 +18,21 @@ const healthStates={ok:true,cooling:true,disabled:true,unavailable:true,unknown:
 type Kind='chat'|'embedding'|'rerank';
 type ExactModel={row:OmniRouteModel;metadata:ModelMetadata};
 type Collection={model:string;documents:readonly string[];vectors:readonly Float64Array[]};
-type StoredCollection={scope:string;collection:Collection;remove:()=>void};
+type StoredCollection={scope:string;collection:Collection & {signal:AbortSignal};remove:()=>void};
 
 /** Ephemeral storage scoped to one configured extension instance and live diagnostic owner. */
 export class RetrievalStore {
   #entries=new Map<AbortSignal,StoredCollection>();
+  #mainView=new AbortController();
+
+  constructor(pi?:ExtensionAPI){
+    pi?.on('agent_view_changed',({agentId})=>{
+      if(agentId!==undefined)this.#mainView.abort();
+      else if(this.#mainView.signal.aborted)this.#mainView=new AbortController();
+    });
+  }
+
+  get mainView(){return this.#mainView.signal;}
 
   get(lifetime:AbortSignal,scope:string){
     const entry=this.#entries.get(lifetime);
@@ -37,12 +48,15 @@ export class RetrievalStore {
       const oldest=this.#entries.values().next().value;
       oldest?.remove();
     }
+    const controller=new AbortController();
     const remove=()=>{
       if(this.#entries.get(lifetime)===entry)this.#entries.delete(lifetime);
       lifetime.removeEventListener('abort',remove);
       clearTimeout(timer);
+      // Native search caches earlier matches. A closed collection must close its views too.
+      controller.abort();
     };
-    const entry={scope,collection,remove},timer=setTimeout(remove,indexTTL);
+    const entry={scope,collection:{...collection,signal:controller.signal},remove},timer=setTimeout(remove,indexTTL);
     timer.unref();
     this.#entries.set(lifetime,entry);
     lifetime.addEventListener('abort',remove,{once:true});
@@ -342,6 +356,45 @@ async function search(op:Operation,check:()=>void,input:unknown,limit:number){
     notes:[untrusted,'Scores compare only documents in this approved session collection.']});
 }
 
+async function findLocal(op:Operation){
+  const check=guard(op,false);
+  check();
+  const {ctx}=op,{ui}=ctx;
+  const ready=()=>op.interactive && !op.fromTool && !op.background && ctx.mode==='tui' && ctx.hasUI &&
+    ctx.agent?.kind==='main' && ctx.sessionModes?.getState().plan.status!=='active';
+  if(!ready() || !ui?.searchSelect || !ui.custom)
+    throw invalid('Local search requires the private picker and viewer in the main terminal. No search request sent.');
+  const binding=indexBinding(op),index=binding.get();
+  if(!index)throw invalid('No approved semantic index for this session and credential. Run /omniroute memory index first.');
+  const retired=new AbortController(),credentials=ctx.modelRegistry.authStorage?.credentials;
+  const signal=AbortSignal.any([op.signal,index.signal,op.retrieval!.store.mainView,retired.signal]);
+  const current=()=>!signal.aborted && op.current() && ready() && binding.get()===index;
+  const unsubscribe=credentials?.onGeneration?.(()=>retired.abort());
+  try{
+    if(!current())return;
+    // Only opaque positions and distinct, fixed labels enter the picker. Never invoke its mirrored fallback.
+    const choice=await ui.searchSelect<number>('Find text in this collection · no inference',{
+      noun:'documents',placeholder:'Literal text (case insensitive)',debounceMs:0,
+      async search(query,_cursor,active){
+        const items:{value:number;label:string}[]=[];
+        if(active.aborted || !current() || query.length>maxText)return {items};
+        const needle=query.trim().toLowerCase();
+        for(const [i,doc] of index.documents.entries()){
+          if(!needle || doc.toLowerCase().includes(needle))items.push({value:i,label:`Document ${i+1}`});
+        }
+        return {items};
+      },
+    },{signal});
+    if(choice===undefined || !Number.isSafeInteger(choice) || choice<0 || choice>=index.documents.length || !current())return;
+    await op.revalidate?.({force:true,signal});
+    if(!current())return;
+    check();
+    await op.report({title:`Document ${choice+1} · local collection`,headers:['Passage'],
+      rows:[{cells:[`Document ${choice+1}`],details:[index.documents[choice]]}],notes:[untrusted]},
+      {private:true,local:true,signal});
+  }finally{unsubscribe?.();}
+}
+
 function noArguments(op:Operation,args:string,name:string){
   if(op.fromTool || args.trim())throw invalid(`Run /omniroute memory ${name} in the terminal without arguments. Paste text only in the dialog.`);
 }
@@ -404,7 +457,9 @@ export const retrievalActions:NativeAction[]=[
 export const retrievalCommands:OperationCommand[]=[
   {name:'memory index',description:'Index a terminal-selected collection of pasted documents after explicit approval.',run:(op,args)=>editIndex(op,args,false)},
   {name:'memory reindex',description:'Re-embed or replace the current approved semantic collection.',run:(op,args)=>editIndex(op,args,true)},
-  {name:'memory search',description:'Search the approved semantic collection with a terminal-entered query.',async run(op,args){
+  {name:'memory search',description:'Search with one reviewed embedding query, or use local to find text without inference.',
+    complete:prefix=>'local'.startsWith(prefix)?['local']:[],async run(op,args){
+    if(args.trim()==='local')return findLocal(op);
     const check=guard(op);check();noArguments(op,args,'search');
     if(!indexBinding(op).get())throw invalid('No approved semantic index for this session and credential. Run /omniroute memory index first.');
     const query=await op.input('Semantic query to send (no credentials)');

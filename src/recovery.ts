@@ -28,7 +28,11 @@ export function rememberHint(state:RecoveryState,kind:Reference,digest:string,st
   const tag=digest.slice(0,16),normalized=status.toLowerCase();
   const index=state.hints.findIndex(item=>item.kind===kind && item.tag===tag);
   if(index>=0){
-    if(state.hints[index].status===normalized)return false;
+    const previous=state.hints[index].status;
+    if(previous===normalized)return false;
+    // A delayed acknowledgement or older poll cannot undo a terminal resource observation.
+    if((kind==='batch' || kind==='video' || kind==='response') &&
+      ['saved','completed','failed','cancelled','canceled','expired','incomplete'].includes(previous) && normalized!=='saved')return false;
     state.hints.splice(index,1);
   }
   state.hints.unshift({kind,tag,status:normalized,at:Date.now()});

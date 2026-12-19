@@ -7,7 +7,8 @@ import {branchRevision,recoveryJournal,rememberHint,type RecoveryState,type Refe
 import {PROVIDER} from './catalog.ts';
 import {nonnegative} from './cost.ts';
 import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
-import type {RequestInspection} from './history.ts';
+import {unpricedDiscards,type RequestInspection} from './history.ts';
+import {describeDailyEvidence} from './usage-evidence.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 import type {Registration} from './registration.ts';
 import {displayModelId} from './role-diagnostics.ts';
@@ -42,9 +43,6 @@ function median(values:number[]){
   values.sort((a,b)=>a-b);
   const at=Math.floor(values.length/2);
   return values.length%2?values[at]:(values[at]+values[at-1])/2;
-}
-export function unpricedDiscards(group:RequestRecord['discardedAttempts']):number {
-  return group?group.reportedUsd===undefined?group.count:group.unpriced??0:0;
 }
 
 export function incrementalCacheHit(row:RequestRecord):boolean {
@@ -363,10 +361,10 @@ export const activityCommands:OperationCommand[]=[
   {name:'requests performance',noArguments:true,description:'Compare measured per-model performance and compatible alternatives',run:performanceReport},
   {name:'requests timeline',noArguments:true,description:'Inspect recent OMP and gateway retries, fallback and tool activity',run:op=>op.activity!.reportTimeline(op)},
   {name:'usage guard',noArguments:true,description:'Review observed session and daily spend and new-action policy',async run(op){
-    const total=op.activity!.totals(op.activityScope);
+    const total=op.activity!.totals(op.activityScope),daily=op.spendSignals;
     await op.report({title:`omniroute · budget · ${op.config.budgetGuard}`,headers:['Scope','Reported','Warning threshold'],rows:[
       {cells:['Session',money(total?.reportedUsd),money(op.config.sessionBudgetUsd)],details:[`Estimates: ${money(total?.estimatedUsd)}; unpriced attempts: ${total?.unpriced??0}`]},
-      {cells:['Daily',money(op.spendSignals?.dailyUsd),money(op.config.dailyBudgetUsd)]}],
+      {cells:['Daily',money(daily?.dailyUsd),money(op.config.dailyBudgetUsd)],details:[describeDailyEvidence(daily)]}],
       notes:['Only observed charges for this credential count. Estimates are not a bill. No reservation, host-wide limit or hidden polling.',
         'Read /omniroute usage spend 1d or /omniroute usage for a daily observation. Missing spend is unknown.']});
   }},

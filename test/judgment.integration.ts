@@ -14,7 +14,7 @@ import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-setti
 import {resetSettingsForTest,Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {resolveJudge} from '@oh-my-pi/pi-coding-agent/judgment';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 
 const prefix='/proxy/v1/tenant/v1';
 const systemone='omniroute-systemone',decisions='omniroute-decisions';

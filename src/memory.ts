@@ -38,12 +38,12 @@ export function registerMemoryCheck(menu:ActionHost,host:OperationHost){
    if(!config.memorySetup){ctx.ui.notify('Use native /memory and /settings → Memory. The OmniRoute memory check is not enabled.','info');return;}
    if(args.trim()){ctx.ui.notify('Usage: /omniroute memory check','warning');return;}
    const {modelRegistry,sessionManager,cwd}=ctx,id=sessionManager?.getSessionId?.(),leaf=sessionManager?.getLeafId?.(),branch=branchRevision(ctx);
-   const lifetime=inspection.diagnosticSignal;
+   const lifetime=inspection.diagnosticSignal,source=provider.sourceWitness?.(ctx);
    const current=()=>memoryOperator(ctx) && !!lifetime && !lifetime.aborted && provider.inspection===inspection &&
     inspection.diagnosticSignal===lifetime && provider.state===state && state.config===config && host.profileDir===profileDir &&
     ctx.modelRegistry===modelRegistry && ctx.sessionManager===sessionManager && ctx.cwd===cwd && !!id && leaf!==undefined &&
     sessionManager.getSessionId()===id && sessionManager.getLeafId()===leaf && sessionManager.getCwd()===cwd &&
-    branchRevision(ctx)===branch && provider.ownsSource(ctx);
+    branchRevision(ctx)===branch && source===provider.sourceWitness?.(ctx) && provider.ownsSource(ctx);
    if(!current()){ctx.ui.notify('Memory check: the active operator scope is unavailable. Use native /memory and /settings → Memory.','warning');return;}
    const report=await inspectMemorySettings(ctx,profileDir,config.baseUrl,current);
    if(!current())return;

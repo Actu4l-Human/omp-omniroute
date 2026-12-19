@@ -1,6 +1,7 @@
 import type {ExtensionAPI,MessageRenderer} from '@oh-my-pi/pi-coding-agent';
 import {node,text} from './dashboard-ui.ts';
 import type {ToolDetails} from './native-tools.ts';
+import {catalogCaveats} from './native-api.ts';
 import type {OperationReport} from './operations.ts';
 import {projectResultCard,type ResultCardDetails,type ResultKind,type ResultStatus} from './result-cards.ts';
 
@@ -22,10 +23,6 @@ export function toolCard(label:string,details?:ToolDetails,expanded=false,summar
   return node('col',{children:[title,text(subtitle,'muted'),...lines.map(line=>text(line,'fg'))]});
 }
 
-const catalogCaveats=[
-  'Discovery metadata, not a live availability guarantee. OMP selector: <OMP provider>/<Gateway ID>. Use exact IDs.',
-  'Token prices are estimates. A refreshed catalog can change page order.',
-] as const;
 const compactCatalogNotes=['Cached metadata, not live availability.','Prices are estimates; refresh may reorder rows.','Expand for IDs and exact OMP selectors.'];
 
 /** The host enables, lays out and expands transcript presentation; this marker
@@ -33,7 +30,7 @@ const compactCatalogNotes=['Cached metadata, not live availability.','Prices are
 export function registerLocalToolPresenter(pi:Partial<Pick<ExtensionAPI,'registerTranscriptPresenter'>>){
   type Marker=(name:string,details:ToolDetails,report:OperationReport,id:string)=>void;
   const register=pi.registerTranscriptPresenter;
-  if(!register){const unavailable:Marker=()=>{};return unavailable;}
+  if(!register)return;
   const completed=new WeakMap<object,{id:string;label:string}>();
   register.call(pi,block=>{
     if(block.type!=='toolCall' || block.toolName!=='omniroute_models' || block.isPartial || block.isError)return;

@@ -10,6 +10,7 @@ import {routingCommands} from './subagent-routing.ts';
 import type {registerNativeTools} from './native-tools.ts';
 import {explorerCommands} from './explorer.ts';
 import {roleCommands} from './roles.ts';
+import {modelQueryPath} from './model-argument.ts';
 import {quotaCommands} from './usage-pools.ts';
 import {onlineActions,onlineCommands} from './online-tools.ts';
 import {leaseCommand} from './leases.ts';
@@ -29,7 +30,7 @@ export async function commandFeatures(pi:ExtensionAPI,flags:FeatureOptions):Prom
   const actions=flags.onlineTools?[...onlineActions]:[];
   const commands=[...roleCommands,...explorerCommands,...quotaCommands,...activityCommands,...routingCommands,
     ...onlineCommands.filter(command=>flags.onlineTools || command.name.startsWith('context '))];
-  commands.push({name:'model query',description:'Request a filtered gateway shortlist without replacing the local catalog',run:runModelQuery});
+  commands.push({name:modelQueryPath,description:'Request a filtered gateway shortlist without replacing the local catalog',run:runModelQuery});
   const search=flags.webSearch?new SearchMetrics():undefined;
   if(search)commands.push(...searchCommands(search));
   if(flags.leases)commands.push(leaseCommand);

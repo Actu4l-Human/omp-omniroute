@@ -1,11 +1,13 @@
 import {createAssistantMessageEventStream,resolveCacheRetention,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch,type ToolCall} from '@oh-my-pi/pi-ai';
 import {resolveModelPolicy} from '@oh-my-pi/pi-catalog/compat/resolve';
+import {hasResponsesVideoItems} from '@oh-my-pi/pi-ai/providers/openai-shared';
 import {guardRemoteCompactionReplay} from './compaction.ts';
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
+import {auxiliaryOwner} from './session-routing.ts';
 import {asRecord,MODEL_UNAVAILABLE_MESSAGE,readChatModelRejection} from './gateway.ts';
 import {buildRequestHeaders,confirmedCacheHit,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
@@ -17,6 +19,8 @@ export interface AdapterDependencies {
   ownerTag?:string;
   getInheritedPromptCacheKey?():string|undefined;
   getSecrets?():string[];
+  /** Recheck the exact deployment, catalog and bearer when native media actually leaves the host. */
+  allowsMedia?(model:Model,key:string,video:boolean):boolean;
   /** Wrap the final authenticated chat fetch, inside both native and scoped dispatch. */
   wrapFetch?:(fetchImpl:FetchImpl,modelId:string,sessionId:string|undefined)=>FetchImpl;
   /** Session IDs route the observation locally; they are not part of the record. */
@@ -29,6 +33,7 @@ type NativeChatStreams=Pick<typeof builtins,'streamOpenAICompletions'|'streamOpe
 type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
 const STEP_SUMMARY_SUFFIX='-step-summary';
 type ChatFetchObserver={
+  authorize?(input:Parameters<FetchImpl>[0],init?:RequestInit):void;
   dispatch(input:Parameters<FetchImpl>[0],init?:RequestInit):void;
   response(response:Response,input:Parameters<FetchImpl>[0],init?:RequestInit):void|Promise<void>;
 };
@@ -189,6 +194,7 @@ export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe
       }
     }
     if(post){
+      observe?.authorize?.(input,init);
       attempts?.begin(typeof init?.body==='string'?init.body:undefined);
       observe?.dispatch(input,init);
     }
@@ -303,6 +309,22 @@ function scopedQuotations(chat:Model,tools:Context['tools']){
   };
 }
 
+// Reduce the prepared native request to capability flags, never a second copy of its attachments.
+// Check the flags again at each physical POST: a catalog can retire while OMP waits to retry.
+function mediaRequirements(payload:unknown){
+  const row=asRecord(payload),input=row?.input;
+  const videoTool=(tools:unknown)=>Array.isArray(tools) && tools.some(tool=>tool?.type==='video_read');
+  let video=videoTool(row?.tools),audio=false;
+  if(Array.isArray(input)){
+    video||=hasResponsesVideoItems(input);
+    for(const item of input){
+      if(item?.type==='additional_tools')video||=videoTool(item.tools);
+      if(Array.isArray(item?.content))audio||=item.content.some((part:unknown)=>asRecord(part)?.type==='input_audio');
+    }
+  }
+  if(video || audio)return {id:row?.model,video};
+}
+
 /** Provider-scoped wrapper. The native API is never replaced globally. */
 export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:NativeChatStreams) {
   // Both entry points share observation and headers; only the legacy adapter
@@ -316,8 +338,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     const headers=controls?buildRequestHeaders(settings,sessionId,options.headers,settings.compression):options.headers;
     const nativeOptions={...options,headers};
     const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;
-    const suffix=sessionId?.search(/:(?:side|tan):\d+$/)??-1;
-    const sideOwner=suffix>0?sessionId?.slice(0,suffix):undefined;
+    const sideOwner=auxiliaryOwner(sessionId);
     const summaryOwner=sessionId?.endsWith(STEP_SUMMARY_SUFFIX)?sessionId.slice(0,-STEP_SUMMARY_SUFFIX.length):undefined;
     if(settings.stickySessions){
       // OMP builds native session headers and the implicit OpenAI prompt_cache_key
@@ -363,7 +384,36 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       if(apiKey&&!known.includes(apiKey))known.push(apiKey);
       if(leaseOwner&&!known.includes(leaseOwner))known.push(leaseOwner);
     }
+    const checkMedia=model.api==='openai-responses' && deps.allowsMedia;
+    // OMP retries a thrown fetch error even when no bytes were sent. Abort this delegate
+    // on a local denial so a later refresh cannot turn a denied retry into an upload.
+    const mediaFence=checkMedia?new AbortController():undefined;
+    if(mediaFence)nativeOptions.signal=options.signal?AbortSignal.any([options.signal,mediaFence.signal]):mediaFence.signal;
+    let media:{id:unknown;video:boolean}|undefined;
+    if(checkMedia || observer){
+      nativeOptions.onPayload=async(payload,wireModel,signal)=>{
+        const replacement=await options.onPayload?.(payload,wireModel,signal);
+        const prepared=replacement===undefined?payload:replacement;
+        if(checkMedia)media=mediaRequirements(prepared);
+        if(settings.inspectRequests){
+          try{observer?.prepare(prepared);}catch{/* Inspection must not break inference. */}
+        }
+        return replacement;
+      };
+    }
     const guarded=rejectRedirects(options.fetch??fetch,attempts,{
+      authorize(input,init){
+        if(!media || !checkMedia)return;
+        const url=URL.parse(input instanceof Request?input.url:input);
+        const actual=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
+        const key=actual.get('authorization')?.match(/^Bearer ([^\s,]+)$/i)?.[1];
+        if(!base || url?.origin!==base.origin || url.pathname!==`${base.pathname.replace(/\/+$/,'')}/responses` ||
+          media.id!==model.id || !key || actual.has('x-api-key') || !checkMedia(model,key,media.video)){
+          const reason=new Error('OmniRoute media input requires a fresh verified Responses model for this credential. Refresh the catalog before sending attachments.');
+          mediaFence!.abort(reason);
+          throw reason;
+        }
+      },
       dispatch(input,init){
         upstreamModel=upstreamProvider=undefined;
         if(settings.inspectRequests){
@@ -420,6 +470,10 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       }catch{/* Observability must not break inference. */}
     };
     function describeFailure(message:AssistantMessage):AssistantMessage {
+      if(mediaFence?.signal.aborted && !options.signal?.aborted){
+        const reason=mediaFence.signal.reason.message;
+        return {...message,stopReason:'error',errorMessage:reason,errorClassificationMessage:reason,errorStatus:undefined,errorId:undefined};
+      }
       return message.stopReason==='error'&&observer?.modelUnavailable?{...message,
         errorMessage:MODEL_UNAVAILABLE_MESSAGE,errorClassificationMessage:MODEL_UNAVAILABLE_MESSAGE,errorId:400,
       }:message;
@@ -436,13 +490,6 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         const inner=delegate(observer&&attempts?{
           ...nativeOptions,
           fetch:wireFetch,
-          onPayload:async(payload,wireModel,signal)=>{
-            const replacement=await options.onPayload?.(payload,wireModel,signal);
-            if(settings.inspectRequests){
-              try{observer.prepare(replacement===undefined?payload:replacement);}catch{/* Inspection must not break inference. */}
-            }
-            return replacement;
-          },
           onProviderRetry:(retry,wireModel)=>{
             observer.retry(retry);
             options.onProviderRetry?.(retry,wireModel);
@@ -469,7 +516,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
             finish(message);output.push(message===event.message?event:{...event,message});
           }else if(event.type==='error'){
             const error=describeFailure(event.error);
-            finish(error);output.push(error===event.error?event:{...event,error});
+            finish(error);output.push(error===event.error?event:{...event,reason:error.stopReason==='aborted'?'aborted':'error',error});
           }else output.push(event);
         }
         if(!output.done) {
@@ -513,7 +560,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
     return legacyChat(model,context,withoutCopilotTier(model,options),(chat,ctx,opts)=>{
       // On a scoped legacy row the outer dispatcher already resolved auth and
       // took the permit. Re-entering streamSimple with the inner cap disabled
-      // would also overwrite waitForTerminalDrain with false on OMP 19.5.1.
+      // would risk losing the outer waitForTerminalDrain guarantee.
       if(!nativeStreams||options.waitForTerminalDrain===undefined||!opts.waitForTerminalDrain||typeof opts.apiKey!=='string'){
         return streamSimple(chat,ctx,opts);
       }

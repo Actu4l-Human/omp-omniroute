@@ -6,10 +6,9 @@ import {PROVIDER,type Catalog} from './catalog.ts';
 import {catalogAccepted,recordCatalogAcceptance} from './catalog-acceptance.ts';
 import {diffCatalog,type CatalogDiff} from './changes.ts';
 import {classifyGatewayError,MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
-import {judgmentProviders} from './judgments.ts';
 import {invalidateDiscovery,refreshPrimary,refreshSpeech,sameCatalogAuthority,type DiscoveryIntent,type Registration} from './registration.ts';
 import {sharedOwners} from './registration-owners.ts';
-import {providerDisabled,readDisabledProviders,refreshProvider,settingsWarning} from './registry-guard.ts';
+import {judgmentProviders,providerDisabled,readDisabledProviders,refreshProvider,settingsWarning} from './registry-guard.ts';
 import {updateUsageWidget} from './request-tools.ts';
 import type {sessionAccess} from './session-access.ts';
 
@@ -191,7 +190,7 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     // An injected adapter can expose only the synchronous discovery callback;
     // real hosts provide a receipt even when a picker bypasses this lifecycle.
     return typeof registry.getProviderWebSearch==='function' && owner.lastSuccess!==undefined && !owner.lastGood && !owner.lastError &&
-      !catalogAccepted(owner,owner.catalog,registry);
+      !providerDisabled(registry,PROVIDER) && !catalogAccepted(owner,owner.catalog,registry);
   }
   function currentChanges(ctx:ExtensionContext){
     observeChanges(ctx,provider.state.catalog);
@@ -264,7 +263,8 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     const hint=lastFailure==='unauthorized'?' The gateway rejected the API key; check /login omniroute or OMNIROUTE_API_KEY and its permissions.':lastFailure==='unreachable'?' The gateway was unreachable or overloaded; this is usually transient.':'';
     const failure=lastError && !provider.state.settingsUnreadable?`Refresh failed: ${lastError}.${hint}${!lastGood && lastSuccess!==undefined?' Retaining last successful catalog.':''}`:'';
     return [
-      discoverySummary(provider.state,discoverySkipped(),unconfirmed(ctx)),
+      !provider.state.settingsUnreadable && providerDisabled(ctx.modelRegistry,PROVIDER)?
+        'Provider disabled in OMP. No discovery is authorized.':discoverySummary(provider.state,discoverySkipped(),unconfirmed(ctx)),
       `${catalog.models.length} model(s), ${catalog.skipped} skipped${skipped?` (${skipped})`:''}. Last successful catalog GET without a reported fallback: ${lastSuccess!==undefined?new Date(lastSuccess).toISOString():'none in this session'}.`,
       failure,
       ...failedJudgments.map(id=>`Judgment refresh failed for ${id}. OMP may be using cached models.`),
@@ -611,12 +611,12 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       if(live())await access?.update(ctx);
     }
   }
-  function stop(next?:ExtensionContext):void {
+  function stop(next?:ExtensionContext,shutdown?:ExtensionContext):void|Promise<void> {
     sessionGeneration++;clearIdleRebind();modelUpdate=undefined;activeContext=undefined;
     cancelInterval?.();cancelInterval=undefined;
     access?.retire();
     provider.activity?.release();
-    provider.detach(next?.modelRegistry);
+    return provider.detach(next?.modelRegistry,shutdown);
   }
   function start(ctx:ExtensionContext):boolean {
     stop(ctx);
@@ -680,7 +680,7 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
   pi.on('auto_compaction_end',()=>provider.compacting());
   pi.on('session_shutdown',(_event,ctx)=>{
     if(ctx)updateUsageWidget(provider,ctx,'shutdown');
-    stop();
+    return stop(undefined,ctx);
   });
   pi.on('agent_end',async(event,ctx)=>{
     provider.foreground(false);
@@ -747,5 +747,6 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     if(live() && catalogAccepted(provider.state,catalog,ctx.modelRegistry) && changes===currentChanges(ctx))
       show(ctx,{...changes,affectedRoles:roles??'unavailable'});
   }});
-  return {start,refresh:async(ctx:ExtensionContext)=>!!await refresh(ctx),commandLive,get changes(){return activeContext && currentChanges(activeContext)?.changes;}};
+  return {start,refresh:async(ctx:ExtensionContext)=>!!await refresh(ctx),commandLive,discoverySkipped,
+    get changes(){return activeContext && currentChanges(activeContext)?.changes;}};
 }

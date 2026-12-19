@@ -339,7 +339,7 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
     expect(cache).toMatch(/Compression token change\s+700 → 500 \(-200\)/);
     expect(cache).not.toMatch(/other-model|private-/);
     term.press('r');
-    expect(screen()).toMatch(/Account fallbacks[\s\S]*capacity[\s\S]*p\/requested.*q\/served/);
+    expect(screen()).toMatch(/Cached · Account fallbacks[\s\S]*capacity[\s\S]*Cached · Emergency fallback.*p\/requested.*q\/served/);
     expect(screen()).toMatch(/32,768[\s\S]*smaller/i);
     term.press('g');
     expect(screen()).toMatch(/concise[\s\S]*Summary observed[\s\S]*cache-control/i);

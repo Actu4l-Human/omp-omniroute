@@ -1,6 +1,7 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {Activity} from './activity.ts';
 import {PROVIDER,type Catalog,type Config} from './catalog.ts';
+import {catalogAccepted} from './catalog-acceptance.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 import {currentAuthority} from './session-access.ts';
 import {preservesWireId} from './model-diagnostics.ts';
@@ -88,8 +89,7 @@ export function registerSubagentRouting(pi:ExtensionAPI,provider:Registration,in
     // explicit non-omniroute selectors or a user's unexpanded patterns.
     if(!role || policy==='manual' || !Object.hasOwn(config.routingModels,role))return;
     const refusal=policy==='strict'?{block:true,reason:'omniroute strict routing: no verified, approved destination for this role. Check /omniroute route subagents.'}:undefined;
-    const fresh=()=>config===state.config && state.catalog===catalog && state.lastSuccess!==undefined &&
-      !state.lastGood && !state.lastError && !state.settingsUnreadable;
+    const fresh=()=>config===state.config && catalogAccepted(state,catalog,ctx.modelRegistry);
     try{
       if(!fresh())return refusal;
       const authority=await currentAuthority(ctx,{provider});

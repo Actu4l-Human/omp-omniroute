@@ -8,12 +8,11 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {VERSION} from '@oh-my-pi/pi-utils';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refresh';
 import {shouldUseCompactionV2Streaming} from '@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming';
 import {shouldUseOpenAiRemoteCompaction} from '@oh-my-pi/pi-agent-core/compaction/openai';
-import {readConfig,mapCatalog,supportsMultimodalHost} from '../src/catalog.ts';
+import {readConfig,mapCatalog} from '../src/catalog.ts';
 import {audioCommands} from '../src/audio-tools.ts';
 import type {Operation} from '../src/operations.ts';
 import {credentialDigest} from '../src/redaction.ts';
@@ -119,7 +118,7 @@ const source={id:'relay/large',owned_by:'relay',custom:true,api_format:'response
 const models={data:[{id:speaker,type:'audio',subtype:'speech',owned_by:'elevenlabs'},source,
   {id:'relay/small',context_length:4096},{id:'relay/compact',context_length:2048}]};
 const catalog=()=>mapCatalog(models,config,{'relay/small':{max_context_window:8192,context_promotion_target:'omniroute/relay/large',compaction_model:'omniroute/relay/compact'},
-  'relay/large':{api:'openai-responses',verified_audio_input:true,verified_video_read:true}},true,{multimodalHost:supportsMultimodalHost(VERSION),fresh:true,trustedOverrides:true});
+  'relay/large':{api:'openai-responses',verified_audio_input:true,verified_video_read:true}},true,{fresh:true,trustedOverrides:true});
 
 test('the real registry preserves reviewed cache metadata without warming or enabling ambient compaction',async()=>{
  const root=await mkdtemp(join(tmpdir(),'omniroute-model-policy-')),auth=await AuthStorage.create(':memory:');
@@ -132,7 +131,7 @@ test('the real registry preserves reviewed cache metadata without warming or ena
  try{
   const catalog=mapCatalog({data},{...config,remoteCompaction:true},{[claude]:{prompt_cache:{short:0,long:3600}},
     [override]:{tokenizer:'cl100k'},[v1]:{remote_compaction:'v1'},[v2]:{remote_compaction:'v2'}},true,
-    {hostVersion:VERSION,multimodalHost:false,fresh:true,trustedOverrides:true});
+    {fresh:true,trustedOverrides:true});
   registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>catalog.models},root);
   await registry.refreshRuntimeProviders('online');
   const model=registry.find('omniroute',claude)!;
@@ -182,12 +181,10 @@ test('native registry retains a confirmed speech default, per-request voice wins
   expect(chat.contextPromotionTarget).toBe('omniroute/relay/large');expect(chat.compactionModel).toBe('omniroute/relay/compact');
   expect(chat.maxContextWindow).toBe(8192);
   const media=registry.find('omniroute',source.id)!;
-  if(supportsMultimodalHost(VERSION)){
-    expect(media.input).toContain('audio');expect(media.compat?.supportsVideoRead).toBe(true);
-    const {convertResponsesInputContent}=await import('@oh-my-pi/pi-ai/providers/openai-shared');
-    const parts=convertResponsesInputContent([{type:'audio',data:'QUJD',mimeType:'audio/wav'},{type:'video',videoId:'local_video'}],true,true,false,media.input.includes('audio'),media.compat?.supportsVideoRead);
-    expect(parts).toContainEqual({type:'input_audio',audio_url:'data:audio/wav;base64,QUJD'});
-    expect(parts).toContainEqual({type:'input_video_reference',execution:'client',video_id:'local_video'});
-  }else{expect(media.input).not.toContain('audio');expect(media.compat?.supportsVideoRead).not.toBe(true);}
+  expect(media.input).toContain('audio');expect(media.compat?.supportsVideoRead).toBe(true);
+  const {convertResponsesInputContent}=await import('@oh-my-pi/pi-ai/providers/openai-shared');
+  const parts=convertResponsesInputContent([{type:'audio',data:'QUJD',mimeType:'audio/wav'},{type:'video',videoId:'local_video'}],true,true,false,media.input.includes('audio'),media.compat?.supportsVideoRead);
+  expect(parts).toContainEqual({type:'input_audio',audio_url:'data:audio/wav;base64,QUJD'});
+  expect(parts).toContainEqual({type:'input_video_reference',execution:'client',video_id:'local_video'});
  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readConfig,mapCatalog} from '../src/catalog.ts';
 import {registerSubagentRouting} from '../src/subagent-routing.ts';
+import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 
@@ -17,6 +18,7 @@ function fixture(policy:string,role='task'){
     modelRegistry:{getAvailable:()=>catalog.models.map(row=>({...row,provider:'omniroute',baseUrl:config.baseUrl})),
       getApiKeyForProvider:async()=>key,authStorage:{credentials:{generation:1}}}};
   const provider={state,inspection,ownsSource:()=>true,ownsCatalog:(value:string)=>value==='fixture-routing-key',wireSessionId:()=>'fixture-wire'};
+  recordCatalogAcceptance(state as never,catalog,ctx.modelRegistry as never);
   registerSubagentRouting({on(name:string,callback:Function){if(name==='before_subagent_spawn')handler=callback;}} as ExtensionAPI,
     provider as any,{signals:()=>({at:Date.now(),blockedModels})} as any,
     {scope:()=>key,models:()=>new Map([['a',{samples:4,latencyMs:950,failureRate:0}],['c',{samples:6,latencyMs:120,failureRate:0}]])} as any);

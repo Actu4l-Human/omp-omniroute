@@ -136,10 +136,20 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
   });
 }
 
+export type CatalogAvailability='incomplete'|'cached'|'unmarked';
+/** A catalog warning may be present on a successful listing or filtered query. */
+export function catalogAvailability(headers:Headers):CatalogAvailability{
+  const status=headers.get('x-omniroute-catalog-status')?.toLowerCase();
+  const marker=headers.get('x-omniroute-catalog')?.toLowerCase();
+  if(status==='partial' || status==='unavailable' || marker==='build-timeout')return 'incomplete';
+  return marker==='last-good' || marker==='stale'?'cached':'unmarked';
+}
+
 export interface OperationOptions {
   recovery?:{session:string;turn:string};
   onRecoveryResponse?:(status:number,completed:boolean)=>void;
   onServedModel?:(served:string)=>void;
+  onCatalogAvailability?:(availability:CatalogAvailability)=>void;
   onHints?:(hints:GatewayHints)=>void;
   /** Music generation only: null means explicitly unknown; no callback leaves legacy accounting intact. */
   onMediaBill?:(bill:number|null)=>void;
@@ -226,6 +236,7 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
     recovery:options.recovery,chatCompletions:path==='chat/completions'});
   if(recover || ticket)options.onRecoveryResponse?.(result.status,result.headers.get('x-omniroute-recovery-state')==='completed');
+  if(shortlist)options.onCatalogAvailability?.(catalogAvailability(result.headers));
   if(retrieval && options.onServedModel){
     const served=result.headers.get('x-omniroute-model');
     if(served!==null)options.onServedModel(/^[a-z0-9][\w.:/+()-]{0,299}$/i.test(served) && !served.includes(key)?served:'');

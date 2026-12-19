@@ -2,7 +2,7 @@ import type {Model,StreamOptions} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER} from './catalog.ts';
 import type {RequestInspection} from './history.ts';
-import {cliOwner,sharedOwners,type CliOwner,type DiscoveryPair} from './registration-owners.ts';
+import {cliOwner,sameDiscoveryScope,sharedOwners,type CliOwner,type DiscoveryPair} from './registration-owners.ts';
 import {providerDisabled,RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
@@ -20,7 +20,7 @@ export interface Session {
   stateful?:boolean;
   wireState?:{map:StateMap;key:string;close():void};
   ensureNative?:(force?:boolean)=>boolean;
-  registration?:{callbacks:DiscoveryPair;api:ExtensionAPI;manager:ExtensionContext['sessionManager'];restore():void};
+  registration?:{callbacks:DiscoveryPair;api:ExtensionAPI;manager:ExtensionContext['sessionManager'];cwd:string;restore():void};
   synthetic:boolean;
   agent:ExtensionContext['agent']['kind'];
   selected?:()=>Model|undefined;
@@ -41,6 +41,15 @@ const routing=sharedOwners('sessions',()=>({
 }));
 const {active,known,mapOwners,guards}=routing;
 const uuidV7=/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+const snowflake=process.versions.bun?(await import('@oh-my-pi/pi-utils')).Snowflake:undefined;
+
+// OMP appends a hexadecimal Snowflake to /tan and one-shot side requests.
+// Routing and sticky metadata must recognize exactly the same parent.
+export function auxiliaryOwner(id:string|undefined,kind?:'tan'|'side'):string|undefined {
+  if(!id)return;
+  const suffix=/:(tan|side):([^:]+)$/.exec(id);
+  if(suffix?.index && (!kind || kind===suffix[1]) && snowflake?.valid(suffix[2]))return id.slice(0,suffix.index);
+}
 
 export function resetWireSession(session:Session):void {
   const binding=session.wireState;
@@ -115,6 +124,7 @@ export class SessionRoutes {
   readonly sessions=new Set<Session>();
   readonly guard=new RegistryGuard();
   readonly #models=new WeakSet<object>();
+  readonly #discoveryPeers=new WeakMap<DiscoveryPair,{cwd:string;epoch:object}>();
   readonly #ref=new WeakRef(this);
   #registry?:Registry;
   readonly baseUrl:string;
@@ -136,6 +146,30 @@ export class SessionRoutes {
       this.#registry=undefined;
       this.image=undefined;
     }
+  }
+  #hostedCwd(pair:DiscoveryPair):string|undefined {
+    let cwd:string|undefined;
+    for(const {registration,inspection} of this.sessions) {
+      if(!registration || !inspection.binding || !sameDiscoveryScope(registration.callbacks,pair))continue;
+      if(!registration.cwd || (registration.manager?.getCwd && registration.manager.getCwd()!==registration.cwd) ||
+        cwd!==undefined && cwd!==registration.cwd)return;
+      cwd=registration.cwd;
+    }
+    return cwd;
+  }
+  bindDiscoveryPeer(pair:DiscoveryPair,expectedCwd?:string):boolean {
+    if(!pair.profile)return false;
+    const epoch=this.guard.witness(pair),cwd=this.#hostedCwd(pair);
+    if(!epoch || !cwd || expectedCwd!==undefined && cwd!==expectedCwd)return false;
+    this.#discoveryPeers.set(pair,{cwd,epoch});
+    return true;
+  }
+  ownsDiscoveryPeer(pair:DiscoveryPair,cwd:string):boolean {
+    const peer=this.#discoveryPeers.get(pair);
+    return !!peer && peer.cwd===cwd && peer.epoch===this.guard.witness(pair) && this.#hostedCwd(pair)===cwd;
+  }
+  retireDiscoveryPeer(pair:DiscoveryPair):void {
+    this.#discoveryPeers.delete(pair);
   }
   hasChat(predicate:(model:Model|undefined)=>boolean):boolean {
     if(this.#registry?.getProviderModels(PROVIDER).some(predicate))return true;
@@ -243,14 +277,15 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   if(marker>=0 && (!primary || parent && parent!==primary))return refuse();
   const previous=map && mapOwners.get(map)?.deref();
   const mapped=previous?.stateful?previous:undefined;
-  const tan=map && id?.match(/^(.+):tan:\d+$/s);
+  const tan=map && marker<0 && id?.includes(':tan:')?id:undefined;
+  const tanOwner=tan?auxiliaryOwner(id,'tan'):undefined;
   const candidates:Session[]=[];
   let identified=false,knownTanParent=false;
   for(const routes of activeRoutes()) {
     const owns=routes.owns(model);
     for(const session of routes.sessions) {
       if(primary && matches(session,primary))identified=true;
-      if(tan && matches(session,tan[1]))knownTanParent=true;
+      if(tanOwner && matches(session,tanOwner))knownTanParent=true;
       if(owns && (!mapped || mapped===session))candidates.push(session);
     }
   }
@@ -276,24 +311,24 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   // /tan inherits the parent's cache affinity, but uses a new provider map
   // without a Task session_start. Never adopt that map or the current hook's owner.
   if(map && tan && !direct.length) {
-    if(mapOwners.has(map) || !options?.stallSignal || parent && parent!==tan[1])return refuse();
+    if(!tanOwner || mapOwners.has(map) || !options?.stallSignal || parent && parent!==tanOwner)return refuse();
     if(!knownTanParent) {
       // /fresh rotates the UUID without notifying the transcript. Only a
       // traced clone copying that UUID as its cache affinity can use this gap.
-      if(!loop || !uuidV7.test(tan[1]) || options.promptCacheKey!==tan[1])return refuse();
+      if(!loop || !uuidV7.test(tanOwner) || options.promptCacheKey!==tanOwner)return refuse();
       const reset=candidates.filter(session=>session.agent==='main' && !session.synthetic && session.stateful && !session.wireId);
       if(reset.length!==1 || !reset[0].child)return refuse();
-      return reset[0].child(tan[0]);
+      return reset[0].child(tan);
     }
-    const parents=candidates.filter(session=>matches(session,tan[1]));
+    const parents=candidates.filter(session=>matches(session,tanOwner));
     if(parents.length!==1)return refuse();
     const source=parents[0];
     // Only a first turn on resume may rely on the transcript instead of a pin.
-    if(!source.child || (source.wireId??(source.synthetic || source.stateful?undefined:source.id))!==tan[1])return refuse();
-    return source.child(tan[0]);
+    if(!source.child || (source.wireId??(source.synthetic || source.stateful?undefined:source.id))!==tanOwner)return refuse();
+    return source.child(tan);
   }
   let targets=direct;
-  if(!map && !parent && marker>=0 && options?.initiatorOverride==='agent' && /:side:\d+$/.test(id!)) {
+  if(!map && !parent && marker>=0 && options?.initiatorOverride==='agent' && auxiliaryOwner(id,'side')===primary) {
     // Legacy handoff has no map. A reset transcript's old ID isn't evidence
     // of its current wire ID; use the active compaction, not a fallback owner.
     targets=candidates.filter(session=>session.wireId===primary || !session.wireId &&

@@ -159,7 +159,7 @@ test('only fresh verified Responses video read supersedes the advertised input w
     input_modalities:['text','image','audio','video'],capabilities:{tool_calling:true,video_read:true}};
   const overrides:Record<string,ModelOverride>={[id]:{api:'openai-responses',verified_audio_input:true,verified_video_read:true}};
   for(const fresh of [true,false]){
-    const catalog=mapCatalog({data:[row]},{...config,multimodal:true},overrides,true,{trustedOverrides:true,multimodalHost:true,fresh});
+    const catalog=mapCatalog({data:[row]},{...config,multimodal:true},overrides,true,{trustedOverrides:true,fresh});
     const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
     assert.ok(mapping);
     assert.equal(mapping.api,'openai-responses');
@@ -215,7 +215,7 @@ test('audio and video support require a verifiable direct Responses lane before 
   const media={owned_by:'relay',api_format:'responses',supported_endpoints:['responses'],context_length:8000,
     input_modalities:['text','image','audio','video'],capabilities:{tool_calling:true,video_read:true}};
   const support=(rows:Record<string,unknown>[],target:string,overrides:Record<string,ModelOverride>={},fresh=true,native=true)=>{
-    const catalog=mapCatalog({data:rows},{...config,multimodal:true},overrides,native,{trustedOverrides:true,multimodalHost:true,fresh});
+    const catalog=mapCatalog({data:rows},{...config,multimodal:true},overrides,native,{trustedOverrides:true,fresh});
     const mapping=inspectedModel(catalog,{id:target,speech:false})?.mapping;
     assert.ok(mapping && 'capabilitySupport' in mapping);
     return mapping.capabilitySupport as Record<string,unknown>;

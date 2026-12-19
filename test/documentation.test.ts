@@ -9,8 +9,7 @@ import {onlineActions} from '../src/online-tools.ts';
 import {retrievalActions} from '../src/retrieval.ts';
 import {audioActions} from '../src/audio-tools.ts';
 import {documentActions} from '../src/documents.ts';
-import {imageEditDescriptor} from '../src/image-edit.ts';
-import {videoDescriptor} from '../src/video.ts';
+import {imageEditDescriptor,videoDescriptor} from '../src/media-descriptors.ts';
 
 const read=(file:string)=>readFileSync(new URL(`../${file}`,import.meta.url),'utf8');
 const guide=read('docs/configuration.md').replaceAll('\r\n','\n');

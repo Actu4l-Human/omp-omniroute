@@ -10,8 +10,10 @@ import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {createTestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
-import {installOmniRoute} from '../src/extension.ts';
+import omniroute from '../index.ts';
+import {installOmniRoute} from '../src/install.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {completeOmniRouteArguments} from '../src/composer.ts';
 import {RequestHistory} from '../src/history.ts';
 import {sessionAccess} from '../src/session-access.ts';
@@ -19,6 +21,38 @@ import {registerDiagnosticCommands} from '../src/commands.ts';
 import {runOperation} from '../src/operations.ts';
 
 const provider='omniroute',rootUrl='https://gateway.invalid/team/v1',key='fixture-saved-api-key';
+
+test('the published factory refuses an unsupported host before registration and consumes commands locally',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-host-boundary-')),restore=__saveDirsForTests();
+  try{
+    setAgentDir(root);
+    for(const version of ['19.5.1','19.8.3','19.8.4-beta.1','19.9.0-rc.1','20.0.x','19.09.1','20.0','20.0.0.0',undefined,
+      '19.8.4','19.8.4+local.3','19.8.10','19.10.0','20.0.0']){
+      const accepted=['19.8.4','19.8.4+local.3','19.8.10','19.10.0','20.0.0'].includes(version??'');
+      const registrations:ProviderConfig[]=[],messages:string[]=[],tools:string[]=[];
+      const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
+      const handlers=new Map<string,Function>();
+      await omniroute({pi:{VERSION:version},on(name:string,fn:Function){handlers.set(name,fn);},
+        registerCommand(name:string,handler:Parameters<ExtensionAPI['registerCommand']>[1]){commands.set(name,handler);},
+        registerProvider(_name:string,config:ProviderConfig){registrations.push(config);},
+        registerTool(tool:{name:string}){tools.push(tool.name);},
+      } as unknown as ExtensionAPI);
+      if(accepted){
+        expect(registrations.some(row=>!!row.oauth)).toBe(true);
+        expect(registrations.some(row=>!!row.fetchDynamicModels)).toBe(false);
+        continue;
+      }
+      expect(registrations).toEqual([]);expect(tools).toEqual([]);
+      const ctx={hasUI:true,ui:{notify:(message:string)=>messages.push(message)}} as unknown as ExtensionContext;
+      await handlers.get('session_start')?.({},ctx);
+      expect(messages.join(' ')).toMatch(/19\.8\.4/);
+      messages.length=0;
+      await commands.get('omniroute')!.handler('model sensitive-fixture',ctx as never);
+      expect(messages.join(' ')).toMatch(/upgrade.*OMP/i);
+      expect(messages.join(' ')).not.toContain('sensitive-fixture');
+    }
+  }finally{restore();await rm(root,{recursive:true,force:true});}
+});
 // The host's actual component is TSX, not a runtime import of the extension.
 async function pickLogin(auth:AuthStorage){
   const source=new URL('./ui/overlays/pickers/oauth-selector.tsx',import.meta.resolve('@oh-my-pi/pi-coding-agent'));
@@ -51,9 +85,13 @@ test('basic completions distinguish an OMP config override from a fallback with 
   await isolatedRegistry(async(auth,modelRegistry)=>{
     const config=readConfig({OMNIROUTE_BASE_URL:rootUrl}),catalog=mapCatalog({data:[{id:'vendor/private-model'}]},config);
     const ctx={hasUI:true,agent:{kind:'main'},modelRegistry,sessionManager:{getSessionId:()=> 'fixture-session'}} as unknown as ExtensionContext;
+    const state={config,catalog,lastSuccess:1};
+    modelRegistry.registerProvider(provider,{baseUrl:rootUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>catalog.models},'scoped-catalog');
+    await modelRegistry.refreshDiscoverableProviders([provider],'online');
+    recordCatalogAcceptance(state as never,catalog,modelRegistry);
     const access=sessionAccess({on(){}} as ExtensionAPI,{
       envKey:key,fetchImpl:async()=>{throw new Error('No gateway request expected');},
-      provider:{state:{config,catalog,lastSuccess:1},inspection:new RequestHistory().bind('fixture-session','main'),
+      provider:{state,inspection:new RequestHistory().bind('fixture-session','main'),
         ownsSource:()=>true,wireSessionId:()=>undefined,ownsCatalog:(value:string)=>value===key} as never,
     });
     const choices=()=>completeOmniRouteArguments('model','vendor/',access.snapshot())?.map(item=>item.value);

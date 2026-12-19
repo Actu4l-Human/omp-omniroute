@@ -510,7 +510,7 @@ function capacityFixture(window:number,ceiling?:number,verifiedMaximum?:number){
   const catalog=mapCatalog({data:[{id,context_length:128000,max_input_tokens:ceiling,max_output_tokens:12000,
     pricing:{input:1,output:2,long_context:{threshold:80000,inclusive:true,input:4,output:8}}},
     {id:other,context_length:96000,max_output_tokens:10000}]},config,
-    verifiedMaximum?{[id]:{max_context_window:verifiedMaximum}}:{},true,{multimodalHost:false,fresh:true,trustedOverrides:true});
+    verifiedMaximum?{[id]:{max_context_window:verifiedMaximum}}:{},true,{fresh:true,trustedOverrides:true});
   const models=catalog.models.map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,contextWindow:model.id===id?window:96000} as Model));
   let selected=models[0];
   const breakdown=()=>({model:selected,usedTokens:80000,contextWindow:window,categories:[],freeTokens:0,

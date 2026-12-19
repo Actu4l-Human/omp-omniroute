@@ -2,11 +2,12 @@ import {createHmac,randomUUID,timingSafeEqual} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {lstat,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
-import type {ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {statusTimeoutMs,stopFalMonitor,watchFal} from './background.ts';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {holdRemoteCancellation,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchFal} from './background.ts';
 import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
-import {PROVIDER,isModelId,type Catalog,type Config} from './catalog.ts';
+import {PROVIDER,type Catalog,type Config} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
 import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,requestGateway} from './gateway.ts';
 import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import {branchRevision} from './recovery.ts';
@@ -16,7 +17,8 @@ import {operatorKey,providerDisabled} from './registry-guard.ts';
 import {preflightVideoOutput,saveVideo,UnsupportedVideoUrl,validateVideoFilename} from './video-output.ts';
 import {generationFlags,generationOptions,privateVideoText,readFalInput,videoCapabilities,videoChargeDetails,videoOptionHint,
   type FalInput,type VideoOptions} from './video-input.ts';
-import {mediaForm,mediaKeyMatches,mediaText,type Descriptor,type MediaBackground,type MediaGuard} from './media-form.ts';
+import {mediaForm,mediaKeyMatches,mediaText,type MediaBackground,type MediaGuard} from './media-form.ts';
+import {videoCommandLimit as maxCommandLength,videoDescriptor} from './media-descriptors.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaDelivery,MediaObserver} from './media-receipts.ts';
 import {canConfirmRemoteMutation,perform,withWorkingMessage,type Operation,type OperationReport} from './operations.ts';
@@ -26,7 +28,6 @@ const outputs=sharedOwners('video-output',()=>new Set<string>());
 
 const filenameHint='<filename.mp4|filename.webm>';
 const generationMinutes=10;
-const maxCommandLength=16_384;
 const recoveryPrefixLength='recover vr:'.length+36+1; // UUID and separator before the original prompt
 const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
@@ -51,13 +52,29 @@ async function cancelFal(op:Operation,id:string):Promise<void>{
   if(op.hasSecret(id) || privateVideoText(id,[]))return warn(cancelUsage);
   if(!ready())return warn(cancelBlocked);
   const unknown='Fal cancellation was not confirmed. Check job status before trying again.';
-  let reply:Record<string,unknown>|undefined;
   try{
     const approved=await op.confirm('Cancel a Fal video job?',
       `Ask OmniRoute to cancel Fal job ${id}. Work may already have run or incurred charges. ${refund}`);
     if(!ready())return warn(cancelBlocked);
     if(approved!==true)return warn('Fal cancellation not sent.');
-    reply=asRecord(await op.request(`fal/jobs/${id}`,{method:'DELETE',timeoutMs:statusTimeoutMs,maxBytes:64*1024},ready));
+    const target=remoteMonitorTarget(op,'video',id),release=holdRemoteCancellation(op,target);
+    try{
+      const reply=asRecord(await op.request(`fal/jobs/${id}`,{method:'DELETE',timeoutMs:statusTimeoutMs,maxBytes:64*1024},ready));
+      if(!op.current() || op.signal.aborted)return;
+      if(!reply || reply.id!==id || 'error' in reply || reply.allowed===false)return warn(unknown);
+      switch(reply.status){
+        case 'CANCELLED':
+          reconcileRemoteCancellation(op,target,'cancelled');
+          op.checkpoint?.('video',target,'cancelled');
+          op.notify('Fal job cancelled. '+refund,'info');return;
+        case 'CANCELLATION_REQUESTED':
+          reconcileRemoteCancellation(op,target,'cancelling');
+          op.checkpoint?.('video',target,'cancelling');
+          return warn('Fal cancellation requested, but not confirmed.');
+        case 'CLOSED':return warn('The Fal connection closed; queue cancellation was not confirmed.');
+        default:return warn(unknown);
+      }
+    }finally{release();}
   }catch(error){
     if(error instanceof GatewayError){
       if(error.code==='cancelled')throw error;
@@ -70,16 +87,6 @@ async function cancelFal(op:Operation,id:string):Promise<void>{
       }
     }
     return warn(unknown);
-  }
-  if(!op.current() || op.signal.aborted)return;
-  if(!reply || reply.id!==id || 'error' in reply || reply.allowed===false)return warn(unknown);
-  switch(reply.status){
-    case 'CANCELLED':
-      stopFalMonitor(op,id);
-      op.notify('Fal job cancelled. '+refund,'info');return;
-    case 'CANCELLATION_REQUESTED':return warn('Fal cancellation requested, but not confirmed.');
-    case 'CLOSED':return warn('The Fal connection closed; queue cancellation was not confirmed.');
-    default:return warn(unknown);
   }
 }
 
@@ -96,7 +103,7 @@ type Parsed=Exclude<Command,QueueCommand|Generation>|
   (Generation & {tokens?:OptionTokens})|{action:'queue';id:string;connection?:string;source:SourceInput}|
   {action:'recover';id:string;source:SourceInput}|{action:'models'};
 interface LostReceipt {
-  source:WeakRef<NonNullable<ProviderConfig['webSearch']>>;
+  source:WeakRef<object>;
   endpoint:string;
   connection:string;
   idempotencyKey:string;
@@ -119,22 +126,6 @@ function videoModelId(value:unknown):value is string {
   return isModelId(value) && /^[\w-][\w.@:+-]*(?:\/[\w-][\w.@:+-]*)*$/.test(value);
 }
 
-export const videoDescriptor:Descriptor={name:'omniroute_video',label:'Video generation',access:'paid',background:true,
-  description:'Generate a video with a discovered model or queue an explicit Fal endpoint. Generation saves a new file. Queue returns a job receipt and never follows returned URLs.',
-  fields:{
-    action:{type:'string',enum:['generate','queue'],description:'Action: generate a video or queue a Fal job'},
-    model:{type:'string',description:'Generate: exact video model ID',max:300,optional:true},
-    output:{type:'string',description:'Generate: new .mp4 or .webm filename',max:255,optional:true},
-    endpoint:{type:'string',description:'Queue: exact Fal endpoint ID',max:300,optional:true},
-    input_file:{type:'string',description:'Queue: local input JSON instead of a prompt',max:512,optional:true},
-    prompt:{type:'string',description:'Video prompt (required unless using a JSON file)',max:maxCommandLength,optional:true},
-    size:{type:'string',description:'Generate: WIDTHxHEIGHT if supported',max:11,optional:true},
-    duration:{type:'integer',description:'Generate: duration in seconds',min:1,max:120,optional:true},
-    aspect_ratio:{type:'string',description:'Generate: aspect ratio',max:11,optional:true},
-    resolution:{type:'string',description:'Generate: resolution',max:8,optional:true},
-    seed:{type:'integer',description:'Generate: seed',min:0,max:0xffffffff,optional:true},
-    negative_prompt:{type:'string',description:'Generate: negative prompt',max:maxCommandLength,optional:true},
-  }};
 
 function validEndpoint(id:unknown):id is string{
   return typeof id==='string' && id.length<=300 && /^[\w-]+(?:\/[\w.-]+)+$/.test(id) && !id.split('/').some(part=>part==='.' || part==='..');
@@ -466,13 +457,6 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
     'Could not save the generated video.';
 }
 
-// This callback is installed even with search disabled. Its identity, unlike
-// the provider name or key, changes on a same-gateway replacement.
-function videoSource(ctx:ExtensionContext) {
-  try {return ctx.modelRegistry.getProviderWebSearch(PROVIDER);}
-  catch {return undefined;}
-}
-
 async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{action:'queue'}>,directory:string,current:()=>boolean):Promise<boolean> {
   if(command.action==='generate'){
     try {await preflightVideoOutput(ctx.cwd,directory);}
@@ -496,7 +480,7 @@ async function readyForOutput(ctx:ExtensionContext,command:Exclude<Command,{acti
 
 async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeof fetch,downloadFetch:typeof fetch,
   directory:string,current:()=>boolean,secrets:readonly (string|undefined)[],submission?:Submission,signal?:AbortSignal,
-  publication?:MediaDelivery,clock?:CardClock):Promise<Notice|undefined> {
+  publication?:MediaDelivery,clock?:CardClock,markSubmission?:Operation['markSubmission']):Promise<Notice|undefined> {
   let saving=false,cleanupWarning=false,dispatched=false;
   let reference:string|undefined;
   const falInput=command.action==='queue'?(command.fromFile?JSON.stringify(command.input):command.input.prompt):'';
@@ -520,6 +504,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         await requestGateway(config,'falSubmit',key,fetchImpl,{idempotencyKey:submission?.idempotencyKey,signal,
           body:{endpoint_id:command.id,connection_id:command.connection,transport:'queue',input:command.input}}):
         await requestGateway(config,'falStatus',key,fetchImpl,{jobId:command.id,signal});
+    if(command.action!=='poll')markSubmission?.('received');
     const result=asRecord(payload);
     const first=command.action==='generate' && Array.isArray(result?.data)?asRecord(result.data[0]):undefined;
     const generationStatus=typeof first?.status==='string'?first.status.toUpperCase():'';
@@ -584,8 +569,10 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       const reason='omniroute returned no usable video.';
       return [command.action==='generate'?failedDelivery(reason,reference):`${reason} Check the Fal job with the gateway operator.`,'error'];
     }
+    if(command.action==='generate')markSubmission?.('saving');
     const bytes=await saveVideo(config,key,downloadFetch,directory,command.filename,item,signal,()=>{cleanupWarning=true;},current,
       publication?proof=>publication.saved('video',command.filename,proof):undefined);
+    if(command.action==='generate')markSubmission?.('saved');
     if(command.action==='poll')publication?.status(command.id,'saved');
     const saved=`Saved ${command.filename.includes(key)?'video':command.filename} (${bytes} bytes).`;
     const completed=result?.allowed===false || result?.error || (generationStatus && generationStatus!=='COMPLETED')?undefined:
@@ -618,8 +605,8 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
 }
 
 export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof fetch,
-  wireSessionId:(ctx:ExtensionContext)=>string|undefined=ctx=>ctx.sessionManager.getSessionId(),
-  catalog?:()=>Catalog|undefined,owns?:(ctx:ExtensionContext)=>boolean,ownsCatalog?:(key:string)=>boolean,
+  wireSessionId:(ctx:ExtensionContext)=>string|undefined,catalog:((ctx:ExtensionContext)=>Catalog|undefined)|undefined,
+  sourceWitness:(ctx:ExtensionContext)=>object|undefined,ownsCatalog?:(key:string)=>boolean,
   spendGuard?:MediaGuard,foreground?:(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>,
   background?:MediaBackground,observe?:MediaObserver,resultCards?:ResultCardEmitter):NativeAction {
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
@@ -713,7 +700,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
       const cardBranch=canCard?branchRevision(ctx):undefined;
       const generation=registry.authStorage?.credentials?.generation;
       // A resolver returning undefined means provider-wide auth, never a transcript pin.
-      const wireId=wireSessionId(ctx),source=videoSource(ctx);
+      const wireId=wireSessionId(ctx),source=sourceWitness(ctx);
       const candidate=parsed.action==='recover'?receipts.get(parsed.id):undefined;
       if(parsed.action==='recover' && (!candidate || candidate.busy || Date.now()>=candidate.expires ||
         candidate.source.deref()!==source || candidate.fromFile!==('file' in parsed.source)))return ctx.ui.notify(unavailable,'warning');
@@ -723,8 +710,8 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
         (typeof ctx.sessionManager.getCwd!=='function' || cwd===ctx.sessionManager.getCwd());
       const authorized=()=>current() && (!ctx.agent || ctx.agent.kind==='main') &&
-        (!paid || !!source && ctx.mode==='tui' && ctx.hasUI===true) && videoSource(ctx)===source &&
-        generation===registry.authStorage?.credentials?.generation && (owns?.(ctx)??true) && !providerDisabled(registry,PROVIDER);
+        (!paid || ctx.mode==='tui' && ctx.hasUI===true) && !!source && sourceWitness(ctx)===source &&
+        generation===registry.authStorage?.credentials?.generation && !providerDisabled(registry,PROVIDER);
       const canContinue=()=>{
         if(!current())return false;
         if(authorized())return true;
@@ -742,10 +729,10 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
       if(!key || !mediaKeyMatches(op,key,baseUrl))return notify('Check the omniroute API key for this session.','error');
       const secrets=[key,session,wireId];
       let modelCatalog:Catalog|undefined;
-      const catalogCurrent=()=>!modelCatalog || ownsCatalog?.(key)!==false && catalog?.()===modelCatalog;
+      const catalogCurrent=()=>!modelCatalog || ownsCatalog?.(key)!==false && catalog?.(ctx)===modelCatalog;
       let selected:Generation & {tokens?:OptionTokens}|undefined;
       if(parsed.action==='models' || parsed.action==='generate' && (op || parsed.tokens && catalog)){
-        if(ownsCatalog?.(key)===false || !(modelCatalog=catalog?.()))return ctx.ui.notify(staleCatalog,'warning');
+        if(ownsCatalog?.(key)===false || !(modelCatalog=catalog?.(ctx)))return ctx.ui.notify(staleCatalog,'warning');
         if(parsed.action==='models'){
           if(typeof ctx.ui.select!=='function' || typeof ctx.ui.input!=='function')return ctx.ui.notify(usage,'info');
           const options=[];
@@ -915,6 +902,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         const cancelled=()=>new GatewayError('omniroute video request cancelled','cancelled');
         const guardedFetch:typeof fetch=(input,init)=>{
           if(!authorized() || !catalogCurrent())throw cancelled();
+          if(command.action!=='poll')op?.markSubmission?.('sent');
           return fetchImpl(input,init);
         };
         const downloadFetch:typeof fetch=async(input,init)=>{
@@ -925,8 +913,9 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         const publication=observe?.(ctx,key,op);
         const cardCurrent=()=>authorized() && ctx.hasUI===true && ctx.mode==='tui' && branchRevision(ctx)===cardBranch;
         const clock:CardClock|undefined=canCard && cardCurrent()?{startedAt:performance.now(),privateValues:[]}:undefined;
-        const execute=()=>runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,publication,clock);
+        const execute=()=>runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,publication,clock,op?.markSubmission);
         const notice=await (!op && command.action==='generate'?withWorkingMessage(ctx,'Video generation',execute):execute());
+        if(paid && op?.dispatched===false)return notify('Video submission no longer authorized. No request sent.','warning');
         if(notice && (paid || authorized())){
           let [message,type,outcome]=notice;
           const card=notice[3];

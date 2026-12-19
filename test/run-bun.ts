@@ -17,8 +17,7 @@ export async function testEnvironment(root:string,source:NodeJS.ProcessEnv=proce
     LOCALAPPDATA:cache,APPDATA:config,BUN_INSTALL_CACHE_DIR:join(cache,'bun'),
     // Isolate OMP's built-in registry transport in the test runtime.
     PI_TEST_RUNTIME:'1',NODE_ENV:'test',
-    // Bun builds can inline NODE_ENV. Pin OMP 19.5.1's catalog/src/wire/codex.ts
-    // CODEX_CLIENT_VERSION explicitly to disable the separate npm version refresh.
+    // Bun builds can inline NODE_ENV. Pin the Codex client version to disable the separate npm version refresh.
     PI_AI_CODEX_CLIENT_VERSION:'0.172.0',
     DO_NOT_TRACK:'1',BUN_RUNTIME_TRANSPILER_CACHE_PATH:'0',CI:'1',NO_COLOR:'1',TERM:'dumb'};
 }
@@ -84,7 +83,7 @@ async function main(){
     });
     process.exitCode=await promise;
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
-  if(smoke&&process.exitCode===0)console.log(cliSmokeSuccess);
+  if(smoke&&process.exitCode===0&&!args.some(arg=>arg.startsWith('--expect-unsupported=')))console.log(cliSmokeSuccess);
 }
 
 if(import.meta.main)await main();

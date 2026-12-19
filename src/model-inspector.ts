@@ -272,7 +272,7 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
   };
   const title='Inspect omniroute model';
   // OMP's search selector currently ignores item icons; the native select sheet renders them.
-  // A normal Node adapter or an older host must keep the string-only path.
+  // Node adapters and clients without structured selections use plain labels.
   const structured=ctx.mode==='tui' && !!process.versions.bun && typeof ui.select==='function' && typeof ui.searchSelect==='function';
   const search=async()=>{
     const index=await ui.searchSelect?.<number>(title,{
@@ -282,7 +282,7 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
     return index===undefined || !current()?undefined:choices[index];
   };
   if(ui.searchSelect && !structured)return search();
-  // 19.5.1 and clients without live search use the same pages with select/input.
+  // Clients without live search use the same pages with select/input.
   let query='';
   const cursors:(string|undefined)[]=[undefined];
   while(current()){

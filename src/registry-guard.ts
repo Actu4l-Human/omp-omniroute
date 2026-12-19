@@ -75,6 +75,7 @@ export async function stableOperatorKey(registry:Registry,wire:string|undefined,
 }
 
 export const DECISIONS=`${PROVIDER}-decisions`;
+export const judgmentProviders=[`${PROVIDER}-systemone`,DECISIONS] as const;
 interface JudgeBinding {
   id:string;
   source?:string;
@@ -186,6 +187,7 @@ export class RegistryGuard {
   #source?:string;
   #lineage?:{source:string|undefined;pair:DiscoveryPair};
   #installed?:DiscoveryPair;
+  #epoch?:object;
   #registry?:Registry;
   witnessedHook?:object;
   readonly #judges=new Map<string,JudgeBinding>();
@@ -209,6 +211,14 @@ export class RegistryGuard {
   }
   owns(pair:DiscoveryPair):boolean {
     return this.registered && (!this.#unsubscribe || this.installed===pair);
+  }
+  #install(pair:DiscoveryPair|undefined):void {
+    if(this.#installed===pair)return;
+    this.#installed=pair;
+    this.#epoch=pair?{}:undefined;
+  }
+  witness(pair:DiscoveryPair):object|undefined {
+    return this.installed===pair?this.#epoch:undefined;
   }
   confirm():DiscoveryPair|undefined {
     const registry=this.#registry;
@@ -264,15 +274,15 @@ export class RegistryGuard {
             const lineage=this.#lineage;
             if(pair && lineage && change.config.webSearch===pair.search && change.sourceId===lineage.source &&
               (pair===lineage.pair || !!lineage.source && sameDiscoveryScope(pair,lineage.pair))) {
-              this.#installed=pair;
+              this.#install(pair);
             }else {
               if(this.#installed || lineage && (fetcher || change.config.webSearch))displaced=true;
-              this.#installed=undefined;
+              this.#install(undefined);
             }
           }
         } else if(this.#installed && removedBy(change,PROVIDER,this.#source)) {
           this.#source=undefined;
-          this.#installed=undefined;
+          this.#install(undefined);
           cleared=true;
         }
       }
@@ -292,7 +302,7 @@ export class RegistryGuard {
     for(const judge of this.#judges.values())this.#retire(judge);
     this.#unsubscribe=undefined;
     this.#registry=undefined;
-    this.#installed=undefined;
+    this.#install(undefined);
     this.#lineage=undefined;
     this.#source=undefined;
   }

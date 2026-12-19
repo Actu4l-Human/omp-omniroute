@@ -1,8 +1,8 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {applyReportedUsageCost} from '@oh-my-pi/pi-ai/providers/openai-shared';
 import type {ExtensionContext,SessionBeforeCompactEvent,SessionBeforeCompactResult} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER} from './catalog.ts';
+import {asRecord} from './gateway.ts';
 import type {runRemoteCompaction as runNative} from './compaction.ts';
 import {runOperation,withWorkingMessage,type OperationHost} from './operations.ts';
 import {containsCredential,credentialDigest} from './redaction.ts';
@@ -15,22 +15,27 @@ interface Ticket {
   run:(event:SessionBeforeCompactEvent,ctx:ExtensionContext)=>Promise<SessionBeforeCompactResult>;
 }
 
+// OMP's saved-ID collector intentionally skips ephemeral and anonymous atoms.
+function hasSecretAtom(text:unknown):boolean{
+  if(Array.isArray(text))return text.some(hasSecretAtom);
+  const atom=asRecord(text);
+  return atom?.type==='secret' || atom?.type==='paste' && hasSecretAtom(atom.content);
+}
+
 // This hook receives raw preparation, not the private host obfuscator. Do not
 // bypass protected histories or read secret values to try to reproduce it.
 async function privacyPolicy(ctx:ExtensionContext,profileDir?:string){
-  const [{settings},{lookup},{collectSecretIdsFromRichText},{readSkillPromptDetails,SKILL_PROMPT_MESSAGE_TYPE}]=await Promise.all([
-    roleSettings(ctx,profileDir),import('@oh-my-pi/pi-coding-agent/config/registry'),
-    import('@oh-my-pi/pi-coding-agent/atoms/transform'),import('@oh-my-pi/pi-coding-agent/session/messages'),
+  const [{settings},{lookup},{readSkillPromptDetails,SKILL_PROMPT_MESSAGE_TYPE}]=await Promise.all([
+    roleSettings(ctx,profileDir),import('@oh-my-pi/pi-coding-agent/config/registry'),import('@oh-my-pi/pi-coding-agent/session/messages'),
   ]);
   const mode=lookup('secrets.enabled');
   if(!settings || !mode || !['auto','off'].includes(String(mode.get(settings))))return;
   const revision=settings.revision;
   for(const entry of ctx.sessionManager.getBranch()){
-    if(entry.type==='message' && entry.message.role==='user' && entry.message.richText &&
-      collectSecretIdsFromRichText(entry.message.richText).size)return;
+    if(entry.type==='message' && entry.message.role==='user' && hasSecretAtom(entry.message.richText))return;
     if(entry.type==='custom_message' && entry.customType===SKILL_PROMPT_MESSAGE_TYPE){
       const details=readSkillPromptDetails(entry.details);
-      if([details?.richText,details?.argsRichText].some(text=>text && collectSecretIdsFromRichText(text).size))return;
+      if(hasSecretAtom(details?.richText) || hasSecretAtom(details?.argsRichText) || hasSecretAtom(details?.bodyRichText))return;
     }
   }
   return ()=>revision===settings.revision;
@@ -52,8 +57,9 @@ export function registerCompaction({pi,add}:ActionHost,host:OperationHost){
     await runOperation({...host,ctx},async op=>{
       const {config}=op,session=ctx.sessionManager,id=session.getSessionId(),leaf=session.getLeafId?.();
       const model=ctx.models.current(),wire=provider.wireSessionId(ctx);
-      const catalog=provider.state.catalog;
+      const catalog=provider.state.catalog,source=provider.sourceWitness?.(ctx);
       const attached=()=>ctx.hasUI && ctx.mode==='tui' && ctx.agent?.kind==='main' && !ctx.hasPendingMessages?.() &&
+        source===provider.sourceWitness?.(ctx) &&
         ctx.sessionModes?.getState().plan.status!=='active' && session===ctx.sessionManager && session.getLeafId?.()===leaf &&
         provider.state.catalog===catalog && provider.readiness(ctx) && provider.state.config===config && model===ctx.models.current();
       const available=()=>op.current() && op.catalogCurrent() && attached();
@@ -68,14 +74,15 @@ export function registerCompaction({pi,add}:ActionHost,host:OperationHost){
       if(!policy || !policy()){
         op.notify('Cannot safely send this history through the extension. Use OMP /compact for protected sessions or unavailable host privacy settings.','warning');return;
       }
-      const [{runRemoteCompaction},{convertToLlm},accounting]=await Promise.all([import('./compaction.ts'),
-        import('@oh-my-pi/pi-coding-agent/session/messages'),import('@oh-my-pi/pi-coding-agent/session/model-usage-journal').catch(()=>undefined)]);
+      const [{runRemoteCompaction},{convertToLlm},accounting,{applyReportedUsageCost}]=await Promise.all([import('./compaction.ts'),
+        import('@oh-my-pi/pi-coding-agent/session/messages'),import('@oh-my-pi/pi-coding-agent/session/model-usage-journal').catch(()=>undefined),
+        import('@oh-my-pi/pi-ai/providers/openai-shared')]);
       const allowed=()=>available() && policy() && !op.spendSignals?.keyBlocked && !op.spendSignals?.blockedModels.has(model.id);
       if(!allowed() || !ctx.isIdle() || !await op.confirm(`Approve native ${mode.toUpperCase()} compaction?`,
         `Send the current conversation history, including messages, tool output and any retained attachments, to ${model.id} via the configured gateway. This may contain private text and incur charges. The extension cannot apply OMP’s private obfuscator. Confirm only if this history is safe to share.\nOMP will save the provider’s opaque replacement history. Replay requires this exact model, gateway, key and session. No automatic retry or fallback.`))return;
       const authority=await currentAuthority(ctx,host);
       if(authority && !op.current())await op.revalidate!();
-      if(!authority || !allowed() || !ctx.isIdle() || !authority.current() ||
+      if(!authority || !allowed() || !op.localApprovalCurrent?.() || !authority.current() ||
         credentialDigest(authority.key,config.baseUrl,'compact')!==op.hash('compact'))return;
       const restricted=host.activity?.guard(ctx,authority.key);
       if(restricted){op.notify(restricted,'warning');return;}

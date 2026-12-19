@@ -8,6 +8,8 @@ import type * as cascadeSdk from '@oh-my-pi/pi-catalog/compat/cascade';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {isAbsolute} from 'node:path';
 import {PROVIDER,fetchCatalog,mapCatalog,usesChatAdapter,type Catalog,type Config} from './catalog.ts';
+import {catalogAccepted,carryCatalogAcceptance} from './catalog-acceptance.ts';
+import {hasVerifiedVideoRead} from './model-diagnostics.ts';
 import type {Activity} from './activity.ts';
 import type {LocalStore} from './local-store.ts';
 import {applyModelPolicy} from './model-policy.ts';
@@ -153,7 +155,7 @@ export interface Registration {
   doctorChecks?:DoctorCheck[];
   activity?:Activity;
   attach(ctx:ExtensionContext):void;
-  detach(nextRegistry?:ExtensionContext['modelRegistry']):void;
+  detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext):void|Promise<void>;
   wireSessionId(ctx:ExtensionContext):string|undefined;
   resetWireSession():void;
   compacting(id?:string):void;
@@ -162,6 +164,7 @@ export interface Registration {
   syncModels(ctx:ExtensionContext,beforeTurn?:boolean):boolean;
   readiness(ctx:ExtensionContext):boolean;
   ownsSource(ctx:ExtensionContext):boolean;
+  sourceWitness?(ctx:ExtensionContext):object|undefined;
   ownsDiagnostics(ctx:ExtensionContext):boolean;
   ownsCatalog(key:string):boolean;
   catalogAuthority(ctx:ExtensionContext,catalog:Catalog):'current'|'different'|'unknown';
@@ -381,6 +384,23 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     owner:WeakRef<ProviderState>;floor:number;generation:number;revision:number;
     before?:WeakRef<NonNullable<DiscoveryState>>;
   }|undefined;
+  function useHostedRegistry(host:ExtensionContext['modelRegistry'],owner:ProviderState){
+    registry=host;
+    state=owner;
+    cli?.detach();
+    cli=undefined;
+  }
+  // A warm /tan can skip both session_start and discovery. Its turn (or
+  // shutdown on early cancellation) still identifies the exact registry.
+  // Share the hosted routes, but never attach the clone as an operator.
+  function bindWarmPeer(ctx:ExtensionContext){
+    if(registry || !session.synthetic || !session.inspection.binding || ctx.agent?.kind!=='sub' ||
+      !ctx.cwd || ctx.sessionManager.getCwd?.()!==ctx.cwd)return;
+    const host=ctx.modelRegistry,owner=registries.get(host);
+    if(!owner || owner.routes.registry!==host || owner.routes.guard.confirm()!==sourcePair ||
+      !owner.routes.guard.canRestore() || !owner.routes.bindDiscoveryPeer(sourcePair,ctx.cwd))return;
+    useHostedRegistry(host,owner);
+  }
   function discoveryOwner():ProviderState {
     // Prepared extensions can replace an attached registry's managers before
     // session_start. Only its exact per-registration web callback identifies
@@ -394,19 +414,14 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         // A known registry with an unproven pair is not a sessionless CLI.
         // Bind for refusal; only liveDiscovery may authorize its callback.
         routes.guard.confirm();
-        registry=host;
-        state=owner;
-        cli?.detach();
-        cli=undefined;
+        useHostedRegistry(host,owner);
         break;
       }
     }
     return state;
   }
   function liveDiscovery(owner:ProviderState):boolean {
-    return owner===state && (registry?
-      owner.routes.guard.owns(sourcePair):
-      !!session.inspection.binding && liveSource());
+    return owner===state && !!session.inspection.binding && (registry?owner.routes.guard.owns(sourcePair):liveSource());
   }
   function discoveryRefusal(owner:ProviderState):GatewayError|undefined {
     // The models CLI drains registrations without attaching a session. Its
@@ -420,7 +435,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     baseUrl:config.baseUrl,authHeader:true,
     // An unset reference can resolve to its literal name. Only offer a real fallback.
     apiKey:env.OMNIROUTE_API_KEY?'OMNIROUTE_API_KEY':undefined,
-    usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY,insights,undefined,key=>provider.activity?.restriction(key)),
+    usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY,insights,key=>provider.activity?.restriction(key)),
     api:'omniroute-chat',streamSimple:adapter,
     ...webSearchConfig(config,fetchImpl,env.OMNIROUTE_API_KEY,search,key=>provider.activity?.restriction(key)),
     fetchDynamicModels(key) {
@@ -431,6 +446,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       }
       const refusal=discoveryRefusal(owner);
       if(refusal)return Promise.reject(refusal);
+      // An invoked primary callback can also establish this binding before the first turn.
+      if(registry && validCredential(key) && !owner.routes.sessions.has(session))owner.routes.bindDiscoveryPeer(sourcePair);
       const ticket=pass?.ticket??++owner.discoveryStarted;
       const settings=owner.config;
       const source=registration.fetchDynamicModels!;
@@ -636,6 +653,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           // An older manager can install its fallback after its callback
           // rejected. Attribute only one exact retired receipt, not later errors.
           if(!pending && host && host!==previous && (host.stale || host.error || host.status==='unavailable' || host.status==='unauthenticated')) {
+            // Another provider can republish OMP's entire mirrored state array.
+            // A copied stale cache with no error is not a new failure of this GET.
+            if(host.source==='cache' && host.status==='cached' && host.stale && host.error===undefined &&
+              isDeepStrictEqual(host,previous))return ms;
             if(canLandLate && host.stale && host.error===retiredMessage &&
               (host.status==='cached' && host.source==='cache' || host.status==='unavailable' && host.source==='bundled') &&
               host===(lateReceipt??=host))return ms;
@@ -667,7 +688,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           const nativeChat=!!pair && (currentTransport()==='native' || resumeNative());
           const fresh=payload.lastGood!==true;
           const catalog=mapCatalog(payload,owner.config,overrides,nativeChat,{
-            multimodalHost:true,hostVersion:'19.8.4',trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,
+            trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,
           });
           const credential=validCredential(key);
           if(fresh && store && credential){
@@ -751,6 +772,16 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       ownerTag:target.synthetic?undefined:sessionTag(target.id),
       getInheritedPromptCacheKey:()=>target.inheritedKey,
       getSecrets:()=>[target.id,target.wireId??'',env.OMNIROUTE_API_KEY??''],
+      allowsMedia(model,key,video){
+        const {catalog,config,routes}=owner,host=routes.registry;
+        if(!host || !config.multimodal || model.baseUrl!==config.baseUrl || !target.inspection.binding ||
+          !catalogAccepted(owner,catalog,host) || providerDisabled(host,PROVIDER) ||
+          catalogCredentials.get(catalog)!==catalogDigest(config.baseUrl,key))return false;
+        const installed=routes.guard.confirm();
+        if(!installed || !sameDiscoveryScope(installed,sourcePair))return false;
+        const row=catalog.models.find(candidate=>candidate.kind==='chat' && candidate.id===model.id);
+        return row?.api==='openai-responses' && row.input.includes('audio') && (!video || hasVerifiedVideoRead(row));
+      },
       onRequest:target.inspection.record,
       accounting:(model,options,retention)=>{
         const {inspection}=target,signal=inspection.diagnosticSignal;
@@ -919,6 +950,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     return state.routes.guard.registered && ((!force || witnessedHook) && currentTransport()==='native' || resumeNative());
   }
   function syncModels(ctx:ExtensionContext,beforeTurn=false):boolean {
+    if(beforeTurn && !state.routes.sessions.has(session)){
+      bindWarmPeer(ctx);
+      return false;
+    }
     if(!pair || !state.routes.guard.registered || providerDisabled(ctx.modelRegistry,PROVIDER))return false;
     const installed=currentTransport();
     const selected=ctx.models.current();
@@ -943,25 +978,48 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     transport='scoped';
     return true;
   }
-  function detach(nextRegistry?:ExtensionContext['modelRegistry']):void {
+  function detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext):void|Promise<void> {
+    if(retiringContext)bindWarmPeer(retiringContext);
     cli?.detach();
     cli=undefined;
     const routes=state.routes;
     const final=routes.sessions.size===1 && routes.sessions.has(session);
     if(final && !nextRegistry)search?.clear();
     const reattaching=!!registry && registry===nextRegistry;
-    if(!reattaching && !final && registry && routes.sessions.has(session) && routes.guard.confirm()===sourcePair){
+    let restoreAcceptance:Promise<void>|undefined;
+    const host=registry,owner=state;
+    const attached=routes.sessions.has(session)?session.registration:undefined;
+    const departing=attached?.cwd??retiringContext?.cwd;
+    if(!reattaching && !final && host && routes.registry===host && routes.guard.confirm()===sourcePair && routes.guard.canRestore() &&
+      (attached || retiringContext?.modelRegistry===host &&
+        retiringContext.sessionManager.getCwd?.()===retiringContext.cwd && routes.ownsDiscoveryPeer(sourcePair,retiringContext.cwd))){
       for(const peer of routes.sessions){
         const handoff=peer.registration;
-        if(peer===session || !peer.inspection.binding || !handoff || !sameDiscoveryScope(handoff.callbacks,sourcePair))continue;
-        // Reinstall without unregistering: the host keeps its live models and cache.
-        // Restore only companions still installed from the departing factory.
-        invalidateDiscovery(state);
-        handoffCompanions(registry,pi,handoff.api,sourcePair);
+        if(peer===session || !peer.inspection.binding || !handoff || handoff.cwd!==departing ||
+          handoff.manager?.getCwd && handoff.manager.getCwd()!==departing || !sameDiscoveryScope(handoff.callbacks,sourcePair))continue;
+        const carry=carryCatalogAcceptance(owner,host);
+        const digest=catalogCredentials.get(owner.catalog);
+        const stamp=catalogAuthorityStamps.get(owner);
+        // Reinstall without unregistering: OMP keeps the live rows and receipt.
+        invalidateDiscovery(owner);
+        handoffCompanions(host,pi,handoff.api,sourcePair);
         handoff.restore();
+        if(carry && digest && stamp?.digest===digest && routes.guard.confirm()===handoff.callbacks) {
+          const epoch=routes.guard.witness(handoff.callbacks);
+          // The host can change an override without changing credential generation.
+          // Check the discovery bearer without recording affinity or another catalog GET.
+          restoreAcceptance=host.authStorage.keys.peek(PROVIDER).then(key=>{
+            const live=authStamp(host);
+            if(key && epoch && live?.auth===stamp.auth && live.generation===stamp.generation && live.source===stamp.source &&
+              routes.guard.confirm()===handoff.callbacks && routes.guard.witness(handoff.callbacks)===epoch &&
+              peer.inspection.binding && routes.sessions.has(peer) && !providerDisabled(host,PROVIDER) &&
+              catalogAuthorityStamps.get(owner)===stamp && catalogDigest(owner.config.baseUrl,key)===digest)carry();
+          },()=>{});
+        }
         break;
       }
     }
+    routes.retireDiscoveryPeer(sourcePair);
     const survivor=!nextRegistry && final && pair && routes.guard.registered?nativeSurvivor(routes):undefined;
     const unregister=survivor && routes.guard.canRestore();
     if(final && registry && registry===nextRegistry) {
@@ -969,7 +1027,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       state.discoveryClaimed=++state.discoveryStarted;
       state.discoveryGeneration++;
       state.discoveryPending?.supersede?.();
-    } else if(final || !registry)invalidateDiscovery(state);
+    } else if(final || !registry || !attached && routes.guard.owns(sourcePair))invalidateDiscovery(state);
     // A sibling may still be resolving the key or awaiting the live source.
     // The session's lifecycle retires its UI independently of registry work.
     routes.detach(session,reattaching);
@@ -987,6 +1045,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         survivor.ensureNative!(true);
       }
     }
+    return restoreAcceptance;
   }
   function attach(ctx:ExtensionContext):void {
     const owner=registries.get(ctx.modelRegistry);
@@ -1005,7 +1064,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         invalidateDiscovery(attached);
         if(catalogAuthorityStamps.delete(attached))attached.catalogScopeRevision++;
         for(const peer of attached.routes.sessions)peer.inspection.cancelDiagnostics();
-        nativeSurvivor(attached.routes)?.ensureNative?.(true);
+        // Native hooks are process-wide. Repair a separate live registry
+        // outside the mirror callback, never register during mirror delivery.
+        queueMicrotask(()=>nativeSurvivor(attached.routes)?.ensureNative?.(true));
       },()=>{
         if(pair)for(const row of host.getProviderModels(PROVIDER))attached.routes.remember(row);
       });
@@ -1017,7 +1078,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       session.child=id=>childSession(id,attached,inheritedKey);
     }
     if(pair)session.ensureNative=ensureNative;
-    session.registration={callbacks:sourcePair,api:pi,manager:ctx.sessionManager,restore:()=>registerPrimary(transport==='native'?pair:undefined)};
+    const routes=state.routes;
+    session.registration={callbacks:sourcePair,api:pi,manager:ctx.sessionManager,cwd:ctx.cwd,restore(){
+      registerPrimary(transport==='native'?pair:undefined);
+      routes.image=registration.generateImage;
+    }};
     state.routes.image=registration.generateImage;
     state.routes.attach(registry,session);
   }
@@ -1029,18 +1094,22 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     if(selected?.provider===PROVIDER)return false;
     return state.catalog.models.some(model=>model.api==='omniroute-chat');
   }
+  function sourceWitness(ctx:ExtensionContext):object|undefined {
+    const host=ctx.modelRegistry,{routes}=state;
+    if(!session.inspection.binding || registry!==host || routes.registry!==host || !routes.sessions.has(session) ||
+      !session.registration || session.registration.manager!==ctx.sessionManager || session.registration.cwd!==ctx.cwd ||
+      (ctx.sessionManager?.getCwd && ctx.sessionManager.getCwd()!==ctx.cwd) || providerDisabled(host,PROVIDER))return;
+    if(!host.subscribeMirror)return host.getProviderWebSearch?.(PROVIDER)===sourcePair.search || !!adapter && !host.getProviderWebSearch?sourcePair:undefined;
+    const installed=routes.guard.confirm();
+    if(!installed || !sameDiscoveryScope(installed,sourcePair))return;
+    for(const peer of routes.sessions)if(peer.registration?.callbacks===installed && peer.inspection.binding &&
+      peer.registration.cwd===ctx.cwd && (!peer.registration.manager?.getCwd || peer.registration.manager.getCwd()===ctx.cwd))
+      return routes.guard.witness(installed);
+    if(routes.ownsDiscoveryPeer(installed,ctx.cwd))return routes.guard.witness(installed);
+  }
   const provider:Registration={
     get state(){return state;},get inspection(){return session.inspection;},speechProvider,attach,detach,syncModels,readiness,
-    ownsSource(ctx) {
-      const host=ctx.modelRegistry;
-      if(!session.inspection.binding || registry!==host || !state.routes.sessions.has(session) ||
-        session.registration?.manager!==ctx.sessionManager || providerDisabled(host,PROVIDER))return false;
-      if(!host.subscribeMirror)return host.getProviderWebSearch?.(PROVIDER)===sourcePair.search || !!adapter && !host.getProviderWebSearch;
-      const installed=state.routes.guard.confirm();
-      if(!installed || !sameDiscoveryScope(installed,sourcePair))return false;
-      for(const peer of state.routes.sessions)if(peer.registration?.callbacks===installed && peer.inspection.binding)return true;
-      return false;
-    },
+    sourceWitness,ownsSource:ctx=>!!sourceWitness(ctx),
     ownsCatalog(key) {
       return catalogCredentials.get(state.catalog)===catalogDigest(state.config.baseUrl,key);
     },

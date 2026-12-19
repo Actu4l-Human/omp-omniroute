@@ -15,7 +15,7 @@ function fixture(payload:unknown,availability:'unmarked'|'cached'|'incomplete'='
   const op={catalog,config,signal:new AbortController().signal,current:()=>active,catalogCurrent:()=>roster,
     hasSecret:(value:string)=>value.includes(key),safe:(value:string)=>value.replaceAll(key,'[redacted]'),
     async request(...args:Parameters<Operation['request']>){requests.push(args);if(payload instanceof Error)throw payload;
-      (args[1] as {onCatalogAvailability?:(value:typeof availability)=>void}|undefined)?.onCatalogAvailability?.(availability);
+      args[1]?.onCatalogAvailability?.(availability);
       return payload;},
     async report(report:OperationReport){reports.push(report);},
   } as unknown as Operation;

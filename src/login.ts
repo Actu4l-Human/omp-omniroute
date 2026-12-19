@@ -1,5 +1,6 @@
 import type {ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,isModelId,readConfig,type Config} from './catalog.ts';
+import {PROVIDER,readConfig,type Config} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
 import {isLegacyUsage} from './doctor.ts';
 import {asRecord,GatewayError,getGatewayJson} from './gateway.ts';
 import {pinGateway,readGateway} from './local-store.ts';

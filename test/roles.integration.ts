@@ -292,6 +292,9 @@ test('opens a configured-only preview from the Roles picker without naming an au
  const row=h.reports[0].rows.find(row=>row.cells[0]==='default')!;
  assert.match(row.cells[2],/automatic.*unconfirmed/i);
  assert.doesNotMatch(row.cells[2],/kimi/);
+ assert.match(row.cells[2],/· default ·/);
+ // Switching to an empty preset cannot turn every built-in default into a configured role.
+ assert.equal(h.reports[0].rows.some(({cells})=>cells[1].endsWith(' · default') && cells[2].endsWith(' · configured settings')),false);
  assert.equal(settings.sessionModelPreset,undefined);
 });
 

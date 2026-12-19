@@ -148,8 +148,20 @@ export class UsageInsights {
   if(this.#evidence.size>32)this.#evidence.delete(this.#evidence.keys().next().value!);
   return true;
  }
+ /** An open menu can recheck expiry without retaining the credential or triggering a refresh. */
+ dailyReview(key:string,limit:number){
+  const id=this.#selector(key,'evidence');
+  return ()=>{
+   const reading=this.#signals(id);
+   return reading?.dailyUsd===undefined || reading.dailyUsd>=limit ||
+    reading.dailyExpiresAt===undefined || reading.dailyExpiresAt-Date.now()<=60_000;
+  };
+ }
  signals(key:string):KeySignals|undefined{
-  const proof=this.#evidence.get(this.#selector(key,'evidence'));
+  return this.#signals(this.#selector(key,'evidence'));
+ }
+ #signals(id:string):KeySignals|undefined{
+  const proof=this.#evidence.get(id);
   if(!proof)return;
   const now=Date.now(),fresh=(reading:DailyReading|undefined)=>reading && reading.at<=now && reading.expires>now?reading:undefined;
   const stored=fresh(proof.stored),status=fresh(proof.statusDaily),utc=fresh(proof.spend);

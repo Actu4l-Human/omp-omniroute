@@ -1,9 +1,8 @@
 import {signal,type JSXNode} from '@oh-my-pi/pi-tui';
 import {cacheLifetime,isReplayedRequest,tokenBuckets} from './context-metrics.ts';
-import {unpricedDiscards} from './activity.ts';
 import {button,node,tabs,text} from './dashboard-ui.ts';
 import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
-import {summarizeRequests,type RequestInspection} from './history.ts';
+import {summarizeRequests,unpricedDiscards,type RequestInspection} from './history.ts';
 import {explainRequest,measurement,reportedTier,tierLabel,tokenEvidence,tokenLabels,usd} from './request-tools.ts';
 import {codexActiveLimitLabels,codexReachedTypeLabels,routeLabel,type RequestRecord} from './telemetry.ts';
 
@@ -110,18 +109,19 @@ function addCodexQuota(items:Details,quota:NonNullable<RequestRecord['codexQuota
 function routeDetails(row:RequestRecord):Details {
   const evidence=explainRequest(row,routeLabel);
   const items:Details=[['Requested model',evidence.requested??'Unavailable'],['Outcome',outcome(row)],...evidence.route];
-  if(row.fallbackAttempts!==undefined)items.push(['Route fallback attempts',measurement(row.fallbackAttempts)]);
-  if(row.accountFallbacks!==undefined)items.push(['Account fallbacks',measurement(row.accountFallbacks)]);
-  if(row.accountFallbackReasons && !evidence.replay){
+  const prefix=evidence.replay?'Cached · ':'';
+  if(row.fallbackAttempts!==undefined)items.push([prefix+'Route fallback attempts',measurement(row.fallbackAttempts)]);
+  if(row.accountFallbacks!==undefined)items.push([prefix+'Account fallbacks',measurement(row.accountFallbacks)]);
+  if(row.accountFallbackReasons){
     const reasons=Object.entries(row.accountFallbackReasons).map(([reason,count])=>{
       const label=reason.startsWith('http_')?`HTTP ${reason.slice(5)}`:reason.replaceAll('_',' ');
       return `${label} ×${measurement(count)}`;
     });
-    if(reasons.length)items.push(['Account fallback reasons',reasons.join(' · ')]);
+    if(reasons.length)items.push([prefix+'Account fallback reasons',reasons.join(' · ')]);
   }
-  if(row.sameAccountRetries!==undefined)items.push(['Same-account retries',measurement(row.sameAccountRetries)]);
+  if(row.sameAccountRetries!==undefined)items.push([prefix+'Same-account retries',measurement(row.sameAccountRetries)]);
   if(row.routingWaitMs!==undefined && !evidence.replay)items.push(['Gateway routing wait',duration(row.routingWaitMs)]);
-  if(row.emergencyFallback && !evidence.replay)items.push(['Emergency fallback',`${row.emergencyFallback.from} → ${row.emergencyFallback.to}`]);
+  if(row.emergencyFallback)items.push([prefix+'Emergency fallback',`${row.emergencyFallback.from} → ${row.emergencyFallback.to}`]);
   if(row.contextWindow!==undefined)items.push([evidence.replay?'Cached context window':'Reported context window',`${measurement(row.contextWindow)} tokens${row.contextWindowBelowRequested?' · smaller than requested model':''}`]);
   if(row.gatewayLatencyMs!==undefined&&!evidence.replay)items.push(['Gateway latency',duration(row.gatewayLatencyMs)]);
   if(row.routingDecision?.startsWith('strategy='))items.push([evidence.replay?'Cached gateway decision':'Gateway decision',row.routingDecision]);

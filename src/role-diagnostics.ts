@@ -10,7 +10,8 @@ import type * as presetsSdk from '@oh-my-pi/pi-coding-agent/config/model-presets
 import type {CatalogDiff} from './changes.ts';
 import {visionEvidence,wireVision} from './vision-wire.ts';
 import {normalize} from 'node:path';
-import {isModelId,mapCatalog,PROVIDER,type Catalog,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
+import {mapCatalog,PROVIDER,type Catalog,type CatalogSkipReason,type Config,type ModelMetadata} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
 import {asRecord} from './gateway.ts';
 import type {ModelOverrides} from './overrides.ts';
 import {containsCredential} from './redaction.ts';

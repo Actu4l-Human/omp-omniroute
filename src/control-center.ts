@@ -29,10 +29,10 @@ function choices(menu:CommandRouter,provider:Registration,attention:LocalAttenti
   }
   if(attention.catalogChanged)add(pinned,'status changes','Review catalog changes','Compare the latest accepted discoveries for this credential');
   if(attention.roleNeedsReview)add(pinned,'route roles','Review model roles','Inspect the current configured choices; no settings are changed','validate');
-  if(attention.budgetNeedsReview || config.sessionBudgetUsd || config.dailyBudgetUsd){
+  if(attention.budgetNeedsReview ?? (config.sessionBudgetUsd || config.dailyBudgetUsd)){
     add(pinned,'usage guard','Check budget evidence','Review observed spend, freshness and missing evidence for this session');
   }
-  if(attention.uncertainWork)add(pinned,'requests receipts','Check uncertain work','Review the recorded outcome before submitting anything again');
+  if(attention.uncertainWork)add(pinned,config.sessionRecovery?'requests recovery':'requests receipts','Check uncertain work','Review the recorded outcome before submitting anything again');
   add('overview','usage','Usage and quotas','Allowances, upstream windows, spend and reset times');
   add('overview','usage spend','Spend','Billed costs, list prices and daily trends');
   add('overview','usage sessions','Gateway sessions','Inspect recent activity by key or session');
@@ -142,8 +142,9 @@ export function registerControlCenter(menu:CommandRouter,provider:Registration,a
     }
     const controller=new AbortController(),signal=AbortSignal.any([controller.signal,lifetime]);
     const {modelRegistry:registry,sessionManager,agent}=ctx,auth=registry.authStorage,credentials=auth?.credentials;
-    const generation=credentials?.generation,revision=branchRevision(ctx),config=state.config;
+    const generation=credentials?.generation,revision=branchRevision(ctx),config=state.config,source=provider.sourceWitness?.(ctx);
     const current=()=>focused && !signal.aborted && provider.state===state && provider.inspection===inspection && config===state.config &&
+      source===provider.sourceWitness?.(ctx) &&
       registry===ctx.modelRegistry && auth===registry.authStorage && credentials===auth?.credentials && generation===credentials?.generation &&
       sessionManager===ctx.sessionManager && revision===branchRevision(ctx) && agent.id===ctx.agent?.id && ctx.agent?.kind==='main' &&
       provider.ownsSource(ctx) && ctx.isIdle() && !ctx.hasPendingMessages?.();
@@ -195,13 +196,15 @@ export function registerControlCenter(menu:CommandRouter,provider:Registration,a
       focused && provider.ownsSource(ctx)?menu.decorate(text):[]);
   }
   pi.on('agent_view_changed',({agentId},ctx)=>{focused=agentId===undefined;attach(ctx);});
-  pi.on('session_start',(_event,ctx)=>{focused=true;attach(ctx);});
-  pi.on('session_switch',(_event,ctx)=>attach(ctx));
-  pi.on('session_branch',(_event,ctx)=>attach(ctx));
   const close=()=>{showing?.abort();};
   pi.on('session_before_branch',close);
   pi.on('session_before_switch',close);
   pi.on('session_before_tree',close);
+  // Clients without shortcut negotiation or enabled decorators have no composer bindings to maintain.
+  if(!pi.getShortcutConflict && !provider.state.config.composer)return;
+  pi.on('session_start',(_event,ctx)=>{focused=true;attach(ctx);});
+  pi.on('session_switch',(_event,ctx)=>attach(ctx));
+  pi.on('session_branch',(_event,ctx)=>attach(ctx));
   pi.on('session_tree',(_event,ctx)=>attach(ctx));
   pi.on('session_shutdown',dispose);
   if(waiting)attach(waiting);

@@ -147,7 +147,7 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
     }
   }
 
-  const {installOmniRoute}=await import('../src/extension.ts');
+  const {installOmniRoute}=await import('../src/install.ts');
   const {AuthStorage,streamSimple}=await import('@oh-my-pi/pi-ai');
   const {ModelRegistry}=await import('@oh-my-pi/pi-coding-agent/config/model-registry');
   const {closeModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');

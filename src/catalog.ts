@@ -1,8 +1,8 @@
 import type { ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
 import type { Effort, Model, ModelCost } from '@oh-my-pi/pi-ai';
 import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
-import {GatewayError} from './gateway.ts';
-import {catalogAvailability,getCatalogPages} from './catalog-pages.ts';
+import {catalogAvailability,GatewayError} from './gateway.ts';
+import {getCatalogPages} from './catalog-pages.ts';
 import {catalogKind,isModelId,type ModelKind} from './catalog-row.ts';
 import {parseCompressionSetting,type CompressionRequest} from './compression.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';

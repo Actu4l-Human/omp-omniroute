@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
+import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {readReportedCost} from '../src/cost.ts';
 import {registerImageEdit} from '../src/image-edit.ts';
 import {runOperation,type Operation} from '../src/operations.ts';
@@ -49,7 +50,8 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,modelRegistry:{
     getApiKeyForProvider:()=>settings.key(),
     find:(provider:string,id:string)=>provider==='omniroute' && id===settings.row.id && !settings.disabled?settings.row:undefined,
-    getProviderDiscoveryState:()=>({provider:'omniroute',optional:false,status:settings.discovery,stale:settings.stale,models:settings.listed?[settings.row.id]:[]}),
+    getProviderDiscoveryState:()=>({provider:'omniroute',optional:false,source:settings.discovery==='cached'?'cache':'provider',
+      fetchedAt:1,status:settings.discovery,stale:settings.stale,models:settings.listed?[settings.row.id]:[]}),
     getApiKey:(row:typeof available,id:string)=>{
       assert.equal(row,settings.row);assert.equal(id,settings.wire);
       marks.push('key');return settings.key();
@@ -70,6 +72,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     ownsCatalog:()=>true,get inspection(){return options.background?inspection:{binding:settings.binding};},
     wireSessionId:()=>settings.wire,state,
   } as unknown as Registration;
+  recordCatalogAcceptance(provider.state,provider.state.catalog,ctx.modelRegistry);
   const fetchImpl:typeof fetch=async(input,init)=>{
     const headers=new Headers(init?.headers);
     marks.push('post');calls.push({url:String(input),method:init?.method,redirect:init?.redirect,key:headers.get('authorization'),body:JSON.parse(String(init?.body))});
@@ -186,13 +189,25 @@ test('native image edit keeps its job completion when a result card replaces the
   }});
   await h.run(`--background ${command}`);
   assert.ok(outcome);
-  assert.match(await outcome,/completed\. See the local receipt for details\./);
+  assert.match(await outcome,/completed\.$/);
   assert.equal(h.calls.length,1);
   assert.deepEqual(h.progress,[]);
   assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
   assert.deepEqual(h.cards.map(({elapsedMs:_elapsedMs,...card})=>card),[{kind:'imageEdit',status:'completed',modelId:model,
     path:'./result.png',bytes:Buffer.from(png,'base64').length}]);
   assert.doesNotMatch(JSON.stringify(h.notices),/Image saved/);
+});
+
+test('a refused background edit names the local job limit and releases its output before any upload',async t=>{
+  const h=harness(t,result,{background:true});
+  Object.assign(h.ctx,{startAsyncJob(){throw new Error('private job names');}});
+  await h.run(`--background ${command}`);
+  assert.equal(h.calls.length,0);
+  assert.match(h.notices.at(-1)!,/could not admit.*not submitted.*\/jobs/i);
+  assert.doesNotMatch(h.notices.join(' '),/private job names|charged|verify image inputs/i);
+  assert.deepEqual(h.files(),['input.png']);
+  await h.run(command);
+  assert.equal(h.calls.length,1);assert.deepEqual(h.files(),['input.png','result.png']);
 });
 
 test('a saved background image keeps its completion when an unrelated credential revision interrupts the card',async t=>{
@@ -206,7 +221,7 @@ test('a saved background image keeps its completion when an unrelated credential
   }});
   await h.run(`--background ${command}`);
   assert.ok(outcome);
-  assert.match(await outcome,/completed\. See the local receipt/);
+  assert.match(await outcome,/completed\.$/);
   assert.equal(h.calls.length,1);
   assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
   assert.deepEqual(h.cards,[]);

@@ -1,4 +1,5 @@
 import {expect,test} from 'bun:test';
+import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
 import {createTestTerminal,type TestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
 import type {UiNode} from '@oh-my-pi/pi-tui';
@@ -8,6 +9,8 @@ import {createCommandRouter} from '../src/command-router.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
+import {sessionTag} from '../src/telemetry.ts';
+import {envKey,key,transcriptFixture} from './fixture-transcript.ts';
 
 const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/tenant/v1',OMNIROUTE_API_KEY:'fixture-env-key'};
 const route='/tenant/v1/me/sessions/as_abc/messages';
@@ -83,6 +86,105 @@ async function runViewer(options:{
   for(const text of privateText)expect(outsideViewer).not.toContain(text);
   return {requests,notices,confirmations,customCalls};
 }
+
+test('explicit transcript consent stays local and never discloses credentials or probes the metadata route',async()=>{
+  const f=transcriptFixture();
+  const cancelled={data:'Transcript request cancelled. No request sent.',type:'info'};
+  await f.run('as_abc --limit=2');
+  assert.deepEqual(f.notices.splice(0),[cancelled]);
+  const [consent]=f.confirmations;
+  assert.equal(consent.title,'Show conversation text from the gateway?');
+  assert.match(consent.body,/up to 2 stored turns \(prompt and reply text\) of gateway session as_abc/);
+  assert.match(consent.body,/not saved, shared with collaboration guests, sent to the model/);
+  assert.doesNotMatch(consent.body,/fixture-environment|fixture-effective/);
+  assert.equal(consent.options.initialIndex,1);
+  assert.equal(consent.options.timeout,60_000);
+  assert.deepEqual(f.requests,[]);
+  for(const secret of [key,envKey]){
+    await f.run('as_'+secret);
+    assert.equal(f.confirmations.length,1);
+    assert.equal(f.notices.length,1);
+    assert.doesNotMatch(JSON.stringify(f.notices.splice(0)),/fixture-environment|fixture-effective/);
+  }
+  assert.deepEqual(f.requests,[]);
+});
+
+test('current transcript binds a unique gateway session to the captured wire tag before asking for text',async()=>{
+  for(const total of [1,2]){
+    const f=transcriptFixture(url=>{
+      assert.equal(url.pathname,'/proxy/v1/me/sessions');
+      return Response.json({total,limit:1,offset:0,sessions:[{id:'as_abc',clientSessionId:sessionTag('wire-thread')}]});
+    });
+    await f.run('current');
+    assert.deepEqual(f.requests.map(({url,method,authorization})=>[url.search,method,authorization]),[
+      [`?clientSessionId=${sessionTag('wire-thread')}&limit=1`,'GET',`Bearer ${key}`],
+    ]);
+    assert.deepEqual(f.lookups,['wire-thread']);
+    if(total===1){
+      assert.match(f.confirmations[0].body,/the current OMP session/);
+      assert.doesNotMatch(f.confirmations[0].body,/local-transcript|wire-thread|as_abc/);
+    }else{
+      assert.deepEqual(f.confirmations,[]);
+      assert.match(String(f.notices[0]?.data),/Cannot resolve a unique gateway session/);
+    }
+  }
+});
+
+test('key or source change during consent, stale branch and confirmation failure never open a viewer',async()=>{
+  for(const scenario of ['key','source','branch','throw']){
+    const f=transcriptFixture();
+    let opens=0;
+    f.ctx.ui.custom=async()=>{opens++;};
+    f.state.approve=()=>{
+      if(scenario==='key')f.state.key='replacement-key';
+      else if(scenario==='source')f.state.source={};
+      else if(scenario==='branch')f.state.branch++;
+      else throw new Error('private confirmation error');
+      return true;
+    };
+    await f.run('as_abc');
+    assert.deepEqual(f.requests,[]);
+    assert.equal(opens,0);
+    if(scenario==='key')assert.deepEqual(f.notices,[{data:'Approval no longer matches the active OmniRoute session or has timed out. No request sent.',type:'warning'}]);
+    else if(scenario==='branch'||scenario==='source')assert.deepEqual(f.notices,[]);
+    else assert.deepEqual(f.notices,[{data:'Confirmation unavailable. No request sent.',type:'warning'}]);
+  }
+});
+
+test('an unmounted transcript viewer reports no request and rejects a late host mount',async()=>{
+  const f=transcriptFixture();
+  f.state.approve=()=>true;
+  let factory!:(ui:{size:()=>{rows:number;columns:number}},theme:unknown,keys:unknown,done:()=>void)=>Promise<unknown>;
+  let viewerSignal!:AbortSignal;
+  const custom=async(mount:typeof factory,options:{overlay:boolean;signal:AbortSignal})=>{
+    assert.equal(options.overlay,true);
+    assert.deepEqual(f.requests,[]);
+    factory=mount;viewerSignal=options.signal;
+  };
+  await f.run('as_abc',{ui:{...f.ctx.ui,custom}});
+  assert.deepEqual(f.notices,[{data:'The transcript viewer could not be opened. Nothing was requested or saved.',type:'warning'}]);
+  assert.ok(viewerSignal.aborted);
+  let closed=false;
+  const root=await factory({size:()=>({rows:24,columns:80})},undefined,undefined,()=>{closed=true;});
+  assert.equal(root,undefined);
+  assert.equal(closed,true);
+  assert.deepEqual(f.requests,[]);
+});
+
+test('a newer transcript command aborts the former approval before it can retrieve text',async()=>{
+  const f=transcriptFixture();
+  const first=Promise.withResolvers<boolean>(),started=Promise.withResolvers<void>();
+  f.state.approve=()=>{started.resolve();return first.promise;};
+  const pending=f.run('as_old');
+  await started.promise;
+  f.state.approve=()=>false;
+  await f.run('as_new');
+  assert.ok(f.confirmations[0].options.signal.aborted);
+  first.resolve(true);
+  await pending;
+  assert.deepEqual(f.notices,[{data:'Transcript request cancelled. No request sent.',type:'info'}]);
+  assert.deepEqual(f.requests,[]);
+});
 
 test('session transcripts require one confirmation and page privately, with cached Back and Next',async()=>{
   const {confirmations,notices,requests}=await runViewer({exercise:async({term,screen,requests})=>{

@@ -11,7 +11,7 @@ import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {initializeExtensions} from '@oh-my-pi/pi-coding-agent/modes/runtime-init';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 import {registerOmniRouteProvider} from '../src/registration.ts';
 import {readConfig} from '../src/catalog.ts';
 import type {UiNode} from '@oh-my-pi/pi-tui';
@@ -28,17 +28,24 @@ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4n
 test('terminal status observations are shown once per opaque resource and never become charges',async()=>{
   const lifetime=new AbortController(),receipts=createReceipts({on:()=>{}} as Pick<ExtensionAPI,'on'>);
   let output:OperationReport|undefined;
+  let charged=0;
   const op={ctx:{hasUI:false,agent:{kind:'main'}},signal:lifetime.signal,receiptLifetime:lifetime.signal,activityScope:'fixture-authority',
-    current:()=>true,hasSecret:()=>false,report:async(value:OperationReport)=>{output=value;}} as unknown as Operation;
+    config:{inspectRequests:true,noLog:false},recordCost:()=>charged++,current:()=>true,hasSecret:()=>false,
+    report:async(value:OperationReport)=>{output=value;}} as unknown as Operation;
   function record(target:string,outcome:'completed'|'failed'){
     receipts.terminal(op,target,{operation:'job',outcome,reportedUsd:.025});
   }
   const a=createHash('sha256').update('first fixture').digest('hex');
   const b=createHash('sha256').update('second fixture').digest('hex');
   record(a,'completed');record(a,'failed');record(b,'failed');
+  op.config.noLog=true;
+  record('c'.repeat(64),'completed');
+  op.config.noLog=false;
   await receipts.command.run(op,'');
-  expect(output?.rows.map(row=>row.cells)).toEqual([['Job','Failed','Unknown'],['Job','Completed','Unknown']]);
-  expect(JSON.stringify(output)).not.toMatch(/\.025|fixture-authority|[a-f0-9]{64}/);
+  expect(output?.rows.map(row=>row.cells)).toEqual([['Job','Failed','Reported $0.025'],['Job','Completed','Reported $0.025']]);
+  for(const row of output!.rows)expect(row.details!.join(' ')).toMatch(/status observation.*did not add another charge/i);
+  expect(JSON.stringify(output)).not.toMatch(/fixture-authority|[a-f0-9]{64}/);
+  expect(charged).toBe(0);
 });
 
 for(const manuallyReselect of [false,true])test(`native OMP ${manuallyReselect?'does not label a manually reselected destination':'labels a fallback that survives cancellation'} in the exact receipt`,async()=>{

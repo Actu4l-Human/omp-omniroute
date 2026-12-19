@@ -166,6 +166,20 @@ test('Agent Hub never sends after approval loses scope, is stopped, or adopts no
   }
 });
 
+test('a confirmed terminal failure in Agent Hub is not an invitation to reattach or a fresh submission',async()=>{
+  for(const status of ['failed','incomplete','cancelled']){
+    const f=fixture({reply:path=>path==='responses'?live:{...live,status}}),h=hub(f);
+    await f.run(`agent ${appModel} --follow-up`);
+    await assert.rejects(h.execute(),(error:Error)=>{
+      assert.match(error.message,new RegExp(status));
+      assert.doesNotMatch(error.message,/reattach|unconfirmed|do not resubmit|lost scope/i);
+      return true;
+    });
+    await assert.rejects(h.follow(operator),new RegExp(status));
+    assert.deepEqual(f.requests.map(row=>row.method),['POST','GET']);
+  }
+});
+
 test('a timed-out Hub offers reattach to the original job rather than asking for a new assignment',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const f=fixture({reply:()=>live}),h=hub(f);

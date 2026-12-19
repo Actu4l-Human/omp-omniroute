@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {canWatch,holdRemoteCancellation,monitorCommand,registerMonitors,stopFalMonitor,watchFal,watchRemote,type MonitorStatus} from '../src/background.ts';
+import {canWatch,holdRemoteCancellation,monitorCommand,registerMonitors,remoteMonitorTarget,reconcileRemoteCancellation,watchFal,watchRemote,type MonitorStatus} from '../src/background.ts';
 import {GatewayError} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import type {AsyncJobSnapshot,AsyncJobSnapshotItem,ExtensionAPI,ExtensionAsyncJobRunContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
@@ -440,6 +440,10 @@ test('monitor stop only accepts a local monitor ID and cancels a pending read wi
   assert.deepEqual(f.resultCards,[]);
 });
 
+function confirmFalCancellation(op:Operation,id:string){
+  return reconcileRemoteCancellation(op,remoteMonitorTarget(op,'video',id),'cancelled');
+}
+
 test('confirmed Fal cancellation stops only the exact watch even when the display tags collide',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const f=terminalFixture(),late=Promise.withResolvers<unknown>();
@@ -449,8 +453,8 @@ test('confirmed Fal cancellation stops only the exact watch even when the displa
   await f.watch(otherId);await drain();
   await f.watch();await drain();
   assert.deepEqual(f.calls.map(([path])=>path),[target,other]);
-  assert.equal(stopFalMonitor(f.operation(),id),true);
-  assert.equal(stopFalMonitor(f.operation(),id),false);
+  assert.equal(confirmFalCancellation(f.operation(),id),true);
+  assert.equal(confirmFalCancellation(f.operation(),id),false);
   assert.deepEqual(f.requestSignals.map(signal=>signal.aborted),[true,false]);
   late.resolve({id,status:'COMPLETED'});
   await drain();t.mock.timers.tick(1000);await drain();
@@ -473,7 +477,7 @@ test('a targeted Fal watch and an untargeted watch may share a display label',as
   const read=async()=>({phase:'waiting' as const,status:'unrelated'});
   await watchRemote(f.operation(),label,read);await drain();
   await watchRemote(f.operation(),label,read);await drain();
-  assert.equal(stopFalMonitor(f.operation(),id),true);
+  assert.equal(confirmFalCancellation(f.operation(),id),true);
   await f.manage('list');
   const rows=f.reports.at(-1)?.rows;
   assert.deepEqual(rows?.map(row=>row.cells.at(-1)),['unrelated']);
@@ -485,9 +489,9 @@ test('a different session or credential cannot stop an owned Fal watch',async t=
   const f=terminalFixture(),owner=f.operation();
   await f.watch();await drain();
   const otherSession={...owner,ctx:{...owner.ctx,sessionManager:{...owner.ctx.sessionManager,getSessionId:()=> 'session-2'}}};
-  assert.equal(stopFalMonitor(otherSession,id),false);
+  assert.equal(confirmFalCancellation(otherSession,id),false);
   f.replaceKey();
-  assert.equal(stopFalMonitor(f.operation(),id),false);
+  assert.equal(confirmFalCancellation(f.operation(),id),false);
   assert.equal(f.requestSignals[0].aborted,false);
   f.cancel();await drain();
 });
@@ -498,7 +502,7 @@ test('a closing terminal cannot interrupt local Fal monitor removal',async t=>{
   f.respond(()=>late.promise);
   await f.watch();await drain();
   op.ctx.ui.setStatus=()=>{throw new Error('private terminal error');};
-  assert.equal(stopFalMonitor(op,id),true);
+  assert.equal(confirmFalCancellation(op,id),true);
   assert.equal(f.requestSignals[0].aborted,true);
   late.resolve({id,status:'COMPLETED'});await drain();
   await f.manage('list');
@@ -696,7 +700,7 @@ test('confirmed Fal cancellation stops only its native job, even if host cancell
     if(throws)f.failNativeStop();
     await f.watch();await drain();
     await f.watch(otherId);await drain();
-    assert.equal(stopFalMonitor(f.operation(),id),true);
+    assert.equal(confirmFalCancellation(f.operation(),id),true);
     assert.deepEqual(f.nativeStops,[nativeId]);
     assert.deepEqual(f.requestSignals.map(signal=>signal.aborted),[true,false]);
     late.resolve({id,status:'COMPLETED'});await drain();

@@ -1,13 +1,13 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER} from './catalog.ts';
-import {summarizeRequests,type RequestInspection} from './history.ts';
+import {summarizeRequests,unpricedDiscards,type RequestInspection} from './history.ts';
 import {redactCredentials} from './redaction.ts';
 import {operatorKey} from './registry-guard.ts';
 import type {Registration} from './registration.ts';
 import {redactText,routeLabel,suppliedTokenValue,type RequestRecord} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
-import {incrementalCacheHit,reportedReplyUsd,unpricedDiscards,type Activity} from './activity.ts';
+import {incrementalCacheHit,reportedReplyUsd,type Activity} from './activity.ts';
 import type {WidgetSnapshot} from './native-ui.ts';
 import {cacheLifetime,isReplayedRequest,tokenBuckets,type TokenBucket} from './context-metrics.ts';
 import {currentAuthority} from './session-access.ts';

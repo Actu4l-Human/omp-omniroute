@@ -177,7 +177,7 @@ jobs:
           ${{ matrix.npm }} pack --ignore-scripts --json --pack-destination dist > dist/pack.json
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
-          import { appendFileSync, lstatSync, readFileSync } from 'node:fs';
+          import { appendFileSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
           import { hash } from 'node:crypto';
           const pack = JSON.parse(readFileSync('dist/pack.json', 'utf8'))['@actu4l-human/omp-omniroute'];
           assert.equal(pack.name, '@actu4l-human/omp-omniroute');
@@ -187,7 +187,9 @@ jobs:
           const allowed = new Set(['package.json', 'index.ts', 'README.md', 'CHANGELOG.md', 'LICENSE', '.env.example', 'overrides.example.json']);
           const paths = new Set(pack.files.map(file => file.path));
           for (const file of paths) assert.ok(allowed.has(file) || /^(src\/[^/]+\.ts|docs\/[^/]+\.md)$/.test(file), `Unexpected package file: ${file}`);
-          for (const file of [...allowed, 'src/extension.ts']) assert.ok(paths.has(file), `Missing package file: ${file}`);
+          const runtime = readdirSync('src').filter(file => file.endsWith('.ts')).map(file => `src/${file}`);
+          for (const file of [...allowed, 'src/extension.ts', 'src/install.ts', ...runtime])
+            assert.ok(paths.has(file), `Missing package file: ${file}`);
           // Hash the package before the first smoke, not the artifact ZIP.
           if (process.env.CANONICAL === 'true') {
             const path = `dist/${pack.filename}`;
@@ -255,24 +257,26 @@ jobs:
           name: npm-package
           path: dist
           digest-mismatch: error
-      - name: Download and verify the OMP release binary matching the pinned SDK
+      - name: Download and verify the pinned OMP, its predecessor and the former minimum
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; console.log(JSON.parse(readFileSync('package.json','utf8')).devDependencies['@oh-my-pi/pi-coding-agent'])")
-          dir="$RUNNER_TEMP/omp"
-          mkdir -p "$dir"
-          gh release download "v$version" --repo can1357/oh-my-pi --pattern omp-linux-x64 --pattern SHA256SUMS.txt --dir "$dir"
-          expected=$(gh api "repos/can1357/oh-my-pi/releases/tags/v$version" --jq '.assets[] | select(.name == "omp-linux-x64") | .digest')
-          actual="sha256:$(sha256sum "$dir/omp-linux-x64" | cut -d' ' -f1)"
-          test -n "$expected"
-          test "$actual" = "$expected"
-          (cd "$dir" && grep ' omp-linux-x64$' SHA256SUMS.txt | sha256sum --check --strict)
-          chmod +x "$dir/omp-linux-x64"
-          test "$("$dir/omp-linux-x64" --version)" = "omp/$version"
-          echo "OMNIROUTE_SMOKE_CLI=$dir/omp-linux-x64" >> "$GITHUB_ENV"
+          pinned=$(node -p "require('./package.json').devDependencies['@oh-my-pi/pi-coding-agent']")
+          for version in "$pinned" 19.8.3 19.5.1; do
+            dir="$RUNNER_TEMP/omp/$version"
+            mkdir -p "$dir"
+            gh release download "v$version" --repo can1357/oh-my-pi --pattern omp-linux-x64 --pattern SHA256SUMS.txt --dir "$dir"
+            expected=$(gh api "repos/can1357/oh-my-pi/releases/tags/v$version" --jq '.assets[] | select(.name == "omp-linux-x64") | .digest')
+            actual="sha256:$(sha256sum "$dir/omp-linux-x64" | cut -d' ' -f1)"
+            test -n "$expected"
+            test "$actual" = "$expected"
+            (cd "$dir" && grep ' omp-linux-x64$' SHA256SUMS.txt | sha256sum --check --strict)
+            chmod +x "$dir/omp-linux-x64"
+            test "$("$dir/omp-linux-x64" --version)" = "omp/$version"
+          done
+          echo "OMNIROUTE_SMOKE_CLI=$RUNNER_TEMP/omp/$pinned/omp-linux-x64" >> "$GITHUB_ENV"
       - &integrity
         name: Verify the single downloaded package before use
         id: integrity
@@ -300,6 +304,16 @@ jobs:
         env:
           VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
         run: npm run test:cli -- "$VERIFIED_TARBALL"
+      - name: Verify old hosts refuse the same package without gateway traffic
+        shell: bash
+        env:
+          VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          for version in 19.8.3 19.5.1; do
+            OMNIROUTE_SMOKE_CLI="$RUNNER_TEMP/omp/$version/omp-linux-x64" \
+              npm run test:cli -- "$VERIFIED_TARBALL" "--expect-unsupported=$version"
+          done
 
   integrity:
     name: Release integrity
@@ -364,7 +378,9 @@ jobs:
         env:
           FLOOR: ${{ steps.floor.outputs.version }}
         run: |
-          npm install --no-save --package-lock=false "@oh-my-pi/pi-ai@$FLOOR" "@oh-my-pi/pi-coding-agent@$FLOOR"
+          if [[ "$(node -p "require('./package.json').devDependencies['@oh-my-pi/pi-coding-agent']")" != "$FLOOR" ]]; then
+            npm install --no-save --package-lock=false "@oh-my-pi/pi-ai@$FLOOR" "@oh-my-pi/pi-coding-agent@$FLOOR"
+          fi
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { readFileSync } from 'node:fs';

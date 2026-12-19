@@ -128,7 +128,7 @@ test('reports a switch to Responses without reporting wrapper-only configuration
   assert.deepEqual(diffCatalog(before,after)?.changed,[{id:'a',name:'a',categories:['transport']}]);
 });
 const videoId='relay/one';
-const videoEvidence={trustedOverrides:true,multimodalHost:true,fresh:true,hostVersion:'19.8.4'};
+const videoEvidence={trustedOverrides:true,fresh:true};
 const videoRow={...row(videoId),owned_by:'relay',custom:true,api_format:'responses',supported_endpoints:['responses'],
   context_length:8000,input_modalities:['text','image','audio']};
 const attestation={api:'openai-responses' as const,verified_audio_input:true,verified_video_read:true};

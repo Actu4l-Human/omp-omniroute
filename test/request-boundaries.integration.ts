@@ -18,9 +18,9 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type {SessionHeader} from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,Snowflake} from '@oh-my-pi/pi-utils';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 import {registerOmniRouteProvider,type Registration} from '../src/registration.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 
@@ -202,7 +202,7 @@ for(const promptCacheKey of [undefined,sessionId,parentSessionId]){
 const ownerId='raw-handoff-owner';
 for(const promptCacheKey of [ownerId,'shared-prompt-cache']){
   test(`sticky Responses handoff masks the owner but preserves unrelated keys (cache key: ${promptCacheKey})`,async()=>{
-    const {body,wire}=await stickyResponse({sessionId:`${ownerId}:side:731842596014382080`,promptCacheKey});
+    const {body,wire}=await stickyResponse({sessionId:`${ownerId}:side:${Snowflake.formatParts(0xabcdef,0)}`,promptCacheKey});
     expect(wire).not.toContain(ownerId);
     expect(body.prompt_cache_key).toBe(promptCacheKey===ownerId?expectedTag(ownerId):promptCacheKey);
   },5000);
@@ -740,7 +740,7 @@ for(const [name,promptCacheKey,expected] of [
 ] as const){
   test(`sticky Responses /tan after /fresh protects the owner on the wire and in history (${name})`,async()=>{
     // The fork header inherits the old transcript's affinity, not the rotated wire UUID.
-    const tanId=`${rotatedOwner}:tan:731842596014382080`;
+    const tanId=`${rotatedOwner}:tan:${Snowflake.formatParts(0xabcdef,1)}`;
     await withSession(branchHeader,async({registry,command})=>{
       const target=registry.find('omniroute',responses!.id);
       expect(target?.api).toBe('openai-responses');
@@ -758,7 +758,9 @@ for(const [name,promptCacheKey,expected] of [
       const record=JSON.parse(last);
       expect(record).toMatchObject({outcome:'stop',sessionTag:expectedTag(tanId),
         requestId:expect.stringContaining('req_'),responseModel:expect.stringContaining('served_')});
-      expect(JSON.parse(history).requests).toEqual([record]);
+      const {explanation,...stored}=record;
+      expect(explanation.requested).toBe(record.requestedModel);
+      expect(JSON.parse(history).requests).toEqual([stored]);
     });
   },10000);
 }
@@ -1042,7 +1044,8 @@ test('inspection redacts padded effective and environment keys in headers and SS
     expect(record).toMatchObject({outcome:'stop',requestId:expect.stringContaining('req_'),
       responseModel:expect.stringContaining('served_'),routingDecision:expect.stringContaining('ddd'),
       rateLimits:{'anthropic-ratelimit-requests-reset':expect.stringContaining('limit_')}});
-    const {rateLimits,...shared}=record;
+    const {rateLimits,explanation,...shared}=record;
+    expect(explanation.requested).toBe(record.requestedModel);
     expect(JSON.parse(history).requests).toEqual([shared]);
   },`  ${configured}  `);
 },10000);

@@ -7,7 +7,7 @@ import {contextEvidence,exactHostModel,inspectedHostModel,lastRoutedWindow,local
 import {sameModel} from './model-switch.ts';
 import {runGatewayModelTool} from './model-query.ts';
 import {modelQueryCapabilities,modelQueryKinds,modelQueryMaxLimit} from './model-query-input.ts';
-import {nativeTextLimit,type NativeAction} from './native-api.ts';
+import {catalogCaveats,nativeTextLimit,type NativeAction} from './native-api.ts';
 import type {Operation,OperationReport} from './operations.ts';
 import {inspectRole} from './subagent-routing.ts';
 
@@ -184,8 +184,7 @@ export const inspectionActions:NativeAction[]=[{
     await op.report({title:`omniroute · model catalog${page}`,
       headers:['Gateway ID','Kind','Inputs and capabilities','Input window','USD/M input / output','Output cap','OMP provider'],rows,
       empty:start?'No more matching public model IDs.':'No matching public model IDs.',
-      notes:['Discovery metadata, not a live availability guarantee. OMP selector: <OMP provider>/<Gateway ID>. Use exact IDs.',
-        'Token prices are estimates. A refreshed catalog can change page order.']});
+      notes:[...catalogCaveats]});
   },
 },{
   name:'omniroute_preflight',label:'Context preflight',access:'local',description:'Estimate active context, compaction headroom and the next request cost locally. Sends no prompt or network request.',

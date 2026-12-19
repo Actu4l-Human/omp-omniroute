@@ -33,13 +33,6 @@ function audioSubtype(row:Record<string,unknown>){
   if(kind==='tts' || kind==='stt')return kind;
 }
 
-export function catalogAvailability(headers:Headers){
-  const status=headers.get('x-omniroute-catalog-status')?.toLowerCase();
-  const marker=headers.get('x-omniroute-catalog')?.toLowerCase();
-  if(status==='partial' || status==='unavailable' || marker==='build-timeout')return 'incomplete';
-  return marker==='last-good' || marker==='stale'?'cached':'unmarked';
-}
-
 interface PageOptions {
   usableRow?:(row:Record<string,unknown>)=>boolean;
   signal?:AbortSignal;

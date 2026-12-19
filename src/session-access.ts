@@ -1,5 +1,6 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Catalog} from './catalog.ts';
+import {catalogAccepted} from './catalog-acceptance.ts';
 import type {OperationHost} from './operations.ts';
 import {branchRevision} from './recovery.ts';
 import {containsCredential} from './redaction.ts';
@@ -40,6 +41,7 @@ export function sessionAccess(pi:ExtensionAPI,host:OperationHost,visibility?:Too
   const {provider,activity,insights}=host;
   let view:ReturnType<typeof completions>|undefined;
   let lastScope:string|undefined,lastBinding:symbol|undefined,sequence=0;
+  let dailyReview:(()=>boolean)|undefined;
   async function update(ctx:ExtensionContext,planning?:boolean){
     const revision=++sequence;
     const {config,catalog}=provider.state;
@@ -52,8 +54,7 @@ export function sessionAccess(pi:ExtensionAPI,host:OperationHost,visibility?:Too
     const authority=await currentAuthority(ctx,host).catch(()=>undefined);
     if(revision!==sequence || catalog!==provider.state.catalog || config!==provider.state.config)return;
     const {key,current,wire}=authority??{};
-    const {lastSuccess,lastGood,lastError,settingsUnreadable}=provider.state;
-    const connected=!!key && !!current?.() && provider.ownsCatalog(key) && lastSuccess!==undefined && !lastGood && !lastError && !settingsUnreadable;
+    const connected=!!key && !!current?.() && provider.ownsCatalog(key) && catalogAccepted(provider.state,catalog,ctx.modelRegistry);
     const scope=key?activity?.scope(key):undefined,binding=provider.inspection.binding;
     const changed=scope!==lastScope || binding!==lastBinding;
     if(changed && config.sessionRecovery && activity){
@@ -65,9 +66,10 @@ export function sessionAccess(pi:ExtensionAPI,host:OperationHost,visibility?:Too
     }
     if(connected && ctx.hasUI && ctx.agent?.kind!=='sub'){
       const valid=current!;
+      dailyReview=config.dailyBudgetUsd?insights?.dailyReview(key,config.dailyBudgetUsd):undefined;
       view=!changed && previous?.()?.catalog===catalog?previous:
-        completions(catalog,[key,host.envKey,wire,ctx.sessionManager.getSessionId()],()=>valid() && catalog===provider.state.catalog &&
-          !provider.state.lastError && !provider.state.lastGood && !provider.state.settingsUnreadable);
+        completions(catalog,[key,host.envKey,wire,ctx.sessionManager.getSessionId()],()=>valid() &&
+          catalogAccepted(provider.state,catalog,ctx.modelRegistry));
     }
     lastScope=scope;lastBinding=binding;
     if(visibility){
@@ -81,5 +83,13 @@ export function sessionAccess(pi:ExtensionAPI,host:OperationHost,visibility?:Too
     sequence++;view=undefined;
     await visibility?.update('none');
   });
-  return {update,snapshot:()=>view?.(),retire(){sequence++;view=undefined;lastBinding=undefined;lastScope=undefined;}};
+  function attention(){
+    if(!view?.())return;
+    const ledger=activity?.totals(lastScope),limit=provider.state.config.sessionBudgetUsd;
+    return {
+      budgetNeedsReview:!!dailyReview?.() || !!limit && (ledger?.reportedUsd===undefined || ledger.reportedUsd>=limit),
+      uncertainWork:ledger?.hints.some(hint=>['submission_unknown','unknown','cancelling','incomplete'].includes(hint.status)),
+    };
+  }
+  return {update,snapshot:()=>view?.(),attention,retire(){sequence++;view=undefined;dailyReview=undefined;lastBinding=undefined;lastScope=undefined;}};
 }

@@ -1,5 +1,6 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
-import {isModelId,mapCatalog,PROVIDER,usesChatAdapter,type Config} from './catalog.ts';
+import {mapCatalog,PROVIDER,usesChatAdapter,type Config} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
 import {getCatalogPages} from './catalog-pages.ts';
 import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,gatewayUrl} from './gateway.ts';
@@ -9,6 +10,7 @@ import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
 import {SELF_STATUS_SKIPPED} from './usage.ts';
+import {wireVision} from './vision-wire.ts';
 import {describeRoles,displayModelId,retiredClaudeWebId,kimiReplacement,roleSettings,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
 
 export interface DoctorCheck {id:string;status:'ok'|'warning'|'error'|'unavailable';message?:string}
@@ -224,10 +226,10 @@ async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:Doctor
      video_read:{registered:registered?.includes('video_read'),active:active?.includes('video_read'),supported:video},
    },
    agentTools:{mode:config.nativeTools,registered:registered?.filter(name=>nativeNames.has(name)),active:active?.filter(name=>nativeNames.has(name))},
-   attachments:{audio,videoRead:video,images:!!selected?.input?.includes('image'),
+   attachments:{audio,videoRead:video,declaredImages:selected?.input?.includes('image'),images:selected?wireVision(selected):undefined,
      guidance:!selected?'Select an omniroute chat model to inspect attachment capabilities.':
        !config.multimodal?'Audio and video inputs require OMNIROUTE_MULTIMODAL and a verified Responses route.':
-       !audio || !video?'Check OMP 19.7+, the exact model’s Responses endpoint, advertised inputs and verified overrides. Video also needs image and audio inputs, tool support and video_read.':
+       !audio || !video?'Check the exact model’s Responses endpoint, advertised inputs and verified overrides. Video also needs image and audio inputs, tool support and video_read.':
        'Configured for native media. This check does not upload or test playback.'},
  };
 }

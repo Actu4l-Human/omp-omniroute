@@ -1,7 +1,7 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import {PROVIDER,type ModelMetadata} from './catalog.ts';
 import {preservesWireId} from './model-diagnostics.ts';
-import type {Operation,OperationCommand,OperationReport} from './operations.ts';
+import type {CatalogView,OperationCommand,OperationReport} from './operations.ts';
 import {advertisedVision,describeRoles,displayModelId,roleModelEligible,roleSettings,type RoleDiagnostics,type RoleSettings} from './role-diagnostics.ts';
 import {previewRoles,previewUsage} from './role-preview.ts';
 import {visionEvidence,wireVision} from './vision-wire.ts';
@@ -31,7 +31,7 @@ export function roleDetails(row:Assignment):string[]{
    ...(row.omittedSelectors?[`${row.omittedSelectors} more selectors omitted`]:[])];
 }
 
-function roleValidation(op:Operation,diagnostics:RoleDiagnostics):OperationReport {
+function roleValidation(op:CatalogView,diagnostics:RoleDiagnostics):OperationReport {
  const rows=diagnostics.assignments.map(row=>({cells:[row.role,row.source??'unknown',row.presetOverride??'—',
   row.resolved?`${row.resolved.provider}/${row.resolved.id}`:row.resolution==='other-provider'?'another provider':row.resolution??'—',
   [...row.selectors.map(item=>scopeLabel(item)??(`${item.id}${item.issues.length?`: ${item.issues.join(', ')}`:''}`+
@@ -52,7 +52,7 @@ function roleValidation(op:Operation,diagnostics:RoleDiagnostics):OperationRepor
   empty:'No effective OMP roles could be inspected in this session.'};
 }
 
-function alternatives(op:Operation,host:RoleSettings,role:string,targets?:readonly Target[]):Candidate[] {
+function alternatives(op:CatalogView,host:RoleSettings,role:string,targets?:readonly Target[]):Candidate[] {
  // Start with the host's available pool, never its full registry or catalog-only rows.
  const {settings,modules}=host,registry=op.ctx.modelRegistry;
  const models=registry?.getAvailable?.('all')??op.ctx.models?.list?.()??[];
@@ -85,7 +85,7 @@ function alternatives(op:Operation,host:RoleSettings,role:string,targets?:readon
  return result;
 }
 
-async function pickCandidate(op:Operation,choices:readonly Candidate[]):Promise<Candidate|undefined> {
+async function pickCandidate(op:CatalogView,choices:readonly Candidate[]):Promise<Candidate|undefined> {
  const labels=choices.map(({model})=>`${model.provider}/${model.id}`);
  const answer=await op.choose(`Eligible omniroute alternatives · ${choices.length}`,labels);
  if(answer && op.current())return choices[labels.indexOf(answer)];
@@ -117,7 +117,7 @@ function comparison(row:Assignment,baseline:Target|undefined,before:Candidate|un
    'With a preset active, native role edits stay in this session until you explicitly use /modelpreset save. No settings were changed.']};
 }
 
-async function runRoles(op:Operation,args:string):Promise<void> {
+async function runRoles(op:CatalogView,args:string):Promise<void> {
  const [action='',rest='']=args.trim().match(/^(\S*)(?:\s+([\s\S]*))?$/)?.slice(1)??[];
  const typed=action.toLowerCase();
  if(typed && !['validate','compare','preview'].includes(typed) || rest && typed!=='preview'){
@@ -153,6 +153,6 @@ async function runRoles(op:Operation,args:string):Promise<void> {
 }
 
 export const roleCommands:OperationCommand[]=[{
- name:'route roles',description:'Validate OMP roles, preview a preset switch or clear, or compare exact alternatives',
+ name:'route roles',scope:'catalog',description:'Validate OMP roles, preview a preset switch or clear, or compare exact alternatives',
  run:runRoles,complete:prefix=>['validate','compare','preview','preview clear','preview preset'].filter(value=>value.startsWith(prefix)),
 }];

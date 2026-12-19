@@ -1,4 +1,4 @@
-import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost,ActionPath} from './command-router.ts';
 import type {Activity} from './activity.ts';
 import type {MonitorManager} from './background.ts';
@@ -10,7 +10,7 @@ import {readReportedCost} from './cost.ts';
 import type {NativeCall} from './native-api.ts';
 import {scopedSpend} from './session-query.ts';
 import type {UsageInsights} from './usage-insights.ts';
-import type {Catalog,Config} from './catalog.ts';
+import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {stableOperatorKey} from './registry-guard.ts';
 import {asRecord,GatewayError,isRecoveryTicket,requestOperation,type OperationOptions} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
@@ -18,6 +18,7 @@ import {reserveOperationOutput,readOperationFile,saveOperationFile} from './oper
 import {pickOperationLabel} from './operation-picker.ts';
 import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import type {Registration} from './registration.ts';
+import {catalogAccepted} from './catalog-acceptance.ts';
 import {sessionTag,type GatewayHints,type RequestRecord} from './telemetry.ts';
 
 export interface OperationReport {
@@ -27,21 +28,29 @@ export interface OperationReport {
   notes?:string[];
   empty?:string;
 }
-export interface OperationCommand {
+export type CatalogView=Pick<Operation,'ctx'|'config'|'catalog'|'profileDir'|'signal'|'current'|'catalogCurrent'|'hasSecret'|'notify'|'choose'|'report'>;
+export type OperationCommand={
   name:ActionPath;
   description:string;
-  run:(op:Operation,args:string)=>Promise<void>;
   complete?:(prefix:string)=>string[];
   noArguments?:true;
   literalText?:true;
-}
+} & ({scope:'catalog';run:(view:CatalogView,args:string)=>Promise<void>}|
+  {scope?:undefined;run:(op:Operation,args:string)=>Promise<void>});
 type Level='info'|'warning'|'error';
+type SubmissionStage='sent'|'received'|'saving'|'saved';
+
 export interface Operation {
   readonly ctx:ExtensionContext;
   /** An idle, current main terminal, not a tool, monitor or background task. */
   readonly interactive:boolean;
   readonly fromTool?:boolean;
   readonly background?:boolean;
+  /** Only the actual charge-bearing fetch marks a submission. Each resumption has its own witness. */
+  readonly dispatched?:boolean;
+  getServiceTiers?:ExtensionAPI['getServiceTiers'];
+  markSubmission?(stage:SubmissionStage):void;
+  observeTerminal?(target:string,receipt:ReceiptInput):void;
   readonly activity?:Activity;
   readonly activityScope?:string;
   readonly monitors?:MonitorManager;
@@ -71,10 +80,11 @@ export interface Operation {
   hasSecret(value:string):boolean;
   safe(value:unknown,max?:number):string;
   notify(message:string,level?:Level):void;
-  report(report:OperationReport,options?:{private:true}):Promise<void>;
+  report(report:OperationReport,options?:{private:true;local?:boolean;signal?:AbortSignal}):Promise<void>;
   input(label:string,placeholder?:string):Promise<string|undefined>;
   choose(label:string,choices:readonly string[],scope?:'private'):Promise<string|undefined>;
   confirm(title:string,description:string,requests?:number):Promise<boolean>;
+  localApprovalCurrent?():boolean;
   request(path:string,options?:OperationOptions,ready?:()=>boolean):Promise<unknown>;
   lease(owner:string,body:unknown):Promise<unknown>;
   read(name:string,maxBytes?:number):Promise<Buffer>;
@@ -83,6 +93,7 @@ export interface Operation {
 }
 export interface OperationHost {
   provider:Registration;
+  getServiceTiers?:ExtensionAPI['getServiceTiers'];
   fetchImpl:typeof fetch;
   envKey?:string;
   profileDir?:string;
@@ -174,16 +185,82 @@ export function canConfirmRemoteMutation(op:Operation):boolean{
     ctx.sessionModes?.getState().plan.status!=='active';
 }
 
+function reportText(secrets:readonly string[]){
+  const clean=(s:string,max:number,multiline=false)=>{
+    const redacted=redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]')
+      .replace(/\b(?:sk-|oma_live_|olx_)[\w-]{8,}/g,'[redacted]').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,c=>multiline && c==='\n'?'\n':' ');
+    return redacted.length>max?redacted.slice(0,Math.max(0,max-1))+'…':redacted;
+  };
+  const safe=(value:unknown,max=160)=>typeof value==='string'?clean(value,max):'';
+  const project=(report:OperationReport):OperationReport=>({
+    title:safe(report.title,128),headers:report.headers.map(h=>safe(h,60)),
+    rows:report.rows.slice(0,500).map(row=>({cells:row.cells.map(cell=>safe(cell,512)),
+      details:row.details?.slice(0,64).map(detail=>clean(detail,4096,true))})),
+    empty:report.empty?safe(report.empty,512):undefined,
+    notes:[...(report.notes??[]).slice(0,16).map(note=>safe(note,1024)),...(report.rows.length>500?['First 500 results shown.']:[])],
+  });
+  return {clean,safe,project};
+}
+
+/** Catalog-only actions get no key resolver, request or write capability, even via a menu choice. */
+async function viewCatalog({ctx,provider,profileDir,envKey}:Host,run:(view:CatalogView,args:string)=>Promise<void>,args:string){
+  const {inspection,state}=provider,{catalog,config}=state;
+  const {modelRegistry:registry,sessionManager}=ctx;
+  const lifetime=inspection.diagnosticSignal,session=sessionManager?.getSessionId?.(),wire=provider.wireSessionId(ctx);
+  const branch=branchRevision(ctx),source=provider.sourceWitness?.(ctx);
+  if(!lifetime || !session || ctx.agent?.kind==='sub'){
+    ctx.ui.notify('Open the active OmniRoute session to inspect its catalog.','warning');return;
+  }
+  const retirement=new AbortController(),signal=AbortSignal.any([lifetime,retirement.signal]);
+  const current=()=>!signal.aborted && provider.inspection===inspection && provider.state===state &&
+    config===state.config && catalog===state.catalog && registry===ctx.modelRegistry && sessionManager===ctx.sessionManager &&
+    session===sessionManager.getSessionId() && wire===provider.wireSessionId(ctx) && branch===branchRevision(ctx) &&
+    source===provider.sourceWitness?.(ctx) && provider.ownsSource(ctx) && provider.catalogAuthority(ctx,catalog)==='current';
+  const catalogCurrent=()=>current() && catalogAccepted(state,catalog,registry);
+  if(!current()){
+    ctx.ui.notify('The catalog for this session could not be verified. Use /omniroute status refresh.','warning');return;
+  }
+  const secrets=[envKey,session,wire].filter((v):v is string=>!!v);
+  const {clean,safe,project}=reportText(secrets);
+  const interactive=()=>ctx.hasUI && ctx.mode==='tui' && ctx.agent?.kind==='main' && ctx.isIdle();
+  const op:CatalogView={ctx,config,catalog,profileDir,signal,current,catalogCurrent,
+    hasSecret:value=>containsCredential(value,secrets) || /\b(?:sk-|oma_live_|olx_)[\w-]{8,}/i.test(value),
+    notify(message,level='info'){if(current())ctx.ui.notify(clean(message,2048,true),level);},
+    async choose(title,choices){
+      if(!interactive() || !current() || choices.some(label=>safe(label,544)!==label))return;
+      const choice=await pickOperationLabel(op,safe(title,512),[...choices],'private');
+      if(choice!==undefined && choices.includes(choice) && current() && interactive())return choice;
+    },
+    async report(data){
+      if(!current())return;
+      const report=project(data);
+      if(interactive() && typeof ctx.ui.custom==='function' && process.versions.bun){
+        const {reportPanel}=await import('./report-panel.ts');
+        if(!current())return;
+        await ctx.ui.custom<void>((ui,_theme,_keys,done)=>reportPanel(report,()=>ui.size(),done),{overlay:true,signal});
+      }else ctx.ui.notify(JSON.stringify(report,null,2),'info');
+    },
+  };
+  const unsubscribe=registry.authStorage?.credentials?.onGeneration?.(()=>retirement.abort());
+  try{await run(op,args);}
+  catch{op.notify('Role inspection unavailable. Review the configured roles in /model or /modelpreset.','warning');}
+  finally{unsubscribe?.();retirement.abort();}
+}
+
 const busy=new WeakSet<object>();
-export async function runOperation(host:Host,action:(op:Operation)=>Promise<void>,input:Invocation={}):Promise<void>{
+async function exclusive(host:Host,run:()=>Promise<void>,tool?:NativeCall){
   const owner=host.provider.inspection;
   if(busy.has(owner)){
     const message='Finish the open omniroute operation before starting another.';
-    if(input.tool)input.tool.notify(message,'warning');else host.ctx.ui.notify(message,'warning');
+    if(tool)tool.notify(message,'warning');else host.ctx.ui.notify(message,'warning');
     return;
   }
   busy.add(owner);
-  try{await execute(host,action,input);}finally{busy.delete(owner);}
+  try{await run();}finally{busy.delete(owner);}
+}
+
+export function runOperation(host:Host,action:(op:Operation)=>Promise<void>,input:Invocation={}):Promise<void>{
+  return exclusive(host,()=>execute(host,action,input),input.tool);
 }
 
 // No command or tool receives a bearer to save, log or forward to an arbitrary destination.
@@ -216,6 +293,27 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
   }
   const revision=()=>registry.authStorage?.credentials?.generation;
   let generation=revision(),closed=false,transferred=false,jobFailed=false,delivered=false,approvedOutput=false;
+  let submission:SubmissionStage|undefined,mutationSent=false;
+  function outcome(){
+    if(mutationSent)return 'A change request was sent. Its outcome is unconfirmed; check the gateway before repeating it.';
+    switch(submission){
+      case 'sent':return 'Submission outcome unknown. Remote work may continue; check the gateway before retrying.';
+      case 'received':return 'Reply received, but completion was not confirmed. Check the gateway before retrying.';
+      case 'saving':return 'Reply received, but local publication failed. Check the output before retrying; do not resubmit.';
+      case 'saved':return 'Output saved, but local delivery could not be confirmed. Do not resubmit.';
+      default:return 'Not submitted. No billable request sent.';
+    }
+  }
+  const dispatch=(billable:boolean):typeof fetch=>(input,init)=>{
+    guard();
+    if(config!==state.config || !authorized())throw cancelled();
+    mutationSent=!billable;
+    if(billable){
+      tool?.submitted?.();
+      submission='sent';
+    }
+    return fetchImpl(input,init);
+  };
   let job:Parameters<Parameters<NonNullable<ExtensionContext['startAsyncJob']>>[1]>[0]|undefined;
   const outputs=new Map<string,Awaited<ReturnType<typeof reserveOperationOutput>>>();
   const close=()=>{
@@ -241,7 +339,10 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
   const bound=()=>!closed && !signal.aborted && live();
   const current=()=>bound() && generation===revision();
   const guard=()=>{if(!current())throw cancelled();};
-  const authorized=()=>interactive() && (!!tool || !!monitor || !!job || ctx.isIdle());
+  // A verified peer can serve new operations but cannot inherit an approval in progress.
+  const witness=()=>provider.sourceWitness?provider.sourceWitness(ctx):registry.getProviderWebSearch?.(PROVIDER);
+  const source=witness();
+  const authorized=()=>source===witness() && interactive() && (!!tool || !!monitor || !!job || ctx.isIdle());
   const requireUi=()=>{guard();if(!interactive() || tool && tool.access!=='paid')throw refused('Open this command in the main interactive OMP terminal.');};
   function progress(stage:string){
     if(job)void job.reportProgress(stage).catch(()=>{});
@@ -266,12 +367,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
     const hasSecret=(text:string)=>containsCredential(text,secrets);
     const sensitive=(value:string|Uint8Array)=>typeof value==='string'?hasSecret(value):
       secrets.some(secret=>Buffer.from(value.buffer,value.byteOffset,value.byteLength).includes(secret));
-    const clean=(s:string,max:number,multiline=false)=>{
-      const redacted=redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]')
-        .replace(/\b(?:sk-|oma_live_|olx_)[\w-]{8,}/g,'[redacted]').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,c=>multiline && c==='\n'?'\n':' ');
-      return redacted.length>max?redacted.slice(0,Math.max(0,max-1))+'…':redacted;
-    };
-    const safe=(value:unknown,max=160)=>typeof value==='string'?clean(value,max):'';
+    const {clean,safe,project}=reportText(secrets);
     const notify=(message:string,level:Level='info')=>{
       if(!current())return;
       const text=clean(message,32768,true);
@@ -307,13 +403,6 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       if(Date.now()>=deadline || !authorized() || state.config!==config)throw refused('Approval expired or the session changed. No request sent.');
       return true;
     }
-    const project=(report:OperationReport):OperationReport=>({
-      title:safe(report.title,128),headers:report.headers.map(h=>safe(h,60)),
-      rows:report.rows.slice(0,500).map(row=>({cells:row.cells.map(cell=>safe(cell,512)),
-        details:row.details?.slice(0,64).map(detail=>clean(detail,4096,true))})),
-      empty:report.empty?safe(report.empty,512):undefined,
-      notes:[...(report.notes??[]).slice(0,16).map(note=>safe(note,1024)),...(report.rows.length>500?['First 500 results shown.']:[])],
-    });
     // A two-call approval is only for uploading and then processing that exact file.
     let approval:{expires:number;step?:'files'|'batches';file?:string}|undefined;
     function recordCharge(charge:number){
@@ -386,7 +475,9 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       if(operation)transport.onHints=value=>{hints=value;};
       // Collect explicit music billing even when the receipt is not visible.
       if(music)transport.onMediaBill=value=>{bill=value;};
-      const result=await requestOperation(config,key,fetchImpl,path,transport,signal,leaseOwner);
+      const send=charged || guarded && !readOnly?dispatch(charged):fetchImpl;
+      const result=await requestOperation(config,key,send,path,transport,signal,leaseOwner);
+      if(charged)submission='received';
       // A change to another provider must not lose this receipt or its charge.
       if(generation!==revision())await verify();
       guard();
@@ -416,11 +507,29 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
     }:undefined;
     const op:Operation={ctx,config,profileDir,store,current,safe,notify,hasSecret,request,activity,insights,background,fromTool:!!tool,
       resultCard,monitors:host.monitors,receiptLifetime:ownerSignal,
+      get dispatched(){return submission!==undefined;},
+      getServiceTiers:host.getServiceTiers,
+      markSubmission(stage){
+        // Dedicated image/video transports don't pass through request(). Consume their permit here.
+        if(stage==='sent'){
+          guard();
+          const permit=approval;
+          approval=undefined;
+          if(!permit || permit.step || Date.now()>=permit.expires || state.config!==config || !authorized() ||
+            tool && insights?.signals(key)?.keyBlocked)throw refused('Approval or allowance changed. No request sent.');
+          tool?.submitted?.();
+        }
+        submission=stage;
+      },
+      observeTerminal(target,input){
+        if(current() && state.config===config && config.inspectRequests && !config.noLog)
+          host.receipts?.terminal(op,target,input);
+      },
       retrieval:config.retrieval && host.retrievalStore?{store:host.retrievalStore,lifetime:ownerSignal}:undefined,
       checkpoint(kind,digest,status){if(current())activity?.checkpoint(key,kind,digest,status);},
       get signal(){return signal;},
       get interactive(){
-        return !tool && !monitor && !background && current() && state.config===config && interactive() && ctx.isIdle() &&
+        return !tool && !monitor && !background && current() && state.config===config && authorized() &&
           typeof ctx.ui.select==='function' && typeof ctx.ui.input==='function';
       },
       async revalidate(options){
@@ -454,7 +563,12 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
         if(!approval || transferred || !authorized() || monitor || !ctx.startAsyncJob)
           throw refused('Background work requires a fresh confirmation.');
         const name=safe(label,80);
-        const id=ctx.startAsyncJob(`omniroute · ${name}`,async task=>{
+        if(Date.now()>=approval.expires || state.config!==config)
+          throw refused('Approval expired or settings changed. Not submitted.');
+        const block=activity?.guard(ctx,key);
+        if(block)throw refused(`${block} Not submitted.`);
+        if(tool && insights?.signals(key)?.keyBlocked)throw refused('The latest key-wide allowance is exhausted. Not submitted.');
+        const run:Parameters<NonNullable<ExtensionContext['startAsyncJob']>>[1]=async task=>{
           job=task;
           // A completed handoff belongs to /jobs, not to the foreground
           // turn. Esc on a later tool must not discard this paid result.
@@ -462,19 +576,29 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
           let started=false;
           try {
             await verify();
-            if(!approval || Date.now()>=approval.expires || !authorized() || state.config!==config)throw cancelled();
+            if(!transferred || !approval || Date.now()>=approval.expires || !authorized() || state.config!==config)throw cancelled();
             progress('Approved · preparing operation');
             started=true;
             await work();
-            if(jobFailed || !delivered)throw refused('The operation did not produce a completion receipt.');
+            if(jobFailed || !delivered || !op.dispatched)throw refused('The operation did not produce a completion receipt.');
             await op.revalidate!();
-            return `omniroute · ${name} completed. See the local receipt for details.`;
+            flushReceipt();
+            return `omniroute · ${name} completed.`;
           }catch{
-            throw new Error(`omniroute · ${name} did not confirm completion. Remote work may continue; check the gateway before retrying.`);
+            throw new Error(`omniroute · ${name}: ${outcome()}`);
           }finally{
             try{if(!started)onSkipped?.();}finally{close();}
           }
-        });
+        };
+        let id:string;
+        try{
+          id=ctx.startAsyncJob(`omniroute · ${name}`,run,{
+            intent:'One approved gateway operation. Local cancellation does not stop remote work; delivery may start a paid turn.',
+          });
+        }catch{
+          // A job-limit error may include other agents' private labels.
+          throw refused('OMP could not admit the background job. Not submitted. Check /jobs.');
+        }
         transferred=true;
         if(tool)tool.queued(id);
         else ctx.ui.notify(`omniroute · ${name} started: proc://${safe(id)}. Local cancellation does not guarantee remote cancellation.`,'info');
@@ -485,9 +609,11 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       },
       sessionTag:wire?sessionTag(wire):undefined,
       get requests(){return config.inspectRequests && current()?inspection.select('current')??[]:[];},
-      catalogCurrent:()=>visible && current() && catalog===state.catalog && state.lastSuccess!==undefined && !state.lastGood && !state.lastError && !state.settingsUnreadable,
+      catalogCurrent:()=>visible && current() && catalogAccepted(state,catalog,registry),
       hash:value=>credentialDigest(key,config.baseUrl,value),
       lease:(owner,body)=>request('session-leases',{method:'POST',body},undefined,owner),
+      localApprovalCurrent:()=>!!approval && !approval.step && Date.now()<approval.expires && current() &&
+        state.config===config && authorized() && canConfirmRemoteMutation(op),
       async confirm(title,description,requests=1){
         approval=undefined;approvedOutput=false;
         if(requests!==1 && (requests!==2 || tool || monitor))throw refused('Invalid operation count.');
@@ -520,8 +646,11 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       async report(data,options){
         guard();
         flushReceipt();
-        const privateWarning='Private viewer unavailable. Check the gateway before retrying; a request may already have been accepted.';
-        const privateReady=()=>op.interactive && ctx.sessionModes?.getState().plan.status!=='active';
+        const viewSignal=options?.signal?AbortSignal.any([signal,options.signal]):signal;
+        if(viewSignal.aborted)return;
+        const privateWarning=options?.local?'Private local viewer unavailable. No search request sent.':
+          'Private viewer unavailable. Check the gateway before retrying; a request may already have been accepted.';
+        const privateReady=()=>!viewSignal.aborted && op.interactive && ctx.sessionModes?.getState().plan.status!=='active';
         if(options?.private && !privateReady()){
           if(!tool && !monitor && !job)notify(privateWarning,'warning');
           return;
@@ -539,10 +668,13 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
               }
               guard();mounted=true;
               return reportPanel(report,()=>ui.size(),done);
-            },{overlay:true,signal});
-          } catch {if(mounted){notify('The report closed unexpectedly. Reopen it to inspect the results.','warning');return;}}
+            },{overlay:true,signal:viewSignal});
+          } catch {
+            if(viewSignal.aborted)return;
+            if(mounted){notify('The report closed unexpectedly. Reopen it to inspect the results.','warning');return;}
+          }
         }
-        if(!mounted && current()){
+        if(!mounted && current() && !viewSignal.aborted){
           if(options?.private)notify(privateWarning,'warning');
           else ctx.ui.notify(JSON.stringify(report,null,2),'info');
         }
@@ -564,11 +696,14 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
         guard();
       },
       async save(name,data){
-        requireUi();if(sensitive(data))throw refused('The result contains a private identifier; refusing to save it.');
+        requireUi();
+        if(submission==='received')submission='saving';
+        if(sensitive(data))throw refused('The result contains a private identifier; refusing to save it.');
         if(monitor || tool && !approvedOutput)throw refused('Output publication requires explicit approval.');
         progress('Validating and saving the approved output');
         if(!outputs.has(name))await op.checkOutput(name);
         await verify();await saveOperationFile(cwd,name,data,current,outputs.get(name));
+        if(submission)submission='saved';
         delivered=true;
         if(host.receipts && current() && config.inspectRequests && !config.noLog){
           host.receipts.published(op,name,data,receipt);
@@ -587,7 +722,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       return;
     }
     if(!current() || error instanceof GatewayError && error.code==='cancelled'){
-      if(tool || bound())warning('Session or credential changed. Results withheld. Check the gateway before repeating any paid action.');
+      if(tool || bound())warning(`Session or credential changed. Results withheld. ${outcome()}`);
       return;
     }
     warning(error instanceof GatewayError?redactCredentials(error.message,[envKey,session,wire]):
@@ -611,7 +746,9 @@ export function registerOperations({add}:ActionHost,host:OperationHost,commands:
         }
         const background=/^media (ocr|upscale|music|sound|translate)$/.test(command.name) && /^--background(?:\s|$)/.test(args.trim());
         const input=background?args.trim().slice('--background'.length).trim():command.literalText?args:args.trim();
-        await runOperation({...host,ctx},op=>command.run(op,input),{background});
+        const context={...host,ctx};
+        if(command.scope==='catalog')return exclusive(context,()=>viewCatalog(context,command.run,input));
+        await runOperation(context,op=>command.run(op,input),{background});
       },
     });
   }

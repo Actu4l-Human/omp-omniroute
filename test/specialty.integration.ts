@@ -14,7 +14,7 @@ import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {ttsTool} from '@oh-my-pi/pi-coding-agent/tools/tts';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 
 const pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const forcedRoutes={
@@ -115,6 +115,7 @@ const data=[
   ...Object.keys(forcedRoutes).map(id=>({id})),
 ];
 let server:Bun.Server<undefined>,root:string,auth:AuthStorage,registry:ModelRegistry,settings:Settings;
+let primary:ProviderConfig;
 const requests:{path:string;model:unknown;format?:unknown}[]=[];
 const chatRequests:Record<string,unknown>[]=[];
 const responsesRequests:Record<string,unknown>[]=[];
@@ -207,9 +208,11 @@ beforeAll(async()=>{
     fetch:async()=>{throw new Error('Unexpected registry network request');},
   });
   const pi={on:handlers.set.bind(handlers),registerCommand:commands.set.bind(commands),
-    registerProvider:(name:string,config:ProviderConfig)=>registry.registerProvider(name,{
-      ...config,...(config.apiKey?{apiKey:'fixture-key'}:{}),
-    },root)};
+    registerProvider:(name:string,config:ProviderConfig)=>{
+      const installed={...config,...(config.apiKey?{apiKey:'fixture-key'}:{})};
+      if(name==='omniroute' && config.fetchDynamicModels)primary=installed;
+      registry.registerProvider(name,installed,root);
+    }};
   await installOmniRoute(pi as unknown as ExtensionAPI,env,fetch);
   await registry.refreshRuntimeProviders('online');
 },10000);
@@ -654,8 +657,13 @@ for(const id of ['fixture-rerank','type-rerank','api-rerank','endpoint-rerank'])
 for(const change of ['disabled','replaced'])test(`a provider ${change} during the final paid credential lookup receives no queue submission`,async()=>{
   const get=registry.getApiKeyForProvider;
   const source=registry.getProviderWebSearch('omniroute')!;
-  const before=requests.length;
   let approved=false;
+  const notices:string[]=[];
+  const ctx={modelRegistry:registry,cwd:root,hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},
+    models:{current:()=>undefined},isIdle:()=>true,setInterval,clearTimer:clearInterval,
+    ui:{setStatus(){},confirm:async()=>{approved=true;return true;},notify:(message:string)=>notices.push(message)}};
+  await handlers.get('session_switch')!({type:'session_switch'},ctx);
+  const before=requests.length;
   registry.getApiKeyForProvider=async function(...args){
     const key=await get.call(this,...args);
     if(approved){
@@ -665,23 +673,21 @@ for(const change of ['disabled','replaced'])test(`a provider ${change} during th
     return key;
   };
   try{
-    const notices:string[]=[];
-    await commands.get('omniroute')!.handler('media video queue fixture/video a square',{
-      modelRegistry:registry,cwd:root,hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>'video-session'},
-      ui:{confirm:async()=>{approved=true;return true;},notify:(message:string)=>notices.push(message)},
-    });
+    await commands.get('omniroute')!.handler('media video queue fixture/video a square',ctx);
     expect(approved).toBe(true);
     expect(requests.slice(before)).toEqual([]);
     expect(notices.join(' ')).toMatch(/no request sent/i);
   }finally{
     registry.getApiKeyForProvider=get;
-    if(change==='replaced')registry.registerProvider('omniroute',{webSearch:source},root);
+    // A web-only replacement cannot restore the verified discovery/stream registration.
+    if(change==='replaced')registry.registerProvider('omniroute',primary,root);
     cfgDisabledProviders.set(settings,[]);
+    await handlers.get('session_shutdown')!({type:'session_shutdown'},ctx);
   }
 },5000);
 
 test('primary-only picker refresh moves speech into and out of the warm companion without losing either twin',async()=>{
-  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+  const ctx={modelRegistry:registry,cwd:root,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
     sessionManager:SessionManager.inMemory(root),setInterval,clearTimer:clearInterval,
     ui:{notify:(message:string)=>failures.push(message)}};
   await handlers.get('session_start')!({type:'session_start'},ctx);
@@ -724,7 +730,7 @@ test('primary-only picker refresh moves speech into and out of the warm companio
 test('[M2] companion failures preserve primary and cached twins, then clear on recovery or disable',async()=>{
   const speech='omniroute-speech';
   const notices:{message:string;type:string}[]=[],statuses:string[]=[];
-  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:true,
+  const ctx={modelRegistry:registry,cwd:root,models:{current:()=>undefined},isIdle:()=>true,hasUI:true,
     sessionManager:{getSessionId:()=>'speech-refresh'},setInterval,clearTimer:clearInterval,
     ui:{notify:(message:string,type:string)=>notices.push({message,type}),setStatus:(_id:string,status:string)=>statuses.push(status)}};
   const command=async(name:string)=>{
@@ -820,7 +826,7 @@ test('[M2] companion failures preserve primary and cached twins, then clear on r
 },10000);
 
 test('attached image requests recheck live settings before the initial, refresh and edit fallback POSTs',async()=>{
-  const ctx={modelRegistry:registry,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
+  const ctx={modelRegistry:registry,cwd:root,models:{current:()=>undefined},isIdle:()=>true,hasUI:false,
     sessionManager:{getSessionId:()=>'image-guard'},setInterval,clearTimer:clearInterval,
     ui:{notify:(message:string)=>failures.push(message)}};
   await handlers.get('session_start')!({type:'session_start'},ctx);

@@ -11,6 +11,7 @@ import type {Registration} from '../src/registration.ts';
 import {audioActions,audioCommands} from '../src/audio-tools.ts';
 import {credentialDigest} from '../src/redaction.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {applyVoiceDefaults} from '../src/voices.ts';
 import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
 import type {ResultCardDetails} from '../src/result-cards.ts';
@@ -378,6 +379,7 @@ test('approved music saves inline audio while billing the same confirmed charge 
       modelRegistry:{getApiKeyForProvider:async()=>key}} as unknown as ExtensionContext;
     const provider={inspection,ownsSource:()=>true,ownsCatalog:()=>true,wireSessionId:()=>undefined,
       state:{config:{...config,inspectRequests},catalog:mapCatalog({data:[]},config),lastSuccess:1}} as unknown as Registration;
+    recordCatalogAcceptance(provider.state,provider.state.catalog,ctx.modelRegistry);
     const activity=new Activity(provider,{} as never);
     const receipts=scenario==='no-receipt-host'?undefined:createReceipts({on(){}} as never);
     let requests=0;

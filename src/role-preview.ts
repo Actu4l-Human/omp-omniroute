@@ -3,11 +3,11 @@ import type {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import type {ModelPreset} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import type {ConfiguredThinkingLevel} from '@oh-my-pi/pi-coding-agent/utils/render-utils';
 import type * as retrySdk from '@oh-my-pi/pi-coding-agent/session/retry-fallback-chains';
-import type * as thinkingSdk from '@oh-my-pi/pi-coding-agent/thinking/levels';
+import type * as thinkingSdk from '@oh-my-pi/pi-catalog/model-thinking';
 import type * as auxiliarySdk from '@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import {preservesWireId} from './model-diagnostics.ts';
-import type {Operation,OperationReport} from './operations.ts';
+import type {CatalogView,OperationReport} from './operations.ts';
 import {branchRevision} from './recovery.ts';
 import {advertisedVision,configuredPatterns,displayModelId,roleSettings,safeRoleId,type RoleSettings} from './role-diagnostics.ts';
 import {visionEvidence,wireVision} from './vision-wire.ts';
@@ -22,7 +22,6 @@ export const previewUsage='/omniroute route roles preview <preset|clear> (use pr
 // SDK subpaths cannot preview native fallback ordering or effective effort.
 type PreviewModules=[typeof retrySdk,typeof thinkingSdk,typeof auxiliarySdk];
 let sdk:Promise<PreviewModules|undefined>|undefined;
-export type RolePreviewContext=Pick<Operation,'ctx'|'config'|'catalog'|'profileDir'|'signal'|'current'|'catalogCurrent'|'hasSecret'|'notify'|'choose'|'report'>;
 
 interface Candidate {key:string;text:string;status?:string}
 interface RoleProjection {
@@ -31,7 +30,7 @@ interface RoleProjection {
 }
 interface PresetChoice {name:string;preset:ModelPreset;source:string|undefined}
 
-function projection(op:RolePreviewContext,catalog:Catalog,host:Required<Pick<RoleSettings,'settings'|'modules'>>,
+function projection(op:CatalogView,catalog:Catalog,host:Required<Pick<RoleSettings,'settings'|'modules'>>,
  sdkModules:PreviewModules,view:Settings,preset?:PresetChoice){
  const {ctx,config}=op,{settings,modules}=host,registry=ctx.modelRegistry;
  const [,resolver,rolesSdk,modelSettings,sessionSettings]=modules;
@@ -39,11 +38,12 @@ function projection(op:RolePreviewContext,catalog:Catalog,host:Required<Pick<Rol
  if(!resolver?.resolveModelRoleValue || !resolver.resolveConfiguredModelPatterns || !resolver.filterAvailableModelsByEnabledPatterns ||
   !rolesSdk?.getRoleInfo || !rolesSdk.getKnownRoleIds || !modelSettings?.cfgEnabledModels || !sessionSettings?.cfgDefaultThinkingLevel ||
   !retry.getRetryFallbackChains || !retry.resolveRetryFallbackChainKey || !retry.findRetryFallbackCandidates || !resolver.resolveRoutedModelSelector ||
-  !thinking.automaticThinkingLevel || !thinking.parseConfiguredThinkingLevel || !auxiliary.cfgOffline ||
+  !thinking.clampThinkingLevelForModel || !auxiliary.cfgOffline ||
   !registry?.getAvailable || !registry.find || !registry.hasProvider || !registry.hasConfiguredAuth || !registry.isSelectorSuppressed)return;
  const {resolveModelRoleValue,filterAvailableModelsByEnabledPatterns,resolveRoutedModelSelector,formatModelStringWithRouting}=resolver;
  const {getRoleInfo,MODEL_ROLE_IDS}=rolesSdk;
- const {cfgDefaultThinkingLevel}=sessionSettings;
+ // The effective setting is already normalized by Settings, including preset aliases.
+ const defaultLevel=sessionSettings.cfgDefaultThinkingLevel.get(view);
  const disabled=modelSettings.cfgDisabledProviders.get(settings);
  const all=registry.getAvailable('all').filter(model=>!disabled.includes(model.provider));
  const chat=all.filter(model=>(model.kind??'chat')==='chat');
@@ -82,7 +82,7 @@ function projection(op:RolePreviewContext,catalog:Catalog,host:Required<Pick<Rol
   return displayModelId(selector,[]) && !op.hasSecret(selector)?selector:'private selector not shown';
  }
  function fallback(model:Model,role:string,level:RoleProjection['effort']):Pick<RoleProjection,'fallbacks'|'chain'> {
-  const selector=retry.formatRetryFallbackSelector(model,thinking.concreteThinkingLevel(level));
+  const selector=retry.formatRetryFallbackSelector(model,level==='auto'?undefined:level);
   const chain=retry.resolveRetryFallbackChainKey(lookup,selector,model,role);
   if(!chain)return {fallbacks:[]};
   const candidates=retry.findRetryFallbackCandidates(lookup,chain,selector,model);
@@ -103,9 +103,11 @@ function projection(op:RolePreviewContext,catalog:Catalog,host:Required<Pick<Rol
   const provenance=settings.getModelRoleProvenance(role);
   const presetValue=preset && Object.hasOwn(preset.preset.modelRoles,role)?preset.preset.modelRoles[role]:undefined;
   const cleared=view!==settings && presetValue===null && value===undefined;
-  const source=view===settings?provenance==='runtime'?'session / runtime':provenance:
-   provenance==='overlay'?'config overlay':preset && (cleared || presetValue!==undefined && presetValue===value)?
-    `preset${preset.source?` (${preset.source})`:''}`:provenance==='project'||provenance==='global'?provenance:'configured settings';
+  // The projected Settings flattens all layers. Keep the original source for untouched
+  // roles; only runtime overrides and the selected preset can change it.
+  const source=provenance==='overlay'?'config overlay':
+   preset && (cleared || presetValue!==undefined && presetValue===value)?`preset${preset.source?` (${preset.source})`:''}`:
+   provenance!=='runtime'?provenance:view===settings?'session / runtime':'configured settings';
   if(role==='default' && !value)return {source,model:'automatic default',notice:'selection unconfirmed',cleared};
   const fallbackPatterns=configuredPatterns(value??(MODEL_ROLE_IDS.some(id=>id===role)?`@${role}`:undefined),roleValues,resolver);
   if(!fallbackPatterns.length)return {source,model:'not configured',cleared};
@@ -128,8 +130,9 @@ function projection(op:RolePreviewContext,catalog:Catalog,host:Required<Pick<Rol
     exact && candidate?issue(candidate,exact,role)??'no available OMP match':'no available OMP match';
    return {source,model:exact?`${exact} (unavailable)`:'unavailable',notice,cleared};
   }
-  const level=resolved.explicitThinkingLevel?resolved.thinkingLevel:role==='default'?
-   thinking.automaticThinkingLevel(model,thinking.parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(view))):undefined;
+  // OMP's automatic mode clamps only the opt-in persistent selector. Other defaults remain configured levels.
+  const level=resolved.explicitThinkingLevel?resolved.thinkingLevel:role!=='default'?undefined:
+   defaultLevel==='persistent'?thinking.clampThinkingLevelForModel(model,defaultLevel):defaultLevel;
   const selector=formatModelStringWithRouting(model);
   let notice=issue(model,selector,role);
   if(notice && !localProviders.has(model.provider))notice='not available in OMP';
@@ -141,7 +144,7 @@ function projection(op:RolePreviewContext,catalog:Catalog,host:Required<Pick<Rol
   }
   return {source,model:label(model,selector),identity:selector,effort:level,notice,cleared,...fallback(model,role,level)};
  }
- return {resolve,names:rolesSdk.getKnownRoleIds(view),thinking:cfgDefaultThinkingLevel.get(view)};
+ return {resolve,names:rolesSdk.getKnownRoleIds(view),thinking:defaultLevel};
 }
 
 function printable(row:RoleProjection):string {
@@ -149,7 +152,7 @@ function printable(row:RoleProjection):string {
   .filter(Boolean).join(' · ');
 }
 
-export async function previewRoles(op:RolePreviewContext,argument:string):Promise<void>{
+export async function previewRoles(op:CatalogView,argument:string):Promise<void>{
  argument=argument.trim();
  if(!op.catalogCurrent()){
   op.notify('Preset preview needs a current catalog; stale or unverified catalog rows cannot confirm a route.','warning');return;
@@ -186,7 +189,7 @@ export async function previewRoles(op:RolePreviewContext,argument:string):Promis
  const chosen=name && checked?.kind==='found'?{name,preset:checked.preset,source:settings.getOwnedModelPreset(name)?.source}:undefined;
  const sdkModules=await (sdk??=Promise.all([
   import('@oh-my-pi/pi-coding-agent/session/retry-fallback-chains'),
-  import('@oh-my-pi/pi-coding-agent/thinking/levels'),
+  import('@oh-my-pi/pi-catalog/model-thinking'),
   import('@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy'),
  ]).catch(()=>undefined));
  const live=await roleSettings(ctx,op.profileDir);

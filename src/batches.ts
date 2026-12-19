@@ -1,5 +1,5 @@
 import {commandWords} from './command-args.ts';
-import {isModelId} from './catalog.ts';
+import {isModelId} from './catalog-row.ts';
 import {awaitRemoteCancellation,canWatch,holdRemoteCancellation,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchRemote} from './background.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError,MAX_MEDIA_BYTES} from './gateway.ts';

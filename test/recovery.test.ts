@@ -25,6 +25,16 @@ function open(branch:Entry[],session=id,baseUrl=endpoint){
   return {activity,ctx,config,inspection,change(){n++;}};
 }
 
+test('delayed cancellation acknowledgements and stale polls never regress an observed terminal batch or saved output',()=>{
+  const branch:Entry[]=[],a=open(branch);
+  a.activity.checkpoint(key,'batch',tag,'completed');
+  a.activity.checkpoint(key,'batch',tag,'cancelling');
+  assert.equal(open(branch).activity.recover(key)?.hints[0].status,'completed');
+  a.activity.checkpoint(key,'batch',tag,'saved');
+  a.activity.checkpoint(key,'batch',tag,'in_progress');
+  assert.equal(open(branch).activity.recover(key)?.hints[0].status,'saved');
+});
+
 test('resume restores observed spend once and identifies unresolved jobs without storing their remote ID or a wire credential',()=>{
   const branch:Entry[]=[],a=open(branch);
   a.activity.operationCost(a.inspection,key,.03);

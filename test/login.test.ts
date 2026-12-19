@@ -4,7 +4,7 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {installOmniRoute} from '../src/extension.ts';
+import {installOmniRoute} from '../src/install.ts';
 import {readGateway} from '../src/local-store.ts';
 import type {GatewayProfile} from '../src/profiles.ts';
 

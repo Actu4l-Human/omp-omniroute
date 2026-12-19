@@ -1,6 +1,6 @@
 import type {AssistantMessage} from '@oh-my-pi/pi-ai';
 import type {ExtensionAgentIncomingMessage,ExtensionAgentRunContext,ExtensionAgentStarted} from '@oh-my-pi/pi-coding-agent';
-import {canWatch,holdRemoteCancellation,MonitorFailure,monitorRemote,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
+import {awaitRemoteCancellation,canWatch,holdRemoteCancellation,MonitorFailure,monitorRemote,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
 import type {Catalog} from './catalog.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError} from './gateway.ts';
@@ -332,6 +332,7 @@ function readStatus(id:string,record:Receipt){
   return async(op:Operation):Promise<MonitorStatus>=>{
     if(!await ownsJob(op,record))throw new GatewayError('Job receipt changed','cancelled');
     const {status,response}=await snapshot(op,id,record);
+    if(status==='cancelled')await awaitRemoteCancellation(op,record.tag);
     const reportedUsd=waitingStatus(status)?undefined:readReportedCost(response);
     const saved=await remember(op,{...record,status},{owned:true,charge:reportedUsd});
     if(!saved)throw new GatewayError('Job receipt changed','cancelled');
@@ -437,12 +438,18 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
     const signal=AbortSignal.any([turn.signal,owner]);
     const target=job,canDeliverCard=commandOwned && cardsEnabled;
     let completion:{text?:string;usage?:AssistantMessage['usage']}|undefined;
+    let attachment:{dispose():void;cancelled():void}|undefined;
     run=turn;
     observed=false;
     try{
       const outcome=await monitorRemote(resume,signal,label,async fresh=>{
         if(!await ownsHubJob(fresh,target.record))throw new GatewayError('Job scope changed','cancelled');
+        if(!attachment && fresh.monitors){
+          const scope=fresh.monitors.capture(fresh.ctx,signal,fresh.hash('status-monitors'));
+          if(scope)attachment=fresh.monitors.bindAgent(scope,target.record.tag,turn);
+        }
         const {status,response}=await snapshot(fresh,target.id,target.record);
+        if(status==='cancelled')await awaitRemoteCancellation(fresh,target.record.tag);
         if(!hubScope(fresh,target.record))throw new GatewayError('Job scope changed','cancelled');
         if(model && !matchingModel(response,model))throw new GatewayError('Unexpected job model','invalid-shape');
         const waiting=waitingStatus(status),reportedUsd=waiting?undefined:readReportedCost(response);
@@ -454,6 +461,7 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
         observeJob(fresh,target.id,target.record,status,reportedUsd);
         if(waiting)return {status,phase:'waiting'};
         if(status!==target.record.status)throw new GatewayError('Job state changed','cancelled');
+        if(status==='cancelled')attachment?.cancelled();
         const resultCard=canDeliverCard && fresh.resultCard?jobCard(target.record,target.id,model):undefined;
         if(status!=='completed')return {status,phase:status==='cancelled'?'cancelled':'failed',resultCard};
         completion={text,usage};
@@ -486,10 +494,12 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
       if(signal.aborted)throw new Error('Agent Hub stopped monitoring locally. No remote cancellation was sent by this attachment.');
       const cause=error instanceof MonitorFailure && !error.lostScope?error.message:
         'Job scope changed or the verified status is no longer available.';
-      const message=`${cause} ${reattachHint}`;
+      // A final gateway state cannot be repaired by attaching a new monitor.
+      const message=error instanceof MonitorFailure && error.terminal?cause:`${cause} ${reattachHint}`;
       retire(turn,message);
       throw new Error(message);
     }finally{
+      attachment?.dispose();
       run=undefined;
       target.inputs=undefined;
     }

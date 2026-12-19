@@ -8,7 +8,8 @@ import {crc32} from 'node:zlib';
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
-import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type Descriptor,type MediaBackground,type MediaGuard} from './media-form.ts';
+import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type MediaBackground,type MediaGuard} from './media-form.ts';
+import {imageChoices,imageEditDescriptor,imageEditModels} from './media-descriptors.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaObserver} from './media-receipts.ts';
 import {perform,withWorkingMessage,type Operation} from './operations.ts';
@@ -21,13 +22,8 @@ import type {ResultCardDetails,ResultCardEmitter} from './result-cards.ts';
 import type {Registration} from './registration.ts';
 import {sharedOwners} from './registration-owners.ts';
 import {providerDisabled} from './registry-guard.ts';
+import {catalogAccepted} from './catalog-acceptance.ts';
 
-// Exact catalog IDs emitted for the built-in OpenAI edit route. Bare names
-// can resolve to combos or other providers, even when a GPT Image alias exists.
-const models:Readonly<Record<string,true>>={
-  'openai/gpt-image-2':true,'openai/gpt-image-1.5':true,'openai/gpt-image-1-mini':true,
-  'openai/gpt-image-2.6-flare':true,'openai/gpt-image-2.6-sunburst':true,
-};
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
 const usage='Usage: /omniroute media edit <openai/gpt-image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
@@ -37,22 +33,6 @@ class EditRefusal extends Error {}
 type Format='png'|'jpeg'|'webp';
 type Command={id:string;output:string;paths:string[];mask?:string;prompt:string;format:Format;options:Record<string,string|number>};
 const extensions:Readonly<Record<string,Format>>={png:'png',jpg:'jpeg',jpeg:'jpeg',webp:'webp'};
-const choices:Readonly<Record<string,readonly string[]>>={quality:['auto','low','medium','high'],background:['auto','opaque','transparent'],'input-fidelity':['low','high']};
-export const imageEditDescriptor:Descriptor={name:'omniroute_image_edit',label:'Image edit',access:'paid',background:true,
-  description:'Edit local images with a supported OpenAI GPT Image model and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
-  fields:{
-    model:{type:'string',description:'Exact OpenAI image model',enum:Object.keys(models)},
-    output:{type:'string',description:'New PNG, JPEG or WebP filename',max:255},
-    images:{type:'strings',description:'Reference images in order (1–16 workspace paths, one per line)',min:1,max:16},
-    mask:{type:'string',description:'Optional PNG alpha mask for the first reference',max:512,optional:true},
-    prompt:{type:'string',description:'Edit instructions',max:16384},
-    format:{type:'string',enum:['png','jpeg','webp'],description:'Format matching the output filename',optional:true},
-    compression:{type:'integer',description:'JPEG or WebP compression (0–100)',min:0,max:100,optional:true},
-    quality:{type:'string',description:'Output quality',enum:choices.quality,optional:true},
-    size:{type:'string',description:'Size (auto or WIDTHxHEIGHT)',max:9,optional:true},
-    background_mode:{type:'string',description:'Image background',enum:choices.background,optional:true},
-    input_fidelity:{type:'string',description:'Reference fidelity, when supported',enum:choices['input-fidelity'],optional:true},
-  }};
 const portable=/^[A-Za-z0-9_ -][A-Za-z0-9_. -]*$/;
 const reserved=/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]) *(?:\.|$)/i;
 const pngMagic=Buffer.from([137,80,78,71,13,10,26,10]);
@@ -108,7 +88,7 @@ function structuredEdit(input:Record<string,unknown>){
 
 function imageOptions(words:string[],prompt:string):Command|undefined{
   const [id,output]=words;
-  if(!id || !output || !prompt || !Object.hasOwn(models,id))return;
+  if(!id || !output || !prompt || !imageEditModels.includes(id))return;
   const format=pathFormat(output,true);
   if(!format)return;
   const paths:string[]=[],options:Command['options']={};
@@ -129,7 +109,7 @@ function imageOptions(words:string[],prompt:string):Command|undefined{
       case '--quality':
       case '--input-fidelity': {
         const name=flag.slice(2);
-        if(!choices[name].includes(value) || name==='input-fidelity' && (
+        if(!imageChoices[name].includes(value) || name==='input-fidelity' && (
           id.startsWith('openai/gpt-image-2') || value==='high' && id.endsWith('-mini')))return;
         options[name.replace('-','_')]=value;
         break;
@@ -404,7 +384,8 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
       try {
         const {id,output,paths,mask,prompt,format,options}=command;
         const cwd=ctx.cwd,session=ctx.sessionManager.getSessionId(),wire=provider.wireSessionId(ctx),binding=provider.inspection.binding;
-        const baseUrl=config.baseUrl;
+        const witness=()=>provider.sourceWitness?provider.sourceWitness(ctx):registry.getProviderWebSearch?.(PROVIDER);
+        const baseUrl=config.baseUrl,source=witness();
         const cardConfig=op?.config??config;
         const canCard=!op?.fromTool && cardConfig.resultCards==='on' && !cardConfig.noLog && !!(op?op.resultCard:resultCards);
         const cardBranch=canCard?branchRevision(ctx):undefined;
@@ -416,7 +397,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
           const metadata=state.catalog.metadata.get(id);
           if(metadata?.kind!=='image' || metadata.raw.owned_by!=='openai' || metadata.raw.custom===true)return;
           if(requireFresh){
-            if(state.lastSuccess===undefined || state.lastGood || state.lastError)return;
+            if(source!==witness() || !catalogAccepted(state,state.catalog,registry))return;
             // OMP's cache can supply rows, but only a separately confirmed
             // catalog can authorize an upload.
             const discovery=registry.getProviderDiscoveryState?.(PROVIDER);
@@ -468,7 +449,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         current();
         const key=await editCredential(registry,row,wire,config.timeoutMs,signal);
         current();
-        if(!key || !mediaKeyMatches(op,key,baseUrl))throw new EditRefusal('Could not resolve a matching live OmniRoute API key for this image model.');
+        if(!key || !provider.ownsCatalog(key) || !mediaKeyMatches(op,key,baseUrl))throw new EditRefusal('Could not resolve a matching live OmniRoute API key for this image model.');
         if([id,prompt,output,...paths,...(mask?[mask]:[])].some(value=>containsCredential(value,[key])))throw new EditRefusal('Remove the API credential from the command arguments.');
         checkFiles(root,target,checked);
         const detail=['The gateway and its provider receive the references, mask and prompt; the gateway may log the prompt.',`Model: ${id}`,'Upload local references:',...paths.map(name=>`  ${name}`),
@@ -483,7 +464,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         current();
         const confirmed=await editCredential(registry,row,wire,config.timeoutMs,signal);
         current();
-        if(confirmed!==key)throw new EditRefusal('The live OmniRoute API key changed after confirmation.');
+        if(confirmed!==key || !provider.ownsCatalog(key))throw new EditRefusal('The live OmniRoute API key changed after confirmation.');
         if(Date.now()>=expires || !op?.fromTool && !op?.background && ctx.isIdle?.()===false)throw new EditRefusal('The confirmation expired or the session became busy.');
         const blocked=spendGuard?.(ctx,key);
         if(blocked)throw new EditRefusal(blocked);
@@ -505,9 +486,11 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
             current();
             checkFiles(root,target,checked);
             checkStage();
+            op?.markSubmission?.('sent');
             submitted=true;
             return fetchImpl(url,init);
           },{body,timeoutMs:requestTimeoutMs,signal});
+          op?.markSubmission?.('received');
           if(registry.authStorage?.credentials?.generation!==generation)await verifyDelivery();
           deliverable();
           if(publication || op?.recordCost){
@@ -519,6 +502,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
             }
           }
           const bytes=decodeResult(payload,format);
+          op?.markSubmission?.('saving');
           checkFiles(root,target);
           checkStage();
           const path=join(workStage.path,'output');
@@ -534,6 +518,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
           if(!entryExists(temp))throw new EditRefusal('The image staging file changed.');
           linkSync(path,target); // no yield after revalidation; never overwrite, including dangling symlinks
           saved=true;
+          op?.markSubmission?.('saved');
           publication?.saved('image',output,bytes);
           if(startedAt!==undefined)return {payload,headers,bytes:bytes.byteLength,elapsedMs:Math.max(0,Math.round(performance.now()-startedAt))};
         };
@@ -574,6 +559,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
       }catch(error){failure(error);}finally{if(!adopted)release();}
       function failure(error:unknown){
         if(saved)throw new Error('Image saved, but the receipt could not be displayed. Do not resubmit.');
+        if(!submitted && op?.background && error instanceof GatewayError && error.code==='config')return notify(error.message,'warning');
         const message=error instanceof EditRefusal?error.message:submitted?
           error instanceof GatewayError && error.status!==undefined?`OmniRoute rejected the image edit (HTTP ${error.status}).`:
           error instanceof GatewayError && error.code==='timeout'?'Timed out waiting for the image edit.':'Could not complete or save the image edit.':

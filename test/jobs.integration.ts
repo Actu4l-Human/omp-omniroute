@@ -12,7 +12,7 @@ import {AgentRegistry} from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
 import {asyncJobSnapshot} from '@oh-my-pi/pi-coding-agent/session/async-job-views';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {AgentOutputManager} from '@oh-my-pi/pi-coding-agent/task/output-manager';
-import {registerMonitors} from '../src/background.ts';
+import {MonitorManager,registerMonitors} from '../src/background.ts';
 import {GatewayError} from '../src/gateway.ts';
 import {jobCommands} from '../src/jobs.ts';
 import type {Operation} from '../src/operations.ts';
@@ -22,7 +22,7 @@ const model='openai/gpt-6.2-sol',first='resp_fixture_first',next='resp_fixture_n
 const original='Private original assignment.',followUp='Private independent follow-up.';
 const row=(id:string,status='queued')=>({object:'response',id,model,status,output:[]});
 
-function withHub(mode:'deadline'|'follow-up'|'stop'){
+function withHub(mode:'deadline'|'follow-up'|'stop'|'cancelled'|'cancelling'|'failed'){
   const cwd=process.cwd(),ownerId='main';
   const sessionManager=SessionManager.inMemory(cwd),manager=new AsyncJobManager({});
   const registry=new AgentRegistry(),bus=new IrcBus(registry);
@@ -31,15 +31,19 @@ function withHub(mode:'deadline'|'follow-up'|'stop'){
   const calls:string[]=[],notices:string[]=[];
   let receipt:unknown,posts=0,follow:'refuse'|'accept'|'unknown'='refuse';
   let started!:ExtensionAgentStarted;
-  const config={jobs:true,remoteAgents:true,backgroundJobs:true,noLog:false};
-  const ctx={cwd,agent:{kind:'main',id:ownerId},mode:'tui',hasUI:true,sessionManager,
+  let cancelled=false;
+  const config={jobs:true,remoteAgents:true,backgroundJobs:true,noLog:false,baseUrl:'http://127.0.0.1:20128/v1'};
+  const provider={inspection:{binding:Symbol(),diagnosticSignal:controller.signal},state:{config},
+    wireSessionId:()=>undefined,ownsSource:()=>true} as unknown as Registration;
+  const ctx={cwd,agent:{kind:'main',id:ownerId},mode:'tui',hasUI:true,sessionManager,modelRegistry:{},
+    ui:{notify:(text:string)=>notices.push(text)},cancelAsyncJob:(id:string)=>manager.cancel(id),
     getAsyncJobSnapshot:()=>asyncJobSnapshot(manager,ownerId),setTimeout,clearTimer:clearTimeout,
     async startAgent(spec:ExtensionAgentSpec,run:(turn:ExtensionAgentRunContext)=>Promise<string>){
       started=await startExtensionAgent({cwd,ownerId,registry,manager,sessionManager,settings:undefined,bus:()=>bus,outputManager,
         lifecycle:undefined,emitFrame(){},onTeardown(close){teardown.add(close);return ()=>teardown.delete(close);}},spec,run);
       return started;
     }} as unknown as ExtensionContext;
-  const op={ctx,config,signal:controller.signal,current:()=>!controller.signal.aborted,catalogCurrent:()=>true,interactive:true,
+  const op={ctx,config,monitors:new MonitorManager(provider),signal:controller.signal,current:()=>!controller.signal.aborted,catalogCurrent:()=>true,interactive:true,
     catalog:{metadata:new Map([[model,{kind:'chat',raw:{root:'gpt-6.2-sol',owned_by:'openai'}}]])},
     hash:(value:string)=>createHash('sha256').update(value).digest('hex'),hasSecret:()=>false,safe:String,
     input:async()=>original,confirm:async()=>true,notify:(text:string)=>notices.push(text),report:async()=>{},
@@ -47,7 +51,8 @@ function withHub(mode:'deadline'|'follow-up'|'stop'){
     async request(path:string,options?:Parameters<Operation['request']>[1]){
       calls.push(`${options?.method??'GET'} ${path}`);
       if(path==='responses'){posts++;return row(first);}
-      return row(path.split('/')[1],mode==='follow-up'?'completed':'queued');
+      if(path.endsWith('/cancel')){cancelled=true;return row(first,mode);}
+      return row(path.split('/')[1],cancelled?'cancelled':mode==='follow-up'?'completed':mode==='failed'?'failed':'queued');
     },
   } as unknown as Operation;
   const resume:NonNullable<Operation['resume']>=async(signal,work)=>{
@@ -69,6 +74,7 @@ function withHub(mode:'deadline'|'follow-up'|'stop'){
   return {manager,calls,notices,get posts(){return posts;},get receipt(){return receipt;},
     get agent(){return registry.get(started.id);},get firstJob(){return manager.getJob(started.jobId);},
     start:()=>jobCommands[0].run(op,`agent ${model} --follow-up`),
+    cancel:()=>jobCommands[0].run(op,`cancel ${first}`),
     follow:async(action:typeof follow)=>{
       follow=action;
       const previous=new Set(manager.getAllJobs({ownerId}).map(job=>job.id));
@@ -162,6 +168,39 @@ test('stock OMP Hub allows fresh approval after a local refusal but parks after 
     mock.timers.tick(100);await drain();
     expect(f.agent?.status).toBe('parked');
     expect(f.calls.some(call=>call.includes('/cancel'))).toBe(false);
+  }finally{mock.timers.reset();await f.dispose();}
+});
+
+for(const status of ['cancelling','cancelled'] as const)test(`stock OMP Hub settles an operator ${status} response without another agent result`,async()=>{
+  mock.timers.enable({apis:['setTimeout']});
+  const f=withHub(status);
+  try{
+    await f.start();await drain();
+    expect(f.firstJob?.status).toBe('running');
+    await f.cancel();
+    if(status==='cancelling'){
+      expect(f.firstJob?.status).toBe('running');
+      mock.timers.tick(1000);await drain();
+    }
+    expect(f.firstJob?.status).toBe('cancelled');
+    await f.manager.waitForAll();
+    expect(f.notices.filter(note=>/cancelled/i.test(note))).toHaveLength(1);
+    expect(f.calls.filter(call=>call.startsWith('POST'))).toEqual(['POST responses',`POST responses/${first}/cancel`]);
+    expect(f.firstJob?.errorText??'').not.toMatch(/reattach|resubmit/);
+  }finally{mock.timers.reset();await f.dispose();}
+});
+
+test('stock OMP Hub preserves a confirmed terminal failure and parks without reattach guidance',async()=>{
+  mock.timers.enable({apis:['setTimeout']});
+  const f=withHub('failed');
+  try{
+    await f.start();await f.manager.waitForAll();
+    expect(f.firstJob?.status).toBe('failed');
+    expect(f.firstJob?.errorText).toMatch(/failed/i);
+    expect(f.firstJob?.errorText).not.toMatch(/reattach|resubmit/i);
+    mock.timers.tick(100);await drain();
+    expect(f.agent?.status).toBe('parked');
+    expect(f.calls).toEqual(['POST responses',`GET responses/${first}`]);
   }finally{mock.timers.reset();await f.dispose();}
 });
 

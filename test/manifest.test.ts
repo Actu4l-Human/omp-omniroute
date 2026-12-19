@@ -17,18 +17,12 @@ test('the extension manifest keeps a single entry point and a consistent host co
   assert.ok(tested.length>0);
   for(const version of tested){assert.match(version,/^\d+\.\d+\.\d+$/);assert.ok(atLeast(version,floor),`${version} is below the host floor ${floor}`);}
 });
-test('[R33] the advertised range starts at a verified host with project dotenv pinning',()=>{
+test('the native-first release does not advertise legacy hosts as supported',()=>{
   const {host,tested}=manifest.omp.compatibility;
-  const supports=(version:string)=>atLeast(version,host.slice(2));
-  assert.equal(supports('18.18.1'),false,'The old floor cannot supply the launch trust check');
-  assert.equal(supports('19.5.0'),false,'Do not promise an unverified earlier host');
-  assert.equal(supports('19.5.1'),true);
-  assert.ok(tested.includes('19.5.1'),'The minimum host must be covered by the packed CLI smoke');
-});
-test('[R34] historical native transport checks do not advertise sessionless warm-cache support',()=>{
-  const {tested}=manifest.omp.compatibility;
-  assert.deepEqual(tested.filter(version=>!atLeast(version,'19.5.1')),[],
-    'Earlier native hooks alone do not establish ownership of a cached CLI model');
+  const floor=host.slice(2);
+  for(const previous of ['19.5.1','19.8.3'])assert.equal(atLeast(previous,floor),false);
+  assert.ok(tested.includes(floor),'The minimum host must be covered by the packed CLI smoke');
+  assert.ok(atLeast('19.8.4',floor),'A routine SDK pin update must not raise the support floor');
 });
 test('both OMP SDK development pins match and are a tested host version',()=>{
   const ai=manifest.devDependencies['@oh-my-pi/pi-ai'],agent=manifest.devDependencies['@oh-my-pi/pi-coding-agent'];

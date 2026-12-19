@@ -264,7 +264,9 @@ export function createReceipts(pi:Pick<ExtensionAPI,'on'>) {
   function terminal(op:Operation,target:string,input:ReceiptInput):void {
     if(!/^[a-f0-9]{64}$/.test(target) || input.outcome!=='completed' && input.outcome!=='failed' && input.outcome!=='cancelled')return;
     const scope=operationScope(op);
-    if(scope)insert(scope,{operation:input.operation,outcome:input.outcome},target);
+    if(!scope || op.config.noLog || !op.config.inspectRequests)return;
+    const entry=insert(scope,{operation:input.operation,outcome:input.outcome,reportedUsd:input.reportedUsd},target);
+    entry?.row.details.push('Remote status observation only. This check did not add another charge.');
   }
   function recordChat(scope:ReceiptScope,row:RequestRecord):(()=>boolean)|undefined {
     const {lifetime,current,isPrivate}=scope;

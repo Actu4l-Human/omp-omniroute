@@ -11,7 +11,7 @@ test('compact tool display is opt-in, limited to complete owned catalog results,
   type Presenter=Parameters<ExtensionAPI['registerTranscriptPresenter']>[0];
   let presenter:Presenter|undefined;
   const enabled={registerTranscriptPresenter(value:Presenter){presenter=value;return ()=>{presenter=undefined;};}};
-  const mark=registerLocalToolPresenter(enabled);
+  const mark=registerLocalToolPresenter(enabled)!;
   const report={title:'omniroute · model catalog · 1–1',headers:['Gateway ID'],rows:[{cells:['private-label-not-in-summary']}],notes:[
     'Discovery metadata, not a live availability guarantee. OMP selector: <OMP provider>/<Gateway ID>. Use exact IDs.',
     'Token prices are estimates. A refreshed catalog can change page order.',
@@ -37,11 +37,11 @@ test('compact tool display is opt-in, limited to complete owned catalog results,
     const unmarked={...details};mark('omniroute_models',unmarked,incomplete,next.id);
     expect(presenter!({...next,result:{content:[],details:unmarked}})).toBeUndefined();
   }
-  const absent=registerLocalToolPresenter({});absent('omniroute_models',details,report,block.id);
+  expect(registerLocalToolPresenter({})).toBeUndefined();
 });
 
 for(const choice of ['enter','escape','retired','search','rotated','invalid','draft','busy-editor','draft-rotated','focused-child','attention',
-  'native-guide','native-stale-click','local-only-fallback','no-composer-opt-in'] as const)
+  'native-guide','native-stale-click','source-handoff','local-only-fallback','no-composer-opt-in'] as const)
  test(`Control center: ${choice} only dispatches a selected live command after closing the surface`,async()=>{
   const config=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid',OMNIROUTE_LIVE_QUOTA_REFRESH:'true',OMNIROUTE_COMPOSER:choice==='no-composer-opt-in'?'false':'true'});
   const inspection=new RequestHistory().bind('session','main');
@@ -50,7 +50,8 @@ for(const choice of ['enter','escape','retired','search','rotated','invalid','dr
   const pi={on:(name:string,fn:Function)=>events.set(name,fn),registerCommand:(name:string,def:Parameters<ExtensionAPI['registerCommand']>[1])=>{
     expect(name).toBe('omniroute');open=def.handler;
   },getShortcutConflict:()=>occupied?{kind:'reserved'}:undefined} as unknown as ExtensionAPI;
-  const provider={inspection,state:{config,catalog:{models:[{}]},lastSuccess:1},ownsSource:()=>true};
+  let epoch={};
+  const provider={inspection,state:{config,catalog:{models:[{}]},lastSuccess:1},ownsSource:()=>true,sourceWitness:()=>epoch};
   let visible=false,searches=0;
   let draft='';
   const edits:string[]=[];
@@ -114,6 +115,7 @@ for(const choice of ['enter','escape','retired','search','rotated','invalid','dr
           overlay.handlers.onAction?.('open',{type:'action',key:'omniroute-center',act:'open',mods:[]});
           return selected;
         }
+        if(choice==='source-handoff'){epoch={};term.press('enter');return selected;}
         if(choice==='retired')inspection.cancelDiagnostics();
         if(choice==='focused-child'){
           events.get('agent_view_changed')?.({agentId:'child'},ctx);

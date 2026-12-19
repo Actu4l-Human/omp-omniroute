@@ -83,8 +83,9 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     cards.push(card);
     return details.path===card.path;
   };
-  const action=registerVideo({pi,add:pi.registerCommand},settings,fetchImpl,options.wireSessionId,
-    options.catalog,options.owns,options.ownsCatalog,options.guard,foreground,
+  const action=registerVideo({pi,add:pi.registerCommand},settings,fetchImpl,provider.wireSessionId,
+    options.catalog,context=>provider.ownsSource(context)?context.modelRegistry.getProviderWebSearch('omniroute'):undefined,
+    options.ownsCatalog,options.guard,foreground,
     options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
     undefined,resultCards);
   const command=commands.get('media video')!;
@@ -845,7 +846,7 @@ test('Fal cancellation does not dispatch after a decline or approval invalidatio
     assert.deepEqual(h.requests,[],change);
     if(change==='decline')assert.deepEqual(h.notices,[{message:`Fal cancellation not sent. ${noRefund}`,type:'warning'}]);
     else if(change.startsWith('plan'))assert.deepEqual(h.notices,[{message:cancelGate,type:'warning'}],change);
-    else if(change==='key')assert.deepEqual(h.notices,[{message:'Session or credential changed. Results withheld. Check the gateway before repeating any paid action.',type:'warning'}]);
+    else if(change==='key')assert.deepEqual(h.notices,[{message:'Session or credential changed. Results withheld. Not submitted. No billable request sent.',type:'warning'}]);
     else assert.deepEqual(h.notices,[]);
   }
 });
@@ -957,7 +958,7 @@ test('only confirmed Fal cancellation stops a live watch and asks OMP to cancel 
       assert.deepEqual(nativeStops,status==='CANCELLED'?[jobId]:[],status);
       assert.equal(watchSignal.aborted,status==='CANCELLED',status);
       reply.resolve(completed);
-      assert.match(await finished,status==='CANCELLED'?/monitoring stopped locally/:/COMPLETED/,status);
+      assert.match(await finished,status==='CANCELLED'?/monitoring stopped locally after confirmed remote cancellation/i:/COMPLETED/,status);
       assert.equal(h.requests.length,2,status);
       assert.deepEqual(h.progress,[]);
     }finally{
@@ -1696,7 +1697,7 @@ for(const action of ['generate','queue'] as const){
     }});
     await h.run(`--background ${action==='generate'?`generate ${videoModel} clip.mp4 ${prompt}`:queue}`);
     assert.ok(outcome);
-    assert.match(await outcome,/completed\. See the local receipt for details\./);
+    assert.match(await outcome,/completed\.$/);
     assert.equal(h.requests.length,1);
     assert.deepEqual(h.progress,[]);
     assert.equal(h.cards.length,1);

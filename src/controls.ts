@@ -158,13 +158,13 @@ export function registerControls(add:ActionHost['add'],provider:Registration,
     const {modelRegistry,sessionManager,agent}=ctx,{inspection,state:owner}=provider;
     const {config,controlRevision}=owner,lifetime=inspection.diagnosticSignal,binding=inspection.binding;
     const id=sessionManager.getSessionId(),leaf=sessionManager.getLeafId?.(),branch=branchRevision(ctx);
-    const generation=modelRegistry.authStorage?.credentials?.generation,live=lifecycle.commandLive(ctx);
+    const generation=modelRegistry.authStorage?.credentials?.generation,live=lifecycle.commandLive(ctx),source=provider.sourceWitness?.(ctx);
     // Check only host credential availability, never resolve a key or refresh OAuth to open this dialog.
     const attached=()=>live() && ctx.mode==='tui' && ctx.hasUI && ctx.agent?.kind==='main' && ctx.agent.id===agent.id &&
       sessionManager===ctx.sessionManager && id===sessionManager.getSessionId() && leaf===sessionManager.getLeafId?.() && branch===branchRevision(ctx) &&
       !!binding && provider.inspection===inspection && inspection.binding===binding && provider.state===owner &&
       ctx.modelRegistry===modelRegistry && generation===modelRegistry.authStorage?.credentials?.generation &&
-      confirmedOwner(ctx) && ctx.isIdle() && !ctx.hasPendingMessages?.();
+      source===provider.sourceWitness?.(ctx) && confirmedOwner(ctx) && ctx.isIdle() && !ctx.hasPendingMessages?.();
     if(!lifetime || !attached())return show(ctx,needsOwner,'warning');
     const signal=AbortSignal.any([lifetime,AbortSignal.timeout(60000)]);
     const current=()=>!signal.aborted && attached() && owner.controlRevision===controlRevision && owner.config===config;
