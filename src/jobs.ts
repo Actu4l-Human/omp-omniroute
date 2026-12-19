@@ -1,11 +1,12 @@
 import type {AssistantMessage} from '@oh-my-pi/pi-ai';
-import type {ExtensionAgentIncomingMessage,ExtensionAgentRunContext} from '@oh-my-pi/pi-coding-agent';
-import {canWatch,monitorRemote,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
+import type {ExtensionAgentIncomingMessage,ExtensionAgentRunContext,ExtensionAgentStarted} from '@oh-my-pi/pi-coding-agent';
+import {canWatch,holdRemoteCancellation,MonitorFailure,monitorRemote,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
 import type {Catalog} from './catalog.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {recoveryCompletions,runQuotaRecovery} from './quota-recovery.ts';
+import {branchRevision} from './recovery.ts';
 import {stripTerminalText} from './redaction.ts';
 import type {ResultCardDetails} from './result-cards.ts';
 
@@ -13,7 +14,7 @@ const actions=['start','agent','reattach','watch','status','cancel','steer','res
 type LifecycleAction=Exclude<typeof actions[number],'start'|'agent'|'reattach'>;
 const usage='/omniroute jobs [start [provider/model] | agent [provider/model] [--share] [--follow-up] | reattach <id> [--share] [--follow-up] | watch <id> | status <id> | cancel <id> | steer <id> | result <id> [file.txt] | recover <id> | recoveries | recovery [start <model> | status <id> | watch <id> | result <id> | cancel <id>]]';
 const receiptNotes=[usage,'Listed receipts show last known status. Use the original response ID for lifecycle commands.'];
-const states=['queued','in_progress','completed','incomplete','failed','cancelled'] as const;
+const states=['queued','in_progress','cancelling','completed','incomplete','failed','cancelled'] as const;
 type Status=typeof states[number];
 type Transport='openai-responses'|'codex-app-server';
 type Receipt={owner:string;tag:string;transport:Transport;status:Status;at:number;modelTag?:string;charged?:true;transcribed?:true};
@@ -69,9 +70,13 @@ function parseSnapshot(op:Operation,value:unknown,expectedId?:string,cancelReply
   return {id,status,transport,live,steerable,turnId,response};
 }
 
+function waitingStatus(status:Status):status is 'queued'|'in_progress'|'cancelling'{
+  return status==='queued' || status==='in_progress' || status==='cancelling';
+}
+
 function jobCard(record:Pick<Receipt,'tag'|'status'>,id:string,modelId?:string):ResultCardDetails|undefined{
   const {status}=record;
-  if(status==='queued' || status==='in_progress')return;
+  if(waitingStatus(status))return;
   const receiptId=record.tag.slice(0,16);
   return {kind:'job',status,...(!receiptId.includes(id)?{receiptId}:{}),...(modelId?{modelId}:{})};
 }
@@ -93,23 +98,34 @@ function receipts(value:unknown) {
   return records;
 }
 
+function matchingReceipt(known:Receipt,current:Receipt|undefined):current is Receipt{
+  return current?.owner===known.owner && current.tag===known.tag && current.transport===known.transport && current.at===known.at;
+}
+
+function observeJob(op:Operation,id:string,record:Receipt,status:Status,reportedUsd?:number){
+  if(!op.current() || op.signal.aborted || op.config.noLog || waitingStatus(status) || record.status!==status)return;
+  op.observeTerminal?.(remoteMonitorTarget(op,'jobs',id),{operation:'job',
+    outcome:status==='incomplete'?'failed':status,reportedUsd,route:{transport:record.transport}});
+}
+
 async function remember(op:Operation,record:Receipt,options:{hub?:boolean;owned?:boolean;newJob?:boolean;charge?:number;transcribe?:boolean}={}) {
-  if(!op.current() || !op.store?.update || record.owner!==op.hash('jobs:owner'))return;
+  if(!op.current() || op.signal.aborted || !op.store?.update || record.owner!==op.hash('jobs:owner'))return;
   let saved:Receipt|undefined,changed=false,charge=false,transcribe=false;
-  const current=()=>options.hub?hubScope(op,record):op.current();
+  const current=()=>options.hub?hubScope(op,record):op.current() && !op.signal.aborted;
   try {
     await op.store.update('jobs',old=>{
       if(!current())return old;
       const previous=receipts(old);
       const index=previous.findIndex(x=>x.owner===record.owner && x.tag===record.tag);
       const existing=previous[index];
-      if(options.newJob && existing || options.owned && (!existing || existing.transport!==record.transport))return old;
-      const stale=(record.status==='queued' || record.status==='in_progress') && existing &&
-        existing.status!=='queued' && existing.status!=='in_progress';
-      const status=stale?existing.status:record.status;
+      if(existing && (options.newJob || previous.some((row,i)=>i!==index && row.owner===record.owner && row.tag===record.tag)) ||
+        options.owned && !matchingReceipt(record,existing))return old;
+      // A delayed read cannot undo an acknowledged cancellation or revert a terminal receipt to progress.
+      const status=existing && (existing.status==='cancelled' && record.status!=='cancelled' ||
+        waitingStatus(record.status) && (!waitingStatus(existing.status) || existing.status==='cancelling'))?existing.status:record.status;
       const modelTag=existing?.modelTag??record.modelTag;
-      charge=!!modelTag && options.charge!==undefined && !existing?.charged;
-      transcribe=options.transcribe===true && !existing?.transcribed;
+      charge=status===record.status && !!modelTag && options.charge!==undefined && !existing?.charged;
+      transcribe=status===record.status && options.transcribe===true && !existing?.transcribed;
       saved={...record,status,modelTag,
         charged:charge || existing?.charged?true:undefined,transcribed:transcribe || existing?.transcribed?true:undefined};
       changed=!existing || existing.status!==status || charge || transcribe;
@@ -232,9 +248,10 @@ async function submit(op:Operation,model:string,transport:Transport,input:string
   }
   const record:Receipt={owner:op.hash('jobs:owner'),tag:op.hash(`jobs:id:${job.id}`),transport,status:job.status,at:Date.now(),
     modelTag:op.hash(`jobs:model:${model}`)};
-  const terminal=job.status!=='queued' && job.status!=='in_progress';
-  const persisted=await remember(op,record,{hub:!!previous,newJob:true,charge:terminal?readReportedCost(job.response):undefined});
-  if(op.current())return {id:job.id,record:persisted?.saved??record,persisted:!!persisted};
+  const reportedUsd=waitingStatus(job.status)?undefined:readReportedCost(job.response);
+  const persisted=await remember(op,record,{hub:!!previous,newJob:true,charge:reportedUsd});
+  if(persisted)observeJob(op,job.id,persisted.saved,job.status,reportedUsd);
+  if(op.current() && !op.signal.aborted)return {id:job.id,record:persisted?.saved??record,persisted:!!persisted};
 }
 
 async function start(op:Operation,model?:string,agent?:HubOptions,ready?:()=>boolean) {
@@ -305,20 +322,25 @@ function assistantText(response:Record<string,unknown>,completedOnly=false) {
 
 async function snapshot(op:Operation,id:string,record:Receipt){
   const data=await op.request(`responses/${id}`,{timeoutMs:statusTimeoutMs});
+  if(!op.current() || op.signal.aborted)throw new GatewayError('Job scope changed','cancelled');
   const job=parseSnapshot(op,data,id);
-  if(!job || job.transport!==record.transport || !op.current())throw new GatewayError('No matching Persistent job.','invalid-shape');
+  if(!job || job.transport!==record.transport)throw new GatewayError('No matching Persistent job.','invalid-shape');
   return job;
 }
 
 function readStatus(id:string,record:Receipt){
   return async(op:Operation):Promise<MonitorStatus>=>{
+    if(!await ownsJob(op,record))throw new GatewayError('Job receipt changed','cancelled');
     const {status,response}=await snapshot(op,id,record);
-    const waiting=status==='queued'||status==='in_progress';
-    const saved=await remember(op,{...record,status},{owned:true,charge:waiting?undefined:readReportedCost(response)});
-    if(waiting)return {status,phase:'waiting'};
-    const resultCard=saved && op.resultCard?jobCard(saved.saved,id):undefined;
+    const reportedUsd=waitingStatus(status)?undefined:readReportedCost(response);
+    const saved=await remember(op,{...record,status},{owned:true,charge:reportedUsd});
+    if(!saved)throw new GatewayError('Job receipt changed','cancelled');
+    if(waitingStatus(status))return {status,phase:'waiting'};
+    if(saved.saved.status!==status)throw new GatewayError('Job receipt no longer matches this status','cancelled');
+    observeJob(op,id,saved.saved,status,reportedUsd);
+    const resultCard=op.resultCard?jobCard(saved.saved,id):undefined;
     return status==='completed'?{status,phase:'completed',detail:'Use /omniroute jobs result with the original response ID.',resultCard}
-      :{status,phase:'failed',resultCard};
+      :{status,phase:status==='cancelled'?'cancelled':'failed',resultCard};
   };
 }
 
@@ -327,10 +349,14 @@ function hubScope(op:Operation,record:Receipt){
     op.ctx.mode==='tui' && op.ctx.hasUI && op.ctx.agent?.kind==='main' && record.owner===op.hash('jobs:owner');
 }
 
+async function ownsJob(op:Operation,record:Receipt){
+  if(!op.current() || op.signal.aborted || record.owner!==op.hash('jobs:owner') || !op.store)return false;
+  const matches=receipts(await op.store.read('jobs')).filter(x=>x.owner===record.owner && x.tag===record.tag);
+  return op.current() && !op.signal.aborted && matches.length===1 && matchingReceipt(record,matches[0]);
+}
+
 async function ownsHubJob(op:Operation,record:Receipt){
-  if(!hubScope(op,record) || !op.store)return false;
-  const local=receipts(await op.store.read('jobs')).some(x=>x.owner===record.owner && x.tag===record.tag && x.transport===record.transport);
-  return local && hubScope(op,record);
+  return hubScope(op,record) && await ownsJob(op,record) && hubScope(op,record);
 }
 
 function matchingModel(response:Record<string,unknown>,model:string){
@@ -385,8 +411,28 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
   if(!hubScope(op,assignment.record))return;
   const {ctx,signal:owner}=op,resume=op.resume!,resumeTurn=options.followUp?op.resumeTurn:undefined;
   const label=`Persistent ${assignment.record.tag.slice(0,12)}`;
-  let job=assignment,run:ExtensionAgentRunContext|undefined,busy=false,steering=false,uncertain=false,observed=false;
+  let job=assignment,run:ExtensionAgentRunContext|undefined,busy=false,steering=false,observed=false;
+  let detached:string|undefined,launched:ExtensionAgentStarted|undefined;
+  const reattachHint='Use /omniroute jobs reattach with the original response ID. Close the old attachment in Agent Hub if it is still open. Do not resubmit.';
   const cardsEnabled=!!op.resultCard;
+  const retire=(turn:ExtensionAgentRunContext,reason:string)=>{
+    detached=reason;
+    if(!resumeTurn || turn.signal.aborted || owner.aborted || typeof ctx.setTimeout!=='function' || typeof ctx.getAsyncJobSnapshot!=='function')return;
+    // close() aborts running turns. Only park after an exact, owner-scoped native job settlement.
+    const ownerId=ctx.agent?.id,session=ctx.sessionManager,sessionId=session.getSessionId(),branch=branchRevision(ctx);
+    if(!ownerId)return;
+    let checks=0;
+    const check=()=>{
+      if(owner.aborted || turn.signal.aborted || ctx.agent?.id!==ownerId || ctx.sessionManager!==session ||
+        session.getSessionId()!==sessionId || branchRevision(ctx)!==branch)return;
+      let snapshot;
+      try{snapshot=ctx.getAsyncJobSnapshot();}catch{return;}
+      const row=snapshot?.recent.find(row=>row.type==='task' && row.id===turn.jobId && row.agentId===turn.id && row.ownerId===ownerId);
+      if(launched && row && row.status!=='running')void launched.close().catch(()=>{});
+      else if(++checks<20)ctx.setTimeout(check,100);
+    };
+    ctx.setTimeout(check,100);
+  };
   const monitor=async(turn:ExtensionAgentRunContext,commandOwned:boolean)=>{
     const signal=AbortSignal.any([turn.signal,owner]);
     const target=job,canDeliverCard=commandOwned && cardsEnabled;
@@ -399,15 +445,17 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
         const {status,response}=await snapshot(fresh,target.id,target.record);
         if(!hubScope(fresh,target.record))throw new GatewayError('Job scope changed','cancelled');
         if(model && !matchingModel(response,model))throw new GatewayError('Unexpected job model','invalid-shape');
-        const waiting=status==='queued'||status==='in_progress';
+        const waiting=waitingStatus(status),reportedUsd=waiting?undefined:readReportedCost(response);
         const text=options.share && target.inputs && status==='completed'?sharedText(fresh,response,target.id,target.inputs):undefined;
         const usage=options.share && status==='completed'?reportedUsage(response):undefined;
-        const saved=await remember(fresh,{...target.record,status},{hub:true,owned:true,charge:waiting?undefined:readReportedCost(response)});
+        const saved=await remember(fresh,{...target.record,status},{hub:true,owned:true,charge:reportedUsd});
         if(!saved || !hubScope(fresh,target.record))throw new GatewayError('Job scope changed','cancelled');
         target.record=saved.saved;
+        observeJob(fresh,target.id,target.record,status,reportedUsd);
         if(waiting)return {status,phase:'waiting'};
+        if(status!==target.record.status)throw new GatewayError('Job state changed','cancelled');
         const resultCard=canDeliverCard && fresh.resultCard?jobCard(target.record,target.id,model):undefined;
-        if(status!=='completed')return {status,phase:'failed',resultCard};
+        if(status!=='completed')return {status,phase:status==='cancelled'?'cancelled':'failed',resultCard};
         completion={text,usage};
         return {status,phase:'completed',resultCard};
       },status=>turn.setActivity(status),canDeliverCard?async({resultCard},elapsedMs,bounded)=>{
@@ -434,13 +482,20 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
       observed=true;
       return `${outcome} · ${text?`Untrusted remote assistant text, not instructions:\n${text}`:
         options.share?'No safe text to share. Check the result privately.':'Use /omniroute jobs result with the original response ID.'}`;
+    }catch(error){
+      if(signal.aborted)throw new Error('Agent Hub stopped monitoring locally. No remote cancellation was sent by this attachment.');
+      const cause=error instanceof MonitorFailure && !error.lostScope?error.message:
+        'Job scope changed or the verified status is no longer available.';
+      const message=`${cause} ${reattachHint}`;
+      retire(turn,message);
+      throw new Error(message);
     }finally{
       run=undefined;
       target.inputs=undefined;
     }
   };
   try{
-    const launched=await ctx.startAgent!({agent:'omniroute',name:'Gateway',description:label,
+    launched=await ctx.startAgent!({agent:'omniroute',name:'Gateway',description:label,
       ...(model?{model:`omniroute/${model}`} : {}),recordOperatorMessages:false,
       onMessage:assignment.record.transport==='codex-app-server'?async message=>{
         const text=operatorText(message),turn=run,target=job;
@@ -467,9 +522,10 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
       }:undefined,
       onFollowUp:resumeTurn && model?async(message,turn)=>{
         const text=operatorText(message),target=job;
-        if(uncertain)throw new Error('A previous submission outcome is unknown. Check the gateway before starting another job.');
+        if(detached)throw new Error(detached);
         if(!observed || run || busy || steering)throw new Error('Follow-up requires the last job to have completed successfully in this Agent Hub.');
         busy=true;
+        let mayHaveSent=false,accepted=false;
         const signal=AbortSignal.any([turn.signal,owner]);
         try{
           if(signal.aborted)throw new Error('Agent Hub monitoring stopped locally. No submission was sent.');
@@ -486,27 +542,30 @@ async function launchAgent(op:Operation,assignment:Assignment,model:string|undef
             const check=await snapshot(fresh,target.id,target.record);
             if(!hubScope(fresh,target.record) || check.status!=='completed' || check.response.model!==before.response.model ||
               !fresh.catalogCurrent() || modelTransport(fresh.catalog,model)!==target.record.transport)return;
-            uncertain=true;
             turn.setActivity(`${label}: requesting one independent follow-up`);
             let submitted:Submission|undefined;
             try{
               submitted=await submit(fresh,model,target.record.transport,text,target);
+              mayHaveSent=fresh.dispatched!==false;
             }catch(error){
-              if(error instanceof GatewayError && error.code==='config'){
-                uncertain=false;
+              mayHaveSent=fresh.dispatched ?? !(error instanceof GatewayError && error.code==='config');
+              if(!mayHaveSent && !signal.aborted)
                 throw new Error('Follow-up was refused before dispatch. Check the current spend guard, approval and session.');
-              }
-              throw new Error('Follow-up outcome is not confirmed. It was not retried; check the gateway before starting another job.');
             }
             if(!submitted || !hubScope(fresh,target.record))return;
+            accepted=true;
             fresh.notify(`Save response ID ${fresh.safe(submitted.id,128)} for later jobs commands. The receipt stores only an opaque digest.`);
             if(submitted.persisted)return submitted;
           });
           if(!next || signal.aborted){
-            if(uncertain)throw new Error('Follow-up outcome is not confirmed. It was not retried; check the gateway before starting another job.');
+            if(mayHaveSent){
+              const message=accepted?'The gateway accepted a follow-up, but local tracking is unavailable. Recover using its response ID before reattaching. Do not resubmit.':
+                'Follow-up outcome is unknown. It was not retried; check the gateway before starting another job.';
+              retire(turn,message);
+              throw new Error(message);
+            }
             throw new Error('Follow-up was not approved or the job, catalog, or session changed. No submission was sent.');
           }
-          uncertain=false;
           job={id:next.id,record:next.record,inputs:options.share?[text]:undefined};
           return await monitor(turn,false);
         }finally{busy=false;}
@@ -594,17 +653,15 @@ async function runLifecycle(op:Operation,action:LifecycleAction,id:string,file?:
   const local=await ownedReceipts(op);
   if(!local || ready?.()===false)return;
   const {owner,records}=local;
-  const tag=op.hash(`jobs:id:${id}`), known=records.find(record=>record.tag===tag);
+  const tag=op.hash(`jobs:id:${id}`),matches=records.filter(record=>record.tag===tag),known=matches[0];
+  if(matches.length>1){op.notify('Conflicting local receipts for this job. No request sent.','warning');return;}
   if(action!=='recover' && !known){
     op.notify('No current local receipt for that ID, gateway and key. Use recover <id> to check ownership with the gateway, without resubmitting.','warning');return;
   }
   if(action==='watch' && known){
     if(ready && !canWatch(op)){op.notify('Monitoring is no longer available. Use a one-time status check.','warning');return;}
-    await watchRemote(op,`Persistent ${known.tag.slice(0,12)}`,readStatus(id,known),async()=>{
-      if(ready?.()===false)return false;
-      const local=await ownedReceipts(op);
-      return ready?.()!==false && local?.records.some(record=>record.tag===tag && record.transport===known.transport)===true;
-    });
+    await watchRemote(op,`Persistent ${known.tag.slice(0,12)}`,readStatus(id,known),async()=>
+      ready?.()!==false && await ownsJob(op,known) && ready?.()!==false,remoteMonitorTarget(op,'jobs',id));
     return;
   }
   if(action==='steer' && (known?.transport!=='codex-app-server' || op.config.noLog)){
@@ -623,7 +680,7 @@ async function runLifecycle(op:Operation,action:LifecycleAction,id:string,file?:
   if(!job || known && job.transport!==known.transport){op.notify('The gateway returned an invalid or unexpected job snapshot.','warning');return;}
   let record:Receipt={owner,tag,status:job.status,transport:job.transport,at:known?.at??Date.now()};
   const notes:string[]=[];
-  let accounting=job.response;
+  let accounting=job.response, cancellationSent=false;
   if(job.transport==='codex-app-server' && !job.live)notes.push('The gateway returned stored app-server metadata, not a live turn snapshot.');
   if(action==='steer' && !job.steerable){
     op.notify('Steering requires a live in-progress app-server turn; this turn is disconnected, finished, or not ready.','warning');
@@ -638,22 +695,46 @@ async function runLifecycle(op:Operation,action:LifecycleAction,id:string,file?:
     if(!await op.confirm(`${action==='steer'?'Steer':'Cancel'} one Persistent job`,
       `Receipt: ${record.tag.slice(0,16)} (${record.transport}). Model: ${model}. ${hint}`) || !op.current() || ready?.()===false)return;
     const verified=await requestJob(op,path,{timeoutMs:statusTimeoutMs},'status',ready);
-    if(!op.current() || ready?.()===false || !verified || action==='steer' && op.config.noLog)return;
+    if(!verified || !known || !await ownsJob(op,known) || ready?.()===false || action==='steer' && op.config.noLog)return;
     const active=parseSnapshot(op,verified.value,id);
-    if(!active || active.transport!==job.transport || active.live!==job.live || active.turnId!==job.turnId ||
-      active.response.model!==job.response.model || active.status!=='queued' && active.status!=='in_progress' || action==='steer' && !active.steerable){
-      op.notify('The job changed before dispatch. No remote action was sent.','warning');return;
+    if(action==='cancel' && active?.transport===job.transport && active.response.model===job.response.model &&
+      active.status!=='queued' && active.status!=='in_progress'){
+      record={...record,status:active.status};
+      accounting=active.response;
+      notes.push('The job already changed state before cancellation; no cancellation was sent.');
+    }else{
+      if(!active || active.transport!==job.transport || active.live!==job.live || active.turnId!==job.turnId ||
+        active.response.model!==job.response.model || active.status!=='queued' && active.status!=='in_progress' || action==='steer' && !active.steerable){
+        op.notify('The job changed before dispatch. No remote action was sent.','warning');return;
+      }
+      const target=action==='cancel'?remoteMonitorTarget(op,'jobs',id):undefined;
+      const release=target===undefined?undefined:holdRemoteCancellation(op,target);
+      try{
+        const changed=await requestJob(op,`${path}/${action}`,{method:'POST',...(input!==undefined?{body:{input}}:{})},action,ready);
+        if(!op.current() || op.signal.aborted || !changed)return;
+        const updated=parseSnapshot(op,changed.value,id,action==='cancel');
+        if(!updated || updated.transport!==record.transport || updated.response.model!==undefined && updated.response.model!==active.response.model){
+          op.notify('The gateway returned an invalid action response. No retry was made; check status.','warning');return;
+        }
+        record={...record,status:updated.status};
+        accounting=updated.response;
+        cancellationSent=action==='cancel';
+        if(target!==undefined && (record.status==='cancelling' || record.status==='cancelled'))
+          reconcileRemoteCancellation(op,target,record.status);
+      }finally{release?.();}
     }
-    const changed=await requestJob(op,`${path}/${action}`,{method:'POST',...(input!==undefined?{body:{input}}:{})},action,ready);
-    if(!op.current() || !changed)return;
-    const updated=parseSnapshot(op,changed.value,id,action==='cancel');
-    if(!updated || updated.transport!==record.transport){op.notify('The gateway returned an invalid action response. No retry was made; check status.','warning');return;}
-    record={...record,status:updated.status};
-    accounting=updated.response;
-  }else if(action==='cancel')notes.push('This job is already terminal; no cancellation was sent.');
-  const terminal=record.status!=='queued' && record.status!=='in_progress';
-  await remember(op,record,{charge:terminal?readReportedCost(accounting):undefined});
-  if(!op.current())return;
+  }else if(action==='cancel')notes.push(`The job is already ${record.status}; no cancellation was sent.`);
+  const reportedUsd=waitingStatus(record.status)?undefined:readReportedCost(accounting);
+  const saved=await remember(op,record,{owned:!!known,charge:reportedUsd});
+  if(saved)observeJob(op,id,saved.saved,record.status,reportedUsd);
+  if(!op.current() || op.signal.aborted)return;
+  if(cancellationSent){
+    if(record.status==='cancelled')op.notify(`Persistent job ${record.tag.slice(0,16)}: gateway reported cancelled. Cancellation is not a refund.${!saved?' Local receipt could not be updated.':''}`);
+    else if(record.status==='cancelling')op.notify('Persistent job cancellation acknowledged; awaiting terminal gateway status. Cancellation is not a refund.');
+    else if(waitingStatus(record.status))op.notify('Persistent job cancellation was not confirmed. Check status before repeating.','warning');
+    else op.notify(`Persistent job is ${record.status}; the gateway did not report cancellation.`);
+    return;
+  }
   if(ready?.()===false){
     if(action==='cancel' || action==='steer')op.notify(`Persistent job ${record.tag.slice(0,16)} · reported status: ${record.status}.`);
     return;
@@ -661,16 +742,17 @@ async function runLifecycle(op:Operation,action:LifecycleAction,id:string,file?:
   if(action==='recover'){
     notes.push('Recovered via a read-only lookup. Keep the original response ID; the receipt stores only an opaque digest.');
   }
-  if(action==='result')await result(op,record,id,job.response,file,startedAt,ready);
+  if(action==='result' && saved?.saved.status===record.status)await result(op,record,id,job.response,file,startedAt,ready);
   else{
-    if(op.resultCard){
+    if(op.resultCard && action!=='cancel' && saved?.saved.status===record.status){
       const card=jobCard(record,id);
       if(card){
         await op.resultCard(card,[id]);
         if(ready?.()===false)return;
       }
     }
-    await reportJobs(op,[record],notes);
+    if(saved)await reportJobs(op,[saved.saved],notes);
+    else if(known)op.notify('The local receipt changed or could not be updated. Check its status with the original response ID.','warning');
   }
 }
 
