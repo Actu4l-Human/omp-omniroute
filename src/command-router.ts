@@ -92,6 +92,7 @@ export function createCommandRouter(pi:ExtensionAPI){
   function enabled(path:string,value:string){
     if(!features)return true;
     if(path==='jobs' && (value==='agent' || value==='reattach'))return features.remoteAgents;
+    if(path==='jobs' && value==='recovery watch')return features.backgroundJobs;
     if((path==='jobs' || path==='jobs batches' || path==='media video') && value==='watch')return features.backgroundJobs;
     if((path==='media video' || path==='media edit') && value==='--background')return features.backgroundJobs;
     if(path==='context count' && value==='messages')return features.onlineTools;

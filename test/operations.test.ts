@@ -9,6 +9,7 @@ import {readConfig,mapCatalog} from '../src/catalog.ts';
 import {requestOperation,GatewayError,type OperationOptions} from '../src/gateway.ts';
 import {RequestHistory} from '../src/history.ts';
 import {Activity} from '../src/activity.ts';
+import {UsageInsights} from '../src/usage-insights.ts';
 import {createReceipts} from '../src/receipts.ts';
 import {documentActions,documentCommands} from '../src/documents.ts';
 import {searchCommands,SearchMetrics} from '../src/web-search.ts';
@@ -36,6 +37,116 @@ function fixture(response?:(path:string)=>Response){
   return {ctx,provider,credentials,notices,calls,run,retire:()=>{active=false;},rotate:()=>{credential='different-key';},branch:()=>{session='other-session';},decline:()=>{answer=false;}};
 }
 
+const ticketId='396c2880-50d9-4a25-a386-c24f04632b63';
+const ticketPath=`quota-recoveries/${ticketId}`;
+const recovery={session:`omp-${'a'.repeat(32)}`,turn:ticketId};
+const messages=[{role:'user',content:'fixture prompt'}];
+const recoverable={model:'vendor/chat',messages,stream:false};
+
+test('recovery uses only the pinned API root, opaque opt-in headers and a single standalone turn',async()=>{
+  const sent:{url:string;headers:Headers;body:unknown;method:string}[]=[];
+  const statuses:[number,boolean][]=[];
+  const onRecoveryResponse=(status:number,done:boolean)=>statuses.push([status,done]);
+  const request=async(path:string,options:OperationOptions)=>requestOperation(config,key,async(url,init)=>{
+    assert.equal(init?.redirect,'error');
+    sent.push({url:String(url),method:init!.method!,body:init?.body?JSON.parse(String(init.body)):undefined,headers:new Headers(init?.headers)});
+    return init?.method==='POST'?Response.json({recovery:{id:ticketId,state:'pending',poll:'https://untrusted.invalid'}},{status:202}):
+      Response.json({choices:[]},{headers:{'X-OmniRoute-Recovery-State':'completed'}});
+  },path,options);
+  for(const [path,body] of [['chat/completions',recoverable],['responses',{model:'vendor/chat',stream:false,input:messages}]] as const){
+    await request(path,{method:'POST',body,recovery,onRecoveryResponse});
+    const call=sent.at(-1)!;
+    assert.equal(call.url,`${config.baseUrl}/${path}`);assert.deepEqual(call.body,body);
+    assert.equal(call.headers.get('x-omniroute-quota-recovery'),'auto');
+    assert.equal(call.headers.get('x-omniroute-session'),recovery.session);
+    assert.equal(call.headers.get('x-omniroute-recovery-turn'),recovery.turn);
+    assert.equal(call.headers.get('authorization'),`Bearer ${key}`);
+    assert.equal(call.headers.has('x-omniroute-no-log'),false);
+  }
+  await request(ticketPath,{onRecoveryResponse});
+  assert.deepEqual(statuses,[[202,false],[202,false],[200,true]]);
+  assert.equal(sent[2].headers.has('x-omniroute-quota-recovery'),false);
+  for(const body of [{...recoverable,stream:true},{...recoverable,tools:[]},{...recoverable,messages:[...messages,...messages]},
+    {...recoverable,previous_response_id:'other'},{...recoverable,messages:[{role:'tool',content:'private'}]},
+    {...recoverable,messages:[{...messages[0],tool_calls:[]}]}, {...recoverable,model:'../invalid'}]){
+    await assert.rejects(request('chat/completions',{method:'POST',body,recovery}),GatewayError);
+  }
+  const submit={method:'POST',recovery,body:recoverable} as const;
+  for(const [path,options] of [ ['responses',submit],['embeddings',submit],['chat/completions',{...submit,query:{}}],
+    ['chat/completions',{...submit,recovery:{...recovery,turn:'\ninvalid'}}],['chat/completions',{...submit,recovery:{...recovery,session:'raw-id'}}],
+    ['quota-recoveries',{method:'DELETE'}],[ticketPath,{method:'POST'}],[ticketPath,{query:{result:'true'}}],
+    [ticketPath+'/result',{}],[ticketPath,{recovery}],['quota-recoveries/not-a-uuid',{method:'DELETE'}],
+    ['models/query',{method:'POST',body:{limit:0}}],['models/query',{method:'POST',body:{prompt:'private'}}],
+    ['models/query',{method:'POST',body:{limit:2},query:{q:'private'}}]] as const){
+    await assert.rejects(request(path,options),GatewayError);
+  }
+  assert.equal(sent.length,3);
+});
+
+test('recovery needs fresh one-use approval, jobs and a live non-planning terminal; a private report never falls back to notify',async()=>{
+  for(const mode of ['ok','disabled','no-log','plan','lost-catalog','no-consent']){
+    const h=fixture();let plan=false;
+    Object.assign(h.ctx,{sessionModes:{getState:()=>({plan:{status:plan?'active':'inactive'}})}});
+    h.provider.state.config={...config,jobs:mode!=='disabled',noLog:mode==='no-log'};
+    h.provider.state.lastSuccess=1;
+    await h.run(async op=>{
+      await op.report({title:'Private result',headers:[],rows:[],notes:['never deliver this output']},{private:true});
+      const submit=()=>op.request('chat/completions',{method:'POST',body:recoverable,recovery});
+      if(mode!=='no-consent')assert.ok(await op.confirm('Submit?','One standalone call'));
+      plan=mode==='plan';
+      if(mode==='lost-catalog')h.provider.state.lastGood=true;
+      if(mode==='ok'){
+        await submit();await assert.rejects(submit());
+        assert.ok(await op.confirm('Cancel?','One pending ticket'));
+        await op.request(ticketPath,{method:'DELETE'});
+        await assert.rejects(op.request(ticketPath,{method:'DELETE'}));
+      }else await assert.rejects(submit(),{code:'config'});
+    });
+    assert.doesNotMatch(h.notices.join(' '),/never deliver/);
+    assert.match(h.notices.join(' '),/Private viewer unavailable/);
+    assert.equal(h.calls.length,mode==='ok'?2:0,mode);
+  }
+});
+
+test('a quota ticket acknowledgement is not a bill, but a direct result counts once for both APIs',async()=>{
+  for(const path of ['chat/completions','responses']){
+    const h=fixture();
+    const settings={...config,jobs:true};
+    Object.assign(h.provider.state,{config:settings,lastSuccess:1});
+    const activity=new Activity(h.provider,new UsageInsights(settings));
+    const statuses:number[]=[];
+    const host={ctx:h.ctx,provider:h.provider,activity,fetchImpl:async()=>statuses.length===0?
+      Response.json({recovery:{id:ticketId,state:'pending'},usage:{cost:5}},{status:202}):
+      Response.json({model:recoverable.model,usage:{cost:0.01}})};
+    for(const expected of [undefined,0.01]){
+      await runOperation(host,async op=>{
+        await op.confirm('Approve?','One isolated turn');
+        const body=path==='responses'?{model:recoverable.model,input:messages,stream:false}:recoverable;
+        await op.request(path,{method:'POST',body,recovery,onRecoveryResponse:status=>statuses.push(status)});
+      });
+      assert.equal(activity.totals(activity.scope(key))?.reportedUsd,expected);
+    }
+    assert.deepEqual(statuses,[202,200]);
+  }
+});
+
+test('model shortlists need no paid grant, and cannot trigger a charge or authorize a paid request',async()=>{
+  const h=fixture();
+  h.provider.state.lastSuccess=1;
+  const activity=new Activity(h.provider,new UsageInsights(config));
+  const requests:string[]=[];
+  await runOperation({provider:h.provider,ctx:h.ctx,activity,fetchImpl:async(url,init)=>{
+    requests.push(String(url));assert.equal(init?.method,'POST');
+    assert.deepEqual(JSON.parse(String(init.body)),{limit:3});
+    return Response.json({object:'list',data:[],usage:{cost:100}});
+  }},async op=>{
+    await op.request('models/query',{method:'POST',body:{limit:3}});
+    await assert.rejects(op.request('responses',{method:'POST',body:{}}));
+    assert.equal(activity.totals(op.activityScope)?.reportedUsd,undefined);
+  });
+  assert.deepEqual(requests,[`${config.baseUrl}/models/query`]);
+  assert.deepEqual(h.notices,[]);
+});
 const ocrCommand=documentCommands.find(({name})=>name==='media ocr')!.run;
 const ocrTool=documentActions.find(({name})=>name==='omniroute_ocr')!.run;
 const ocrModel='mistral/mistral-ocr-2512';

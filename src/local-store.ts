@@ -7,7 +7,7 @@ import {sharedOwners} from './registration-owners.ts';
 
 const limit=512*1024;
 const pending=sharedOwners('preferences',()=>new Map<string,Promise<void>>());
-type Preference='favourites'|'aliases'|'history'|'jobs'|'batches'|'model-policy'|'voices';
+type Preference='favourites'|'aliases'|'history'|'jobs'|'recoveries'|'batches'|'model-policy'|'voices';
 export interface LocalStore {
   read(name:Preference):Promise<unknown>;
   write(name:Preference,value:unknown):Promise<void>;

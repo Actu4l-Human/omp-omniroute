@@ -7,7 +7,17 @@ import {sharedOwners} from './registration-owners.ts';
 import {DECISIONS,decisionsSurvive,rememberJudgment} from './registry-guard.ts';
 
 export const judgmentProviders=[`${PROVIDER}-systemone`,DECISIONS] as const;
-const decisionRules={'judgment-questions-max':400};
+const decisionRules={
+  'judgment-questions-max':400,
+  'judgment-image-input':{
+    'mime-types':'image/png,image/jpeg,image/webp',
+    'max-count':8,
+    'max-bytes':1536*1024,
+    // 2 MiB decoded is under 2.67 MiB in base64 plus per-image padding and
+    // framing. OmniRoute enforces 4 MiB on the full JSON, including text/questions.
+    'max-total-bytes':2*1024*1024,
+  },
+};
 const watched=sharedOwners('decisionRules',()=>new WeakMap<object,()=>void>());
 
 // Runtime rules are shared across registries. A new judge snapshots the cap
@@ -116,8 +126,12 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
           const context=positiveInt(row.context_length),input=positiveInt(row.max_input_tokens);
           const contextWindow=context && input?Math.min(context,input):context??input??8192;
           const drex=format==='systemone' && (id==='nace/drex-max-v1.2' || id==='nace/drex-max-finance');
+          const images=format==='decisions' && (id==='openai/gpt-6-luna' || id==='gpt-6-luna') &&
+            (row.owned_by===undefined || row.owned_by==='openai') && row.custom!==true &&
+            asRecord(row.capabilities)?.vision!==false && (row.input_modalities===undefined ||
+              Array.isArray(row.input_modalities) && row.input_modalities.includes('image'));
           // Neither credits nor a same-ID chat rate is a judgment tariff. OMP requires numeric placeholders.
-          models.push({id,name:`${safeLabel(row.name,id)}${stateHint} [price unknown]`,api:drex?'nace-systemone':api,kind:'judge',input:['text'],
+          models.push({id,name:`${safeLabel(row.name,id)}${stateHint} [price unknown]`,api:drex?'nace-systemone':api,kind:'judge',input:images?['text','image']:['text'],
             reasoning:false,supportsTools:false,contextWindow,maxTokens:Math.min(positiveInt(row.max_output_tokens)??2048,contextWindow),
             cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
         }

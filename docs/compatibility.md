@@ -2,7 +2,22 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1982) are **19.8.2**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
+The [minimum host](#omp-1951-development-baseline) is **19.5.1**; the [development SDKs](#omp-1983) are **19.8.3**. The installed-host checks on **19.4.4** included live chat and a `read` tool round trip. They are not evidence of live operation on newer versions.
+
+## OMP 19.8.3
+
+The [release](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.3) and the published [pi-ai](https://registry.npmjs.org/@oh-my-pi/pi-ai/19.8.3) and [pi-coding-agent](https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/19.8.3) packages agree on catalog 19.8.3. Both SDKs still support Bun 1.4.4.
+
+- The [Messages header builder](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/ai/src/providers/anthropic-headers.ts#L156-L162) also applies shared application headers to non-official URLs. The 19.8.3 standalone CLI sent `x-app: cli` and `anthropic-dangerous-direct-browser-access: true` to a loopback relay despite `isOAuth: false`. The final Messages fetch sees both headers before transmission. Bearer authentication and the API version are independent of those headers.
+- The host's [extension discovery callback](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/coding-agent/src/config/model-registry.ts#L6153-L6168) receives a key, not the proxy-aware fetch supplied to built-in discovery. Extension-owned calls use OMP's [provider proxy helper](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/ai/src/utils/proxy.ts#L208-L228). The [Pi-native tunnel](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/ai/src/utils/transport-fetch.ts#L39-L44) is not an OmniRoute transport.
+- OMP now [parks provider sessions during model changes](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/coding-agent/src/session/agent-session.ts#L16559-L16580), [uses the Responses replay minimum](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/ai/src/stream.ts#L1571-L1575) and reports [Fast capability separately from activity](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/coding-agent/src/modes/rpc/wire/state.ts#L147-L165). A warm host session is not a confirmed gateway cache hit. The extension still uses stateless HTTP/SSE for Responses.
+
+## OmniRoute 3.8.56 development review (41ed20f)
+
+The [two commits after `f7d8dd1`](https://github.com/cheaper-inference/OmniRoute/compare/f7d8dd159a39a271c39e3160f8d46ec65c9a75e7...41ed20f229a7149e5456c67f0c8296ce6bc4acbb) changed documentation and translations. The `open-sse`, `src/app/api/v1` and `src/app/api/usage` trees did not change. The following are existing contracts, not a claim about a particular deployment:
+
+- The [OpenAI Decisions route](https://github.com/cheaper-inference/OmniRoute/blob/41ed20f229a7149e5456c67f0c8296ce6bc4acbb/open-sse/services/decision/native/openaiDecisions.ts) accepts Luna's structured input. [OMP's image encoder](https://github.com/can1357/oh-my-pi/blob/15fa4caa8e0e0d6ac55de904a615846b316f1ab0/packages/ai/src/judgment/openai-decisions.ts#L106-L131) preserves image parts. [System One](https://github.com/cheaper-inference/OmniRoute/blob/41ed20f229a7149e5456c67f0c8296ce6bc4acbb/open-sse/handlers/systemOne.ts#L249-L257) forwards only model, state and questions, not SubQ images or TypeSafe assets.
+- [Model queries](https://github.com/cheaper-inference/OmniRoute/blob/41ed20f229a7149e5456c67f0c8296ce6bc4acbb/src/app/api/v1/models/query/route.ts#L39-L64) filter the caller's visible catalog. They cannot establish roster completeness. [Quota recovery](https://github.com/cheaper-inference/OmniRoute/blob/41ed20f229a7149e5456c67f0c8296ce6bc4acbb/src/lib/quota/quotaSessionRecovery.ts#L98-L183) requires explicit opt-in, a standalone non-streaming request, an eligible key and gateway encryption. A completed [ticket lookup](https://github.com/cheaper-inference/OmniRoute/blob/41ed20f229a7149e5456c67f0c8296ce6bc4acbb/src/app/api/v1/quota-recoveries/%5Bid%5D/route.ts#L32-L65) returns the full result, not a status envelope.
 
 ## OMP 19.8.2
 

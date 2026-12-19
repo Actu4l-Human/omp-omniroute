@@ -163,6 +163,18 @@ test('only tracked IDs are polled and completed output is disclosed only after e
   assert.doesNotMatch(JSON.stringify(f.reports.at(-1)?.data),/Hidden reasoning|\\u001b/);
 });
 
+test('operators can enter the ticket in a private dialog instead of command history',async()=>{
+  const f=fixture();await f.run(`recovery start ${model}`);f.complete();f.reports.length=0;
+  f.input(()=>id);
+  await f.run('recovery result');
+  assert.equal(f.requests.at(-1)?.path,`quota-recoveries/${id}`);
+  assert.equal(f.reports[0]?.options?.private,true);
+  assert.doesNotMatch(JSON.stringify([f.notices,f.approvals,f.receipts]),new RegExp(id));
+  f.input(()=>{f.setPlan();return id;});
+  await f.run('recovery cancel');
+  assert.equal(f.requests.length,2);
+});
+
 test('unproven completion cannot be billed, and existing direct results have no recovery receipt',async()=>{
   const planned=fixture();await planned.run(`recovery start ${model}`);planned.reports.length=0;
   planned.response((_path,options)=>{options.onRecoveryResponse?.(200,false);return completion;});
@@ -193,6 +205,30 @@ test('Responses recovery renders bounded assistant text without reasoning or cre
   await f.run(`recovery result ${id}`);
   assert.equal(f.reports.length,count);
   assert.doesNotMatch(JSON.stringify([f.notices,f.receipts]),new RegExp(secret));
+});
+
+test('an immediate answer withheld after plan mode starts warns about the possible charge without disclosing text',async()=>{
+  const f=fixture();
+  f.response((_path,options)=>{options.onRecoveryResponse?.(200,false);f.setPlan();return completion;});
+  await f.run(`recovery start ${model}`);
+  assert.equal(f.requests.length,1);
+  assert.deepEqual(f.reports,[]);
+  assert.match(f.notices.join(' '),/do not resubmit/i);
+  assert.doesNotMatch(f.notices.join(' '),/answer.*Second line|Hidden reasoning/);
+});
+
+test('a surrogate pair at the private preview limit is clipped without stalling or splitting a character',async()=>{
+  const f=fixture();
+  const prefix='a'.repeat(4095)+'𐐀'+'b'.repeat(16383-4097);
+  f.response((_path,options)=>{
+    options.onRecoveryResponse?.(200,false);
+    return {object:'chat.completion',choices:[{message:{role:'assistant',content:prefix+'𐐀end'}}]};
+  });
+  await f.run(`recovery start ${model}`);
+  const result=f.reports[0].data.rows[0].details!;
+  assert.equal(result.join(''),prefix);
+  assert.ok(result.every(part=>part.isWellFormed() && part.length<=4096));
+  assert.match(f.reports[0].data.notes![0],/clipped/);
 });
 
 test('malformed acceptance cannot establish a recovery receipt',async()=>{

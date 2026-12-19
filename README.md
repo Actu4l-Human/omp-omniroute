@@ -2,7 +2,7 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.8.2**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
+**OMP 19.5.1 is the minimum supported host.** Both development SDKs are pinned to **19.8.3**. The development and minimum-host checks use isolated fixtures. Earlier checks do not establish project dotenv verification or sessionless CLI access from a warm model cache on older hosts. If the extension cannot verify the settings source, it disables registration.
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
@@ -70,6 +70,8 @@ Alternatively, **set `OMNIROUTE_BASE_URL` and `OMNIROUTE_API_KEY` together in a 
 
 OMP and Bun load dotenv values **per variable**. A project's `.env` can pair its URL with your profile key, even over HTTPS, or hide profile privacy settings. The extension refuses registration if project filtering changes [protected launch settings](docs/configuration.md#environment), including credentials, privacy, compression and paid-feature switches. A launcher that exports project values can make them look trusted. Do not start OMP in an untrusted project with secrets available.
 
+**Upgrading from 4.4.1 or earlier?** `PI_PROXY` and `PI_PROXY_OMNIROUTE` are now [protected launch settings](docs/configuration.md#environment). If a project dotenv file supplies or shadows either proxy, the extension refuses registration. Move required proxies to your trusted shell or active profile’s `agent/.env`.
+
 **After a project conflict, remove project overrides, quit OMP and relaunch from a clean trusted shell. Do not use `/restart`.** It inherits the merged environment and the refusal, even after the project file disappears. Reloading the extension or switching branches does not reset the decision.
 
 ### Bash
@@ -132,7 +134,7 @@ Use OMP’s **`/login`**, **`/model`**, **`/usage`** and **`/jobs`** as usual. O
 
 Use `/omniroute requests receipts` to review recent operations and preview verified output files. For status updates **without waking the model**, use `OMNIROUTE_MONITOR_MODE=silent` with `OMNIROUTE_BACKGROUND_JOBS=true` and the relevant job service. This changes `watch`, not the delivery of `--background` jobs or Agent Hub results.
 
-For [native agent tools and job tracking](docs/configuration.md#native-omp-integrations), start with `OMNIROUTE_AGENT_TOOLS=read`. It exposes cached model discovery, local context preflight and route inspection (which can read gateway metadata), not paid inference. `approved` adds tools for the features you enable individually. With `OMNIROUTE_RETRIEVAL=true`, that includes `omniroute_health`, an authenticated, metadata-only read for an exact model; it neither runs inference nor needs paid-action approval. Paid tools still require one-time operator confirmation in the main TUI. Set `OMNIROUTE_BACKGROUND_JOBS=true` for `/jobs` tracking, or `OMNIROUTE_REMOTE_AGENTS=true` with `OMNIROUTE_JOBS=true` to start a confirmed remote assignment in Agent Hub.
+For [native agent tools and job tracking](docs/configuration.md#native-omp-integrations), start with `OMNIROUTE_AGENT_TOOLS=read`. It exposes cached model discovery, explicit [gateway shortlists](docs/configuration.md#gateway-model-queries), local context preflight and route inspection, not paid inference. `approved` adds tools for the features you enable individually. With `OMNIROUTE_RETRIEVAL=true`, that includes `omniroute_health`, an authenticated, metadata-only read for an exact model; it neither runs inference nor needs paid-action approval. Paid tools still require one-time operator confirmation in the main TUI. Set `OMNIROUTE_BACKGROUND_JOBS=true` for `/jobs` tracking, or `OMNIROUTE_REMOTE_AGENTS=true` with `OMNIROUTE_JOBS=true` to start a confirmed remote assignment in Agent Hub.
 
 **A public catalog can list models without verifying your key.** `/omniroute doctor` checks credentials, models, health, overrides and usage permissions. The [diagnostics panel](docs/configuration.md#doctor-and-health) puts issues first; press **J** to print the same report as JSON without repeating the checks. An unavailable range-spend endpoint does not rule out session or project reports. These checks do not establish that your selected model works.
 
@@ -152,13 +154,13 @@ These features are **off by default**. Set only the environment variables you ne
 
 | Enable | Use |
 | --- | --- |
-| `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays; OMP splits batches above 400 questions). Review fallback judges before sharing inputs. |
+| `OMNIROUTE_JUDGMENTS=true` | Assign **judge** to `omniroute-systemone` (nonempty string or object state; wrap arrays as `{"items":[...]}`) or `omniroute-decisions` (accepts arrays; OMP splits batches above 400 questions). Review [image judgment limits](docs/configuration.md#judgments) before sending images to a Luna judge. Review fallback judges before sharing inputs. |
 | `OMNIROUTE_WEB_SEARCH=true` | Assign **web** to an eligible `omniroute` chat model for `POST /v1/search`. OmniRoute chooses the backend for native search. For [one search](docs/configuration.md#web-search), use `/omniroute online search query --provider deepseek-search -- search text`. After a 429 or recognized budget denial, session-bound searches skip that model and credential for five minutes. |
 | `OMNIROUTE_VIDEO=true` | Run `/omniroute media video models` to browse models. [Generation and structured Fal submissions](docs/configuration.md#video) require TUI confirmation. [Queue receipt recovery](docs/configuration.md#queue-receipt-recovery) can submit a new paid job. Keep any receipt. |
 | `OMNIROUTE_IMAGE_EDIT=true` | Run [`/omniroute media edit`](docs/configuration.md#advanced-image-editing) for multiple local references, optional PNG masks and output options. Review the upload and cost warning before confirming. Native image generation does not require this switch. |
 | `OMNIROUTE_MEDIA=true` | OCR, image upscaling, audio translation, voice selection, music and sound effects |
 | `OMNIROUTE_ONLINE_TOOLS=true` | Gateway web fetch and mapping, moderation, classification, upstream token counting and [Jina segmentation](docs/configuration.md#text-preflight-web-and-classification) |
-| `OMNIROUTE_JOBS=true` | Submit and manage background Responses jobs. This is not OMP's built-in Persistent mode. |
+| `OMNIROUTE_JOBS=true` | Manage background Responses jobs or separately approve [quota recovery](docs/configuration.md#quota-recovery) for one text request. The gateway can store and execute it later. Neither feature enables OMP's Persistent mode. |
 | `OMNIROUTE_BATCHES=true` | Submit a reviewed JSONL file, monitor a batch and retrieve results |
 | `OMNIROUTE_LEASES=true` | Reserve an upstream connection for the active session using a key with `lease:exclusive` |
 | `OMNIROUTE_COMPOSER=true` | Add an optional editor shape and contextual command suggestions |

@@ -14,6 +14,7 @@ import {quotaCommands} from './usage-pools.ts';
 import {onlineActions,onlineCommands} from './online-tools.ts';
 import {leaseCommand} from './leases.ts';
 import {SearchMetrics,searchCommands} from './web-search.ts';
+import {runModelQuery} from './model-query.ts';
 
 export interface CommandFeatures {
   commands:OperationCommand[];
@@ -28,6 +29,7 @@ export async function commandFeatures(pi:ExtensionAPI,flags:FeatureOptions):Prom
   const actions=flags.onlineTools?[...onlineActions]:[];
   const commands=[...roleCommands,...explorerCommands,...quotaCommands,...activityCommands,...routingCommands,
     ...onlineCommands.filter(command=>flags.onlineTools || command.name.startsWith('context '))];
+  commands.push({name:'model query',description:'Request a filtered gateway shortlist without replacing the local catalog',run:runModelQuery});
   const search=flags.webSearch?new SearchMetrics():undefined;
   if(search)commands.push(...searchCommands(search));
   if(flags.leases)commands.push(leaseCommand);

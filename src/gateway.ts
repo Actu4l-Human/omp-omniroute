@@ -2,6 +2,7 @@ import type { Config } from './catalog.ts';
 import {stripDisplayControls,validCredential} from './redaction.ts';
 import {operationHints,type GatewayHints} from './telemetry.ts';
 import {mediaBill} from './media-billing.ts';
+import {isQueryModelId,validModelQuery} from './model-query-input.ts';
 export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
 type RequestEndpoint = 'search' | 'video' | 'imageEdit' | 'falSubmit' | 'falStatus';
 export type GatewayErrorCode = 'config' | 'cancelled' | 'timeout' | 'network' | 'http' | 'too-large' | 'too-deep' | 'invalid-json' | 'invalid-shape';
@@ -33,9 +34,10 @@ export class GatewayError extends Error {
       serviceCode==='model_not_supported' && code==='http' && status===400))this.serviceCode=serviceCode;
   }
 }
+const uuidV4=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /** Fal job receipts and gateway request references use local randomUUIDs, not upstream IDs. */
 export function isFalJobId(value:unknown):value is string{
-  return typeof value==='string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+  return typeof value==='string' && uuidV4.test(value);
 }
 export function localFalId(value:unknown,key:string,input:string):string|undefined {
   if(isFalJobId(value) &&
@@ -135,6 +137,8 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
 }
 
 export interface OperationOptions {
+  recovery?:{session:string;turn:string};
+  onRecoveryResponse?:(status:number,completed:boolean)=>void;
   onServedModel?:(served:string)=>void;
   onHints?:(hints:GatewayHints)=>void;
   /** Music generation only: null means explicitly unknown; no callback leaves legacy accounting intact. */
@@ -153,6 +157,25 @@ const getPath=/^(?:combos|search|fal\/models|models\/(?!health$)[A-Za-z0-9][A-Za
 const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|segment|ocr|images\/upscale|audio\/translations|music(?:\/generations)?|sound-generation)$/;
 const deletePath=/^(?:batches\/batch_[a-f0-9]{24}|files\/file-[a-f0-9]{24}|fal\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/;
 const patchPath=/^me\/quota\/[a-z0-9][a-z0-9._-]{0,63}$/;
+export function isRecoveryTicket(path:string):boolean{
+  const prefix='quota-recoveries/';
+  return path.startsWith(prefix) && uuidV4.test(path.slice(prefix.length));
+}
+
+// Only one standalone user turn can opt in to durable server-side replay. Never
+// send tools, an existing conversation, continuation IDs or caller headers.
+function recoverySubmission(path:string,options:OperationOptions):boolean{
+  const {recovery,method,query}=options,body=asRecord(options.body);
+  if(!recovery || method!=='POST' || query!==undefined || path!=='chat/completions' && path!=='responses' ||
+    typeof recovery.session!=='string' || !/^omp-[0-9a-f]{32}$/.test(recovery.session) ||
+    typeof recovery.turn!=='string' || !uuidV4.test(recovery.turn) || !body || Object.keys(body).length!==3 ||
+    body.stream!==false || !isQueryModelId(body.model))return false;
+  const history=body[path==='responses'?'input':'messages'];
+  const turn=Array.isArray(history) && history.length===1?asRecord(history[0]):undefined;
+  return !!turn && Object.keys(turn).length===2 && turn.role==='user' && typeof turn.content==='string' &&
+    turn.content.length<=16384 && !!turn.content.trim();
+}
+
 function lendingBody(value:unknown):boolean{
   const body=asRecord(value);
   if(!body || !Object.keys(body).every(k=>k==='pool'||k==='lendingPercent'||k==='lendingUntil'))return false;
@@ -180,10 +203,17 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   const routes=method==='GET'?getPath:method==='POST'?postPath:method==='DELETE'?deletePath:method==='PATCH'?patchPath:undefined;
   const falStatus=method==='GET' && /^fal\/jobs\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(path) &&
     query?.result==='false' && Object.keys(query).length===1;
-  const retrieval=method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !query;
+  const recover=options.recovery!==undefined;
+  const ticket=isRecoveryTicket(path) && (method==='GET' || method==='DELETE') && query===undefined;
+  const shortlist=method==='POST' && path==='models/query' && query===undefined && validModelQuery(body);
+  if(recover && (config.noLog || !recoverySubmission(path,options)) ||
+    (recover || ticket || shortlist) && (response!=='json' || maxBytes>MAX_JSON_BYTES)){
+    throw new GatewayError('Invalid omniroute operation or limit','config');
+  }
+  const retrieval=!recover && method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !query;
   const health=method==='GET' && path==='models/health' && !!query?.ids && Object.keys(query).length===1;
   const search=method==='POST' && path==='search' && typeof asRecord(body)?.query==='string';
-  if(!falStatus && !retrieval && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
+  if(!falStatus && !retrieval && !recover && !ticket && !shortlist && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
     method!=='POST' && method!=='PATCH' && body!==undefined || method==='PATCH' && !lendingBody(body) || path==='session-leases' && !leaseOwner ||
     leaseOwner!==undefined && (path!=='session-leases' || !/^vlo_[\w-]{43}$/.test(leaseOwner)) ||
     !Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>MAX_MEDIA_BYTES || timeoutMs>600_000){
@@ -194,7 +224,8 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   if(query)base.search=new URLSearchParams(query).toString();
   if(base.pathname!==`${root}/${path}` || base.search.length>4096)throw new GatewayError('Invalid omniroute operation path','config');
   const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
-    chatCompletions:retrieval && path==='chat/completions'});
+    recovery:options.recovery,chatCompletions:path==='chat/completions'});
+  if(recover || ticket)options.onRecoveryResponse?.(result.status,result.headers.get('x-omniroute-recovery-state')==='completed');
   if(retrieval && options.onServedModel){
     const served=result.headers.get('x-omniroute-model');
     if(served!==null)options.onServedModel(/^[a-z0-9][\w.:/+()-]{0,299}$/i.test(served) && !served.includes(key)?served:'');
@@ -326,7 +357,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean}){
+  options:{method:'GET'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean;recovery?:OperationOptions['recovery']}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   const credential=validCredential(key);
   if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
@@ -337,6 +368,11 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   const headers:Record<string,string>={Authorization:`Bearer ${credential}`,Accept:'application/json'};
   if(options.idempotencyKey)headers['Idempotency-Key']=options.idempotencyKey;
   if(options.leaseOwner)headers['X-OmniRoute-Lease-Owner']=options.leaseOwner;
+  if(options.recovery){
+    headers['X-OmniRoute-Quota-Recovery']='auto';
+    headers['X-OmniRoute-Session']=options.recovery.session;
+    headers['X-OmniRoute-Recovery-Turn']=options.recovery.turn;
+  }
   if(options.retrieval){
     headers['X-OmniRoute-No-Cache']='true';
     headers['X-OmniRoute-No-Memory']='true';
@@ -384,7 +420,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined,options.chatCompletions===true);
     const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output);
     if(budget)budget.remainingBytes-=bytes;
-    return {payload,headers:response.headers,...(falRequestId?{falRequestId}:{})};
+    return {payload,status:response.status,headers:response.headers,...(falRequestId?{falRequestId}:{})};
   };
   try{return await Promise.race([work(),interrupted]);}
   catch(error){

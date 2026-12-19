@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import {AuthStorage,createNativeJudge,type FetchImpl,type Model} from '@oh-my-pi/pi-ai';
+import {resolveJudgmentImageInput} from '@oh-my-pi/pi-catalog/compat/judgment-images';
 import {resolveJudgmentQuestionsMax} from '@oh-my-pi/pi-catalog/compat/judgment-questions';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
@@ -19,6 +20,9 @@ import {installOmniRoute} from '../src/extension.ts';
 const prefix='/proxy/v1/tenant/v1';
 const systemone='omniroute-systemone',decisions='omniroute-decisions';
 const jev='typesafe/jev-latest',luna='openai/gpt-6-luna',staleDecision='openai/gpt-6-luna-preview';
+const png={type:'image' as const,mimeType:'image/png',
+  data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGM4EZDHAAAE8QGHteX2zwAAAABJRU5ErkJggg=='};
+const ready={ready:{type:'noul' as const,instructions:'Ready?'}};
 const first={id:jev,object:'model',type:'decisions',api_format:'systemone',owned_by:'typesafe',
   capabilities:{tool_calling:false},context_length:16000,max_input_tokens:12000,max_output_tokens:512,
   pricing:{credits:7},headers:{Authorization:'untrusted'},baseUrl:'https://not-the-gateway.invalid'};
@@ -114,7 +118,11 @@ beforeAll(()=>{
       return Response.json({model:body.model,answers,usage:{input_tokens:15,output_tokens:names.length,cost:0.003}});
     }
     if(request.method==='POST' && path===`${prefix}/decisions` && key==='Bearer fixture-decisions'){
-      const body:unknown=await request.json();
+      const json=await request.text();
+      // Model the pinned gateway's full serialized-byte limit before it parses or proxies.
+      if(Buffer.byteLength(json)>4*1024*1024)return Response.json({error:{message:'Decisions request body exceeds 4194304 bytes',
+        code:'payload_too_large'}},{status:413});
+      const body:unknown=JSON.parse(json);
       posts.push({path,body});
       if(!isPredicateBatch(body)||!body.questions.length||body.questions.length>400){
         return Response.json({error:{message:'Expected 1 to 400 questions',code:'bad_request'}},{status:400});
@@ -215,7 +223,7 @@ test('the authorized decision catalog isolates wire formats, filters IDs and doe
     expect(rows.map(row=>row.id)).toEqual([id]);
     expect(rows[0].headers).toBeUndefined();
     expect(registry.getProviderModels(provider).map(row=>row.id)).toEqual([id]);
-    expect(registry.find(provider,id)).toMatchObject({kind:'judge',input:['text'],supportsTools:false,
+    expect(registry.find(provider,id)).toMatchObject({kind:'judge',input:provider===decisions?['text','image']:['text'],supportsTools:false,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
   }
 });
@@ -300,6 +308,61 @@ test('native Decisions encodes raw array state as JSON input',async()=>{
   }}]);
 });
 
+test('the OMP judge role sends native Decisions images after text without changing questions',async()=>{
+  const settings=Settings.isolated({modelRoles:{judge:`${decisions}/${luna}`}});
+  const judge=resolveJudge({settings,registry,purpose:'fixture-native-decision-images'});
+  const result=await judge.judge({state:{scene:'square'},
+    images:[png,{...png,mimeType:'IMAGE/PNG',detail:'high'}],questions:ready},{signal:AbortSignal.timeout(3000)});
+  expect(result.answers.ready).toEqual({type:'noul',noul:0.625});
+  expect(posts).toEqual([{path:`${prefix}/decisions`,body:{model:luna,input:[{role:'user',content:[
+    {type:'input_text',text:'{"scene":"square"}'},
+    {type:'input_image',image_url:`data:image/png;base64,${png.data}`},
+    {type:'input_image',image_url:`data:image/png;base64,${png.data}`,detail:'high'},
+  ]}],questions:[{name:'ready',type:'predicate',instructions:'Ready?'}]}}]);
+});
+
+test('native Decisions applies decoded image limits before any gateway request',async()=>{
+  const judge=nativeJudge(decisions,luna);
+  const before=httpRequests;
+  const image=(bytes:number)=>({...png,data:Buffer.alloc(bytes).toString('base64')});
+  const mib=1024*1024;
+  for(const [images,message] of [
+    [[image(1.5*mib+1)],/accepts images up to/],
+    [Array(3).fill(image(mib)),/image bytes per request/],
+    [Array(9).fill(png),/at most 8 images/],
+    [[{...png,mimeType:'image/svg+xml'}],/does not accept/],
+    [[{...png,data:'not base64!'}],/base64/],
+  ] as const){
+    await assert.rejects(judge.judge({state:'Check image',images,questions:ready},{signal:AbortSignal.timeout(3000)}),message);
+  }
+  expect(httpRequests).toBe(before);
+});
+
+test('native Decisions keeps unknown aliases and System One text-only',async()=>{
+  decisionsRejection='Unknown Decisions model';
+  await registry.refreshRuntimeProviders('online');
+  const before=httpRequests;
+  for(const [provider,id] of [[decisions,staleDecision],[systemone,jev]]){
+    await assert.rejects(nativeJudge(provider,id).judge({state:'Check image',images:[png],questions:ready},
+      {signal:AbortSignal.timeout(3000)}),/does not support image inputs/);
+  }
+  expect(httpRequests).toBe(before);
+});
+
+test('native Decisions propagates a full-body 413 without retry, including encoded images and UTF-8 questions',async()=>{
+  const judge=nativeJudge(decisions,luna);
+  const before=httpRequests;
+  // Both images fit the decoded limits. Their base64 plus UTF-8 input and instructions exceeds 4 MiB,
+  // even though counting decoded bytes or counting UTF-16 code units would miss the overflow.
+  const image={...png,data:Buffer.alloc(1024*1024).toString('base64')};
+  const evidence='界'.repeat(256*1024);
+  await assert.rejects(judge.judge({state:evidence,images:[image,image],
+    questions:{ready:{type:'noul',instructions:evidence}}},{signal:AbortSignal.timeout(3000)}),
+  {status:413,code:'payload_too_large'});
+  expect(httpRequests-before).toBe(1);
+  expect(posts).toEqual([]);
+});
+
 async function expectDecisionSplit(state:string){
   const names=Array.from({length:401},(_,i)=>`check${i}`);
   const questions=Object.fromEntries(names.map(name=>[name,{type:'noul' as const,instructions:`Did ${name} pass?`}]));
@@ -338,12 +401,14 @@ async function retireNeighbor(source:string){
 
 async function expectCapAcrossNeighborUnload(){
   await retireNeighbor(join(root,'neighbor'));
-  // createNativeJudge snapshots the cap. No refresh or pre-existing judge may rescue this call.
+  // createNativeJudge snapshots the rules. No refresh or pre-existing judge may rescue this call.
   await expectDecisionSplit('After neighbor unload');
   const retained=registry.find(decisions,luna)!;
+  expect(resolveJudgmentImageInput(retained)).toMatchObject({maxTotalBytes:2*1024*1024});
   registry.clearSourceRegistrations(root);
   expect(registry.find(decisions,luna)).toBeUndefined();
   expect(resolveJudgmentQuestionsMax(retained)).toBeUndefined();
+  expect(resolveJudgmentImageInput(retained)).toBeUndefined();
 }
 
 test('[R23] a new Decisions judge retains the 400 cap after another registry unloads, only until final clear',async()=>{

@@ -71,6 +71,12 @@ const layeredCases:Record<string,LayeredCase>={
   'layered-capability-path':{
     launcher:{OMNIROUTE_OVERRIDES_FILE:''},project:{OMNIROUTE_OVERRIDES_FILE:'/untrusted'},local:{OMNIROUTE_OVERRIDES_FILE:'/untrusted-local'},
   },
+  'layered-global-proxy':{
+    launcher:{PI_PROXY:''},project:{PI_PROXY:'http://127.0.0.1:8920'},local:{PI_PROXY:'http://127.0.0.1:8921'},
+  },
+  'layered-provider-proxy':{
+    launcher:{PI_PROXY_OMNIROUTE:''},project:{PI_PROXY_OMNIROUTE:'http://127.0.0.1:8910'},local:{PI_PROXY_OMNIROUTE:'http://127.0.0.1:8911'},
+  },
   'layered-compression':{
     launcher:{OMNIROUTE_COMPRESSION:''},project:{OMNIROUTE_COMPRESSION:'default'},local:{OMNIROUTE_COMPRESSION:'off'},
   },
@@ -121,7 +127,8 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
     assert.equal(process.env[key],value,`Merged ${key}`);
   }
   const scenario=scenarios[name];
-  const url=layered?.launcher.OMNIROUTE_BASE_URL || layered?.project.OMNIROUTE_BASE_URL ||
+  const proxyCase=phase.startsWith('proxy-');
+  const url=proxyCase?process.env.OMNIROUTE_BASE_URL!:layered?.launcher.OMNIROUTE_BASE_URL || layered?.project.OMNIROUTE_BASE_URL ||
     (scenario.launcher?launcherUrl:scenario.project?projectUrl:
       policy==='OMNIROUTE_ALLOW_INSECURE_HTTP' && phase!=='clean'?restrictedUrl:profileUrl);
   const key=scenario.launcher?'fixture-launcher-key':'fixture-profile-key';
@@ -165,6 +172,11 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
     } as unknown as ExtensionAPI,undefined,async(input,init)=>{
       const request=new Request(input,init),target=new URL(request.url);
       requests.push({url:target.origin+target.pathname,authorization:request.headers.get('authorization')});
+      if(proxyCase){
+        assert.equal(init?.proxy,phase==='proxy-provider'?'http://127.0.0.1:8910':phase==='proxy-default'?'http://127.0.0.1:8911':undefined);
+        assert.equal(init?.redirect,'error');
+        assert.ok(init?.signal);
+      }
       if(target.pathname==='/v1/systemone/models')return Response.json({data:[
         {id:'fixture-systemone',type:'decisions',api_format:'systemone'},
         {id:'fixture-decisions',type:'decisions',api_format:'decisions'},
@@ -226,6 +238,15 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
       if(projectQuota || (layered && !layered.trusted) || phase==='replacement-layered-quota'){
         const startupNotice=notice;
         await handlers.get('omniroute')!('doctor',ctx);
+        if(phase==='layered-global-proxy'||phase==='layered-provider-proxy'){
+          const proxy=phase==='layered-global-proxy'?/\bPI_PROXY\b/:/\bPI_PROXY_OMNIROUTE\b/;
+          assert.match(notice,/configuration error/i);
+          for(const message of [startupNotice,notice]){
+            assert.match(message,proxy);
+            assert.match(message,/trusted shell/i);
+            assert.doesNotMatch(message,/127\.0\.0\.1|fixture-profile-key/);
+          }
+        }
         await handlers.get('omniroute')?.('usage',ctx);
         assert.deepEqual(requests.map(request=>request.url),[],'Project settings must be refused before discovery or diagnostics');
         assert.deepEqual(registrations,[]);
@@ -274,6 +295,10 @@ async function probe(name:Scenario,projectEnv:string,phase:string,policy?:Launch
         }
         assert.deepEqual(requests,[{url:`${url}/models`,authorization:`Bearer ${key}`}]);
         assert.equal(model?.baseUrl,url);
+        if(proxyCase){
+          await handlers.get('omniroute')!('usage',ctx);
+          assert.ok(requests.some(request=>request.url.endsWith('/api/usage/om-usage')));
+        }
         if(layered?.trusted){
           await handlers.get('omniroute')!('usage',ctx);
           assert.ok(requests.some(request=>request.url===`${launcherUrl}/me/status`),'Explicit launcher quota opt-in must remain effective');
@@ -313,6 +338,12 @@ async function exercise(name:Scenario,phase='bind',policy?:LaunchPolicy){
     const agent=join(root,'.omp','profiles','fixture','agent'),project=join(root,'project');
     await mkdir(agent,{recursive:true});await mkdir(project);
     const scenario=scenarios[name],privacy=privacyCases[phase],layered=layeredCases[phase];
+    if(phase.startsWith('proxy-')){
+      env.OMNIROUTE_BASE_URL=phase==='proxy-loopback'?profileUrl:'https://relay.invalid/v1';
+      env.PI_PROXY='http://127.0.0.1:8911';
+      if(phase!=='proxy-default')env.PI_PROXY_OMNIROUTE='http://127.0.0.1:8910';
+      if(phase==='proxy-bypass')env.NO_PROXY='relay.invalid';
+    }
     const dotenv=(settings:Record<string,string>)=>Object.entries(settings).map(([k,v])=>`${k}=${v}\n`).join('');
     const profileKey='OMNIROUTE_API_KEY=fixture-profile-key\n';
     const pair=profileKey+`OMNIROUTE_BASE_URL=${policy==='OMNIROUTE_ALLOW_INSECURE_HTTP'?restrictedUrl:profileUrl}\n`;
@@ -394,6 +425,9 @@ if(process.argv[2]==='--profile-probe'){
     }
     test(`[PR19] Explicit launcher ${policy} opt-in wins over project and profile opt-outs`,
       ()=>exercise(cleanProfile,'trusted-policy',policy),20000);
+  }
+  for(const phase of ['proxy-provider','proxy-default','proxy-loopback','proxy-bypass']){
+    test(`Discovery and usage respect host proxy rules: ${phase}`,()=>exercise(cleanProfile,phase),20000);
   }
   for(const phase of Object.keys(layeredCases)){
     test(`[H2] Layered project dotenv: ${phase}`,()=>exercise(cleanProfile,phase),phase.startsWith('restart-')?55000:20000);

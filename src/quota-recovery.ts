@@ -3,13 +3,14 @@ import {statusTimeoutMs,watchRemote,type MonitorStatus} from './background.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError,isRecoveryTicket,type OperationOptions} from './gateway.ts';
 import {exactMetadataId,isFixedChatRow} from './model-metadata.ts';
+import {isQueryModelId} from './model-query-input.ts';
 import type {Operation} from './operations.ts';
 import {stripTerminalText,unsafeDisplayText} from './redaction.ts';
 import {sessionTag} from './telemetry.ts';
 import {privateVideoText} from './video-input.ts';
 
 const command='/omniroute jobs recovery';
-const usage=`Usage: /omniroute jobs recoveries or ${command} [start <model> | status <id> | watch <id> | result <id> | cancel <id>]`;
+const usage=`Usage: /omniroute jobs recoveries or ${command} start <model> or ${command} status|watch|result|cancel [ticket-id]`;
 const liveNotice='Use quota recovery from the idle main OMP terminal outside plan mode. No request sent.';
 const readNotice='The gateway can return private result text on a status read. OMP discards it unless you explicitly request the result.';
 const ambiguous='Quota recovery submission was not confirmed. It may have run or queued; check the gateway before resubmitting.';
@@ -47,7 +48,7 @@ function ready(op:Operation):boolean {
 }
 
 function endpoint(op:Operation,id:string):Endpoint|undefined {
-  if(!id.includes('/') || id.length>512 || !exactMetadataId.test(id) || op.hasSecret(id))return;
+  if(!id.includes('/') || !isQueryModelId(id) || !exactMetadataId.test(id) || op.hasSecret(id))return;
   const catalog=op.catalog, metadata=catalog.metadata.get(id),raw=metadata?.raw,pricing=asRecord(raw?.pricing);
   if(metadata?.kind!=='chat' || !raw || raw.id!==id || !isFixedChatRow(id,raw) || metadata.fixedEffort ||
     metadata.pricingStatus==='variable' || pricing?.variable===true || pricing?.type==='variable' || raw.custom!=null && raw.custom!==false ||
@@ -126,7 +127,10 @@ function completion(payload:unknown,endpoint:Endpoint) {
 }
 
 async function showResult(op:Operation,root:Record<string,unknown>,endpoint:Endpoint){
-  if(!ready(op))return;
+  if(!ready(op)){
+    if(live(op))op.notify('The gateway returned an answer but the private viewer is unavailable. Do not resubmit; the request may already have been billed.','warning');
+    return;
+  }
   let source='';
   if(endpoint==='chat/completions' && Array.isArray(root.choices)){
     const message=asRecord(asRecord(root.choices[0])?.message);
@@ -148,10 +152,11 @@ async function showResult(op:Operation,root:Record<string,unknown>,endpoint:Endp
     op.notify('No readable private recovery result is available.','warning');return;
   }
   const details:string[]=[];
-  for(let start=0;start<Math.min(text.length,maxPreview);){
-    let end=Math.min(start+4096,text.length,maxPreview);
-    if(end<text.length && /[\uD800-\uDBFF]/.test(text[end-1]))end--;
-    details.push(text.slice(start,end));start=end;
+  const preview=text.slice(0,maxPreview).replace(/[\uD800-\uDBFF]$/,'');
+  for(let start=0;start<preview.length;){
+    let end=Math.min(start+4096,preview.length);
+    if(/[\uD800-\uDBFF]/.test(preview[end-1]))end--;
+    details.push(preview.slice(start,end));start=end;
   }
   await op.report({title:'Quota recovery result · local only',headers:['Result'],rows:[{cells:['Untrusted model text'],details}],
     ...(text.length>maxPreview?{notes:['Preview clipped at the local display limit.']}:{})},{private:true});
@@ -270,12 +275,15 @@ export async function runQuotaRecovery(op:Operation,args:string){
       empty:'No active recovery receipts for this gateway and key.',notes:['This list is local and only shows the last known status. Use the original ticket ID for recovery commands.']});
     return;
   }
-  const [verb,action,id,extra]=args.split(/\s+/,4);
-  if(verb!=='recovery' || !id || extra!==undefined || unsafeDisplayText.test(args) || op.hasSecret(id)){
+  const [verb,action,argument,extra]=args.split(/\s+/,4);
+  if(verb!=='recovery' || extra!==undefined || unsafeDisplayText.test(args) ||
+    !(action==='start' && argument || lifecycle.some(value=>value===action))){
     op.notify(usage,'warning');return;
   }
-  if(action==='start'){await start(op,id);return;}
-  if(!lifecycle.some(value=>value===action) || !isRecoveryTicket(`quota-recoveries/${id}`)){
+  if(action==='start'){await start(op,argument);return;}
+  const id=argument??await op.input('Original quota recovery ticket ID');
+  if(id===undefined || !ready(op))return;
+  if(op.hasSecret(id) || !isRecoveryTicket(`quota-recoveries/${id}`)){
     op.notify(usage,'warning');return;
   }
   try{

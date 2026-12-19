@@ -352,6 +352,15 @@ export function catalogKind(row:Record<string,unknown>):ModelKind|undefined {
   const subtype=typeof row.subtype==='string'?row.subtype.toLowerCase():undefined;
   return subtype==='speech'?'tts':subtype==='transcription'?'stt':undefined;
 }
+/** Route eligibility only. Enabling media still requires trusted, fresh operator evidence. */
+export function directMediaRoute(id:string,api:string|undefined,raw:Record<string,unknown>):boolean {
+  if(api!=='openai-responses' || raw.api_format!=='responses' || !Array.isArray(raw.supported_endpoints) ||
+    !raw.supported_endpoints.includes('responses'))return false;
+  const owner=typeof raw.owned_by==='string'?raw.owned_by.trim().toLowerCase():'';
+  return !!owner && !['combo','codex','codex-app-server','cx','cxa'].includes(owner) &&
+    !/^(?:auto|combo|no-think|codex|cx|cxa|codex-app-server)(?:\/|$)/.test(id);
+}
+
 interface NativeCapabilities {multimodalHost:boolean;trustedOverrides:boolean;fresh:boolean;hostVersion?:string}
 export function supportsMultimodalHost(version:string){
   const match=/^(\d+)\.(\d+)\.\d+$/.exec(version);
@@ -458,10 +467,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     // Responses passthrough must be attested for this deployment, transport
     // and exact ID. An override cannot manufacture gateway capability evidence.
     const directMedia=capabilities?.multimodalHost && capabilities.fresh && capabilities.trustedOverrides &&
-      nativeChat && config.multimodal && api==='openai-responses' && original.api_format==='responses' &&
-      Array.isArray(original.supported_endpoints) && original.supported_endpoints.includes('responses') &&
-      !!owner && owner!=='combo' && !/^(?:auto|combo|no-think|codex|cx|cxa|codex-app-server)(?:\/|$)/.test(id) &&
-      !['codex','codex-app-server','cx','cxa'].includes(owner);
+      nativeChat && config.multimodal && directMediaRoute(id,api,original);
     if(directMedia && applied?.verified_audio_input && Array.isArray(original.input_modalities) && original.input_modalities.includes('audio'))input.push('audio');
     const videoRead=directMedia && applied?.verified_video_read && record(original.capabilities)?.video_read===true &&
       tools===true && input.includes('image') && input.includes('audio');

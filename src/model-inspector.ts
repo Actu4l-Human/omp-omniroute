@@ -1,6 +1,6 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {directMediaRoute,PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
@@ -59,20 +59,12 @@ export interface CapabilitySupport {
   audioInput?:CapabilityVerdict;videoRead?:CapabilityVerdict;
 }
 
-/** Static route facts of catalog.ts's direct-media gate. Its host, freshness and trust gates are runtime state this view cannot see. */
-function directResponsesRoute(model:OmniRouteModel,raw:Record<string,unknown>):boolean {
-  const owner=typeof raw.owned_by==='string'?raw.owned_by.trim().toLowerCase():'';
-  return model.api==='openai-responses' && raw.api_format==='responses' && Array.isArray(raw.supported_endpoints) &&
-    raw.supported_endpoints.includes('responses') && !!owner && owner!=='combo' && !['codex','codex-app-server','cx','cxa'].includes(owner) &&
-    !/^(?:auto|combo|no-think|codex|cx|cxa|codex-app-server)(?:\/|$)/.test(model.id);
-}
-
 /** What OMP receives on this mapping, kept apart from what the gateway reports. Never inferred from model names or vendor flags. */
 export function capabilitySupport(model:OmniRouteModel,details:ModelMetadata):CapabilitySupport {
   const {raw,appliedOverrides:applied,tools,structuredOutput}=details;
   const caps=asRecord(raw.capabilities),modalities=Array.isArray(raw.input_modalities)?raw.input_modalities:undefined;
   const visionSource=visionEvidence(details),overrideReasoning=reportedReasoning(applied?.capabilities),gatewayReasoning=reportedReasoning(caps);
-  const direct=directResponsesRoute(model,raw);
+  const direct=directMediaRoute(model.id,model.api,raw);
   const support:CapabilitySupport={
     tools:tools===null?{class:'not-reported',evidence:'OMP may still send tools; route unverified'}:
       {class:tools?'native-mapped':'unsupported',evidence:applied?.capabilities?.tool_calling===undefined?'reported by gateway':'override'},

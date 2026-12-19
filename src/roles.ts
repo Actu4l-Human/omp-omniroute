@@ -21,21 +21,26 @@ interface Edit {
  apply:(selector:string)=>void;
 }
 
+const scopeLabels={matched:'matches local OMP scope',unmatched:'no match in local OMP scope',unverified:'local OMP scope not checked'} as const;
+function scopeLabel(item:Assignment['selectors'][number]|undefined):string|undefined {
+ if(item?.scope)return `${item.provider}/${item.id}${item.effort?`:${item.effort}`:''} · ${scopeLabels[item.scope]}`;
+}
+
 export function roleDetails(row:Assignment):string[]{
- return [...row.selectors.map(item=>`${item.provider}/${item.id}${item.effort?` · effort ${item.effort}`:''}${item.speed?` · speed ${item.speed}`:''}`+
+ return [...row.selectors.map(item=>scopeLabel(item)??(`${item.provider}/${item.id}${item.effort?` · effort ${item.effort}`:''}${item.speed?` · speed ${item.speed}`:''}`+
    `${item.issues.length?` · ${item.issues.join(', ')}`:''}${item.rejections?.length?` · ${item.rejections.join(', ')}`:''}`+
-   `${item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:''}`),
-   ...(row.presetSelectors??[]).map(item=>`Shadowed preset selector: ${item.provider}/${item.id}`+
+   `${item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:''}`)),
+   ...(row.presetSelectors??[]).map(item=>`Shadowed preset selector: `+(scopeLabel(item)??(`${item.provider}/${item.id}`+
     (item.issues.length?` · ${item.issues.join(', ')}`:'')+
-    (item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:'')),
+    (item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:'')))),
    ...(row.omittedSelectors?[`${row.omittedSelectors} more selectors omitted`]:[])];
 }
 
 function roleValidation(op:Operation,diagnostics:RoleDiagnostics):OperationReport {
  const rows=diagnostics.assignments.map(row=>({cells:[row.role,row.source??'unknown',row.presetOverride??'—',
   row.resolved?`${row.resolved.provider}/${row.resolved.id}`:row.resolution==='other-provider'?'another provider':row.resolution??'—',
-  [...row.selectors.map(item=>`${item.id}${item.issues.length?`: ${item.issues.join(', ')}`:''}`+
-   (item.suggestedId?` · suggest ${item.provider}/${item.suggestedId}`:'')),
+  [...row.selectors.map(item=>scopeLabel(item)??(`${item.id}${item.issues.length?`: ${item.issues.join(', ')}`:''}`+
+   (item.suggestedId?` · suggest ${item.provider}/${item.suggestedId}`:''))),
    ...(row.hasOtherSelectors?['other selectors not shown']:[])].join('; ')||'—'],
   details:roleDetails(row)}));
  const preset=diagnostics.preset;
@@ -102,7 +107,10 @@ function comparison(row:Assignment,baseline:Target|undefined,before:Candidate|un
    `${model.supportsTools===false || details.tools===false?'no':details.tools===true?'yes':'unknown'} · vision ${model.input.includes('image')?'yes':'no'}`,
    details.fixedEffort?`fixed ${details.fixedEffort}`:efforts.join(', ')||'none verified',speeds?.join(', ')||'unknown'];
  }
- const current=facts(before,baseline??row.selectors[0]),proposed=facts(after,undefined);
+ const selector=row.selectors[0];
+ const current=facts(before,baseline??selector),proposed=facts(after,undefined);
+ const scope=!baseline && row.resolution!=='other-provider' && scopeLabel(selector);
+ if(scope)current[0]=scope;
  const attributes=['Selector','Kind','Context tokens','Max output tokens','USD per million tokens','Tools · vision','Selectable effort','OMP /model speeds'];
  return {title:`omniroute comparison · ${row.role}`,headers:['Attribute',baseline && !row.resolved?'Current session (no saved default)':'Current','Alternative'],
   rows:attributes.map((field,index)=>({cells:[field,current[index],proposed[index]]})),
