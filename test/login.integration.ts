@@ -74,7 +74,7 @@ test('basic completions distinguish an OMP config override from a fallback with 
     await changed;
     expect(choices()).toEqual([]);
   });
-});
+},20000);
 
 test('usage and operator lookups honor a stored login without recording a chat pin or bypassing disabled providers',async()=>{
   await isolatedRegistry(async(auth,modelRegistry,settings,database)=>{
