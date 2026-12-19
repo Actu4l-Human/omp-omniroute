@@ -2,6 +2,8 @@ import {expect,test} from 'bun:test';
 import type {AssistantMessage,Context,Model} from '@oh-my-pi/pi-ai';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
+import {VERSION} from '@oh-my-pi/pi-utils';
+import {compareVersions} from '@oh-my-pi/pi-utils/version';
 import {readConfig} from '../src/catalog.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import type {RequestRecord} from '../src/telemetry.ts';
@@ -19,8 +21,41 @@ const sse=(id:string,...events:object[])=>new Response(events.map(frame).join(''
 });
 const chatChunk={id:'chatcmpl-fixture',object:'chat.completion.chunk',model:chat.id};
 const chatUsage={prompt_tokens:5000,completion_tokens:100,total_tokens:5100,prompt_tokens_details:{cached_tokens:300}};
+const chatInterrupted={error:{type:'server_error',code:'stream_interrupted',message:'PRIVATE interrupted upstream'}};
+const chatDelta=(delta:object,finish_reason:string|null=null)=>({...chatChunk,choices:[{index:0,delta,finish_reason}]});
 const translated={cache_creation_tokens:1200,cache_creation_in_prompt:false};
 const expiresInFiveMinutes={ephemeral_5m_input_tokens:1200};
+const modernChatRetry=compareVersions(VERSION,'19.8.3')>=0;
+
+test.skipIf(!modernChatRetry)('Chat replays a billed server stream interruption before output exactly once',async()=>{
+  const {result,record,discarded,deltas}=await exchange(chat,
+    sse('interrupted',chatDelta({role:'assistant'}),{...chatChunk,choices:[],usage:{prompt_tokens:50,completion_tokens:0,total_tokens:50,cost:0.02}},chatInterrupted),
+    sse('replacement',chatDelta({content:'replacement'},'stop'),{...chatChunk,choices:[],usage:{prompt_tokens:8,completion_tokens:2,total_tokens:10,cost:0.01}}));
+  expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'replacement'}],usage:{totalTokens:10,cost:{total:0.01}}});
+  expect(deltas).toEqual(['text_delta']);
+  expect(record).toMatchObject({status:200,outcome:'stop',observedResponses:2,failedAttempts:1,requestId:'replacement',
+    discardedAttempts:{count:1,reasons:{'provider-error':1},tokens:50,reportedUsd:0.02},reportedUsd:0.01});
+  expect(record).not.toHaveProperty('inStreamFailure');
+  expect(record).not.toHaveProperty('streamErrorCode');
+  expect(discarded).toEqual([{reason:'provider-error',usage:expect.objectContaining({totalTokens:50,cost:expect.objectContaining({total:0.02})})}]);
+  expect(JSON.stringify(record)).not.toContain('PRIVATE');
+});
+
+for(const [event,delta] of [
+  ['thinking_delta',{reasoning_content:'partial thinking'}],
+  ['text_delta',{content:'partial visible text'}],
+  ['toolcall_delta',{tool_calls:[{index:0,id:'call_fixture',type:'function',function:{name:'example',arguments:'{"x":'}}]}],
+] as const){
+  test.skipIf(!modernChatRetry)(`Chat does not replay a server stream interruption after ${event}`,async()=>{
+    const {result,record,discarded,deltas}=await exchange(chat,sse('interrupted',chatDelta(delta),chatInterrupted));
+    expect(result).toMatchObject({stopReason:'error',errorStatus:500});
+    expect(deltas).toContain(event);
+    expect(discarded).toEqual([]);
+    expect(record).toMatchObject({status:200,outcome:'error',observedResponses:1,failedAttempts:1,
+      inStreamFailure:true,streamErrorCode:'stream_interrupted'});
+    expect(JSON.stringify(record)).not.toContain('PRIVATE');
+  });
+}
 const observedTokens={input:4700,output:100,cacheRead:300,cacheWrite:1200,total:6300};
 const response={id:'resp_fixture',model:responses.id,output:[]};
 const created={type:'response.created',response:{...response,status:'in_progress'}};
@@ -50,11 +85,14 @@ async function exchange(target:Model,...replies:Response[]){
       return reply;
     },
   });
-  for await(const _ of events){}
+  const deltas:string[]=[];
+  for await(const event of events){
+    if(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta')deltas.push(event.type);
+  }
   const result=await events.result();
   expect(replies).toEqual([]);
   expect(records).toHaveLength(1);
-  return {result,record:records[0]!,discarded};
+  return {result,record:records[0]!,discarded,deltas};
 }
 
 for(const reported of [false,true]){

@@ -748,6 +748,8 @@ test('late gateway projections retain known provider error codes, not provider m
   const cases=[
     // A translated choice-less rate_limit_error frame is rebuilt as a Chat error object.
     [{error:{type:'server_error',code:'rate_limit_error',message:'PRIVATE'}},'rate_limit_error'],
+    [{error:{type:'server_error',code:'stream_interrupted',message:'PRIVATE'}},'stream_interrupted'],
+    [{error:{type:'server_error',code:'stream_interrupted_PRIVATE',message:'PRIVATE'}},undefined],
     // Public error projection keeps the original spelling of the provider identifier.
     [{error:{type:'invalid_request_error',code:'ResponsibleAIPolicyViolation',message:'PRIVATE'}},'responsibleaipolicyviolation'],
     [{error:{type:'invalid_request_error',code:'DataInspectionFailed',message:'PRIVATE'}},'datainspectionfailed'],

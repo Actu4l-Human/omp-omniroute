@@ -1,4 +1,4 @@
-import {createAssistantMessageEventStream,resolveCacheRetention,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch} from '@oh-my-pi/pi-ai';
+import {createAssistantMessageEventStream,resolveCacheRetention,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch,type ToolCall} from '@oh-my-pi/pi-ai';
 import {resolveModelPolicy} from '@oh-my-pi/pi-catalog/compat/resolve';
 import {guardRemoteCompactionReplay} from './compaction.ts';
 import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
@@ -37,6 +37,101 @@ function chatPath(base:URL,path:string):boolean{
   return path===`${root}/chat/completions`||path===`${root}/responses`||path===`${root}/messages`;
 }
 
+const refusalMessage='OmniRoute declined this request under its safety policy.';
+const refusalFrameLimit=8192;
+const refusalFrame=new TextEncoder().encode(`data: ${JSON.stringify({
+  error:{type:'invalid_request_error',code:'sensitive_words_detected',message:refusalMessage},
+})}\n\n`);
+
+/** Chat's replay runs inside the SDK and its raw-frame hook is read-only.
+ * Normalize just the terminal NewAPI refusal before the SDK classifies it. */
+function normalizeChatPolicyStream(response:Response):Response {
+  if(!response.body||response.body.locked||!/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type')??''))return response;
+  const decoder=new TextDecoder('utf-8',{fatal:true});
+  let pending:Uint8Array|undefined,length=0,overflow=false;
+  let hasLineBytes=false,afterCr=false,frameEnded=false,replaced=false;
+  function rewrite(bytes:Uint8Array):Uint8Array {
+    try{
+      const text=decoder.decode(bytes);
+      if(!text.includes('sensitive_words_detected')&&!text.includes('\\u'))return bytes;
+      let data:string|undefined;
+      for(const line of text.split(/\r\n|\r|\n/)){
+        if(!line.startsWith('data:'))continue;
+        const value=line.slice(line[5]===' '?6:5);
+        data=data===undefined?value:`${data}\n${value}`;
+      }
+      const frame=data===undefined?undefined:asRecord(JSON.parse(data));
+      const error=asRecord(frame?.error);
+      if(error?.type==='server_error'&&error.code==='sensitive_words_detected'&&
+        (frame?.choices===undefined||Array.isArray(frame.choices)&&frame.choices.length===0)){
+        replaced=true;
+        return refusalFrame;
+      }
+    }catch{/* Preserve malformed and unrelated frames for the native decoder. */}
+    return bytes;
+  }
+  function emit(bytes:Uint8Array,complete:boolean,out:TransformStreamDefaultController<Uint8Array>):void {
+    if(!overflow&&length+bytes.length>refusalFrameLimit){
+      if(pending&&length)out.enqueue(pending.subarray(0,length));
+      pending=undefined;length=0;overflow=true;
+    }
+    if(overflow){
+      if(bytes.length)out.enqueue(bytes);
+    }else if(complete&&!length){
+      if(bytes.length)out.enqueue(rewrite(bytes));
+    }else if(bytes.length){
+      pending??=new Uint8Array(refusalFrameLimit);
+      pending.set(bytes,length);
+      length+=bytes.length;
+    }
+    if(complete){
+      if(pending&&length){
+        const original=pending.subarray(0,length),emitted=rewrite(original);
+        out.enqueue(emitted);
+        if(emitted===original)pending=undefined;
+      }
+      length=0;overflow=false;
+    }
+  }
+  const body=response.body.pipeThrough(new TransformStream<Uint8Array,Uint8Array>({
+    transform(chunk,out){
+      let from=0;
+      for(let i=0;i<chunk.length;i++){
+        const byte=chunk[i]!;
+        if(afterCr){
+          afterCr=false;
+          // A CR terminates its line immediately; an optional LF is only
+          // the second byte of that terminator, not a new blank line.
+          if(byte===10){
+            if(frameEnded){
+              if(!replaced)out.enqueue(chunk.subarray(i,i+1));
+              from=i+1;
+            }
+            frameEnded=false;
+            continue;
+          }
+          frameEnded=false;
+        }
+        if(byte!==13&&byte!==10){hasLineBytes=true;continue;}
+        const crlf=byte===13&&chunk[i+1]===10;
+        if(crlf)i++;
+        afterCr=byte===13&&!crlf&&i===chunk.length-1;
+        if(!hasLineBytes){
+          replaced=false;
+          emit(chunk.subarray(from,i+1),true,out);from=i+1;
+          frameEnded=afterCr;
+        }
+        hasLineBytes=false;
+      }
+      if(from<chunk.length)emit(chunk.subarray(from),false,out);
+    },
+    flush(out){if(pending&&length)out.enqueue(rewrite(pending.subarray(0,length)));},
+  }));
+  const headers=new Headers(response.headers);
+  headers.delete('content-length');
+  return new Response(body,{status:response.status,statusText:response.statusText,headers});
+}
+
 // Request-scoped refusals must not trigger credential rotation (403) or a
 // transient server retry (NewAPI 500). Inspection has already seen the wire status.
 async function normalizeChatPolicyRefusal(response:Response,input:Parameters<FetchImpl>[0],init:RequestInit|undefined,baseUrl:string):Promise<Response>{
@@ -48,7 +143,7 @@ async function normalizeChatPolicyRefusal(response:Response,input:Parameters<Fet
     const actual=URL.parse(response.url);
     if(actual?.origin!==url.origin||actual.pathname!==url.pathname)return response;
   }
-  const limit=8192;
+  const limit=refusalFrameLimit;
   if(!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'')||
     !response.body||response.body.locked||Number(response.headers.get('content-length'))>limit)return response;
   const caller=init?.signal??request?.signal;
@@ -70,15 +165,29 @@ async function normalizeChatPolicyRefusal(response:Response,input:Parameters<Fet
     throw caller.reason;
   }
   void response.body.cancel().catch(()=>{});
-  return new Response('OmniRoute declined this request under its safety policy.',{
+  return new Response(refusalMessage,{
     status:422,headers:{'content-type':'text/plain; charset=utf-8','x-should-retry':'false'},
   });
 }
 
 /** Refuse to follow redirects on chat requests: the API key must only reach the configured gateway origin. */
-export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe?:ChatFetchObserver,chatBaseUrl?:string):FetchImpl {
+export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe?:ChatFetchObserver,chatBaseUrl?:string,messages=false):FetchImpl {
+  const chatBase=chatBaseUrl?URL.parse(chatBaseUrl):null;
+  const root=chatBase?.pathname.replace(/\/+$/,'');
   const guarded:FetchImpl=async(input,init)=>{
-    const post=(attempts||observe)&&(init?.method??(input instanceof Request?input.method:'GET')).toUpperCase()==='POST';
+    const request=input instanceof Request?input:undefined;
+    const post=(init?.method??request?.method??'GET').toUpperCase()==='POST';
+    const url=post&&chatBase?URL.parse(input instanceof Request?input.url:input):null;
+    const sameOrigin=chatBase!==null&&url?.origin===chatBase.origin;
+    if(messages&&sameOrigin&&url.pathname===`${root}/messages`){
+      const headers=new Headers(init?.headers??request?.headers);
+      if(headers.has('x-app')||headers.has('anthropic-dangerous-direct-browser-access')){
+        // The trusted relay is not the Claude Code app or a direct browser client.
+        headers.delete('x-app');
+        headers.delete('anthropic-dangerous-direct-browser-access');
+        init={...init,headers};
+      }
+    }
     if(post){
       attempts?.begin(typeof init?.body==='string'?init.body:undefined);
       observe?.dispatch(input,init);
@@ -96,6 +205,10 @@ export function rejectRedirects(base:FetchImpl,attempts?:AttemptDispatch,observe
       if(observation)await observation;
     }
     if(chatBaseUrl && (response.status===403 || response.status===500))return normalizeChatPolicyRefusal(response,input,init,chatBaseUrl);
+    if(response.status===200&&sameOrigin&&url.pathname===`${root}/chat/completions`&&!response.redirected){
+      const actual=response.url?URL.parse(response.url):url;
+      if(actual?.origin===url.origin&&actual.pathname===url.pathname)return normalizeChatPolicyStream(response);
+    }
     return response;
   };
   if(base.preconnect)guarded.preconnect=base.preconnect;
@@ -139,19 +252,34 @@ function snapshotPricing(model:Model<Api>):string {
   return / \[price (unknown|variable)\](?: \[credit-metered\])?$/.exec(model.name)?.[1]??'estimated';
 }
 // Older hosts pre-resolve literal imports, even in branches they never run.
-// Only hosts that set markupDefused expose this helper.
+// Only newer hosts that set markupDefused and offer editPayload provide these helpers.
 const markupModule='@oh-my-pi/pi-ai/utils/tool-markup-defuse';
+const glyphModule='@oh-my-pi/pi-ai/utils/glyph-codec';
+const extraEditEscape=/@@\u200b(?=\u200b+:(?:open|find|repn?|before|after)\b)/g;
+// Undo the redundant layer while retaining the host's original edit protection.
+const removeExtraEditEscape=(text:string)=>text.replace(extraEditEscape,'@@');
 // The outer SDK assembles text from deltas, not the final message. After an
 // escape, wait for text_end so a split opener is restored exactly once. The
 // inner stream already holds the text; keep only its emitted prefix length.
-function scopedQuotations(chat:Model){
+function scopedQuotations(chat:Model,tools:Context['tools']){
   let sent=0,held=false;
+  const editTools=tools?.filter(tool=>tool.editPayload);
+  const restoredEdits=editTools?.length?new WeakSet<ToolCall>():undefined;
+  const restoreEdit=async(call:ToolCall)=>{
+    if(!restoredEdits||restoredEdits.has(call)||!editTools?.some(tool=>tool.name===call.name||tool.customWireName===call.name))return;
+    restoredEdits.add(call);
+    const {transformValue}:{transformValue?:(value:unknown,map:(text:string)=>string)=>unknown}=await import(glyphModule);
+    if(transformValue)call.arguments=transformValue(call.arguments,removeExtraEditEscape) as ToolCall['arguments'];
+  };
   const restore=async(text:string)=>{
     if(!text.includes('\u200b'))return text;
     const {restoreToolMarkup}:{restoreToolMarkup:(value:string,model:Model)=>string}=await import(markupModule);
     // Inline edit detection still runs in the agent loop. Never re-arm its headers.
     const protectedEdit='@@\u200b';
-    return text.split(protectedEdit).map(part=>restoreToolMarkup(part,chat)).join(protectedEdit);
+    // The custom and native layers both protect edit-tool headers. Remove
+    // only the redundant escape; the inline parser still needs the original.
+    const visible=text.split(protectedEdit).map(part=>restoreToolMarkup(part,chat)).join(protectedEdit);
+    return restoredEdits?removeExtraEditEscape(visible):visible;
   };
   return {
     hold(delta:string){
@@ -165,8 +293,12 @@ function scopedQuotations(chat:Model){
       sent=0;held=false;
       return {content,tail};
     },
+    restoreEdit,
     async finish(message:AssistantMessage){
-      for(const block of message.content)if(block.type==='text')block.text=await restore(block.text);
+      for(const block of message.content){
+        if(block.type==='text')block.text=await restore(block.text);
+        else if(block.type==='toolCall')await restoreEdit(block);
+      }
     },
   };
 }
@@ -271,7 +403,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         upstreamModel=routeLabel(rawModel,privateValues);
         upstreamProvider=rawProvider&&/^[a-z\d][a-z\d._-]{0,159}$/i.test(rawProvider)?routeLabel(rawProvider,privateValues):undefined;
       },
-    },model.baseUrl);
+    },model.baseUrl,model.api==='anthropic-messages');
     const wireFetch=deps.wrapFetch?.(guarded,model.id,sessionId)??guarded;
     const onProviderLatch=options.onProviderLatch;
     let recorded=false;
@@ -323,6 +455,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         }:{...nativeOptions,fetch:wireFetch});
         for await(const event of inner) {
           if(settings.inspectRequests&&(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta'))observer?.delta(event.delta);
+          if(quotes&&event.type==='toolcall_end')await quotes.restoreEdit(event.toolCall);
           if(quotes && event.type==='text_delta' && quotes.hold(event.delta))continue;
           if(quotes && event.type==='text_end'){
             const {content,tail}=await quotes.end(event.content);
@@ -363,7 +496,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       // With in-band tools the host has already written live dialect syntax
       // and removed structured tools. Don't escape that syntax a second time.
       if(context.markupDefused && context.tools?.length && (compat.neutralizeDeepseekSpecialTokens || pattern && pattern!=='thinking')){
-        quotes=scopedQuotations(chat);
+        quotes=scopedQuotations(chat,context.tools);
         const {markupDefused:_outer,...wire}=context;
         context=wire;
       }
@@ -413,7 +546,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
           for(const name of Object.keys(headers))if(name.toLowerCase()==='authorization')delete headers[name];
           headers.Authorization=`Bearer ${options.apiKey}`;
         }
-        const messagesOptions:AnthropicOptions={...options,headers,isOAuth:false,omitClaudeCodeAppHeaders:true,statefulResponses:false};
+        const messagesOptions:AnthropicOptions={...options,headers,isOAuth:false,statefulResponses:false};
         return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,
           guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
       }

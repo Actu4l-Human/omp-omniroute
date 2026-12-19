@@ -159,16 +159,24 @@ const toolMarkupRows=[
 for(const [id,markup] of toolMarkupRows){
   // A provider cap makes the scoped adapter delegate directly; an uncapped request re-enters streamSimple.
   for(const [lane,maxInFlightRequests] of [['native delegate',{omniroute:1}],['streamSimple re-entry',{}]] as const){
-    for(const scenario of ['echoed quote','structured call','generated markup with text tool calls off','host in-band instructions','quoted edit header'] as const){
-      test.skipIf(compareVersions(VERSION,'19.8.2')<0)(`scoped ${id} ${lane}: ${scenario}`,async()=>{
+    for(const scenario of ['echoed quote','structured call','generated markup with text tool calls off','host in-band instructions',
+      'quoted edit header','edit payload','edit payload with text tool calls off','quoted edit header with text tool calls off'] as const){
+      const editPayload=scenario.startsWith('edit payload');
+      const quoteEdit=scenario.startsWith('quoted edit header');
+      const optOut=scenario.endsWith('text tool calls off');
+      const tool=editPayload||quoteEdit&&optOut?{...markupTool,editPayload:true as const}:markupTool;
+      const minimum=editPayload||quoteEdit&&optOut?'19.8.3':'19.8.2';
+      test.skipIf(compareVersions(VERSION,minimum)<0)(`scoped ${id} ${lane}: ${scenario}`,async()=>{
         const target=buildModel({...model,id,name:id,supportsTools:true});
+        const header='@@:open example.txt';
+        const protectedHeader='@@\u200b:open example.txt';
         const sample=`line one: "quoted"\nline two: λ \\ path\n${markup}`;
         const prefix='Repeat this sample as plain text: ';
         const inband=scenario==='host in-band instructions';
         const prompt=inband||scenario==='generated markup with text tool calls off'?'Please answer.':
-          scenario==='quoted edit header'?prefix+'@@:open example.txt':prefix+sample;
+          prefix+(quoteEdit?header:sample+(editPayload?`\n${header}`:''));
         const requestContext:Context={messages:[{role:'user',content:prompt,timestamp:1}],
-          ...(inband?{systemPrompt:[`Use this tool format: ${markup}`],markupDefused:true as const}:{tools:[markupTool]})};
+          ...(inband?{systemPrompt:[`Use this tool format: ${markup}`],markupDefused:true as const}:{tools:[tool]})};
         const adapter=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:false})},builtins);
         const source='omniroute-markup-regression';
         const requests:{path:string;model:string}[]=[];
@@ -176,7 +184,7 @@ for(const [id,markup] of toolMarkupRows){
         try{
           const events=streamSimple(target,requestContext,{
             apiKey:'fixture-key',maxInFlightRequests,signal:AbortSignal.timeout(2500),
-            textToolCalls:scenario!=='generated markup with text tool calls off',
+            textToolCalls:!optOut,
             fetch:async(input,init)=>{
               const request=new Request(input,init);
               const body=await request.json() as {model:string;messages:{role:string;content:string|{text?:string}[]}[]};
@@ -187,7 +195,7 @@ for(const [id,markup] of toolMarkupRows){
               const chunk={id:'chatcmpl-markup-fixture',object:'chat.completion.chunk',model:id};
               const delta=(value:object,finish_reason:string|null=null)=>frame({...chunk,choices:[{index:0,delta:value,finish_reason}]});
               let reply:string;
-              if(scenario==='structured call'){
+              if(scenario==='structured call'||editPayload){
                 reply=delta({role:'assistant',tool_calls:[{index:0,id:'call_fixture_echo',type:'function',function:{name:markupToolName,arguments:''}}]})+
                   delta({tool_calls:[{index:0,function:{arguments:JSON.stringify({input:copy})}}]})+delta({},'tool_calls');
               }else{
@@ -210,21 +218,22 @@ for(const [id,markup] of toolMarkupRows){
           const result=await events.result();
           const calls=result.content.filter(block=>block.type==='toolCall');
           expect(requests).toEqual([{path:'/v1/chat/completions',model:id}]);
-          if(scenario==='echoed quote'||inband||scenario==='quoted edit header'){
+          if(scenario==='echoed quote'||inband||quoteEdit){
             expect(toolEvents).toEqual([]);
             expect(calls).toEqual([]);
             expect(result.stopReason).toBe('stop');
             const text=result.content.flatMap(block=>block.type==='text'?[block.text]:[]).join('');
             // Host inline edit recovery still runs after the provider stream completes.
-            expect(text).toBe(inband?'instructions intact':scenario==='quoted edit header'?'@@\u200b:open example.txt':sample);
+            expect(text).toBe(inband?'instructions intact':quoteEdit?protectedHeader:sample);
             expect(streamed).toBe(text);
           }else{
             expect(delivered).toHaveLength(1);
             expect(calls).toHaveLength(1);
-            if(scenario==='structured call'){
+            if(scenario==='structured call'||editPayload){
               expect(result.stopReason).toBe('toolUse');
-              expect(validateToolCall([markupTool],delivered[0])).toEqual({input:sample});
-              expect(calls[0]).toMatchObject({name:markupToolName,arguments:{input:sample}});
+              const input=sample+(editPayload?`\n${protectedHeader}`:'');
+              expect(validateToolCall([tool],delivered[0])).toEqual({input});
+              expect(calls[0]).toMatchObject({name:markupToolName,arguments:{input}});
             }else{
               // The host reports a rejected pseudo-call so the model can repair its reply; it is not executable.
               for(const call of [delivered[0],calls[0]]){
@@ -385,6 +394,115 @@ const newApiRefusal={error:{...policyRefusalEnvelope.error,type:'server_error',c
 const policyRefusalBase='https://router.example/tenant/v1';
 const policyRefusalUrl=`${policyRefusalBase}/chat/completions?fixture=1`;
 const jsonType='application/json';
+
+const modernStreamSemantics=compareVersions(VERSION,'19.8.3')>=0;
+
+test('Chat refusal rewrite preserves every unrelated SSE byte across bounded, multiline and split frames',async()=>{
+  const kept=': comment\r\n\r\n'+
+    'data: {"choices":[{"delta":{"content":"sensitive_words_detected 😺"}}]}\r\n\r\n'+
+    'data: '+JSON.stringify(newApiRefusal).replace('sensitive_words_detected','sensitive_words_detected_other')+'\r\n\r\n'+
+    'data: '+JSON.stringify({...newApiRefusal,choices:[{}]})+'\r\n\r\n'+
+    'data: '+JSON.stringify({...newApiRefusal,padding:'x'.repeat(9000)})+'\r\n\r\n';
+  const refusal='event: error\r\ndata: {"error":\r\ndata: {"type":"server_error","code":"sensitive\\u005fwords_detected","message":"private refusal"}}\r\n\r\n';
+  const tail=': final comment\r\rdata: [DONE]\r';
+  const encoded=new TextEncoder().encode(kept+refusal+tail);
+  // Cover both several frames in a chunk and splits within CRLF, JSON and UTF-8.
+  for(const stride of [encoded.length,17,1]){
+    const fetchChat=rejectRedirects(async()=>{
+      let start=0;
+      return new Response(new ReadableStream({pull(out){
+        if(start===encoded.length){out.close();return;}
+        const end=Math.min(start+stride,encoded.length);
+        out.enqueue(encoded.subarray(start,end));start=end;
+      }}),{headers:{'content-type':'text/event-stream; charset=utf-8','content-length':String(encoded.length),'x-omniroute-request-id':'keep'}});
+    },undefined,undefined,policyRefusalBase);
+    const repaired=await fetchChat(policyRefusalUrl,{method:'POST'});
+    expect(repaired.headers.get('content-length')).toBeNull();
+    expect(repaired.headers.get('x-omniroute-request-id')).toBe('keep');
+    expect(await repaired.text()).toBe(kept+
+      'data: {"error":{"type":"invalid_request_error","code":"sensitive_words_detected","message":"OmniRoute declined this request under its safety policy."}}\n\n'+tail);
+    const original=await fetchChat(`${policyRefusalBase}/responses`,{method:'POST'});
+    expect(await original.text()).toBe(kept+refusal+tail);
+  }
+});
+
+for(const mode of ['caller cancellation','first-event timeout','first-event timeout before headers'] as const){
+  test.skipIf(!modernStreamSemantics)(`native Chat preserves ${mode} on a silent loopback gateway`,async()=>{
+    const entered=Promise.withResolvers<void>(),disconnected=Promise.withResolvers<void>();
+    const caller=new AbortController();
+    let requestCount=0;
+    const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+      expect(new URL(request.url).pathname).toBe('/tenant/v1/chat/completions');
+      requestCount++;
+      if(requestCount>1)return new Response(null,{status:400});
+      if(mode==='first-event timeout before headers'){
+        const closed=Promise.withResolvers<void>();
+        request.signal.addEventListener('abort',()=>{closed.resolve();disconnected.resolve();},{once:true});
+        entered.resolve();
+        await closed.promise;
+        return new Response(null,{status:204});
+      }
+      return new Response(new ReadableStream({
+        start(out){out.enqueue(new TextEncoder().encode(': keep-alive\n\n'));entered.resolve();},
+        cancel(){disconnected.resolve();},
+      }),{headers:{'content-type':'text/event-stream'}});
+    }});
+    try{
+      const chat=buildModel({...model,api:'openai-completions',baseUrl:`http://127.0.0.1:${server.port}/tenant/v1`});
+      const records:RequestRecord[]=[];
+      const adapter=createOmniRouteStream({getSettings:()=>({...noControls,inspectRequests:true,reportedCost:false}),onRequest:r=>records.push(r)},builtins);
+      const isCaller=mode==='caller cancellation';
+      const reason=new Error('Fixture caller cancelled with a reason');
+      const safety=AbortSignal.timeout(2500);
+      const events=adapter.native!(chat,context,{apiKey:'fixture-key',signal:AbortSignal.any([caller.signal,safety]),
+        streamFirstEventTimeoutMs:isCaller?1000:80,streamIdleTimeoutMs:1000,maxHttpAttempts:1});
+      const run=(async()=>{for await(const _ of events){}return events.result();})();
+      await Promise.race([entered.promise,run.then(()=>{throw new Error('Expected a pending fixture request');})]);
+      if(isCaller)caller.abort(reason);
+      const result=await run;
+      expect(result.stopReason).toBe(isCaller?'aborted':'error');
+      expect(result.errorMessage).toMatch(isCaller?/Fixture caller cancelled with a reason/:/first (?:real )?(?:stream )?event/i);
+      expect(safety.aborted).toBe(false);
+      expect(requestCount).toBe(1);
+      expect(records).toHaveLength(1);
+      expect(records[0]?.outcome).toBe(isCaller?'aborted':'error');
+      expect(records[0]?.inStreamFailure).toBeUndefined();
+      const deadline=Promise.withResolvers<void>();
+      safety.addEventListener('abort',()=>deadline.reject(safety.reason),{once:true});
+      await Promise.race([disconnected.promise,deadline.promise]);
+    }finally{caller.abort();server.stop(true);}
+  },4000);
+}
+
+test('Messages fetch strips only the two Claude CLI headers on an exact gateway POST',async()=>{
+  const headers=new Headers({'X-aPp':'cli','Anthropic-Dangerous-Direct-Browser-Access':'true',
+    'Authorization':'Bearer fixture-key','Anthropic-Version':'2023-06-01','Anthropic-Beta':'fixture-beta','X-Caller':'keep'});
+  const base=`${policyRefusalBase}/`;
+  const url=`${base}messages?beta=true`;
+  let sent!:Request;
+  const send=async(input:RequestInfo|URL,init?:RequestInit)=>{sent=new Request(input,init);return new Response(null,{status:204});};
+  const guarded=rejectRedirects(send,undefined,undefined,base,true);
+  for(const [input,init,strip] of [
+    [new Request(url,{method:'POST',body:'request',headers}),undefined,true],
+    [new Request(url,{headers:{'X-Unused':'request'}}),{method:'POST',body:'init',headers},true],
+    [url,{method:'POST',body:'init',headers},true],
+    [url,{method:'GET',headers},false],
+    [`${policyRefusalBase}/chat/completions`,{method:'POST',headers},false],
+    [`${policyRefusalBase}/messages/other`,{method:'POST',headers},false],
+    ['https://router.example/v1/messages',{method:'POST',headers},false],
+    ['https://other.example/tenant/v1/messages',{method:'POST',headers},false],
+  ] as const){
+    await guarded(input,init);
+    const form=input instanceof Request?'request':'init';
+    if(sent.body)expect(await sent.text()).toBe(init?.body??form);
+    expect(sent.redirect).toBe('manual');
+    for(const name of ['x-app','anthropic-dangerous-direct-browser-access'])expect(sent.headers.has(name)).toBe(!strip);
+    for(const name of ['authorization','anthropic-version','anthropic-beta','x-caller'])expect(sent.headers.get(name)).toBe(headers.get(name));
+  }
+  await rejectRedirects(send,undefined,undefined,base)(url,{method:'POST',headers});
+  expect(sent.headers.get('x-app')).toBe('cli');
+  expect(headers.get('anthropic-dangerous-direct-browser-access')).toBe('true');
+});
 
 test('redirect guard leaves unqualified request-scoped OmniRoute refusal responses readable',async()=>{
   const oversized=JSON.stringify({...policyRefusalEnvelope,padding:' '.repeat(8192)});
@@ -1632,7 +1750,7 @@ type RefusalFixture={
   checkPost:(path:string)=>void;
 };
 async function withRefusalFixture(row:{id:string},scoped:boolean,run:(fixture:RefusalFixture)=>Promise<void>,
-  refusal:{status:number;body:unknown}={status:403,body:policyRefusalEnvelope}){
+  refusal:{status:number;body:unknown;sse?:true}={status:403,body:policyRefusalEnvelope}){
   const keys=refusalKeys.slice(0,scoped?1:2),bearers=keys.map(key=>`Bearer ${key}`);
   const posts:{path:string;authorization:string|null}[]=[];
   let discoveryGets=0;
@@ -1644,7 +1762,8 @@ async function withRefusalFixture(row:{id:string},scoped:boolean,run:(fixture:Re
     }
     if(request.method==='POST'){
       posts.push({path,authorization});
-      return Response.json(refusal.body,{status:refusal.status});
+      return refusal.sse?new Response(frame(refusal.body)+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}}):
+        Response.json(refusal.body,{status:refusal.status});
     }
     return new Response(null,{status:404});
   }});
@@ -1727,9 +1846,13 @@ for(const [api,row,path] of [
   },10000);
 }
 
-for(const refusal of [{status:403,body:policyRefusalEnvelope},{status:500,body:newApiRefusal}])
-  test(`request-scoped OmniRoute refusal (HTTP ${refusal.status}) ends a real foreground turn without replay or credential cooldown`,()=>
-  withRefusalFixture(chatRow,false,async({registry,target,root,baseUrl,checkCredentials,checkPost})=>{
+for(const [label,refusal] of [
+  ['HTTP 403',{status:403,body:policyRefusalEnvelope}],
+  ['HTTP 500',{status:500,body:newApiRefusal}],
+  ['in-band after HTTP 200',{status:200,body:newApiRefusal,sse:true}],
+] as const)
+  test.skipIf('sse' in refusal&&!modernStreamSemantics)(`request-scoped OmniRoute refusal (${label}) ends a real foreground turn without replay or credential cooldown`,()=>
+  withRefusalFixture(chatRow,false,async({registry,binding,target,root,baseUrl,checkCredentials,checkPost})=>{
     expect(target.api).toBe('openai-completions');
     const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,
       'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off',
@@ -1743,7 +1866,15 @@ for(const refusal of [{status:403,body:policyRefusalEnvelope},{status:500,body:n
     try{
       await session.prompt('Please answer.');
       await session.waitForIdle();
-      expectPolicyRefusal(session.getLastAssistantMessage());
+      const result=session.getLastAssistantMessage();
+      if('sse' in refusal){
+        expect(result).toMatchObject({stopReason:'error',errorMessage:'OmniRoute declined this request under its safety policy.'});
+        expect(result?.errorStatus).toBeUndefined();
+        expect(JSON.stringify(result)).not.toMatch(/private-refusal-fixture|private-upstream-fixture/);
+        const latest=await binding.command('requests latest');
+        expect(JSON.parse(latest)).toMatchObject({outcome:'error',status:200,failedAttempts:1,inStreamFailure:true,streamErrorCode:'sensitive_words_detected'});
+        expect(latest).not.toMatch(/private-refusal-fixture|private-upstream-fixture/);
+      }else expectPolicyRefusal(result);
       checkPost('chat/completions');
       await checkCredentials(session.sessionId);
     }finally{
@@ -3093,7 +3224,7 @@ test(`[H6] same-ID price refresh preserves the idle ${kind==='sub'?'child':'fore
       ...host,resolveActiveEditMode:()=>'replace',syncAfterModelChange:async()=>{},
       setModelWithProviderSessionReset:async(model:Model)=>agent.setModel(model),
       clearActiveRetryFallback:()=>recovery.clearActiveRetryFallback(),
-      clearInheritedProviderPromptCacheKey:()=>{},emit:()=>{},
+      clearInheritedProviderPromptCacheKey:()=>{},notePromptShapeChanging:()=>{},emit:()=>{},
     } as unknown as ModelControlsHost,{});
     const session={modelRegistry:registry,setModel:(model:Model)=>controls.setModel(model)};
     // TurnRecovery resolves the live journal hint through resolveRetryFallbackChainKey.
@@ -3928,6 +4059,10 @@ test('sticky native Messages sends no raw Claude, generic or OmniRoute session i
     await bind(sessionId,{OMNIROUTE_STICKY_SESSIONS:'true'});
     const sent=await nativeRequest(registry,'sticky-messages',sessionId,parentId,true);
     const tag=sent.get('x-omniroute-session-id');
+    expect(sent.has('x-app')).toBe(false);
+    expect(sent.has('anthropic-dangerous-direct-browser-access')).toBe(false);
+    expect(sent.get('authorization')).toBe('Bearer fixture-key');
+    expect(sent.get('anthropic-version')).toBe('2023-06-01');
     expect(tag).toMatch(/^omp-[a-f0-9]{32}$/);expect(sent.get('x-session-id')).toBe(tag);
     if(sent.has('x-claude-code-session-id'))expect(sent.get('x-claude-code-session-id')).toBe(tag);
   });
