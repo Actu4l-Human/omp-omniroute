@@ -686,7 +686,7 @@ for(const change of ['disabled','removed'])test(`a shared judge read continues o
 },10000);
 
 test('[D15] initialized settings deny unbound chat and judge discovery without suppressing independently enabled attached settings',async()=>{
-  const global=await Settings.init({cwd:root,agentDir:root});
+  const global=await Settings.init({cwd:root,agentDir:root,inMemory:true});
   try{
     for(const disabled of [['omniroute',systemone],[decisions],[]]){
       cfgDisabledProviders.set(global,disabled);
@@ -709,7 +709,7 @@ test('[D15] initialized settings deny unbound chat and judge discovery without s
 
 for(const [provider,pathname,id] of [['omniroute',`${prefix}/models`,luna],[systemone,`${prefix}/systemone/models`,jev]] as const){
   test(`[D15] sessionless ${provider} stops at the first page when the initialized scope disables it`,async()=>{
-    const global=await Settings.init({cwd:root,agentDir:root});
+    const global=await Settings.init({cwd:root,agentDir:root,inMemory:true});
     const requests:string[]=[];
     catalogPage=url=>{
       requests.push(url.pathname);

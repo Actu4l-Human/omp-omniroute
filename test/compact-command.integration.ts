@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {join} from 'node:path';
 import {test} from 'bun:test';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
@@ -20,6 +21,8 @@ function fixture(change:string,protocol?:'v1'|'v2'){
   const catalog=mapCatalog({data:[raw]},config,{[raw.id]:{remote_compaction:mode}},true,{trustedOverrides:true,fresh:true});
   const selected=buildModel({...catalog.models[0],provider:'omniroute',baseUrl:config.baseUrl});
   const settings=Settings.isolated({'secrets.enabled':change==='scanner'?'on':'auto'});
+  // OMP expands Windows 8.3 paths in its project scope, unlike process.cwd().
+  const cwd=change==='other-project'?join(settings.getCwd(),'other-project'):settings.getCwd();
   let action:Function,hook:Function,authorized=key,leaf='last-turn',calls=0,compactions=0,approvals=0;
   const notices:string[]=[],results:unknown[]=[],journal:unknown[]=[],progress:unknown[][]=[];
   const hostAbort=change==='host-abort'?new AbortController():undefined;
@@ -28,8 +31,8 @@ function fixture(change:string,protocol?:'v1'|'v2'){
     ['richText','bodyRichText','argsRichText'].includes(change)?
       [{type:'custom_message',customType:SKILL_PROMPT_MESSAGE_TYPE,details:{[change]:protectedText}}]:[];
   const pi={registerCommand(name:string,d:any){if(name==='context compact')action=d.handler;},on(name:string,fn:Function){if(name==='session_before_compact')hook=fn;}} as unknown as ExtensionAPI;
-  const ctx={mode:'tui',hasUI:true,agent:{kind:change==='agent'?'sub':'main'},cwd:process.cwd(),isIdle:()=>true,hasPendingMessages:()=>false,
-    models:{current:()=>selected,list:()=>[selected]},sessionManager:{getCwd:()=>process.cwd(),getSessionId:()=> 'fixture-main',getLeafId:()=>leaf,getBranch:()=>branch,
+  const ctx={mode:'tui',hasUI:true,agent:{kind:change==='agent'?'sub':'main'},cwd,isIdle:()=>true,hasPendingMessages:()=>false,
+    models:{current:()=>selected,list:()=>[selected]},sessionManager:{getCwd:()=>cwd,getSessionId:()=> 'fixture-main',getLeafId:()=>leaf,getBranch:()=>branch,
       appendModelUsage:(usage:unknown)=>journal.push(usage)},
     modelRegistry:{authStorage:{credentials},getApiKeyForProvider:async()=>authorized,mirrorInputs:()=>({settings}),getAvailable:()=>[selected],find:()=>selected},
     ui:{notify(value:string){progress.push(['notify']);notices.push(value);},
@@ -175,13 +178,13 @@ test('remote compaction refuses nested user and saved skill secret atoms before 
 });
 
 test('opaque compaction never claims an ordinary compact and cannot use revoked consent or a private/stale route',async()=>{
-  for(const change of ['agent','deny','branch','rotate','private','stale','scanner','incompatible','in-hook','restored-source']){
+  for(const change of ['agent','deny','branch','rotate','private','stale','scanner','other-project','incompatible','in-hook','restored-source']){
     const result=await fixture(change).run(),started=change==='in-hook'||change==='restored-source';
     assert.equal(result.compactions,started?1:0,`${change}: ${result.notices}`);
     if(started){
       assert.deepEqual(result.results,[{cancel:true}]);
       assertForegroundProgress(result.progress,false);
     }else assert.equal(result.progress.some(([kind])=>kind==='working'||kind==='status'),false,change);
-    if(['agent','private','stale','scanner','incompatible'].includes(change))assert.equal(result.approvals,0,change);
+    if(['agent','private','stale','scanner','other-project','incompatible'].includes(change))assert.equal(result.approvals,0,change);
   }
 });
