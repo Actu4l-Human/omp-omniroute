@@ -1046,6 +1046,9 @@ test('Command Code Flash vision follows exact gateway input metadata, not a name
   });
 },10000);
 
+// Eight turns share one deadline with the cold archive render. On Windows the
+// render alone can exceed the short wire-fixture timeout before OMP commits it.
+const imageSessionMs=15_000;
 test('the configured image count limits OMP history and Snapcompact archive images on the OmniRoute wire',async()=>{
   await withRegistry(async(registry,bind,_registerProvider,root)=>{
     const row={id:'fixture-vision',input_modalities:['text','image'],context_length:128_000,max_output_tokens:2048};
@@ -1076,11 +1079,12 @@ test('the configured image count limits OMP history and Snapcompact archive imag
       const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,'compaction.keepRecentTokens':100,
         'providers.cacheRetention':'short','providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off','retry.enabled':false});
       const model=registry.find('omniroute',row.id)!;
+      const deadline=Date.now()+imageSessionMs,signal=AbortSignal.timeout(imageSessionMs);
       const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:root,agentDir:root,
         model:{...model,snapcompactShape:{variant:'8on22-bw',frameSize:544}},
         modelRegistry:registry,settings,sessionManager:SessionManager.inMemory(root),bindProcessState:false,
         restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,enableIrc:false,skipPythonPreflight:true,
-        skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+3500,
+        skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,systemPrompt:'Fixture assistant.',deadline,
         assertDispatchModel(model){expect(model.baseUrl).toBe(baseUrl);}});
       try{
         await startBackgroundModelDiscovery?.();
@@ -1101,7 +1105,7 @@ test('the configured image count limits OMP history and Snapcompact archive imag
         const older=Array.from({length:180},(_,i)=>`Record ${i}: the subject is a synthetic archive budget fixture.`).join('\n');
         await session.prompt(older);await session.waitForIdle();
         await session.prompt('Keep this new turn.');await session.waitForIdle();
-        await session.compact(undefined,{mode:'snapcompact',signal:AbortSignal.timeout(3500)});
+        await session.compact(undefined,{mode:'snapcompact',signal});
         expect(posts).toHaveLength(6); // Snapcompact itself performs no model call.
         await session.prompt('Read the local archive.');await session.waitForIdle();
         await session.prompt(afterArchive,{images:[image]});await session.waitForIdle();
@@ -1113,7 +1117,7 @@ test('the configured image count limits OMP history and Snapcompact archive imag
       }finally{await session.dispose();}
     }finally{server.stop(true);}
   });
-},10000);
+},imageSessionMs+5000);
 
 for(const cached of [false,true])test(`malformed in-band calls are not executed through ${cached?'cached':'native'} OmniRoute Chat`,async()=>{
   await withRegistry(async(registry,bind)=>{
