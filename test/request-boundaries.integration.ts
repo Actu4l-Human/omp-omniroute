@@ -11,14 +11,14 @@ import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {sendsImageInputOnWire} from '@oh-my-pi/pi-ai/providers/vision-guard';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
-import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
+import {clampThinkingLevelForModel,getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
 import {createAgentSession,type ExtensionAPI,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type {SessionHeader} from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir,Snowflake} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,Snowflake,VERSION} from '@oh-my-pi/pi-utils';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {installOmniRoute} from '../src/install.ts';
 import {registerOmniRouteProvider,type Registration} from '../src/registration.ts';
@@ -31,6 +31,8 @@ const context:Context={messages:[{role:'user',content:'Hello',timestamp:1}]};
 const priced={id:'fixture-chat',pricing:{input:1,output:2}};
 const [chat,responses]=mapCatalog({data:[priced,{id:'codex/gpt-6.1-sol',api_format:'responses'}]},config,{},true)
   .models.map(row=>buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl}));
+const hostBefore1986=/^19\.8\.[45](?:$|-)/.test(VERSION);
+const pixelPng='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const frame=(value:unknown)=>`data: ${JSON.stringify(value)}\n\n`;
 const responsesEvents=(events:readonly {type:string}[])=>new Response(
   events.map(event=>`event: ${event.type}\n${frame(event)}`).join(''),{headers:{'content-type':'text/event-stream'}});
@@ -934,7 +936,7 @@ test('[PR19] TabiToken effort pins exclude the separate thinking base, custom ID
 
 test('[R21] only the official vision-enabled DeepSeek V4 Flash row sends PNG bytes on Chat',async()=>{
   await withRegistry(async(registry,bind)=>{
-    const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const png=pixelPng;
     const text={type:'text' as const,text:'Describe this pixel'};
     const input:Context={messages:[{role:'user',timestamp:1,content:[text,{type:'image',mimeType:'image/png',data:png}]}]};
     const flash={id:'ds/deepseek-v4-flash',owned_by:'deepseek',input_modalities:['text','image'],
@@ -964,6 +966,203 @@ test('[R21] only the official vision-enabled DeepSeek V4 Flash row sends PNG byt
     await bind(async()=>Response.json({data:[custom]}));
     await registry.refreshRuntimeProviders('online');
     await check(custom,true,false);
+  });
+},10000);
+
+test('adjustable DeepSeek V4 resolves medium on the native Chat wire without overriding explicit, fixed or off tiers',async()=>{
+  await withRegistry(async(registry,bind)=>{
+    const v4=(slug:string,effort_tiers=['none','low','high','max'])=>({
+      id:`ds/${slug}`,owned_by:'deepseek',capabilities:{tool_calling:true,reasoning:true,effort_tiers},
+    });
+    const pro=v4('deepseek-v4-pro'),flash=v4('deepseek-v4-flash',['none','low','medium','high','max']);
+    const fixed=v4('deepseek-v4-pro-max');
+    await bind(async()=>Response.json({data:[pro,flash,fixed]}));
+    await registry.refreshRuntimeProviders('online');
+    const aliasedMedium=hostBefore1986?'low':'high';
+    for(const [row,options,effort] of [
+      [pro,{reasoning:'medium'},aliasedMedium],
+      [flash,{reasoning:'medium'},'medium'],
+      [pro,{disableReasoning:true},'none'],
+      [fixed,{reasoning:'medium'},undefined],
+      [fixed,{disableReasoning:true},undefined],
+    ] satisfies readonly [typeof pro,SimpleStreamOptions,string|undefined][]){
+      const target=registry.find('omniroute',row.id)!;
+      // The host's model controls resolve a requested tier before asking the stream for a wire effort.
+      const selected=options.reasoning && getSupportedEfforts(target).length
+        ?{...options,reasoning:clampThinkingLevelForModel(target,options.reasoning)}:options;
+      const {path,body}=await exchange(target,selected,()=>chatReply('deepseek-effort','ok',{
+        prompt_tokens:8,completion_tokens:2,total_tokens:10,
+      },row.id));
+      expect(path).toBe('/v1/chat/completions');
+      if(effort===undefined)expect(body).not.toHaveProperty('reasoning_effort');
+      else expect(body.reasoning_effort).toBe(effort);
+      expect(body).not.toHaveProperty('thinking');
+    }
+  });
+},10000);
+
+test('Gemini Helium route spellings forward explicit gateway effort without a numeric budget',async()=>{
+  await withRegistry(async(registry,bind)=>{
+    // Fixture advertises a supported ladder explicitly; this only checks the extension-to-gateway hop.
+    const rows=['gemini/gemini-helium','gemini/gemini-4-helium'].map(id=>({id,owned_by:'gemini',api_format:'chat',
+      capabilities:{reasoning:true,effort_tiers:['low','medium','high','xhigh']}}));
+    await bind(async()=>Response.json({data:rows}));
+    await registry.refreshRuntimeProviders('online');
+    for(const [row,effort] of [[rows[0]!,'xhigh'],[rows[1]!,'medium']] as const){
+      const {body,path}=await exchange(registry.find('omniroute',row.id)!,{reasoning:effort},()=>chatReply('helium','ok',{
+        prompt_tokens:8,completion_tokens:2,total_tokens:10,
+      },row.id));
+      expect(path).toBe('/v1/chat/completions');
+      expect(body.reasoning_effort).toBe(effort);
+      expect(body).not.toHaveProperty('thinking_budget');
+      expect(body).not.toHaveProperty('thinking');
+    }
+  });
+},10000);
+
+test('Command Code Flash vision follows exact gateway input metadata, not a name or image output',async()=>{
+  await withRegistry(async(registry,bind)=>{
+    const base='cmd/deepseek/deepseek-v4.1-flash';
+    const row=(id:string,vision:boolean)=>({id,owned_by:'command-code',input_modalities:vision?['text','image']:['text'],
+      capabilities:{vision,tool_calling:true},context_length:1_000_000});
+    const rows=[row(`${base}-fast`,true),row(`${base}:free`,true),row('cmd/deepseek/deepseek-v4-flash-fast',false),
+      {id:`${base}-fast:free`,owned_by:'command-code',output_modalities:['text','image'],capabilities:{tool_calling:true}}];
+    const png=pixelPng;
+    const text={type:'text' as const,text:'Describe this pixel'};
+    const input:Context={messages:[{role:'user',timestamp:1,content:[text,{type:'image',mimeType:'image/png',data:png}]}]};
+    await bind(async()=>Response.json({data:rows}));
+    await registry.refreshRuntimeProviders('online');
+    // The executor's own /alpha/generate fallback is outside this client's wire boundary.
+    for(const [fixture,hasImage] of [[rows[0]!,true],[rows[1]!,true],[rows[2]!,false],[rows[3]!,false]] as const){
+      const {body,path}=await exchange(registry.find('omniroute',fixture.id)!,{},()=>chatReply('command-code-vision','ok',{
+        prompt_tokens:8,completion_tokens:2,total_tokens:10,
+      },fixture.id),input);
+      expect(path).toBe('/v1/chat/completions');
+      const part=hasImage?{type:'image_url',image_url:{url:`data:image/png;base64,${png}`}}
+        :{type:'text',text:'[image omitted: model does not support vision]'};
+      expect(body.messages).toEqual([{role:'user',content:[text,part]}]);
+    }
+  });
+},10000);
+
+test('the configured image count limits OMP history and Snapcompact archive images on the OmniRoute wire',async()=>{
+  await withRegistry(async(registry,bind,_registerProvider,root)=>{
+    const row={id:'fixture-vision',input_modalities:['text','image'],context_length:128_000,max_output_tokens:2048};
+    const discovery=async()=>Response.json({data:[row]});
+    const markers=['First attachment.','Second attachment.','Third attachment.'];
+    const afterArchive='Read the archive and this new attachment.';
+    const posts:{attachments:string[];images:number}[]=[];
+    const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+      const path=new URL(request.url).pathname;
+      if(request.method!=='POST'||path!=='/v1/chat/completions')return new Response(null,{status:404});
+      const body=await request.json() as {model:string;messages:{role:string;content:string|{type:string;text?:string}[]}[]};
+      expect(body.model).toBe(row.id);
+      const postsImages={attachments:[] as string[],images:0};
+      for(const message of body.messages){
+        if(message.role!=='user'||!Array.isArray(message.content))continue;
+        const images=message.content.filter(part=>part.type==='image_url').length;
+        if(!images)continue;
+        postsImages.images+=images;
+        for(const part of message.content)if(part.text&&(part.text===afterArchive||markers.includes(part.text)))postsImages.attachments.push(part.text);
+      }
+      posts.push(postsImages);
+      return chatReply('image-budget','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10},row.id);
+    }});
+    try{
+      const baseUrl=`http://127.0.0.1:${server.port}/v1`;
+      await bind(discovery,undefined,{...env,OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_IMAGE_COUNT_BUDGET:'2'});
+      await registry.refreshRuntimeProviders('online');
+      const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,'compaction.keepRecentTokens':100,
+        'providers.cacheRetention':'short','providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off','retry.enabled':false});
+      const model=registry.find('omniroute',row.id)!;
+      const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:root,agentDir:root,
+        model:{...model,snapcompactShape:{variant:'8on22-bw',frameSize:544}},
+        modelRegistry:registry,settings,sessionManager:SessionManager.inMemory(root),bindProcessState:false,
+        restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,enableIrc:false,skipPythonPreflight:true,
+        skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+3500,
+        assertDispatchModel(model){expect(model.baseUrl).toBe(baseUrl);}});
+      try{
+        await startBackgroundModelDiscovery?.();
+        const image={type:'image' as const,mimeType:'image/png',data:pixelPng};
+        for(const marker of markers){await session.prompt(marker,{images:[image]});await session.waitForIdle();}
+        // Drop the newest attachment from history without starting a new prompt-cache epoch.
+        const newest=markers[2]!;
+        session.agent.replaceMessages(session.messages.map(message=>message.role==='user'&&Array.isArray(message.content)&&
+          message.content.some(part=>part.type==='text'&&part.text===newest)?{...message,content:newest}:message));
+        await session.prompt('Continue without a new attachment.');await session.waitForIdle();
+        const afterRemoval=hostBefore1986?markers.slice(0,2):markers.slice(1,2);
+        expect(posts).toEqual([
+          {attachments:markers.slice(0,1),images:1},{attachments:markers.slice(0,2),images:2},
+          {attachments:markers.slice(1),images:2},{attachments:afterRemoval,images:afterRemoval.length},
+        ]);
+
+        // An older ASCII turn fills multiple small archive frames; a recent turn stays outside the archive.
+        const older=Array.from({length:180},(_,i)=>`Record ${i}: the subject is a synthetic archive budget fixture.`).join('\n');
+        await session.prompt(older);await session.waitForIdle();
+        await session.prompt('Keep this new turn.');await session.waitForIdle();
+        await session.compact(undefined,{mode:'snapcompact',signal:AbortSignal.timeout(3500)});
+        expect(posts).toHaveLength(6); // Snapcompact itself performs no model call.
+        await session.prompt('Read the local archive.');await session.waitForIdle();
+        await session.prompt(afterArchive,{images:[image]});await session.waitForIdle();
+        expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
+        expect(posts.slice(6)).toEqual([
+          {attachments:[],images:hostBefore1986?2:1},
+          {attachments:[afterArchive],images:2},
+        ]);
+      }finally{await session.dispose();}
+    }finally{server.stop(true);}
+  });
+},10000);
+
+for(const cached of [false,true])test(`malformed in-band calls are not executed through ${cached?'cached':'native'} OmniRoute Chat`,async()=>{
+  await withRegistry(async(registry,bind)=>{
+    const id='kimi/kimi-k2.6',toolName='measure_text';
+    const discover=async()=>Response.json({data:[{id,owned_by:'kimi',capabilities:{tool_calling:true}}]});
+    await bind(discover,cached?createOmniRouteStream({getSettings:()=>config}):undefined);
+    await registry.refreshRuntimeProviders('online');
+    if(cached){
+      await bind(async()=>{throw new Error('Cached model must not need discovery');});
+      await registry.refreshRuntimeProviders('offline');
+    }
+    const model=registry.find('omniroute',id)!;
+    expect(model.api).toBe(cached?'omniroute-chat':'openai-completions');
+    const opener='<|tool_call_begin|>';
+    const markup=(args:string)=>`<|tool_calls_section_begin|>${opener}functions.${toolName}:0<|tool_call_argument_begin|>${args}<|tool_call_end|><|tool_calls_section_end|>`;
+    const quote=markup('{"input":"ordinary quoted sample"}');
+    const broken=`{"input":@${opener}@} trailing {`;
+    const usage={prompt_tokens:8,completion_tokens:2,total_tokens:10};
+    type ChatMessage={role:string;content:string|{type:string;text?:string}[]};
+    const posts:ChatMessage[][]=[];
+    const text=(message:ChatMessage)=>typeof message.content==='string'?message.content:message.content?.map(part=>part.text??'').join('')??'';
+    let executions=0;
+    const agent=new Agent({initialState:{model,tools:[{name:toolName,label:'Measure text',description:'Measure supplied text',
+      parameters:type({input:'string'}),intent:'omit',execute:async()=>{executions++;return {content:[{type:'text',text:'executed'}],details:{}};}}]},
+      getApiKey:async()=>'fixture-key',streamFn:(target,input,options)=>streamSimple(target,input,{
+        ...options,signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+          const request=new Request(input,init);
+          expect(new URL(request.url).pathname).toBe('/v1/chat/completions');
+          const body=await request.json() as {model:string;messages:ChatMessage[]};
+          expect(body.model).toBe(id);
+          posts.push(body.messages);
+          if(posts.length===1)return chatReply('malformed-call',markup(broken),usage,id);
+          if(posts.length===2)return chatReply('quoted-sample',text(body.messages.find(message=>message.role==='user')!).replace('Quote this text: ',''),usage,id);
+          return new Response(null,{status:400});
+        },
+      })});
+    await agent.prompt(`Quote this text: ${quote}`);
+    expect(executions).toBe(0);
+    expect(posts).toHaveLength(2);
+    const user=posts[1]!.find(message=>message.role==='user')!;
+    expect(text(user)).not.toContain(opener);
+    expect(text(user).replaceAll('\u200b','')).toBe(`Quote this text: ${quote}`);
+    const diagnostic=posts[1]!.find(message=>message.role==='tool')!;
+    expect(text(diagnostic)).toContain('Tool call arguments are not valid JSON');
+    // 19.8.6 preserves model-authored repair evidence, unlike quotes read from user context.
+    if(hostBefore1986){
+      expect(text(diagnostic)).not.toContain(broken);
+      expect(text(diagnostic).replaceAll('\u200b','')).toContain(broken);
+    }else expect(text(diagnostic)).toContain(broken);
+    expect(agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:quote}]});
   });
 },10000);
 
