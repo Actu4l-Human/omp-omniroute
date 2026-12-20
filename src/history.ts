@@ -20,7 +20,7 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
   const cache:{hits:number;misses:number;bypassed:number;ineligible:number;unknown:number;readTokens:number;readObservations:number;
     writeTokens:number;writeObservations:number;estimatedReadTokens?:number;estimatedReadObservations?:number;
     estimatedWriteTokens?:number;estimatedWriteObservations?:number;
-    savedUsd?:number;savingsObservations:number;savedTokens?:number;syntheticLatency?:number}=
+    savedUsd?:number;savingsObservations:number;savedTokens?:number;syntheticLatency?:number;promptCompactions?:number;oneHourWriteObservations?:number}=
     {hits:0,misses:0,bypassed:0,ineligible:0,unknown:0,readTokens:0,readObservations:0,writeTokens:0,writeObservations:0,savingsObservations:0};
   const providerLatches:Record<string,number>={};
   const retries={count:0,requests:0,delayMs:0,reasons:{} as Record<string,number>};
@@ -55,6 +55,8 @@ export function summarizeRequests(rows:readonly RequestRecord[]) {
     // fresh upstream prompt-cache reads/writes. Unknown gateway status can
     // still have observed prompt-cache counters on the final attempt.
     if(!isReplayedRequest(row)){
+      if(row.promptCompacted)cache.promptCompactions=(cache.promptCompactions??0)+1;
+      if(row.cacheWrite1hTokens)cache.oneHourWriteObservations=(cache.oneHourWriteObservations??0)+1;
       const cacheRead=suppliedTokenValue(row,'cacheRead'),cacheWrite=suppliedTokenValue(row,'cacheWrite');
       const readSource=row.tokenSources?.cacheRead,writeSource=row.tokenSources?.cacheWrite;
       if(cacheRead!==undefined&&readSource!=='unknown'){
@@ -137,6 +139,8 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     ...(droppedFields?{droppedFields}:{}),
     ...(codexQuota?{codexQuota}:{}),
     ...(record.effortRemap?{effortRemap:record.effortRemap}:{}),
+    ...(record.promptCompacted?{promptCompacted:true}:{}),
+    ...(record.cacheWrite1hTokens?{cacheWrite1hTokens:record.cacheWrite1hTokens}:{}),
     ...(record.gatewayTokenHeaders?{gatewayTokenHeaders:record.gatewayTokenHeaders}:{}),
     reportedUsd,reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,
     discardedAttempts,retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,

@@ -166,7 +166,7 @@ test('audits exact unique override keys and only suggests existing stripped prov
   assert.deepEqual(overrides,before);
   assert.deepEqual(auditOverrides({},['vendor/a']),{matched:0,unmatched:[]});
 });
- test('override keys for retired or stacked selectors never apply to their replacement rows',async()=>{
+test('override keys for retired or stacked selectors never apply to their replacement rows',async()=>{
   const old={'cc/cc/claude-opus-4-8':{name:'Local ghost',capabilities:{reasoning:false}},
    'gh/mai-code-1.1-flash':{max_output_tokens:123},'tasw/hunyuan':{name:'Retired route'}};
   await withFile(JSON.stringify(old),async path=>{
@@ -177,7 +177,7 @@ test('audits exact unique override keys and only suggests existing stripped prov
     assert.deepEqual(applyOverridesToRow(copilot,overrides),{effective:copilot});
     assert.equal(applyOverridesToRow({...claude,id:'cc/cc/claude-opus-4-8'},overrides).effective.name,'Local ghost');
   });
- });
+});
 test('loader errors identify the setting and remedy without exposing paths or invalid contents',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'private-overrides-'));
   try {

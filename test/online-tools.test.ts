@@ -390,7 +390,7 @@ test('segmentation maps gateway refusals without exposing provider text or retry
   const timeout=new GatewayError('OmniRoute request timed out','timeout');
   const cases:[GatewayError,RegExp][]=[
     [new GatewayError(upstream,'http',400),/prompt-injection guard/],
-    [new GatewayError(upstream,'http',401),/HTTP 401.*Jina segmenter route/],
+    [new GatewayError(upstream,'http',401),/HTTP 401.*session API key/],
     [new GatewayError(upstream,'http',403),/HTTP 403.*Jina segmenter route/],
     [new GatewayError(upstream,'http',429),/rate limited or over budget/],
     [budget,/OmniRoute budget exhausted/], [unavailable,/HTTP 503/], [timeout,/timed out/],
@@ -543,6 +543,27 @@ test('local preflight distinguishes standard, extended, verified and observed wi
     assert.equal(report.notes?.some(note=>note.includes('exceeds the usable input window')),overflow);
     assert.deepEqual(h.approvals,[]);assert.deepEqual(h.requests,[]);
   }
+});
+
+test('preflight warns when the proposed output no longer fits the last real combo route, not a replay or the next route',async()=>{
+  const h=capacityFixture(128000);
+  const config=h.op.config;
+  const combo=mapCatalog({data:[{id:h.id,owned_by:'combo',context_length:128000,max_input_tokens:100000,max_output_tokens:12000}]},config,{},true);
+  Object.assign(h.op,{catalog:combo,requests:[
+    {requestedModel:h.id,contextWindow:128000,idempotentReplay:true},
+    {requestedModel:h.id,contextWindow:64000,cacheSyntheticLatency:true},
+    {requestedModel:h.id,contextWindow:85000},
+  ]});
+  for(const outputTokens of [5000,5001]){
+    await h.call('preflight',{outputTokens});
+    const report=h.reports.at(-1)!;
+    const facts=Object.fromEntries(report.rows.map(row=>row.cells));
+    assert.equal(facts['Last routed window'],'85000');
+    assert.equal(facts['Usable input window'],'100000');
+    assert.equal(facts['USD projection'],'variable');
+    assert.equal(report.notes!.some(note=>/output.*last routed window/i.test(note)),outputTokens>5000);
+  }
+  assert.deepEqual(h.requests,[]);assert.deepEqual(h.approvals,[]);
 });
 
 test('preflight marks an inactive exact model as a projection and drops a result after the active model changes',async()=>{

@@ -1,14 +1,14 @@
 import {catalogKind,isModelId} from './catalog-row.ts';
 import {asRecord} from './gateway.ts';
 
- export type MigrationReason='legacy-stacked-alias'|'retired-claude-web'|
+export type MigrationReason='legacy-stacked-alias'|'retired-claude-web'|
  'retired-copilot-mai-code-1.1-flash'|'retired-tencent-aistudio-web';
 export interface MigrationHint {reason?:MigrationReason;suggestedId?:string}
 
 type CatalogRow=Record<string,unknown>;
 type ExactRow=(id:string)=>CatalogRow|undefined;
 
- const retiredClaude:Readonly<Record<string,true>>={'claude-fable-5-1':true,'claude-fable-5':true,'claude-opus-5':true,
+const retiredClaude:Readonly<Record<string,true>>={'claude-fable-5-1':true,'claude-fable-5':true,'claude-opus-5':true,
  'claude-opus-4-8':true,'claude-opus-4-7':true,'claude-opus-4-6':true,'claude-sonnet-4-6':true,'claude-haiku-4-5-20251001':true};
 const retiredMAI='mai-code-1.1-flash',replacementMAI='mai-code-2-flash';
 const reviewedAliases:Record<string,string>={cc:'claude',trk:'tokenrouter'};
@@ -57,7 +57,9 @@ function directRow(row:CatalogRow|undefined,owner:string,bare:string,parent:stri
 
 function aliasReplacement(alias:string,owner:string,bare:string,listed:Pick<ReadonlySet<string>,'has'>,exact:ExactRow,allowCustom:boolean){
  const id=`${alias}/${bare}`,mirror=`${owner}/${bare}`;
- if(!listed.has(id))return;
+ // In canonical-only mode the public row has no parent. A missing alias
+ // does not authorize a dangling mirror that still points at that alias.
+ if(!listed.has(id))return listed.has(mirror) && directRow(exact(mirror),owner,bare,null,allowCustom)?mirror:undefined;
  const row=exact(id);
  if(!directRow(row,owner,bare,null,allowCustom))return;
  if(listed.has(mirror)){
@@ -66,7 +68,7 @@ function aliasReplacement(alias:string,owner:string,bare:string,listed:Pick<Read
    canonical.api_format!==row.api_format)return;
   const left=row.supported_endpoints,right=canonical.supported_endpoints;
   if(left!==right && (!Array.isArray(left) || !Array.isArray(right) ||
-   left.length!==right.length || !left.every(endpoint=>right.includes(endpoint))))return;
+   left.length!==right.length || !left.every((endpoint,i)=>typeof endpoint==='string' && endpoint===right[i])))return;
  }
  return id;
 }

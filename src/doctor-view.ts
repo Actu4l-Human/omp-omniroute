@@ -1,7 +1,7 @@
 import type {DoctorCheck,DoctorReport} from './doctor.ts';
 import {redactCredentials,stripDisplayControls} from './redaction.ts';
 import {roleDetails} from './roles.ts';
- import {moonshotSuccessor,type MigrationReason} from './selector-migrations.ts';
+import {moonshotSuccessor,type MigrationReason} from './selector-migrations.ts';
 
 export interface DoctorItem {
   label:string;
@@ -18,11 +18,11 @@ export interface DoctorView {
   pages:DoctorPage[];
 }
 
- const migrationLabels:Record<MigrationReason,string>={
- 'legacy-stacked-alias':'Legacy stacked alias',
- 'retired-claude-web':'Claude Web route retired',
- 'retired-copilot-mai-code-1.1-flash':'Copilot MAI Code 1.1 Flash retired',
- 'retired-tencent-aistudio-web':'Tencent AI Studio Web retired',
+const migrationLabels:Record<MigrationReason,string>={
+  'legacy-stacked-alias':'Legacy stacked alias',
+  'retired-claude-web':'Claude Web route retired',
+  'retired-copilot-mai-code-1.1-flash':'Copilot MAI Code 1.1 Flash retired',
+  'retired-tencent-aistudio-web':'Tencent AI Studio Web retired',
 };
 
 const checkNames:Record<string,string>={

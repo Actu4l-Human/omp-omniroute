@@ -120,11 +120,11 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   });
 });
 
- test('role diagnostics only suggest fresh exact gateway IDs and never change role settings',async()=>{
+test('role diagnostics only suggest fresh exact gateway IDs and never change role settings',async()=>{
   const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});
   const settings=Settings.isolated({modelRoles:{plan:'omniroute/cc/cc/claude-opus-4-8:high',
     task:'omniroute/gh/mai-code-1.1-flash',commit:'omniroute/tasw/hunyuan',
-    advisor:'omniroute/claude-web/claude-opus-4-8',vision:'omniroute/cc/cc/private'}});
+    advisor:'omniroute/claude-web/claude-opus-4-8',vision:'omniroute/cc/cc/private',slow:'tasw/unrelated-provider-id'}});
   const replacement={id:'cc/claude-opus-4-8',owned_by:'claude',root:'claude-opus-4-8',parent:null,custom:true};
   const data=[replacement,{id:'gh/mai-code-2-flash',owned_by:'github',root:'mai-code-2-flash',parent:null},
     {id:'cc/private',owned_by:'claude',root:'private',parent:null,custom:true}];
@@ -140,7 +140,7 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(select(fresh,'commit')?.issues).toContain('retired-tencent-aistudio-web');
   expect(select(fresh,'commit')?.suggestedId).toBeUndefined();
   expect(select(fresh,'advisor')?.issues).toContain('retired-claude-web');
-  expect(JSON.stringify(fresh)).not.toContain('private');
+  expect(JSON.stringify(fresh)).not.toMatch(/private|unrelated-provider-id/);
   const stale=await describe(data,false);
   expect(select(stale,'plan')?.suggestedId).toBeUndefined();
   expect(select(stale,'task')?.issues).not.toContain('retired-copilot-mai-code-1.1-flash');
@@ -166,7 +166,7 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(select(present,'plan')?.suggestedId).toBeUndefined();
   expect(select(present,'advisor')?.issues).not.toContain('retired-claude-web');
   expect(settings.getModelRole('plan')).toBe('omniroute/cc/cc/claude-opus-4-8:high');
- });
+});
 
 test('affected roles uses scoped exact current references and expands saved role aliases without model or credential lookups',async()=>{
   const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});

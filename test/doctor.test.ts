@@ -518,7 +518,7 @@ test('doctor suggests only visible Kimi API replacements, never coding or web ro
  assert.match(JSON.stringify(doctorView(result,[]).pages.find(page=>page.id==='catalog')),/Suggested Kimi API ID: kimi\/example/);
 });
 
- test('doctor reports reviewed selector migrations without exposing or choosing substitute routes',async t=>{
+test('doctor reports reviewed selector migrations without exposing or choosing substitute routes',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'omp-migration-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const file=join(dir,'overrides.json');
   const cc={id:'cc/claude-opus-4-8',owned_by:'claude',root:'claude-opus-4-8',parent:null,custom:true};
@@ -564,7 +564,12 @@ test('doctor suggests only visible Kimi API replacements, never coding or web ro
   const absent=await check([{...cc,supported_in_api:false},{...trk,visibility:'hidden'},
    {id:'ghe-copilot/mai-code-2-flash',owned_by:'ghe-copilot',root:mai.root}]);
   assert.ok(absent.overrides?.unmatched.every(row=>!row.suggestedId));
- });
+  const canonical=await check([{...cc,id:`claude/${cc.root}`},{...mai,id:`github/${mai.root}`}]);
+  assert.equal(canonical.overrides?.unmatched.find(row=>row.id===ids[0])?.suggestedId,`claude/${cc.root}`);
+  assert.equal(canonical.overrides?.unmatched.find(row=>row.id===ids[3])?.suggestedId,`github/${mai.root}`);
+  const orphan=await check([{...mai,id:`github/${mai.root}`,parent:mai.id}]);
+  assert.equal(orphan.overrides?.unmatched.find(row=>row.id===ids[3])?.suggestedId,undefined);
+});
 
 test('catalog outage or missing credentials retain file validation without claiming override matches',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'omp-doctor-'));

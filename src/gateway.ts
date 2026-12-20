@@ -114,6 +114,13 @@ export async function getGatewayJson(config:Config, endpoint:GatewayEndpoint, ke
 
 type SpecialtyPermissionScope='operation'|'model';
 
+/** Only these fixed permission hints can cross the background job error boundary. */
+export class SpecialtyPermissionError extends GatewayError {
+  constructor(status:401|403,scope:SpecialtyPermissionScope){
+    super(specialtyPermissionMessage(status,scope)!,'http',status);
+  }
+}
+
 /** Specialty 403s share one gateway code across model, combo and other key policies. */
 export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissionScope):string|undefined {
   if(status===401)return 'OmniRoute could not authenticate this operation (HTTP 401). Check the session API key and gateway URL.';
@@ -356,8 +363,10 @@ export async function readChatModelRejection(response:Response,signal?:AbortSign
 async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean,chatCompletions:boolean,
   permissionScope?:SpecialtyPermissionScope):Promise<GatewayError>{
   const {status}=response;
-  const permission=permissionScope && specialtyPermissionMessage(status,permissionScope);
-  if(permission){discardBody(response);return new GatewayError(permission,'http',status);}
+  if(permissionScope && (status===401 || status===403)){
+    discardBody(response);
+    return new SpecialtyPermissionError(status,permissionScope);
+  }
   // Only the gateway's documented OpenAI error envelope and status/code pairs
   // are policy evidence. Never retain its message, details, labels or reset data.
   if((status===400 || status===429 || operation && [401,403,404,409,503].includes(status)) && hasJsonErrorBody(response)){

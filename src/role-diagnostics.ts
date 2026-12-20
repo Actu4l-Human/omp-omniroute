@@ -17,7 +17,7 @@ import type {ModelOverrides} from './overrides.ts';
 import {containsCredential} from './redaction.ts';
 import type {Registration} from './registration.ts';
 import {preservesWireId} from './model-diagnostics.ts';
- import {modelMigration,moonshotSuccessor,retiredSelectorReason,uniqueCatalogRows,type MigrationHint,type MigrationReason} from './selector-migrations.ts';
+import {modelMigration,moonshotSuccessor,retiredSelectorReason,uniqueCatalogRows,type MigrationHint,type MigrationReason} from './selector-migrations.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
 const providers=[PROVIDER,speechProvider,`${PROVIDER}-systemone`,`${PROVIDER}-decisions`];
@@ -29,10 +29,10 @@ const kinds=['chat','tiny','image','tts','stt','judge','search','embedding','rer
 type Kind=(typeof kinds)[number];
 type Effort=(typeof efforts)[number];
 type Secrets=readonly (string|undefined)[];
- type RoleIssue=MigrationReason|
+type RoleIssue=MigrationReason|
  'cached-not-listed'|'not-in-catalog'|'catalog-absence-unconfirmed'|'discovery-rejected'|
  'incompatible-kind'|'vision-unsupported'|'vision-unverified'|'tools-unsupported'|'effort-unsupported'|
-  'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp'|'wire-id-overridden';
+ 'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp'|'wire-id-overridden';
 interface RoleTarget {provider:string;id:string;kind?:Kind}
 interface RoleSelector extends RoleTarget {
  effort?:Effort;speed?:Speed;suggestedId?:string;issues:RoleIssue[];rejections?:CatalogSkipReason[];
@@ -71,12 +71,6 @@ export function configuredPatterns(value:string|undefined,roles:Readonly<Record<
   const selector=Object.hasOwn(roles,role)?roles[role]:undefined;
   return --lookups>=0 && typeof selector==='string' && selector.length<=4096?selector:undefined;
  }})??value.split(',').map(pattern=>pattern.trim()).filter(Boolean)).slice(0,maxPatterns);
-}
-
- /** Match the consolidated Kimi API prefix only, not other Kimi routes. */
-export function kimiReplacement(id:string,visible:ReadonlySet<string>):string|undefined {
- const replacement=moonshotSuccessor(id);
- if(replacement && !visible.has(id) && visible.has(replacement))return replacement;
 }
 
 export function displayModelId(value:unknown,secrets:Secrets):value is string {
@@ -254,8 +248,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  }
  const migrations=new Map<string,MigrationHint|undefined>();
  function migration(id:string){
-  // The host roster can also contain a user-defined model with the old ID.
-  if(!visible || cached.get(PROVIDER)?.has(id) || current?.provider===PROVIDER && current.id===id)return;
+  if(!visible)return;
   if(!migrations.has(id))migrations.set(id,modelMigration(id,visible,exact));
   return migrations.get(id);
  }
@@ -279,7 +272,8 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    else break;
    id=id.slice(0,colon);
   }
-  if(!safeId(id) || (!qualified && !known(name,id) && !retiredSelectorReason(id) && !migration(id)))return;
+  if(!safeId(id) || (!qualified && !known(name,id) && retiredSelectorReason(id)!=='retired-claude-web' &&
+    !(moonshotSuccessor(id) && migration(id)?.suggestedId)))return;
   return {provider:name,id,...(effort?{effort}:{}),...(speed?{speed}:{}),
    ...(qualified && id==='*' && !speed?{scopePattern:pattern}:{})};
  }
@@ -421,12 +415,13 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    const row=registered??mapped??localRow;
    const issues:RoleIssue[]=[];
    if((primary || companion) && registered && !preservesWireId(registered))issues.push('wire-id-overridden');
-   const migrationHint=primary && !registered?migration(id):undefined;
-   const candidate=migrationHint?.suggestedId;
+   const hint=primary || companion?migration(id):undefined;
+   // A retired upstream route can linger in OMP's cache. Never suggest a
+   // different ID over a registered model, which may also be user-defined.
+   const candidate=primary && !registered?hint?.suggestedId:undefined;
    const suggestedId=safeId(candidate) && (!live || liveProjection?.metadata.has(candidate))?candidate:undefined;
-   const reason=migrationHint?.reason;
-   if(reason && (reason!=='legacy-stacked-alias' || suggestedId))issues.push(reason);
-   if(companion && !registered && migration(id)?.reason==='retired-claude-web')issues.push('retired-claude-web');
+   if(hint?.reason && (primary || hint.reason==='retired-claude-web') &&
+     (hint.reason!=='legacy-stacked-alias' || suggestedId))issues.push(hint.reason);
    const rejections=primary||companion?(liveProjection?.rejections.get(id)??(!live?local?.rejections.get(id):undefined)):undefined;
    if(rejections?.length && !mappedKind && (!registered || live?.ids.has(id)))issues.push('discovery-rejected');
    const listed=live?.ids.has(id)??(primary?local?.metadata.has(id)||local?.rejections.has(id):local?.speechTwins?.has(id));

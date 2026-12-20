@@ -31,7 +31,8 @@ const context:Context={messages:[{role:'user',content:'Hello',timestamp:1}]};
 const priced={id:'fixture-chat',pricing:{input:1,output:2}};
 const [chat,responses]=mapCatalog({data:[priced,{id:'codex/gpt-6.1-sol',api_format:'responses'}]},config,{},true)
   .models.map(row=>buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl}));
-const hostBefore1986=/^19\.8\.[45](?:$|-)/.test(VERSION);
+const hostBefore1985=Bun.semver.satisfies(VERSION,'<19.8.5');
+const hostBefore1986=Bun.semver.satisfies(VERSION,'<19.8.6');
 const pixelPng='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const frame=(value:unknown)=>`data: ${JSON.stringify(value)}\n\n`;
 const responsesEvents=(events:readonly {type:string}[])=>new Response(
@@ -978,7 +979,7 @@ test('adjustable DeepSeek V4 resolves medium on the native Chat wire without ove
     const fixed=v4('deepseek-v4-pro-max');
     await bind(async()=>Response.json({data:[pro,flash,fixed]}));
     await registry.refreshRuntimeProviders('online');
-    const aliasedMedium=hostBefore1986?'low':'high';
+    const aliasedMedium=hostBefore1985?'low':'high';
     for(const [row,options,effort] of [
       [pro,{reasoning:'medium'},aliasedMedium],
       [flash,{reasoning:'medium'},'medium'],
@@ -1157,8 +1158,8 @@ for(const cached of [false,true])test(`malformed in-band calls are not executed 
     expect(text(user).replaceAll('\u200b','')).toBe(`Quote this text: ${quote}`);
     const diagnostic=posts[1]!.find(message=>message.role==='tool')!;
     expect(text(diagnostic)).toContain('Tool call arguments are not valid JSON');
-    // 19.8.6 preserves model-authored repair evidence, unlike quotes read from user context.
-    if(hostBefore1986){
+    // Newer hosts preserve model-authored repair evidence, unlike quotes read from user context.
+    if(hostBefore1985){
       expect(text(diagnostic)).not.toContain(broken);
       expect(text(diagnostic).replaceAll('\u200b','')).toContain(broken);
     }else expect(text(diagnostic)).toContain(broken);

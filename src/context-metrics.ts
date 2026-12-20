@@ -7,13 +7,15 @@ export interface ContextMeasurement {
   expiresAt?:number;
   readUsd?:number;
   writeUsd?:number;
+  /** The same writes without OMP's 1h premium. Neither estimate is a bill. */
+  flatWriteUsd?:number;
   netSavedUsd?:number;
 }
 
 const count=(v:unknown):v is number=>typeof v==='number' && Number.isSafeInteger(v) && v>=0;
 const promptBuckets=['input','cacheRead','cacheWrite'] as const;
 const unverifiedPrompt:ContextMeasurement=Object.freeze({});
-export function isReplayedRequest(row:RequestRecord):boolean {
+export function isReplayedRequest(row:Pick<RequestRecord,'cacheHit'|'cacheStatus'|'cacheSyntheticLatency'|'idempotentReplay'>):boolean {
   return !!(row.cacheHit || row.cacheStatus==='hit' || row.cacheSyntheticLatency || row.idempotentReplay);
 }
 export const tokenBuckets=['input','output','cacheRead','cacheWrite'] as const;
@@ -23,7 +25,7 @@ export type TokenBucket=typeof tokenBuckets[number];
  * buckets. A gateway response-cache replay does not measure a new prompt. */
 export function measureContext(row:RequestRecord,estimate:number|undefined,meta:ModelMetadata,
   ttl:{short?:number;long?:number}|undefined,retention:'none'|'short'|'long'|undefined):ContextMeasurement|undefined{
-  if(isReplayedRequest(row) || row.outcome==='error' || row.outcome==='aborted' ||
+  if(isReplayedRequest(row) || row.promptCompacted || row.outcome==='error' || row.outcome==='aborted' ||
     (row.status??0)>=400 || row.compression && row.compression.beforeTokens!==row.compression.afterTokens)return;
   if(!promptBuckets.every(field=>row.tokenSources?.[field]===undefined || row.tokenSources[field]==='reported'))return;
   const {input,cacheRead=0,cacheWrite=0}=row.tokens??{};
@@ -35,6 +37,7 @@ export function measureContext(row:RequestRecord,estimate:number|undefined,meta:
   const result:ContextMeasurement={reported};
   if(count(estimate) && estimate>0 && !row.discardedAttempts && !row.retries?.count && !row.emergencyFallback)result.estimate=estimate;
   if(!cacheRead && !cacheWrite)return result;
+  const hour=row.cacheWrite1hTokens??0;
   const tierName=row.cacheWriteTier??retention;
   const seconds=tierName==='long'?ttl?.long:tierName==='short'?ttl?.short:undefined;
   const end=Date.parse(row.finishedAt);
@@ -43,9 +46,16 @@ export function measureContext(row:RequestRecord,estimate:number|undefined,meta:
   const {cost,missingPriceFields}=meta,tier=cost.longContext;
   const rates=tier && (reported>tier.inputThreshold||tier.inputThresholdInclusive&&reported===tier.inputThreshold)?tier:cost;
   if(cacheRead && !missingPriceFields.includes('cacheRead'))result.readUsd=cacheRead*rates.cacheRead/1e6;
-  if(cacheWrite && !missingPriceFields.includes('cacheWrite'))result.writeUsd=cacheWrite*rates.cacheWrite/1e6;
+  if(cacheWrite && !missingPriceFields.includes('cacheWrite')){
+    const flat=cacheWrite*rates.cacheWrite/1e6;
+    if(hour){
+      result.flatWriteUsd=flat;
+      // Match OMP's catalog estimate; the gateway's 1h billing opt-in is not observable.
+      if(!missingPriceFields.includes('input'))result.writeUsd=((cacheWrite-hour)*rates.cacheWrite+hour*2*rates.input)/1e6;
+    }else result.writeUsd=flat;
+  }
   if((!cacheRead||result.readUsd!==undefined) && (!cacheWrite||result.writeUsd!==undefined) && !missingPriceFields.includes('input')){
-    result.netSavedUsd=((rates.input-rates.cacheRead)*cacheRead+(rates.input-rates.cacheWrite)*cacheWrite)/1e6;
+    result.netSavedUsd=((cacheRead+cacheWrite)*rates.input)/1e6-(result.readUsd??0)-(result.writeUsd??0);
   }
   return result;
 }

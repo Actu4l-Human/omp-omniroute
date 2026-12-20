@@ -35,6 +35,7 @@ const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.fa
 const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','permission_denied','model_not_found',
   'model_not_supported','model_shutdown','rate_limit_exceeded','client_disconnected','internal_server_error',
   'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error','stream_interrupted',
+  'upstream_http2_stream_error','upstream_stream_truncated',
   'context_length_exceeded','rate_limit_error','content_filter','data_inspection_failed','sensitive_words_detected',
   'moderation_blocked','billing_api_budget_exhausted'] as const;
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
@@ -83,7 +84,11 @@ export interface RequestRecord extends GatewayHints {
   emergencyFallback?:{from:string;to:string};
   contextWindow?:number; contextWindowBelowRequested?:true;
   measurement?:ContextMeasurement;
-  cacheWriteTier?:'short'|'long';
+  cacheWriteTier?:'short'|'long'|'split';
+  /** Included in cacheWrite, not additional tokens or a gateway tariff declaration. */
+  cacheWrite1hTokens?:number;
+  /** The adapter trimmed or omitted prompt content, independently of gateway compression. */
+  promptCompacted?:true;
   gatewayLatencyMs?:number;
   requestedCompression?:CompressionSetting|'other';
   compression?:{mode:typeof COMPRESSION_MODES[number];source:typeof COMPRESSION_SOURCES[number];beforeTokens?:number;afterTokens?:number};
@@ -483,7 +488,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       for(const [key,value] of Object.entries(obj(response.headers))){
         const name=key.toLowerCase();
         // Fetch joins repeats with commas, but response hooks can supply a plain record.
-        h[name]=inspect&&name.startsWith('x-codex-')&&Object.hasOwn(h,name)?undefined:value;
+        h[name]=inspect&&(name.startsWith('x-codex-')||name==='x-omniroute-prompt-compacted')&&Object.hasOwn(h,name)?undefined:value;
       }
       const cache=h['x-omniroute-cache'],hit=h['x-omniroute-cache-hit'];
       // Keep the explicit HIT accounting contract independent of local eligibility.
@@ -537,6 +542,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       info.contextWindow=headerInteger(h['x-omniroute-context-window'],1);
       if(info.contextWindow!==undefined&&requestedContextWindow!==undefined&&info.contextWindow<requestedContextWindow)info.contextWindowBelowRequested=true;
       info.compression=readCompression(h['x-omniroute-compression']);
+      if(info.status!==undefined && info.status>=200 && info.status<300 && h['x-omniroute-prompt-compacted']==='true')info.promptCompacted=true;
       const remap=readEffortRemap(h['x-omniroute-effort-applied'],secrets);
       if(remap)info.effortRemap=remap;
       info.gatewayVersion=text(h['x-omniroute-version']);
@@ -700,14 +706,21 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const interrupted=dispatched&&!emptyRetry&&(m.stopReason==='error'||m.stopReason==='aborted');
       const inStreamFailure=streamFailure&&m.stopReason==='error'&&(info.status===undefined||info.status>=200&&info.status<300);
       const failedAttempts=priorFailures+(failed||interrupted||inStreamFailure?1:0);
-      const ttl=obj(usage.cttl),short=(nonnegative(ttl.ephemeral5m)??0)>0,long=(nonnegative(ttl.ephemeral1h)??0)>0;
+      const ttl=obj(usage.cttl),five=ttl.ephemeral5m===undefined?0:ttl.ephemeral5m,hour=ttl.ephemeral1h===undefined?0:ttl.ephemeral1h;
+      const writes=usage.cacheWrite;
+      // Only a supplied, coherent split partitions writes. A partial or mixed
+      // split cannot establish a single cache expiry for the whole prompt.
+      const split=inspect && originalTotal!==null && !!(suppliedTokens&(1<<TOKEN_FIELDS.indexOf('cacheWrite'))) &&
+        tokenSources?.cacheWrite!=='unknown' && validTokenCounter(writes) && writes>0 &&
+        validTokenCounter(five) && validTokenCounter(hour) && five+hour<=writes;
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
         ...(inStreamFailure?{inStreamFailure:true,...(streamErrorCode?{streamErrorCode}:{})}:{}),
         ...(modelUnavailable&&m.stopReason==='error'?{gatewayErrorCode:'model_not_supported'}:{}),
         ...(!streamFailure&&info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
         ...(requestedCompression!==undefined?{requestedCompression}:{}),
         ...(ttftMs!==undefined?{ttftMs}:{}),
-        ...(originalTotal!==null && short!==long?{cacheWriteTier:long?'long':'short'}:{}),
+        ...(split && hour>0?{cacheWrite1hTokens:hour}:{}),
+        ...(split && five+hour>0?{cacheWriteTier:hour===writes?'long':five===writes?'short':'split'}:{}),
         ...(retries?{retries:{...retries,reasons:{...retries.reasons}}}:{}),
         ...(failedAttempts?{failedAttempts}:{}),
         ...(providerLatches?{providerLatches:{...providerLatches}}:{}),

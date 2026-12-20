@@ -4,6 +4,7 @@ import {isExplicitLegacyGeminiRow,modelTokenizers} from './model-metadata.ts';
 import {positiveInt,PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {RequestRecord,Tier} from './telemetry.ts';
 import {wireVision} from './vision-wire.ts';
+import {isReplayedRequest} from './context-metrics.ts';
 
 export type ModelTierInspection=Pick<RequestRecord,'requestedModel'|'requestedTier'|'servedTier'>;
 
@@ -161,6 +162,6 @@ export function contextEvidence(details:ModelMetadata,model?:Model,activeWindow?
     window,usableInput,outputCap,verifiedContext};
 }
 
-export function lastRoutedWindow(requests:readonly Pick<RequestRecord,'requestedModel'|'contextWindow'|'cacheHit'|'cacheStatus'>[],id:string):number|undefined {
-  return requests.find(row=>row.requestedModel===id && !row.cacheHit && row.cacheStatus!=='hit' && positiveInt(row.contextWindow)!==undefined)?.contextWindow;
+export function lastRoutedWindow(requests:readonly Pick<RequestRecord,'requestedModel'|'contextWindow'|'cacheHit'|'cacheStatus'|'cacheSyntheticLatency'|'idempotentReplay'>[],id:string):number|undefined {
+  return requests.find(row=>row.requestedModel===id && !isReplayedRequest(row) && positiveInt(row.contextWindow)!==undefined)?.contextWindow;
 }

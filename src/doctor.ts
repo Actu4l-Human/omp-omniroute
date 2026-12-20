@@ -11,11 +11,11 @@ import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
 import {SELF_STATUS_SKIPPED} from './usage.ts';
 import {wireVision} from './vision-wire.ts';
- import {describeRoles,displayModelId,roleSettings,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
+import {describeRoles,displayModelId,roleSettings,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
 
 export interface DoctorCheck {id:string;status:'ok'|'warning'|'error'|'unavailable';message?:string}
 type ReportCheck=DoctorCheck & {message:string};
- interface DoctorOverrides extends OverrideDiagnostics {
+interface DoctorOverrides extends OverrideDiagnostics {
  omittedUnmatched?:number;
 }
 export interface DoctorReport {

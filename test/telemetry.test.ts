@@ -928,6 +928,47 @@ test('model rejection proof belongs to the final failed attempt, not a host stat
   assert.equal(o.finish({stopReason:'error'},10).gatewayErrorCode,undefined,'evidence from separate frames cannot combine');
 });
 
+test('prompt trimming is independent of compression and belongs only to the response that disclosed it',()=>{
+  const marker='X-OmniRoute-Prompt-Compacted';
+  for(const content of ['application/json','text/event-stream']){
+    const o=createRequestObserver('combo/fixture','estimated',0);
+    o.response({status:200,headers:{[marker]:'true','content-type':content,'x-omniroute-compression':'off; source=off'}});
+    const first=o.finish({stopReason:'stop'},80);
+    assert.equal(first.promptCompacted,true);
+    assert.equal(first.compression?.mode,'off');
+    o.discarded({usage:{totalTokens:30}},'provider-error');
+    o.payload({});
+    o.response({status:200,headers:{}});
+    assert.equal(o.finish({stopReason:'stop'},90).promptCompacted,undefined);
+  }
+  for(const [headers,status,inspect] of [
+    [{[marker]:'false'},200,true],[{[marker]:'true, true'},200,true],
+    [{[marker]:'private-content',[marker.toLowerCase()]:'true'},200,true],
+    [{[marker]:'true'},403,true],[{[marker]:'true'},200,false],
+  ] as const){
+    const o=createRequestObserver('combo',undefined,0,[],inspect);
+    o.response({status,headers});
+    const row=o.finish({stopReason:'error'},80);
+    assert.equal(row.promptCompacted,undefined);
+    assert.doesNotMatch(JSON.stringify(row),/private-content/);
+  }
+});
+
+test('relay interruptions disclose only the final allowlisted code, not the error or partial output',()=>{
+  for(const code of ['upstream_http2_stream_error','upstream_stream_truncated','upstream_stream_truncated private']){
+    const o=createRequestObserver('combo',undefined,0);
+    o.response({status:200,headers:{}});
+    o.sse(JSON.stringify({type:'error',error:{code,message:'private diagnostic'}}));
+    const row=o.finish({stopReason:'error'},30);
+    assert.equal(row.inStreamFailure,true);
+    assert.equal(row.streamErrorCode,code.endsWith('private')?undefined:code);
+    assert.doesNotMatch(JSON.stringify(row),/private/);
+    o.payload({});
+    o.response({status:200,headers:{}});
+    assert.equal(o.finish({stopReason:'stop'},40).streamErrorCode,undefined);
+  }
+});
+
 test('final gateway routing and compression evidence contains only bounded aggregates and public routes',()=>{
   const o=createRequestObserver('combo/fixture','estimated',0,['private-model'],true,128000);
   o.payload({temperature:0,reasoning:{summary:'concise'}});

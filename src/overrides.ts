@@ -3,8 +3,7 @@ import {isAbsolute} from 'node:path';
 import type {ModelPromptCache,ModelTokenizer} from '@oh-my-pi/pi-ai';
 import {cacheTiers,exactMetadataId,maxCacheSeconds,modelTokenizers} from './model-metadata.ts';
 import {unsafeDisplayText} from './redaction.ts';
- import {isPublicModelRow,modelMigration,uniqueCatalogRows} from './selector-migrations.ts';
-import type {MigrationHint} from './selector-migrations.ts';
+import {isPublicModelRow,modelMigration,uniqueCatalogRows,type MigrationHint} from './selector-migrations.ts';
 
 export const SPEECH_FORMATS = ['mp3','wav','pcm','opus','aac','flac'] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
@@ -43,22 +42,22 @@ export interface ModelOverride {
   pricingStatus?: 'estimated' | 'unknown' | 'variable';
 }
 export type ModelOverrides = Record<string, ModelOverride>;
- export interface OverrideDiagnostics {matched:number;unmatched:({id:string}&MigrationHint)[]}
+export interface OverrideDiagnostics {matched:number;unmatched:({id:string}&MigrationHint)[]}
 
 interface OverrideEvidence {rows:readonly unknown[];absenceUsable:boolean}
 export function auditOverrides(overrides:ModelOverrides,ids:Iterable<string>,evidence?:OverrideEvidence):OverrideDiagnostics {
   const available=ids instanceof Set?ids:new Set(ids);
   // Count raw exact matches even when this snapshot cannot prove absence.
   const exact=evidence?.absenceUsable?uniqueCatalogRows(evidence.rows):undefined;
-   const diagnostics:OverrideDiagnostics={matched:0,unmatched:[]};
-   for(const id of Object.keys(overrides)) {
-     if(available.has(id)){diagnostics.matched++;continue;}
-     const stripped=id.startsWith('omniroute/')?id.slice('omniroute/'.length):undefined;
-     if(stripped!==undefined && available.has(stripped)){
-       const row=exact?.(stripped);
-       diagnostics.unmatched.push(!evidence || row && isPublicModelRow(row)?{id,suggestedId:stripped}:{id});
-     }else diagnostics.unmatched.push({id,...(exact?modelMigration(stripped??id,available,exact):undefined)});
-   }
+  const diagnostics:OverrideDiagnostics={matched:0,unmatched:[]};
+  for(const id of Object.keys(overrides)) {
+    if(available.has(id)){diagnostics.matched++;continue;}
+    const stripped=id.startsWith('omniroute/')?id.slice('omniroute/'.length):undefined;
+    if(stripped!==undefined && available.has(stripped)){
+      const row=exact?.(stripped);
+      diagnostics.unmatched.push(!evidence || row && isPublicModelRow(row)?{id,suggestedId:stripped}:{id});
+    }else diagnostics.unmatched.push({id,...(exact?modelMigration(stripped??id,available,exact):undefined)});
+  }
   return diagnostics;
 }
 const MAX_BYTES=256*1024;

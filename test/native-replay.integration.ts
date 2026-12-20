@@ -99,6 +99,18 @@ async function exchange(target:Model,inspectRequests:boolean,replies:Response[],
   return {result,record:records[0]!,discarded};
 }
 
+test('the native Chat response hook preserves an adapter trim independently of gateway compression and billing',async()=>{
+  const reply=chatReply(pricedChat,'web-fixture','ok',{prompt_tokens:10,completion_tokens:1,total_tokens:11,cost:0.001});
+  reply.headers.set('X-OmniRoute-Provider','chatgpt-web');
+  reply.headers.set('X-OmniRoute-Prompt-Compacted','true');
+  reply.headers.set('X-OmniRoute-Compression','off; source=off');
+  const {result,record}=await exchange(pricedChat,true,[reply]);
+  expect(result).toMatchObject({stopReason:'stop',usage:{totalTokens:11,cost:{total:0.001}}});
+  expect(record).toMatchObject({promptCompacted:true,compression:{mode:'off',source:'off'},upstreamProvider:'chatgpt-web',
+    cost:{source:'reported',usd:0.001}});
+  expect(summarizeRequests([record]).cache.promptCompactions).toBe(1);
+});
+
 for(const [included,native] of [[false,false],[true,false],[true,true]] as const){
   test(`[R14] translated Chat prices cache writes once (included=${included}, native counter=${native})`,async()=>{
     const usage={prompt_tokens:included?2100:100,completion_tokens:10,total_tokens:included?2110:110,
@@ -298,7 +310,7 @@ for(const target of [pricedChat,pricedResponses]){
     const next=target===pricedChat?chatReply(target,'replacement','ok',
       {prompt_tokens:8,completion_tokens:1,total_tokens:9,cost:0.001}):
       completedResponses({input_tokens:8,output_tokens:1,total_tokens:9,cost:0.001},target);
-    const replaysRelayFailure=Bun.semver.satisfies(sdkVersion,'>=19.8.6');
+    const replaysRelayFailure=Bun.semver.satisfies(sdkVersion,'>=19.8.5');
     const {result,record,discarded}=await exchange(target,true,replaysRelayFailure?[first,next]:[first]);
     if(!replaysRelayFailure){
       expect(result).toMatchObject({stopReason:'error',content:[]});
@@ -367,6 +379,7 @@ for(const target of [pricedChat,pricedResponses]){
       const {result,record}=await exchange(target,true,[completed(mixedUsage(10,native))]);
       expect(result.stopReason).toBe('stop');
       expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
+      expect(record.cacheWrite1hTokens).toBe(1600);
       // $/M: 100 input + 10×2 output + 40×0.25 reads + 400×3 five-minute + 1600×2 one-hour.
       expect(record.estimatedUsd).toBeCloseTo(0.00453,12);
       expect(record.cost.source).toBe('estimated');
@@ -399,6 +412,7 @@ for(const target of [pricedChat,pricedResponses]){
       expect(result.usage.cost.total).toBeCloseTo(settled?0.001:0.00001,12);
       expect(record.ompTotalUsd).toBe(result.usage.cost.total);
       expect(record.estimatedUsd).toBeCloseTo(settled?0.00453:0.00001,12);
+      expect(record.cacheWrite1hTokens).toBe(settled?1600:undefined);
       expect(record.cost.source).toBe(settled?'reported':'estimated');
       expect(record.cost.usd).toBeCloseTo(settled?0.001:0.00001,12);
       ledger.appendMessage(result);

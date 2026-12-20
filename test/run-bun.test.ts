@@ -144,6 +144,17 @@ test('A fresh CLI profile discovers only OmniRoute, not unrelated built-in endpo
   }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
 });
 
+test('an invalid package fails at extraction, not discovery, and never reports a successful smoke',{timeout:40000},async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omp-bun-bad-package-'));
+  try{
+    await writeFile(join(root,'broken package.tgz'),'not an npm package');
+    const result=await launch(root,await testEnvironment(root),[smoke,'broken package.tgz']);
+    assert.notEqual(result.code,0);
+    assert.match(result.stderr,/packed extension extraction failed.*tar exit [1-9]\d*.*\d+ ms/i);
+    assert.doesNotMatch(result.stdout,/CLI smoke test passed|CLI stdio specialties/);
+  }finally{await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+});
+
 test('CLI smoke rejects a bare executable even when npm shadows omp on PATH',{timeout:40000},async()=>{
   const root=await mkdtemp(join(tmpdir(),'omp-bun-shadow-test-'));
   try{

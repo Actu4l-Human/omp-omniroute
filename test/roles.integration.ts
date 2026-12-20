@@ -17,7 +17,7 @@ import type {ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {chooseModel,resolveModelTarget} from '../src/model-inspector.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
-import {kimiReplacement} from '../src/role-diagnostics.ts';
+import {modelMigration,uniqueCatalogRows} from '../src/selector-migrations.ts';
 import {roleCommands} from '../src/roles.ts';
 import {wireVision} from '../src/vision-wire.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
@@ -65,9 +65,10 @@ const noWrite=async()=>assert.fail('inspection prompted for a write');
 
 test('suggests only a visible exact API replacement, never a Coding or Web route',()=>{
  const visible=new Set(['kimi/k2-test','kimi/k3-test','moonshot/k3-test','kimi-coding/k2-test','kimi-web/k2-test']);
- assert.equal(kimiReplacement('moonshot/k2-test',visible),'kimi/k2-test');
+ const exact=uniqueCatalogRows([...visible].map(id=>({id})));
+ assert.equal(modelMigration('moonshot/k2-test',visible,exact)?.suggestedId,'kimi/k2-test');
  for(const id of ['moonshot/k3-test','moonshot/missing','moonshot/','kimi-coding/k2-test','moonshot-web/k2-test','kimi-web/k2-test']){
-  assert.equal(kimiReplacement(id,visible),undefined,id);
+  assert.equal(modelMigration(id,visible,exact),undefined,id);
  }
 });
 
