@@ -166,6 +166,18 @@ test('audits exact unique override keys and only suggests existing stripped prov
   assert.deepEqual(overrides,before);
   assert.deepEqual(auditOverrides({},['vendor/a']),{matched:0,unmatched:[]});
 });
+ test('override keys for retired or stacked selectors never apply to their replacement rows',async()=>{
+  const old={'cc/cc/claude-opus-4-8':{name:'Local ghost',capabilities:{reasoning:false}},
+   'gh/mai-code-1.1-flash':{max_output_tokens:123},'tasw/hunyuan':{name:'Retired route'}};
+  await withFile(JSON.stringify(old),async path=>{
+    const overrides=await loadOverrides(path);
+    const claude={id:'cc/claude-opus-4-8',owned_by:'claude',custom:true,name:'Gateway overlay',capabilities:{reasoning:true}};
+    const copilot={id:'gh/mai-code-2-flash',owned_by:'github',max_output_tokens:128000};
+    assert.deepEqual(applyOverridesToRow(claude,overrides),{effective:claude});
+    assert.deepEqual(applyOverridesToRow(copilot,overrides),{effective:copilot});
+    assert.equal(applyOverridesToRow({...claude,id:'cc/cc/claude-opus-4-8'},overrides).effective.name,'Local ghost');
+  });
+ });
 test('loader errors identify the setting and remedy without exposing paths or invalid contents',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'private-overrides-'));
   try {

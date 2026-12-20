@@ -17,6 +17,7 @@ import type {ModelOverrides} from './overrides.ts';
 import {containsCredential} from './redaction.ts';
 import type {Registration} from './registration.ts';
 import {preservesWireId} from './model-diagnostics.ts';
+ import {modelMigration,moonshotSuccessor,retiredSelectorReason,uniqueCatalogRows,type MigrationHint,type MigrationReason} from './selector-migrations.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
 const providers=[PROVIDER,speechProvider,`${PROVIDER}-systemone`,`${PROVIDER}-decisions`];
@@ -28,9 +29,10 @@ const kinds=['chat','tiny','image','tts','stt','judge','search','embedding','rer
 type Kind=(typeof kinds)[number];
 type Effort=(typeof efforts)[number];
 type Secrets=readonly (string|undefined)[];
-type RoleIssue='retired-claude-web'|'cached-not-listed'|'not-in-catalog'|'catalog-absence-unconfirmed'|
- 'discovery-rejected'|'incompatible-kind'|'vision-unsupported'|'vision-unverified'|'tools-unsupported'|'effort-unsupported'|
- 'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp'|'wire-id-overridden';
+ type RoleIssue=MigrationReason|
+ 'cached-not-listed'|'not-in-catalog'|'catalog-absence-unconfirmed'|'discovery-rejected'|
+ 'incompatible-kind'|'vision-unsupported'|'vision-unverified'|'tools-unsupported'|'effort-unsupported'|
+  'speed-unsupported'|'speed-unverified'|'speed-ignored-by-role'|'audio-companion-missing'|'not-available-in-omp'|'wire-id-overridden';
 interface RoleTarget {provider:string;id:string;kind?:Kind}
 interface RoleSelector extends RoleTarget {
  effort?:Effort;speed?:Speed;suggestedId?:string;issues:RoleIssue[];rejections?:CatalogSkipReason[];
@@ -71,18 +73,10 @@ export function configuredPatterns(value:string|undefined,roles:Readonly<Record<
  }})??value.split(',').map(pattern=>pattern.trim()).filter(Boolean)).slice(0,maxPatterns);
 }
 
-/** Only the consolidated API prefix changed. Don't guess or suggest a route that is not listed. */
+ /** Match the consolidated Kimi API prefix only, not other Kimi routes. */
 export function kimiReplacement(id:string,visible:ReadonlySet<string>):string|undefined {
- if(!/^moonshot\/[^/]+$/.test(id) || visible.has(id))return;
- const replacement=`kimi/${id.slice('moonshot/'.length)}`;
- return visible.has(replacement)?replacement:undefined;
-}
-
-const retiredIds:Record<string,true>={'claude-fable-5-1':true,'claude-fable-5':true,'claude-opus-5':true,
- 'claude-opus-4-8':true,'claude-opus-4-7':true,'claude-opus-4-6':true,'claude-sonnet-4-6':true,'claude-haiku-4-5-20251001':true};
-export function retiredClaudeWebId(id:string):boolean {
- const slash=id.indexOf('/');
- return slash>0 && (id.slice(0,slash)==='cw' || id.slice(0,slash)==='claude-web') && Object.hasOwn(retiredIds,id.slice(slash+1));
+ const replacement=moonshotSuccessor(id);
+ if(replacement && !visible.has(id) && visible.has(replacement))return replacement;
 }
 
 export function displayModelId(value:unknown,secrets:Secrets):value is string {
@@ -241,13 +235,11 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  const edited=asRecord(preset?.roles);
  const configuredRoles=modules?.[3]?.cfgModelRoles;
  const underlying=edited && configuredRoles && settings?asRecord(settings.underlyingValue?.(configuredRoles)):undefined;
- const localIds=view?.catalogCurrent && local?new Set([...local.metadata.keys(),...local.rejections.keys()]):undefined;
- const visible=live?.absenceUsable?live.ids:localIds;
- function replacement(id:string){
-  if(!visible)return;
-  const candidate=kimiReplacement(id,visible);
-  if(candidate && (live || local?.metadata.has(candidate)))return candidate;
- }
+ const visible=live?live.absenceUsable?live.ids:undefined:view?.catalogCurrent && local?{
+  has:(id:string)=>local.metadata.has(id) || local.rejections.has(id) || !!local.video?.has(id) || !!local.moderation?.has(id),
+ }:undefined;
+ const exact=live?uniqueCatalogRows(live.payload.data):(id:string)=>local?.rejections.get(id)?.includes('duplicate')?
+  undefined:local?.metadata.get(id)?.raw;
  const cached=new Map<string,Map<string,Model>>();
  for(const name of providers){
   const models=registry?.getProviderModels?.(name);
@@ -260,6 +252,13 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   return cached.get(name)?.has(id) || name===current?.provider && current.id===id ||
    (name===speechProvider ? local?.speechTwins?.has(id) : name===PROVIDER && (live?.ids.has(id)||local?.metadata.has(id)||local?.rejections.has(id)));
  }
+ const migrations=new Map<string,MigrationHint|undefined>();
+ function migration(id:string){
+  // The host roster can also contain a user-defined model with the old ID.
+  if(!visible || cached.get(PROVIDER)?.has(id) || current?.provider===PROVIDER && current.id===id)return;
+  if(!migrations.has(id))migrations.set(id,modelMigration(id,visible,exact));
+  return migrations.get(id);
+ }
  // Always try the exact ID before OMP's optional routing/effort suffixes. An
  // unqualified selector is in scope only if we have evidence it names this gateway.
  function parse(pattern:string):ParsedSelector|undefined {
@@ -270,7 +269,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   const name=qualified?prefix:PROVIDER;
   let id=qualified?pattern.slice(slash+1):pattern;
   let effort:Effort|undefined,speed:Speed|undefined;
-  for(let i=0;i<2 && !known(name,id) && (name!==PROVIDER || !replacement(id));i++){
+  for(let i=0;i<2 && !known(name,id) && (name!==PROVIDER || !migration(id)?.suggestedId);i++){
    const colon=id.lastIndexOf(':');
    if(colon<=0)break;
    const suffix=id.slice(colon+1),level=splitEffort(suffix);
@@ -280,7 +279,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    else break;
    id=id.slice(0,colon);
   }
-  if(!safeId(id) || (!qualified && !known(name,id) && !retiredClaudeWebId(id) && !replacement(id)))return;
+  if(!safeId(id) || (!qualified && !known(name,id) && !retiredSelectorReason(id) && !migration(id)))return;
   return {provider:name,id,...(effort?{effort}:{}),...(speed?{speed}:{}),
    ...(qualified && id==='*' && !speed?{scopePattern:pattern}:{})};
  }
@@ -363,7 +362,11 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   if(routeTargets.length>maxSelectors)assignment.omittedSelectors=routeTargets.length-maxSelectors;
   const limited=routeTargets.slice(0,maxSelectors);
   const shadowed=assignment.presetOverride==='shadowed'?editedTargets.slice(0,maxSelectors):[];
-  for(const {id,provider:name,scopePattern} of [...limited,...shadowed])if(!scopePattern && (name===PROVIDER || name===speechProvider))ids.add(id);
+  for(const {id,provider:name,scopePattern} of [...limited,...shadowed])if(!scopePattern && (name===PROVIDER || name===speechProvider)){
+   ids.add(id);
+   const suggestion=live && name===PROVIDER?migration(id)?.suggestedId:undefined;
+   if(safeId(suggestion))ids.add(suggestion);
+  }
   if(role==='vision' && resolvedTarget?.provider===PROVIDER)ids.add(resolvedTarget.id);
   prepared.push({assignment,targets:limited,shadowed,resolvedModel:resolvedTarget?model:undefined});
  }
@@ -418,7 +421,12 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    const row=registered??mapped??localRow;
    const issues:RoleIssue[]=[];
    if((primary || companion) && registered && !preservesWireId(registered))issues.push('wire-id-overridden');
-   if((primary || companion) && retiredClaudeWebId(id))issues.push('retired-claude-web');
+   const migrationHint=primary && !registered?migration(id):undefined;
+   const candidate=migrationHint?.suggestedId;
+   const suggestedId=safeId(candidate) && (!live || liveProjection?.metadata.has(candidate))?candidate:undefined;
+   const reason=migrationHint?.reason;
+   if(reason && (reason!=='legacy-stacked-alias' || suggestedId))issues.push(reason);
+   if(companion && !registered && migration(id)?.reason==='retired-claude-web')issues.push('retired-claude-web');
    const rejections=primary||companion?(liveProjection?.rejections.get(id)??(!live?local?.rejections.get(id):undefined)):undefined;
    if(rejections?.length && !mappedKind && (!registered || live?.ids.has(id)))issues.push('discovery-rejected');
    const listed=live?.ids.has(id)??(primary?local?.metadata.has(id)||local?.rejections.has(id):local?.speechTwins?.has(id));
@@ -458,8 +466,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    }
    if((unresolved || view && available && !available.some(model=>model.provider===name && model.id===id)) &&
     (mappedKind || localCatalogKind) && !issues.includes('discovery-rejected'))issues.push('not-available-in-omp');
-   const suggestedId=primary?replacement(id):undefined;
-   return {...target,...(kind?{kind}:{}),issues,...(vision?{vision}:{}),...(rejections?.length?{rejections}:{}),...(safeId(suggestedId)?{suggestedId}:{})};
+   return {...target,...(kind?{kind}:{}),issues,...(vision?{vision}:{}),...(rejections?.length?{rejections}:{}),...(suggestedId?{suggestedId}:{})};
  }
  for(const {assignment,targets:scoped,shadowed,resolvedModel} of prepared){
   let exactVision=false;

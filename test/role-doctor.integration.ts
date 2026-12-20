@@ -120,6 +120,54 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   });
 });
 
+ test('role diagnostics only suggest fresh exact gateway IDs and never change role settings',async()=>{
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});
+  const settings=Settings.isolated({modelRoles:{plan:'omniroute/cc/cc/claude-opus-4-8:high',
+    task:'omniroute/gh/mai-code-1.1-flash',commit:'omniroute/tasw/hunyuan',
+    advisor:'omniroute/claude-web/claude-opus-4-8',vision:'omniroute/cc/cc/private'}});
+  const replacement={id:'cc/claude-opus-4-8',owned_by:'claude',root:'claude-opus-4-8',parent:null,custom:true};
+  const data=[replacement,{id:'gh/mai-code-2-flash',owned_by:'github',root:'mai-code-2-flash',parent:null},
+    {id:'cc/private',owned_by:'claude',root:'private',parent:null,custom:true}];
+  const ctx={cwd:settings.getCwd(),modelRegistry:{getAvailable:()=>[],getProviderModels:()=>[]}} as unknown as ExtensionCommandContext;
+  const live=(rows:typeof data,fresh:boolean)=>({payload:{data:rows},ids:new Set(rows.map(row=>row.id)),absenceUsable:fresh});
+  const describe=(rows:typeof data,fresh:boolean)=>withActiveSettings(settings,()=>roleDiagnostics.describeRoles({ctx},config,['private'],live(rows,fresh)));
+  const select=(report:roleDiagnostics.RoleDiagnostics,role:string)=>report.assignments.find(row=>row.role===role)?.selectors[0];
+  const fresh=await describe(data,true);
+  expect(select(fresh,'plan')).toMatchObject({id:'cc/cc/claude-opus-4-8',effort:'high',suggestedId:replacement.id});
+  expect(select(fresh,'plan')?.issues).toContain('legacy-stacked-alias');
+  expect(select(fresh,'task')?.suggestedId).toBe('gh/mai-code-2-flash');
+  expect(select(fresh,'task')?.issues).toContain('retired-copilot-mai-code-1.1-flash');
+  expect(select(fresh,'commit')?.issues).toContain('retired-tencent-aistudio-web');
+  expect(select(fresh,'commit')?.suggestedId).toBeUndefined();
+  expect(select(fresh,'advisor')?.issues).toContain('retired-claude-web');
+  expect(JSON.stringify(fresh)).not.toContain('private');
+  const stale=await describe(data,false);
+  expect(select(stale,'plan')?.suggestedId).toBeUndefined();
+  expect(select(stale,'task')?.issues).not.toContain('retired-copilot-mai-code-1.1-flash');
+  const host=await withActiveSettings(settings,()=>roleDiagnostics.roleSettings(ctx));
+  const catalog=mapCatalog({data},config);
+  const localView={host,catalog,catalogCurrent:true,hasSecret:(id:string)=>id.includes('private')};
+  const local=await roleDiagnostics.describeRoles({ctx},config,[],undefined,localView);
+  expect(select(local,'plan')?.suggestedId).toBe(replacement.id);
+  const staleLocal=await roleDiagnostics.describeRoles({ctx},config,[],live(data,false),localView);
+  expect(select(staleLocal,'plan')?.suggestedId).toBeUndefined();
+  const filtered=await withActiveSettings(settings,()=>roleDiagnostics.describeRoles({ctx},
+    {...config,exclude:['cc/claude-*']},['private'],live(data,true)));
+  expect(select(filtered,'plan')?.suggestedId).toBeUndefined();
+  const custom=buildModel({id:'cc/cc/claude-opus-4-8',provider:'omniroute',name:'Local model',
+    api:'openai-completions',baseUrl:config.baseUrl,reasoning:false,input:['text'],contextWindow:8192,maxTokens:2048,
+    cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
+  const localCustomCtx={...ctx,modelRegistry:{getAvailable:()=>[custom],getProviderModels:()=>[custom]}} as unknown as ExtensionCommandContext;
+  const localCustom=await withActiveSettings(settings,()=>roleDiagnostics.describeRoles({ctx:localCustomCtx},config,['private'],live(data,true)));
+  expect(select(localCustom,'plan')?.suggestedId).toBeUndefined();
+  expect(select(localCustom,'plan')?.issues).not.toContain('legacy-stacked-alias');
+  const present=await describe([...data,{...replacement,id:'cc/cc/claude-opus-4-8',root:'cc/claude-opus-4-8'},
+    {id:'claude-web/claude-opus-4-8',owned_by:'custom',root:'claude-opus-4-8',parent:null,custom:true}],true);
+  expect(select(present,'plan')?.suggestedId).toBeUndefined();
+  expect(select(present,'advisor')?.issues).not.toContain('retired-claude-web');
+  expect(settings.getModelRole('plan')).toBe('omniroute/cc/cc/claude-opus-4-8:high');
+ });
+
 test('affected roles uses scoped exact current references and expands saved role aliases without model or credential lookups',async()=>{
   const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});
   const row={id:'team/chat',context_length:8192},literal={id:'team/chat:fast'};

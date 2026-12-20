@@ -11,12 +11,11 @@ import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
 import {SELF_STATUS_SKIPPED} from './usage.ts';
 import {wireVision} from './vision-wire.ts';
-import {describeRoles,displayModelId,retiredClaudeWebId,kimiReplacement,roleSettings,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
+ import {describeRoles,displayModelId,roleSettings,type RoleCatalog,type RoleContext,type RoleDiagnostics} from './role-diagnostics.ts';
 
 export interface DoctorCheck {id:string;status:'ok'|'warning'|'error'|'unavailable';message?:string}
 type ReportCheck=DoctorCheck & {message:string};
-interface DoctorOverrides extends OverrideDiagnostics {
- unmatched:(OverrideDiagnostics['unmatched'][number]&{reason?:'retired-claude-web'})[];
+ interface DoctorOverrides extends OverrideDiagnostics {
  omittedUnmatched?:number;
 }
 export interface DoctorReport {
@@ -314,16 +313,13 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   report.checks.push({id:'authentication',status:denied || failure?.code==='config'?'error':'warning',message:denied?`Catalog access denied (HTTP ${failure.status}); check your API key and permissions.`:'Credentials could not be validated.'});
   return finish();
  }
- if(overrides){
-  const audit=auditOverrides(overrides,catalogIds);
+ if(overrides && roleCatalog){
+  const audit=auditOverrides(overrides,catalogIds,{rows:roleCatalog.payload.data,absenceUsable:roleCatalog.absenceUsable});
   const unmatched:DoctorOverrides['unmatched']=[];
-  for(const {id,suggestedId} of audit.unmatched){
+  for(const {id,suggestedId,reason} of audit.unmatched){
    if(unmatched.length===24)break;
    if(!displayModelId(id,secrets))continue;
-   const rawId=id.startsWith('omniroute/')?id.slice('omniroute/'.length):id;
-   const suggestion=suggestedId??(roleCatalog?.absenceUsable?kimiReplacement(rawId,catalogIds):undefined);
-   unmatched.push({id,...(displayModelId(suggestion,secrets)?{suggestedId:suggestion}:{}),
-    ...(retiredClaudeWebId(rawId)?{reason:'retired-claude-web'}:{})});
+   unmatched.push({id,...(displayModelId(suggestedId,secrets)?{suggestedId}:{}),...(reason?{reason}:{})});
   }
   const total=audit.unmatched.length;
   report.overrides={matched:audit.matched,unmatched,...(total>unmatched.length?{omittedUnmatched:total-unmatched.length}:{})};
