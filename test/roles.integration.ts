@@ -80,7 +80,9 @@ test('validates missing API selectors, literal suffix IDs and unsupported modifi
  assert.match(rows,/moonshot\/k2-test.*suggest.*kimi\/k2-test/i);
  assert.doesNotMatch(JSON.stringify(reports[0].rows.find(row=>row.cells[0]==='slow')),/speed.unsupported/i);
  assert.match(JSON.stringify(reports[0].rows.find(row=>row.cells[0]==='smol')),/speed/i);
- assert.match(JSON.stringify(reports[0].rows.find(row=>row.cells[0]==='task')),/effort.*unsupported/i);
+ const task=reports[0].rows.find(row=>row.cells[0]==='task')!;
+ assert.equal(task.cells[3],`omniroute/${base}`);
+ assert.ok(task.details?.some(detail=>detail.includes('configured effort high') && detail.includes('effort-unsupported')));
  assert.equal(settings.getModelRole('advisor'),'omniroute/moonshot/k2-test');
 });
 
@@ -123,37 +125,51 @@ test('wildcard comparison does not substitute a specific model that the role res
 });
 
 test('native role inspection follows the host fallback and never exposes unverified routes without a configured pool',async()=>{
- const settings=Settings.isolated({modelRoles:{task:`omniroute/missing-never,omniroute/${better}`,advisor:'@task',
+ const task=`omniroute/missing-never,omniroute/${better}:high,omniroute/${better}:low`;
+ const settings=Settings.isolated({modelRoles:{task,advisor:'@task',
   slow:'other/kimi/not-in-gateway',vision:`omniroute/${base}`,plan:`omniroute/${literal}`}});
+ const revision=settings.revision;
  const reports:OperationReport[]=[],notices:string[]=[];
- const available=[...models];
+ const available=models.map(row=>row.id===better?buildModel({...row,reasoning:true,thinking:{mode:'effort',efforts:['low','high']}}):row);
  const registry={mirrorInputs:()=>({settings}),getAvailable:()=>available,getProviderModels:(provider:string)=>available.filter(m=>m.provider===provider)};
- const ctx={cwd:settings.getCwd(),mode:'print',hasUI:false,modelRegistry:registry,
+ const ctx={cwd:settings.getCwd(),mode:'tui',hasUI:true,agent:{kind:'main'},modelRegistry:registry,
   models:createExtensionModelQuery(registry as never,settings,()=>models[0])} as unknown as ExtensionCommandContext;
- const op={ctx,profileDir:settings.getAgentDir(),config,catalog,current:()=>true,catalogCurrent:()=>true,hasSecret:()=>false,safe:String,
+ const op={ctx,interactive:true,profileDir:settings.getAgentDir(),config,catalog,current:()=>true,catalogCurrent:()=>true,hasSecret:()=>false,safe:String,
   notify:(message:string)=>notices.push(message),report:async(report:OperationReport)=>{reports.push(report);}} as unknown as Operation;
  const tool=inspectionActions.find(action=>action.name==='omniroute_route')!;
+ const toolOp={...op,fromTool:true,getThinkingLevel:()=>assert.fail('A tool must not project current parent effort')};
  await withActiveSettings(settings,async()=>{
-  await routingCommands[0].run(op,'@advisor');
-  await tool.run(op,{role:'task'});
-  await tool.run(op,{role:'plan'});
-  assert.deepEqual(reports.map(r=>r.rows[0].cells[0]),[`omniroute/${better}`,`omniroute/${better}`,`omniroute/${literal}`]);
+  for(const [level,evidence] of [['low','low'],['off','off'],[undefined,'unavailable'],['auto','unavailable']] as const){
+   await routingCommands[0].run({...op,getThinkingLevel:()=>level} as Operation,'@advisor');
+   const report=reports.pop()!;
+   assert.equal(report.rows[0].cells[0],`omniroute/${better}`);
+   assert.equal(report.rows[0].cells[report.headers.indexOf('Configured effort')],'high → low');
+   assert.ok(report.notes?.some(note=>new RegExp(`^Current parent effort: ${evidence}\\b`,'i').test(note)));
+   assert.doesNotMatch(report.headers.join(' '),/actual|effective/i);
+  }
+  await tool.run(toolOp,{role:'task'});
+  await tool.run(toolOp,{role:'plan'});
+  assert.deepEqual(reports.map(r=>r.rows[0].cells[0]),[`omniroute/${better}`,`omniroute/${literal}`]);
+  assert.deepEqual(reports.map(r=>r.rows[0].cells[r.headers.indexOf('Configured effort')]),['high → low','—']);
+  assert.doesNotMatch(reports[0].notes!.join(' '),/current parent effort/i);
   assert.match(JSON.stringify(reports[0]),/native|OMP resolves/i);
   assert.doesNotMatch(JSON.stringify(reports),/missing-never|not-in-gateway/);
   for(const role of ['slow','vision','not-known','constructor']){
    await routingCommands[0].run(op,role);
-   assert.equal(reports.length,3,role);
+   assert.equal(reports.length,2,role);
   }
   // OMP can memoize a resolved model against the same available-model array.
   // The current registered target still has to match at the time of reporting.
   available[1]={...available[1],contextWindow:null};
-  await tool.run(op,{role:'task'});
-  assert.equal(reports[3].rows[0].cells[1],'unknown');
+  await tool.run(toolOp,{role:'task'});
+  assert.equal(reports[2].rows[0].cells[1],'unknown');
   available[1]={...available[1],requestModelId:'hidden-route'};
-  await tool.run(op,{role:'task'});
-  assert.equal(reports.length,4);
+  await tool.run(toolOp,{role:'task'});
+  assert.equal(reports.length,3);
   assert.doesNotMatch(JSON.stringify(notices),/hidden-route|not-in-gateway|missing-never/);
   assert.equal(settings.getModelRole('advisor'),'@task');
+  assert.equal(settings.getModelRole('task'),task);
+  assert.equal(settings.revision,revision);
  });
 });
 
@@ -205,7 +221,7 @@ test('previews switching and clearing a scoped preset, including native retry or
   const file=join(profile,'config.yml'),overlay=join(root,'override.yml');
   const original={modelRoles:{default:`omniroute/${base}`,slow:`omniroute/${base}`,plan:'@advisor',advisor:'@default',commit:`omniroute/${literal}`},
    enabledModels:['@plan',`omniroute/${literal}`],modelPresets:{work:{modelRoles:{slow:`omniroute/${better}`}},
-    next:{modelRoles:{default:`omniroute/${better}:high`,slow:null,task:`omniroute/${literal}`,advisor:'@default'}},clear:{modelRoles:{default:`omniroute/${literal}`}}},
+    next:{modelRoles:{default:`omniroute/${better}:high`,slow:null,task:`omniroute/${better}:high`,advisor:'@default'}},clear:{modelRoles:{default:`omniroute/${literal}`}}},
    retry:{fallbackChains:{'omniroute/*':[`omniroute/${base}`],[`omniroute/${better}:high`]:[`omniroute/${literal}`,'other/kimi/not-in-gateway'],
     [ `omniroute/${base}`]:[],task:[]}}};
   const raw=JSON.stringify(original);
@@ -226,7 +242,9 @@ test('previews switching and clearing a scoped preset, including native retry or
   const [next,clear,literalClear]=h.reports;
   const role=(report:OperationReport,name:string)=>report.rows.find(row=>row.cells[0]===name)!;
   assert.match(role(next,'default').cells[1],/kimi\/k2-test:fast/);
-  assert.match(role(next,'default').cells[2],/kimi\/k3-test.*high.*preset.*overlay/i);
+  assert.match(role(next,'default').cells[2],/kimi\/k3-test.*configured effort high.*preset.*overlay/i);
+  assert.match(role(next,'task').cells[2],/kimi\/k3-test.*configured effort high/i);
+  assert.match(next.notes!.join(' '),/19\.8\.5\+.*subagent.*parent.*off.*floor.*\^model:level/i);
   assert.match(JSON.stringify(role(next,'slow')),/cleared|unset/);
   assert.match(JSON.stringify(role(next,'plan')),/kimi\/k3-test/);
   assert.match(JSON.stringify(role(next,'vision')),/enabledModels|unavailable|not-available/);

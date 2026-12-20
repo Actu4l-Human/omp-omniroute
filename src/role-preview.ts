@@ -10,6 +10,7 @@ import {preservesWireId} from './model-diagnostics.ts';
 import type {CatalogView,OperationReport} from './operations.ts';
 import {branchRevision} from './recovery.ts';
 import {advertisedVision,configuredPatterns,displayModelId,roleSettings,safeRoleId,type RoleSettings} from './role-diagnostics.ts';
+import {subagentEffortCaveat} from './subagent-routing.ts';
 import {visionEvidence,wireVision} from './vision-wire.ts';
 
 const scopeCaveat='Configured resolution; session --models restrictions are not visible here.';
@@ -91,7 +92,7 @@ function projection(op:CatalogView,catalog:Catalog,host:Required<Pick<RoleSettin
    const state=offline && candidate.provider!==model.provider?'cross-provider retry disabled by OMP offline mode':
     resolved?issue(resolved,candidate.raw,role):disabled.includes(candidate.provider)?'provider disabled':'not available in OMP';
    const text=resolved?label(resolved,formatModelStringWithRouting(resolved)):label(candidate);
-   return {key:candidate.raw,text:localProviders.has(candidate.provider) && candidate.thinkingLevel?`${text} · effort ${candidate.thinkingLevel}`:text,
+   return {key:candidate.raw,text:localProviders.has(candidate.provider) && candidate.thinkingLevel?`${text} · configured effort ${candidate.thinkingLevel}`:text,
     status:state && !localProviders.has(candidate.provider) && !offline?'not available in OMP':state};
   });
   if(candidates.length>32)fallbacks.push({key:'',text:'Additional candidates omitted',status:undefined});
@@ -148,7 +149,7 @@ function projection(op:CatalogView,catalog:Catalog,host:Required<Pick<RoleSettin
 }
 
 function printable(row:RoleProjection):string {
- return [row.model,row.model!=='another provider' && row.effort?`effort ${row.effort}`:undefined,row.source,row.cleared?'assignment cleared':undefined,row.notice]
+ return [row.model,row.model!=='another provider' && row.effort?`configured effort ${row.effort}`:undefined,row.source,row.cleared?'assignment cleared':undefined,row.notice]
   .filter(Boolean).join(' · ');
 }
 
@@ -221,6 +222,7 @@ export async function previewRoles(op:CatalogView,argument:string):Promise<void>
   rows.push({cells:[role,currentValue,nextValue],...(details.length?{details}:{})});
  }
  const notes=[scopeCaveat,'Configured candidates only, not the active retry walk, sticky keys, successful dispatch or the provider that ultimately serves a turn.',
+  subagentEffortCaveat,
   'A native switch or clear drops runtime role overrides and session edits, updates the startup preset, and may switch the active model and thinking level.',
   `Configured thinking default: ${before.thinking} → ${after.thinking}.`,
   chosen?`To apply deliberately, use /modelpreset switch ${chosen.name}.`:'To apply deliberately, use /modelpreset clear.',
