@@ -48,6 +48,36 @@ test('reviewed OpenAI GPT-6.3 Astra and GPT-5.6 alias keep exact tokenizer and R
   assert.equal(mapCatalog({data:[later]},settings,{},true,modelEvidence).models[0].api,'openai-responses');
 });
 
+test('GitHub Copilot Luna and MAI Code 2 keep declared Responses and limits without inventing reasoning efforts',()=>{
+  const rows=['gpt-6-luna','mai-code-2-flash'].map(root=>({id:`gh/${root}`,owned_by:'github',root,parent:null,
+    type:'chat',api_format:'responses',supported_endpoints:['responses'],context_length:1050000,max_input_tokens:922000,
+    max_output_tokens:128000,capabilities:{tool_calling:true,vision:true,reasoning:true},input_modalities:['text','image']}));
+  const catalog=mapCatalog({data:rows},config(),{},true,modelEvidence);
+  assert.deepEqual(catalog.models.map(model=>[model.id,model.api,model.contextWindow,model.maxTokens,model.reasoning,
+    model.thinking,model.supportsTools,model.input]),[
+    ['gh/gpt-6-luna','openai-responses',922000,128000,true,undefined,true,['text','image']],
+    ['gh/mai-code-2-flash','openai-responses',922000,128000,true,undefined,true,['text','image']],
+  ]);
+  assert.deepEqual(catalog.metadata.get('gh/mai-code-2-flash')?.limits,{
+    contextLength:1050000,maxInputTokens:922000,maxOutputTokens:128000,contextWindow:922000,maxTokens:128000,
+  });
+  const legacy=rows.map(({api_format,supported_endpoints,...row})=>row);
+  assert.deepEqual(mapCatalog({data:legacy},config(),{},true,modelEvidence).models.map(model=>model.api),
+    ['openai-completions','openai-completions']);
+});
+
+test('a custom gateway overlay cannot attest reviewed native policy or inherit a legacy override',()=>{
+  const overlay=chat({id:'cc/claude-opus-4-8',owned_by:'claude',root:'claude-opus-4-8',parent:null,custom:true,
+    name:'Merged gateway overlay',api_format:'messages',supported_endpoints:['messages']});
+  const catalog=mapCatalog({data:[overlay]},config(),{'cc/cc/claude-opus-4-8':{name:'Not applied'},
+    [overlay.id]:{prompt_cache:{short:300}}},true,modelEvidence);
+  assert.deepEqual(catalog.models.map(({id,api,name,tokenizer,promptCache,reasoning})=>[id,api,name,tokenizer,promptCache,reasoning]),[
+    ['cc/claude-opus-4-8','anthropic-messages','Merged gateway overlay',undefined,undefined,true],
+  ]);
+  assert.equal(catalog.metadata.get(overlay.id)?.raw.custom,true);
+  assert.deepEqual(catalog.diagnostics.overrides,{matched:1,unmatched:[{id:'cc/cc/claude-opus-4-8'}]});
+});
+
 test('renamed Claude catalog rows retain native cache and tokenizer metadata',()=>{
   const rows=[
     chat({id:'anthropic/claude-opus-4-7',owned_by:'anthropic',root:'claude-opus-4-7',parent:null}),

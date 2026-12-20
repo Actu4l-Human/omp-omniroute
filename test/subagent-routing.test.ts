@@ -111,10 +111,13 @@ test('an absent or remapped effort target leaves authorized fallback candidates 
   }
 });
 
-test('automatic selection respects the ordered effort fallbacks OMP supplied for the same model',async()=>{
+test('automatic routes retain exact ordered effort and speed suffixes for native spawn resolution',async()=>{
   const h=fixture('balanced');
-  const result=await h.run({patterns:['omniroute/a:high','omniroute/a:low','omniroute/b']});
-  assert.deepEqual(result?.model,['omniroute/a:high','omniroute/a:low','omniroute/b','omniroute/c','omniroute/unknown']);
+  const patterns=['omniroute/a:fast:high','omniroute/a:low:slow','omniroute/b'];
+  const result=await h.run({patterns});
+  assert.deepEqual(result?.model,['omniroute/a:fast:high','omniroute/a:low:slow','omniroute/b','omniroute/c','omniroute/unknown']);
+  assert.deepEqual(patterns,['omniroute/a:fast:high','omniroute/a:low:slow','omniroute/b']);
+  assert.equal(await h.run({modelRole:undefined,patterns:['omniroute/a:high']}),undefined);
 });
 
 test('changing branch, session or auth source during key resolution invalidates automatic selection',async()=>{

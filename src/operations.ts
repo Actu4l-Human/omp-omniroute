@@ -12,7 +12,7 @@ import {scopedSpend} from './session-query.ts';
 import type {UsageInsights} from './usage-insights.ts';
 import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {stableOperatorKey} from './registry-guard.ts';
-import {asRecord,GatewayError,isRecoveryTicket,requestOperation,type OperationOptions} from './gateway.ts';
+import {asRecord,GatewayError,isRecoveryTicket,requestOperation,SpecialtyPermissionError,type OperationOptions} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {reserveOperationOutput,readOperationFile,saveOperationFile} from './operation-files.ts';
 import {pickOperationLabel} from './operation-picker.ts';
@@ -49,6 +49,7 @@ export interface Operation {
   /** Only the actual charge-bearing fetch marks a submission. Each resumption has its own witness. */
   readonly dispatched?:boolean;
   getServiceTiers?:ExtensionAPI['getServiceTiers'];
+  getThinkingLevel?:ExtensionAPI['getThinkingLevel'];
   markSubmission?(stage:SubmissionStage):void;
   observeTerminal?(target:string,receipt:ReceiptInput):void;
   readonly activity?:Activity;
@@ -94,6 +95,7 @@ export interface Operation {
 export interface OperationHost {
   provider:Registration;
   getServiceTiers?:ExtensionAPI['getServiceTiers'];
+  getThinkingLevel?:ExtensionAPI['getThinkingLevel'];
   fetchImpl:typeof fetch;
   envKey?:string;
   profileDir?:string;
@@ -508,7 +510,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
     const op:Operation={ctx,config,profileDir,store,current,safe,notify,hasSecret,request,activity,insights,background,fromTool:!!tool,
       resultCard,monitors:host.monitors,receiptLifetime:ownerSignal,
       get dispatched(){return submission!==undefined;},
-      getServiceTiers:host.getServiceTiers,
+      getServiceTiers:host.getServiceTiers,getThinkingLevel:host.getThinkingLevel,
       markSubmission(stage){
         // Dedicated image/video transports don't pass through request(). Consume their permit here.
         if(stage==='sent'){
@@ -584,7 +586,8 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
             await op.revalidate!();
             flushReceipt();
             return `omniroute · ${name} completed.`;
-          }catch{
+          }catch(error){
+            if(error instanceof SpecialtyPermissionError)notify(error.message,'warning');
             throw new Error(`omniroute · ${name}: ${outcome()}`);
           }finally{
             try{if(!started)onSkipped?.();}finally{close();}

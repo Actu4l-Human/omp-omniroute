@@ -433,6 +433,10 @@ if(process.argv[2]==='--profile-probe'){
   for(const phase of Object.keys(layeredCases)){
     test(`[H2] Layered project dotenv: ${phase}`,()=>exercise(cleanProfile,phase),phase.startsWith('restart-')?55000:20000);
   }
+  // Each of the four launches initializes a real OMP CLI and model registry.
+  // Cold Windows startup alone can exceed six seconds. Bound each child and
+  // leave room for all four to exit before the outer test tears down the profile.
+  const modelCliTimeout=20_000;
   test('[D15] standalone model find and refresh honor the selected profile without session_start',async()=>{
     const root=await mkdtemp(join(tmpdir(),'omp-disabled-listing-'));
     const ledger:string[]=[];
@@ -457,11 +461,12 @@ if(process.argv[2]==='--profile-probe'){
       const cli=new URL('../node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js',import.meta.url);
       const extension=new URL('../index.ts',import.meta.url);
       const run=async(action:'find'|'refresh')=>{
+        const started=performance.now();
         const child=Bun.spawn([process.execPath,'--no-env-file',cli,'models',action,...(action==='find'?['omniroute']:[]),
           '--kind','all','--json','--no-extensions','-e',extension].map(value=>value instanceof URL?fileURLToPath(value):value),
-          {env,cwd:root,stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:6000});
+          {env,cwd:root,stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:modelCliTimeout});
         const [stdout,stderr,code]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
-        assert.equal(code,0,stderr);
+        assert.equal(code,0,`models ${action}: signal ${child.signalCode??'none'}, ${Math.round(performance.now()-started)} ms elapsed (limit ${modelCliTimeout} ms). ${stderr}`);
         return (JSON.parse(stdout).models as {provider:string;id:string}[]).filter(row=>row.provider.startsWith('omniroute'));
       };
       await writeFile(config,'disabledProviders:\n  - omniroute\n  - omniroute-systemone\n');
@@ -476,7 +481,7 @@ if(process.argv[2]==='--profile-probe'){
       await run('refresh');
       assert.deepEqual(ledger,[],'A warm disabled provider must not send any catalog request');
     }finally{server.stop(true);await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
-  },15000);
+  },4*modelCliTimeout+5000);
 
   for(const phase of Object.keys(privacyCases)){
     test(`[H2] OmniRoute chat privacy: ${phase}`,()=>exercise(cleanProfile,phase),20000);

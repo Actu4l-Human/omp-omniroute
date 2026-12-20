@@ -4,6 +4,7 @@ import {preservesWireId} from './model-diagnostics.ts';
 import type {CatalogView,OperationCommand,OperationReport} from './operations.ts';
 import {advertisedVision,describeRoles,displayModelId,roleModelEligible,roleSettings,type RoleDiagnostics,type RoleSettings} from './role-diagnostics.ts';
 import {previewRoles,previewUsage} from './role-preview.ts';
+import {subagentEffortCaveat} from './subagent-routing.ts';
 import {visionEvidence,wireVision} from './vision-wire.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
@@ -20,7 +21,7 @@ function scopeLabel(item:Assignment['selectors'][number]|undefined):string|undef
 }
 
 export function roleDetails(row:Assignment):string[]{
- return [...row.selectors.map(item=>scopeLabel(item)??(`${item.provider}/${item.id}${item.effort?` · effort ${item.effort}`:''}${item.speed?` · speed ${item.speed}`:''}`+
+ return [...row.selectors.map(item=>scopeLabel(item)??(`${item.provider}/${item.id}${item.effort?` · configured effort ${item.effort}`:''}${item.speed?` · speed ${item.speed}`:''}`+
    `${item.issues.length?` · ${item.issues.join(', ')}`:''}${item.rejections?.length?` · ${item.rejections.join(', ')}`:''}`+
    `${item.vision?` · ${item.vision}`:''}`+
    `${item.suggestedId?` · Suggested API selector: ${item.provider}/${item.suggestedId} (not applied)`:''}`)),
@@ -41,9 +42,9 @@ function roleValidation(op:CatalogView,diagnostics:RoleDiagnostics):OperationRep
   details:roleDetails(row)}));
  const preset=diagnostics.preset;
  const notes=[`OMP settings: ${diagnostics.settings}. omniroute catalog: ${diagnostics.localCatalog}.`,
-  'A catalog or registry match does not prove live inference access. No settings were changed.'];
+  'A catalog or registry match does not prove live inference access. No settings were changed.',subagentEffortCaveat];
  if(preset)notes.push(`Preset: ${preset.name??'(name unavailable)'} · ${preset.state} · ${preset.source??'source unknown'}`+
-  (preset.defaultThinkingLevel?` · effective thinking default: ${preset.defaultThinkingLevel}.`:'.'));
+  (preset.defaultThinkingLevel?` · configured thinking default: ${preset.defaultThinkingLevel}.`:'.'));
  if(diagnostics.current)notes.push(`Session model: ${diagnostics.current.provider}/${diagnostics.current.id}`+
   (diagnostics.current.issues.length?` · ${diagnostics.current.issues.join(', ')}`:''));
  if(diagnostics.omittedRoles || diagnostics.omittedRoleInputs)notes.push('Additional roles were omitted from this view.');
@@ -112,7 +113,7 @@ function comparison(row:Assignment,baseline:Target|undefined,before:Candidate|un
  const attributes=['Selector','Kind','Context tokens','Max output tokens','USD per million tokens','Tools · vision','Selectable effort','OMP /model speeds'];
  return {title:`omniroute comparison · ${row.role}`,headers:['Attribute',baseline && !row.resolved?'Current session (no saved default)':'Current','Alternative'],
   rows:attributes.map((field,index)=>({cells:[field,current[index],proposed[index]]})),
-  notes:['Token costs are estimates, not charges. Speed modifiers are not supported in saved OMP role selectors.',
+  notes:['Token costs are estimates, not charges. Speed modifiers are not supported in saved OMP role selectors.',subagentEffortCaveat,
    `To assign ${after.model.provider}/${after.model.id}, open /model → Roles and choose ${row.role}. Changing the native default may switch the active model.`,
    'With a preset active, native role edits stay in this session until you explicitly use /modelpreset save. No settings were changed.']};
 }

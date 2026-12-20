@@ -68,6 +68,7 @@ export function explainRequest(row:RequestRecord,label:(value:unknown)=>string|u
   if(bodyProvider)route.push([replay?'Replayed response provider':'Response provider',bodyProvider]);
   if(!gatewayModel && !gatewayProvider && !replay)route.push(['Route evidence',bodyModel && bodyModel===requested?
     'Gateway did not report a route; response repeated the requested alias.':'Gateway did not report a route.']);
+  if(row.promptCompacted)route.push([replay?'Replayed prompt compaction':'Prompt compacted','Gateway trimmed or omitted messages.']);
   const tokens=tokenBuckets.map(field=>({field,label:tokenLabels[field],...tokenEvidence(row,field)}));
   const final=reportedReplyUsd(row),other=row.discardedAttempts?.reportedUsd;
   const missing=Number(final===undefined)+unpricedDiscards(row.discardedAttempts);

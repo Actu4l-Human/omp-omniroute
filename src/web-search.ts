@@ -159,7 +159,6 @@ async function listProviders(op:Operation):Promise<void>{
   let payload:unknown;
   try{payload=await op.request('search',{method:'GET'});}
   catch(error){
-    if(error instanceof GatewayError && (error.status===401||error.status===403))throw new GatewayError(`omniroute search providers could not be listed: the key was refused (HTTP ${error.status}).`,'http',error.status);
     if(error instanceof GatewayError && error.status===404)throw new GatewayError('omniroute search provider listing is unavailable on this gateway (HTTP 404).','http',404);
     throw error;
   }

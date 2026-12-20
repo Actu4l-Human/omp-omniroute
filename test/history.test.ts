@@ -19,6 +19,24 @@ test('history keeps only a validated gateway count as fallback evidence',()=>{
   }
 });
 
+test('history preserves trim and one-hour evidence but summaries never attribute replayed work to a new request',()=>{
+  const history=new RequestHistory().bind('fixture','main');
+  const o=createRequestObserver('combo','estimated',0);
+  for(const headers of [{},{'x-omniroute-idempotent':'true'},{'x-omniroute-cache':'HIT'}]){
+    o.response({status:200,headers:{...headers,'x-omniroute-prompt-compacted':'true'}});
+    o.sse('{"usage":{"cache_creation_input_tokens":200,"cost":0.25}}');
+    history.record(o.finish({stopReason:'stop',usage:{cacheWrite:200,cttl:{ephemeral1h:120}}},20));
+  }
+  const rows=history.select('current')!;
+  assert.equal(history.lastRequest?.promptCompacted,true);
+  assert.equal(rows.at(-1)?.cacheWrite1hTokens,120);
+  const {cache,delivered}=summarizeRequests(rows);
+  assert.equal(cache.promptCompactions,1);
+  assert.equal(cache.oneHourWriteObservations,1);
+  assert.equal(cache.writeTokens,200);
+  assert.equal(delivered.reported.usd,.25);
+});
+
 test('request history retains diagnostic token hints without counting a debit, estimate or cache credit',()=>{
   const history=new RequestHistory().bind('fixture','main');
   const observer=createRequestObserver('model','unknown',0);

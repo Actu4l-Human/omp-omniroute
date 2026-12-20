@@ -1,5 +1,5 @@
 import {PROVIDER,positiveInt} from './catalog.ts';
-import {asRecord,GatewayError} from './gateway.ts';
+import {asRecord,GatewayError,SpecialtyPermissionError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import {containsSecret,credentialText,gatewayHost,invalidInput,nonTextControls,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
@@ -365,7 +365,8 @@ interface SegmentInput {text:string;returnChunks:boolean;maxChunkLength?:number;
 function segmentError(error:unknown):unknown {
   if(!(error instanceof GatewayError)||error.status===undefined||error.policyCode)return error;
   if(error.status===400)return new GatewayError('omniroute segmentation was rejected (HTTP 400): the gateway refused this body, possibly its prompt-injection guard, or Jina credentials are missing. Nothing was segmented.','http',400);
-  if(error.status===401||error.status===403)return new GatewayError(`omniroute segmentation refused (HTTP ${error.status}): this key may not use the Jina segmenter route (endpoint category, model allow-list or connection scope).`,'http',error.status);
+  if(error.status===401)return new SpecialtyPermissionError(401,'model');
+  if(error.status===403)return new GatewayError('omniroute segmentation refused (HTTP 403): check access to the Jina segmenter route (endpoint category, model allow-list or connection scope).','http',403);
   if(error.status===429)return new GatewayError('omniroute segmentation was rate limited or over budget (HTTP 429). Try again later.','http',429);
   return error;
 }

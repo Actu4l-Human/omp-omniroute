@@ -164,15 +164,23 @@ function cacheDetails(row:RequestRecord):Details {
   const evidence=row.measurement,lifetime=cacheLifetime(evidence);
   if(lifetime)items.push(['Provider prompt cache',lifetime]);
   if(evidence?.readUsd!==undefined)items.push(['Estimated read cost',usd(evidence.readUsd)]);
-  if(evidence?.writeUsd!==undefined)items.push(['Estimated write cost',usd(evidence.writeUsd)]);
+  const replay=isReplayedRequest(row);
+  if(row.cacheWrite1hTokens){
+    const source=row.tokenSources?.cacheWrite??'unmarked';
+    items.push([replay?'Replayed 1h writes':'1h writes',`${measurement(row.cacheWrite1hTokens)} ${source} tokens · included in writes`]);
+    if(!replay)items.push(['1h pricing','OMP uses 2× input · gateway rate unknown']);
+  }
+  if(evidence?.writeUsd!==undefined)items.push([row.cacheWrite1hTokens?'OMP write estimate':'Estimated write cost',usd(evidence.writeUsd)]);
+  if(evidence?.flatWriteUsd!==undefined)items.push(['Flat write estimate',usd(evidence.flatWriteUsd)]);
   if(evidence?.netSavedUsd!==undefined)items.push(['Estimated net savings vs uncached',usd(evidence.netSavedUsd)]);
   if(evidence?.estimate!==undefined && evidence.reported!==undefined)items.push(['Prompt estimate → measured',`${measurement(evidence.estimate)} → ${measurement(evidence.reported)} tokens`]);
-  if(!isReplayedRequest(row) && (row.accountFallbacks || row.fallbackAttempts))items.push(['Cache affinity','Upstream routing changed; earlier expiry may not apply']);
+  if(!replay && (row.accountFallbacks || row.fallbackAttempts))items.push(['Cache affinity','Upstream routing changed; earlier expiry may not apply']);
   for(const [field,label] of [['cacheRead','read'],['cacheWrite','write']] as const){
     const {source,value}=tokenEvidence(row,field);
     if(value!==undefined || row.tokenSources?.[field]!==undefined)items.push([`Provider prompt cache · ${label}`,value===undefined?'Unknown':
-      `${measurement(value)} ${source==='unmarked'?'unmarked':source} tokens${isReplayedRequest(row)?' · replayed':''}`]);
+      `${measurement(value)} ${source==='unmarked'?'unmarked':source} tokens${replay?' · replayed':''}`]);
   }
+  if(row.promptCompacted)items.push([replay?'Replayed prompt compaction':'Prompt compacted','Gateway trimmed or omitted messages.']);
   const {requestedCompression,compression}=row;
   if(requestedCompression!==undefined||compression){
     const requested=requestedCompression==='inherit'?'inherit · no override':requestedCompression==='other'?'Unrecognized header':requestedCompression??'Not observed';
@@ -212,6 +220,8 @@ function requestSummary(rows:readonly RequestRecord[]):Details {
   if(requests)items.push(['Gateway cache',`${cache.hits} hits · ${cache.misses} eligible misses · ${cache.bypassed} bypassed · ${cache.ineligible} ineligible · ${cache.unknown} unknown`]);
   if(cache.savedTokens!==undefined)items.push(['Reported tokens saved',measurement(cache.savedTokens)]);
   if(cache.syntheticLatency)items.push(['Synthetic cache latency',`${measurement(cache.syntheticLatency)} responses`]);
+  if(cache.promptCompactions)items.push(['Compacted prompts',measurement(cache.promptCompactions)]);
+  if(cache.oneHourWriteObservations)items.push(['Requests with 1h writes',measurement(cache.oneHourWriteObservations)]);
   if(failedAttempts)items.push(['Failed attempts',measurement(failedAttempts)]);
   if(retries.count)items.push(['Retries',`${retries.count} · ${duration(retries.delayMs)} scheduled wait`]);
   if(droppedFields){

@@ -349,6 +349,33 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
   },'cache');
 });
 
+test('cache inspection separates gateway trimming, tiered estimates and the actual zero-cost reply',async()=>{
+  const current=new RequestHistory().bind('cache-disclosure','main');
+  const o=createRequestObserver('combo','estimated',0);
+  o.response({status:200,headers:{'X-OmniRoute-Prompt-Compacted':'true','X-OmniRoute-Compression':'off; source=off'}});
+  current.record(o.finish({stopReason:'stop'},20));
+  await display(current,(term,screen)=>{
+    expect(screen()).toMatch(/Prompt compacted.*trimmed or omitted/i);
+    expect(screen()).toMatch(/Compression applied.*off/);
+    term.press('s');
+    expect(screen()).toMatch(/Compacted prompts\s+1/);
+  },'cache');
+  o.response({status:200,headers:{}});
+  o.sse('{"usage":{"cache_creation_input_tokens":100,"cost":0}}');
+  const row=o.finish({stopReason:'stop',usage:{cacheWrite:100,cttl:{ephemeral1h:60,ephemeral5m:40}}},40,.003);
+  current.record({...row,measurement:{writeUsd:.00068,flatWriteUsd:.0005}});
+  await display(current,(term,screen)=>{
+    const panel=screen();
+    expect(panel).not.toMatch(/Prompt compacted/i);
+    expect(panel).toMatch(/1h writes.*60/);
+    expect(panel).toMatch(/OMP.*write estimate.*\$0\.00068/i);
+    expect(panel).toMatch(/flat.*write estimate.*\$0\.0005/i);
+    expect(panel).toMatch(/gateway.*rate.*unknown/i);
+    term.press('escape');term.press('enter');
+    expect(screen()).toMatch(/Gateway-reported USD\s+\$0\b/);
+  },'cache');
+});
+
 test('cache panel distinguishes an absent request witness, inheritance, and unrecognized headers',async()=>{
   for(const [wire,echo,requested,applied] of [
     [undefined,'off; source=off','Not observed','off · off'],

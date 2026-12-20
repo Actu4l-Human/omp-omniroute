@@ -515,6 +515,60 @@ test('doctor suggests only visible Kimi API replacements, never coding or web ro
  assert.deepEqual(result.overrides?.unmatched,[
   {id:'moonshot/example',suggestedId:'kimi/example'},{id:'moonshot/old'},{id:'kimi-code/example'},{id:'kimi-web/example'},
  ]);
+ assert.match(JSON.stringify(doctorView(result,[]).pages.find(page=>page.id==='catalog')),/Suggested Kimi API ID: kimi\/example/);
+});
+
+test('doctor reports reviewed selector migrations without exposing or choosing substitute routes',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'omp-migration-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const file=join(dir,'overrides.json');
+  const cc={id:'cc/claude-opus-4-8',owned_by:'claude',root:'claude-opus-4-8',parent:null,custom:true};
+  const trk={id:'trk/deepseek/flash',owned_by:'tokenrouter',root:'deepseek/flash',parent:null,custom:true};
+  const mai={id:'gh/mai-code-2-flash',owned_by:'github',root:'mai-code-2-flash',parent:null};
+  const ids=['omniroute/cc/cc/claude-opus-4-8','tokenrouter/trk/deepseek/flash','github/mai-code-1.1-flash',
+   'gh/mai-code-1.1-flash','tasw/hunyuan','tencent-aistudio-web/hunyuan','vendor/tasw/hunyuan','tesla/hunyuan',
+   'nvidia/nvidia/nemotron','fta/fta/zai/glm','cc/cc/claude/model','cc/cc/secret','gh/mai-code-1-flash'];
+  await writeFile(file,JSON.stringify(Object.fromEntries(ids.map(id=>[id,{}]))));
+  const check=(rows:unknown[],headers?:HeadersInit)=>runDoctor({...config,overridesFile:file},'secret',async input=>
+   new URL(String(input)).pathname==='/v1/models'?Response.json({data:rows},{headers}):new Response(null,{status:403}));
+  const report=await check([cc,trk,mai,{id:'nvidia/nemotron',owned_by:'nvidia',root:'nemotron'},
+   {id:'fta/zai/glm',owned_by:'freetheai',root:'zai/glm'},
+   {id:'cc/claude/model',owned_by:'claude',root:'claude/model',custom:true}]);
+  assert.deepEqual(report.overrides?.unmatched,[
+   {id:ids[0],reason:'legacy-stacked-alias',suggestedId:cc.id},
+   {id:ids[1],reason:'legacy-stacked-alias',suggestedId:trk.id},
+   {id:ids[2],reason:'retired-copilot-mai-code-1.1-flash',suggestedId:mai.id},
+   {id:ids[3],reason:'retired-copilot-mai-code-1.1-flash',suggestedId:mai.id},
+   {id:ids[4],reason:'retired-tencent-aistudio-web'},{id:ids[5],reason:'retired-tencent-aistudio-web'},
+   ...ids.slice(6).filter(id=>!id.includes('secret')).map(id=>({id})),
+  ]);
+  assert.doesNotMatch(JSON.stringify(report),/secret/);
+  const view=JSON.stringify(doctorView(report,['secret']).pages.find(page=>page.id==='catalog'));
+  assert.match(view,/Legacy stacked alias.*cc\/claude-opus-4-8/);
+  assert.match(view,/Copilot MAI Code 1\.1 Flash retired.*gh\/mai-code-2-flash/);
+  assert.match(view,/Tencent AI Studio Web retired/);
+  const inconclusive=await check([cc,trk,mai],{'X-OmniRoute-Catalog':'last-good'});
+  assert.ok(inconclusive.overrides?.unmatched.every(row=>!row.reason && !row.suggestedId));
+  const partial=await check([cc,trk,mai],{'X-OmniRoute-Catalog-Status':'partial'});
+  assert.ok(partial.overrides?.unmatched.every(row=>!row.reason && !row.suggestedId));
+  const conflicting=await check([cc,{...cc,owned_by:'unknown'},trk,
+   {id:'tokenrouter/deepseek/flash',owned_by:'unknown',root:trk.root,parent:trk.id},
+   {...mai,custom:true},{id:'gh/mai-code-1.1-flash',custom:true},{id:'tasw/hunyuan',custom:true}]);
+  assert.equal(conflicting.overrides?.matched,2);
+  assert.ok(conflicting.overrides?.unmatched.every(row=>!row.suggestedId));
+  assert.equal(conflicting.overrides?.unmatched.some(row=>row.id===ids[3] || row.id===ids[4]),false);
+  assert.deepEqual((await check([cc,trk,mai,{id:'gh/mai-code-1.1-flash',custom:true}])).overrides?.unmatched.find(row=>row.id===ids[2]),{id:ids[2]});
+  const dual=await check([cc,{...cc,id:'claude/claude-opus-4-8',parent:cc.id},trk,
+   {...trk,id:'tokenrouter/deepseek/flash',parent:trk.id,custom:false},mai]);
+  assert.equal(dual.overrides?.unmatched.find(row=>row.id===ids[0])?.suggestedId,cc.id);
+  assert.equal(dual.overrides?.unmatched.find(row=>row.id===ids[1])?.suggestedId,undefined);
+  const absent=await check([{...cc,supported_in_api:false},{...trk,visibility:'hidden'},
+   {id:'ghe-copilot/mai-code-2-flash',owned_by:'ghe-copilot',root:mai.root}]);
+  assert.ok(absent.overrides?.unmatched.every(row=>!row.suggestedId));
+  const canonical=await check([{...cc,id:`claude/${cc.root}`},{...mai,id:`github/${mai.root}`}]);
+  assert.equal(canonical.overrides?.unmatched.find(row=>row.id===ids[0])?.suggestedId,`claude/${cc.root}`);
+  assert.equal(canonical.overrides?.unmatched.find(row=>row.id===ids[3])?.suggestedId,`github/${mai.root}`);
+  const orphan=await check([{...mai,id:`github/${mai.root}`,parent:mai.id}]);
+  assert.equal(orphan.overrides?.unmatched.find(row=>row.id===ids[3])?.suggestedId,undefined);
 });
 
 test('catalog outage or missing credentials retain file validation without claiming override matches',async()=>{

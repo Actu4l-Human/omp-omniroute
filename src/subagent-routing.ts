@@ -25,6 +25,15 @@ const rationale={manual:'OMP selection unchanged',balanced:'role order, then app
   'quota-aware':'exclude confirmed exhausted routes', 'context-aware':'verified capacity for the estimated parent context',
   'subscription-first':'operator-confirmed subscription models first',strict:'exact approved role models with verified capabilities only'};
 
+export const subagentEffortCaveat='OMP 19.8.5+ caps subagent effort at the parent’s effective level when known: off forces off, a higher model floor can win, and explicit ^model:level tags are exempt.';
+
+function effortNotes(op:Operation):string[]{
+  if(!op.interactive || op.fromTool || op.ctx.agent?.kind!=='main')return [subagentEffortCaveat];
+  const level=op.getThinkingLevel?.();
+  const known=level && /^(?:off|minimal|low|medium|high|xhigh|max|persistent)$/.test(level);
+  return [subagentEffortCaveat,`Current parent effort: ${known?level:'unavailable'} (not a prediction of child execution).`];
+}
+
 function rank({role,patterns,ctx,config,catalog,signals,stats,allowed}:Selection){
   const {routingPolicy:policy}=config,strict=policy==='strict';
   const permitted=config.routingModels[role];
@@ -114,23 +123,32 @@ async function inspectNativeRole(op:Operation,role:string){
   const {catalog}=op;
   const result=await describeRoles({ctx},config,[],undefined,{host,catalog,catalogCurrent:true,hasSecret:op.hasSecret,onlyRole:role});
   if(!op.catalogCurrent())return;
-  const target=result.assignments[0]?.resolved;
+  const assignment=result.assignments[0],target=assignment?.resolved;
   const resolved=target?.provider===PROVIDER && target.kind==='chat' && ctx.models?.resolve?.(`${PROVIDER}/${target.id}`);
   // A cached model-matcher result identifies the preference, not the current
   // limits or wire route. Check the authenticated listing independently.
   const model=resolved && ctx.models.list().find(row=>row.provider===PROVIDER && row.id===target.id);
   const details=model && catalog.metadata.get(model.id);
-  if(!resolved || !model || resolved.provider!==PROVIDER || resolved.id!==model.id || resolved.api!==model.api ||
+  if(!assignment || !resolved || !model || resolved.provider!==PROVIDER || resolved.id!==model.id || resolved.api!==model.api ||
     resolved.baseUrl!==config.baseUrl || model.baseUrl!==config.baseUrl || !preservesWireId(resolved) || !preservesWireId(model) ||
     !details || details.kind!=='chat' || !roleModelEligible(role,model,undefined,details) ||
     ctx.modelRegistry.isSelectorSuppressed?.(`${PROVIDER}/${model.id}`) || op.safe(model.id,300)!==model.id ||
     !/^[a-z0-9][a-z0-9_.:@/+()-]{0,299}$/i.test(model.id)){
     op.notify('No verified omniroute chat target for this role. Check /omniroute route roles validate.','warning');return;
   }
-  await op.report({title:`omniroute · OMP native role · ${role}`,headers:['OMP selector','Input window','Price status'],
+  const efforts:string[]=[];
+  let pinned=false;
+  for(const item of assignment.selectors){
+    if(item.provider!==PROVIDER || item.id!==model.id || item.scope)continue;
+    pinned||=item.effort!==undefined;
+    efforts.push(item.effort??'inherit');
+  }
+  await op.report({title:`omniroute · OMP native role · ${role}`,headers:['OMP selector','Input window','Price status','Configured effort'],
     rows:[{cells:[`${PROVIDER}/${model.id}`,model.contextWindow && (details.limits?.contextLength || details.limits?.maxInputTokens)?
-      String(Math.min(details.limits.contextWindow,model.contextWindow)):'unknown',details.pricingStatus]}],
-    notes:['OMP resolves this role locally. No automatic pool is configured for it. Explicit choices, runtime overrides and retries can change the actual selection.']});
+      String(Math.min(details.limits.contextWindow,model.contextWindow)):'unknown',details.pricingStatus,pinned?efforts.join(' → '):'—']}],
+    notes:['OMP resolves this role locally. No automatic pool is configured for it. Explicit choices, runtime overrides and retries can change the actual selection.',
+      ...(pinned?['Configured efforts apply to the listed selector only; this is not the full retry order.']:[]),
+      ...effortNotes(op)]});
 }
 
 export async function inspectRole(op:Operation,input:string){
@@ -144,7 +162,7 @@ export async function inspectRole(op:Operation,input:string){
   await op.report({title:`omniroute · ${role} · ${policy}`,headers:['Permitted model','Input + output USD/M','Latency ms','Window','Subscription'],
     rows:candidates.map(row=>({cells:[row.id,String(row.rate??'unknown'),String(row.latency??'unknown'),String(row.window??'unknown'),row.subscription?'confirmed':'unknown']})),
     notes:[rationale[policy]+'. Preview uses configured pool order; live role defaults and explicit selectors take precedence.',
-      'Prices are estimates. Observed eligibility is not proof of remaining allowance.'],empty:'No eligible routes in this pool.'});
+      ...effortNotes(op),'Prices are estimates. Observed eligibility is not proof of remaining allowance.'],empty:'No eligible routes in this pool.'});
 }
 export const routingCommands:OperationCommand[]=[{
   name:'route subagents',description:'Review native subagent selection policy and permitted roles [role]',async run(op,role){
@@ -152,7 +170,7 @@ export const routingCommands:OperationCommand[]=[{
     const {routingPolicy:policy,routingModels}=op.config;
     await op.report({title:`omniroute · subagents · ${policy}`,headers:['Role','Permitted candidates'],
       rows:Object.entries(routingModels).filter(([name])=>!op.hasSecret(name)).map(([name,ids])=>({cells:[name,String(ids.length)]})),
-      notes:[rationale[policy]+'. Explicit selectors never change. Inspect a pool with /omniroute route subagents <role>.'],
+      notes:[rationale[policy]+'. The extension does not reroute explicit selectors. Inspect a pool with /omniroute route subagents <role>.',...effortNotes(op)],
       empty:'OMP controls assignments. Use /omniroute route subagents @task to inspect a native preference.'});
   },
 }];

@@ -112,6 +112,22 @@ export async function getGatewayJson(config:Config, endpoint:GatewayEndpoint, ke
   });
 }
 
+type SpecialtyPermissionScope='operation'|'model';
+
+/** Only these fixed permission hints can cross the background job error boundary. */
+export class SpecialtyPermissionError extends GatewayError {
+  constructor(status:401|403,scope:SpecialtyPermissionScope){
+    super(specialtyPermissionMessage(status,scope)!,'http',status);
+  }
+}
+
+/** Specialty 403s share one gateway code across model, combo and other key policies. */
+export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissionScope):string|undefined {
+  if(status===401)return 'OmniRoute could not authenticate this operation (HTTP 401). Check the session API key and gateway URL.';
+  if(status===403)return 'OmniRoute denied this operation (HTTP 403). Check permissions for this operation'+
+    (scope==='model'?' and whether the key allows the model or combo on this route.':'.');
+}
+
 /** Dispatch one request. Never retry a submission that may already have incurred a charge. */
 export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:string,fetchImpl:typeof fetch,
   options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string;idempotencyKey?:string}):Promise<{payload:unknown;headers:Headers;falRequestId?:string}> {
@@ -132,7 +148,7 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
   }else throw new GatewayError('Unsupported OmniRoute endpoint','config');
   return sendGatewayJson(base.toString(),key,fetchImpl,{
     method:endpoint==='falStatus'?'GET':'POST',body,signal,timeoutMs,falSubmit:endpoint==='falSubmit',idempotencyKey,
-    maxBytes:endpoint==='search'?MAX_JSON_BYTES:MAX_MEDIA_BYTES,
+    maxBytes:endpoint==='search'?MAX_JSON_BYTES:MAX_MEDIA_BYTES,permissionScope:endpoint==='falStatus'?'operation':'model',
   });
 }
 
@@ -167,6 +183,10 @@ const getPath=/^(?:combos|search|fal\/models|models\/(?!health$)[A-Za-z0-9][A-Za
 const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|segment|ocr|images\/upscale|audio\/translations|music(?:\/generations)?|sound-generation)$/;
 const deletePath=/^(?:batches\/batch_[a-f0-9]{24}|files\/file-[a-f0-9]{24}|fal\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/;
 const patchPath=/^me\/quota\/[a-z0-9][a-z0-9._-]{0,63}$/;
+const specialtyModelPaths:Record<string,true>={search:true,'web/fetch':true,'web/map':true,moderations:true,classify:true,
+  segment:true,ocr:true,'images/upscale':true,'audio/translations':true,music:true,'music/generations':true,'sound-generation':true,
+  embeddings:true,rerank:true};
+const specialtyReadPaths:Record<string,true>={search:true,'images/upscale':true,'music/generations':true,voices:true,'providers/fishaudio/voices':true};
 export function isRecoveryTicket(path:string):boolean{
   const prefix='quota-recoveries/';
   return path.startsWith(prefix) && uuidV4.test(path.slice(prefix.length));
@@ -233,8 +253,10 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   base.pathname=`${root}/${path}`;
   if(query)base.search=new URLSearchParams(query).toString();
   if(base.pathname!==`${root}/${path}` || base.search.length>4096)throw new GatewayError('Invalid omniroute operation path','config');
+  const permissionScope=method==='POST' && Object.hasOwn(specialtyModelPaths,path)?'model':
+    method==='GET' && Object.hasOwn(specialtyReadPaths,path)?'operation':undefined;
   const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
-    recovery:options.recovery,chatCompletions:path==='chat/completions'});
+    recovery:options.recovery,chatCompletions:path==='chat/completions',permissionScope});
   if(recover || ticket)options.onRecoveryResponse?.(result.status,result.headers.get('x-omniroute-recovery-state')==='completed');
   if(shortlist)options.onCatalogAvailability?.(catalogAvailability(result.headers));
   if(retrieval && options.onServedModel){
@@ -338,8 +360,13 @@ export async function readChatModelRejection(response:Response,signal?:AbortSign
   }
 }
 
-async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean,chatCompletions:boolean):Promise<GatewayError>{
+async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean,chatCompletions:boolean,
+  permissionScope?:SpecialtyPermissionScope):Promise<GatewayError>{
   const {status}=response;
+  if(permissionScope && (status===401 || status===403)){
+    discardBody(response);
+    return new SpecialtyPermissionError(status,permissionScope);
+  }
   // Only the gateway's documented OpenAI error envelope and status/code pairs
   // are policy evidence. Never retain its message, details, labels or reset data.
   if((status===400 || status===429 || operation && [401,403,404,409,503].includes(status)) && hasJsonErrorBody(response)){
@@ -368,7 +395,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean;recovery?:OperationOptions['recovery']}){
+  options:{method:'GET'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean;recovery?:OperationOptions['recovery'];permissionScope?:SpecialtyPermissionScope}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   const credential=validCredential(key);
   if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
@@ -428,7 +455,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     }
     if(controller.signal.aborted || performance.now()>=expiresAt){discardBody(response);throw timeoutError();}
     const max=Math.min(maxBytes,budget?.remainingBytes??Infinity);
-    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined,options.chatCompletions===true);
+    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined,options.chatCompletions===true,options.permissionScope);
     const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output);
     if(budget)budget.remainingBytes-=bytes;
     return {payload,status:response.status,headers:response.headers,...(falRequestId?{falRequestId}:{})};

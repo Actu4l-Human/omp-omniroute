@@ -23,8 +23,48 @@ test('preflight compares only prompt buckets, not output, and separates provider
   assert.equal(measureContext(sample(),1000,prices,{short:300},'none')?.expiresAt,undefined);
   assert.equal(measureContext(sample(),1000,{...prices,pricingStatus:'variable'},{},'short')?.readUsd,undefined);
   for(const skip of [{cacheHit:true},{cacheStatus:'hit' as const},{outcome:'error'},{outcome:'aborted'},{cacheSyntheticLatency:true as const},
+    {promptCompacted:true},{promptCompacted:true,compression:{mode:'off',source:'off'}},
     {tokens:{output:50}},{tokens:{input:0,cacheWrite:0,cacheRead:0}},{compression:{mode:'default',source:'client',beforeTokens:1000,afterTokens:600}}]){
     assert.equal(measureContext(sample(skip as Partial<RequestRecord>),1000,prices,{short:300},'short'),undefined);
+  }
+});
+
+test('one-hour writes are part of the total: distinguish tiered and flat estimates without inferring a gateway charge',()=>{
+  const observer=createRequestObserver('cc/direct','estimated',at-500);
+  observer.response({status:200,headers:{}});
+  observer.sse(JSON.stringify({usage:{input_tokens:500,cache_read_input_tokens:600,cache_creation_input_tokens:100,
+    usage_evidence:{input:{source:'reported'},cacheRead:{source:'reported'},cacheCreation:{source:'reported'}},cost:0}}));
+  const record=(cttl:object)=>observer.finish({stopReason:'stop',usage:{...sample().tokens,cttl}},at,.004);
+  const mixed=record({ephemeral5m:40,ephemeral1h:60});
+  assert.equal(mixed.cacheWrite1hTokens,60);
+  assert.deepEqual(mixed.cost,{source:'reported',usd:0});
+  assert.equal(mixed.estimatedUsd,.004);
+  const measured=measureContext(mixed,1000,prices,{short:300,long:3600},'long')!;
+  assert.equal(measured.reported,1200);
+  assert.equal(measured.writeUsd,.00068); // 40 × $5/M and 60 × $8/M
+  assert.equal(measured.flatWriteUsd,.0005);
+  assert.ok(Math.abs(measured.netSavedUsd!-.00152)<1e-12);
+  assert.equal(measured.expiresAt,undefined,'mixed lifetimes have no single expiry');
+  for(const [cttl,expected] of [[{ephemeral5m:40},.0005],[{ephemeral1h:60},.00068]] as const){
+    for(const requested of ['short','long'] as const){
+      const partial=measureContext(record(cttl),1000,prices,{short:300,long:3600},requested)!;
+      assert.equal(partial.expiresAt,undefined,'a partial tier cannot confirm the requested lifetime');
+      assert.equal(partial.writeUsd,expected);
+    }
+  }
+  const fiveMinutes=record({ephemeral5m:100});
+  assert.equal(measureContext(fiveMinutes,1000,prices,{short:300,long:3600},'long')?.expiresAt,at+300000);
+  const hourly=record({ephemeral1h:100});
+  assert.equal(measureContext(hourly,1000,prices,{long:3600},'short')?.expiresAt,at+3600000);
+  const tiered={...prices,cost:{...prices.cost,longContext:{inputThreshold:1200,inputThresholdInclusive:true,input:8,output:20,cacheRead:2,cacheWrite:10}}};
+  assert.equal(measureContext(hourly,1000,tiered,{},'short')?.writeUsd,.0016);
+  assert.equal(measureContext(mixed,1000,{...prices,pricingStatus:'variable'},{},'short')?.flatWriteUsd,undefined);
+  assert.equal(measureContext(mixed,1000,{...prices,missingPriceFields:['cacheWrite']},{},'short')?.netSavedUsd,undefined);
+  for(const cttl of [{ephemeral1h:0},{ephemeral1h:101},{ephemeral1h:90,ephemeral5m:20},{ephemeral1h:60,ephemeral5m:-1},
+    {ephemeral1h:1.5},{ephemeral1h:'100'}]){
+    const unknown=record(cttl);
+    assert.equal(unknown.cacheWrite1hTokens,undefined);
+    assert.equal(measureContext(unknown,1000,prices,{},'short')?.writeUsd,.0005);
   }
 });
 

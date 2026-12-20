@@ -88,7 +88,11 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
     const ttl=cacheLifetime(latest);
     if(ttl && !affinityChanged)add('Provider prompt cache',ttl);
     if(latest.readUsd!==undefined)add('Last cache read · estimate',amount(latest.readUsd));
-    if(latest.writeUsd!==undefined)add('Last cache write · estimate',amount(latest.writeUsd));
+    if(latest.writeUsd!==undefined)add('Last cache write · OMP estimate',amount(latest.writeUsd));
+    if(latest.flatWriteUsd!==undefined){
+      add('Same writes · flat estimate',amount(latest.flatWriteUsd));
+      notes.push('OMP estimates 1h writes at 2× input. The gateway may use a flat or custom rate; neither estimate is a charge.');
+    }
     if(latest.netSavedUsd!==undefined)add('Net vs uncached · estimate',amount(latest.netSavedUsd));
   }
   if(breakdown){
@@ -115,6 +119,8 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
   if(last!==undefined){
     add('Last routed window',last);
     notes.push(`The last observed route reported a ${last}-token window${tokens>last?' that estimated context exceeds':''}. A future route may differ.`);
+    if(outputTokens!==undefined && tokens<=last && outputTokens>last-tokens)
+      notes.push(`The proposed output would exceed the last routed window (${last-tokens} tokens left). A combo may trim output to fit its serving model.`);
   }
   if(!exactActive)notes.push('Occupancy and compaction are for the active model. Target tokenization may differ.');
   if(outputTokens!==undefined && limits.outputCap!==undefined && outputTokens>limits.outputCap)

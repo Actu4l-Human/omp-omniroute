@@ -441,18 +441,22 @@ async function checkWarmChat(env:Record<string,string>,version:string,api:'opena
 let cliEnv:Record<string,string>;
 async function exerciseCli(){
   cliEnv=await testEnvironment(root);
-  const version=(await run(['--version'],false)).trim();
-  assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
-  if(externalCli!==undefined)console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version,sdkVersion}));
   const extensionDir=join(root,'agent','extensions','omniroute');await mkdir(extensionDir,{recursive:true});
   if(process.argv[2]){
-    const unpack=Bun.spawn(['tar','-xzf',process.argv[2],'-C',extensionDir,'--strip-components=1'],{env:cliEnv,stdout:'pipe',stderr:'pipe',timeout:10000});
+    // Windows runners can spend more than ten seconds creating the source tree.
+    // Keep a single bounded extraction; never retry into a partially staged profile.
+    const started=performance.now(),timeout=60_000;
+    const unpack=Bun.spawn(['tar','-xzf',process.argv[2],'-C',extensionDir,'--strip-components=1'],{env:cliEnv,stdout:'ignore',stderr:'pipe',timeout});
     const [stderr,code]=await Promise.all([new Response(unpack.stderr).text(),unpack.exited]);
-    assert.equal(code,0,stderr);
+    if(code!==0)assert.fail(`Packed extension extraction failed: tar exit ${code}, signal ${unpack.signalCode??'none'}, `+
+      `${Math.round(performance.now()-started)} ms elapsed (limit ${timeout} ms). ${stderr.trim()}`);
   }else{
     for(const file of ['index.ts','package.json'])await copyFile(join(repo,file),join(extensionDir,file));
     await cp(join(repo,'src'),join(extensionDir,'src'),{recursive:true});
   }
+  const version=(await run(['--version'],false)).trim();
+  assert.match(version,/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+  if(externalCli!==undefined)console.log('Standalone OMP CLI:',JSON.stringify({path:cliCommand[0],version,sdkVersion}));
   const extension=join(extensionDir,'index.ts');
   // OMP reads omp.extensions, not omp.compatibility. Check the actual staged manifest against the selected CLI.
   const manifest=JSON.parse(await readFile(join(extensionDir,'package.json'),'utf8'));

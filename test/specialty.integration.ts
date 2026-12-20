@@ -146,6 +146,10 @@ beforeAll(async()=>{
       const body:unknown=await request.json();
       assert.ok(body!==null && typeof body==='object' && !Array.isArray(body));
       const payload=body as Record<string,unknown>;
+      if(request.headers.get('x-fixture-model-denial')==='1'){
+        requests.push({path,model:payload.model});
+        return Response.json({error:{type:'permission_error',code:'permission_denied',message:`Model "${payload.model}" is not allowed for this API key`}},{status:403});
+      }
       if(path==='/v1/chat/completions'){
         chatRequests.push(payload);
         if(refuseModelOnce!==undefined&&payload.model===refuseModelOnce){
@@ -448,6 +452,25 @@ test('image edits preserve native input encoding, 404 fallback, credential refre
   expect(result.usage).toMatchObject({input:7,output:3,cost:{total:0.045}});
 },5000);
 
+test('native image edit retains HTTP 403 and permission guidance without refreshing or falling back',async()=>{
+  const target=model('fixture-image');
+  const before=requests.length;
+  await assert.rejects(generateImage(target,{prompt:'edit',inputImages:[{data:pngBase64,mimeType:'image/png'}]},{
+    ...options(target),apiKey:({error})=>error?assert.fail('403 must not trigger credential refresh'):'fixture-key',
+    fetch:(input,init)=>{
+      const headers=new Headers(init?.headers);headers.set('x-fixture-model-denial','1');
+      return loopbackFetch(input,{...init,headers});
+    },
+  }),error=>{
+    assert.ok(error instanceof Error);
+    assert.equal((error as Error & {status?:number}).status,403);
+    assert.match(error.message,/denied.*HTTP 403.*permissions.*model or combo/i);
+    assert.doesNotMatch(String(error)+JSON.stringify(error),/fixture-image|fixture-key|authenticate/i);
+    return true;
+  });
+  expect(requests.slice(before)).toEqual([{path:'/v1/images/edits',model:target.id}]);
+});
+
 test('native image generations and edits retain the gateway bill without losing inline results or token usage',async()=>{
   const target=model('fixture-image');
   for(const [edit,status,cost,bodyCost,expected] of [
@@ -654,6 +677,19 @@ for(const id of ['fixture-rerank','type-rerank','api-rerank','endpoint-rerank'])
     expect(result.results).toEqual([{index:1,relevanceScore:0.9,document:'b'}]);expect(result.model).toBe(id);
   });
 }
+test('native rerank preserves a denial for the requested model without replaying the request',async()=>{
+  const target=model('fixture-rerank');
+  const before=requests.length;
+  await assert.rejects(rerank(target,{query:'q',documents:['a','b'],topN:1},{
+    ...options(target),apiKey:({error})=>error?assert.fail('403 must not trigger credential refresh'):'fixture-key',
+    fetch:(input,init)=>{
+      const headers=new Headers(init?.headers);headers.set('x-fixture-model-denial','1');
+      return loopbackFetch(input,{...init,headers});
+    },
+  }),{status:403,code:'permission_denied'});
+  expect(requests.slice(before)).toEqual([{path:'/v1/rerank',model:target.id}]);
+});
+
 for(const change of ['disabled','replaced'])test(`a provider ${change} during the final paid credential lookup receives no queue submission`,async()=>{
   const get=registry.getApiKeyForProvider;
   const source=registry.getProviderWebSearch('omniroute')!;

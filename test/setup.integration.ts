@@ -3,8 +3,15 @@ import {chmod,link,mkdir,mkdtemp,readFile,readdir,realpath,rm,stat,symlink,write
 import {homedir,tmpdir} from 'node:os';
 import {isAbsolute,join,relative} from 'node:path';
 import {afterEach,test} from 'bun:test';
-import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
-import {__saveDirsForTests,getActiveProfile,getAgentDir,setProfile} from '@oh-my-pi/pi-utils';
+import {AuthStorage} from '@oh-my-pi/pi-ai';
+import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
+import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {__saveDirsForTests,getActiveProfile,getAgentDir,setProfile,VERSION} from '@oh-my-pi/pi-utils';
+import {readConfig} from '../src/catalog.ts';
+import {preservesWireId} from '../src/model-diagnostics.ts';
+import {registerOmniRouteProvider,type Registration} from '../src/registration.ts';
 import {pinGateway,readGateway} from '../src/local-store.ts';
 import {activeProfile,registerProfileCommands} from '../src/profiles.ts';
 import {inspectSetup,registerSetup} from '../src/setup.ts';
@@ -124,6 +131,62 @@ test('inspection honors host YAML precedence and the default legacy JSON fallbac
   const mismatch=await inspectSetup(f.profile,'https://gateway.invalid/other/v1');
   assert.match(mismatch.message,/prefix/i);
   assert.doesNotMatch(mismatch.message,/gateway\.invalid|omniroute-setup-/);
+});
+
+test('native modelOverrides layer on discovered OmniRoute IDs without changing the extension’s exact overrides',async()=>{
+  const f=await fixture(),overridesFile=join(f.agentDir,'overrides.json');
+  const nativeWildcardOverrides=Bun.semver.satisfies(VERSION,'>=19.8.5');
+  const files=new Map([[f.file,`providers:
+  omniroute:
+    modelOverrides:
+      v/family/a:
+        maxTokens: 320
+        cost: {output: 0.25}
+      'v/family/*':
+        maxTokens: 500
+        cost: {input: 2, output: 9}
+      'v/*':
+        maxTokens: 600
+        cost: {input: 5, cacheRead: 0.5}
+`],[overridesFile,JSON.stringify({'v/family/a':{name:'Exact extension name',context_length:12000},'v/*':{name:'Not an extension glob'}})]]);
+  await Promise.all([...files].map(([file,text])=>writeFile(file,text,{mode:0o600})));
+  const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:17329/v1',OMNIROUTE_API_KEY:'fixture-key',OMNIROUTE_OVERRIDES_FILE:overridesFile};
+  const settings=Settings.isolated(),revision=settings.revision;
+  const auth=await AuthStorage.create(':memory:');
+  let registry:ModelRegistry|undefined,extension:Registration|undefined;
+  try{
+    const models=registry=new ModelRegistry(auth,f.file,{settings,cacheDbPath:join(f.agentDir,'model-cache.db'),
+      fetch:async()=>assert.fail('Unexpected native discovery network request')});
+    const pi={registerProvider:(name:string,provider:ProviderConfig)=>models.registerProvider(name,{...provider,apiKey:'fixture-key'},f.agentDir)};
+    const ids=['v/family/a','v/family/b','v/other','another/family/a'];
+    const discovery=async(input:RequestInfo|URL,init?:RequestInit)=>{
+      const request=new Request(input,init),url=new URL(request.url);
+      assert.equal(request.method,'GET');
+      assert.equal(`${url.origin}${url.pathname}`,'http://127.0.0.1:17329/v1/models');
+      return Response.json({data:ids.map(id=>({id,name:id,context_length:8000,max_output_tokens:400,pricing:{input:1,output:3}}))});
+    };
+    extension=await registerOmniRouteProvider(pi as unknown as ExtensionAPI,readConfig(env),discovery,env);
+    await models.refreshRuntimeProviders('online');
+    assert.equal(extension.state.lastError,undefined);
+    assert.equal(models.getError(),undefined);
+    assert.deepEqual(models.getProviderModels('omniroute').map(model=>model.id).sort(),[...ids].sort());
+    const rows=ids.map(id=>{
+      const model=models.find('omniroute',id);
+      assert.ok(model,id);
+      assert.equal(model.baseUrl,'http://127.0.0.1:17329/v1');
+      assert.equal(preservesWireId(model),true,id);
+      return model;
+    });
+    assert.deepEqual(rows.map(row=>[row.name,row.contextWindow]),[['Exact extension name',12000],['v/family/b',8000],['v/other',8000],['another/family/a',8000]]);
+    assert.deepEqual(rows.map(row=>[row.maxTokens,row.cost.input,row.cost.output]),nativeWildcardOverrides?
+      [[320,5,0.25],[600,5,9],[600,5,3],[400,1,3]]:[[320,1,0.25],[400,1,3],[400,1,3],[400,1,3]]);
+    if(nativeWildcardOverrides)assert.deepEqual(rows.slice(0,3).map(row=>row.cost.cacheRead),[0.5,0.5,0.5]);
+    assert.equal(settings.revision,revision);
+    for(const [file,text] of files)assert.equal(await readFile(file,'utf8'),text);
+  }finally{
+    try{await extension?.detach();registry?.clearSourceRegistrations(f.agentDir);}
+    finally{auth.close();closeModelCache();}
+  }
 });
 
 test.skipIf(windows)('migration backs up the original and removes only generated discovery fields after consent, preserving roles and nested overrides',async()=>{

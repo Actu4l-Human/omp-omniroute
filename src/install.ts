@@ -246,7 +246,7 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
   registerActivity(pi,provider,activity);
   registerSubagentRouting(pi,provider,insights,activity);
   const host:OperationHost={provider,fetchImpl,resultCards,envKey:env.OMNIROUTE_API_KEY,store,profileDir:profile?.agentDir,activity,insights,
-    getServiceTiers:pi.getServiceTiers,
+    getServiceTiers:pi.getServiceTiers,getThinkingLevel:pi.getThinkingLevel,
     receipts:features.receipts,monitors:config.backgroundJobs || config.jobs && config.remoteAgents?registerMonitors(pi,provider):undefined,
     retrievalStore:config.retrieval?new (await import('./retrieval.ts')).RetrievalStore(pi):undefined};
   const access=sessionAccess(pi,host,features.tools?.visibility);

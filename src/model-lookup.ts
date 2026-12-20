@@ -2,6 +2,7 @@ import type {Catalog,Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
 import {modelArgument} from './model-argument.ts';
 import {asRecord,classifyGatewayError,GatewayError,requestOperation} from './gateway.ts';
+import {isPublicModelRow} from './selector-migrations.ts';
 import {containsCredential} from './redaction.ts';
 
 export type ModelPresence=
@@ -22,7 +23,9 @@ export async function fetchModelPresence(config:Config,key:string,id:string,fetc
   try{
     const row=asRecord(await requestOperation(config,key,fetchImpl,`models/${id}`,{method:'GET',maxBytes:256*1024},signal));
     const returned=row?.id;
-    if(row?.object==='list' || !isModelId(returned) || containsCredential(returned,secrets))return {state:'unavailable',reason:'invalid'};
+    // The lookup resolves only exact IDs or their case variants, not aliases.
+    if(!row || !isPublicModelRow(row) || typeof returned!=='string' || !lookupId(returned,secrets) ||
+     returned.toLowerCase()!==id.toLowerCase())return {state:'unavailable',reason:'invalid'};
     return {state:'visible',id:returned,exact:returned===id};
   }catch(error){
     if(!(error instanceof GatewayError) || error.code==='cancelled')throw error;

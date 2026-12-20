@@ -8,7 +8,7 @@ import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks'
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
-import {createAgentSession,type AgentSession} from '@oh-my-pi/pi-coding-agent';
+import {createAgentSession,VERSION as sdkVersion,z,type AgentSession} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {CostCapError,CostGate,guardStreamFn} from '@oh-my-pi/pi-coding-agent/session/cost-gate';
@@ -98,6 +98,18 @@ async function exchange(target:Model,inspectRequests:boolean,replies:Response[],
   expect(records).toHaveLength(inspectRequests?1:0);
   return {result,record:records[0]!,discarded};
 }
+
+test('the native Chat response hook preserves an adapter trim independently of gateway compression and billing',async()=>{
+  const reply=chatReply(pricedChat,'web-fixture','ok',{prompt_tokens:10,completion_tokens:1,total_tokens:11,cost:0.001});
+  reply.headers.set('X-OmniRoute-Provider','chatgpt-web');
+  reply.headers.set('X-OmniRoute-Prompt-Compacted','true');
+  reply.headers.set('X-OmniRoute-Compression','off; source=off');
+  const {result,record}=await exchange(pricedChat,true,[reply]);
+  expect(result).toMatchObject({stopReason:'stop',usage:{totalTokens:11,cost:{total:0.001}}});
+  expect(record).toMatchObject({promptCompacted:true,compression:{mode:'off',source:'off'},upstreamProvider:'chatgpt-web',
+    cost:{source:'reported',usd:0.001}});
+  expect(summarizeRequests([record]).cache.promptCompactions).toBe(1);
+});
 
 for(const [included,native] of [[false,false],[true,false],[true,true]] as const){
   test(`[R14] translated Chat prices cache writes once (included=${included}, native counter=${native})`,async()=>{
@@ -287,6 +299,39 @@ test('OMP replays an interrupted Chat stream before visible output and journals 
   expect(record.streamErrorCode).toBeUndefined();
 },5000);
 
+for(const target of [pricedChat,pricedResponses]){
+  test(`${target.api} keeps billed attempts separate on an in-band HTTP/2 relay failure`,async()=>{
+    // No 5xx status: the SDK needs to recognize the relay signal itself.
+    const error={code:'upstream_http2_stream_error',message:'Upstream HTTP/2 stream failed; PRIVATE relay detail'};
+    const firstUsage={prompt_tokens:60,completion_tokens:0,total_tokens:60,cost:0.004};
+    const first=target===pricedChat?sse('first',
+      frame({id:'chat-first',object:'chat.completion.chunk',model:target.id,choices:[],usage:firstUsage})+
+      frame({error})):failedResponses(target,error,{input_tokens:60,output_tokens:0,total_tokens:60,cost:0.004});
+    const next=target===pricedChat?chatReply(target,'replacement','ok',
+      {prompt_tokens:8,completion_tokens:1,total_tokens:9,cost:0.001}):
+      completedResponses({input_tokens:8,output_tokens:1,total_tokens:9,cost:0.001},target);
+    const replaysRelayFailure=Bun.semver.satisfies(sdkVersion,'>=19.8.5');
+    const {result,record,discarded}=await exchange(target,true,replaysRelayFailure?[first,next]:[first]);
+    if(!replaysRelayFailure){
+      expect(result).toMatchObject({stopReason:'error',content:[]});
+      expect(discarded).toEqual([]);
+      expect(record).toMatchObject({status:200,outcome:'error',requestId:'first',observedResponses:1,failedAttempts:1,
+        inStreamFailure:true,streamErrorCode:'upstream_http2_stream_error',
+        tokens:{input:60,output:0,total:60},cost:{source:'reported',usd:0.004}});
+      expect(record.discardedAttempts).toBeUndefined();
+    }else{
+      expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}],usage:{totalTokens:9,cost:{total:0.001}}});
+      expect(discarded).toEqual([{reason:'provider-error',tokens:60,usd:0.004,requests:1}]);
+      expect(record).toMatchObject({status:200,outcome:'stop',observedResponses:2,failedAttempts:1,
+        tokens:{input:8,output:1,total:9},cost:{source:'reported',usd:0.001},
+        discardedAttempts:{count:1,reasons:{'provider-error':1},tokens:60,reportedUsd:0.004}});
+      expect(record.inStreamFailure).toBeUndefined();
+      expect(record.streamErrorCode).toBeUndefined();
+    }
+    expect(JSON.stringify(record)).not.toContain('PRIVATE');
+  },5000);
+}
+
 test('an HTTP JSON failure before SSE preserves Retry-After without billing a discarded turn',async()=>{
   const records:RequestRecord[]=[];
   const retries:{status?:number;delayMs:number}[]=[];
@@ -334,6 +379,7 @@ for(const target of [pricedChat,pricedResponses]){
       const {result,record}=await exchange(target,true,[completed(mixedUsage(10,native))]);
       expect(result.stopReason).toBe('stop');
       expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
+      expect(record.cacheWrite1hTokens).toBe(1600);
       // $/M: 100 input + 10×2 output + 40×0.25 reads + 400×3 five-minute + 1600×2 one-hour.
       expect(record.estimatedUsd).toBeCloseTo(0.00453,12);
       expect(record.cost.source).toBe('estimated');
@@ -366,6 +412,7 @@ for(const target of [pricedChat,pricedResponses]){
       expect(result.usage.cost.total).toBeCloseTo(settled?0.001:0.00001,12);
       expect(record.ompTotalUsd).toBe(result.usage.cost.total);
       expect(record.estimatedUsd).toBeCloseTo(settled?0.00453:0.00001,12);
+      expect(record.cacheWrite1hTokens).toBe(settled?1600:undefined);
       expect(record.cost.source).toBe(settled?'reported':'estimated');
       expect(record.cost.usd).toBeCloseTo(settled?0.001:0.00001,12);
       ledger.appendMessage(result);
@@ -597,6 +644,73 @@ test('a real Messages session journals the provider empty replay without another
     expect(manager.getEntries().filter(entry=>entry.type==='model_usage')).toMatchObject([
       {purpose:'stream-retry:empty-completion',usage:{totalTokens:8,cost:{total:0.004}}},
     ]);
+  }finally{
+    try{if(session)await session.dispose();else await manager.close();}
+    finally{
+      registry.clearSourceRegistrations(root);
+      setProviderHooks('omniroute',previous);
+      gateway.stop(true);
+      try{await auth.close();}
+      finally{closeModelCache();await rm(root,{recursive:true,force:true});}
+    }
+  }
+},5000);
+
+test('a cut Chat answer cannot replay committed text or run the accompanying tool call',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-cut-chat-'));
+  const auth=await AuthStorage.create(':memory:');
+  const previous=getProviderHooks('omniroute');
+  const records:RequestRecord[]=[];
+  const posts:{model:string;tools?:{function:{name:string}}[]}[]=[];
+  const toolName='fixture_effect';
+  const chunk={id:'chat-cut',object:'chat.completion.chunk',model:pricedChat.id};
+  const delta=(value:object,finish_reason:string|null=null)=>frame({...chunk,choices:[{index:0,delta:value,finish_reason}]});
+  const gateway=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+    if(new URL(request.url).pathname!=='/v1/chat/completions'||request.method!=='POST')return new Response(null,{status:404});
+    posts.push(await request.json() as (typeof posts)[number]);
+    if(posts.length!==1)return Response.json({error:{message:'Unexpected replay'}},{status:400});
+    return sse('cut-chat',delta({role:'assistant',content:'partial answer'})+
+      delta({tool_calls:[{index:0,id:'call_fixture',type:'function',function:{name:toolName,arguments:'{"value":"fixture"}'}}]})+
+      frame({...chunk,choices:[],usage:{prompt_tokens:16,completion_tokens:4,total_tokens:20,cost:0.004}})+
+      frame({...chunk,choices:[{index:0,delta:{},finish_reason:'error'}],error:{
+        code:'upstream_http2_stream_error',message:'Upstream HTTP/2 stream failed; PRIVATE relay detail'}})+'data: [DONE]\n\n');
+  }});
+  const baseUrl=`http://127.0.0.1:${gateway.port}/v1`;
+  const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':false,'providers.cacheWarming':'off',
+    'prewalk.auto':'off','find.enabled':'off','retry.enabled':true,'retry.maxRetries':1,'retry.baseDelayMs':1});
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
+    fetch:async()=>{throw new Error('Unexpected registry request');}});
+  const manager=SessionManager.inMemory(root);
+  let session:AgentSession|undefined;
+  let effects=0;
+  try{
+    const adapter=createOmniRouteStream({getSettings:()=>({...config,baseUrl,reportedCost:true,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
+    const spec=mapCatalog({data:[{id:pricedChat.id,api_format:'chat',pricing}]},config,{},true).models[0]!;
+    registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'openai-completions',models:[spec],stream:adapter.native!},root);
+    ({session}=await createAgentSession({cwd:root,agentDir:root,model:registry.find('omniroute',pricedChat.id),modelRegistry:registry,
+      settings,sessionManager:manager,bindProcessState:false,restrictToolNames:true,allowRestrictedCustomTools:true,toolNames:[toolName],
+      customTools:[{name:toolName,label:'Fixture effect',description:'Record a fixture-only effect',approval:'read',loadMode:'essential',
+        parameters:z.object({value:z.string()}),async execute(){effects++;return {content:[{type:'text',text:'effect recorded'}]};}}],
+      enableMCP:false,enableLsp:false,enableIrc:false,skipPythonPreflight:true,skills:[],promptTemplates:[],noContextFiles:true,
+      disableExtensionDiscovery:true,deferInteractiveStartupWork:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+5000,
+      assertDispatchModel(target){expect(target.baseUrl).toBe(baseUrl);}}));
+    session.setTextOutput('committed');
+    const text:string[]=[];
+    const unsubscribe=session.subscribe(event=>{
+      if(event.type==='message_update'&&event.assistantMessageEvent.type==='text_delta')text.push(event.assistantMessageEvent.delta);
+    });
+    try{await session.prompt('Please reply.');await session.waitForIdle();}
+    finally{unsubscribe();}
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.tools?.map(tool=>tool.function.name)).toEqual([toolName]);
+    expect(text.join('')).toBe('partial answer');
+    expect(effects).toBe(0);
+    expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'error',content:[{type:'text',text:'partial answer'},
+      {type:'toolCall',id:'call_fixture',name:toolName,arguments:{value:'fixture'}}],usage:{totalTokens:20,cost:{total:0.004}}});
+    expect(records).toMatchObject([{status:200,outcome:'error',requestId:'cut-chat',observedResponses:1,failedAttempts:1,
+      inStreamFailure:true,streamErrorCode:'upstream_http2_stream_error',cost:{source:'reported',usd:0.004}}]);
+    expect(records[0]?.discardedAttempts).toBeUndefined();
+    expect(JSON.stringify(records)).not.toContain('PRIVATE');
   }finally{
     try{if(session)await session.dispose();else await manager.close();}
     finally{

@@ -50,7 +50,7 @@ test('only reported costs and safe bounded route facts survive into scoped recei
 
 test('chat receipt explains body echoes, route provenance, token confidence and known subtotals without treating replay as a charge',async()=>{
   const h=fixture(tmpdir());
-  const base={requestedModel:'combo',responseModel:'combo',upstreamProvider:'body-label',providerSource:'response',outcome:'stop',
+  const base={requestedModel:'combo',responseModel:'combo',upstreamProvider:'body-label',providerSource:'response',outcome:'stop',promptCompacted:true,
     reportedUsd:.001,cost:{source:'reported',usd:.001},tokens:{input:12,output:10,cacheRead:0,cacheWrite:99},
     tokenSources:{input:'reported',output:'estimated',cacheRead:'reported',cacheWrite:'unknown'},
     discardedAttempts:{count:2,reasons:{},tokens:8,reportedUsd:.004,unpriced:1}} as const;
@@ -60,6 +60,8 @@ test('chat receipt explains body echoes, route provenance, token confidence and 
   const [live,replay]=h.reports[0].rows;
   const detail=live.details!.join(' ');
   assert.match(detail,/Gateway did not report a route.*repeated the requested alias/i);
+  assert.match(detail,/Prompt compacted:.*trimmed or omitted/i);
+  assert.match(replay.details!.join(' '),/Replayed prompt compaction:/i);
   assert.match(detail,/response provider.*body-label/i);
   assert.doesNotMatch(detail,/Reported serving model: combo|99/);
   assert.match(detail,/12 input reported.*10 output estimated.*cache read 0 reported.*writes unknown/i);

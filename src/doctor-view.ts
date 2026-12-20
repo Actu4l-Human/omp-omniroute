@@ -1,6 +1,7 @@
 import type {DoctorCheck,DoctorReport} from './doctor.ts';
 import {redactCredentials,stripDisplayControls} from './redaction.ts';
 import {roleDetails} from './roles.ts';
+import {moonshotSuccessor,type MigrationReason} from './selector-migrations.ts';
 
 export interface DoctorItem {
   label:string;
@@ -16,6 +17,13 @@ export interface DoctorView {
   warnings:number;
   pages:DoctorPage[];
 }
+
+const migrationLabels:Record<MigrationReason,string>={
+  'legacy-stacked-alias':'Legacy stacked alias',
+  'retired-claude-web':'Claude Web route retired',
+  'retired-copilot-mai-code-1.1-flash':'Copilot MAI Code 1.1 Flash retired',
+  'retired-tencent-aistudio-web':'Tencent AI Studio Web retired',
+};
 
 const checkNames:Record<string,string>={
   endpoint:'Gateway URL',models:'Model discovery',authentication:'Bearer key',version:'Deployment version',
@@ -88,7 +96,11 @@ export function doctorView(report:DoctorReport,secrets:readonly (string|undefine
     if(overrides){
       const unmatched=overrides.unmatched.length+(overrides.omittedUnmatched??0);
       item('Overrides',`${overrides.matched} matched · ${unmatched} unmatched`,unmatched?'warning':'info',[
-        ...overrides.unmatched.map(row=>`${row.id}${row.reason?' · '+row.reason:''}${row.suggestedId?' · Suggested: '+row.suggestedId:''}`),
+        ...overrides.unmatched.map(row=>{
+          const kimi=row.suggestedId && moonshotSuccessor(row.id.replace(/^omniroute\//,''))===row.suggestedId;
+          return `${row.id}${row.reason?' · '+migrationLabels[row.reason]:''}`+
+            (row.suggestedId?` · ${kimi?'Suggested Kimi API ID':'Suggested'}: ${row.suggestedId}`:'');
+        }),
         ...(overrides.omittedUnmatched?[`${overrides.omittedUnmatched} additional IDs omitted.`]:[]),
         'Use exact gateway IDs. Suggestions have not been applied.',
       ]);
