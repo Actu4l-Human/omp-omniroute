@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v6.0.0...v6.1.0) (2026-12-20)
+
+
+### Features
+
+* support OMP 19.8.6 and improve OmniRoute diagnostics ([#56](https://github.com/Actu4l-Human/omp-omniroute/issues/56)) ([3762ee5](https://github.com/Actu4l-Human/omp-omniroute/commit/3762ee5e867bf1c250c282d27a901f05f35ff436))
+
 ## [6.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v5.0.0...v6.0.0) (2026-12-19)
 
 

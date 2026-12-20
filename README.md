@@ -6,7 +6,7 @@ Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` pro
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54 and the `release/v3.8.55` and `release/v3.8.56` development lines. See [source revisions and verification limits](docs/compatibility.md).
 
-Package version: **6.0.0**. <!-- x-release-please-version -->
+Package version: **6.1.0**. <!-- x-release-please-version -->
 
 **Upgrading from 5.x?** Upgrade OMP first and keep one extension install. The marketplace pins one release, not one per host. If you must stay on an older host, keep your compatible v5 install or follow [upgrade and rollback](docs/configuration.md#upgrade-and-rollback). After a clean relaunch, run `/omniroute setup check`, `/omniroute status refresh` and `/omniroute route roles validate`. This does not require clearing the model cache or replacing credentials.
 
