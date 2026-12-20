@@ -42,21 +42,67 @@ test('Chat replays a billed server stream interruption before output exactly onc
   expect(JSON.stringify(record)).not.toContain('PRIVATE');
 });
 
+for(const receipt of [false,true])test(`a gateway-stitched Chat answer keeps delivered reasoning once (receipt=${receipt})`,async()=>{
+  // The synthesized suffix and stop do not carry IDs or usage. A receipt, if
+  // the gateway supplies one, is for this response, not a second client attempt.
+  const {result,record,discarded,deltas,posts}=await exchange(chat,sse('stitched',
+    chatDelta({role:'assistant',reasoning_content:'initial reasoning'}),
+    {choices:[{index:0,delta:{content:'final answer'}}]},
+    {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+    ...(receipt?[{...chatChunk,choices:[],usage:{prompt_tokens:8,completion_tokens:3,total_tokens:11,
+      completion_tokens_details:{reasoning_tokens:2},cost:0.001}}]:[])));
+  expect(posts).toEqual(['/v1/chat/completions']);
+  expect(result.stopReason).toBe('stop');
+  expect(result.content).toEqual([
+    expect.objectContaining({type:'thinking',thinking:'initial reasoning'}),
+    expect.objectContaining({type:'text',text:'final answer'}),
+  ]);
+  expect(deltas).toEqual(['thinking_delta','text_delta']);
+  expect(discarded).toEqual([]);
+  expect(record).toMatchObject({status:200,outcome:'stop',requestId:'stitched',observedResponses:1});
+  if(receipt){
+    expect(result.usage).toMatchObject({totalTokens:11,cost:{total:0.001}});
+    expect(record).toMatchObject({tokens:{input:8,output:3,total:11,reasoning:2},cost:{source:'reported',usd:0.001}});
+  }else expect(record.reportedUsd).toBeUndefined();
+  expect(record.failedAttempts).toBeUndefined();
+  expect(record.discardedAttempts).toBeUndefined();
+  expect(record.inStreamFailure).toBeUndefined();
+});
+
 for(const [event,delta] of [
   ['thinking_delta',{reasoning_content:'partial thinking'}],
   ['text_delta',{content:'partial visible text'}],
   ['toolcall_delta',{tool_calls:[{index:0,id:'call_fixture',type:'function',function:{name:'example',arguments:'{"x":'}}]}],
 ] as const){
   test(`Chat does not replay a server stream interruption after ${event}`,async()=>{
-    const {result,record,discarded,deltas}=await exchange(chat,sse('interrupted',chatDelta(delta),chatInterrupted));
+    const {result,record,discarded,deltas,posts}=await exchange(chat,sse('interrupted',chatDelta(delta),
+      {...chatDelta({},'error'),...chatInterrupted}));
+    expect(posts).toEqual(['/v1/chat/completions']);
     expect(result).toMatchObject({stopReason:'error',errorStatus:500});
-    expect(deltas).toContain(event);
+    expect(deltas).toEqual([event]);
     expect(discarded).toEqual([]);
     expect(record).toMatchObject({status:200,outcome:'error',observedResponses:1,failedAttempts:1,
       inStreamFailure:true,streamErrorCode:'stream_interrupted'});
     expect(JSON.stringify(record)).not.toContain('PRIVATE');
   });
 }
+test('Chat EOF in a partial SSE frame keeps already delivered reasoning without producing an answer',async()=>{
+  const cut=new Response(frame(chatDelta({reasoning_content:'initial reasoning'}))+
+    'data: {"choices":[{"index":0,"delta":{"content":"unframed answer',{
+    headers:{'content-type':'text/event-stream','x-omniroute-request-id':'partial-frame'},
+  });
+  const {result,record,discarded,deltas,posts}=await exchange(chat,cut);
+  expect(posts).toEqual(['/v1/chat/completions']);
+  expect(result.stopReason).toBe('error');
+  expect(result.content).toEqual([expect.objectContaining({type:'thinking',thinking:'initial reasoning'})]);
+  expect(deltas).toEqual(['thinking_delta']);
+  expect(discarded).toEqual([]);
+  expect(record).toMatchObject({status:200,outcome:'error',requestId:'partial-frame',observedResponses:1,failedAttempts:1,
+    cost:{source:'unknown'}});
+  expect(record.tokens).toBeUndefined();
+  expect(record.inStreamFailure).toBeUndefined(); // EOF is not an explicit SSE error envelope.
+});
+
 test('Kiro-derived Chat failure retains a usage-only pre-error tail without converting credits to USD',async()=>{
   const target=buildModel({...chat,id:'kr/fixture',name:'Fixture [price unknown] [credit-metered]',cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
   const {result,record,discarded,deltas}=await exchange(target,sse('kiro',
@@ -94,6 +140,34 @@ test('translated Responses failure without terminal usage does not create a mete
   expect(JSON.stringify(record)).not.toContain('PRIVATE');
 });
 
+test('a truncated Responses stream keeps partial text and only the failed terminal receipt',async()=>{
+  const response={id:'resp_partial',object:'response',model:responses.id,status:'in_progress',output:[]};
+  const assistant={type:'message',id:'msg_partial',role:'assistant',status:'in_progress',content:[]};
+  const error={type:'server_error',code:'upstream_stream_truncated',message:'PRIVATE relay detail'};
+  const failed={type:'response.failed',sequence_number:5,response:{...response,status:'failed',error,
+    usage:{input_tokens:12,output_tokens:3,total_tokens:15,cost:0.004}}};
+  const cut=new Response([
+    {type:'response.created',sequence_number:1,response},
+    {type:'response.in_progress',sequence_number:2,response:{...response,
+      usage:{input_tokens:10,output_tokens:0,total_tokens:10,cost:0.02}}},
+    {type:'response.output_item.added',sequence_number:3,output_index:0,item:assistant},
+    {type:'response.output_text.delta',sequence_number:4,item_id:assistant.id,output_index:0,content_index:0,delta:'partial answer'},
+    failed,
+  ].map(event=>`event: ${event.type}\n${frame(event)}`).join(''),{
+    headers:{'content-type':'text/event-stream','x-omniroute-request-id':'truncated-responses'},
+  });
+  const {result,record,discarded,deltas,posts}=await exchange(responses,cut);
+  expect(posts).toEqual(['/v1/responses']);
+  expect(result).toMatchObject({stopReason:'error',content:[{type:'text',text:'partial answer'}],usage:{totalTokens:15,cost:{total:0.004}}});
+  expect(deltas).toEqual(['text_delta']);
+  expect(discarded).toEqual([]);
+  expect(record).toMatchObject({status:200,outcome:'error',requestId:'truncated-responses',observedResponses:1,failedAttempts:1,
+    inStreamFailure:true,streamErrorCode:'upstream_stream_truncated',
+    tokens:{input:12,output:3,total:15},cost:{source:'reported',usd:0.004}});
+  expect(record.discardedAttempts).toBeUndefined();
+  expect(JSON.stringify(record)).not.toContain('PRIVATE');
+});
+
 const observedTokens={input:4700,output:100,cacheRead:300,cacheWrite:1200,total:6300};
 const response={id:'resp_fixture',model:responses.id,output:[]};
 const created={type:'response.created',response:{...response,status:'in_progress'}};
@@ -114,10 +188,14 @@ async function exchange(target:Model,...replies:Response[]){
   const discarded:{reason:string;usage:AssistantMessage['usage']}[]=[];
   const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
     onRequest:record=>{records.push(record);}},builtins);
+  const posts:string[]=[];
   const events=adapter.native!(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
     providerRetryWait:async()=>{},
     onDiscardedAttempt:({usage},reason)=>discarded.push({usage,reason}),
-    fetch:async()=>{
+    fetch:async(input,init)=>{
+      const request=input instanceof Request?input:undefined;
+      expect(init?.method??request?.method).toBe('POST');
+      posts.push(new URL(request?.url??String(input)).pathname);
       const reply=replies.shift();
       if(!reply)throw new Error('Unexpected fixture request');
       return reply;
@@ -130,7 +208,7 @@ async function exchange(target:Model,...replies:Response[]){
   const result=await events.result();
   expect(replies).toEqual([]);
   expect(records).toHaveLength(1);
-  return {result,record:records[0]!,discarded,deltas};
+  return {result,record:records[0]!,discarded,deltas,posts};
 }
 
 for(const reported of [false,true]){
