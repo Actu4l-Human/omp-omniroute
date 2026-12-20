@@ -8,7 +8,7 @@ import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
-import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,requestGateway} from './gateway.ts';
+import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,requestGateway,specialtyPermissionMessage} from './gateway.ts';
 import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import {branchRevision} from './recovery.ts';
 import type {ResultCardDetails,ResultCardEmitter,ResultStatus} from './result-cards.ts';
@@ -445,7 +445,8 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
     if(error.code==='too-large')return 'The omniroute video response exceeded the size limit.';
     if(error.code==='http'){
       if(error.policyCode)return `${error.message.replace(/^OmniRoute\b/,'omniroute')}.`;
-      if(error.status===401 || error.status===403)return 'omniroute denied the video request. Check the session API key and permissions.';
+      const hint=error.status===undefined?undefined:specialtyPermissionMessage(error.status,saving || action==='poll'?'operation':'model');
+      if(hint)return hint;
       if(!saving && action==='generate' && error.status===499)
         return 'The wait for video generation was interrupted (HTTP 499); the provider job may still be running.';
       if(!saving && error.status===404 && action!=='generate')return 'Fal job or route not found. Check the job ID and whether the gateway enables native Fal.';

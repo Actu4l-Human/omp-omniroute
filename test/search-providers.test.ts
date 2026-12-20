@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {GatewayError} from '../src/gateway.ts';
+import {readConfig} from '../src/catalog.ts';
+import {GatewayError,requestOperation} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import {SearchMetrics,searchCommands} from '../src/web-search.ts';
 
@@ -79,7 +80,12 @@ test('search stats separate non-replayed provider charges, list-price estimates 
 function fixture(payload:unknown){
   const requests:unknown[]=[],reports:OperationReport[]=[];
   const op={current:()=>true,hash:()=>'',safe:(value:unknown,max:number)=>typeof value==='string'?value.slice(0,max):'',
-    async request(path:string,{method}:{method:string}){requests.push({path,method});if(payload instanceof Error)throw payload;return payload;},
+    async request(path:string,{method}:{method:'GET'}){
+      requests.push({path,method});
+      if(payload instanceof Response)return requestOperation(readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1'}),
+        'fixture-key',async()=>payload,path,{method});
+      return payload;
+    },
     async report(report:OperationReport){reports.push(report);}} as unknown as Operation;
   return {requests,reports,run:(args='providers')=>command.run(op,args)};
 }
@@ -103,6 +109,13 @@ test('provider discovery reads names, IDs and search types without running a sea
 
 test('malformed or unavailable search provider lists expose only fixed errors',async()=>{
   for(const payload of [{object:'list'},{data:'x'}])await assert.rejects(fixture(payload).run(),/invalid search provider list/);
-  for(const status of [401,403,404])await assert.rejects(fixture(new GatewayError('PRIVATE','http',status)).run(),
-    status===404?/listing is unavailable on this gateway/:new RegExp(`key was refused .*HTTP ${status}`));
+  for(const [status,hint] of [
+    [401,/could not authenticate.*HTTP 401.*session API key/i],
+    [403,/denied.*HTTP 403.*permissions/i],
+    [404,/listing is unavailable on this gateway/],
+  ] as const)await assert.rejects(fixture(new Response('PRIVATE',{status})).run(),error=>{
+    assert.match(String(error),hint);
+    assert.doesNotMatch(String(error),/PRIVATE|model or combo/i);
+    return true;
+  });
 });

@@ -63,6 +63,8 @@ beforeAll(()=>{
     requests.push({path,method:request.method,authorization,body,override:request.headers.get('x-fixture')});
      if(path!=='/proxy/v1/search' || ![`Bearer ${effectiveKey}`,`Bearer ${alternateKey}`].includes(authorization??''))return new Response('wrong route',{status:401});
      if(body.query==='unavailable')return Response.json({error:{message:'private-upstream-error'}},{status:503});
+     if(body.query==='search grant required')return Response.json({error:{type:'permission_error',code:'permission_denied',
+       message:'Model "search" is not allowed for this API key'},upstream_details:{private:'private-model'}},{status:403});
      if(body.query==='budget denied')return Response.json({error:{code:'budget_pool_exceeded',message:'private-budget'}},{status:400});
      if(body.query==='legacy budget denied')return Response.json({error:{code:'budget_exceeded',message:'private-budget'}},{status:429});
      if(body.query==='unknown policy')return Response.json({error:{code:'private-code',message:'budget_pool_exceeded'}},{status:400});
@@ -288,6 +290,7 @@ function expandedWebSettings(){
 
 const expandedCases=[
   ['unavailable',/503/],
+  ['search grant required',/403/],
   ['no sources',/no .*sources/i],
   ['no matching results',/found no matching results/i],
   // Valid gateway results which OMP itself discards after applying site constraints.
@@ -327,6 +330,18 @@ for(const configured of [true,false]){
     }
   });
 }
+
+test('native search retains a sanitized permission hint and HTTP status at the provider boundary',async()=>{
+  const search=registry.getProviderWebSearch('omniroute');assert.ok(search);
+  await assert.rejects(search({...context(),model:chat,query:'search grant required',systemPrompt:''}),error=>{
+    assert.ok(error instanceof Error);
+    assert.equal((error as Error & {status?:number}).status,403);
+    assert.match(error.message,/denied.*HTTP 403.*permissions.*model or combo/i);
+    assert.doesNotMatch(String(error)+JSON.stringify(error),/private-model|fixture-session|authenticate/i);
+    return true;
+  });
+  expect(requests).toHaveLength(1);
+});
 
 test('[R25] a direct automatic search is independent of a failed explicit-only call on the same signal',async()=>{
   const options={...context(),signal:AbortSignal.timeout(3000)};

@@ -1020,9 +1020,18 @@ test('[S-7] a preflight collision and a denied generation are not indeterminate 
   assert.deepEqual(h.requests.map(r=>r.method),['POST']);
   assert.deepEqual(h.progress,[['working','OmniRoute: Video generation …'],['status','omniroute-foreground','OmniRoute: Video generation …'],
     ['working'],['status','omniroute-foreground',undefined],['notify']]);
-  assert.match(h.notices.at(-1)!.message,/denied/i);
-  assert.doesNotMatch(JSON.stringify(h.notices),/charged|resubmit|private-error|fixture-effective/i);
+  assert.match(h.notices.at(-1)!.message,/denied.*HTTP 403.*permissions.*model or combo/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/charged|resubmit|private-error|fixture-effective|authenticate/i);
   assert.deepEqual(h.files(),['clip.mp4']);
+});
+
+test('video authentication failure ends a confirmed request without replay',async t=>{
+  const h=harness(t,()=>Response.json({error:{type:'authentication_error',code:'invalid_api_key',message:privateDetail}},{status:401}));
+  await h.run(generate);
+  assert.deepEqual(h.requests.map(r=>[r.method,r.url]),[['POST',`${root}/v1/videos/generations`]]);
+  assert.match(h.notices.at(-1)!.message,/could not authenticate.*HTTP 401.*session API key/i);
+  assert.doesNotMatch(JSON.stringify(h.notices),/private-error|fixture-effective|model or combo/i);
+  assert.deepEqual(h.files(),[]);
 });
 
 for(const [failure,serve] of [
@@ -2133,14 +2142,14 @@ test('a denied Fal recovery does not resolve the original uncertain submission o
   }
 });
 
-test('a recovery authorization denial preserves both the key diagnostic and the original uncertainty',async t=>{
+test('a recovery authorization denial preserves both the permission diagnostic and the original uncertainty',async t=>{
   const h=harness(t,()=>h.requests.length===1?lost():new Response(privateDetail,{status:403}));
   await h.run(recoverable);
   const retry=recoveryCommand(h.notices[0].message);
   await h.run(retry);
   const notice=h.notices[1];
   assert.equal(notice.type,'warning');
-  assert.match(notice.message,/check the session API key/i);
+  assert.match(notice.message,/denied.*HTTP 403.*check.*permissions/i);
   assert.match(notice.message,/original.*unknown.*may have been charged.*do not resubmit/i);
   assert.ok(notice.message.includes(job));
   assert.doesNotMatch(notice.message,/private-error|vr:|omniroute media video poll/i);

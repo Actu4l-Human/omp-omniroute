@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
@@ -403,6 +403,48 @@ test('approved music saves inline audio while billing the same confirmed charge 
       assert.deepEqual(rows.map(row=>row.cells),inspectRequests?[['Music','Completed',reported===undefined?'Unknown':'Reported $0.125']]:[]);
     }
   }
+});
+
+test('a confirmed sound request stops at the gateway permission denial without saving or repeating',async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'omp-sound-denied-'));t.after(()=>rm(cwd,{recursive:true,force:true}));
+  const key='sound-fixture-key',prompt='private foley description',notices:string[]=[];
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1',OMNIROUTE_MEDIA:'true',OMNIROUTE_AGENT_TOOLS:'approved',
+    OMNIROUTE_BACKGROUND_JOBS:'true'});
+  let confirms=0,requests=0;
+  let outcome:Promise<string>|undefined;
+  const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,agent:{kind:'main'},toolContext:{hasUI:true},
+    startAsyncJob:(_name:string,start:(task:{signal:AbortSignal;reportProgress:()=>Promise<void>})=>Promise<string>)=>{
+      outcome=start({signal:new AbortController().signal,reportProgress:async()=>{}});
+      return 'fixture-sound-job';
+    },
+    sessionManager:{getSessionId:()=> 'sound-session'},ui:{confirm:async()=>{confirms++;return true;},notify:(text:string)=>notices.push(text)},
+    modelRegistry:{getApiKeyForProvider:async()=>key}} as unknown as ExtensionContext;
+  const provider={inspection:new RequestHistory().bind('sound-session','main'),ownsSource:()=>true,ownsCatalog:()=>true,wireSessionId:()=>undefined,
+    state:{config,catalog:mapCatalog({data:[]},config),lastSuccess:1}} as unknown as Registration;
+  recordCatalogAcceptance(provider.state,provider.state.catalog,ctx.modelRegistry);
+  const fetchImpl:typeof fetch=async(url,init)=>{
+    requests++;
+    assert.equal(String(url),'https://fixture.invalid/v1/sound-generation?output_format=mp3_44100_128');assert.equal(init?.method,'POST');
+    return Response.json({error:{type:'permission_error',code:'permission_denied',message:`Model is not allowed for ${key}: ${prompt}`}},
+      {status:403});
+  };
+  const action=audioActions.find(({name})=>name==='omniroute_sound')!;
+  for(const background of [false,true]){
+    const before=requests;
+    notices.length=0;
+    await runOperation({ctx,provider,fetchImpl},op=>action.run(op,{model:'eleven_text_to_sound_v3',prompt,output:'effect.mp3'}),{background,tool:{
+      access:'paid',proposal:'Generate a sound',notify:text=>notices.push(text),report:()=>{},progress:()=>{},queued:()=>{},charge:()=>assert.fail('Unexpected charge'),
+    }});
+    if(background){
+      assert.ok(outcome);
+      await assert.rejects(outcome,/check the gateway before retrying/i);
+    }
+    assert.equal(requests-before,1);
+    assert.match(notices.join(' '),/denied.*HTTP 403.*permissions.*model or combo/i);
+    assert.doesNotMatch(notices.join(' '),/sound-fixture-key|private foley description|authenticate/i);
+    assert.deepEqual(await readdir(cwd),[]);
+  }
+  assert.equal(confirms,2);
 });
 
 test('sound submits native text and model_id with output_format in the query',async()=>{

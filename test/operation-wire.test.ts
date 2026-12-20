@@ -21,7 +21,7 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
   const paths:string[]=[],bodies:unknown[]=[];
   const pending='file-000000000000000000000004',missing='batch_000000000000000000000005';
   const remote={id:missing,object:'batch',input_file_id:pending,completion_window:'24h',endpoint:'/v1/responses',status:'in_progress'};
-  let dropCreation=false;
+  let dropCreation=false,searchStatus=200;
   const server=createServer(async(req,res)=>{
     const route=req.method+' '+req.url;
     paths.push(route);
@@ -45,7 +45,14 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
     if(bytes.length)bodies.push(JSON.parse(bytes.toString()));
     if(route==='POST /team/v1/models/query')return send({object:'list',data:[{id:'vendor/new',owned_by:'vendor',name:secret,
       type:'chat',context_length:256000,capabilities:{vision:true,tool_calling:true}}]});
-    if(route==='POST /team/v1/search')return send({provider:'deepseek-search',results:[{title:'Search hit',url:'https://example.com/doc'}],usage:{queries_used:1}});
+    if(route==='POST /team/v1/search' || route==='GET /team/v1/search'){
+      if(searchStatus!==200){
+        res.statusCode=searchStatus;
+        return send({error:searchStatus===401?{type:'authentication_error',code:'invalid_api_key',message:secret}:
+          {type:'permission_error',code:'permission_denied',message:`Model "search" is not allowed for this API key: ${secret}`}});
+      }
+      return send({provider:'deepseek-search',results:[{title:'Search hit',url:'https://example.com/doc'}],usage:{queries_used:1}});
+    }
     if(route==='POST /team/v1/web/fetch')return send({provider:'jina-reader',content:'',links:['https://example.com/doc','https://example.com/doc','http://localhost/bad']});
     if(route==='GET /team/v1/me/quota/codex'){res.statusCode=403;return send({message:secret});}
     if(route==='POST /team/v1/responses')return send({id:responseId,object:'response',model,background:true,status:'queued'});
@@ -132,6 +139,19 @@ test('profile operations preserve the approved file, key, gateway prefix and rec
     {url:'https://example.com/',format:'links',provider:'jina-reader',depth:0,include_metadata:true},
   ]);
   assert.equal(await readFile(join(cwd,'links.txt'),'utf8'),'https://example.com/doc\n');
+  for(const [status,request,args,hint] of [
+    [403,'POST','query --provider deepseek-search -- compare again',/denied.*HTTP 403.*permissions.*model or combo/i],
+    [403,'GET','providers',/denied.*HTTP 403.*permissions/i],
+    [401,'GET','providers',/could not authenticate.*HTTP 401.*session API key/i],
+  ] as const){
+    searchStatus=status;
+    const before=paths.length;
+    await reopened('online search',args);
+    assert.deepEqual(paths.slice(before),[`${request} /team/v1/search`]);
+    assert.match(notices.at(-1)!,hint);
+    assert.doesNotMatch(notices.at(-1)!,/refused model access|fixture private content/i);
+    if(request==='GET')assert.doesNotMatch(notices.at(-1)!,/model or combo/i);
+  }
   const count=confirmations.length;
   await reopened('model','query --vision --tools --context 128k --limit 5');
   assert.equal(paths.at(-1),'POST /team/v1/models/query');

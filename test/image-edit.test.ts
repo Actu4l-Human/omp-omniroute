@@ -105,6 +105,22 @@ function pricedEdit(costStatus?:string,cost?:string,usage?:Record<string,number>
   return Response.json({created:123,data:[{b64_json:png}],usage},{headers});
 }
 
+test('image edit reports authentication or route permissions without showing rejection details or resubmitting',async t=>{
+  for(const [status,hint] of [[401,/could not authenticate.*HTTP 401.*session API key/i],[403,/denied this operation.*HTTP 403.*permissions.*model or combo/i]] as const){
+    const privateDetail=`${prompt} / ${key}`;
+    const error=status===401?{type:'authentication_error',code:'invalid_api_key',message:privateDetail}:
+      {type:'permission_error',code:'permission_denied',message:`Model "${model}" is not allowed for this API key: ${privateDetail}`};
+    const h=harness(t,()=>Response.json({error},{status}));
+    await h.run();
+    assert.deepEqual(h.calls.map(({url,method})=>[url,method]),[[`${root}/v1/images/edits`,'POST']]);
+    assert.equal(h.confirms.length,1);
+    assert.match(h.notices.at(-1)!,hint);
+    assert.match(h.notices.at(-1)!,/do not resubmit/i);
+    assert.ok(!h.notices.join(' ').includes(prompt) && !h.notices.join(' ').includes(key));
+    assert.deepEqual(h.files(),['input.png']);
+  }
+});
+
 test('image edit records the gateway bill once and leaves an explicitly unpriced edit unknown',async t=>{
   for(const [label,costStatus,cost,usage,expected] of [
     ['known header','known','0.0312500000',undefined,[0.03125]],

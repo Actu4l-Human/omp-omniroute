@@ -569,6 +569,41 @@ test('gateway failures classify into credential, availability and shape problems
  assert.equal(classifyGatewayError(e('cancelled')),undefined);assert.equal(classifyGatewayError(new Error('x')),undefined);
 });
 
+test('direct specialty HTTP denials are actionable without treating ambiguous payloads as model-specific',async()=>{
+ const privateDetail='PRIVATE operation or credential';
+ const permission={type:'permission_error',code:'permission_denied',message:`Combo "${privateDetail}" is not allowed for this API key.`};
+ const rerank={model:'combo/private',query:'fixture',documents:['sample']};
+ const translation=new FormData();
+ translation.append('model','openai/whisper-1');translation.append('file',new Blob(['fixture']),'audio.wav');
+ for(const [path,body,status,payload,expected] of [
+   ['embeddings',{model:'private/model',input:'fixture'},403,{error:{...permission,message:`Model "${privateDetail}" is not allowed for this API key`}},/denied this operation.*HTTP 403.*permissions.*model or combo/i],
+   ['search',{query:'fixture',model:'combo/private'},403,{error:permission},/denied this operation.*HTTP 403.*permissions.*model or combo/i],
+   ['rerank',rerank,403,{error:{...permission,code:'invalid_api_key'}},/denied this operation.*HTTP 403/i],
+   ['rerank',rerank,403,{code:'permission_denied',error:[permission]},/denied this operation.*HTTP 403/i],
+   ['rerank',rerank,403,undefined,/denied this operation.*HTTP 403/i],
+   ['audio/translations',translation,401,{error:{type:'authentication_error',code:'invalid_api_key',message:privateDetail}},/could not authenticate.*HTTP 401.*session API key/i],
+   ['audio/translations',translation,400,{error:{type:'invalid_request_error',code:'bad_request',message:`Model "${privateDetail}" is not enabled`}},/request failed \(HTTP 400\)/i],
+   ['chat/completions',{model:'combo/private',messages:[{role:'user',content:'fixture'}]},403,{error:permission},/request failed \(HTTP 403\)/i],
+ ] as const){
+   let calls=0;
+   await assert.rejects(requestOperation(config,'fixture-key',async()=>{
+     calls++;
+     return payload===undefined?new Response('{',{status,headers:{'content-type':'application/json'}}):Response.json(payload,{status});
+   },path,{method:'POST',body}),error=>{
+     assert.ok(error instanceof GatewayError);
+     assert.equal(error.status,status);
+     assert.match(error.message,expected);
+     assert.doesNotMatch(String(error)+JSON.stringify(error),/PRIVATE|fixture-key|invalid_api_key|combo\/private|refused model access/i);
+     if(status!==401)assert.doesNotMatch(error.message,/authenticate|session API key/i);
+     if(status!==403)assert.doesNotMatch(error.message,/model or combo/i);
+     return true;
+   });
+   assert.equal(calls,1);
+ }
+ await assert.rejects(getGatewayJson(config,'usage','fixture-key',async()=>Response.json({error:permission},{status:403})),
+   {message:'OmniRoute request failed (HTTP 403)'});
+});
+
 test('an upstream API budget failure is not an OmniRoute key budget failure',async()=>{
  const payload={error:{type:'insufficient_quota',code:'billing_api_budget_exhausted',message:'PRIVATE provider guidance'}};
  await assert.rejects(requestOperation(config,'test-key',async()=>Response.json(payload,{status:402}),

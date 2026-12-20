@@ -3,12 +3,17 @@ import {ProviderHttpError} from '@oh-my-pi/pi-ai/error';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {PROVIDER} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
-import {MAX_MEDIA_BYTES} from './gateway.ts';
+import {MAX_MEDIA_BYTES,specialtyPermissionMessage} from './gateway.ts';
 import {mediaBill} from './media-billing.ts';
 import {validCredential} from './redaction.ts';
 import type {ImageGateway} from './session-routing.ts';
 
 class ImagePolicyError extends Error {}
+class ImageGatewayError extends ProviderHttpError {
+  constructor(status:number){
+    super(specialtyPermissionMessage(status,'model')??`OmniRoute image request failed (HTTP ${status})`,status);
+  }
+}
 
 /** The native decoder uses the same fetch for authenticated POSTs and response-selected GETs. */
 export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,request:ImageGenerationRequest,options:ImageGenerationOptions){
@@ -43,7 +48,7 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     }
     if(!response.ok){
       // Preserve native credential refresh and the edit client's 404 fallback, not upstream error text.
-      cancel();throw new ProviderHttpError(`OmniRoute image request failed (HTTP ${response.status})`,response.status);
+      cancel();throw new ImageGatewayError(response.status);
     }
     if(Number(response.headers.get('content-length'))>MAX_MEDIA_BYTES){
       cancel();throw new ImagePolicyError('OmniRoute image response exceeds the size limit.');
@@ -71,8 +76,8 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     return result;
   }catch(error){
     signal?.throwIfAborted();
-    if(error instanceof ImagePolicyError)throw error;
-    if(error instanceof ProviderHttpError)throw new ProviderHttpError(`OmniRoute image request failed (HTTP ${error.status})`,error.status);
+    if(error instanceof ImagePolicyError || error instanceof ImageGatewayError)throw error;
+    if(error instanceof ProviderHttpError)throw new ImageGatewayError(error.status);
     throw new ImagePolicyError('OmniRoute image request failed. Check the gateway, credentials and image format.');
   }finally{signal?.removeEventListener('abort',abort);}
 }

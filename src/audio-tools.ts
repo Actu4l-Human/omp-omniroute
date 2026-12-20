@@ -1,4 +1,4 @@
-import {asRecord} from './gateway.ts';
+import {asRecord,GatewayError,specialtyPermissionMessage} from './gateway.ts';
 import {audioMime,decodeInlineAudio,hasAudioFormat,maxInlineAudioBytes,type AudioFormat} from './audio-formats.ts';
 import {perform,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 import type {NativeAction} from './native-api.ts';
@@ -38,6 +38,18 @@ function complete(values:readonly string[]){
 }
 function warning(op:Operation,message:string):void{op.notify(message,'warning');}
 function stopped(op:Operation):boolean{return op.signal.aborted || !op.current();}
+
+async function performAudio(op:Operation,label:string,work:()=>Promise<void>,options?:Parameters<typeof perform>[3]):Promise<void>{
+  await perform(op,label,op.background?async()=>{
+    try{await work();}
+    catch(error){
+      const hint=error instanceof GatewayError && error.code==='http' && error.status!==undefined
+        ?specialtyPermissionMessage(error.status,'model'):undefined;
+      if(!hint)throw error;
+      if(!stopped(op))warning(op,hint);
+    }
+  }:work,options);
+}
 
 async function chooseModel<T extends string>(op:Operation,args:string,models:readonly T[],label:string,usage:string):Promise<T|undefined>{
   const selected=args || await op.choose(label,models);
@@ -98,7 +110,7 @@ async function translate(op:Operation,args:string,input?:string,output?:string):
   if(!await op.confirm('Translate one audio file to English?',
     `Model: ${model}. Upload one ${ext.toUpperCase()} audio file (${bytes.length} bytes) to omniroute and the model provider. `+
     `The local filename is not sent. Save English text to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
-  await perform(op,'Audio translation',()=>sendTranslation(op,model,bytes,ext,target));
+  await performAudio(op,'Audio translation',()=>sendTranslation(op,model,bytes,ext,target));
 }
 
 async function sendTranslation(op:Operation,model:string,bytes:Buffer,ext:AudioFormat,target:string){
@@ -236,7 +248,7 @@ async function music(op:Operation,args:string,description?:string,output?:string
     `Model: ${model}. Send one ${minimax?'instrumental music':'music'} prompt (${prompt.length} characters) to omniroute and the model provider. `+
     `Save the first ${format.toUpperCase()} result to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
   let saved:{bytes:number;elapsedMs?:number}|undefined;
-  await perform(op,'Music generation',async()=>{
+  await performAudio(op,'Music generation',async()=>{
     const result=await generateMusic(op,model,prompt,target);
     if(!result)return;
     if(op.background || op.fromTool)await deliverAudio(op,target,'Music','music',model,result.bytes,result.elapsedMs);
@@ -276,7 +288,7 @@ async function sound(op:Operation,args:string,description?:string,output?:string
   if(!await op.confirm('Generate one sound effect?',
     `Model: ${modelId}. Send one sound prompt (${text.length} characters) to omniroute and ElevenLabs. `+
     `Save MP3 audio to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
-  await perform(op,'Sound generation',async()=>{
+  await performAudio(op,'Sound generation',async()=>{
     const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
     const audio=await op.request('sound-generation',{method:'POST',body:{text,model_id:model},query:{output_format:mp3Output},
       response:'bytes',timeoutMs:generationTimeout,maxBytes:8*mib});
