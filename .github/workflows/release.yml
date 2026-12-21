@@ -48,6 +48,15 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+  notify-marketplace:
+    needs: release
+    if: needs.release.outputs.created == 'true'
+    uses: ./.github/workflows/notify-marketplace.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    permissions:
+      contents: read
+
   verify:
     needs: release
     if: needs.release.outputs.created == 'true'
