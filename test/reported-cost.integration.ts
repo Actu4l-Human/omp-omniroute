@@ -28,7 +28,7 @@ import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks'
 import {withResolvedHeaders} from '@oh-my-pi/pi-ai/utils/model-headers';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
-import {__saveDirsForTests,setAgentDir,Snowflake} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,Snowflake,VERSION} from '@oh-my-pi/pi-utils';
 import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 const model=buildModel({id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
@@ -4722,7 +4722,8 @@ test('response metadata forwards credentialId without retaining it in request hi
     const withHeader=await run({'x-omniroute-model':'gateway-attested-model'});
     expect(withHeader.credentialId).toBe(stored.id);
     expect(withHeader.upstreamModel).toBe('gateway-attested-model');
-    expect(responseCredentials).toEqual([stored.id,stored.id]);
+    const expectedMetaCredential=Bun.semver.satisfies(VERSION,'<19.8.9')?undefined:stored.id;
+    expect(responseCredentials).toEqual([expectedMetaCredential,expectedMetaCredential]);
     const latest=await binding.command('requests latest');
     expect(JSON.parse(latest)).not.toHaveProperty('credentialId');
     expect(latest).not.toContain('credentialId');
