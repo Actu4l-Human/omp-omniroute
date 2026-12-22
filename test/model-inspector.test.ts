@@ -64,7 +64,7 @@ test('inspection cautions about tool-bearing schema requests on canonical Gemini
     supported_endpoints:undefined,capabilities:undefined};
   const cases=[
     {row:legacyGemini,native:true,api:'openai-completions',schema:true},
-    {row:older,native:false,api:'omniroute-chat',schema:undefined},
+    {row:older,native:false,api:'openai-completions',schema:undefined},
     {row:{...older,id:'gemini/Gemini-2',root:'Gemini-2'},native:true,api:'openai-completions',schema:undefined},
     {row:{...legacyGemini,api_format:'chat-completions',supported_endpoints:['responses','chat']},
       native:true,api:'openai-completions',schema:true},
@@ -236,13 +236,18 @@ test('audio and video support require a verifiable direct Responses lane before 
   assert.deepEqual([active.audioInput,active.videoRead],[
     {class:'native-mapped',evidence:'verified direct Responses'},
     {class:'native-mapped',evidence:'video_read with frame and audio extraction'}]);
-  // Codex, Chat and translated lanes have no OMP audio or video_read path, so an override would not help.
+  // Codex direct Responses is now eligible for attested audio/video; codex-app-server, Chat and translated lanes are not.
+  const codexActive=support([{...media,id:'cx/gpt-media',owned_by:'codex'}],'cx/gpt-media',
+    {'cx/gpt-media':{verified_audio_input:true,verified_video_read:true}});
+  assert.deepEqual([codexActive.audioInput,codexActive.videoRead],[
+    {class:'native-mapped',evidence:'verified direct Responses'},
+    {class:'native-mapped',evidence:'video_read with frame and audio extraction'}]);
   const advertised={class:'gateway-advertised',evidence:'no OMP audio lane on this route'};
   const video={class:'gateway-advertised',evidence:'no OMP video_read lane on this route'};
   for(const [label,row,native] of [
-    ['codex',{...media,id:'cx/gpt-media',owned_by:'codex'},true],
+    ['codex-app-server',{...media,id:'cxa/gpt-media',owned_by:'codex-app-server'},true],
     ['chat lane',{...media,id:'relay/chat',api_format:'chat',supported_endpoints:['chat']},true],
-    ['translated lane',{...media,id:'relay/legacy'},false],
+    ['messages lane',{...media,id:'anthropic/claude-opus-5-6',owned_by:'anthropic',api_format:'messages',supported_endpoints:['messages']},true],
   ] as const){
     const result=support([row],row.id,{[row.id]:{verified_audio_input:true,verified_video_read:true}},true,native);
     assert.deepEqual(result.audioInput,advertised,label);

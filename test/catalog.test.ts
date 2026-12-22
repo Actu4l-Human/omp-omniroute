@@ -238,7 +238,7 @@ test('compression configuration omits inheritance and emits only canonical direc
 
 test('maps gateway metadata to OMP, retaining original metadata separately', () => {
   const row = chat(); const {models, metadata} = mapCatalog({ data: [row] }, config());
-  assert.deepEqual(models[0], { id: 'vendor/chat', name: 'vendor/chat', api: 'omniroute-chat', kind: 'chat',
+  assert.deepEqual(models[0], { id: 'vendor/chat', name: 'vendor/chat', api: 'openai-completions', kind: 'chat',
     reasoning: true, supportsTools: true, thinking: {mode: 'effort', efforts: ['low','medium','high']}, input: ['text','image'],
     contextWindow: 32000, maxTokens: 4096, cost: {input:2,output:8,cacheRead:0.5,cacheWrite:2.5},
     compat: {supportsReasoningEffort:true,thinkingFormat:'openai',omitReasoningEffort:false,reasoningEffortMap:{low:'low',medium:'medium',high:'high'},trustExplicitThinkingOnly:true,supportsUsageInStreaming:true} });
@@ -380,7 +380,11 @@ test('uses Responses only on routes advertising it or explicitly overridden',()=
     ['gh/gpt-6.1-sol','openai-responses'],['github/gpt-6.1-sol','openai-completions'],
     ['openai/gpt-6.1-sol','openai-responses'],['openrouter/openai/gpt-6.1-sol','openai-completions'],
   ]);
-  assert.ok(mapCatalog(rows,config(),overrides).models.every(row=>row.api==='omniroute-chat'));
+  assert.deepEqual(mapCatalog(rows,config(),overrides).models.map(({id,api})=>[id,api]),[
+    ['cx/gpt-6.1-sol','openai-completions'],['codex/gpt-6.1-sol','openai-responses'],
+    ['gh/gpt-6.1-sol','openai-responses'],['github/gpt-6.1-sol','openai-completions'],
+    ['openai/gpt-6.1-sol','openai-responses'],['openrouter/openai/gpt-6.1-sol','openai-completions'],
+  ]);
 });
 test('a vision-only gateway overlay keeps the advertised Responses transport without granting attested media',()=>{
   const row=chat({id:'relay/vision',owned_by:'relay',api_format:'responses',supported_endpoints:['chat','responses'],input_modalities:['text']});
@@ -425,7 +429,7 @@ test('fixed Claude aliases use gateway effort translation without a competing di
     const {models}=mapCatalog(rows,config(),{'cc/claude-opus-5-5-high':{api:'anthropic-messages'}},native);
     assert.deepEqual(models.map(m=>m.id),rows.data.map(r=>r.id));
     for(const model of models) {
-      assert.equal(model.api,native?'openai-completions':'omniroute-chat');
+      assert.equal(model.api,'openai-completions');
       assert.equal(model.thinking,undefined);
       const compat=openAICompat(model);
       assert.equal(compat.supportsReasoningEffort,false);
@@ -1063,14 +1067,31 @@ test('explicit override pricing interpretation wins while missing rates never be
   assert.equal(result.metadata.get('auto/test')?.pricingStatus,'estimated');assert.equal(result.models[0].cost.input,1);
   assert.equal(result.metadata.get('unknown')?.pricingStatus,'unknown');
 });
-test('native chat identifier is retained when all adapter features are disabled',()=>{
+test('native chat identifier is retained regardless of adapter controls',()=>{
   const opts=readConfig({...env,OMNIROUTE_INSPECT_REQUESTS:'false'});
   assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'openai-completions');
-  opts.stickySessions=true;assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'omniroute-chat');
+  opts.stickySessions=true;assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'openai-completions');
 });
-test('request no-log alone routes chat rows through the scoped adapter',()=>{
+test('request no-log retains native chat transport',()=>{
   const opts=readConfig({...env,OMNIROUTE_INSPECT_REQUESTS:'false',OMNIROUTE_NO_LOG:'true'});
-  assert.equal(opts.noLog,true);assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'omniroute-chat');
+  assert.equal(opts.noLog,true);assert.equal(mapCatalog({data:[chat()]},opts).models[0].api,'openai-completions');
+});
+test('reviewed tokenizers cover updated OMP 19.8.10 and OmniRoute 3.8.56 models',()=>{
+  const rows=[
+    chat({id:'codex/gpt-6.3-astra',owned_by:'codex',root:'gpt-6.3-astra'}),
+    chat({id:'cx/gpt-6.3-astra',owned_by:'codex',root:'gpt-6.3-astra'}),
+    chat({id:'kimi/kimi-k3.2-flash',owned_by:'kimi',root:'kimi-k3.2-flash'}),
+    chat({id:'deepseek/deepseek-v4.1-flash',owned_by:'deepseek',root:'deepseek-v4.1-flash'}),
+    chat({id:'gemini/gemini-3.5-flash',owned_by:'gemini',root:'gemini-3.5-flash'}),
+  ];
+  const mapped=mapCatalog({data:rows},config(),{},true,{trustedOverrides:true,fresh:true}).models;
+  assert.deepEqual(mapped.map(m=>[m.id,m.tokenizer]),[
+    ['codex/gpt-6.3-astra','o200k'],
+    ['cx/gpt-6.3-astra','o200k'],
+    ['kimi/kimi-k3.2-flash','kimi-k2'],
+    ['deepseek/deepseek-v4.1-flash','deepseek-v3'],
+    ['gemini/gemini-3.5-flash','gemma4'],
+  ]);
 });
 test('override diagnostics audit raw IDs even when mapping filters reject every model',()=>{
   const rows=[{id:'vendor/a'},{id:'vendor/a'},{id:'omniroute/vendor/b'},{id:'vendor/b'},{id:'vendor/no-tools',capabilities:{tool_calling:false}}];

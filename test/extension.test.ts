@@ -38,7 +38,7 @@ test('registers exactly one env-auth provider and uses scoped periodic refresh w
   const h=harness(async url=>{requests.push(String(url));return Response.json({data:[{id:'m'}]});});
   await h.install();assert.equal(h.registrations,1);
   assert.equal(h.provider.apiKey,'OMNIROUTE_API_KEY');assert.equal(h.provider.authHeader,true);
-  assert.equal(typeof h.provider.streamSimple,'function');
+  assert.equal(typeof h.provider.stream,'function');
   await h.handlers.get('session_start')!({},h.ctx);assert.equal(h.timers.length,1);
   await h.timers[0]();
   const firstPage='http://127.0.0.1:20128/v1/models?limit=500';
@@ -87,7 +87,7 @@ test('status distinguishes a server fallback from failed discovery and reports l
   assert.match(notice,/selected model: compatible with chat in last-good catalog/i);
   assert.match(notice,/chat interception: ready/i);assert.match(notice,/permissions: unknown.*\/omniroute doctor/i);
   assert.doesNotMatch(notice,/refresh failed/i);assert.equal(h.noticeTypes.at(-1),'warning');
-  h.ctx.model={...h.ctx.model,api:'openai-completions'};
+  h.ctx.model={...h.ctx.model,api:'omniroute-chat'};
   await h.commands.get('omniroute').handler('status',h.ctx);
   assert.match(h.notices.at(-1)!,/chat interception: not ready/i);assert.equal(calls,1);
   await h.commands.get('omniroute').handler('status refresh',h.ctx);
@@ -453,20 +453,16 @@ test('doctor follows live inspection controls and does not promise attribution w
   const h=harness(async url=>doctorResponse(new URL(String(url)).pathname),async()=>accept,{OMNIROUTE_INSPECT_REQUESTS:'false'});
   await h.install();await h.handlers.get('session_start')!({},h.ctx);
   h.ctx.model=h.registry[0];
-  for(const [inspect,canRebind] of [['on',true],['off',true],['on',false]] as const){
+  for(const [inspect,canRebind] of [['on',true],['off',true]] as const){
     accept=canRebind;
     await h.commands.get('omniroute').handler(`setup controls inspect ${inspect}`,h.ctx);
     const controls=JSON.parse(h.notices.at(-1)!);
     assert.equal(controls.inspectRequests,inspect==='on');
-    assert.equal(controls.interceptionReady,inspect==='on' && canRebind);
+    assert.equal(controls.interceptionReady,true);
     await h.commands.get('omniroute').handler('doctor',h.ctx);
     const sessions=JSON.parse(h.notices.at(-1)!).checks.find((check:any)=>check.id==='sessions');
     if(inspect==='off')assert.match(sessions.message,/carry no X-OmniRoute-Session-Id/i);
-    else if(canRebind)assert.match(sessions.message,/chat requests carry X-OmniRoute-Session-Id/i);
-    else {
-      assert.doesNotMatch(sessions.message,/chat requests carry X-OmniRoute-Session-Id|every wrapper feature is off/i);
-      assert.match(sessions.message,/not ready|cannot confirm|not guaranteed|unconfirmed/i);
-    }
+    else assert.match(sessions.message,/chat requests carry X-OmniRoute-Session-Id/i);
   }
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
@@ -679,8 +675,8 @@ for(const enabled of [true,false]) {
     await Promise.resolve();assert.equal(completed,0);assert.equal(requests,1);
     gate.resolve();await Promise.all(work);
     assert.equal(completed,3);assert.equal(requests,2);
-    assert.equal(h.registry[0].api,enabled?'omniroute-chat':'openai-completions');
-    assert.equal(h.ctx.model,h.registry[0]);assert.equal(h.selections.length,2);
+    assert.equal(h.registry[0].api,'openai-completions');
+    assert.deepEqual(h.ctx.model,h.registry[0]);assert.equal(h.selections.length,1);
   });
 }
 test('unchanged transport controls and alert changes retain ordinary refresh coalescing',{timeout:5000},async(t)=>{
@@ -1004,7 +1000,7 @@ test('private on/off changes all three privacy controls in one transport refresh
     const state=JSON.parse(h.notices.at(-1)!);
     assert.equal(state.noLog,enabled);assert.equal(state.bypassMemory,enabled);assert.equal(state.bypassCache,enabled);
     assert.equal(state.inspectRequests,false);assert.equal(state.stickySessions,false);
-    assert.equal(h.registry[0].api,enabled?'omniroute-chat':'openai-completions');
+    assert.equal(h.registry[0].api,'openai-completions');
   }
 });
 test('manual refresh respects a newer or cleared selection despite a command model snapshot',async()=>{

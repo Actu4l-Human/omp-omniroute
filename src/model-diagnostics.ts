@@ -59,7 +59,7 @@ export function modelDiagnostics(model:Model|undefined) {
 export const STRUCTURED_OUTPUT_CAUTION='structured output may be omitted when tools are present' as const;
 export function structuredOutputCaution(model:OmniRouteModel,details:ModelMetadata):typeof STRUCTURED_OUTPUT_CAUTION|undefined{
   if(details.kind!=='chat' || model.supportsTools===false || !model.api ||
-    !['omniroute-chat','openai-completions','anthropic-messages'].includes(model.api) ||
+    !['openai-completions','anthropic-messages'].includes(model.api) ||
     !isExplicitLegacyGeminiRow(model.id,details.raw))return;
   const caps=details.raw.capabilities;
   if(caps && typeof caps==='object' && 'tool_calling' in caps && caps.tool_calling===false)return;

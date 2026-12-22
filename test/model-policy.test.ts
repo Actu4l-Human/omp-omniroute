@@ -82,7 +82,8 @@ test('multimodal eligibility requires explicit proof, fresh catalog metadata and
     assert.deepEqual(item.input,['text','image']);
     assert.notEqual(item.compat?.supportsVideoRead,true);
   }
-  assert.notEqual(map(trusted,{...model,id:'cx/gpt',owned_by:'codex'}).compat?.supportsVideoRead,true);
+  assert.deepEqual(map(trusted,{...model,id:'cx/gpt',owned_by:'codex'}).input,['text','image','audio']);
+  assert.notEqual(map(trusted,{...model,id:'cxa/gpt',owned_by:'codex-app-server'}).compat?.supportsVideoRead,true);
 });
 
 test('policy targets require exact existing chat IDs and reject cycles, unverified ceilings, stale or relative authority',()=>{

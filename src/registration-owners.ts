@@ -109,7 +109,7 @@ export class CliOwner {
     if(cached)for(const model of cached) {
       if(model.provider!==PROVIDER || (model.kind??'chat')!=='chat' && model.kind!=='image')continue;
       this.#cached.set(model.id,model.api);
-      if(model.kind!=='image' && model.api!=='omniroute-chat')this.hasNative=true;
+      if(model.kind!=='image')this.hasNative=true;
     }
     // Draining this factory can clear a live registry's alias for the same
     // source path. Remember overlapping cache hits before that evidence is lost.
@@ -143,7 +143,7 @@ export class CliOwner {
       inputs.set(model.input,this.#ref);
       this.#current.set(model.id,model.api);
       // A retained row can still be waiting for a provider slot after refresh.
-      if(model.kind!=='image' && model.api!=='omniroute-chat')this.hasNative=true;
+      if(model.kind!=='image')this.hasNative=true;
     }
   }
   matches(model:Model):boolean {

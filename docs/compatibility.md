@@ -2,7 +2,16 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum stable host](#omp-1984) is **19.8.4**. The [development SDK pair](#omp-19810) is **19.8.10**. The target gateway is the [OmniRoute 3.8.56 development branch](#omniroute-3856-development-review-aeefcba), not a required deployment version. The public [3.8.55 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.55) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19810) is **19.8.10**. The target gateway is the [OmniRoute 3.8.56 development branch](#omniroute-3856-development-review-82213a7), not a required deployment version. The public [3.8.55 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.55) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+
+## OmniRoute 3.8.56 development review (82213a7)
+
+The reviewed [`release/v3.8.56` snapshot](https://github.com/cheaper-inference/OmniRoute/tree/82213a7) is 1,117 commits after `aeefcba`. The complete route inventory under `src/app/api/v1` and `src/app/api/usage` remains 163 entry points (0 added, 0 removed, 5 changed: `systemOneRoute.ts`, `images/edits/route.ts`, `messages/route.ts`, `providers/[provider]/models/route.ts`, and `usage/[connectionId]/route.ts`). Client-facing updates adopted here:
+
+- **Codex inline audio (`f943b9f` / PR #23657, `01da36a`):** OmniRoute now retains live Codex audio declarations on `/v1/models` when all active Codex accounts support it and translates Chat audio to the Codex Responses shape, while explicitly refusing `codex-app-server` (`cxa`). `directMediaRoute()` now permits attested `codex` / `cx` Responses routes while keeping `codex-app-server` / `cxa` and `combo` excluded.
+- **Native `ollama-systemone` and Gemini Decisions (`42b5233`, `open-sse/handlers/systemOneOllama.ts`, `systemOneGemini.ts`):** `ollama-local/*` System One rows now map to OMP 19.8.10's native `ollama-systemone` API (bare base64 `images` when declared, native 64-question cap in `judgment-questions.kdl`). `gemini/gemini-decision-1` and `gemini/gemini-decision-2` remain mapped under `omniroute-systemone` with their 262k context window.
+- **Error classification and telemetry (`ac236e6` / PR #23786, `ea96dde` / PR #23063, `2979e4a`):** `context_window_exceeded` is classified in `STREAM_ERROR_CODES` alongside `context_length_exceeded`, terminal `response.failed` frames are parsed on Responses streams, and `after_provider_response.credentialId` is recorded in the local activity timeline.
+- **Native-only chat hooks and model metadata:** The legacy v1.8.1 `omniroute-chat` custom API lane and `scopedQuotations` shim have been retired; all chat traffic now uses OMP's native `openai-completions`, `openai-responses`, and `anthropic-messages` provider hooks. Reviewed tokenizers were synced for `codex/gpt-6.3-astra`, `kimi/kimi-k3.2-flash`, `deepseek/deepseek-v4.1-flash`, and `gemini/gemini-3.5-flash`.
 
 ## OMP 19.8.10
 

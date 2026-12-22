@@ -412,14 +412,13 @@ function readWarmCache(path:string,version:string){
       payloadAuthoritative:row.authoritative===1};
   }finally{db.close();}
 }
-async function checkWarmChat(env:Record<string,string>,version:string,api:'openai-completions'|'omniroute-chat'){
+async function checkWarmChat(env:Record<string,string>,version:string,api:'openai-completions'){
   const path=join(env.PI_CODING_AGENT_DIR,'models.db');
   // The SDK can reuse parsed model objects across reads; snapshot the complete entry, including side-row freshness.
   const snapshot=structuredClone(readWarmCache(path,version));
   assert.ok(snapshot?.payloadIdentity,'Expected a materialized host cache payload');
   assert.ok(snapshot.fresh && snapshot.authoritative && snapshot.payloadAuthoritative,'Expected a fresh authoritative discovery');
   assert.equal(snapshot.models.find(row=>row.id==='fixture-chat')?.api,api);
-  if(api==='omniroute-chat')assert.equal(snapshot.models.length,1,'Only the legacy chat row should be seeded');
   const before=calls.length;
   failModels=true;
   const request={id:'warm',path:'/v1/chat/completions',body:{model:'omniroute/fixture-chat',messages:[{role:'user',content:'Say hello.'}]}};
@@ -650,34 +649,7 @@ async function exerciseCli(){
   console.log('Cached catalog fallback after disabling reported-cost mode: passed');
   assert.ok(calls.includes('/v1/models'));assert.ok(calls.includes('/v1/chat/completions'));assert.ok(calls.includes('/v1/responses'));assert.ok(calls.includes('/v1/messages'));
   assert.ok(!calls.includes('/v1/systemone/models') && !calls.includes('/v1/search'),'Disabled options must not contact specialty endpoints');
-
-  // Seed the host's own cache via a scoped-only 1.8.1-style provider. No session_start
-  // runs in auth-gateway stdio, so the upgraded factory must protect the first dispatch.
   failModels=false;
-  const upgradeRoot=join(root,'upgrade');
-  const upgradeEnv={...await testEnvironment(upgradeRoot),...privateControls};
-  const upgradeDir=join(upgradeRoot,'agent','extensions','omniroute');
-  const upgradeIndex=join(upgradeDir,'index.ts');
-  await cp(extensionDir,upgradeDir,{recursive:true});
-  await writeFile(upgradeIndex,`
-    import {fetchCatalog,mapCatalog,readConfig} from './src/catalog.ts';
-    import {createOmniRouteStream} from './src/reported-cost.ts';
-    export default function seed(pi) {
-      const config=readConfig(process.env);
-      pi.registerProvider('omniroute',{
-        baseUrl:config.baseUrl,apiKey:'OMNIROUTE_API_KEY',authHeader:true,api:'omniroute-chat',
-        streamSimple:createOmniRouteStream({getSettings:()=>config}),
-        async fetchDynamicModels(key) {
-          const catalog=mapCatalog(await fetchCatalog(config,key),config);
-          return catalog.models.filter(row=>row.id==='fixture-chat').map(row=>({...row,api:'omniroute-chat'}));
-        },
-      });
-    }
-  `);
-  await run(['models','omniroute','--kind','all','--json'],true,upgradeEnv);
-  await copyFile(extension,upgradeIndex);
-  await checkWarmChat(upgradeEnv,version,'omniroute-chat');
-  console.log('[R35] CLI sessionless upgrade from cached omniroute-chat: one private chat, no rediscovery or cache changes');
 
   // One-shot listings must expose both audio routes without a session_start or a second discovery.
   const audioRoot=join(root,'audio');

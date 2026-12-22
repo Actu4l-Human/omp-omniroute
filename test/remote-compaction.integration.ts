@@ -120,10 +120,10 @@ for(const mode of ['v1','v2'] as const){
       expect(()=>guardRemoteCompactionReplay(model,altered,key,owner)).toThrow();
       const adapter=createOmniRouteStream({getSettings:()=>({inspectRequests:true,reportedCost:false,stickySessions:false,
         bypassCache:false,bypassMemory:false,noLog:false}),ownerTag:owner},native);
-      const rejected=adapter.native!(model,context,{apiKey:'rotated-credential',signal:AbortSignal.timeout(1500),
+      const rejected=adapter(model,context,{apiKey:'rotated-credential',signal:AbortSignal.timeout(1500),
         fetch:async()=>{throw new Error('Unexpected replay');}});
       await expect(rejected.result()).rejects.toThrow(/history/);
-      const stream=adapter.native!(model,context,{apiKey:key,signal:AbortSignal.timeout(1500),fetch:async(url,init)=>{
+      const stream=adapter(model,context,{apiKey:key,signal:AbortSignal.timeout(1500),fetch:async(url,init)=>{
         expect(new Request(url,init).url).toBe(`${baseUrl}/responses`);
         return fetch(url,{...init,redirect:'error'});
       }});
