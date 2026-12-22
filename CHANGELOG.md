@@ -1,5 +1,16 @@
 # Changelog
 
+## [7.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v6.2.0...v7.0.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* Requires OMP >=19.8.10 and removes the legacy v1.8.1 omniroute-chat custom API lane in favor of 100% native OMP provider hooks (openai-completions, openai-responses, anthropic-messages).
+
+### Features
+
+* require OMP 19.8.10, retire legacy omniroute-chat, and sync OmniRoute 3.8.56 ([#64](https://github.com/Actu4l-Human/omp-omniroute/issues/64)) ([b3943d4](https://github.com/Actu4l-Human/omp-omniroute/commit/b3943d4610bf7e67fa1deb80bee36d785467d13b))
+
 ## [6.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v6.1.0...v6.2.0) (2026-12-22)
 
 
