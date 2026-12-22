@@ -1,8 +1,8 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 
-const minimum='19.8.4';
+const minimum='19.8.10';
 const release=/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/;
-const upgrade=`OmniRoute requires OMP ${minimum} or newer. Upgrade OMP and relaunch, or use only the compatible v5 extension.`;
+const upgrade=`OmniRoute requires OMP ${minimum} or newer. Upgrade OMP and relaunch, or use only the compatible v6 extension.`;
 declare const Bun:{semver:{satisfies(version:string,range:string):boolean}};
 
 export default async function omniroute(pi:ExtensionAPI):Promise<void> {

@@ -701,8 +701,8 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     const selected=ctx.models.current();
     provider.foreground(!selected || selected.provider===PROVIDER);
     updateUsageWidget(provider,ctx);
-    if(event.type!=='agent_start' && selected?.provider===PROVIDER && selected.api==='omniroute-chat' && !provider.readiness(ctx)) {
-      show(ctx,'This legacy OmniRoute selection cannot use the active native chat hook. Select a current chat model before retrying.','warning');
+    if(event.type!=='agent_start' && selected?.provider===PROVIDER && selected.api==='omniroute-chat') {
+      show(ctx,'The legacy omniroute-chat lane was retired. Run /omniroute status refresh and select a current chat model before retrying.','warning');
     }
   }
   pi.on('before_agent_start',prepareTurn);

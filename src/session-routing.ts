@@ -7,7 +7,7 @@ import {providerDisabled,RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
 export type ImageHook=NonNullable<ProviderConfig['generateImage']>;
-export type ChatStream=NonNullable<ProviderConfig['streamSimple']> & {native?:NativeHook};
+export type ChatStream=NativeHook;
 export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'promptCacheKey'|'providerSessionState'|'parentProviderSessionState'|'stallSignal'|'initiatorOverride'>;
 type StateMap=NonNullable<StreamOptions['providerSessionState']>;
 export interface Session {
@@ -78,7 +78,7 @@ function trackPrimary(session:Session,id:string,map:StateMap):void {
 }
 
 export function nativeRow(model:Model|undefined):boolean {
-  return model?.provider===PROVIDER && (model.kind??'chat')==='chat' && model.api!=='omniroute-chat';
+  return model?.provider===PROVIDER && (model.kind??'chat')==='chat';
 }
 
 // OMP resolves the snapshot's headers before both simple option mapping and

@@ -126,12 +126,16 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
           const context=positiveInt(row.context_length),input=positiveInt(row.max_input_tokens);
           const contextWindow=context && input?Math.min(context,input):context??input??8192;
           const drex=format==='systemone' && (id==='nace/drex-max-v1.2' || id==='nace/drex-max-finance');
+          const ollama=format==='systemone' && id.startsWith('ollama-local/');
+          const ollamaImages=ollama && row.custom!==true && (Array.isArray(row.input_modalities)
+            ? row.input_modalities.includes('image') && asRecord(row.capabilities)?.vision!==false
+            : asRecord(row.capabilities)?.vision===true);
           const images=format==='decisions' && (id==='openai/gpt-6-luna' || id==='gpt-6-luna') &&
             (row.owned_by===undefined || row.owned_by==='openai') && row.custom!==true &&
             asRecord(row.capabilities)?.vision!==false && (row.input_modalities===undefined ||
               Array.isArray(row.input_modalities) && row.input_modalities.includes('image'));
           // Neither credits nor a same-ID chat rate is a judgment tariff. OMP requires numeric placeholders.
-          models.push({id,name:`${safeLabel(row.name,id)}${stateHint} [price unknown]`,api:drex?'nace-systemone':api,kind:'judge',input:images?['text','image']:['text'],
+          models.push({id,name:`${safeLabel(row.name,id)}${stateHint} [price unknown]`,api:drex?'nace-systemone':ollama?'ollama-systemone':api,kind:'judge',input:images||ollamaImages?['text','image']:['text'],
             reasoning:false,supportsTools:false,contextWindow,maxTokens:Math.min(positiveInt(row.max_output_tokens)??2048,contextWindow),
             cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
         }

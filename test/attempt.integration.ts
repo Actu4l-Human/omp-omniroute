@@ -189,7 +189,7 @@ async function exchange(target:Model,...replies:Response[]){
   const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
     onRequest:record=>{records.push(record);}},builtins);
   const posts:string[]=[];
-  const events=adapter.native!(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
+  const events=adapter(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
     providerRetryWait:async()=>{},
     onDiscardedAttempt:({usage},reason)=>discarded.push({usage,reason}),
     fetch:async(input,init)=>{

@@ -219,7 +219,7 @@ for(const directive of ['off','safe'])
     };
     await h.run();
     assert.equal((await h.report()).compression,directive);
-    assert.deepEqual(h.snapshot(),{...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'omniroute-chat'});
+    assert.deepEqual(h.snapshot(),{...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'openai-completions'});
   });
 
 for(const directive of ['allow-lossy','engine:lite'])
@@ -247,7 +247,7 @@ for(const directive of ['allow-lossy','engine:lite'])
     await h.run(args);
     assert.equal(reviews,2);
     assert.equal(JSON.parse(h.notices.at(-1)!).compression,directive);
-    const refreshed={...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'omniroute-chat'};
+    const refreshed={...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'openai-completions'};
     assert.deepEqual(h.snapshot(),refreshed);
     await h.run(args);
     assert.equal(reviews,2);
@@ -293,7 +293,7 @@ for(const outcome of ['approved','declined','source retired'])
     assert.equal(reviews,1);
     assert.equal((await h.report()).compression,outcome==='approved'?'engine:rtk':'engine:lite');
     assert.deepEqual(h.snapshot(),outcome==='approved'?{
-      ...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'omniroute-chat',
+      ...before,requests:before.requests+1,refreshes:before.refreshes+1,authReads:[...before.authReads,'passive'],api:'openai-completions',
     }:before);
   });
 

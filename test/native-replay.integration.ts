@@ -73,7 +73,7 @@ async function exchange(target:Model,inspectRequests:boolean,replies:Response[],
   const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(3500)]);
   const discarded:{reason:string;tokens:number;usd:number;requests:number;cttl?:AssistantMessage['usage']['cttl']}[]=[];
   let requests=0,waits=0;
-  const events=adapter.native!(target,context,{
+  const events=adapter(target,context,{
     apiKey:'fixture-key',signal,...controls,
     providerRetryWait:async()=>{
       waits++;
@@ -143,7 +143,7 @@ function completedResponses(usage:Record<string,unknown>,target=pricedResponses)
 test('native cache replay preserves Responses and adaptive Claude probe budgets through OmniRoute',async()=>{
   const adapter=createOmniRouteStream({getSettings:()=>({...config,stickySessions:true,inspectRequests:true})},builtins);
   const previous=getProviderHooks('omniroute');
-  setProviderHooks('omniroute',{stream:adapter.native!});
+  setProviderHooks('omniroute',{stream:adapter});
   try{
     const claude=model({id:'cc/claude-sonnet-5-5',owned_by:'claude',root:'claude-sonnet-5-5',api_format:'messages',
       max_output_tokens:8192,capabilities:{reasoning:true,effort_tiers:['low','medium','high']}});
@@ -203,10 +203,10 @@ for(const inspectRequests of [true,false]){
       },
     };
     try{
-      const failed=await adapter.native!(strictModel,ctx,options).result();
+      const failed=await adapter(strictModel,ctx,options).result();
       expect(failed.errorStatus).toBe(400);
       expect(latches).toMatchObject([{name:'strict-tools',modelId:pricedChat.id}]);
-      const success=await adapter.native!(strictModel,ctx,options).result();
+      const success=await adapter(strictModel,ctx,options).result();
       expect(success.stopReason).toBe('stop');
       expect(sent).toEqual([{strict:true,effort:'low'},{strict:undefined,effort:'none'},{strict:undefined,effort:'none'}]);
       expect(latches).toHaveLength(1);
@@ -230,7 +230,7 @@ test('requested reasoning reflects a Responses effort fallback even when OMP doe
   let payloadCalls=0;
   const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
     onRequest:record=>{records.push(record);}},builtins);
-  const result=await adapter.native!(pricedResponses,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
+  const result=await adapter(pricedResponses,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
     onPayload:payload=>{payloadCalls++;return {...payload as object,reasoning:{effort:'high'}};},
     fetch:async(_input,init)=>{
       sent.push(JSON.parse(String(init?.body)).reasoning?.effort);
@@ -340,7 +340,7 @@ test('an HTTP JSON failure before SSE preserves Retry-After without billing a di
     onRequest:record=>records.push(record)},builtins);
   const abort=new AbortController();
   let requests=0;
-  const result=await adapter.native!(pricedChat,context,{
+  const result=await adapter(pricedChat,context,{
     apiKey:'fixture-key',signal:AbortSignal.any([abort.signal,AbortSignal.timeout(3500)]),
     fetch:async()=>{
       if(++requests!==1)throw new Error('Unexpected replay');
@@ -486,7 +486,7 @@ for(const inspectRequests of [false,true])for(const reportedCost of [false,true]
         ...(ledger?{onDiscardedAttempt:(message,reason)=>journalCompletion(ledger,{purpose:`stream-retry:${reason}`,usageOnly:true})?.(message)}:{})};
       try{
         const previous=getProviderHooks('omniroute');
-        setProviderHooks('omniroute',extension?{stream:adapter.native!}:{});
+        setProviderHooks('omniroute',extension?{stream:adapter}:{});
         let result:AssistantMessage;
         try{
           result=await streamSimple(pricedResponses,context,{...common,preferWebsockets:false,statefulResponses:false}).result();
@@ -577,7 +577,7 @@ for(const reason of ['end_turn','stop_sequence','refusal'] as const)test(`Messag
         onDiscardedAttempt:({usage},why)=>discarded.push({reason:why,tokens:usage.totalTokens,usd:usage.cost.total}),
         fetch:async(_input,init)=>{seen.push(JSON.parse(String(init?.body)).max_tokens);const response=replies.shift();
           if(!response)throw new Error('Unexpected Messages replay');return response;}};
-      const result=await (extension?adapter.native!(messages,context,opts):builtins.streamAnthropic(messages as Model<'anthropic-messages'>,
+      const result=await (extension?adapter(messages,context,opts):builtins.streamAnthropic(messages as Model<'anthropic-messages'>,
         context,{...opts,isOAuth:false,statefulResponses:false})).result();
       const replacementSend=scenario==='ordinary'&&reason!=='refusal';
       expect(seen).toHaveLength(replacementSend?2:1);
@@ -628,7 +628,7 @@ test('a real Messages session journals the provider empty replay without another
   try{
     const adapter=createOmniRouteStream({getSettings:()=>({...config,baseUrl,reportedCost:true,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
     const spec=mapCatalog({data:[{id:messages.id,owned_by:'claude',pricing:{input:1,output:2,cache_creation:1.25}}]},config,{},true).models[0]!;
-    registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'anthropic-messages',models:[spec],stream:adapter.native!},root);
+    registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'anthropic-messages',models:[spec],stream:adapter},root);
     const selected=registry.find('omniroute',messages.id);
     expect(selected?.api).toBe('anthropic-messages');
     ({session}=await createAgentSession({cwd:root,agentDir:root,model:selected,modelRegistry:registry,settings,sessionManager:manager,
@@ -686,7 +686,7 @@ test('a cut Chat answer cannot replay committed text or run the accompanying too
   try{
     const adapter=createOmniRouteStream({getSettings:()=>({...config,baseUrl,reportedCost:true,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
     const spec=mapCatalog({data:[{id:pricedChat.id,api_format:'chat',pricing}]},config,{},true).models[0]!;
-    registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'openai-completions',models:[spec],stream:adapter.native!},root);
+    registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'openai-completions',models:[spec],stream:adapter},root);
     ({session}=await createAgentSession({cwd:root,agentDir:root,model:registry.find('omniroute',pricedChat.id),modelRegistry:registry,
       settings,sessionManager:manager,bindProcessState:false,restrictToolNames:true,allowRestrictedCustomTools:true,toolNames:[toolName],
       customTools:[{name:toolName,label:'Fixture effect',description:'Record a fixture-only effect',approval:'read',loadMode:'essential',
@@ -733,7 +733,7 @@ test('[R16] OMP journals both attempts but the live cost gate meters only the re
     const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:true}),
       onRequest:record=>{records.push(record);}},builtins);
     const replies=[emptyCredits(),replacement()];
-    const stream=createSettingsAwareStreamFn(settings,(target,ctx,options)=>adapter.native!(target,ctx,{
+    const stream=createSettingsAwareStreamFn(settings,(target,ctx,options)=>adapter(target,ctx,{
       ...options,apiKey:'fixture-key',
       fetch:async()=>{
         const reply=replies.shift();

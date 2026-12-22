@@ -31,7 +31,7 @@ import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {__saveDirsForTests,setAgentDir,Snowflake,VERSION} from '@oh-my-pi/pi-utils';
 import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
-const model=buildModel({id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'omniroute-chat',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
+const model=buildModel({id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'openai-completions',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
 const context:Context={messages:[{role:'user',content:'Hello',timestamp:Date.now()}]};
 const frame=(obj:unknown)=>`data: ${JSON.stringify(obj)}\n\n`;
 const expectedTag=(id:string)=>'omp-'+createHash('sha256').update('omp-omniroute/session/'+id).digest('hex').slice(0,32);
@@ -131,9 +131,9 @@ test('OMP prices the whole cache-inclusive prompt at the mapped 200K boundary, n
 });
 
 for(const [mode,adapter] of [['reported',streamOmniRoute],['disabled',streamNative]] as const) {
-test(`registered ${mode} adapter completes under a one-request provider cap and dispatches once`,async()=>{
+test(`registered ${mode} native hook completes under a one-request provider cap and dispatches once`,async()=>{
   let dispatches=0,fetches=0;
-  registerCustomApi('omniroute-chat',adapter,'omniroute-regression');
+  setProviderHooks('omniroute',{stream:adapter});
   try {
     const events=streamSimple(model,context,{
       apiKey:'key',maxInFlightRequests:{omniroute:1},signal:AbortSignal.timeout(1500),
@@ -147,107 +147,9 @@ test(`registered ${mode} adapter completes under a one-request provider cap and 
     expect((await events.result()).stopReason).toBe('stop');
     expect(fetches).toBe(1);expect(dispatches).toBe(1);
   } finally {
-    unregisterCustomApis('omniroute-regression');
+    setProviderHooks('omniroute',undefined);
   }
 });
-}
-
-const markupToolName='fixture_echo';
-const markupTool={name:markupToolName,description:'A fixture-only tool declaration',parameters:type({input:'string'})};
-const toolMarkupRows=[
-  ['ds/deepseek-v4-pro',`<｜DSML｜tool_calls><｜DSML｜invoke name="${markupToolName}"><｜DSML｜parameter name="input" string="true">sample</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>`],
-  ['kimi/kimi-k2.6',`<|tool_calls_section_begin|><|tool_call_begin|>functions.${markupToolName}:0<|tool_call_argument_begin|>{"input":"sample"}<|tool_call_end|><|tool_calls_section_end|>`],
-] as const;
-
-for(const [id,markup] of toolMarkupRows){
-  // A provider cap makes the scoped adapter delegate directly; an uncapped request re-enters streamSimple.
-  for(const [lane,maxInFlightRequests] of [['native delegate',{omniroute:1}],['streamSimple re-entry',{}]] as const){
-    for(const scenario of ['echoed quote','structured call','generated markup with text tool calls off','host in-band instructions',
-      'quoted edit header','edit payload','edit payload with text tool calls off','quoted edit header with text tool calls off'] as const){
-      const editPayload=scenario.startsWith('edit payload');
-      const quoteEdit=scenario.startsWith('quoted edit header');
-      const optOut=scenario.endsWith('text tool calls off');
-      const tool=editPayload||quoteEdit&&optOut?{...markupTool,editPayload:true as const}:markupTool;
-      test(`scoped ${id} ${lane}: ${scenario}`,async()=>{
-        const target=buildModel({...model,id,name:id,supportsTools:true});
-        const header='@@:open example.txt';
-        const protectedHeader='@@\u200b:open example.txt';
-        const sample=`line one: "quoted"\nline two: λ \\ path\n${markup}`;
-        const prefix='Repeat this sample as plain text: ';
-        const inband=scenario==='host in-band instructions';
-        const prompt=inband||scenario==='generated markup with text tool calls off'?'Please answer.':
-          prefix+(quoteEdit?header:sample+(editPayload?`\n${header}`:''));
-        const requestContext:Context={messages:[{role:'user',content:prompt,timestamp:1}],
-          ...(inband?{systemPrompt:[`Use this tool format: ${markup}`],markupDefused:true as const}:{tools:[tool]})};
-        const adapter=createOmniRouteStream({getSettings:()=>({...noControls,reportedCost:false,inspectRequests:false})},builtins);
-        const source='omniroute-markup-regression';
-        const requests:{path:string;model:string}[]=[];
-        registerCustomApi(target.api,adapter,source);
-        try{
-          const events=streamSimple(target,requestContext,{
-            apiKey:'fixture-key',maxInFlightRequests,signal:AbortSignal.timeout(2500),
-            textToolCalls:!optOut,
-            fetch:async(input,init)=>{
-              const request=new Request(input,init);
-              const body=await request.json() as {model:string;messages:{role:string;content:string|{text?:string}[]}[]};
-              requests.push({path:new URL(request.url).pathname,model:body.model});
-              const content=body.messages.findLast(message=>message.role==='user')!.content;
-              const wireText=typeof content==='string'?content:content.map(part=>part.text??'').join('');
-              const copy=wireText.slice(prefix.length);
-              const chunk={id:'chatcmpl-markup-fixture',object:'chat.completion.chunk',model:id};
-              const delta=(value:object,finish_reason:string|null=null)=>frame({...chunk,choices:[{index:0,delta:value,finish_reason}]});
-              let reply:string;
-              if(scenario==='structured call'||editPayload){
-                reply=delta({role:'assistant',tool_calls:[{index:0,id:'call_fixture_echo',type:'function',function:{name:markupToolName,arguments:''}}]})+
-                  delta({tool_calls:[{index:0,function:{arguments:JSON.stringify({input:copy})}}]})+delta({},'tool_calls');
-              }else{
-                const text=inband?(body.messages.some(m=>typeof m.content==='string'&&m.content.includes(markup))?'instructions intact':'changed'):
-                  scenario==='generated markup with text tool calls off'?markup:copy;
-                reply=delta({role:'assistant',content:text.slice(0,7)})+delta({content:text.slice(7)})+delta({},'stop');
-              }
-              return new Response(reply+frame({...chunk,choices:[],usage:{prompt_tokens:10,completion_tokens:8,total_tokens:18}})+'data: [DONE]\n\n',
-                {headers:{'content-type':'text/event-stream'}});
-            },
-          });
-          const toolEvents:string[]=[];
-          const delivered:Extract<AssistantMessage['content'][number],{type:'toolCall'}>[]=[];
-          let streamed='';
-          for await(const event of events){
-            if(event.type==='text_delta')streamed+=event.delta;
-            if(event.type.startsWith('toolcall_'))toolEvents.push(event.type);
-            if(event.type==='toolcall_end')delivered.push(event.toolCall);
-          }
-          const result=await events.result();
-          const calls=result.content.filter(block=>block.type==='toolCall');
-          expect(requests).toEqual([{path:'/v1/chat/completions',model:id}]);
-          if(scenario==='echoed quote'||inband||quoteEdit){
-            expect(toolEvents).toEqual([]);
-            expect(calls).toEqual([]);
-            expect(result.stopReason).toBe('stop');
-            const text=result.content.flatMap(block=>block.type==='text'?[block.text]:[]).join('');
-            // Host inline edit recovery still runs after the provider stream completes.
-            expect(text).toBe(inband?'instructions intact':quoteEdit?protectedHeader:sample);
-            expect(streamed).toBe(text);
-          }else{
-            expect(delivered).toHaveLength(1);
-            expect(calls).toHaveLength(1);
-            if(scenario==='structured call'||editPayload){
-              expect(result.stopReason).toBe('toolUse');
-              const input=sample+(editPayload?`\n${protectedHeader}`:'');
-              expect(validateToolCall([tool],delivered[0])).toEqual({input});
-              expect(calls[0]).toMatchObject({name:markupToolName,arguments:{input}});
-            }else{
-              // The host reports a rejected pseudo-call so the model can repair its reply; it is not executable.
-              for(const call of [delivered[0],calls[0]]){
-                expect(call.name).toBe(markupToolName);
-                expect(()=>validateToolCall([markupTool],call)).toThrow(/Tool call written as text was not run/);
-              }
-            }
-          }
-        }finally{unregisterCustomApis(source);}
-      });
-    }
-  }
 }
 
 test('a looping reply costs the wrapper no more upstream requests than the native transport',async()=>{
@@ -264,8 +166,8 @@ test('a looping reply costs the wrapper no more upstream requests than the nativ
   };
   const native=await run({...model,api:'openai-completions'});
   expect(native).toBeGreaterThan(0);
-  registerCustomApi('omniroute-chat',streamOmniRoute,'omniroute-loop');
-  try{expect(await run(model)).toBe(native);}finally{unregisterCustomApis('omniroute-loop');}
+  setProviderHooks('omniroute',{stream:streamOmniRoute});
+  try{expect(await run(model)).toBe(native);}finally{setProviderHooks('omniroute',undefined);}
 },10000);
 test('adapter sends optional controls and records sanitized routing/cost metadata without changing native accounting',async()=>{
   let headers:Headers|undefined;let inspection:any;
@@ -454,7 +356,7 @@ for(const mode of ['caller cancellation','first-event timeout','first-event time
       const isCaller=mode==='caller cancellation';
       const reason=new Error('Fixture caller cancelled with a reason');
       const safety=AbortSignal.timeout(2500);
-      const events=adapter.native!(chat,context,{apiKey:'fixture-key',signal:AbortSignal.any([caller.signal,safety]),
+      const events=adapter(chat,context,{apiKey:'fixture-key',signal:AbortSignal.any([caller.signal,safety]),
         streamFirstEventTimeoutMs:isCaller?1000:80,streamIdleTimeoutMs:1000,maxHttpAttempts:1});
       const run=(async()=>{for await(const _ of events){}return events.result();})();
       await Promise.race([entered.promise,run.then(()=>{throw new Error('Expected a pending fixture request');})]);
@@ -589,7 +491,6 @@ test('a cache-bypass change during native rebinding reaches the next real adapte
     registerCommand:(name:string,command:any)=>commands.set(name,command),
     registerProvider:(_name:string,config:ProviderConfig)=>{
       if(config.fetchDynamicModels)provider=config;
-      if(config.streamSimple)registerCustomApi('omniroute-chat',config.streamSimple,'omniroute-control-race');
       if(config.stream)setProviderHooks('omniroute',{stream:config.stream});
     },
     setModel:async(next:Model<any>)=>{if(pause){entered.resolve();await gate.promise;}selected=next;return true;},
@@ -678,8 +579,8 @@ test('real owner registry retains sanitized names and skips unchanged authentica
     row={...row,pricing:{input:3,output:2}};await timers[0]();
     expect(selections).toBe(2);expect(selected?.cost.input).toBe(3);
     await commands.get('omniroute').handler('setup controls cache-bypass on',ctx);
-    expect(selections).toBe(3);expect(selected?.api).toBe('omniroute-chat');
-    await timers[0]();expect(selections).toBe(3);
+    expect(selections).toBe(2);expect(selected?.api).toBe('openai-completions');
+    await timers[0]();expect(selections).toBe(2);
   } finally {
     await handlers.get('session_shutdown')?.({},ctx);
     registry?.unregisterProvider('omniroute');auth?.close();
@@ -1592,7 +1493,7 @@ test('an ambiguous same-source CLI removal cannot expose the native URL download
 async function seedImageCache(previous:ModelRegistry,sourceId:string,scoped=false){
   const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
   previous.registerProvider('omniroute',{baseUrl:config.baseUrl,apiKey:'fixture-key',authHeader:true,
-    api:'omniroute-chat',streamSimple:streamOmniRoute,fetchDynamicModels:async()=>
+    fetchDynamicModels:async()=>
       mapCatalog({data:scoped?[chatRow,imageRow]:[imageRow]},config).models},sourceId);
   await previous.refreshRuntimeProviders('online');
 }
@@ -1692,15 +1593,13 @@ for(const [stage,status] of [['initial lookup',0],['credential refresh',401],['e
   },10000);
 }
 
-for(const scoped of [false,true]){
-  test(`a warm image stays guarded without rediscovery after another CLI clears its hooks (legacy chat=${scoped})`,async()=>{
+  test(`a warm image stays guarded without rediscovery after another CLI clears its hooks`,async()=>{
     const baseUrl='http://127.0.0.1:20128/v1';
     await withNativeRegistry(async(first,bindFirst)=>{
       let discoveries=0;
       const owner=await bindFirst(undefined,{},async()=>{discoveries++;return new Response(null,{status:503});});
       await first.refreshRuntimeProviders('offline');
       const cached=first.find('omniroute',imageRow.id)!;
-      if(scoped)expect(first.find('omniroute',chatRow.id)?.api).toBe('omniroute-chat');
       await checkImageDispatch(cached,baseUrl);
       await withNativeRegistry(async(second,bindSecond)=>{
         const neighbor=await bindSecond();
@@ -1708,95 +1607,24 @@ for(const scoped of [false,true]){
         second.clearSourceRegistrations(neighbor.sourceId);
         await checkImageDispatch(cached,baseUrl);
       },undefined,'once');
-      if(scoped)expect(getProviderHooks('omniroute')?.stream).toBeUndefined();
       expect(discoveries).toBe(0);
       first.clearSourceRegistrations(owner.sourceId);
       expect(getProviderHooks('omniroute')).toBeUndefined();
-    },(previous,sourceId)=>seedImageCache(previous,sourceId,scoped),'once');
+    },(previous,sourceId)=>seedImageCache(previous,sourceId,false),'once');
   },15000);
-}
 
-// Pin the old provider and row, independent of the upgraded extension's mapping.
 const legacyRow={id:'cx/gpt-6.1-sol',pricing:{input:1,output:2}};
-async function seedLegacyChat(previous:ModelRegistry,sourceId:string,baseUrl='http://127.0.0.1:20128/v1'){
+async function seedNativeChat(previous:ModelRegistry,sourceId:string,baseUrl='http://127.0.0.1:20128/v1'){
   previous.registerProvider('omniroute',{
     baseUrl,apiKey:'fixture-key',authHeader:true,
-    api:'omniroute-chat',streamSimple:streamOmniRoute,
     fetchDynamicModels:async()=>[{
-      id:legacyRow.id,name:legacyRow.id,kind:'chat',api:'omniroute-chat',input:['text'],reasoning:false,
+      id:legacyRow.id,name:legacyRow.id,kind:'chat',api:'openai-completions',input:['text'],reasoning:false,
       cost:{...legacyRow.pricing,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,
       compat:{supportsUsageInStreaming:true},
     }],
   },sourceId);
   await previous.refreshRuntimeProviders('online');
-  expect(previous.find('omniroute',legacyRow.id)?.api).toBe('omniroute-chat');
-}
-
-test('restoring a legacy-only roster retains native login and the saved credential over the launch key',async()=>{
-  await withNativeRegistry(async(registry,bind)=>{
-    const select=()=>getOAuthProviders().find(p=>p.id==='omniroute' && p.available);
-    const loginKey='fixture-saved-login';
-    registry.authStorage.keys.setResolver(async value=>value);
-    const session=await bind('legacy-profile',privateEnv,async(input,init)=>{
-      if(new Headers(init?.headers).get('authorization')!==`Bearer ${loginKey}`)return new Response(null,{status:503});
-      if(String(input).includes('/me/sessions'))return Response.json({sessions:[],offset:0,limit:1,total:0});
-      if(String(input).includes('limit=1'))return Response.json({data:[chatRow]});
-      return new Response(null,{status:503});
-    },'main',legacyRow.id,{deferStart:true});
-    expect(select()?.name).toBe('omniroute');
-    const answers=['yes',loginKey];
-    await registry.authStorage.oauth.login('omniroute',{
-      onAuth(){throw new Error('Unexpected browser redirect');},onPrompt:async()=>answers.shift()??'',signal:new AbortController().signal,
-    });
-    await session.start();
-    expect(session.selected?.api).toBe('omniroute-chat');
-    expect(getProviderHooks('omniroute')?.stream).toBeUndefined();
-    expect(select()?.name).toBe('omniroute');
-    expect(await registry.getApiKeyForProvider('omniroute')).toBe(loginKey);
-  },seedLegacyChat,'live',async root=>(pi,env,fetchImpl,adapter)=>installOmniRoute(pi,env,fetchImpl,adapter,
-    {agentDir:root,profilesDir:join(root,'profiles'),name:'test',broker:false}));
-},10000);
-
-for(const [entry,send] of [['streamSimple',streamSimple],['stream',stream]] as const){
-  test(`sessionless ${entry} protects the first offline 1.8.1 cached chat and recovers native dispatch`,async()=>{
-    const row=legacyRow;
-    await withNativeRegistry(async(registry,bind)=>{
-      let discoveries=0;
-      const cli=await bind(undefined,privateEnv,async()=>{
-        discoveries++;
-        return Response.json({data:[row]});
-      });
-      await registry.refreshRuntimeProviders('offline');
-      expect(discoveries).toBe(0);
-      const cached=registry.getAvailableForProviders(new Set(['omniroute'])).find(model=>model.id===row.id);
-      expect(cached?.api).toBe('omniroute-chat');
-      expectPrivate((await nativeExchange(cached!,'offline-chat',{},send)).headers);
-      expect(discoveries).toBe(0);
-
-      await registry.refreshRuntimeProviders('online');
-      expect(discoveries).toBe(1);
-      const recovered=registry.find('omniroute',row.id);
-      expect(recovered?.api).toBe('openai-completions');
-      const {headers,body}=await nativeExchange(recovered!,'online-chat',{serviceTier:'priority'},send);
-      expectPrivate(headers);
-      expect(body.service_tier).toBe('priority');
-      const history:RequestRecord[]=JSON.parse(await cli.command('requests')).requests;
-      expect(history.map(record=>record.requestId)).toEqual(['online-chat','offline-chat']);
-      for(const record of history){
-        expect(record.requestedModel).toBe(row.id);
-        expect(record.observedResponses).toBe(1);
-        expect(record.cost).toEqual({source:'reported',usd:0.0123});
-      }
-      if(entry==='stream'){
-        // A raw SDK caller can retain the pre-refresh row after the native hook takes over.
-        expect(cached?.api).toBe('omniroute-chat');
-        expectPrivate((await nativeExchange(cached!,'stale-chat',{},stream)).headers);
-        const updated:RequestRecord[]=JSON.parse(await cli.command('requests')).requests;
-        expect(updated.map(record=>record.requestId)).toEqual(['stale-chat','online-chat','offline-chat']);
-        expect(updated[0]).toMatchObject({requestedModel:row.id,observedResponses:1,cost:{source:'reported',usd:0.0123}});
-      }
-    },seedLegacyChat);
-  },10000);
+  expect(previous.find('omniroute',legacyRow.id)?.api).toBe('openai-completions');
 }
 
 const refusalKeys=['fixture-refusal-primary','fixture-refusal-sibling'] as const;
@@ -1880,13 +1708,11 @@ for(const [api,row,path] of [
   ['openai-completions',chatRow,'chat/completions'],
   ['openai-responses',refusalResponsesRow,'responses'],
   ['anthropic-messages',messagesRow,'messages'],
-  ['omniroute-chat',legacyRow,'chat/completions'],
 ] as const){
-  const scoped=api==='omniroute-chat';
   test(`request-scoped OmniRoute refusal leaves stored credentials usable on ${api}`,async()=>{
-    await withRefusalFixture(row,scoped,async({registry,binding,target,sessionId,checkCredentials,checkPost})=>{
+    await withRefusalFixture(row,false,async({registry,binding,target,sessionId,checkCredentials,checkPost})=>{
       expect(target.api).toBe(api);
-      if(!scoped)expect(binding.nativeHook).toBeDefined();
+      expect(binding.nativeHook).toBeDefined();
       const events=streamSimple(target,context,{apiKey:registry.resolver(target,sessionId),sessionId,signal:AbortSignal.timeout(2500)});
       const terminal=[];
       for await(const event of events)if(event.type==='error'||event.type==='done')terminal.push(event);
@@ -1950,7 +1776,7 @@ test('one-shot CLI protects offline and newly discovered chat when late registra
     await registry.refreshRuntimeProviders('offline');
     expect(discoveries).toBe(0);
     const cached=registry.find('omniroute',legacyRow.id);
-    expect(cached?.api).toBe('omniroute-chat');
+    expect(cached?.api).toBe('openai-completions');
     expectPrivate((await nativeExchange(cached!,'cli-offline',{})).headers);
     expect(discoveries).toBe(0);
 
@@ -1964,7 +1790,7 @@ test('one-shot CLI protects offline and newly discovered chat when late registra
     expect(history.map(record=>record.requestId)).toEqual(['cli-recovered','cli-offline']);
     expect(history[0]).toMatchObject({requestedModel:chatRow.id,observedResponses:1,cost:{source:'reported',usd:0.0123}});
     expect(history[1]).toMatchObject({requestedModel:legacyRow.id,observedResponses:1,cost:{source:'reported',usd:0.0123}});
-  },seedLegacyChat,'once');
+  },seedNativeChat,'once');
 },10000);
 
 test('picker-only refresh restores native controls when startup has no roster',async()=>{
@@ -4316,7 +4142,7 @@ test('clearing an earlier sessionless source cannot unguard a survivor that stil
         expect(cli.sourceId).not.toBe(survivor.sourceId);
         // OMP clears provider-wide hooks even though this source no longer owns the custom API.
         cliRegistry.clearSourceRegistrations(cli.sourceId);
-        expect(getCustomApi('omniroute-chat')?.sourceId).toBe(survivor.sourceId);
+        expect(getProviderHooks('omniroute')?.stream).toBeDefined();
       });
     });
     expect((await inspected(cli,'last 10')).map(row=>row.requestId)).toEqual(['cli-answer']);
@@ -4500,7 +4326,7 @@ test('a missing legacy selection cannot leave another session with a bare native
       requestId:'mixed-answer',agent:'sub',requestedModel:chatRow.id,observedResponses:1,cost:{source:'reported',usd:0.0123},
     }]);
     expect(await inspected(parent)).toEqual([]);
-  },seedLegacyChat);
+  },seedNativeChat);
 },10000);
 
 test('sticky native Messages sends no raw Claude, generic or OmniRoute session id',async()=>{
@@ -4558,7 +4384,7 @@ test('upgrading with an old catalog preserves chat during discovery outage and r
     registry=new ModelRegistry(auth,join(root,'models.yml'),{cacheDbPath,ignoreLocalModelConfig:true});
     await installOmniRoute(pi as unknown as ExtensionAPI,env,discover,streamOmniRoute);
     await registry.refreshRuntimeProviders('online');
-    expect(registry.find('omniroute',row.id)?.api).toBe('omniroute-chat');
+    expect(registry.find('omniroute',row.id)?.api).toBe('openai-completions');
     registry.unregisterProvider('omniroute');unregisterCustomApis('omniroute-upgrade');
     unavailable=true;
     registry=new ModelRegistry(auth,join(root,'models.yml'),{cacheDbPath,ignoreLocalModelConfig:true});

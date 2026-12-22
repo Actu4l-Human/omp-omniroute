@@ -427,7 +427,9 @@ export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:
     if(ctx.hasUI && ctx.agent?.kind==='main')ctx.ui.notify('omniroute credential disabled. Check /omniroute doctor or /login omniroute.','warning');
   });
   pi.on('after_provider_response',(e,ctx)=>{
-    if(live(ctx) && selected(ctx) && Number.isInteger(e.status) && e.status>=100 && e.status<=599)activity.note(e.type,`Host HTTP ${e.status}`);
+    if(!live(ctx) || !selected(ctx) || !Number.isInteger(e.status) || e.status<100 || e.status>599)return;
+    const cred=typeof e.credentialId==='number' && Number.isSafeInteger(e.credentialId)?` · cred #${e.credentialId}`:'';
+    activity.note(e.type,`Host HTTP ${e.status}${cred}`);
   });
   pi.on('auto_retry_start',(e,ctx)=>{if(live(ctx) && selected(ctx))activity.note(e.type,`OMP attempt ${e.attempt}/${e.maxAttempts} · ${e.delayMs} ms delay`);});
   pi.on('auto_retry_end',(e,ctx)=>{if(live(ctx) && selected(ctx))activity.note(e.success?'retry_succeeded':'retry_failed',`OMP attempt ${e.attempt}`);});

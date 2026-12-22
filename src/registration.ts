@@ -7,7 +7,7 @@ import type * as hookSdk from '@oh-my-pi/pi-ai/provider-hooks';
 import type * as cascadeSdk from '@oh-my-pi/pi-catalog/compat/cascade';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {isAbsolute} from 'node:path';
-import {PROVIDER,fetchCatalog,mapCatalog,usesChatAdapter,type Catalog,type Config} from './catalog.ts';
+import {PROVIDER,fetchCatalog,mapCatalog,type Catalog,type Config} from './catalog.ts';
 import {catalogAccepted,carryCatalogAcceptance} from './catalog-acceptance.ts';
 import {hasVerifiedVideoRead} from './model-diagnostics.ts';
 import type {Activity} from './activity.ts';
@@ -173,12 +173,8 @@ export interface Registration {
 // Task children bind fresh extension instances, replacing both the discovery
 // callback and the wire hook. Their registry, not the most recent factory, owns
 // the live controls and catalog. A /tan clone may never emit session_start.
-type Adapter=NonNullable<ProviderConfig['streamSimple']>;
-type Transport='native'|'scoped';
-const {registries,adapters,hooks,installedHooks,subscribed}=sharedOwners('registries',()=>({
+const {registries,hooks,installedHooks,subscribed}=sharedOwners('registries',()=>({
   registries:new WeakMap<ExtensionContext['modelRegistry'],ProviderState>(),
-  // Distinct scoped and paired adapters identify a drained registration.
-  adapters:new WeakMap<Adapter,Transport>(),
   hooks:new WeakSet<NativeHook>(),
   installedHooks:new WeakMap<NativeHook,object>(),
   subscribed:new WeakSet<object>(),
@@ -199,8 +195,6 @@ function nativeSurvivor(retiring?:SessionRoutes,table=retiring?.guard.witnessedH
   for(const routes of activeRoutes()) {
     if(routes.guard.witnessedHook!==table || !retiring && !routes.guard.ownsWebSearch)continue;
     if(routes===retiring || !routes.guard.canRestore())continue;
-    // Even an empty runtime roster can have a retained native row in flight.
-    if(!routes.hasChat(nativeRow) && routes.hasChat(legacy))continue;
     for(const survivor of routes.sessions)if(survivor.ensureNative)return survivor;
   }
 }
@@ -328,23 +322,10 @@ function optionalSdkModule(error:unknown):undefined {
   if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
 }
 
-function legacy(model:Model|undefined):boolean {
-  return model?.provider===PROVIDER && model.api==='omniroute-chat';
-}
-
-function nativeRequired(table?:object):boolean {
-  for(const routes of activeRoutes())if(routes.guard.witnessedHook===table && routes.hasChat(nativeRow))return true;
-  for(const owner of cliOwners())if(owner.hasNative && owner.hook?.table===table && owner.hook?.registered())return true;
-  return false;
-}
-
 export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
   env:Record<string,string|undefined>,adapter?:ProviderConfig['streamSimple'],login?:ProfileLogin,insights?:UsageInsights,search?:SearchMetrics,store?:LocalStore):Promise<Registration> {
   let profile:string|undefined;
   let pair:ProviderConfig|undefined;
-  let transport:Transport='scoped';
-  let readAdapter:(()=>Adapter|undefined)|undefined;
-  let witnessed=false;
   let readHook:(()=>NativeHook|undefined)|undefined;
   let hookTable:typeof hookSdk|undefined;
   let cliHook:CliHook|undefined;
@@ -436,7 +417,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     // An unset reference can resolve to its literal name. Only offer a real fallback.
     apiKey:env.OMNIROUTE_API_KEY?'OMNIROUTE_API_KEY':undefined,
     usage:createUsageProvider(config,fetchImpl,env.OMNIROUTE_API_KEY,insights,key=>provider.activity?.restriction(key)),
-    api:'omniroute-chat',streamSimple:adapter,
+    ...(adapter?{stream:adapter}:{}),
     ...webSearchConfig(config,fetchImpl,env.OMNIROUTE_API_KEY,search,key=>provider.activity?.restriction(key)),
     fetchDynamicModels(key) {
       const owner=discoveryOwner();
@@ -687,7 +668,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           // CLI may queue a late registration without ever draining it.
           const nativeChat=!!pair && (currentTransport()==='native' || resumeNative());
           const fresh=payload.lastGood!==true;
-          const catalog=mapCatalog(payload,owner.config,overrides,nativeChat,{
+          const catalog=mapCatalog(payload,owner.config,overrides,true,{
             trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,
           });
           const credential=validCredential(key);
@@ -695,10 +676,6 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
             await applyModelPolicy(catalog,store,credential,settings.baseUrl);
             if(settings.media)await applyVoiceDefaults(catalog,store,credential,settings.baseUrl);
             remaining();
-          }
-          if(pair && !nativeChat && !usesChatAdapter(owner.config)) {
-            // Even with observation and controls off, keep the redirect guard.
-            for(const row of catalog.models)if(row.kind==='chat')row.api='omniroute-chat';
           }
           remaining();
           const primary=primaryRows(catalog);
@@ -754,9 +731,6 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const target=routeSession(model,options,state.routes);
     return (typeof target==='string'?childSession(target,state):target).stream!;
   }
-  function routedStream():Adapter {
-    return (model,context,options)=>route(model,options)(model,context,options);
-  }
   if(!adapter) {
     // Node lifecycle fixtures inject an adapter and cannot load OMP's Bun SDK.
     const {createOmniRouteStream}=await import('./reported-cost.ts');
@@ -803,20 +777,14 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         undefined:target.inspection.diagnosticSignal,owner.config.baseUrl,id):undefined,
     },builtins);
     session.stream=createStream(session,state);
-    registration.streamSimple=routedStream();
-    const streamSimple=routedStream();
-    adapters.set(registration.streamSimple,'scoped').set(streamSimple,'native');
     const {generateOmniRouteImage}=await import('./images.ts');
     const generateImage:ImageHook=async(model,request,options)=>
       generateOmniRouteImage(imageGateway(model,state.routes,cli),model,request,options);
     registration.generateImage=generateImage;
-    pair={api:'omniroute-chat',streamSimple,generateImage,
-      stream:(model,context,options)=>route(model,options).native!(model,context,options)};
+    pair={generateImage,stream:(model,context,options)=>route(model,options)(model,context,options)};
     hooks.add(pair.stream!);
     imageInstalls.set(generateImage,pair.stream!);
-    transport='native';
     const {getCustomApi}=await import('@oh-my-pi/pi-ai');
-    readAdapter=()=>getCustomApi('omniroute-chat')?.streamSimple;
     // Standalone hosts may omit SDK subpaths; package CLIs can also expose
     // a separate, unrelated SDK hook table.
     const table=await import('@oh-my-pi/pi-ai/provider-hooks').catch(optionalSdkModule);
@@ -833,19 +801,18 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
     cached=readModelCache(PROVIDER,0,Date.now)?.models;
     if(speechProvider)cachedSpeech=()=>readModelCache(speechProvider,0,Date.now)?.models;
-    // A native hook tries to map simple options for old cached custom rows.
-    if(cached?.some(legacy) && !cached.some(nativeRow) && !nativeRequired(table?.getProviderHooks))transport='scoped';
-    // A one-shot CLI never drains again. This alias survives replacement of
-    // the shared hook, but is removed by the host on source clear.
-    const alias=`omniroute-chat-${randomUUID()}`;
-    pi.registerProvider(PROVIDER,{api:alias,streamSimple:registration.streamSimple});
-    const registered=()=>getCustomApi(alias)?.streamSimple===registration.streamSimple;
+    // A one-shot CLI never drains again. This sentinel alias survives replacement of
+    // the shared hook, and is removed by the host on source clear.
+    const alias=`omniroute-source-${randomUUID()}`;
+    const sentinel:NonNullable<ProviderConfig['streamSimple']>=()=>{throw new Error('OmniRoute sentinel API cannot be invoked directly.');};
+    pi.registerProvider(PROVIDER,{api:alias,streamSimple:sentinel});
+    const registered=()=>getCustomApi(alias)?.streamSimple===sentinel;
     if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,generateImage,registered,rules:registration.rules};
     let observed=false;
     liveSource=()=>{
       if(cli && !cli.active)return false;
       if(registered())observed=true;
-      else if(observed || readAdapter?.() || cliHook && installedHooks.has(cliHook.stream))return false;
+      else if(observed || cliHook && installedHooks.has(cliHook.stream))return false;
       return true;
     };
   }
@@ -902,17 +869,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const oauth=login?.preferEnvironment?undefined:login?.oauth;
     pi.registerProvider(PROVIDER,hooks || oauth?{...registration,...hooks,oauth}:registration);
   }
-  registerPrimary(transport==='native'?pair:undefined);
+  registerPrimary(pair);
 
-  function currentTransport():Transport|'lost' {
+  function currentTransport():'native'|'lost' {
     // Factory registrations drain before discovery. A separately loaded SDK
     // may never see the host table, so absence alone isn't evidence of loss.
-    const adapter=readAdapter?.();
-    const observed=adapter && adapters.get(adapter);
-    if(observed) {
-      witnessed=true;
-      transport=observed;
-    }
     const hook=readHook?.();
     if(registry && hookTable && hookTable.getProviderHooks(PROVIDER)?.generateImage===registration.generateImage) {
       state.routes.guard.witnessedHook=hookTable.getProviderHooks;
@@ -921,12 +882,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       installedHooks.set(hook,hookTable.getProviderHooks);
       witnessedHook=true;
       if(registry)state.routes.guard.witnessedHook=hookTable.getProviderHooks;
-      // Clearing another source can remove the shared custom API even
-      // though the native dispatcher has already been restored.
-      if(!adapter && transport==='native')return 'native';
-    } else if(witnessedHook && transport==='native')return 'lost';
-    if(!observed && witnessed)return 'lost';
-    return transport;
+      return 'native';
+    }
+    return witnessedHook?'lost':'native';
   }
   function resumeNative():boolean {
     if(!pair || registry && !state.routes.guard.canRestore())return false;
@@ -943,7 +901,6 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }
     // Re-arm the notification for subsequent overlapping source removals.
     pi.registerProvider(PROVIDER,witnessedHook?{...pair,rules:registration.rules??{}}:pair);
-    transport='native';
     return currentTransport()==='native';
   }
   function ensureNative(force=false):boolean {
@@ -958,25 +915,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const installed=currentTransport();
     const selected=ctx.models.current();
     if(selected?.provider===PROVIDER)state.routes.remember(selected);
-    if(beforeTurn && installed==='native' && !legacy(selected))return false;
+    if(beforeTurn && installed==='native')return false;
     const models=ctx.modelRegistry.getProviderModels(PROVIDER);
     for(const model of models)state.routes.remember(model);
-    // A stale custom selection cannot be mapped by OMP while the hook is
-    // installed. Fail that selection closed rather than unguard native chat.
-    if(!state.routes.hasChat(legacy) || nativeRequired(hookTable?.getProviderHooks)) {
-      if(installed!=='native')resumeNative();
-      return false;
-    }
-    if(installed!=='native') {
-      if(installed==='lost')pi.registerProvider(PROVIDER,{api:'omniroute-chat',streamSimple:registration.streamSimple});
-      return false;
-    }
-    // Only a legacy-only roster can safely use the scoped adapter alone.
-    // Restore auth, usage and discovery synchronously after removing the hook.
-    ctx.modelRegistry.unregisterProvider(PROVIDER);
-    registerPrimary();
-    transport='scoped';
-    return true;
+    if(installed!=='native')resumeNative();
+    return false;
   }
   function detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext):void|Promise<void> {
     if(retiringContext)bindWarmPeer(retiringContext);
@@ -1080,7 +1023,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     if(pair)session.ensureNative=ensureNative;
     const routes=state.routes;
     session.registration={callbacks:sourcePair,api:pi,manager:ctx.sessionManager,cwd:ctx.cwd,restore(){
-      registerPrimary(transport==='native'?pair:undefined);
+      registerPrimary(pair);
       routes.image=registration.generateImage;
     }};
     state.routes.image=registration.generateImage;
@@ -1089,10 +1032,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function readiness(ctx:ExtensionContext):boolean {
     const selected=ctx.models?.current();
     if(registry && !state.routes.guard.registered)return false;
-    if(pair)return currentTransport()===(legacy(selected)?'scoped':'native');
-    if(legacy(selected))return true;
-    if(selected?.provider===PROVIDER)return false;
-    return state.catalog.models.some(model=>model.api==='omniroute-chat');
+    if(selected?.provider===PROVIDER && selected.api==='omniroute-chat')return false;
+    if(pair)return currentTransport()==='native';
+    return true;
   }
   function sourceWitness(ctx:ExtensionContext):object|undefined {
     const host=ctx.modelRegistry,{routes}=state;

@@ -20,9 +20,9 @@ test('the extension manifest keeps a single entry point and a consistent host co
 test('the native-first release does not advertise legacy hosts as supported',()=>{
   const {host,tested}=manifest.omp.compatibility;
   const floor=host.slice(2);
-  for(const previous of ['19.5.1','19.8.3'])assert.equal(atLeast(previous,floor),false);
+  for(const previous of ['19.5.1','19.8.3','19.8.4','19.8.9'])assert.equal(atLeast(previous,floor),false);
   assert.ok(tested.includes(floor),'The minimum host must be covered by the packed CLI smoke');
-  assert.ok(atLeast('19.8.4',floor),'A routine SDK pin update must not raise the support floor');
+  assert.ok(atLeast('19.8.10',floor),'A routine SDK pin update must not raise the support floor');
 });
 test('both OMP SDK development pins match and are a tested host version',()=>{
   const ai=manifest.devDependencies['@oh-my-pi/pi-ai'],agent=manifest.devDependencies['@oh-my-pi/pi-coding-agent'];

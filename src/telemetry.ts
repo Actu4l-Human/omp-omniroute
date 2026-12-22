@@ -36,7 +36,7 @@ const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','pe
   'model_not_supported','model_shutdown','rate_limit_exceeded','client_disconnected','internal_server_error',
   'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error','stream_interrupted',
   'upstream_http2_stream_error','upstream_stream_truncated',
-  'context_length_exceeded','rate_limit_error','content_filter','data_inspection_failed','sensitive_words_detected',
+  'context_length_exceeded','context_window_exceeded','rate_limit_error','content_filter','data_inspection_failed','sensitive_words_detected',
   'moderation_blocked','billing_api_budget_exhausted'] as const;
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
 const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;

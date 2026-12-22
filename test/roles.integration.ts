@@ -344,9 +344,9 @@ test('Vision alternatives exclude image declarations that OMP strips or cannot v
  const responses={...flash,id:'vendor/responses',owned_by:'vendor',api_format:'responses'};
  const legacy={...flash,id:'vendor/legacy',owned_by:'vendor'};
  const locallyStripped={...flash,id:'vendor/locally-stripped',owned_by:'vendor'};
- const fixtures=mapCatalog({data:[flash,mirror,custom,text,responses,legacy,locallyStripped]},config,{},true);
+ const fixtures=mapCatalog({data:[flash,mirror,custom,text,responses,locallyStripped]},config,{},true);
  const rows=fixtures.models.map(row=>{
-  const model=buildModel({...row,provider:'omniroute',baseUrl:config.baseUrl,api:row.id===legacy.id?'omniroute-chat':row.api!});
+  const model=buildModel({...row,provider:'omniroute',baseUrl:config.baseUrl,api:row.api!});
   return row.id===locallyStripped.id?applyModelOverride(model,{compat:{stripImageInput:true}}):model;
  });
  const settings=Settings.isolated({modelRoles:{vision:`omniroute/${mirror.id}`}});
@@ -371,7 +371,7 @@ test('Vision alternatives exclude image declarations that OMP strips or cannot v
   const model=rows.find(candidate=>candidate.id===row.id)!;
   assert.equal(wireVision(model),expected,row.id);
   const requests:Request[]=[];
-  const stream=adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+  const stream=adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
    requests.push(new Request(input,init));
    return new Response('event: error\ndata: {"type":"error","error":{"message":"synthetic end"}}\n\n',{headers:{'content-type':'text/event-stream'}});
   }});
@@ -380,7 +380,6 @@ test('Vision alternatives exclude image declarations that OMP strips or cannot v
   assert.equal(new URL(requests[0].url).pathname,row===responses?'/v1/responses':'/v1/chat/completions');
   assert.equal(JSON.stringify(await requests[0].json()).includes(`data:image/png;base64,${png}`),expected,row.id);
  }
- assert.equal(wireVision(rows.find(row=>row.id===legacy.id)!),undefined);
 });
 
 test('uses native icon options without changing literal lookup or the old string selector fallback',async()=>{

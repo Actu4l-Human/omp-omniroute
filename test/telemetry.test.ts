@@ -89,6 +89,14 @@ test('inspection excludes session identities echoed in gateway metadata',()=>{
   assert.equal(record.responseModel,'served');
   assert.ok(!JSON.stringify(record).includes('private/'));
 });
+test('observer classifies context_window_exceeded stream errors from OmniRoute combos',()=>{
+  const o=createRequestObserver('combo/work','variable',100);
+  o.response({status:200,headers:{}});
+  o.sse(JSON.stringify({type:'response.failed',response:{status:'failed',error:{code:'context_window_exceeded',message:'Context window exceeded'}}}));
+  const r=o.finish({stopReason:'error'},150);
+  assert.equal(r.inStreamFailure,true);
+  assert.equal(r.streamErrorCode,'context_window_exceeded');
+});
 test('observer records whitelisted metadata, separates reported from estimated and excludes prompts/headers',()=>{
   const o=createRequestObserver('auto/fast','variable',100);
   o.response({status:200,headers:{'x-omniroute-request-id':'r1','x-omniroute-decision':'strategy=auto; provider=example; latency_ms=12','x-omniroute-provider':'example','x-omniroute-version':'3.8.54','authorization':'Bearer SECRET','set-cookie':'SECRET'}});

@@ -289,8 +289,7 @@ function officialFlashVision(id:string,owner:string,original:Record<string,unkno
   const vision=record(original.capabilities)?.vision;
   return Array.isArray(original.input_modalities)?vision!==false && original.input_modalities.includes('image'):vision===true;
 }
-function chatApi(row:Record<string,unknown>,override:ModelOverride|undefined,config:Config,nativeChat:boolean,directClaude:boolean,fixedEffort:boolean) {
-  if(!nativeChat)return usesChatAdapter(config)?'omniroute-chat':'openai-completions';
+function chatApi(row:Record<string,unknown>,override:ModelOverride|undefined,directClaude:boolean,fixedEffort:boolean) {
   // Native Messages bypasses the translation that turns a fixed suffix into reasoning_effort.
   if(fixedEffort)return 'openai-completions';
   if(override?.api==='openai-completions'||override?.api==='openai-responses'||override?.api==='anthropic-messages')return override.api;
@@ -312,13 +311,13 @@ export function directMediaRoute(id:string,api:string|undefined,raw:Record<strin
   if(api!=='openai-responses' || raw.api_format!=='responses' || !Array.isArray(raw.supported_endpoints) ||
     !raw.supported_endpoints.includes('responses'))return false;
   const owner=typeof raw.owned_by==='string'?raw.owned_by.trim().toLowerCase():'';
-  return !!owner && !['combo','codex','codex-app-server','cx','cxa'].includes(owner) &&
-    !/^(?:auto|combo|no-think|codex|cx|cxa|codex-app-server)(?:\/|$)/.test(id);
+  return !!owner && !['combo','codex-app-server','cxa'].includes(owner) &&
+    !/^(?:auto|combo|no-think|cxa|codex-app-server)(?:\/|$)/.test(id);
 }
 
 interface CatalogEvidence {trustedOverrides:boolean;fresh:boolean}
 
-export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = false, evidence?:CatalogEvidence): Catalog {
+export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = true, evidence?:CatalogEvidence): Catalog {
   const envelope = record(payload);
   if (!envelope || !Array.isArray(envelope.data)) throw new Error('OmniRoute models response must contain a data array');
   const include=config.include.map(compileGlob), exclude=config.exclude.map(compileGlob), variablePrice=config.variablePrice.map(compileGlob);
@@ -395,7 +394,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const fixedEffort=kind==='chat' && ((!directClaude || original.custom!==true) && fixedClaudeEffort(id,owner,directClaude) ||
       fixedDeepSeekEffort(id,owner,original));
     const pinnedEffort=fixedEffort?pinnedClaudeEffort(id,original,directClaude):undefined;
-    const api=kind==='chat'?chatApi(row,applied,config,nativeChat,directClaude,fixedEffort):API_BY_KIND[kind];
+    const api=kind==='chat'?chatApi(row,applied,directClaude,fixedEffort):API_BY_KIND[kind];
     const tiers = Array.isArray(caps.effort_tiers) ? caps.effort_tiers : Array.isArray(row.effort_tiers) ? row.effort_tiers : [];
     const efforts = EFFORTS.filter(e => tiers.includes(e)) as Effort[];
     const acceptsNone = tiers.includes('none');

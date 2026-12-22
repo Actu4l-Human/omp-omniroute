@@ -29,6 +29,8 @@ const second={id:luna,object:'model',type:'decisions',api_format:'decisions',own
 const drex=['nace/drex-max-v1.2','nace/drex-max-finance'];
 const mirrored='openrouter/nace/drex-max-v1.2';
 const liquid='liquid/d1.2-ultra';
+const ollamaJudge='ollama-local/clef-2:35b-a3b';
+const geminiJudge='gemini/gemini-decision-1';
 const keys=new Map([['omniroute','fixture-chat'],[systemone,'fixture-systemone'],[decisions,'fixture-decisions']]);
 const providers=new Map<string,ProviderConfig>();
 const posts:{path:string;body:unknown}[]=[];
@@ -93,6 +95,10 @@ beforeAll(()=>{
           api_format:'systemone',supported_endpoints:['decisions']})),
         {id:mirrored,object:'model',owned_by:'openrouter',type:'decisions',api_format:'systemone'},
         {id:liquid,object:'model',owned_by:'liquid',type:'decisions',api_format:'systemone',supported_endpoints:['decisions']},
+        {id:ollamaJudge,object:'model',owned_by:'ollama-local',type:'decisions',api_format:'systemone',
+          supported_endpoints:['decisions'],input_modalities:['text','image'],capabilities:{vision:true}},
+        {id:geminiJudge,object:'model',owned_by:'gemini',type:'decisions',api_format:'systemone',
+          supported_endpoints:['decisions'],context_length:262144},
       ]});
       const after=searchParams.get('after');
       if(!after)return Response.json({object:'list',has_more:true,last_id:jev,data:[
@@ -161,7 +167,7 @@ async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=r
     registerProvider(name:string,config:ProviderConfig){pending.push({name,config});}};
   await installOmniRoute(pi as unknown as ExtensionAPI,{
     OMNIROUTE_BASE_URL:origin+prefix,OMNIROUTE_API_KEY:'fixture-env',OMNIROUTE_JUDGMENTS:'true',
-    OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*,liquid/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
+    OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*,liquid/*,ollama-local/*,gemini/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
   },loopbackFetch as typeof fetch);
   // OMP clears the path's shared aliases after the factory returns, before draining its queue.
   registry.syncExtensionSources([source]);
@@ -827,5 +833,24 @@ test('an unavailable or partially refreshed decision catalog leaves both last-go
       expect(registry.getProviderModels(systemone).map(row=>row.id)).toEqual([jev]);
       expect(registry.getProviderModels(decisions).map(row=>row.id)).toEqual([luna]);
     }
+  } finally {status='complete';}
+},10000);
+
+test('ollama-local System One rows use native ollama-systemone with image input and 64-question cap; Gemini Decisions keeps 262k context',async()=>{
+  status='drex';
+  try {
+    await registry.refreshRuntimeProviders('online');
+    const ollama=registry.find(systemone,ollamaJudge);
+    expect(ollama).toMatchObject({id:ollamaJudge,api:'ollama-systemone',kind:'judge',input:['text','image']});
+    expect(resolveJudgmentQuestionsMax(ollama!)).toBe(64);
+    const gemini=registry.find(systemone,geminiJudge);
+    expect(gemini).toMatchObject({id:geminiJudge,api:'typesafe',kind:'judge',contextWindow:262144});
+    posts.length=0;
+    const judge=createNativeJudge(ollama!,{apiKey:'fixture-systemone',fetch:loopbackFetch});
+    const answer=await judge.judge({state:'Inspect screenshot',images:[png],questions:ready});
+    expect(answer.answers.ready).toMatchObject({type:'noul',noul:0.875});
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.path).toBe(`${prefix}/systemone`);
+    expect(posts[0]!.body).toMatchObject({model:ollamaJudge,images:[png.data]});
   } finally {status='complete';}
 },10000);

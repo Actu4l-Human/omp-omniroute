@@ -1,8 +1,7 @@
-import {createAssistantMessageEventStream,resolveCacheRetention,streamSimple,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch,type ToolCall} from '@oh-my-pi/pi-ai';
-import {resolveModelPolicy} from '@oh-my-pi/pi-catalog/compat/resolve';
+import {createAssistantMessageEventStream,resolveCacheRetention,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch} from '@oh-my-pi/pi-ai';
 import {hasResponsesVideoItems} from '@oh-my-pi/pi-ai/providers/openai-shared';
 import {guardRemoteCompactionReplay} from './compaction.ts';
-import type * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
+import * as defaultBuiltins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatAdapter} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
@@ -29,7 +28,7 @@ export interface AdapterDependencies {
   accounting?(model:Model,options:Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'|'parentProviderSessionState'|'stallSignal'>,
     retention:StreamOptions['cacheRetention']):(record:RequestRecord,key?:string,wire?:string)=>void;
 }
-type NativeChatStreams=Pick<typeof builtins,'streamOpenAICompletions'|'streamOpenAIResponses'|'streamAnthropic'>;
+type NativeChatStreams=Pick<typeof defaultBuiltins,'streamOpenAICompletions'|'streamOpenAIResponses'|'streamAnthropic'>;
 type FetchImpl=NonNullable<SimpleStreamOptions['fetch']>;
 const STEP_SUMMARY_SUFFIX='-step-summary';
 type ChatFetchObserver={
@@ -257,58 +256,6 @@ function snapshotPricing(model:Model<Api>):string {
   // dispatched name, leaving explicit zero-rate cards unmarked even offline.
   return / \[price (unknown|variable)\](?: \[credit-metered\])?$/.exec(model.name)?.[1]??'estimated';
 }
-// Older hosts pre-resolve literal imports, even in branches they never run.
-// Only newer hosts that set markupDefused and offer editPayload provide these helpers.
-const markupModule='@oh-my-pi/pi-ai/utils/tool-markup-defuse';
-const glyphModule='@oh-my-pi/pi-ai/utils/glyph-codec';
-const extraEditEscape=/@@\u200b(?=\u200b+:(?:open|find|repn?|before|after)\b)/g;
-// Undo the redundant layer while retaining the host's original edit protection.
-const removeExtraEditEscape=(text:string)=>text.replace(extraEditEscape,'@@');
-// The outer SDK assembles text from deltas, not the final message. After an
-// escape, wait for text_end so a split opener is restored exactly once. The
-// inner stream already holds the text; keep only its emitted prefix length.
-function scopedQuotations(chat:Model,tools:Context['tools']){
-  let sent=0,held=false;
-  const editTools=tools?.filter(tool=>tool.editPayload);
-  const restoredEdits=editTools?.length?new WeakSet<ToolCall>():undefined;
-  const restoreEdit=async(call:ToolCall)=>{
-    if(!restoredEdits||restoredEdits.has(call)||!editTools?.some(tool=>tool.name===call.name||tool.customWireName===call.name))return;
-    restoredEdits.add(call);
-    const {transformValue}:{transformValue?:(value:unknown,map:(text:string)=>string)=>unknown}=await import(glyphModule);
-    if(transformValue)call.arguments=transformValue(call.arguments,removeExtraEditEscape) as ToolCall['arguments'];
-  };
-  const restore=async(text:string)=>{
-    if(!text.includes('\u200b'))return text;
-    const {restoreToolMarkup}:{restoreToolMarkup:(value:string,model:Model)=>string}=await import(markupModule);
-    // Inline edit detection still runs in the agent loop. Never re-arm its headers.
-    const protectedEdit='@@\u200b';
-    // The custom and native layers both protect edit-tool headers. Remove
-    // only the redundant escape; the inline parser still needs the original.
-    const visible=text.split(protectedEdit).map(part=>restoreToolMarkup(part,chat)).join(protectedEdit);
-    return restoredEdits?removeExtraEditEscape(visible):visible;
-  };
-  return {
-    hold(delta:string){
-      if(delta.includes('\u200b'))held=true;
-      if(!held)sent+=delta.length;
-      return held;
-    },
-    async end(text:string){
-      const content=held?await restore(text):text;
-      const tail=held?content.slice(sent):'';
-      sent=0;held=false;
-      return {content,tail};
-    },
-    restoreEdit,
-    async finish(message:AssistantMessage){
-      for(const block of message.content){
-        if(block.type==='text')block.text=await restore(block.text);
-        else if(block.type==='toolCall')await restoreEdit(block);
-      }
-    },
-  };
-}
-
 // Reduce the prepared native request to capability flags, never a second copy of its attachments.
 // Check the flags again at each physical POST: a catalog can retire while OMP waits to retry.
 function mediaRequirements(payload:unknown){
@@ -325,12 +272,9 @@ function mediaRequirements(payload:unknown){
   if(video || audio)return {id:row?.model,video};
 }
 
-/** Provider-scoped wrapper. The native API is never replaced globally. */
-export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:NativeChatStreams) {
-  // Both entry points share observation and headers; only the legacy adapter
-  // re-enters the host dispatcher to translate its simple options.
-  const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream,
-    quotes?:ReturnType<typeof scopedQuotations>):AssistantMessageEventStream=>{
+/** Provider-scoped native chat hook. The native API is never replaced globally. */
+export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:NativeChatStreams=defaultBuiltins) {
+  const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream):AssistantMessageEventStream=>{
     const settings=deps.getSettings();
     const controls=usesChatAdapter(settings);
     const sessionId=options.sessionId??(controls||deps.wrapFetch?deps.getSessionId?.():undefined);
@@ -504,15 +448,8 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         }:{...nativeOptions,fetch:wireFetch});
         for await(const event of inner) {
           if(settings.inspectRequests&&(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta'))observer?.delta(event.delta);
-          if(quotes&&event.type==='toolcall_end')await quotes.restoreEdit(event.toolCall);
-          if(quotes && event.type==='text_delta' && quotes.hold(event.delta))continue;
-          if(quotes && event.type==='text_end'){
-            const {content,tail}=await quotes.end(event.content);
-            if(tail)output.push({type:'text_delta',contentIndex:event.contentIndex,partial:event.partial,delta:tail});
-            output.push(content===event.content?event:{...event,content});
-          }else if(event.type==='done'){
+          if(event.type==='done'){
             const message=attribute(event.message);
-            if(quotes)await quotes.finish(message);
             finish(message);output.push(message===event.message?event:{...event,message});
           }else if(event.type==='error'){
             const error=describeFailure(event.error);
@@ -521,67 +458,19 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
         }
         if(!output.done) {
           const result=describeFailure(attribute(await inner.result()));
-          if(quotes)await quotes.finish(result);
           finish(result);output.end(result);
         }
       }catch(error){finish({stopReason:options?.signal?.aborted?'aborted':'error'});output.fail(error);}
     })();
     return output;
   };
-  const legacyChat=<T extends SimpleStreamOptions>(model:Model<Api>,context:Context,options:T,
-    send:(chat:Model<'openai-completions'>,context:Context,options:T)=>AssistantMessageEventStream)=>{
-    // The outer dispatch owns the permit, callback and loop guard.
-    const guarded=options.waitForTerminalDrain===undefined?options:{
-      ...options,maxInFlightRequests:{},beforeDispatch:undefined,loopGuard:{...options.loopGuard,enabled:false},
-    };
-    let chat=chatDispatchModel(model,guarded);
-    let quotes:ReturnType<typeof scopedQuotations>|undefined;
-    if(chat.compat===undefined){
-      // The outer custom API can mark the context before it knows the native
-      // call grammar. Both delegates must prepare the wire with that same grammar.
-      const {compat}=resolveModelPolicy({...chat,api:'openai-completions',compat:chat.compatConfig});
-      chat={...chat,compat};
-      const pattern=compat.streamMarkupHealingPattern;
-      // With in-band tools the host has already written live dialect syntax
-      // and removed structured tools. Don't escape that syntax a second time.
-      if(context.markupDefused && context.tools?.length && (compat.neutralizeDeepseekSpecialTokens || pattern && pattern!=='thinking')){
-        quotes=scopedQuotations(chat,context.tools);
-        const {markupDefused:_outer,...wire}=context;
-        context=wire;
-      }
-    }
-    return stream(chat,guarded,opts=>send(chat,guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts),quotes);
-  };
-  const legacy=(model:Model<Api>,context:Context,options:SimpleStreamOptions={})=>{
-    if(typeof options.apiKey==='string'){
-      model=withoutAuthorization(model);
-      options=withoutAuthorization(options);
-    }
-    return legacyChat(model,context,withoutCopilotTier(model,options),(chat,ctx,opts)=>{
-      // On a scoped legacy row the outer dispatcher already resolved auth and
-      // took the permit. Re-entering streamSimple with the inner cap disabled
-      // would risk losing the outer waitForTerminalDrain guarantee.
-      if(!nativeStreams||options.waitForTerminalDrain===undefined||!opts.waitForTerminalDrain||typeof opts.apiKey!=='string'){
-        return streamSimple(chat,ctx,opts);
-      }
-      return nativeStreams.streamOpenAICompletions(chat,ctx,{
-        ...opts,apiKey:opts.apiKey,maxTokens:opts.maxTokens??chat.maxTokens??undefined,maxTokensExplicit:opts.maxTokens!==undefined,
-        reasoning:chat.reasoning&&chat.thinking?opts.reasoning:undefined,
-        disableReasoning:opts.disableReasoning||opts.forceReasoningOff,
-      });
-    });
-  };
-  const native=nativeStreams && ((model:Model<Api>,context:Context,options:StreamOptions)=>{
+  return (model:Model<Api>,context:Context,options:StreamOptions={})=>{
     if(model.api!=='anthropic-messages'&&typeof options.apiKey==='string'){
       model=withoutAuthorization(model);
       options=withoutAuthorization(options);
     }
     const tierOptions=withoutCopilotTier(model,options);
     switch(model.api) {
-      case 'omniroute-chat':
-        // A raw dispatch can retain an old row after recovery. Re-entering
-        // streamSimple here would run this provider hook and observe it twice.
-        return legacyChat(model,context,tierOptions,nativeStreams.streamOpenAICompletions);
       case 'openai-responses': {
         const chat=model as Model<'openai-responses'>;
         const responseOptions:OpenAIResponsesOptions={...tierOptions,statefulResponses:false,storeResponses:false,preferWebsockets:false};
@@ -607,6 +496,5 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams?:N
       }
       default: throw new Error('Unsupported omniroute chat API');
     }
-  });
-  return Object.assign(legacy,{native});
+  };
 }

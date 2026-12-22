@@ -26,9 +26,9 @@ test('the published factory refuses an unsupported host before registration and 
   const root=await mkdtemp(join(tmpdir(),'omp-host-boundary-')),restore=__saveDirsForTests();
   try{
     setAgentDir(root);
-    for(const version of ['19.5.1','19.8.3','19.8.4-beta.1','19.9.0-rc.1','20.0.x','19.09.1','20.0','20.0.0.0',undefined,
-      '19.8.4','19.8.4+local.3','19.8.10','19.10.0','20.0.0']){
-      const accepted=['19.8.4','19.8.4+local.3','19.8.10','19.10.0','20.0.0'].includes(version??'');
+    for(const version of ['19.5.1','19.8.3','19.8.4','19.8.9','19.8.10-beta.1','19.9.0-rc.1','20.0.x','19.09.1','20.0','20.0.0.0',undefined,
+      '19.8.10','19.8.10+local.3','19.10.0','20.0.0']){
+      const accepted=['19.8.10','19.8.10+local.3','19.10.0','20.0.0'].includes(version??'');
       const registrations:ProviderConfig[]=[],messages:string[]=[],tools:string[]=[];
       const commands=new Map<string,Parameters<ExtensionAPI['registerCommand']>[1]>();
       const handlers=new Map<string,Function>();
@@ -45,7 +45,7 @@ test('the published factory refuses an unsupported host before registration and 
       expect(registrations).toEqual([]);expect(tools).toEqual([]);
       const ctx={hasUI:true,ui:{notify:(message:string)=>messages.push(message)}} as unknown as ExtensionContext;
       await handlers.get('session_start')?.({},ctx);
-      expect(messages.join(' ')).toMatch(/19\.8\.4/);
+      expect(messages.join(' ')).toMatch(/19\.8\.10/);
       messages.length=0;
       await commands.get('omniroute')!.handler('model sensitive-fixture',ctx as never);
       expect(messages.join(' ')).toMatch(/upgrade.*OMP/i);

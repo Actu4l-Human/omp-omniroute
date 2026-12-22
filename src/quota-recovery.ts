@@ -59,7 +59,7 @@ function endpoint(op:Operation,id:string):Endpoint|undefined {
   if(model.api==='openai-responses' && (raw.api_format===undefined || raw.api_format==='responses') &&
     (raw.api_format==='responses' || Array.isArray(endpoints) && endpoints.includes('responses')) &&
     (endpoints===undefined || Array.isArray(endpoints) && endpoints.includes('responses')))return 'responses';
-  if((model.api==='openai-completions' || model.api==='omniroute-chat') &&
+  if(model.api==='openai-completions' &&
     (raw.api_format===undefined || raw.api_format==='chat' || raw.api_format==='chat-completions') &&
     (endpoints===undefined || Array.isArray(endpoints) && endpoints.some(value=>value==='chat'||value==='chat-completions')))return 'chat/completions';
 }

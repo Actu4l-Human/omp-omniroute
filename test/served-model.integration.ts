@@ -23,7 +23,7 @@ for(const inspectRequests of [false,true]){
   test(`native chat delivers the verified gateway model with inspection ${inspectRequests?'on':'off'}`,async()=>{
     const records:RequestRecord[]=[];
     const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests}),onRequest:r=>records.push(r)},builtins);
-    const events=adapter.native!(model,context,{apiKey:'test-key',signal:AbortSignal.timeout(timeoutMs),
+    const events=adapter(model,context,{apiKey:'test-key',signal:AbortSignal.timeout(timeoutMs),
       fetch:async()=>reply('answer',{'x-omniroute-model':'claude-opus-5','x-omniroute-provider':'gateway-provider',
         'X-OmniRoute-Dropped-Fields':'messages.*.name, private-field, top_k'},'native-provider'),
     });
@@ -45,7 +45,7 @@ for(const inspectRequests of [false,true])test(`semantic HIT never injects gatew
   const records:RequestRecord[]=[];
   const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests,reportedCost:true}),onRequest:r=>records.push(r)},builtins);
   for(const provider of [undefined,'native-provider']){
-    const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+    const result=await adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
       fetch:async()=>reply('cached',{'x-omniroute-model':'prior-model','x-omniroute-provider':'prior-provider',
         'x-omniroute-cache':'HIT','x-omniroute-cache-latency':'synthetic','x-omniroute-response-cost':'0'},provider),
     }).result();
@@ -62,13 +62,13 @@ test('concurrent requests for the same route keep each reply and its evidence bo
   const records:RequestRecord[]=[];
   const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
   const waiting=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
-  const first=adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+  const first=adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
     fetch:async()=>{waiting.resolve();await release.promise;return reply('first',{'x-omniroute-request-id':'first','x-omniroute-model':'first-model'},'body-provider');},
   });
   const settled=first.result();
   try{
     await waiting.promise;
-    const second=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+    const second=await adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
       fetch:async()=>reply('second',{'x-omniroute-request-id':'second','x-omniroute-model':'cached-model','x-omniroute-provider':'cached-provider',
         'x-omniroute-idempotent':'true'}),
     }).result();
@@ -93,7 +93,7 @@ test('Chat keepalive with empty identity leaves the real completion and response
     frame({...chunk,choices:[{index:0,delta:{content:'answer'},finish_reason:null}]})+
     frame({...chunk,choices:[{index:0,delta:{},finish_reason:'stop'}]})+'data: [DONE]\n\n';
   let requests=0;
-  const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+  const result=await adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
     fetch:async()=>{
       if(++requests!==1)throw new Error('Unexpected replay');
       return new Response(body,{headers:{'content-type':'text/event-stream'}});
@@ -128,7 +128,7 @@ for (const api of ['openai-responses','anthropic-messages'] as const) {
         {type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:1}},
         {type:'message_stop'},
       ].map(event=>`event: ${event.type}\n`+frame(event)).join('');
-    const result=await adapter.native!(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+    const result=await adapter(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
       fetch:async()=>new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-model':'claude-opus-5','x-omniroute-provider':'cc',
         'x-omniroute-dropped-fields':'reasoning, verbosity'}}),
     }).result();
@@ -141,7 +141,7 @@ for (const api of ['openai-responses','anthropic-messages'] as const) {
 for(const returned of [{model:'omp-00112233445566778899aabbccddeeff',provider:'private-key'}, {model:model.id,provider:'https://unsafe.example'}]){
   test(`invalid or non-distinct native role identity is not attributed (${returned.model})`,async()=>{
     const adapter=createOmniRouteStream({getSettings:()=>controls},builtins);
-    const result=await adapter.native!(model,context,{apiKey:'private-key',signal:AbortSignal.timeout(timeoutMs),
+    const result=await adapter(model,context,{apiKey:'private-key',signal:AbortSignal.timeout(timeoutMs),
       fetch:async()=>reply('answer',{'x-omniroute-model':returned.model,'x-omniroute-provider':returned.provider}),
     }).result();
     expect(result.stopReason).toBe('stop');
@@ -156,7 +156,7 @@ test('native signed reasoning identity wins over the gateway model header',async
   const signature=Buffer.concat([Buffer.from([0x12,served.length+4,0x0a,served.length+2,0x32,served.length]),Buffer.from(served)]).toString('base64');
   const reasoning=[{type:'reasoning.signature',format:'anthropic-claude-v1',signature,index:0}];
   const adapter=createOmniRouteStream({getSettings:()=>controls},builtins);
-  const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+  const result=await adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
     fetch:async()=>reply('answer',{'x-omniroute-model':'claude-opus-5','x-omniroute-provider':'cc'},undefined,reasoning),
   }).result();
   expect(result.stopReason).toBe('stop');
@@ -170,7 +170,7 @@ test('a replay never adds its discarded route to either the final or discarded m
   const replies=[reply('',{'x-omniroute-model':'discarded-model','x-omniroute-provider':'discarded-provider',
     'x-omniroute-dropped-fields':'reasoning_effort'}),reply('final')];
   let discarded:AssistantMessage|undefined;
-  const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),providerRetryWait:async()=>{},
+  const result=await adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),providerRetryWait:async()=>{},
     onDiscardedAttempt:message=>{discarded=message;},fetch:async()=>replies.shift()!,
   }).result();
   expect(result.stopReason).toBe('stop');
@@ -198,7 +198,7 @@ test('managed lease wrapper sees authenticated native POSTs even with all observ
   const options:StreamOptions={sessionId:'fixture-session',apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
     fetch:async(_url,init)=>{sent=new Headers(init?.headers);redirect=init?.redirect;return reply('ok');},
   };
-  expect((await adapter.native!(model,context,options).result()).stopReason).toBe('stop');
+  expect((await adapter(model,context,options).result()).stopReason).toBe('stop');
   expect(sent?.get('x-fixture-lease')).toBe('lease-fixture');
   expect(sent?.get('x-omniroute-compression')).toBe('off');
   expect(redirect).toBe('manual');
@@ -207,7 +207,7 @@ test('managed lease wrapper sees authenticated native POSTs even with all observ
 test('final HTTP refusal preserves safe account routing counts without retaining selected-account details',async()=>{
   const records:RequestRecord[]=[];
   const adapter=createOmniRouteStream({getSettings:()=>({...controls,inspectRequests:true}),onRequest:r=>{records.push(r);}},builtins);
-  const result=await adapter.native!(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
+  const result=await adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(timeoutMs),
     fetch:async()=>new Response('{"error":{"message":"fixture refusal"}}',{status:400,headers:{
       'content-type':'application/json','x-omniroute-account-fallbacks':'2','x-omniroute-account-fallback-reasons':'http_429,capacity',
       'x-omniroute-selected-connection-id':'private-account','x-omniroute-selected-connection-plan':'private-plan',

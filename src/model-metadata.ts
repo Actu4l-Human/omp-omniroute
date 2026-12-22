@@ -50,9 +50,9 @@ add('anthropic','claude-v3',['claude-opus-4.6','claude-opus-4.5','claude-sonnet-
 add('claude','claude-v3',['claude-opus-4-5-20251101','claude-sonnet-4-5-20250929'],true);
 add('openai','o200k',[...openAICompaction,'gpt-5.4','gpt-5.4-mini','gpt-5.4-nano']);
 add('codex','o200k',['gpt-5.5','gpt-5.6-sol','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna',
-  'gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-sol','gpt-6.2-astra']);
-add('deepseek','deepseek-v3',['deepseek-v4-pro','deepseek-v4-flash','deepseek-flash']);
-add('kimi','kimi-k2',['kimi-k2.6','kimi-k2.7-code','kimi-k3','kimi-k3.1-pro']);
+  'gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-sol','gpt-6.2-astra','gpt-6.3-astra']);
+add('deepseek','deepseek-v3',['deepseek-v4-pro','deepseek-v4-flash','deepseek-v4.1-flash','deepseek-flash']);
+add('kimi','kimi-k2',['kimi-k2.6','kimi-k2.7-code','kimi-k3','kimi-k3.1-pro','kimi-k3.2-flash']);
 add('glm','glm5',['glm-5','glm-5-turbo','glm-5.1','glm-5.2','glm-5.3','glm-5.3-flash']);
 add('minimax','minimax',['MiniMax-M2.5','MiniMax-M2.7','MiniMax-M3','MiniMax-M3.1-Flash']);
 add('qwen-cloud','qwen3',['qwen3.8-max','qwen3.7-max-2026-06-08','qwen3.7-plus','qwen3.6-plus','qwen3.6-27b',
@@ -61,7 +61,7 @@ add('qwen-cloud-token-plan','qwen3',['qwen3.8-max','qwen3.7-max','qwen3.7-plus',
 add('xiaomi-mimo','qwen2',['mimo-v2.5','mimo-v2.5-pro']);
 add('xiaomi-mimo-token-plan','qwen2',['mimo-v2.5','mimo-v2.5-pro','mimo-v2.6-pro','mimo-v2.6-flash']);
 add('gemini','gemma3',['gemini-2.5-pro','gemini-2.5-flash','gemini-2.5-flash-lite','gemini-3-flash-preview']);
-add('gemini','gemma4',['gemini-3.1-pro-preview','gemini-3.1-flash-lite']);
+add('gemini','gemma4',['gemini-3.1-pro-preview','gemini-3.1-flash-lite','gemini-3.5-flash']);
 add('gemini','gemini4',['gemini-4-argon','gemini-4-hydrogen','gemini-4-carbon','gemini-4-neon']);
 
 export function isFixedChatRow(id:string,row:Record<string,unknown>):boolean{

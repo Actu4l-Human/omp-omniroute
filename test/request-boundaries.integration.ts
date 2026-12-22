@@ -53,7 +53,7 @@ test('only the credential on the authenticated POST scopes accounting; inspectio
       accounting:()=> (row,key)=>{observations++;wire=key;records.push(row);},
       onRequest:(...args)=>{records.push(args);},
     },builtins);
-    const request=adapter.native!(chat!,context,{apiKey:'effective-private-fixture',signal:AbortSignal.timeout(2500),
+    const request=adapter(chat!,context,{apiKey:'effective-private-fixture',signal:AbortSignal.timeout(2500),
       fetch:async()=>chatReply('fixture-1','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10,cost:.25})});
     for await(const _ of request){}
     expect((await request.result()).stopReason).toBe('stop');
@@ -62,47 +62,44 @@ test('only the credential on the authenticated POST scopes accounting; inspectio
   }
 });
 
-for(const native of [false,true]){
-  for(const [id,owned_by,fixed] of [
-    ['ds/deepseek-flash-none','deepseek',true],
-    ['opencode-go/deepseek-flash-high','opencode-go',true],
-    ['opencode-zen/deepseek-flash-high','opencode-zen',false],
-  ] as const){
-    test(`${native?'native':'scoped legacy'} chat without controls ${fixed?'omits':'retains'} projected thinking for ${id}`,async()=>{
-      const settings={reportedCost:false,inspectRequests:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
-      const adapter=createOmniRouteStream({getSettings:()=>settings},builtins);
-      const capabilities={reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']};
-      const row=mapCatalog({data:[{id,owned_by,capabilities}]},config,{},native).models[0]!;
-      // Both dispatch paths ultimately use the host's projected Chat Completions policy.
-      const projected=buildModel({...row,api:'openai-completions',provider:'omniroute',baseUrl:config.baseUrl}) as Model<'openai-completions'>;
-      const extraBody={...projected.compat.extraBody,thinking:{type:'enabled'},fixture_tag:'keep'};
-      const target={...projected,api:row.api!,compat:{...projected.compat,extraBody}};
-      const original=structuredClone(target);
-      const calls:Request[]=[];
-      const options={
-        apiKey:'fixture-key',reasoning:'low' as Effort,signal:AbortSignal.timeout(2500),
-        fetch:async(input,init)=>{
-          calls.push(new Request(input,init));
-          return chatReply('alias','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10},id);
-        },
-      } satisfies SimpleStreamOptions;
-      const events=(native?adapter.native!:adapter)(target,context,options);
-      for await(const _ of events){}
-      expect((await events.result()).stopReason).toBe('stop');
-      expect(target).toEqual(original);
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.url).toBe(`${config.baseUrl}/chat/completions`);
-      const body=await calls[0]!.json();
-      expect(body).toMatchObject({model:id,fixture_tag:'keep'});
-      if(fixed){
-        expect(body).not.toHaveProperty('thinking');
-        expect(body).not.toHaveProperty('reasoning_effort');
-        expect(body).not.toHaveProperty('reasoning');
-      }else{
-        expect(body).toMatchObject({thinking:{type:'enabled'},reasoning_effort:'low'});
-      }
-    },5000);
-  }
+for(const [id,owned_by,fixed] of [
+  ['ds/deepseek-flash-none','deepseek',true],
+  ['opencode-go/deepseek-flash-high','opencode-go',true],
+  ['opencode-zen/deepseek-flash-high','opencode-zen',false],
+] as const){
+  test(`native chat without controls ${fixed?'omits':'retains'} projected thinking for ${id}`,async()=>{
+    const settings={reportedCost:false,inspectRequests:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
+    const adapter=createOmniRouteStream({getSettings:()=>settings},builtins);
+    const capabilities={reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']};
+    const row=mapCatalog({data:[{id,owned_by,capabilities}]},config,{},true).models[0]!;
+    const projected=buildModel({...row,api:'openai-completions',provider:'omniroute',baseUrl:config.baseUrl}) as Model<'openai-completions'>;
+    const extraBody={...projected.compat.extraBody,thinking:{type:'enabled'},fixture_tag:'keep'};
+    const target={...projected,api:row.api!,compat:{...projected.compat,extraBody}};
+    const original=structuredClone(target);
+    const calls:Request[]=[];
+    const options={
+      apiKey:'fixture-key',reasoning:'low' as Effort,signal:AbortSignal.timeout(2500),
+      fetch:async(input,init)=>{
+        calls.push(new Request(input,init));
+        return chatReply('alias','ok',{prompt_tokens:8,completion_tokens:2,total_tokens:10},id);
+      },
+    } satisfies SimpleStreamOptions;
+    const events=adapter(target,context,options);
+    for await(const _ of events){}
+    expect((await events.result()).stopReason).toBe('stop');
+    expect(target).toEqual(original);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`${config.baseUrl}/chat/completions`);
+    const body=await calls[0]!.json();
+    expect(body).toMatchObject({model:id,fixture_tag:'keep'});
+    if(fixed){
+      expect(body).not.toHaveProperty('thinking');
+      expect(body).not.toHaveProperty('reasoning_effort');
+      expect(body).not.toHaveProperty('reasoning');
+    }else{
+      expect(body).toMatchObject({thinking:{type:'enabled'},reasoning_effort:'low'});
+    }
+  },5000);
 }
 
 for(const [field,amount] of [['cost',0.0123],['cost_in_usd_ticks',37_756_000]] as const){
@@ -110,7 +107,7 @@ for(const [field,amount] of [['cost',0.0123],['cost_in_usd_ticks',37_756_000]] a
     const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:true,inspectRequests:false})},builtins);
     const retries:string[]=[];
     let calls=0;
-    const events=adapter.native!(chat!,context,{
+    const events=adapter(chat!,context,{
       apiKey:'fixture-key',signal:AbortSignal.timeout(3500),
       onProviderRetry:retry=>{retries.push(retry.reason??'');},
       fetch:async()=>++calls===1
@@ -145,7 +142,7 @@ for(const [target,path] of [[chat!,'chat/completions'],[responses!,'responses']]
         const adapter=createOmniRouteStream({getSettings:()=>({...config,inspectRequests:guarded,noLog:guarded})},builtins);
         const model={...target,headers:{[name]:'Bearer fixture-key','X-Model-Fixture':'model'}};
         const requests:Request[]=[];
-        const events=adapter.native!(model,context,{
+        const events=adapter(model,context,{
           apiKey:'fixture-effective-key',signal:AbortSignal.timeout(2500),
           headers:{'X-Request-Fixture':'request',...(name==='AuThOrIzAtIoN'?{AUTHORIZATION:'Bearer stale-option-key'}:{})},
           fetch:async(input,init)=>{
@@ -171,7 +168,7 @@ const expectedTag=(id:string)=>'omp-'+createHash('sha256').update('omp-omniroute
 async function stickyResponse(options:{sessionId:string;parentSessionId?:string;promptCacheKey?:string}){
   const adapter=createOmniRouteStream({getSettings:()=>({...config,stickySessions:true})},builtins);
   const calls:{url:string;headers:Headers;body:Record<string,unknown>}[]=[];
-  const events=adapter.native!(responses!,context,{
+  const events=adapter(responses!,context,{
     apiKey:'fixture-key',signal:AbortSignal.timeout(2500),...options,cacheRetention:'short',
     fetch:async(input,init)=>{
       const request=new Request(input,init);
@@ -1119,18 +1116,14 @@ test('the configured image count limits OMP history and Snapcompact archive imag
   });
 },imageSessionMs+5000);
 
-for(const cached of [false,true])test(`malformed in-band calls are not executed through ${cached?'cached':'native'} OmniRoute Chat`,async()=>{
+test('malformed in-band calls are not executed through native OmniRoute Chat',async()=>{
   await withRegistry(async(registry,bind)=>{
     const id='kimi/kimi-k2.6',toolName='measure_text';
     const discover=async()=>Response.json({data:[{id,owned_by:'kimi',capabilities:{tool_calling:true}}]});
-    await bind(discover,cached?createOmniRouteStream({getSettings:()=>config}):undefined);
+    await bind(discover);
     await registry.refreshRuntimeProviders('online');
-    if(cached){
-      await bind(async()=>{throw new Error('Cached model must not need discovery');});
-      await registry.refreshRuntimeProviders('offline');
-    }
     const model=registry.find('omniroute',id)!;
-    expect(model.api).toBe(cached?'omniroute-chat':'openai-completions');
+    expect(model.api).toBe('openai-completions');
     const opener='<|tool_call_begin|>';
     const markup=(args:string)=>`<|tool_calls_section_begin|>${opener}functions.${toolName}:0<|tool_call_argument_begin|>${args}<|tool_call_end|><|tool_calls_section_end|>`;
     const quote=markup('{"input":"ordinary quoted sample"}');
@@ -1197,20 +1190,19 @@ for(const api of ['openai-completions','openai-responses'] as const){
   },10000);
 }
 
-test('offline scoped legacy chat suppresses explicit Copilot priority and flex but retains Codex tiers',async()=>{
+test('offline cached native chat suppresses explicit Copilot priority and flex but retains Codex tiers',async()=>{
   await withRegistry(async(registry,bind)=>{
     const rows=['ghe-copilot','github','gh','codex'].map(owner=>({
       id:`${owner}/gpt-6.1-sol`,owned_by:owner,pricing:priced.pricing,
     }));
-    // Seed the pre-native custom API, then let the real provider select the scoped path from disk.
-    await bind(async()=>Response.json({data:rows}),createOmniRouteStream({getSettings:()=>config}));
+    await bind(async()=>Response.json({data:rows}));
     await registry.refreshRuntimeProviders('online');
     let discoveries=0;
     const offline=await bind(async()=>{discoveries++;return Response.json({data:[]});});
     await registry.refreshRuntimeProviders('offline');
     for(const row of rows){
       const cached=registry.find('omniroute',row.id);
-      expect(cached?.api).toBe('omniroute-chat');
+      expect(cached?.api).toBe('openai-completions');
       for(const serviceTier of ['priority','flex'] as const){
         const {body,path}=await exchange(cached!,{serviceTier},()=>chatReply('legacy-tier','ok',{
           prompt_tokens:8,completion_tokens:2,total_tokens:10,
