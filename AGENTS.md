@@ -61,6 +61,7 @@ There is no build, lint, or formatter script. TypeScript checking uses `noEmit`;
 - `.env.example`, `overrides.example.json`: configuration examples. Override keys are exact existing model IDs; relative file paths resolve from OMP's working directory.
 - `README.md`: installation and quickstart. `docs/configuration.md`: defaults, commands, mapping, pricing, and troubleshooting.
 - `docs/development.md`: verification workflows. `docs/compatibility.md`: immutable upstream references and observed evidence; do not treat historical pass counts as current results.
+- `CLAUDE.md`: Claude Code entry point referencing [AGENTS.md](AGENTS.md) as the shared contributor guide.
 
 ## Runtime/Tooling Preferences
 
