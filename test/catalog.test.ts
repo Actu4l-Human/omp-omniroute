@@ -103,7 +103,9 @@ test('projects tokenizer only from exact reviewed chat identities or a trusted e
   const data = [
     chat({id:'cx/gpt-6.1-sol',owned_by:'codex',tokenizer:'cl100k'}),
     chat({id:'anthropic/claude-opus-4.7',owned_by:'anthropic'}),
+    chat({id:'anthropic/claude-opus-5-6',owned_by:'anthropic'}),
     chat({id:'cc/claude-sonnet-5-5',owned_by:'claude'}),
+    chat({id:'cc/claude-sonnet-5-6',owned_by:'claude'}),
     chat({id:'gemini/gemini-3.1-pro-preview',owned_by:'gemini'}),
     chat({id:'ds/deepseek-v4-flash',owned_by:'deepseek'}),
     chat({id:'kimi/kimi-k2.7-code',owned_by:'kimi'}),
@@ -127,7 +129,8 @@ test('projects tokenizer only from exact reviewed chat identities or a trusted e
   const overrides={'relay/local-chat':{tokenizer:'cl100k' as const},'relay/not-chat':{tokenizer:'cl100k' as const},
     'relay/combo-owner':{tokenizer:'o200k' as const},'combo/gpt-6.1-sol':{tokenizer:'o200k' as const}};
   assert.deepEqual(mapCatalog({data},config(),overrides,false,modelEvidence).models.filter(row=>row.tokenizer).map(row=>[row.id,row.tokenizer]),[
-    ['cx/gpt-6.1-sol','o200k'],['anthropic/claude-opus-4.7','claude-v47'],['cc/claude-sonnet-5-5','claude-v5-sonnet'],
+    ['cx/gpt-6.1-sol','o200k'],['anthropic/claude-opus-4.7','claude-v47'],['anthropic/claude-opus-5-6','claude-v5'],
+    ['cc/claude-sonnet-5-5','claude-v5-sonnet'],['cc/claude-sonnet-5-6','claude-v5-sonnet'],
     ['gemini/gemini-3.1-pro-preview','gemma4'],['ds/deepseek-v4-flash','deepseek-v3'],['kimi/kimi-k2.7-code','kimi-k2'],
     ['glm/glm-5.3','glm5'],['minimax/MiniMax-M3.1-Flash','minimax'],['qwen-cloud/qwen3.8-max','qwen3'],
     ['mimotp/mimo-v2.6-flash','qwen2'],['relay/local-chat','cl100k'],
@@ -391,12 +394,16 @@ test('a vision-only gateway overlay keeps the advertised Responses transport wit
 });
 test('uses native Messages for verified Claude routes without converting lookalikes or mirrors',()=>{
   const rows={data:[chat({id:'cc/claude-opus-5-5',owned_by:'claude'}),
+    chat({id:'anthropic/claude-opus-5-6',owned_by:'anthropic'}),
+    chat({id:'cc/claude-sonnet-5-6',owned_by:'claude'}),
     chat({id:'claude/claude-haiku-4-5-20251001',owned_by:'claude'}),
     chat({id:'anthropic/claude-opus-4.5',owned_by:'anthropic'}),
     chat({id:'claude/claude-opus-5-5',owned_by:'openrouter'}),chat({id:'cc/claude-sonnet-5-5'}),
     chat({id:'claude/combo/work',owned_by:'claude'}),chat({id:'cc/claude-opus-5-5-high',owned_by:'claude'})]};
   assert.deepEqual(mapCatalog(rows,config(),{},true).models.map(({id,api,thinking})=>[id,api,thinking?.mode]),[
     ['cc/claude-opus-5-5','anthropic-messages','anthropic-adaptive'],
+    ['anthropic/claude-opus-5-6','anthropic-messages','anthropic-adaptive'],
+    ['cc/claude-sonnet-5-6','anthropic-messages','anthropic-adaptive'],
     ['claude/claude-haiku-4-5-20251001','anthropic-messages','budget'],
     ['anthropic/claude-opus-4.5','anthropic-messages','anthropic-budget-effort'],
     ['claude/claude-opus-5-5','openai-completions','effort'],['cc/claude-sonnet-5-5','openai-completions','effort'],
@@ -407,6 +414,8 @@ test('uses native Messages for verified Claude routes without converting lookali
 test('fixed Claude aliases use gateway effort translation without a competing dial',()=>{
   const rows={data:[
     chat({id:'cc/claude-opus-5-5-high',owned_by:'claude',api_format:'responses'}),
+    chat({id:'bedrock/us.anthropic.claude-opus-5-6-xhigh',owned_by:'bedrock'}),
+    chat({id:'openrouter/anthropic/claude-sonnet-5.6-high',owned_by:'openrouter'}),
     chat({id:'anthropic/claude-sonnet-4.6-medium',owned_by:'anthropic'}),
     chat({id:'kr/claude-opus-5-max',owned_by:'kiro'}),
     chat({id:'openrouter/anthropic/claude-fable-5-xhigh',owned_by:'openrouter'}),
@@ -504,6 +513,7 @@ test('literal upstream tier IDs and unrelated suffixes retain explicit capabilit
     chat({id:'cursor-api/claude-opus-5-5-low'}),
     chat({id:'dva/claude-opus-5-low',owned_by:'devin-cli-agentic'}),
     chat({id:'agy/claude-sonnet-5-5-medium',owned_by:'antigravity'}),
+    chat({id:'agy/claude-opus-5-6-high',owned_by:'antigravity'}),
     chat({id:'other/claude-opus-5-5-high',owned_by:'devin-desktop'}),
     chat({id:'vendor/chat-high'}),chat({id:'vendor/claude-lookalike-high'}),
   ]};

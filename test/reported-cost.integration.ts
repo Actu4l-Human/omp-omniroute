@@ -4691,3 +4691,44 @@ test(`a selected effort reaches the gateway as reasoning_effort in one request (
   }
 },15000);
 }
+
+test('response metadata forwards credentialId without retaining it in request history or accepting body router models',async()=>{
+  const baseUrl='http://127.0.0.1:20128/v1';
+  await withNativeRegistry(async(registry,bind)=>{
+    const {credentials,keys}=registry.authStorage;
+    keys.setResolver(async value=>value);
+    await credentials.set('omniroute',[{type:'api_key',source:'login',key:'fixture-key'}]);
+    const [stored]=credentials.list('omniroute');
+    expect(typeof stored?.id).toBe('number');
+    const binding=await bind('cred-meta',{OMNIROUTE_BASE_URL:baseUrl},async()=>Response.json({data:[chatRow]}),'main',undefined,{storedAuth:true});
+    const target=registry.find('omniroute',chatRow.id)!;
+    const responseCredentials:(number|undefined)[]=[];
+    const run=async(headers:Record<string,string>)=>{
+      const chunk={id:'chatcmpl-cred',object:'chat.completion.chunk',created:1,model:'body-spoofed-model'};
+      const sse=frame({...chunk,choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:null}]})+
+        frame({...chunk,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:10,completion_tokens:2,total_tokens:12}})+'data: [DONE]\n\n';
+      const events=streamSimple(target,context,{
+        apiKey:registry.resolver(target,'cred-meta'),sessionId:'cred-meta',signal:AbortSignal.timeout(2500),
+        onResponse:(meta)=>{responseCredentials.push(meta.credentialId);},
+        fetch:async()=>new Response(sse,{headers:{'content-type':'text/event-stream',...headers}}),
+      });
+      for await(const _ of events){}
+      return events.result();
+    };
+    const withoutHeader=await run({});
+    expect(withoutHeader.stopReason).toBe('stop');
+    expect(withoutHeader.credentialId).toBe(stored.id);
+    expect(withoutHeader.upstreamModel).toBeUndefined();
+    const withHeader=await run({'x-omniroute-model':'gateway-attested-model'});
+    expect(withHeader.credentialId).toBe(stored.id);
+    expect(withHeader.upstreamModel).toBe('gateway-attested-model');
+    expect(responseCredentials).toEqual([stored.id,stored.id]);
+    const latest=await binding.command('requests latest');
+    expect(JSON.parse(latest)).not.toHaveProperty('credentialId');
+    expect(latest).not.toContain('credentialId');
+  },undefined,'live',async root=>{
+    await pinGateway(root,baseUrl);
+    return (pi,env,fetchImpl,adapter)=>installOmniRoute(pi,env,fetchImpl,adapter,
+      {agentDir:root,profilesDir:join(root,'profiles'),name:'test',broker:false});
+  });
+},10000);

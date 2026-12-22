@@ -36,8 +36,8 @@ function add(prefix:string,tokenizer:ModelTokenizer,models:readonly string[],mes
     if(messages)anthropicMessages.add(id);
   }
 }
-const claude5=['claude-opus-5','claude-opus-5-5'];
-const sonnet5=['claude-sonnet-5','claude-sonnet-5-5','claude-haiku-5-5','claude-fable-5','claude-fable-5-1','claude-fable-5-2'];
+const claude5=['claude-opus-5','claude-opus-5-5','claude-opus-5-6'];
+const sonnet5=['claude-sonnet-5','claude-sonnet-5-5','claude-sonnet-5-6','claude-haiku-5-5','claude-fable-5','claude-fable-5-1','claude-fable-5-2'];
 for(const provider of ['anthropic','claude']){
   add(provider,'claude-v5',claude5,true);
   add(provider,'claude-v5-sonnet',sonnet5,true);
