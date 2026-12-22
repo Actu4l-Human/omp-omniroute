@@ -237,8 +237,8 @@ const literalTierProviders: Record<string,true> = {
 const antigravityProviders: Record<string,true> = {antigravity:true, ag:true, agy:true};
 // Outside direct Claude lanes the gateway only translates known Claude effort bases.
 const claudeEffortBases: Record<string,true> = {
-  'opus-4-5':true, 'opus-4-6':true, 'opus-4-7':true, 'opus-4-8':true, 'opus-5':true, 'opus-5-5':true,
-  'sonnet-4-5':true, 'sonnet-4-6':true, 'sonnet-5':true, 'sonnet-5-5':true,
+  'opus-4-5':true, 'opus-4-6':true, 'opus-4-7':true, 'opus-4-8':true, 'opus-5':true, 'opus-5-5':true, 'opus-5-6':true,
+  'sonnet-4-5':true, 'sonnet-4-6':true, 'sonnet-5':true, 'sonnet-5-5':true, 'sonnet-5-6':true,
   'haiku-4-5':true, 'haiku-5-5':true, 'fable-5':true, 'fable-5-1':true, 'fable-5-2':true,
 };
 function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean {

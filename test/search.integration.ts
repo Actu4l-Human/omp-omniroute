@@ -794,6 +794,14 @@ for(const invocationId of [undefined,'fixture-invocation']){
   });
 }
 
+test('prose colons after host or temporal prepositions stay in the forwarded query without bogus domain filters',async()=>{
+  for(const query of ['Agent host: tgrep','Retry after: 5 seconds']){
+    const {details}=await runSearchQuery({query,limit:2},context());
+    expect(details.error).toBeUndefined();
+    expect(requests.at(-1)?.body).toEqual({query,max_results:2});
+  }
+});
+
 test('a cancelled search or invalid query never submits a gateway request',async()=>{
   const before=requests.length;
   await assert.rejects(runSearchQuery({query:'cancelled'},{...context(),signal:AbortSignal.abort()}),{name:'ToolAbortError'});
