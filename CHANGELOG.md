@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v6.1.0...v6.2.0) (2026-12-22)
+
+
+### Features
+
+* support OMP 19.8.10 and Claude 5.6 metadata ([#62](https://github.com/Actu4l-Human/omp-omniroute/issues/62)) ([202e465](https://github.com/Actu4l-Human/omp-omniroute/commit/202e4650131930d6aa2ef2ccd4ac07b54947ba8d))
+
+
+### Documentation
+
+* add CLAUDE.md referencing AGENTS.md ([#61](https://github.com/Actu4l-Human/omp-omniroute/issues/61)) ([23089f0](https://github.com/Actu4l-Human/omp-omniroute/commit/23089f0a0e36fac6780bb7a67486e449eab48fc9))
+
 ## [6.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v6.0.0...v6.1.0) (2026-12-20)
 
 
