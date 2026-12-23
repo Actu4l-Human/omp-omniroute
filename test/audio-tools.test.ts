@@ -494,3 +494,62 @@ test('sound does not pay for occupied outputs or declined approval and never pub
     assert.doesNotMatch(notAudio.notices.join(' '),/example\.org|private-reply/);
   }
 });
+
+test('music supports minimax/music-3.0-free, minimax/music-2.6-free, and named combos across music/sound/translate',async()=>{
+  for(const model of ['minimax/music-3.0-free','minimax/music-2.6-free'] as const){
+    const f=fixture(inline(mp3,'mp3'),{inputs:['Calm ambient loop','free.mp3']});
+    await run('music',f.op,model);
+    assert.deepEqual(f.calls[0].options?.body,{model,prompt:'Calm ambient loop',is_instrumental:true,output_format:'hex',audio_setting:{format:'mp3'}});
+    assert.deepEqual(f.saves,[{name:'free.mp3',data:mp3}]);
+  }
+  const musicCombo=fixture(inline(mp3,'mp3'),{inputs:['Combo beat','combo.mp3']});
+  await run('music',musicCombo.op,'--combo my-music-combo');
+  assert.deepEqual(musicCombo.calls[0].options?.body,{model:'my-music-combo',prompt:'Combo beat'});
+
+  const soundCombo=fixture(mp3,{inputs:['Door click','click.mp3']});
+  await run('sound',soundCombo.op,'combo/my-sound-combo');
+  assert.deepEqual(soundCombo.calls[0].options?.body,{text:'Door click',model:'my-sound-combo'});
+
+  const trCombo=fixture({text:'Translated via combo'},{inputs:['clip.wav','tr.txt']});
+  await run('translate',trCombo.op,'--combo my-translate-combo');
+  assert.equal((trCombo.calls[0].options?.body as FormData).get('model'),'my-translate-combo');
+});
+
+test('Fish Audio voice CRUD and native ElevenLabs routes dispatch safely with consent',async()=>{
+  const getVoice=fixture({_id:'fish_99',title:'Studio Voice',visibility:'private',state:'trained'});
+  await run('voices',getVoice.op,'fishaudio get fish_99');
+  assert.equal(getVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
+  assert.equal(getVoice.reports[0].rows[0].cells[0],'fish_99');
+
+  const createVoice=fixture({_id:'fish_new'},{file:wav});
+  await run('voices',createVoice.op,'fishaudio create "My Clone" --audio sample.wav --visibility private');
+  assert.equal(createVoice.calls[0].path,'providers/fishaudio/voices');
+  assert.equal(createVoice.calls[0].options?.method,'POST');
+  assert.equal(createVoice.reports[0].rows[0].cells[0],'fish_new');
+
+  const updateVoice=fixture({ok:true});
+  await run('voices',updateVoice.op,'fishaudio update fish_99 --title "Renamed"');
+  assert.equal(updateVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
+  assert.equal(updateVoice.calls[0].options?.method,'PATCH');
+
+  const delVoice=fixture({deleted:true});
+  Object.assign(delVoice.op,{ctx:{mode:'tui',hasUI:true,agent:{kind:'main'},isIdle:()=>true,ui:{confirm:async()=>true}}});
+  await run('voices',delVoice.op,'fishaudio delete fish_99');
+  assert.equal(delVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
+  assert.equal(delVoice.calls[0].options?.method,'DELETE');
+
+  const elTts=fixture(mp3);
+  await run('elevenlabs',elTts.op,'tts voice_abc out.mp3 -- Hello world');
+  assert.equal(elTts.calls[0].path,'text-to-speech/voice_abc');
+  assert.deepEqual(elTts.saves,[{name:'out.mp3',data:mp3}]);
+
+  const elStt=fixture({text:'Spoken words'},{file:wav});
+  await run('elevenlabs',elStt.op,'stt clip.wav out.txt');
+  assert.equal(elStt.calls[0].path,'speech-to-text');
+  assert.deepEqual(elStt.saves,[{name:'out.txt',data:'Spoken words'}]);
+
+  const elPlan=fixture({sections:[{name:'Intro'}]});
+  await run('elevenlabs',elPlan.op,'music plan plan.json -- Upbeat synth');
+  assert.equal(elPlan.calls[0].path,'music/plan');
+  assert.match(String(elPlan.saves[0].data),/Intro/);
+});

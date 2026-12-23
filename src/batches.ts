@@ -20,7 +20,7 @@ const transferTimeoutMs=300_000;
 const itemLimit=100_000;
 const receiptLimit=100;
 const command='/omniroute jobs batches';
-const help=`${command} [list | submit <input.jsonl> [--endpoint /v1/…] [--window 24h] [--output-expires-after 3600–2592000] | status <id> | watch <id> | cancel <id> | result <id> <output.jsonl> [--errors] | remote [--limit <n>] [--after <id>] | files [--limit <n>] [--after <id>] [--purpose <p>] | delete <batch-id> | delete-file <file-id> | recover <file-id> <endpoint> [--limit <n>] [--after <batch-id>] | link <file-id> <endpoint> <batch-id>]`;
+const help=`${command} [list | submit <input.jsonl> [--endpoint /v1/…] [--window 24h] [--output-expires-after 3600–2592000] | status <id> | watch <id> | cancel <id> | result <id> <output.jsonl> [--errors] | remote [--limit <n>] [--after <id>] | files [--limit <n>] [--after <id>] [--purpose <p>] | delete <batch-id> | delete-file <file-id> | delete-completed | recover <file-id> <endpoint> [--limit <n>] [--after <batch-id>] | link <file-id> <endpoint> <batch-id>]`;
 
 function refuse(message:string):never{throw new GatewayError(message,'config');}
 const live=(op:Operation)=>op.current() && !op.signal.aborted;
@@ -556,6 +556,41 @@ async function deleteRemote(op:Operation,kind:Inventory,args:readonly string[]):
   if(live(op))op.notify(`${label} ${id} deleted.`,'info');
 }
 
+async function deleteCompleted(op:Operation,args:readonly string[]):Promise<void>{
+  if(args.length)refuse(help);
+  const ready=()=>canConfirmRemoteMutation(op);
+  const warn=(message:string)=>{if(live(op))op.notify(message,'warning');};
+  if(!ready())return warn(deleteBlocked);
+  const unconfirmed='Completed batch sweep was not confirmed. Check with /omniroute jobs batches remote before trying again.';
+  let reply:Record<string,unknown>|undefined;
+  try{
+    const approved=await op.confirm('Delete all completed OmniRoute batches?',
+      'Permanently delete completed batches and unreferenced files belonging to this OmniRoute API key. Active or pending batches are not affected.');
+    if(!ready())return warn(deleteBlocked);
+    if(approved!==true)return warn('Completed batch sweep not sent.');
+    reply=asRecord(await op.request('batches/delete-completed',{method:'DELETE',timeoutMs:statusTimeoutMs,maxBytes:64*1024},ready));
+  }catch(error){
+    if(error instanceof GatewayError){
+      if(error.code==='cancelled')throw error;
+      if(error.code==='config')return warn(deleteBlocked);
+      switch(error.status){
+        case 401:case 403:return warn('Completed batch sweep is not authorized for this OmniRoute credential.');
+        case 404:return warn('Completed batch sweep is unavailable on this gateway (HTTP 404).');
+        case 429:return warn('Completed batch sweep was rate limited. Try again later.');
+      }
+    }
+    return warn(unconfirmed);
+  }
+  if(!live(op))return;
+  if(!reply || 'error' in reply || reply.allowed===false || typeof reply.deleted!=='boolean' ||
+    !nonnegativeInteger(reply.deletedBatches) || !nonnegativeInteger(reply.deletedFiles) ||
+    reply.hasMore!==undefined && typeof reply.hasMore!=='boolean')return warn(unconfirmed);
+  await op.report({title:'omniroute · completed batch sweep',headers:['Deleted','Batches removed','Files removed','More remaining'],
+    rows:[{cells:[reply.deleted?'Yes':'No',String(reply.deletedBatches),String(reply.deletedFiles),reply.hasMore===true?'Yes':'No']}],
+    notes:[...(reply.hasMore===true?['Run /omniroute jobs batches delete-completed again to sweep remaining completed batches.']:[]),
+      'Key-scoped sweep only. Local receipts remain until inspected or removed.']});
+}
+
 async function inspect(op:Operation,action:'status'|'watch'|'cancel'|'result',[id,path,flag,...extra]:string[],selectedProof?:string){
   if(!safeId(op,id,batchId) || (action==='result'?(!path || flag!==undefined && flag!=='--errors' || extra.length>0):path!==undefined))refuse(help);
   const menu=selectedProof!==undefined,active=()=>inScope(op,menu);
@@ -739,6 +774,7 @@ async function run(op:Operation,args:string){
     else if(action==='remote' || action==='files')await listRemote(op,action==='remote'?'batches':'files',params);
     else if(action==='recover' || action==='link')await recover(op,action,params);
     else if(action==='delete' || action==='delete-file')await deleteRemote(op,action==='delete'?'batches':'files',params);
+    else if(action==='delete-completed')await deleteCompleted(op,params);
     else refuse(help);
   }catch(error){
     if(error instanceof GatewayError && error.code==='cancelled')throw error;
@@ -748,5 +784,5 @@ async function run(op:Operation,args:string){
 
 export const batchCommands:OperationCommand[]=[{
   name:'jobs batches',description:'Submit, inspect, recover, watch, cancel, list or delete OmniRoute batches and files.',run,
-  complete:prefix=>['list','submit','status','watch','cancel','result','remote','files','delete','delete-file','recover','link'].filter(action=>action.startsWith(prefix.trimStart())),
+  complete:prefix=>['list','submit','status','watch','cancel','result','remote','files','delete','delete-file','delete-completed','recover','link'].filter(action=>action.startsWith(prefix.trimStart())),
 }];

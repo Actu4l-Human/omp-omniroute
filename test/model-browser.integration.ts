@@ -38,7 +38,7 @@ interface Options {
   inspection?:ModelTierInspection;
 }
 async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],health,inspection}:Options={}) {
-  const catalog=mapCatalog({data:[...rows,...extra]},config,{},true);
+  const catalog=mapCatalog({data:[...rows,...extra]},config);
   const models=catalog.models.filter(model=>model.kind==='chat').map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,
     identity:{class:model.id.startsWith('cc/')?'anthropic':'openai'}} as Model));
   const start={id:'start',type:'message',parentId:null},entries=new Map<string,Leaf>([[start.id,start]]);
@@ -651,4 +651,24 @@ test('custom UI support is detected without starting discovery, health or storag
   const ctx={hasUI:true,sessionManager:{getSessionId:()=>session},ui:{custom:async()=>undefined}} as unknown as ExtensionContext;
   const store={read:()=>{throw new Error('unexpected storage read');},write:()=>{throw new Error('unexpected storage write');}};
   expect(await openModelBrowser(ctx,{} as ExtensionAPI,catalog,undefined,()=>true,()=>{throw new Error('unexpected health');},store)).toBe(false);
+});
+
+test('declared gateway service_tiers restricts native tier toggle and switch review choices',async()=>{
+  const astra='cx/gpt-6.3-astra';
+  await display(async({term,screen,resize,switched,changes})=>{
+    resize(180,40);
+    query(term,astra);term.press('enter');
+    const details=allFacts(term,screen);
+    expect(details).toContain('Native tier toggle: Host supported · OpenAI family · /fast Priority');
+    expect(details).not.toContain('/slow Flex');
+    expect(details).toContain('Fast / Flex: Eligible to request Priority · serving not confirmed');
+    term.press('s');
+    term.press('t');
+    expect(screen()).toMatch(/Tier preference: Default → Priority/);
+    term.press('t');
+    expect(screen()).toMatch(/Tier preference: Default → Clear override/);
+    expect(switched).toEqual([]);expect(changes).toEqual([]);
+  },{extra:[{id:astra,name:'Astra',owned_by:'codex',api_format:'responses',supported_endpoints:['responses'],
+    context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:272000,max_output_tokens:128000,
+    service_tiers:[{id:'priority',name:'Fast'}],capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','high']}}]});
 });

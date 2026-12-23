@@ -87,7 +87,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     options.catalog,context=>provider.ownsSource(context)?context.modelRegistry.getProviderWebSearch('omniroute'):undefined,
     options.ownsCatalog,options.guard,foreground,
     options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
-    undefined,resultCards);
+    undefined,resultCards,()=>provider.state.config);
   const command=commands.get('media video')!;
   const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
@@ -117,7 +117,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     assert.doesNotMatch(JSON.stringify(notices),/private-error|upstream-id|fixture-effective|private-prompt|https:|saved|omniroute media video poll|new filename|before resubmit/i);
     assert.ok(!notice.message.includes(job));
   }
-  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,progress,cards,settings,cwd,action,inspection,
+  return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,progress,cards,settings,provider,cwd,action,inspection,
     transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
@@ -2248,4 +2248,35 @@ test('independent submissions get distinct keys and a bounded reference can be c
   try{await h.run(last);}finally{release.resolve(true);await pending;}
   assert.equal(h.requests.length,18);
   assert.equal(h.marks[17],h.marks[16]);
+});
+
+test('video bridge drilldown inspects frames and confirms deletion of handles',async t=>{
+  const h=harness(t,init=>{
+    if(init?.method==='DELETE')return Response.json({deleted:true});
+    return Response.json({frames:[{index:0,timestamp:1.5,caption:'Opening scene'}],total:4,has_more:true});
+  });
+  await h.run('drilldown vb_handle_123 --tier detail --start 1 --end 5 --limit 4 --page 2');
+  assert.equal(h.requests.length,1);
+  assert.equal(h.requests[0].method,'GET');
+  assert.match(h.requests[0].url,/\/v1\/video-bridge\/drilldown\?/);
+  assert.match(h.requests[0].url,/handle=vb_handle_123/);
+  assert.match(h.requests[0].url,/tier=detail/);
+  assert.match(h.notices.at(-1)!.message,/Opening scene/);
+
+  await h.run('drilldown delete vb_handle_123');
+  assert.equal(h.requests.length,2);
+  assert.equal(h.requests[1].method,'DELETE');
+  assert.match(h.requests[1].url,/handle=vb_handle_123/);
+  assert.match(h.notices.at(-1)!.message,/deleted/i);
+});
+
+test('foreground video command reads live provider.state.config.noLog instead of launch config',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]}),undefined,{cards:'on',noLog:true});
+  assert.equal(h.settings.noLog,true);
+  // Replace provider.state.config immutably as /omniroute setup controls no-log off does
+  h.provider.state.config={...h.settings,noLog:false};
+  await h.run(generate);
+  assert.equal(h.cards.length,1);
+  assert.equal(h.cards[0].kind,'video');
+  assert.equal(h.cards[0].path,'./clip.mp4');
 });

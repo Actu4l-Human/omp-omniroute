@@ -1,7 +1,8 @@
 import {PROVIDER,positiveInt} from './catalog.ts';
+import {validDocument,type ImageFormat} from './document-formats.ts';
 import {asRecord,GatewayError,SpecialtyPermissionError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
-import {containsSecret,credentialText,gatewayHost,invalidInput,nonTextControls,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
+import {comboOption,containsSecret,credentialText,gatewayHost,invalidInput,nonTextControls,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
 import {stripDisplayControls} from './redaction.ts';
@@ -13,12 +14,13 @@ const minChunk=100,maxChunk=10000,defaultChunk=1000,maxChunks=5000,chunkRows=50;
 const modelId=/^[a-z0-9][a-z0-9_.:@/-]{0,299}$/i;
 const defaultModeration='omni-moderation-latest';
 const defaultClassification='jina-embeddings-v5-text-small';
-// Upstream category names are data; display only the known OpenAI and Mistral taxonomies.
+// Upstream category names are data; display only the known OpenAI, Mistral, and FlexAI Llama Guard taxonomies.
 const moderationCategories:Record<string,true>={
   harassment:true,'harassment/threatening':true,hate:true,'hate/threatening':true,illicit:true,'illicit/violent':true,
   'self-harm':true,'self-harm/instructions':true,'self-harm/intent':true,sexual:true,'sexual/minors':true,violence:true,'violence/graphic':true,
   hate_and_discrimination:true,violence_and_threats:true,dangerous_and_criminal_content:true,dangerous:true,criminal:true,
   selfharm:true,health:true,financial:true,law:true,pii:true,jailbreaking:true,
+  S1:true,S2:true,S3:true,S4:true,S5:true,S6:true,S7:true,S8:true,S9:true,S10:true,S11:true,S12:true,S13:true,S14:true,
 };
 
 const invalidResponse=(message:string)=>new GatewayError(message,'invalid-shape');
@@ -68,7 +70,7 @@ function post(op:Operation,path:string,body:unknown,maxBytes=128*1024):Promise<u
   return op.request(path,{method:'POST',body,maxBytes});
 }
 
-async function show(op:Operation,report:OperationReport,name?:string,data?:string):Promise<void> {
+async function show(op:Operation,report:OperationReport,name?:string,data?:string|Uint8Array):Promise<void> {
   if(!op.current())return;
   if(name!==undefined && data!==undefined){
     await op.save(name,data);
@@ -145,8 +147,12 @@ const tokens:OperationCommand={
   },
 };
 
-type FetchFormat='markdown'|'html'|'links';
-interface FetchOptions {provider?:string;format:FetchFormat;}
+type FetchFormat='markdown'|'html'|'links'|'screenshot';
+type FetchDepth=0|1|2;
+interface FetchOptions {provider?:string;model?:string;format:FetchFormat;depth:FetchDepth;waitForSelector?:string;}
+
+const screenshotBytes=16*pageBytes;
+const screenshotPrefix=/^data:image\/(png|jpe?g|webp);base64,/i;
 
 function supportsFetchFormat(provider:string|undefined,format:FetchFormat):boolean {
   if(format==='markdown')return true;
@@ -157,22 +163,57 @@ function supportsFetchFormat(provider:string|undefined,format:FetchFormat):boole
   }
 }
 
+function selectorOption(op:Operation,value:string|undefined):string|undefined {
+  if(value===undefined)return;
+  const trimmed=value.trim();
+  if(!trimmed||trimmed.length>256||trimmed.replace(nonTextControls,'')!==trimmed||containsSecret(op,trimmed)||op.safe(trimmed,256)!==trimmed)
+    throw invalidInput('Use a credential-free CSS selector of 1–256 characters without control codes.');
+  return trimmed;
+}
+
+function screenshotFormat(name:string|undefined):ImageFormat|undefined {
+  if(!name)return;
+  const ext=name.match(/\.(png|jpe?g|webp)$/i)?.[1]?.toLowerCase();
+  return ext==='jpg'?'jpeg':ext as ImageFormat|undefined;
+}
+
+function decodeScreenshot(data:Record<string,unknown>,expected?:ImageFormat):{bytes:Buffer;format:ImageFormat}|undefined {
+  const raw=typeof data.screenshot==='string'?data.screenshot:typeof data.content==='string'?data.content:undefined;
+  if(!raw)return;
+  const prefix=screenshotPrefix.exec(raw);
+  const declared=prefix?prefix[1].toLowerCase()==='jpg'?'jpeg':prefix[1].toLowerCase() as ImageFormat:undefined;
+  const encoded=prefix?raw.slice(prefix[0].length):raw;
+  if(!encoded.length||encoded.length%4||encoded.length>4*Math.ceil(screenshotBytes/3)||/[^A-Za-z0-9+/=]/.test(encoded))return;
+  const bytes=Buffer.from(encoded,'base64');
+  if(!bytes.length||bytes.length>screenshotBytes)return;
+  const candidates:readonly ImageFormat[]=expected?[expected]:declared?[declared]:['png','jpeg','webp'];
+  for(const format of candidates){
+    if(declared && declared!==format)continue;
+    if(validDocument(bytes,format))return {bytes,format};
+  }
+}
+
 async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
   requireOnline(op);
   const usage=map?'Usage: /omniroute online map URL [--limit N] [--out links.txt]':
-    'Usage: /omniroute online fetch URL [--provider <id>] [--format markdown|html|links] [--out <name>]';
+    'Usage: /omniroute online fetch URL [--provider <id> | --model <combo>] [--format markdown|html|links|screenshot] [--depth 0|1|2] [--wait-for-selector <css>] [--out <name>]';
   const input=args.trim();
   const split=input.search(/\s/);
   const first=(split===-1?input:input.slice(0,split));
-  const {values,text}=textArgs(first.startsWith('--')?input:split===-1?'':input.slice(split),map?['--limit','--out']:['--provider','--format','--out'],usage);
+  const {values,text}=textArgs(first.startsWith('--')?input:split===-1?'':input.slice(split),
+    map?['--limit','--out']:['--provider','--model','--format','--depth','--wait-for-selector','--out'],usage);
   if(text)throw invalidInput(usage);
   let fetchOptions:FetchOptions|undefined;
   if(!map){
-    const provider=providerOption(op,values.get('--provider')),format=values.get('--format')??'markdown';
-    if(format!=='markdown'&&format!=='html'&&format!=='links')throw invalidInput(usage);
-    if(!supportsFetchFormat(provider,format))throw invalidInput(provider==='deepseek-search'?'DeepSeek Fetch only supports Markdown format.':
+    const provider=providerOption(op,values.get('--provider')),model=comboOption(op,values.get('--model'));
+    if(provider!==undefined && model!==undefined)throw invalidInput('Specify either --provider or --model (combo), not both.');
+    const format=values.get('--format')??'markdown';
+    if(format!=='markdown'&&format!=='html'&&format!=='links'&&format!=='screenshot')throw invalidInput(usage);
+    if(model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(provider==='deepseek-search'?'DeepSeek Fetch only supports Markdown format.':
       'The selected web-fetch provider does not support the requested format.');
-    fetchOptions={provider,format};
+    const depth=optionRange(values.get('--depth'),'Fetch depth',0,0,2) as FetchDepth;
+    const waitForSelector=selectorOption(op,values.get('--wait-for-selector'));
+    fetchOptions={provider,model,format,depth,waitForSelector};
   }
   const target=first&&!first.startsWith('--')?first:(await op.input('Public HTTP(S) URL (no credentials)'))?.trim();
   if(!target)return;
@@ -181,29 +222,45 @@ async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
 }
 
 async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:string;output?:string;limit?:number},map:boolean,
-  {provider,format}:FetchOptions={format:'markdown'}):Promise<void> {
+  {provider,model,format,depth=0,waitForSelector}:FetchOptions={format:'markdown',depth:0}):Promise<void> {
   requireOnline(op);
+  if(provider!==undefined && model!==undefined)throw invalidInput('Specify either provider or model (combo), not both.');
+  if(!Number.isSafeInteger(depth)||depth<0||depth>2)throw invalidInput('Fetch depth must be 0, 1, or 2.');
+  if(!map && model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(provider==='deepseek-search'?'DeepSeek Fetch only supports Markdown format.':
+    'The selected web-fetch provider does not support the requested format.');
   const url=publicUrl(op,target);
   if(!url)throw invalidInput('Use a public HTTP(S) domain URL without credentials or a nonstandard port.');
   if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);
-  const linkList=map||format==='links',html=format==='html';
-  await output(op,name,linkList?/\.txt$/i:html?/\.(?:html|txt)$/i:/\.(?:md|txt)$/i);
-  const recipient=map?'Firecrawl':provider??'its web-fetch provider';
+  const linkList=map||format==='links',html=format==='html',screenshot=format==='screenshot';
+  await output(op,name,linkList?/\.txt$/i:screenshot?/\.(?:png|jpe?g|webp)$/i:html?/\.(?:html|txt)$/i:/\.(?:md|txt)$/i);
+  const recipient=map?'Firecrawl':model?`combo ${model}`:provider??'its web-fetch provider';
   const request=map?`Request up to ${limit} links. `:
-    `Request ${html?'HTML source':linkList?'links':'Markdown'} and metadata to detect a truncated page. `;
+    `Request ${screenshot?'a page screenshot':html?'HTML source':linkList?'links':'Markdown'}${depth>0?` (depth ${depth})`:''} and metadata to detect a truncated page. `;
   const warning=html&&name!==undefined?' The saved HTML may contain active, untrusted content. Inspect it only as text; do not open it in a browser.':'';
   if(!op.current()||!await op.confirm(map?'Map this site?':'Fetch this page?',
-    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${recipient} (1 request; charges may apply). ${request}OMP will not visit any returned URL.${publication(op,name,linkList?'the untrusted link list':html?'untrusted HTML source':'untrusted page text')}${warning}`)||!op.current())return;
+    `Send ${op.safe(url.href,2000)}, including its path and query, to the gateway (${gatewayHost(op)}) and ${recipient} (1 request; charges may apply). ${request}OMP will not visit any returned URL.${publication(op,name,linkList?'the untrusted link list':screenshot?'the page screenshot':html?'untrusted HTML source':'untrusted page text')}${warning}`)||!op.current())return;
+  const fetchBody:Record<string,unknown>={url:url.href,format,depth,include_metadata:true,
+    ...(provider===undefined?{}:{provider}),...(model===undefined?{}:{model}),
+    ...(waitForSelector===undefined?{}:{wait_for_selector:waitForSelector})};
   const data=asRecord(map
     ? await post(op,'web/map',{url:url.href,limit,ignoreQueryParameters:true},4*pageBytes)
-    : await post(op,'web/fetch',{url:url.href,format,depth:0,include_metadata:true,...(provider===undefined?{}:{provider})},4*pageBytes));
+    : await post(op,'web/fetch',fetchBody,screenshot?Math.ceil(screenshotBytes/3)*4+pageBytes:4*pageBytes));
   if(!op.current())return;
   if(!data||data.error||!map&&(data.success===false||data.allowed===false))throw invalidResponse('The gateway returned an invalid web response.');
   const responseProvider=typeof data.provider==='string'?data.provider:undefined;
   if(!map&&(data.format!==undefined&&data.format!==format||provider!==undefined&&responseProvider!==provider||
-    !supportsFetchFormat(responseProvider,format)))throw invalidResponse('The gateway did not return the requested page format or provider.');
+    model===undefined&&!supportsFetchFormat(responseProvider,format)))throw invalidResponse('The gateway did not return the requested page format or provider.');
   const truncated=!map&&asRecord(data.metadata)?.truncated===true;
   const truncationNotice='The gateway truncated the page content; it is incomplete.';
+  if(screenshot){
+    const decoded=decodeScreenshot(data,screenshotFormat(name));
+    if(!decoded)throw invalidResponse('The gateway did not return a valid inline screenshot image.');
+    const notes=['Screenshot bytes are not displayed inline.'];
+    if(truncated)notes.push(truncationNotice);
+    await show(op,{title:'omniroute page screenshot',headers:['Format','Bytes'],rows:[{cells:[decoded.format,String(decoded.bytes.byteLength)]}],notes},
+      name,name!==undefined?decoded.bytes:undefined);
+    return;
+  }
   if(linkList){
     if(!Array.isArray(data.links)||map&&data.success!==true||!map&&data.links.some(link=>typeof link!=='string'))
       throw invalidResponse(map?'The gateway returned an invalid site map.':'The gateway returned invalid page links.');
@@ -445,11 +502,26 @@ function toolText({text,model,output}:Record<string,unknown>):TextInput {
 }
 
 export const onlineActions:NativeAction[]=[
-  {name:'omniroute_fetch',label:'Fetch public page',description:'Fetch a public page with the gateway. Returns a byte count, not the page; optionally saves untrusted text.',
-    access:'paid',fields:{...webFields,output:{type:'string',description:'Optional new .md or .txt filename for untrusted page text.',optional:true,max:220}},
-    async run(op,{url,output}){
-      if(typeof url!=='string')throw invalidInput('Provide an explicit public HTTP(S) URL.');
-      await runWebPage(op,{url,output:optionalString(output)},false);
+  {name:'omniroute_fetch',label:'Fetch public page',description:'Fetch a public page with the gateway. Returns a byte count, not the page; optionally saves untrusted text or screenshot.',
+    access:'paid',fields:{...webFields,
+      provider:{type:'string',description:'Optional web-fetch provider ID (mutually exclusive with model).',optional:true,max:64},
+      model:{type:'string',description:'Optional saved web-fetch combo name (mutually exclusive with provider).',optional:true,max:128},
+      format:{type:'string',enum:['markdown','html','links','screenshot'],description:'Output format (default: markdown).',optional:true},
+      depth:{type:'integer',description:'Crawl depth (0, 1, or 2; default: 0).',optional:true,min:0,max:2},
+      wait_for_selector:{type:'string',description:'Optional CSS selector to wait for before capture.',optional:true,max:256},
+      output:{type:'string',description:'Optional new output filename (.md/.txt, .html/.txt, .txt, or .png/.jpg/.webp for screenshot).',optional:true,max:220}},
+    async run(op,{url,provider,model,format,depth,wait_for_selector,output}){
+      if(typeof url!=='string'||depth!==undefined&&typeof depth!=='number')throw invalidInput('Provide an explicit public HTTP(S) URL and valid fetch options.');
+      const selectedFormat=(optionalString(format)??'markdown') as FetchFormat;
+      if(selectedFormat!=='markdown'&&selectedFormat!=='html'&&selectedFormat!=='links'&&selectedFormat!=='screenshot')
+        throw invalidInput('Use markdown, html, links, or screenshot for format.');
+      await runWebPage(op,{url,output:optionalString(output)},false,{
+        provider:providerOption(op,optionalString(provider)),
+        model:comboOption(op,optionalString(model)),
+        format:selectedFormat,
+        depth:(depth??0) as FetchDepth,
+        waitForSelector:selectorOption(op,optionalString(wait_for_selector)),
+      });
     }},
   {name:'omniroute_map',label:'Map public site',description:'Ask the gateway for public site links. Returns a link count; optionally saves the untrusted links without visiting them.',
     access:'paid',fields:{...webFields,

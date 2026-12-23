@@ -52,6 +52,34 @@ function reading(label:string,value:Record<string,unknown>|undefined,unit:Unit):
 function showModel(op:Operation,value:unknown):string|undefined {
   return typeof value==='string'&&value.length<=120&&modelPattern.test(value)&&!/^[a-z]:\//i.test(value)&&!op.hasSecret(value)?op.safe(value,120):undefined;
 }
+function showAvailableModels(op:Operation,list:unknown):string[] {
+  if(!Array.isArray(list))return [];
+  const models:string[]=[];
+  for(const item of list.slice(0,40)){
+    const id=showModel(op,item);
+    if(id && !models.includes(id))models.push(id);
+  }
+  return models;
+}
+function showPeerMembers(op:Operation,list:unknown,unit?:Unit):string[] {
+  if(!Array.isArray(list))return [];
+  const lines:string[]=[];
+  for(const candidate of list.slice(0,30)){
+    const m=asRecord(candidate);
+    if(!m)continue;
+    const rawSlot=m.slot;
+    const slot=typeof rawSlot==='number' && Number.isSafeInteger(rawSlot) && rawSlot>=0 && rawSlot<=10_000
+      ?`#${rawSlot}`
+      :typeof rawSlot==='string' && /^[a-z0-9#_-]{1,32}$/i.test(rawSlot.trim()) && !op.hasSecret(rawSlot)
+        ?op.safe(rawSlot.trim(),32)
+        :undefined;
+    if(!slot)continue;
+    const consumed=amount(m.consumed,unit);
+    const you=m.isYou===true?' (you)':'';
+    lines.push(`Peer ${slot}${you}: ${consumed}`);
+  }
+  return lines;
+}
 
 function lendingNote(pools:readonly unknown[],provider:string,change:LendingChange):string {
   const index=pools.findIndex(pool=>asRecord(pool)?.ref===change.ref);
@@ -80,12 +108,14 @@ function poolReport(op:Operation,provider:string,payload:unknown,change?:Lending
     if(!d||!share||!window||!unit)return;
     const state=share.status==='stale'?'stale':share.status==='unavailable'?'unavailable':undefined;
     const remaining=amount(share.remaining,unit);
+    const peers=showPeerMembers(op,d.members,unit);
     push({cells:[name,`${location}${window} · Fair share`,amount(share.fairShare,unit),state?`${remaining} · ${state}`:remaining],details:[
       `Consumed: ${amount(share.consumed,unit)}`,`Plan limit: ${amount(d.limit,unit)}`,...reading('Share',share,unit),
       ...reading('Pool',asRecord(d.total),unit),...(accountVisible?reading('Account',asRecord(d.account),unit):[]),
       ...(share.borrowAvailable!==undefined?[`Borrow available: ${amount(share.borrowAvailable,unit)}`]:[]),
       ...(share.attributed!==undefined?[`Attributed: ${amount(share.attributed,unit)}`]:[]),
       ...(share.external!==undefined?[`External: ${amount(share.external,unit)}`]:[]),
+      ...peers,
     ]});
   };
   for(const [i,candidate] of root.pools.slice(0,maxPools).entries()){
@@ -99,11 +129,15 @@ function poolReport(op:Operation,provider:string,payload:unknown,change?:Lending
     const mode=consent?'Member consent':p.borrowMode==='saturation'?'Available account headroom':'Unknown';
     const policy=p.policy==='hard'?'Hard':p.policy==='soft'?'Soft':p.policy==='burst'?'Burst':'Unknown';
     const cap=asRecord(p.cap),capUnit=unitOf(cap?.unit),until=time(p.lendingUntil);
+    const poolModels=showAvailableModels(op,p.availableModels);
+    const poolPeers=showPeerMembers(op,p.members,capUnit);
     push({cells:[name,'Policy',policy,mode],details:[`Share weight: ${amount(p.weight)}`,`Borrowing: ${mode}`,
       ...(capUnit?[`Key cap: ${amount(cap?.value,capUnit)}`]:[]),
       ...(consent?[`Your lending: ${p.lendingActive===true?'active':p.lendingActive===false?'inactive':'unknown'} · ${amount(p.lendingPercent,'percent')}`]:[]),
       ...(reference?[`Reference: ${reference}`]:[]),
       ...(until?[`Lending until: ${until}`]:[]),
+      ...(poolModels.length?[`Available models (${poolModels.length}): ${poolModels.join(', ')}`]:[]),
+      ...poolPeers,
       ...(p.accountVisible===false?['No upstream account readings are visible to this key.']:[]),
     ]});
     if(Array.isArray(p.dimensions)){
@@ -151,8 +185,12 @@ function poolReport(op:Operation,provider:string,payload:unknown,change?:Lending
     blockingRows.push({cells:[name,`Hourly model cap · ${model}`,amount(b.cap,unit),b.reached===true?'Reached':b.reached===false?'Not reached':'Unknown'],
       details:[`Consumed: ${amount(b.consumed,unit)}`]});
   }
+  const topModels=showAvailableModels(op,root.availableModels);
+  const topPeers=showPeerMembers(op,root.members);
   const generated=time(root.generatedAt),expires=time(root.expiresAt);
   const notes=[...(change?[lendingNote(root.pools,provider,change)]:[]),
+    ...(topModels.length?[`Available models (${topModels.length}${Array.isArray(root.availableModels) && root.availableModels.length>topModels.length?` of ${root.availableModels.length}`:''}): ${topModels.join(', ')}`]:[]),
+    ...(topPeers.length?[`Anonymized pool peers: ${topPeers.join(' · ')}`]:[]),
     ...(generated?[`Checked: ${generated}`]:[]),...(expires?[`Key expires: ${expires}`]:[]),
     change?'Snapshot returned with your lending change.':
       'Read-only snapshot for this key. Stale or unavailable readings do not predict route availability. Lending is not changed.'];

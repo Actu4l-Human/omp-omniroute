@@ -93,7 +93,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
       if(usd!==undefined)options.charges!.push(usd);
     },status(){},saved(){}}):undefined,resultCards);
   const run=(args=command)=>commands.get('media edit')!.handler(args,ctx);
-  return {cwd,file,put,notices,progress,cards,ctx,calls,run,settings,confirms,marks,events,action,config,files:()=>readdirSync(cwd).sort()};
+  return {cwd,file,put,notices,progress,cards,ctx,calls,run,settings,confirms,marks,events,action,config,state,files:()=>readdirSync(cwd).sort()};
 }
 
 const editInput={model,output:'result.png',images:['input.png'],prompt};
@@ -597,4 +597,34 @@ test('invalid, remote, wrong-format or ambiguous results and gateway errors neve
     assert.match(h.notices.at(-1)!,/may have been charged.*do not resubmit/i);
     assert.doesNotMatch(h.notices.join(' '),/https:|fixture-live-image-key|keep the fixture color|private-error/);
   });
+});
+
+test('foreground image edit reads live provider.state.config.noLog instead of launch config',async t=>{
+  const h=harness(t,result,{cards:'on',noLog:true});
+  assert.equal(h.config.noLog,true);
+  // Simulate /omniroute setup controls no-log off replacing provider.state.config immutably
+  h.state.config=readConfig({OMNIROUTE_BASE_URL:root,OMNIROUTE_RESULT_CARDS:'on',OMNIROUTE_NO_LOG:'false'});
+  await h.run();
+  assert.equal(h.calls.length,1);
+  assert.equal(h.cards.length,1);
+  assert.equal(h.cards[0].kind,'imageEdit');
+  assert.equal(h.cards[0].path,'./result.png');
+});
+
+test('multi-provider image edit supports OpenRouter krea/k3-edit, Codex, Gemini, Fal, and custom OpenAI-compat nodes',async t=>{
+  for(const [editId,owner] of [
+    ['openrouter/krea/k3-edit','openrouter'],
+    ['codex/gpt-image-1.5','codex'],
+    ['gemini/gemini-2.5-flash-image','gemini'],
+    ['fal/flux-pro-edit','fal'],
+    ['leonardo/phoenix-edit','leonardo'],
+  ] as const){
+    const h=harness(t);
+    h.settings.row.id=editId;
+    h.settings.catalogOwner=owner;
+    await h.run(`${editId} result.png --image input.png -- ${prompt}`);
+    assert.equal(h.calls.length,1,editId);
+    assert.equal((h.calls[0].body as {model:string}).model,editId);
+    assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+  }
 });

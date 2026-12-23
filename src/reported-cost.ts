@@ -2,7 +2,7 @@ import {createAssistantMessageEventStream,resolveCacheRetention,type AssistantMe
 import {hasResponsesVideoItems} from '@oh-my-pi/pi-ai/providers/openai-shared';
 import {guardRemoteCompactionReplay} from './compaction.ts';
 import * as defaultBuiltins from '@oh-my-pi/pi-ai/providers/register-builtins';
-import {usesChatAdapter} from './catalog.ts';
+import {usesChatControls} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
@@ -10,17 +10,25 @@ import {auxiliaryOwner} from './session-routing.ts';
 import {asRecord,MODEL_UNAVAILABLE_MESSAGE,readChatModelRejection} from './gateway.ts';
 import {buildRequestHeaders,confirmedCacheHit,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
-export interface AdapterSettings extends RequestControls {reportedCost:boolean;inspectRequests:boolean;compression?:CompressionRequest;}
+export interface AdapterSettings extends RequestControls {
+  reportedCost:boolean;
+  inspectRequests:boolean;
+  compression?:CompressionRequest;
+  leases?:boolean;
+  backgroundPriority?:boolean;
+  codexWebsockets?:boolean;
+}
 export interface AdapterDependencies {
   getSettings():AdapterSettings;
   getPricingStatus?(modelId:string):string|undefined;
   getSessionId?():string|undefined;
   ownerTag?:string;
+  isBackground?:boolean;
   getInheritedPromptCacheKey?():string|undefined;
   getSecrets?():string[];
   /** Recheck the exact deployment, catalog and bearer when native media actually leaves the host. */
   allowsMedia?(model:Model,key:string,video:boolean):boolean;
-  /** Wrap the final authenticated chat fetch, inside both native and scoped dispatch. */
+  /** Wrap the final authenticated chat fetch inside native chat dispatch. */
   wrapFetch?:(fetchImpl:FetchImpl,modelId:string,sessionId:string|undefined)=>FetchImpl;
   /** Session IDs route the observation locally; they are not part of the record. */
   onRequest?(record:RequestRecord,sessionId?:string,parentSessionId?:string):void;
@@ -244,9 +252,9 @@ function chatDispatchModel(model:Model<Api>,options:Pick<SimpleStreamOptions,'di
   const enabled=thinking && typeof thinking==='object' && 'type' in thinking && thinking.type==='enabled';
   if(compat?.extraBody && thinking!==undefined && (fixed || off && enabled)){
     const {thinking:_thinking,...extraBody}=compat.extraBody;
-    return {...chat,api:'openai-completions',compat:{...compat,extraBody}};
+    return {...chat,compat:{...compat,extraBody}};
   }
-  return model.api==='openai-completions'?chat:{...chat,api:'openai-completions'};
+  return chat;
 }
 function snapshotPricing(model:Model<Api>):string {
   const {input,output,cacheRead,cacheWrite}=model.cost;
@@ -276,14 +284,15 @@ function mediaRequirements(payload:unknown){
 export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:NativeChatStreams=defaultBuiltins) {
   const stream = <T extends SimpleStreamOptions | StreamOptions>(model:Model<Api>,options:T,delegate:(options:T)=>AssistantMessageEventStream):AssistantMessageEventStream=>{
     const settings=deps.getSettings();
-    const controls=usesChatAdapter(settings);
+    const controls=usesChatControls(settings);
     const sessionId=options.sessionId??(controls||deps.wrapFetch?deps.getSessionId?.():undefined);
     const parentSessionId=options.parentSessionId;
-    const headers=controls?buildRequestHeaders(settings,sessionId,options.headers,settings.compression):options.headers;
-    const nativeOptions={...options,headers};
-    const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;
     const sideOwner=auxiliaryOwner(sessionId);
     const summaryOwner=sessionId?.endsWith(STEP_SUMMARY_SUFFIX)?sessionId.slice(0,-STEP_SUMMARY_SUFFIX.length):undefined;
+    const priority=settings.backgroundPriority && (deps.isBackground || !!parentSessionId || !!options.parentProviderSessionState || !!summaryOwner)?'background':undefined;
+    const headers=controls?buildRequestHeaders(settings,sessionId,options.headers,settings.compression,priority):options.headers;
+    const nativeOptions={...options,headers};
+    const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;
     if(settings.stickySessions){
       // OMP builds native session headers and the implicit OpenAI prompt_cache_key
       // from these options after merging headers. Keep independent cache keys intact.
@@ -473,18 +482,19 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     switch(model.api) {
       case 'openai-responses': {
         const chat=model as Model<'openai-responses'>;
-        const responseOptions:OpenAIResponsesOptions={...tierOptions,statefulResponses:false,storeResponses:false,preferWebsockets:false};
+        const responseOptions:OpenAIResponsesOptions={...tierOptions,statefulResponses:false,storeResponses:false,
+          preferWebsockets:chat.preferWebsockets===true};
         return stream(chat,responseOptions,opts=>nativeStreams.streamOpenAIResponses(chat,
           guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
       }
       case 'anthropic-messages': {
         const chat=model as Model<'anthropic-messages'>;
-        const headers={...options.headers};
-        if(options.apiKey){
+        const headers={...tierOptions.headers};
+        if(tierOptions.apiKey){
           for(const name of Object.keys(headers))if(name.toLowerCase()==='authorization')delete headers[name];
-          headers.Authorization=`Bearer ${options.apiKey}`;
+          headers.Authorization=`Bearer ${tierOptions.apiKey}`;
         }
-        const messagesOptions:AnthropicOptions={...options,headers,isOAuth:false,statefulResponses:false};
+        const messagesOptions:AnthropicOptions={...tierOptions,headers,isOAuth:false,statefulResponses:false};
         return stream(chat,messagesOptions,opts=>nativeStreams.streamAnthropic(chat,
           guardRemoteCompactionReplay(chat,context,opts.apiKey,deps.ownerTag),opts));
       }

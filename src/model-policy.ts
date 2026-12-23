@@ -1,7 +1,7 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {Catalog,Config,OmniRouteModel} from './catalog.ts';
 import type {ModelOverride} from './overrides.ts';
-import {reviewedResponsesRoute} from './model-metadata.ts';
+import {reviewedMessagesRoute,reviewedResponsesRoute} from './model-metadata.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {containsCredential,credentialDigest} from './redaction.ts';
@@ -11,6 +11,19 @@ export function eligibleRemoteCompaction(config:Config,id:string,original:Record
   api:string,version:ModelOverride['remote_compaction']):ModelOverride['remote_compaction']{
   if(config.remoteCompaction===true && version && api==='openai-responses' && !config.noLog && !config.bypassCache &&
     !config.bypassMemory && !config.leases && config.compression===undefined && reviewedResponsesRoute(id,original))return version;
+}
+
+/** Anthropic on-demand compaction (`compact-2026-09-04`) flows through `ProviderHooks.stream`, unlike OpenAI's ambient fetch. */
+export function eligibleAnthropicServerCompaction(id:string,original:Record<string,unknown>,
+  api:string,enabled:ModelOverride['server_compaction']):boolean {
+  if(enabled!==true || api!=='anthropic-messages' || !reviewedMessagesRoute(id,original))return false;
+  const match=/^claude-(\w+)-(\d+)(?:[.-](\d{1,2})(?:-|$)|-|$)/.exec(id.slice(id.lastIndexOf('/')+1));
+  if(!match)return false;
+  const [,family,major,minor]=match;
+  const generation=Number(major)*100+Number(minor??0);
+  if(family==='opus' || family==='sonnet')return generation>=406;
+  if(family==='fable' || family==='mythos')return generation>=500;
+  return family==='haiku' && generation>=505;
 }
 
 export interface ModelPolicyHost {

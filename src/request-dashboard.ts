@@ -37,6 +37,11 @@ function requestDetails(row:RequestRecord):Details {
   add('Completed (UTC)',time(row.finishedAt));
   add('Elapsed',duration(row.elapsedMs));
   add('TTFT',row.ttftMs===undefined?'Not observed':duration(row.ttftMs));
+  if(row.tokensPerSecond!==undefined)add('Gateway throughput',`${measurement(row.tokensPerSecond)} tok/s`);
+  add('Connection plan',row.selectedConnectionPlan);
+  add('Gateway progress',row.gatewayProgress);
+  add('Modality bridge',row.modalityBridge);
+  add('Video drilldown handle',row.videoDrilldown);
   add('Requested tier',tierLabel(row.requestedTier));
   add('Reported tier',reportedTier(row.servedTier));
   for(const token of evidence.tokens)if(token.value!==undefined || row.tokenSources?.[token.field]!==undefined)
@@ -124,6 +129,12 @@ function routeDetails(row:RequestRecord):Details {
   if(row.emergencyFallback)items.push([prefix+'Emergency fallback',`${row.emergencyFallback.from} → ${row.emergencyFallback.to}`]);
   if(row.contextWindow!==undefined)items.push([evidence.replay?'Cached context window':'Reported context window',`${measurement(row.contextWindow)} tokens${row.contextWindowBelowRequested?' · smaller than requested model':''}`]);
   if(row.gatewayLatencyMs!==undefined&&!evidence.replay)items.push(['Gateway latency',duration(row.gatewayLatencyMs)]);
+  if(row.tokensPerSecond!==undefined&&!evidence.replay)items.push(['Gateway throughput',`${measurement(row.tokensPerSecond)} tok/s`]);
+  if(row.selectedConnectionPlan)items.push([prefix+'Selected connection plan',row.selectedConnectionPlan]);
+  if(row.gatewayProgress)items.push([prefix+'Gateway progress',row.gatewayProgress]);
+  if(row.comboTrace)items.push([prefix+'Combo trace',row.comboTrace]);
+  if(row.modalityBridge)items.push([prefix+'Modality bridge',row.modalityBridge]);
+  if(row.videoDrilldown)items.push([prefix+'Video drilldown handle',row.videoDrilldown]);
   if(row.routingDecision?.startsWith('strategy='))items.push([evidence.replay?'Cached gateway decision':'Gateway decision',row.routingDecision]);
   if(row.codexQuota && !evidence.replay)addCodexQuota(items,row.codexQuota);
   if(row.droppedFields){

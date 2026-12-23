@@ -33,11 +33,117 @@ const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'];
-const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','--background'];
+const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','drilldown','--background'];
 const falDiscoveryUsage={
   endpoints:'endpoints [--category <c>] [--limit <n>] [--cursor <c>] [query...]',
   endpoint:'endpoint <endpoint_id>',
 } as const;
+const drilldownUsage='Usage: /omniroute media video drilldown <handle> [--tier preview|standard|detail] [--start N] [--end N] [--limit 1-8] [--page N] | drilldown delete <handle>';
+const drilldownHandle=/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/;
+const drilldownTiers=['preview','standard','detail'] as const;
+type DrilldownTier=typeof drilldownTiers[number];
+type DrilldownCommand=
+  | {action:'get';handle:string;tier?:DrilldownTier;start?:number;end?:number;limit?:number;page?:number}
+  | {action:'delete';handle:string};
+
+function validDrilldownHandle(value:unknown):value is string {
+  return typeof value==='string' && drilldownHandle.test(value) && !value.split('/').some(part=>part==='.' || part==='..');
+}
+
+function parseDrilldown(args:string):DrilldownCommand|undefined {
+  const words=commandWords(args);
+  if(!words || words[0]!=='drilldown' || words.length<2)return;
+  if(words[1]==='delete'){
+    return words.length===3 && validDrilldownHandle(words[2])?{action:'delete',handle:words[2]}:undefined;
+  }
+  const handle=words[1];
+  if(!validDrilldownHandle(handle))return;
+  let tier:DrilldownTier|undefined,start:number|undefined,end:number|undefined,limit:number|undefined,page:number|undefined;
+  for(let i=2;i<words.length;i+=2){
+    const flag=words[i],value=words[i+1];
+    if(!value)return;
+    switch(flag){
+      case '--tier':
+        if(tier!==undefined || !drilldownTiers.includes(value as DrilldownTier))return;
+        tier=value as DrilldownTier;break;
+      case '--start':
+        if(start!==undefined || !/^\d+(?:\.\d+)?$/.test(value))return;
+        start=Number(value);break;
+      case '--end':
+        if(end!==undefined || !/^\d+(?:\.\d+)?$/.test(value))return;
+        end=Number(value);break;
+      case '--limit':
+        if(limit!==undefined || !/^[1-8]$/.test(value))return;
+        limit=Number(value);break;
+      case '--page':
+        if(page!==undefined || !/^[1-9]\d{0,5}$/.test(value))return;
+        page=Number(value);break;
+      default:return;
+    }
+  }
+  if(start!==undefined && end!==undefined && end<start)return;
+  return {action:'get',handle,tier,start,end,limit,page};
+}
+
+async function runDrilldown(op:Operation,command:DrilldownCommand):Promise<void> {
+  if(op.hasSecret(command.handle) || privateVideoText(command.handle,[])){
+    op.notify('Remove private identifiers or secrets from the video drill-down handle. No request sent.','warning');return;
+  }
+  if(command.action==='delete'){
+    const ready=()=>canConfirmRemoteMutation(op);
+    if(!ready()){op.notify('Delete video drill-down handles from the idle main OMP terminal outside plan mode. No request sent.','warning');return;}
+    const approved=await op.confirm('Delete video bridge drill-down handle?',
+      `Release cached video drill-down frames for handle ${op.safe(command.handle,256)} on the configured gateway.`);
+    if(!ready() || approved!==true)return;
+    try{
+      const reply=asRecord(await op.request('video-bridge/drilldown',{method:'DELETE',query:{handle:command.handle},timeoutMs:statusTimeoutMs,maxBytes:64*1024},ready));
+      if(!op.current() || op.signal.aborted)return;
+      if(!reply || 'error' in reply || reply.allowed===false){op.notify('Video drill-down cleanup was not confirmed.','warning');return;}
+      op.notify('Video drill-down handle deleted.','info');
+    }catch(error){
+      if(error instanceof GatewayError && error.code==='cancelled')throw error;
+      if(op.current() && !op.signal.aborted){
+        const msg=error instanceof GatewayError && error.status===404?'Video drill-down handle not found or already expired.':
+          error instanceof GatewayError && (error.status===401 || error.status===403)?'Video drill-down cleanup is not authorized for this key.':
+          'Video drill-down cleanup failed.';
+        op.notify(msg,'warning');
+      }
+    }
+    return;
+  }
+  const query:Record<string,string>={handle:command.handle,
+    ...(command.tier?{tier:command.tier}:{}),...(command.start!==undefined?{start:String(command.start)}:{}),
+    ...(command.end!==undefined?{end:String(command.end)}:{}),...(command.limit!==undefined?{limit:String(command.limit)}:{}),
+    ...(command.page!==undefined?{page:String(command.page)}:{})};
+  try{
+    const root=asRecord(await op.request('video-bridge/drilldown',{method:'GET',query,maxBytes:4*1024*1024}));
+    if(!op.current() || op.signal.aborted)return;
+    if(!root || 'error' in root || root.allowed===false){op.notify('The gateway returned an invalid video drill-down response.','warning');return;}
+    const frames=Array.isArray(root.frames)?root.frames:Array.isArray(root.data)?root.data:[];
+    const rows:OperationReport['rows']=frames.slice(0,32).map((item,i)=>{
+      const frame=asRecord(item);
+      const ts=typeof frame?.timestamp==='number'?`${frame.timestamp}s`:typeof frame?.time==='number'?`${frame.time}s`:
+        typeof frame?.index==='number'?`#${frame.index}`:`#${i+1}`;
+      const detail=typeof frame?.caption==='string'?op.safe(frame.caption,160):
+        typeof frame?.mime_type==='string'?op.safe(frame.mime_type,64):
+        typeof frame?.width==='number' && typeof frame?.height==='number'?`${frame.width}×${frame.height}`:'frame';
+      return {cells:[ts,detail]};
+    });
+    const notes:string[]=[`Handle: ${op.safe(command.handle,120)}${command.tier?` · tier: ${command.tier}`:''}`];
+    if(typeof root.total==='number' && Number.isSafeInteger(root.total))notes.push(`Total frames: ${root.total}`);
+    if(root.has_more===true || root.hasMore===true)notes.push(`More frames available; pass --page ${(command.page??1)+1}.`);
+    notes.push('Frame image bytes are not displayed inline. Delete when finished with /omniroute media video drilldown delete <handle>.');
+    await op.report({title:'omniroute · video bridge drill-down',headers:['Frame','Details'],rows,empty:'No frames returned for this drill-down window.',notes});
+  }catch(error){
+    if(error instanceof GatewayError && error.code==='cancelled')throw error;
+    if(op.current() && !op.signal.aborted){
+      const msg=error instanceof GatewayError && error.status===404?'Video drill-down handle not found, expired, or unsupported on this gateway.':
+        error instanceof GatewayError && (error.status===401 || error.status===403)?'Video drill-down inspection is not authorized for this key.':
+        'Video drill-down inspection failed.';
+      op.notify(msg,'warning');
+    }
+  }
+}
 const falCategory=/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const falCursor=/^[A-Za-z0-9._~+/-]+={0,2}$/;
 const falFieldName=/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
@@ -609,9 +715,11 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
   wireSessionId:(ctx:ExtensionContext)=>string|undefined,catalog:((ctx:ExtensionContext)=>Catalog|undefined)|undefined,
   sourceWitness:(ctx:ExtensionContext)=>object|undefined,ownsCatalog?:(key:string)=>boolean,
   spendGuard?:MediaGuard,foreground?:(ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>,
-  background?:MediaBackground,observe?:MediaObserver,resultCards?:ResultCardEmitter):NativeAction {
+  background?:MediaBackground,observe?:MediaObserver,resultCards?:ResultCardEmitter,
+  liveConfig?:()=>Config):NativeAction {
+  const activeConfig=()=>liveConfig?.()??config;
   const limits=`Providers may return external URLs that cannot be downloaded even if you are charged. 64 MiB JSON limit (under 48 MiB inline video after base64 encoding), 64 MiB download limit. Generation: ${generationMinutes} min. Fal requests and download/save each use OMNIROUTE_TIMEOUT_MS (${config.timeoutMs} ms).`;
-  const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input> | watch <job> | cancel <job> | ${falDiscoveryUsage.endpoints} | ${falDiscoveryUsage.endpoint}. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
+  const usage=`Usage: /omniroute media video models | generate <model-id> ${filenameHint} [options] <prompt> | queue <fal-endpoint> <prompt|--input file.json> | poll <job-id> ${filenameHint} | queue-recoverable <connection-id> <fal-endpoint> <prompt|--input file.json> | recover <recovery-reference> <same input> | watch <job> | cancel <job> | drilldown <handle> [options] | drilldown delete <handle> | ${falDiscoveryUsage.endpoints} | ${falDiscoveryUsage.endpoint}. Paid actions require TUI confirmation. Recovery may submit a new paid job. ${limits}`;
   const foregroundOnly='Use --background with generate or queue in a host with native jobs.';
   const receipts=new Map<string,LostReceipt>();
   let form:AbortController|undefined;
@@ -648,6 +756,14 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         if(tokens?.length!==2 || !isFalJobId(id))return ctx.ui.notify(cancelUsage+' '+refund,'warning');
         if(!foreground)return ctx.ui.notify('Fal commands require an active OmniRoute session. No request sent. '+refund,'warning');
         return foreground(ctx,op=>cancelFal(op,id));
+      }
+      if(/^drilldown(?:\s|$)/.test(input.trimStart())){
+        if(deferred)return ctx.ui.notify(foregroundOnly,'warning');
+        const parsedDrilldown=parseDrilldown(input);
+        if(!parsedDrilldown)return ctx.ui.notify(drilldownUsage,'warning');
+        if(!foreground)return ctx.ui.notify('Video bridge drill-down requires an active OmniRoute session. No request sent.','warning');
+        if(ctx.agent && ctx.agent.kind!=='main')return ctx.ui.notify('Video commands require the main OMP session. No request sent.','warning');
+        return foreground(ctx,op=>runDrilldown(op,parsedDrilldown));
       }
       const discovery=/^(endpoints|endpoint)(?=\s|$)/.exec(input.trimStart())?.[1];
       if(discovery==='endpoints' || discovery==='endpoint'){
@@ -693,9 +809,10 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
           return ctx.ui.notify('Open the main TUI to browse or submit video requests. Paid requests require confirmation and a visible receipt. No request sent.','warning');
         }
       }
-      const cwd=ctx.cwd,baseUrl=config.baseUrl,registry=ctx.modelRegistry;
+      const currentConfig=activeConfig();
+      const cwd=ctx.cwd,baseUrl=currentConfig.baseUrl,registry=ctx.modelRegistry;
       const started=transition,session=ctx.sessionManager.getSessionId();
-      const cardConfig=op?.config??config;
+      const cardConfig=op?.config??currentConfig;
       const canCard=!op?.fromTool && cardConfig.resultCards==='on' && !cardConfig.noLog && !!(op?op.resultCard:resultCards) &&
         !!session && ctx.hasUI===true && ctx.mode==='tui';
       const cardBranch=canCard?branchRevision(ctx):undefined;
@@ -707,7 +824,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         candidate.source.deref()!==source || candidate.fromFile!==('file' in parsed.source)))return ctx.ui.notify(unavailable,'warning');
       const recovery=parsed.action==='recover' && candidate?{handle:parsed.id,ticket:candidate}:undefined;
       // OMP snapshots ctx.cwd when creating the command context; /move updates the session manager.
-      const current=()=>started===transition && (!op || !op.signal.aborted && op.current()) && config.baseUrl===baseUrl && registry===ctx.modelRegistry &&
+      const current=()=>started===transition && (!op || !op.signal.aborted && op.current()) && activeConfig().baseUrl===baseUrl && registry===ctx.modelRegistry &&
         session===ctx.sessionManager.getSessionId() && wireId===wireSessionId(ctx) && cwd===ctx.cwd &&
         (typeof ctx.sessionManager.getCwd!=='function' || cwd===ctx.sessionManager.getCwd());
       const authorized=()=>current() && (!ctx.agent || ctx.agent.kind==='main') &&
@@ -722,7 +839,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
       if(!canContinue())return;
       if(paid && !op?.fromTool && ctx.isIdle?.()===false)return notify('Wait for an idle session before opening video controls. No request sent.','warning');
       const resolveKey=()=>{
-        const timeout=AbortSignal.timeout(config.timeoutMs);
+        const timeout=AbortSignal.timeout(currentConfig.timeoutMs);
         return operatorKey(registry,wireId,op?AbortSignal.any([timeout,op.signal]):timeout);
       };
       const key=await resolveKey();
@@ -914,7 +1031,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
         const publication=observe?.(ctx,key,op);
         const cardCurrent=()=>authorized() && ctx.hasUI===true && ctx.mode==='tui' && branchRevision(ctx)===cardBranch;
         const clock:CardClock|undefined=canCard && cardCurrent()?{startedAt:performance.now(),privateValues:[]}:undefined;
-        const execute=()=>runVideo(command,config,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,publication,clock,op?.markSubmission);
+        const execute=()=>runVideo(command,currentConfig,key,guardedFetch,downloadFetch,directory,authorized,secrets,submission,op?.signal,publication,clock,op?.markSubmission);
         const notice=await (!op && command.action==='generate'?withWorkingMessage(ctx,'Video generation',execute):execute());
         if(paid && op?.dispatched===false)return notify('Video submission no longer authorized. No request sent.','warning');
         if(notice && (paid || authorized())){

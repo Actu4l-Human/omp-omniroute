@@ -1277,3 +1277,24 @@ test('upstream warning percentage changes account status without changing budget
   provider:{provider:'example',connectionId:'private',quotas:{notice:{remainingPercentage:35},under:{usedPercentage:64},full:{usedPercentage:100}}}}));
  assert.deepEqual(r.limits.map(row=>row.status),['ok','warning','ok','exhausted']);
 });
+
+test('mergeSelfStatus parses usage.daily and usage.weekly with listPriceUsd even when legacy usage returns 403',async()=>{
+ const settings=readConfig({OMNIROUTE_BASE_URL:config.baseUrl,OMNIROUTE_LIVE_QUOTA_REFRESH:'true'});
+ const r=await fetchUsageSnapshot(settings,'fixture',async url=>{
+  if(String(url).endsWith('/me/status'))return Response.json({
+   generatedAt:new Date().toISOString(),
+   usage:{
+    daily:{costUsd:1.25,listPriceUsd:4.5,requests:10,unpricedRequests:0},
+    weekly:{costUsd:9.75,listPriceUsd:32.0,requests:80,unpricedRequests:2},
+   },
+  });
+  return new Response('forbidden',{status:403});
+ });
+ const daily=r.limits.find(row=>row.id==='status:daily');
+ const weekly=r.limits.find(row=>row.id==='status:weekly');
+ assert.equal(daily?.amount.used,1.25);
+ assert.equal(weekly?.amount.used,9.75);
+ assert.match(daily?.notes?.join(' ')??'',/List-price total: \$4\.5/);
+ assert.match(weekly?.notes?.join(' ')??'',/List-price total: \$32/);
+ assert.match(r.notes?.join(' ')??'',/daily list-price: 4\.5.*weekly list-price: 32/);
+});

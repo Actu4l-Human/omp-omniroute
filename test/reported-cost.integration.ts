@@ -112,7 +112,7 @@ test('OMP prices the whole cache-inclusive prompt at the mapped 200K boundary, n
     {id:'fixture-exclusive',pricing:{...base,long_context:{...tier,inclusive:false}}},
     {id:'fixture-inclusive',pricing:{...base,long_context:{...tier,inclusive:true}}},
   ].map(row=>({...row,context_length:400_000,max_output_tokens:8192}));
-  const [flat,exclusive,inclusive]=mapCatalog({data},config,{},true).models.map(row=>
+  const [flat,exclusive,inclusive]=mapCatalog({data},config).models.map(row=>
     buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl}));
   // 20K cache reads + 10K writes count toward the threshold; the 1K output does not.
   for(const [prompt,flatUsd,exclusiveUsd,inclusiveUsd] of [
@@ -3998,7 +3998,7 @@ async function seedSharedCache(previous:ModelRegistry,sourceId:string){
   const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1'});
   previous.registerProvider('omniroute',{
     baseUrl:config.baseUrl,apiKey:'fixture-key',authHeader:true,api:'openai-completions',
-    fetchDynamicModels:async()=>mapCatalog({data:[sharedCacheRow]},config,{},true).models,
+    fetchDynamicModels:async()=>mapCatalog({data:[sharedCacheRow]},config).models,
   },sourceId);
   await previous.refreshRuntimeProviders('online');
   expect(previous.find('omniroute',sharedCacheRow.id)?.api).toBe('openai-completions');

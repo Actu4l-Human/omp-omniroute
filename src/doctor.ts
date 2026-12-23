@@ -1,9 +1,9 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
-import {mapCatalog,PROVIDER,usesChatAdapter,type Config} from './catalog.ts';
+import {mapCatalog,PROVIDER,usesChatControls,type Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
 import {getCatalogPages} from './catalog-pages.ts';
 import {nonnegative} from './cost.ts';
-import {getGatewayJson,GatewayError,asRecord,gatewayUrl} from './gateway.ts';
+import {getGatewayJson,GatewayError,asRecord,gatewayUrl,probeCodexWebsocket,probeModels} from './gateway.ts';
 import {loadOverrides,auditOverrides,type ModelOverrides,type OverrideDiagnostics} from './overrides.ts';
 import {redactCredentials,validCredential} from './redaction.ts';
 import {mapSessions} from './sessions.ts';
@@ -197,13 +197,63 @@ function summarizeCatalog(rows:unknown[],ids:Set<string>,headers:Headers,secrets
 }
 
 type Runtime=RoleContext & {tools?:Pick<ExtensionAPI,'getActiveTools'|'getAllTools'>};
-const nativeNames=new Set(['models','route','preflight','translate','sound','music','ocr','upscale','fetch','map','moderate',
-  'classify','image_edit','video','embed','rerank','semantic_search','compare_models','health'].map(id=>`omniroute_${id}`));
+export const OMNIROUTE_TOOL_NAMES=[
+  'omniroute_models','omniroute_route','omniroute_preflight',
+  'omniroute_translate','omniroute_sound','omniroute_music',
+  'omniroute_ocr','omniroute_upscale',
+  'omniroute_fetch','omniroute_map','omniroute_moderate','omniroute_classify','omniroute_segment',
+  'omniroute_image_edit','omniroute_video',
+  'omniroute_embed','omniroute_rerank','omniroute_semantic_search','omniroute_compare_models','omniroute_health',
+] as const;
+export const OMNIROUTE_TOOL_NAME_SET:ReadonlySet<string>=new Set(OMNIROUTE_TOOL_NAMES);
+
+export interface LivenessReport {
+  ok:boolean;
+  status?:number;
+  version?:string;
+  check:ReportCheck;
+}
+
+/** Lightweight HEAD /v1/models liveness check without triggering a full catalog build. */
+export async function runLivenessProbe(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,envKey?:string):Promise<LivenessReport> {
+  const secrets=[key,envKey];
+  try{
+    new URL(gatewayUrl(config,'models'));
+  }catch{
+    return {ok:false,check:{id:'liveness',status:'error',message:'Invalid configured API endpoint; use an HTTP(S) /v1 URL without credentials, query, or fragment.'}};
+  }
+  const validKey=validCredential(key);
+  if(!validKey){
+    return {ok:false,check:{id:'liveness',status:'error',message:'Liveness probe skipped; no valid API key.'}};
+  }
+  try{
+    const {status,headers}=await probeModels(config,validKey,fetchImpl);
+    const rawVersion=headers.get('x-omniroute-version');
+    const version=rawVersion && rawVersion.length<80 && /^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(rawVersion) &&
+      displayModelId(rawVersion,secrets)?rawVersion:undefined;
+    return {ok:true,status,version,check:{id:'liveness',status:'ok',
+      message:`Gateway liveness HEAD /v1/models succeeded (HTTP ${status})${version?`; deployment version ${version}`:''}. Catalog and inference were not tested.`}};
+  }catch(error){
+    const failure=error instanceof GatewayError?error:undefined;
+    if(failure?.status===403){
+      const allowlist=failure.serviceCode==='permission_denied'
+        ?'Gateway denied liveness probe (HTTP 403 permission_denied); check the key\'s connection allowlist, endpoint permissions, or quota scope.'
+        :'Gateway denied liveness probe (HTTP 403); check API key permissions, connection allowlist, or quota scope.';
+      return {ok:false,status:403,check:{id:'liveness',status:'error',message:allowlist}};
+    }
+    if(failure?.status===401){
+      return {ok:false,status:401,check:{id:'liveness',status:'error',message:'Gateway rejected credentials on HEAD /v1/models (HTTP 401); check the session API key.'}};
+    }
+    return {ok:false,status:failure?.status,check:{id:'liveness',status:'error',
+      message:`${failure?.message??'Gateway liveness probe failed'}. Catalog and inference were not tested.`}};
+  }
+}
+
 async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:DoctorReport,catalog?:RoleCatalog){
  const {settings}=await roleSettings(ctx);
  const gates=settings && process.versions.bun?await import('@oh-my-pi/pi-coding-agent/tools/settings').catch(()=>undefined):undefined;
  const registered=tools?.getAllTools?.().map(tool=>tool.name),active=tools?.getActiveTools?.();
- const models=catalog && mapCatalog(catalog.payload,config,catalog.overrides,true).models;
+ const models=catalog && mapCatalog(catalog.payload,config,catalog.overrides).models;
  const current=ctx.models?.current?.()??ctx.model;
  const selected=current?.provider===PROVIDER && current.baseUrl===config.baseUrl?current:undefined;
  const audio=!!selected?.input?.includes('audio');
@@ -224,7 +274,7 @@ async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:Doctor
      generate_image:feature('generate_image','generate_image.enabled',settings && gates?.cfgGenerateImageEnabled?.get(settings),'image','image'),
      video_read:{registered:registered?.includes('video_read'),active:active?.includes('video_read'),supported:video},
    },
-   agentTools:{mode:config.nativeTools,registered:registered?.filter(name=>nativeNames.has(name)),active:active?.filter(name=>nativeNames.has(name))},
+   agentTools:{mode:config.nativeTools,registered:registered?.filter(name=>OMNIROUTE_TOOL_NAME_SET.has(name)),active:active?.filter(name=>OMNIROUTE_TOOL_NAME_SET.has(name))},
    attachments:{audio,videoRead:video,declaredImages:selected?.input?.includes('image'),images:selected?wireVision(selected):undefined,
      guidance:!selected?'Select an omniroute chat model to inspect attachment capabilities.':
        !config.multimodal?'Audio and video inputs require OMNIROUTE_MULTIMODAL and a verified Responses route.':
@@ -310,7 +360,12 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   else if(failure?.status===403)permissions.models='denied';
   else if(failure?.status===404)permissions.models='not-found';
   report.checks.push({id:'models',status:'error',message:`${failure?.message??'Catalog check failed'}. Inference was not tested.`});
-  report.checks.push({id:'authentication',status:denied || failure?.code==='config'?'error':'warning',message:denied?`Catalog access denied (HTTP ${failure.status}); check your API key and permissions.`:'Credentials could not be validated.'});
+  const authMessage=failure?.status===403
+    ?(failure.serviceCode==='permission_denied'
+      ?'Catalog access denied (HTTP 403 permission_denied); check the key\'s connection allowlist, endpoint permissions, or quota scope.'
+      :'Catalog access denied (HTTP 403); check your API key permissions, connection allowlist, or quota scope.')
+    :denied?`Catalog access denied (HTTP ${failure.status}); check your API key and permissions.`:'Credentials could not be validated.';
+  report.checks.push({id:'authentication',status:denied || failure?.code==='config'?'error':'warning',message:authMessage});
   return finish();
  }
  if(overrides && roleCatalog){
@@ -325,7 +380,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   report.overrides={matched:audit.matched,unmatched,...(total>unmatched.length?{omittedUnmatched:total-unmatched.length}:{})};
   report.checks.push({id:'overrides-match',status:total?'warning':'ok',message:`${audit.matched} override key(s) matched raw catalog IDs; ${total} unmatched.${total?' Check OMNIROUTE_OVERRIDES_FILE for exact raw catalog IDs; see overrides.unmatched for IDs and suggestedId hints. Keys are not automatically rewritten.':''}`});
  }
- const attribution=!usesChatAdapter(config)?'Chat requests use the native transport because every wrapper feature is off, so they carry no X-OmniRoute-Session-Id.'
+ const attribution=!usesChatControls(config)?'All chat uses native provider hooks; request headers are off because every wrapper feature is off, so requests carry no X-OmniRoute-Session-Id.'
   :ready?'Chat requests carry X-OmniRoute-Session-Id when a session can be identified.'
   :'Chat interception is not ready; session attribution cannot be confirmed.';
  // Models and health share the same potentially public authentication gate.
@@ -381,7 +436,13 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
     permissions[id]='rejected';
     return warning(`Optional ${id} request rejected (HTTP 401).`);
    }
-   if(status===403){permissions[id]='denied';return warning(`Optional ${id} access refused (HTTP 403); check the key's ${permission}.`);}
+   if(status===403){
+    permissions[id]='denied';
+    const detail=error instanceof GatewayError && error.serviceCode==='permission_denied'
+      ?`Optional ${id} access refused (HTTP 403 permission_denied); check the key's ${permission}, connection allowlist, or quota scope.`
+      :`Optional ${id} access refused (HTTP 403); check the key's ${permission}, connection allowlist, or quota scope.`;
+    return warning(detail);
+   }
    if(status===404)permissions[id]='not-found';
    if(status===404 && id==='self-usage')return {id,status:'unavailable',message:'Range-based spend unavailable (HTTP 404); check gateway support and the QUOTA_SELF_PANEL feature flag. Session and project spend use /me/sessions independently.'};
    if(status===404 && id==='sessions')return warning('Agent-session endpoint not found (HTTP 404); check proxy routing and OmniRoute 3.8.54+ support.');
@@ -390,6 +451,21 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   }
  }
  const checks=await Promise.all([probe('health'),probe('sessions'),probe('self-usage'),probe('usage'),probe('self-status')]);
+ if(config.codexWebsockets===true){
+  try{
+   const ws=await probeCodexWebsocket(config,key,fetchImpl);
+   const body=asRecord(ws.payload);
+   const supported=body?.ok===true || body?.ready===true || body?.supported===true || body?.websocket===true || (!body?.error && body?.allowed!==false);
+   checks.push({id:'codex-ws',status:supported?'ok':'warning',
+    message:supported?'Codex Responses WebSocket handshake (/v1/ws?handshake=1) succeeded.':'Codex Responses WebSocket handshake did not confirm readiness.'});
+  }catch(error){
+   const failure=error instanceof GatewayError?error:undefined;
+   const hint=failure?.status===403?'Gateway denied /v1/ws?handshake=1 (HTTP 403); check connection allowlist or key permissions.':
+    failure?.status===404?'Codex Responses WebSocket endpoint (/v1/ws?handshake=1) is unavailable on this gateway (HTTP 404).':
+    `Codex Responses WebSocket handshake failed${failure?.status?` (HTTP ${failure.status})`:''}.`;
+   checks.push({id:'codex-ws',status:'warning',message:hint});
+  }
+ }
  const authentication=validated?'A protected endpoint validated the bearer token.':'The catalog may be public; no protected endpoint confirmed the bearer token.';
  report.gateway.bearer=validated?(rejected?'mixed':'confirmed'):rejected?'rejected':'unconfirmed';
  report.checks.push({id:'authentication',status:validated && !rejected?'ok':'warning',message:authentication+(rejected?' An optional endpoint rejected the bearer (HTTP 401). Check the key; self-service endpoints can reject an environment-only key.':'')},...checks);

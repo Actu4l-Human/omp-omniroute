@@ -1,4 +1,4 @@
-import type { ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
+import type { ProviderConfigInput } from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type { Effort, Model, ModelCost } from '@oh-my-pi/pi-ai';
 import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
 import {catalogAvailability,GatewayError} from './gateway.ts';
@@ -6,7 +6,7 @@ import {getCatalogPages} from './catalog-pages.ts';
 import {catalogKind,isModelId,type ModelKind} from './catalog-row.ts';
 import {parseCompressionSetting,type CompressionRequest} from './compression.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';
-import {eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
+import {eligibleAnthropicServerCompaction,eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
 import {isFixedChatRow,reviewedMessagesRoute,reviewedTokenizer} from './model-metadata.ts';
 import {stripDisplayControls} from './redaction.ts';
 
@@ -20,6 +20,7 @@ export interface FeatureOptions extends NativeOptions {
   jobs:boolean;
   batches:boolean;
   leases:boolean;
+  managementApi?:boolean;
 }
 export interface Config extends FeatureOptions {
   baseUrl: string;
@@ -43,6 +44,8 @@ export interface Config extends FeatureOptions {
   bypassCache: boolean;
   bypassMemory: boolean;
   noLog: boolean;
+  codexWebsockets?: boolean;
+  backgroundPriority?: boolean;
   overridesFile?: string;
   imageCountBudget?: number;
 }
@@ -68,10 +71,14 @@ export interface ModelMetadata {
     maxTokens: number;
   };
 }
+type ProviderInputModel = NonNullable<ProviderConfigInput['models']>[number];
 // The runtime accepts the full cost card and these capabilities beyond the public extension type.
-export type OmniRouteModel = ProviderModelConfig & Pick<Model,'tokenizer'|'promptCache'> &
-  {cost:ModelCost;supportsTools?:boolean;imageCountBudget?:number;speechFormats?:SpeechFormat[];voice?:string;
-    contextPromotionTarget?:string;compactionModel?:string};
+export type OmniRouteModel = Omit<ProviderInputModel, 'cost'> & Pick<Model, 'tokenizer'> & {
+  cost: ModelCost;
+  imageCountBudget?: number;
+  speechFormats?: SpeechFormat[];
+  voice?: string;
+};
 const API_BY_KIND = {embedding: 'openai-embeddings', image: 'openai-images', tts: 'openai-speech', stt: 'openai-transcriptions', rerank: 'openrouter-rerank'} as const;
 export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' | 'unsupported-type' | 'tools-required' | 'unsupported-input';
 export const skipDescriptions:Record<CatalogSkipReason,string>={
@@ -118,7 +125,7 @@ export function readFeatureOptions(env:Record<string,string|undefined>):FeatureO
     ...readNativeOptions(env),
     webSearch:enabled('OMNIROUTE_WEB_SEARCH'),video:enabled('OMNIROUTE_VIDEO'),imageEdit:enabled('OMNIROUTE_IMAGE_EDIT'),
     onlineTools:enabled('OMNIROUTE_ONLINE_TOOLS'),media:enabled('OMNIROUTE_MEDIA'),jobs:enabled('OMNIROUTE_JOBS'),
-    batches:enabled('OMNIROUTE_BATCHES'),leases:enabled('OMNIROUTE_LEASES'),
+    batches:enabled('OMNIROUTE_BATCHES'),leases:enabled('OMNIROUTE_LEASES'),managementApi:enabled('OMNIROUTE_MANAGEMENT_API'),
   };
 }
 export function readConfig(env: Record<string, string | undefined>): Config {
@@ -157,13 +164,15 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     bypassCache: booleanSetting('OMNIROUTE_BYPASS_CACHE', env.OMNIROUTE_BYPASS_CACHE, false),
     bypassMemory: booleanSetting('OMNIROUTE_BYPASS_MEMORY', env.OMNIROUTE_BYPASS_MEMORY, false),
     noLog: booleanSetting('OMNIROUTE_NO_LOG', env.OMNIROUTE_NO_LOG, false),
+    codexWebsockets: booleanSetting('OMNIROUTE_CODEX_WEBSOCKETS', env.OMNIROUTE_CODEX_WEBSOCKETS, false),
+    backgroundPriority: booleanSetting('OMNIROUTE_BACKGROUND_PRIORITY', env.OMNIROUTE_BACKGROUND_PRIORITY, false),
     ...(env.OMNIROUTE_OVERRIDES_FILE?{overridesFile:env.OMNIROUTE_OVERRIDES_FILE}:{}),
     ...(env.OMNIROUTE_IMAGE_COUNT_BUDGET?{imageCountBudget:interval('OMNIROUTE_IMAGE_COUNT_BUDGET',env.OMNIROUTE_IMAGE_COUNT_BUDGET,0,1,2000)}:{}),
   };
 }
-export function usesChatAdapter(config:Pick<Config,'reportedCost'|'inspectRequests'|'stickySessions'|'bypassCache'|'bypassMemory'|'noLog'|'compression'> & {leases?:boolean}):boolean {
+export function usesChatControls(config:Pick<Config,'reportedCost'|'inspectRequests'|'stickySessions'|'bypassCache'|'bypassMemory'|'noLog'|'compression'> & {leases?:boolean;backgroundPriority?:boolean}):boolean {
   return config.reportedCost || config.inspectRequests || config.stickySessions || config.bypassCache || config.bypassMemory || config.noLog ||
-    !!config.compression || config.leases===true;
+    !!config.compression || config.leases===true || config.backgroundPriority===true;
 }
 export function compileGlob(glob: string): RegExp {
   const pattern = glob.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
@@ -200,22 +209,39 @@ function applyLongContext(cost: ModelCost, value: unknown, flatRead: number | un
 }
 // Exact MP3-only routes from OmniRoute's audio registry, including the Qwen routing alias.
 const mp3OnlySpeech: Record<string,true> = {
-  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true, 'hyperbolic/melo-tts':true, 'minimax/speech-2.8-hd':true,
+  'gtts/default':true, 'hcnsec/stepaudio-2.5-tts':true, 'hyperbolic/melo-tts':true,
+  'minimax/speech-2.8-hd':true, 'minimax/speech-2.8-turbo':true,
+  'minimax-cn/speech-2.8-hd':true, 'minimax-cn/speech-2.8-turbo':true,
   'uc/jade':true,
   'qwen-cloud-token-plan/qwen-audio-3.0-tts-plus':true, 'qct/qwen-audio-3.0-tts-plus':true,
   'deapi/Kokoro':true, 'deapi/Chatterbox':true,
   'deapi/Qwen3_TTS_12Hz_1_7B_CustomVoice':true, 'deapi/Qwen3_TTS_12Hz_1_7B_VoiceDesign':true,
 };
+const wavOnlySpeech: Record<string,true> = {
+  'flexai/Kokoro-82M':true,
+  'coqui/tts_models/en/ljspeech/tacotron2-DDC':true,
+};
+const mp3WavSpeech: Record<string,true> = {
+  'cartesia/sonic-2':true, 'cartesia/sonic-3':true,
+  'xiaomi-mimo/mimo-v2.5-tts':true, 'xiaomi-mimo/mimo-v2.5-tts-voicedesign':true, 'xiaomi-mimo/mimo-v2.5-tts-voiceclone':true,
+  'mimo/mimo-v2.5-tts':true, 'mimo/mimo-v2.5-tts-voicedesign':true, 'mimo/mimo-v2.5-tts-voiceclone':true,
+};
+const inworldSpeech: Record<string,true> = {
+  'inworld/inworld-tts-2':true, 'inworld/inworld-tts-1.5-mini':true,
+};
 function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]|undefined {
   // Polly accepts WAV but responds with headerless PCM.
   if(/^aws-polly\/(?:standard|neural|long-form|generative)$/.test(id))return ['mp3','pcm','opus'];
   if(id==='azure-speech/neural')return ['mp3','wav','pcm','opus'];
+  if(Object.hasOwn(inworldSpeech,id))return ['mp3','wav','opus','pcm'];
+  if(Object.hasOwn(mp3WavSpeech,id))return ['mp3','wav'];
+  if(Object.hasOwn(wavOnlySpeech,id))return ['wav'];
   if(id==='ollama-local/phonon'||/^(?:google|vertex)\/gemini-(?:2\.5-(?:flash|pro)-preview-tts|3\.1-flash-tts-preview|3\.8-flash(?:-lite)?-tts)$/.test(id))return ['wav','pcm'];
   if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
   // Registered models use the same fixed-codec handlers as the built-in speech routes.
   const owner=row.owned_by;
   if(row.custom!==true || typeof owner!=='string' || !id.startsWith(`${owner}/`) || id.length<=owner.length+1)return;
-  if(owner==='minimax'||owner==='hyperbolic')return ['mp3'];
+  if(owner==='minimax'||owner==='minimax-cn'||owner==='hyperbolic')return ['mp3'];
   if(owner==='google'||owner==='vertex')return ['wav','pcm'];
 }
 function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
@@ -315,9 +341,117 @@ export function directMediaRoute(id:string,api:string|undefined,raw:Record<strin
     !/^(?:auto|combo|no-think|cxa|codex-app-server)(?:\/|$)/.test(id);
 }
 
+const ROUTER_MODELS:Readonly<Record<string,true>>={
+  'openrouter/typesafe/jev-router':true,
+  'openrouter/nvidia/switchyard':true,
+};
+function isRouterModel(id:string,row:Record<string,unknown>):boolean {
+  return row.owned_by==='combo' || id.startsWith('auto/') || id.startsWith('combo/') ||
+    id==='openrouter/openrouter/auto' || id.startsWith('openrouter/openrouter/auto-') || Object.hasOwn(ROUTER_MODELS,id);
+}
+function isSubqChatModel(id:string,owner:string,original:Record<string,unknown>):boolean {
+  if(original.custom===true)return false;
+  return owner==='subq' || owner==='subquadratic' || /^(?:subq|subquadratic|openrouter\/subquadratic)\//i.test(id);
+}
+function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record<string,unknown>):boolean {
+  if(api!=='openai-responses' || original.custom===true)return false;
+  if(!/^(?:cx|codex)\/[^/]+$/.test(id))return false;
+  return owner==='' || owner==='codex' || owner==='cx';
+}
+function positiveFinite(value:unknown):number|undefined {
+  return typeof value==='number' && Number.isFinite(value) && value>0 ? value : undefined;
+}
+const ownerAliasMap:Readonly<Record<string,string>>={
+  cx:'codex',cc:'claude',ds:'deepseek',gh:'github',zai:'glm',
+  qwc:'qwen-cloud',qct:'qwen-cloud-token-plan',mimo:'xiaomi-mimo',mimotp:'xiaomi-mimo-token-plan',
+};
+function canonicalOwner(value:unknown):string {
+  if(typeof value!=='string')return '';
+  const trimmed=value.trim().toLowerCase();
+  return Object.hasOwn(ownerAliasMap,trimmed)?ownerAliasMap[trimmed]:trimmed;
+}
+function compatibleSiblingIdentity(child:Record<string,unknown>,sibling:Record<string,unknown>):boolean {
+  const childOwner=canonicalOwner(child.owned_by),siblingOwner=canonicalOwner(sibling.owned_by);
+  if(childOwner && siblingOwner && childOwner!==siblingOwner)return false;
+  if(typeof child.root==='string' && typeof sibling.root==='string' && child.root!==sibling.root)return false;
+  return true;
+}
+function compatibleParent(child:Record<string,unknown>,parent:Record<string,unknown>):boolean {
+  if(child.custom===true || parent.custom===true)return false;
+  return compatibleSiblingIdentity(child,parent);
+}
+function isNonChatType(value:unknown):boolean {
+  if(typeof value!=='string')return false;
+  const type=value.trim().toLowerCase();
+  return type!=='' && type!=='chat' && type!=='text' && type!=='completion';
+}
+function hasTransport(row:Record<string,unknown>):boolean {
+  return row.api_format!==undefined || Array.isArray(row.supported_endpoints) && row.supported_endpoints.length>0;
+}
+function inheritRowMetadata(id:string,original:Record<string,unknown>,rawById:ReadonlyMap<string,Record<string,unknown>|null>):Record<string,unknown> {
+  if(original.custom===true)return original;
+  let type=original.type,subtype=original.subtype;
+  let apiFormat=original.api_format,endpoints=original.supported_endpoints;
+  let needType=type==null,needTransport=!hasTransport(original);
+  if(!needType && !needTransport)return original;
+  const visited=new Set<string>([id]);
+  let current:Record<string,unknown>=original;
+  for(let depth=0;depth<4 && (needType || needTransport);depth++){
+    const parentId=current.parent;
+    if(typeof parentId!=='string' || !isModelId(parentId) || visited.has(parentId))break;
+    visited.add(parentId);
+    const parentRow=rawById.get(parentId);
+    if(!parentRow || !compatibleParent(current,parentRow))break;
+    if(needType && parentRow.type!=null){
+      type=parentRow.type;
+      if(subtype==null && parentRow.subtype!=null)subtype=parentRow.subtype;
+      needType=false;
+    }
+    if(needTransport && hasTransport(parentRow)){
+      apiFormat=parentRow.api_format;
+      endpoints=parentRow.supported_endpoints;
+      needTransport=false;
+    }
+    current=parentRow;
+  }
+  if(needType && typeof original.owned_by==='string'){
+    const owner=original.owned_by.trim();
+    const slash=id.indexOf('/');
+    const bare=typeof original.root==='string' && original.root.trim()?original.root.trim():slash>=0?id.slice(slash+1):'';
+    const siblingId=owner && bare?`${owner}/${bare}`:'';
+    if(siblingId && siblingId!==id && !visited.has(siblingId)){
+      const sibling=rawById.get(siblingId);
+      // Canonical non-chat specialty siblings (e.g. synced `jina-ai/*` embeddings with `custom: true`)
+      // classify untyped alias rows out of `chat`, without ever relaxing `custom: true` guards for chat transport.
+      const allowType=!!sibling && sibling.type!=null && (
+        compatibleParent(original,sibling) ||
+        isNonChatType(sibling.type) && compatibleSiblingIdentity(original,sibling)
+      );
+      if(allowType && sibling){
+        type=sibling.type;
+        if(subtype==null && sibling.subtype!=null)subtype=sibling.subtype;
+        needType=false;
+        if(needTransport && sibling.custom!==true && hasTransport(sibling)){
+          apiFormat=sibling.api_format;
+          endpoints=sibling.supported_endpoints;
+          needTransport=false;
+        }
+      }
+    }
+  }
+  if(type===original.type && subtype===original.subtype && apiFormat===original.api_format && endpoints===original.supported_endpoints)return original;
+  return {
+    ...original,
+    ...(type!==undefined?{type}:{}),
+    ...(subtype!==undefined?{subtype}:{}),
+    ...(apiFormat!==undefined?{api_format:apiFormat}:{}),
+    ...(endpoints!==undefined?{supported_endpoints:endpoints}:{}),
+  };
+}
+
 interface CatalogEvidence {trustedOverrides:boolean;fresh:boolean}
 
-export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, nativeChat = true, evidence?:CatalogEvidence): Catalog {
+export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, evidence?:CatalogEvidence): Catalog {
   const envelope = record(payload);
   if (!envelope || !Array.isArray(envelope.data)) throw new Error('OmniRoute models response must contain a data array');
   const include=config.include.map(compileGlob), exclude=config.exclude.map(compileGlob), variablePrice=config.variablePrice.map(compileGlob);
@@ -329,11 +463,16 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   const freshMetadata=evidence?.fresh===true && envelope.lastGood!==true;
   const trustedMetadata=freshMetadata && evidence?.trustedOverrides===true;
   const rawIds=new Set<string>();
+  const rawById=new Map<string,Record<string,unknown>|null>();
   let ambiguousIds:Set<string>|undefined;
-  if(freshMetadata || Object.keys(overrides).length)for(const candidate of envelope.data){
-    const id=record(candidate)?.id;
-    if(!isModelId(id))continue;
-    if(freshMetadata && rawIds.has(id))(ambiguousIds??=new Set()).add(id);
+  for(const candidate of envelope.data){
+    const raw=record(candidate);
+    const id=raw?.id;
+    if(!raw || !isModelId(id))continue;
+    if(rawById.has(id)){
+      rawById.set(id,null);
+      if(freshMetadata)(ambiguousIds??=new Set()).add(id);
+    }else rawById.set(id,raw);
     rawIds.add(id);
   }
   const diagnostics: Catalog['diagnostics'] = {
@@ -361,7 +500,8 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     if (!original || !isModelId(id)) { reject('invalid'); continue; }
     if (include.length > 0 && !include.some(pattern => pattern.test(id))) { reject('include', id); continue; }
     if (exclude.some(pattern => pattern.test(id))) { reject('exclude', id); continue; }
-    const {effective:row,applied}=applyOverridesToRow(original,overrides);
+    const inherited = inheritRowMetadata(id, original, rawById);
+    const {effective:row,applied}=applyOverridesToRow(inherited,overrides);
     const type=typeof row.type==='string'?row.type.toLowerCase():undefined;
     if(type==='video' && (config.video || config.batches)){
       const sizes=Array.isArray(row.supported_sizes)?row.supported_sizes.filter((s):s is string=>typeof s==='string' && /^[\w.:-]{1,48}$/.test(s)).slice(0,64):[];
@@ -416,7 +556,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     if (input.length === 0 || (kind==='image' && !input.includes('text'))) { reject('unsupported-input', id); continue; }
     // Responses passthrough must be attested for this deployment, transport
     // and exact ID. An override cannot manufacture gateway capability evidence.
-    const directMedia=trustedMetadata && nativeChat && config.multimodal && directMediaRoute(id,api,original);
+    const directMedia=trustedMetadata && config.multimodal && directMediaRoute(id,api,original);
     if(directMedia && applied?.verified_audio_input && Array.isArray(original.input_modalities) && original.input_modalities.includes('audio'))input.push('audio');
     const videoRead=directMedia && applied?.verified_video_read && record(original.capabilities)?.video_read===true &&
       tools===true && input.includes('image') && input.includes('audio');
@@ -428,7 +568,8 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       cacheRead: price(pricing, 'cached', 'input_cache_read'), cacheWrite: price(pricing, 'cache_creation', 'input_cache_write'),
     };
     const missingPriceFields = Object.entries(rates).filter(([,value]) => value === undefined).map(([key]) => key);
-    const variable = row.owned_by === 'combo' || pricing.variable === true || pricing.type === 'variable' || variablePrice.some(pattern => pattern.test(id));
+    const routerModel = isRouterModel(id, row);
+    const variable = routerModel || pricing.variable === true || pricing.type === 'variable' || variablePrice.some(pattern => pattern.test(id));
     const pricingStatus = creditMetered || applied?.pricingStatus==='unknown' ? 'unknown' : applied?.pricingStatus==='variable' ? 'variable' :
       variable && applied?.pricingStatus!=='estimated' ? 'variable' : rates.input===undefined || rates.output===undefined ? 'unknown' : 'estimated';
     // Unknown and variable prices use numeric placeholders, not a claim that the route is free.
@@ -444,6 +585,10 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const maxOutputTokens = positiveInt(row.max_output_tokens);
     // OMP has one window for compaction. Neither a larger total nor an output allowance raises the input ceiling.
     const contextWindow = contextLength && maxInputTokens ? Math.min(contextLength,maxInputTokens) : contextLength ?? maxInputTokens ?? 8192;
+    const rawMaxContextWindow = positiveInt(original.max_context_window);
+    const maxContextWindow = kind === 'chat' && applied?.max_context_window === undefined &&
+      rawMaxContextWindow !== undefined && rawMaxContextWindow > contextWindow && rawMaxContextWindow <= 2147483647
+      ? rawMaxContextWindow : undefined;
     const maxTokens = Math.min(maxOutputTokens ?? 2048, contextWindow);
     if (tracked && !contextLength && !maxInputTokens) {
       defaultsUsed.push('context_length=8192'); diagnostics.fallbacks[tracked].contextWindow++;
@@ -459,29 +604,56 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const formats=kind==='tts'?speechFormats(id,row,applied):undefined;
     const fixedChat=freshMetadata && kind==='chat' && !ambiguousIds?.has(id) && !variable && pricingStatus==='estimated' && isFixedChatRow(id,original);
     const tokenizer=fixedChat?(trustedMetadata?applied?.tokenizer:undefined)??reviewedTokenizer(id,original):undefined;
-    const trustedNative=fixedChat && trustedMetadata && nativeChat;
+    const trustedNative=fixedChat && trustedMetadata;
     const promptCache=trustedNative && applied?.prompt_cache!==undefined && !config.bypassCache && api==='anthropic-messages' &&
       reviewedMessagesRoute(id,original)?applied.prompt_cache:undefined;
     const remoteCompaction=trustedNative?eligibleRemoteCompaction(config,id,original,api,applied?.remote_compaction):undefined;
+    const serverCompaction=trustedNative && eligibleAnthropicServerCompaction(id,original,api,applied?.server_compaction);
+    const signingEndpoint=kind==='chat' && api==='anthropic-messages' && (
+      (reviewedMessagesRoute(id,original) && applied?.signing_endpoint!==false) ||
+      (trustedMetadata && applied?.signing_endpoint===true)
+    );
+    const encryptedReasoningTrace=kind==='chat' && api!=='anthropic-messages' && (
+      (isSubqChatModel(id,owner,original) && applied?.encrypted_reasoning_trace!==false) ||
+      (trustedMetadata && applied?.encrypted_reasoning_trace===true)
+    );
+    const snapcompactOverride=trustedMetadata && kind==='chat'?applied?.snapcompact_shape:undefined;
+    const snapcompactFrame=snapcompactOverride?snapcompactOverride.frameSize??snapcompactOverride.frame_size:undefined;
+    const snapcompactShape=snapcompactOverride?{variant:snapcompactOverride.variant,...(snapcompactFrame!==undefined?{frameSize:snapcompactFrame}:{})}:undefined;
+    const rawMultiplier=positiveFinite(original.premium_multiplier)??positiveFinite(record(original.pricing)?.premium_multiplier);
+    const premiumMultiplier=kind==='chat'?(trustedMetadata?applied?.premium_multiplier:undefined)??rawMultiplier:undefined;
+    const preferWebsockets=api==='openai-responses'
+      ? (trustedMetadata && applied?.prefer_websockets!==undefined
+          ? applied.prefer_websockets
+          : config.codexWebsockets===true && applied?.prefer_websockets!==false && isCodexResponsesRoute(id,owner,api,original))
+      : undefined;
+    const anthropicCompat=kind==='chat' && api==='anthropic-messages' && (signingEndpoint || serverCompaction)
+      ? {...(signingEndpoint?{signingEndpoint:true}:{}),...(serverCompaction?{supportsServerCompaction:true}:{})}
+      : undefined;
     models.push({
       id, name, api, kind,
       reasoning,
       ...(kind === 'chat' && tools !== null ? {supportsTools:tools} : {}),
       ...(dialsEffort ? {thinking: {mode:api==='anthropic-messages'?claudeThinkingMode(id):'effort' as const, efforts}} : {}),
-      input, contextWindow, maxTokens,
+      input, contextWindow, ...(maxContextWindow !== undefined ? {maxContextWindow} : {}), maxTokens,
       ...(imageCountBudget !== undefined ? {imageCountBudget} : {}),
       ...(formats ? {speechFormats:formats} : {}),
       ...(tokenizer!==undefined?{tokenizer}:{}),
       ...(promptCache!==undefined?{promptCache}:{}),
+      ...(snapcompactShape?{snapcompactShape}:{}),
+      ...(premiumMultiplier!==undefined?{premiumMultiplier}:{}),
       cost,
+      ...(anthropicCompat ? {compat: anthropicCompat} : {}),
       ...(kind === 'chat' && api!=='anthropic-messages' ? {compat: {supportsReasoningEffort: dialsEffort,
         ...(fixedEffort ? {supportsReasoningParams:false,omitReasoningEffort:true,reasoningDisableMode:'omit' as const} : {}),
         ...(pinnedEffort ? {extraBody:{reasoning_effort:pinnedEffort}} : {}),
         ...(input.includes('image') && officialFlashVision(id,owner,original,fixedEffort) ? {stripImageInput:false} : {}),
+        ...(routerModel ? {modelRouter:true} : {}),
+        ...(encryptedReasoningTrace ? {encryptedReasoningTrace:true} : {}),
         ...(dialsEffort ? {omitReasoningEffort: false, reasoningEffortMap: effortMap,
           ...(acceptsNone ? {reasoningDisableMode: 'none-effort' as const} : {})} : {}),
         trustExplicitThinkingOnly:true,...(api==='openai-responses'?{statefulResponses:false,...(videoRead?{supportsVideoRead:true}:{})}:{thinkingFormat:'openai' as const,supportsUsageInStreaming:true})}} : {}),
-      ...(api==='openai-responses'?{preferWebsockets:false}:{}),
+      ...(preferWebsockets!==undefined?{preferWebsockets}:{}),
     });
     const locked=kind!=='chat'?undefined:id.startsWith('no-think/')?'none':fixedEffort?id.slice(id.lastIndexOf('-')+1).toLowerCase():undefined;
     const always=kind==='chat'?[caps.always_reasons,caps.alwaysReasons,row.always_reasons,row.alwaysReasons].find(flag=>typeof flag==='boolean'):undefined;

@@ -44,6 +44,7 @@ export async function commandFeatures(pi:ExtensionAPI,flags:FeatureOptions):Prom
   }
   if(flags.jobs)commands.push(...(await import('./jobs.ts')).jobCommands);
   if(flags.batches)commands.push(...(await import('./batches.ts')).batchCommands);
+  if(flags.managementApi)commands.push(...(await import('./management.ts')).managementCommands);
   if(flags.media){
     const [audio,documents]=await Promise.all([import('./audio-tools.ts'),import('./documents.ts')]);
     commands.push(...audio.audioCommands,...documents.documentCommands);

@@ -6,6 +6,7 @@ import {calibration,isReplayedRequest,measureContext} from './context-metrics.ts
 import {branchRevision,recoveryJournal,rememberHint,type RecoveryState,type Reference} from './recovery.ts';
 import {PROVIDER} from './catalog.ts';
 import {nonnegative} from './cost.ts';
+import {OMNIROUTE_TOOL_NAME_SET} from './doctor.ts';
 import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import {unpricedDiscards,type RequestInspection} from './history.ts';
 import {describeDailyEvidence} from './usage-evidence.ts';
@@ -441,7 +442,7 @@ export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:
     if(!live(ctx))return;
     const {timers}=activity.timeline(),id=activity.scope(e.toolCallId),start=timers.get(id);
     if(start===undefined)return;timers.delete(id);
-    const tool=/^(?:read|write|edit|bash|find|grep|task|web_search|tts|generate_image|video_read|omniroute_(?:ocr|upscale|image_edit|video|sound|music|translate|fetch|map|moderate|classify|segment|models|route|preflight|embed|rerank|semantic_search|compare_models|health))$/.test(e.toolName)?e.toolName:'tool';
+    const tool=OMNIROUTE_TOOL_NAME_SET.has(e.toolName) || /^(?:read|write|edit|bash|find|grep|task|web_search|tts|generate_image|video_read)$/.test(e.toolName)?e.toolName:'tool';
     activity.note(e.type,`${tool} · ${e.isError?'failed':'completed'} · ${Math.round(performance.now()-start)} ms · cost not attributed`);
   });
   pi.on('mode_changed',(e,ctx)=>{

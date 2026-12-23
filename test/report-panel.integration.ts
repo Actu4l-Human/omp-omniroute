@@ -19,7 +19,7 @@ test('recovered text stays in the private terminal sheet, never in OMP job outpu
   const model='openai/gpt-6.2-sol',ticket='f44439b5-a1fa-4197-a3e7-b15bed60d911';
   const submitted='standalone private input',answer='recovered private answer',key='fixture-parent-credential';
   const config=readConfig({OMNIROUTE_BASE_URL:'https://gateway.invalid/prefix/v1',OMNIROUTE_JOBS:'true',OMNIROUTE_BACKGROUND_JOBS:'true'});
-  const catalog=mapCatalog({data:[{id:model,owned_by:'openai',root:'gpt-6.2-sol',type:'chat',api_format:'responses'}]},config,{},true);
+  const catalog=mapCatalog({data:[{id:model,owned_by:'openai',root:'gpt-6.2-sol',type:'chat',api_format:'responses'}]},config);
   const inspection=new RequestHistory().bind('fixture-operator','main');
   const provider={state:{config,catalog,lastSuccess:1},inspection,ownsSource:()=>true,ownsCatalog:()=>true,
     wireSessionId:()=>undefined} as unknown as Registration;

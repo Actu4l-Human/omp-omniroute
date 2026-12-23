@@ -40,18 +40,33 @@ export function gatewayTierRoute(choice:ModelChoice,model:Model|undefined): mode
     (model.api==='openai-responses' || model.api==='openai-completions');
 }
 
-/** What OMP's own /fast and /slow realize on the exact registered mapping: host facts only, never gateway evidence. */
+/** Extract declared tier IDs from a raw catalog row's `service_tiers` array, if present. */
+export function declaredServiceTiers(raw?:Record<string,unknown>):Set<string>|undefined {
+  const list=raw?.service_tiers;
+  if(!Array.isArray(list) || !list.length)return;
+  const ids=new Set<string>();
+  for(const entry of list){
+    const rawId=typeof entry==='string'?entry:entry && typeof entry==='object' && 'id' in entry && typeof entry.id==='string'?entry.id:undefined;
+    const normalized=rawId?.trim().toLowerCase();
+    if(normalized)ids.add(normalized);
+  }
+  return ids.size?ids:undefined;
+}
+
+/** What OMP's own /fast and /slow realize on the exact registered mapping, bounded by declared gateway `service_tiers` when present. */
 export type NativeTierToggle=
   |{state:'unconfirmed';reason:'no-mapping'|'wire-id'|'host-policy'}
   |{state:'unsupported';family?:ServiceTierFamily}
   |{state:'supported';family:ServiceTierFamily;priority:boolean;flex:boolean};
-export function nativeTierToggle(model:Model|undefined):NativeTierToggle {
+export function nativeTierToggle(model:Model|undefined,raw?:Record<string,unknown>):NativeTierToggle {
   if(!model)return {state:'unconfirmed',reason:'no-mapping'};
   if(!preservesWireId(model))return {state:'unconfirmed',reason:'wire-id'};
   if(!sdk)return {state:'unconfirmed',reason:'host-policy'};
   const family=sdk.serviceTierFamily(model);
+  const declared=declaredServiceTiers(raw);
   // Claude rows resolve to the anthropic family, but OMP realizes Fast only for a first-party provider.
-  const priority=!!family && sdk.realizesPriorityServiceTier('priority',model),flex=!!family && sdk.shouldSendServiceTier('flex',model);
+  const priority=!!family && sdk.realizesPriorityServiceTier('priority',model) && (!declared || declared.has('priority'));
+  const flex=!!family && sdk.shouldSendServiceTier('flex',model) && (!declared || declared.has('flex'));
   return family && (priority || flex)?{state:'supported',family,priority,flex}:{state:'unsupported',family};
 }
 
@@ -92,8 +107,9 @@ export function modelSwitchCapabilities(choice:ModelChoice,model:Model|undefined
   }
   const tiers:BrowserTier[]=[];
   if(sdk && host.branch && host.tiers && gatewayTierRoute(choice,model)){
-    if(sdk.realizesPriorityServiceTier('priority',model))tiers.push('priority');
-    if(sdk.shouldSendServiceTier('flex',model))tiers.push('flex');
+    const declared=declaredServiceTiers(choice.details?.raw);
+    if(sdk.realizesPriorityServiceTier('priority',model) && (!declared || declared.has('priority')))tiers.push('priority');
+    if(sdk.shouldSendServiceTier('flex',model) && (!declared || declared.has('flex')))tiers.push('flex');
     if(tiers.length)tiers.push('clear');
   }
   return {efforts,tiers};

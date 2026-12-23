@@ -14,9 +14,7 @@ export interface RemoteCompactionInput {
   fetch:FetchImpl;
   current:()=>boolean;
   sensitive:(text:string)=>boolean;
-  noLog?:boolean;
   bypassCache?:boolean;
-  bypassMemory?:boolean;
   sessionTag?:string;
   promptCacheKey?:string;
   /** Durable, pseudonymous transcript owner; distinct from the transient wire session tag. */

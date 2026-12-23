@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readConfig} from '../src/catalog.ts';
-import {createUsageProvider,fetchUsageSnapshot} from '../src/usage.ts';
+import {createUsageProvider,fetchUsageSnapshot,parseOmniRouteRateLimitHeaders} from '../src/usage.ts';
 import {UsageInsights} from '../src/usage-insights.ts';
 import {fetchSpend,mapSpend} from '../src/spend.ts';
 import {usageView} from '../src/usage-view.ts';
@@ -119,10 +119,14 @@ test('explicit spend reads support scoped, complete per-model shares, not mixed 
   return createUsageProvider({...config,usageShares},fetchImpl,undefined,insights).fetchUsage(credential,{fetch:fetchImpl});
  };
  const projection=await native();
- assert.equal(projection?.limits.find(limit=>limit.id==='personal:daily')?.modelUsages,undefined);
+ const personalDaily=projection?.limits.find(limit=>limit.id==='personal:daily');
+ assert.equal(personalDaily?.amount.limit,10);
+ assert.equal(personalDaily?.amount.usedFraction,.3);
+ assert.equal(personalDaily?.modelUsages?.[0].usedPercentage,75);
  const rows=projection?.limits.filter(limit=>limit.modelUsages?.length);
- assert.equal(rows?.length,2);assert.ok(rows?.every(row=>row.amount.limit===undefined && row.amount.usedFraction===undefined));
- assert.equal(rows?.find(row=>row.amount.unit==='usd')?.modelUsages?.[0].usedPercentage,75);
+ assert.equal(rows?.length,2);
+ const tokenRow=rows?.find(row=>row.amount.unit==='tokens');
+ assert.ok(tokenRow && tokenRow.amount.limit===undefined && tokenRow.amount.usedFraction===undefined);
  assert.equal((await native(false))?.limits.some(row=>row.modelUsages),false);
  for(const invalid of [{byModelTruncated:true},{byModel:daily.byModel.slice(0,1)},{range:'7d'},
   {coverage:{...daily.coverage,from:'2026-12-17T06:00:00Z'}},{coverage:{...daily.coverage,truncatedByRetention:true}},
@@ -171,4 +175,54 @@ test('routing gates require current key or model enforcement, not raw account or
  t.mock.timers.tick(1000);insights.observe(key,await read([{...cap,exceeded:false}]));insights.observe(key,blocked);
  assert.equal(insights.signals(key)?.keyBlocked,undefined);assert.equal(insights.signals(key)?.blockedModels.size,0);
  t.mock.timers.tick(9000);assert.equal(insights.signals(key),undefined);
+});
+
+test('parseRateLimitHeaders parses strictly key-scoped headers and ignores single-account upstream headers',()=>{
+ const now=Date.parse('2026-12-17T08:00:00Z');
+ // Upstream account headers must never produce key-wide blocks.
+ assert.equal(parseOmniRouteRateLimitHeaders({
+  'x-codex-primary-used-percent':'99','anthropic-ratelimit-unified-5h-status':'rejected','retry-after':'60',
+ },now,{responseStatus:429}),null);
+ // Explicit key-scoped OmniRoute headers are parsed cleanly.
+ const parsed=parseOmniRouteRateLimitHeaders({
+  'x-omniroute-key-ratelimit-requests-limit':'100',
+  'x-omniroute-key-ratelimit-requests-remaining':'10',
+  'x-omniroute-key-ratelimit-requests-reset':'60',
+ },now);
+ assert.ok(parsed);
+ assert.equal(parsed.limits.length,1);
+ assert.equal(parsed.limits[0].scope.shared,true);
+ assert.equal(parsed.limits[0].amount.used,90);
+ assert.equal(parsed.limits[0].amount.limit,100);
+ assert.equal(parsed.limits[0].status,'warning');
+ assert.equal(parsed.limits[0].window?.resetsAt,now+60_000);
+ // Scoped HTTP 429 retry-after produces an exhausted retry-after window.
+ const throttled=parseOmniRouteRateLimitHeaders({'x-omniroute-rate-limit-scope':'key','retry-after':'45'},now,{responseStatus:429});
+ assert.ok(throttled);
+ assert.equal(throttled.limits[0].status,'exhausted');
+ assert.equal(throttled.limits[0].window?.id,'retry-after');
+ assert.equal(throttled.limits[0].window?.resetsAt,now+45_000);
+});
+
+test('fetchUsage preserves fresh unexpired limits from ctx.previousReport on transient secondary probe failure',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:start});
+ const live={...config,liveQuotaRefresh:true};
+ const resetAt=start+3_600_000;
+ const previousReport={
+  provider:'omniroute',fetchedAt:start-60_000,
+  limits:[{id:'status:daily',label:'Daily spend',scope:{provider:'omniroute',windowId:'status-daily',shared:true},
+   window:{id:'status-daily',label:'daily',resetsAt:resetAt},amount:{unit:'usd',used:4,limit:10,usedFraction:.4},status:'ok' as const}],
+ };
+ const read:typeof fetch=async url=>{
+  if(String(url).endsWith('/me/status'))return new Response('busy',{status:503});
+  return Response.json({allowed:true,personal:{dailySpentUsd:2,dailyLimitUsd:10,dailyResetAtIso:new Date(resetAt).toISOString()}});
+ };
+ const provider=createUsageProvider(live,read);
+ const report=await provider.fetchUsage(credential,{fetch:read,previousReport});
+ assert.ok(report?.limits.some(l=>l.id==='personal:daily'));
+ assert.ok(report?.limits.some(l=>l.id==='status:daily'),'fresh status limit carried over on 503');
+ assert.match(report?.notes?.join(' ')??'',/previous|prior readings/i);
+ // Stale previousReport is NOT carried over.
+ const staleReport=await provider.fetchUsage(credential,{fetch:read,previousReport:{...previousReport,fetchedAt:start-600_000}});
+ assert.equal(staleReport?.limits.some(l=>l.id==='status:daily'),false);
 });

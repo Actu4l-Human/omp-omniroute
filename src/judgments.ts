@@ -47,6 +47,49 @@ function watchDecisions(cascade:typeof cascadeSdk):()=>void {
   return restore;
 }
 
+const DREX_IDS=new Set(['nace/drex-max-v1.2','nace/drex-max-finance','nace/drex-v2.0','nace/drex-max-v1.1']);
+const LUNAROUTE_VISION_IDS=new Set(['lunaroute/clef-flash','lunaroute/djev','lr/clef-flash','lr/djev']);
+
+function nonnegative(value:unknown):number|undefined {
+  if(typeof value!=='number' && (typeof value!=='string' || !/^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value)))return;
+  const n=Number(value);
+  return Number.isFinite(n) && n>=0?n:undefined;
+}
+function judgeRate(pricing:Record<string,unknown>,perMillion:string,perToken:string):number|undefined {
+  const direct=nonnegative(pricing[perMillion]);
+  if(direct!==undefined)return direct;
+  const fallback=nonnegative(pricing[perToken]);
+  const converted=fallback===undefined?undefined:fallback*1e6;
+  return converted!==undefined && Number.isFinite(converted)?converted:undefined;
+}
+function judgePricing(row:Record<string,unknown>):{cost:{input:number;output:number;cacheRead:number;cacheWrite:number};tag:string} {
+  const owner=typeof row.owned_by==='string'?row.owned_by.trim().toLowerCase():'';
+  const creditMetered=owner==='kiro' || owner==='kr';
+  const pricing=creditMetered?undefined:asRecord(row.pricing);
+  const variable=owner==='combo' || pricing?.variable===true || pricing?.type==='variable';
+  if(pricing && !variable){
+    const input=judgeRate(pricing,'input','prompt');
+    const output=judgeRate(pricing,'output','completion');
+    if(input!==undefined && output!==undefined){
+      const cacheRead=judgeRate(pricing,'cached','input_cache_read')??input;
+      const cacheWrite=judgeRate(pricing,'cache_creation','input_cache_write')??input;
+      return {cost:{input,output,cacheRead,cacheWrite},tag:''};
+    }
+  }
+  return {
+    cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
+    tag:variable?' [price variable]':` [price unknown]${creditMetered?' [credit-metered]':''}`,
+  };
+}
+function isOllamaCloudModel(bare:string):boolean {
+  return bare==='clef' || bare==='nimble' || bare.startsWith('clef-2:');
+}
+function isOllamaSystemOne(id:string,row:Record<string,unknown>):boolean {
+  if(id.startsWith('ollama-local/'))return true;
+  if(id.startsWith('ollama/') || id.startsWith('ollama-cloud/'))return isOllamaCloudModel(id.slice(id.indexOf('/')+1));
+  return (row.owned_by==='ollama' || row.owned_by==='ollama-cloud') && isOllamaCloudModel(id);
+}
+
 function isJudgeRow(row:Record<string,unknown>):boolean {
   if(row.api_format!=='systemone' && row.api_format!=='decisions')return false;
   return row.type===undefined || row.type==='decisions' ||
@@ -105,7 +148,7 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
     let generation=0;
     const registration:ProviderConfig={
       api,baseUrl,authHeader:true,
-      ...(envKey || !oauth?{apiKey:'OMNIROUTE_API_KEY'}:{oauth:{...oauth,name:`${PROVIDER} · ${format==='systemone'?'System One':'Decisions'}`}}),
+      ...(envKey?{apiKey:'OMNIROUTE_API_KEY'}:oauth?{oauth:{...oauth,name:`${PROVIDER} · ${format==='systemone'?'System One':'Decisions'}`}}:{}),
       ...(format==='decisions'?{rules:decisionRules}:{}),
       async fetchDynamicModels(key){
         // An empty return would authoritatively evict OMP's last-good roster.
@@ -125,19 +168,31 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
           seen.add(id);
           const context=positiveInt(row.context_length),input=positiveInt(row.max_input_tokens);
           const contextWindow=context && input?Math.min(context,input):context??input??8192;
-          const drex=format==='systemone' && (id==='nace/drex-max-v1.2' || id==='nace/drex-max-finance');
-          const ollama=format==='systemone' && id.startsWith('ollama-local/');
-          const ollamaImages=ollama && row.custom!==true && (Array.isArray(row.input_modalities)
-            ? row.input_modalities.includes('image') && asRecord(row.capabilities)?.vision!==false
-            : asRecord(row.capabilities)?.vision===true);
+          const drex=format==='systemone' && DREX_IDS.has(id);
+          const ollama=format==='systemone' && isOllamaSystemOne(id,row);
+          const caps=asRecord(row.capabilities);
+          const advertisesVision=row.custom!==true && (Array.isArray(row.input_modalities)
+            ? row.input_modalities.includes('image') && caps?.vision!==false
+            : caps?.vision===true);
+          const ollamaImages=ollama && advertisesVision;
+          const lunarouteImages=format==='systemone' && (id.startsWith('lunaroute/') || id.startsWith('lr/')) &&
+            (row.owned_by===undefined || row.owned_by==='lunaroute' || row.owned_by==='lr') && row.custom!==true &&
+            caps?.vision!==false && (LUNAROUTE_VISION_IDS.has(id)
+              ? row.input_modalities===undefined || Array.isArray(row.input_modalities) && row.input_modalities.includes('image')
+              : advertisesVision);
+          const geminiImages=format==='systemone' && (id==='gemini/gemini-decision-1' || id==='gemini/gemini-decision-2') &&
+            (row.owned_by===undefined || row.owned_by==='gemini') && row.custom!==true &&
+            caps?.vision!==false && (row.input_modalities===undefined ||
+              Array.isArray(row.input_modalities) && row.input_modalities.includes('image'));
           const images=format==='decisions' && (id==='openai/gpt-6-luna' || id==='gpt-6-luna') &&
             (row.owned_by===undefined || row.owned_by==='openai') && row.custom!==true &&
-            asRecord(row.capabilities)?.vision!==false && (row.input_modalities===undefined ||
+            caps?.vision!==false && (row.input_modalities===undefined ||
               Array.isArray(row.input_modalities) && row.input_modalities.includes('image'));
-          // Neither credits nor a same-ID chat rate is a judgment tariff. OMP requires numeric placeholders.
-          models.push({id,name:`${safeLabel(row.name,id)}${stateHint} [price unknown]`,api:drex?'nace-systemone':ollama?'ollama-systemone':api,kind:'judge',input:images||ollamaImages?['text','image']:['text'],
+          const {cost,tag}=judgePricing(row);
+          models.push({id,name:`${safeLabel(row.name,id)}${stateHint}${tag}`,api:drex?'nace-systemone':ollama?'ollama-systemone':api,kind:'judge',
+            input:images||ollamaImages||lunarouteImages||geminiImages?['text','image']:['text'],
             reasoning:false,supportsTools:false,contextWindow,maxTokens:Math.min(positiveInt(row.max_output_tokens)??2048,contextWindow),
-            cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
+            cost});
         }
         return models;
       },

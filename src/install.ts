@@ -21,6 +21,7 @@ import {registerControlCenter} from './control-center.ts';
 import {registerControls} from './controls.ts';
 import type {NativeAction} from './native-api.ts';
 import {registerResultCards,type ResultCardEmitter} from './result-cards.ts';
+import {registerOmniRouteLinks} from './links.ts';
 import {registerNativeTools} from './native-tools.ts';
 import {registerSubagentRouting} from './subagent-routing.ts';
 import {inspectSetup,registerSetup} from './setup.ts';
@@ -271,12 +272,13 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
     const state=provider.state;
     return catalogAccepted(state,state.catalog,ctx.modelRegistry)?state.catalog:undefined;
   },ctx=>provider.ownsSource(ctx)?provider.sourceWitness?.(ctx):undefined,key=>provider.ownsCatalog(key),guard,
-    (ctx,work)=>runOperation({...host,ctx},work),background,publication,mediaCards));
+    (ctx,work)=>runOperation({...host,ctx},work),background,publication,mediaCards,()=>provider.state.config));
   if(config.imageEdit)media.push((await import('./image-edit.ts')).registerImageEdit(menu,config,fetchImpl,provider,guard,background,publication,mediaCards));
   const lifecycle=registerLifecycle(menu,provider,show,access,(ctx,diff,catalog)=>affectedCatalogRoles(ctx,host.profileDir,diff,catalog));
   host.refresh=lifecycle.refresh;
   features.tools?.connect(host,media);
   registerUsageWidget(menu,provider,insights,activity);
+  registerOmniRouteLinks(pi,menu);
   let doctorScope:number|undefined;
   const {health:modelHealth,lookup:modelLookup,local:modelOwner}=registerDiagnosticCommands(menu,config,fetchImpl,env,show,report=>{
     doctorScope=provider.state.catalogScopeRevision;

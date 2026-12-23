@@ -8,7 +8,7 @@ const mib=1024*1024;
 const inputLimit=16*mib;
 const imageLimit=32*mib;
 const timeoutMs=360_000;
-const ocrUsage='Usage: /omniroute media ocr <provider/model> <input> <output.md|.txt> [--pages 0,2-5]\nUse /omniroute media ocr models to list supported models, or omit arguments to choose a model. Local PNG/JPEG, PDF, WebP and Office DOCX/PPTX/XLSX as supported by the model. --pages selects zero-based pages on Mistral PDF requests only. Saves up to 8 MiB of UTF-8 Markdown text.';
+const ocrUsage='Usage: /omniroute media ocr <provider/model|combo/<name>> <input> <output.md|.txt> [--pages 0,2-5]\nUse /omniroute media ocr models to list supported models, or omit arguments to choose a model. Named OCR combos use combo/<name> or --combo <name>. Local PNG/JPEG, PDF, WebP and Office DOCX/PPTX/XLSX as supported by the model. --pages selects zero-based pages on Mistral PDF requests only. Saves up to 8 MiB of UTF-8 Markdown text.';
 const upscaleUsage='Usage: /omniroute media upscale <provider/model> <input> <output.png|.jpg|.jpeg|.webp> [--factor N] [--creativity 0-100] [--format png|jpeg|webp] [-- <guidance prompt>]\nUse /omniroute media upscale models to list options, or omit arguments to choose a model. Local still PNG/JPEG/WebP only; saves one inline image up to 32 MiB. Firefly returns remote URLs, not inline images, and is not offered.';
 const fileHelp='Input: one local file up to 16 MiB. Quote paths containing spaces. Use a new output filename in the working directory. Interactive and potentially billable; provider limits may be lower.';
 const modelSyntax=/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9][A-Za-z0-9_.:@-]*){1,3}$/;
@@ -34,9 +34,21 @@ const ocrProviders:readonly {id:string;models:readonly string[];formats:readonly
 
 interface Files {model:string;input:string;output:string;}
 interface Selection extends Files {options:Map<string,string>;prompt?:string;}
-interface OcrInput extends Files {pages?:readonly number[];}
+interface OcrInput extends Files {pages?:readonly number[];combo?:string;}
 interface UpscaleInput extends Files {factor?:number;creativity?:number;format?:string;prompt?:string;}
 interface UpscaleModel {id:string;factors:number[];prompt:boolean;creative:boolean;required:boolean;nativeFormat:boolean;}
+
+const comboName=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+function parseComboTarget(op:Operation,model:string,combo?:string):string|undefined {
+  if(combo!==undefined){
+    const trimmed=combo.startsWith('combo/')?combo.slice(6):combo;
+    return comboName.test(trimmed) && !op.hasSecret(trimmed) && op.safe(trimmed,128)===trimmed?trimmed:undefined;
+  }
+  if(model.startsWith('combo/')){
+    const name=model.slice(6);
+    return comboName.test(name) && !op.hasSecret(name) && op.safe(name,128)===name?name:undefined;
+  }
+}
 
 function allowedModel(op:Operation,id:string):boolean {
   return id.length<=160 && modelSyntax.test(id) && !op.hasSecret(id) &&
@@ -202,7 +214,8 @@ async function ocr(op:Operation,raw:string):Promise<void> {
     return;
   }
   if(args){
-    const selection=op.hasSecret(raw)?undefined:parseArgs(args);
+    const normalized=args.startsWith('--combo ')?`combo/${args.slice('--combo '.length).trimStart()}`:args;
+    const selection=op.hasSecret(raw)?undefined:parseArgs(normalized);
     if(!selection){op.notify(ocrUsage,'warning');return;}
     const {model,input,output,options,prompt}=selection;
     if(prompt!==undefined || options.size>(options.has('--pages')?1:0)){op.notify(ocrUsage,'warning');return;}
@@ -214,29 +227,49 @@ async function ocr(op:Operation,raw:string):Promise<void> {
   if(files)await runOcr(op,files);
 }
 
-async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput):Promise<void> {
-  if(!allowedModel(op,model) || !safePath(op,input,false) || !safePath(op,output,true) || !/\.(?:md|txt)$/i.test(output)){
+async function runOcr(op:Operation,{model,input,output,pages:requested,combo}:OcrInput):Promise<void> {
+  if(!safePath(op,input,false) || !safePath(op,output,true) || !/\.(?:md|txt)$/i.test(output)){
     op.notify(ocrUsage,'warning');return;
   }
-  const [owner,modelId,...rest]=model.split('/');
-  const provider=ocrProviders.find(row=>row.id===owner);
-  const format=fileFormat(input);
-  const vertex=owner==='vertex-deepseek-ocr' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(modelId) && modelId!=='deepseek-ocr-maas';
-  if(!provider || rest.length || (!vertex && !provider.models.includes(modelId))){op.notify('Choose an exact OCR model from /omniroute media ocr models.','warning');return;}
-  if(!format || !provider.formats.includes(format)){
-    op.notify('That OCR model does not support the selected local file format.','warning');return;
+  const comboTarget=parseComboTarget(op,model,combo);
+  if(combo!==undefined && model && model!==combo && model!==`combo/${combo}`){
+    op.notify('Specify either an OCR model or a combo, not both.','warning');return;
   }
-  if(requested!==undefined && (owner!=='mistral' || format!=='pdf')){
-    op.notify('Only Mistral PDF OCR accepts selected pages.','warning');return;
+  if(!comboTarget && !allowedModel(op,model)){
+    op.notify(ocrUsage,'warning');return;
+  }
+  const format=fileFormat(input);
+  let owner:string|undefined,wireModel=model;
+  if(comboTarget){
+    if(!format || !many.includes(format)){
+      op.notify('That local file format is not supported for OCR.','warning');return;
+    }
+    if(requested!==undefined && format!=='pdf'){
+      op.notify('Only PDF OCR accepts selected pages.','warning');return;
+    }
+    wireModel=comboTarget;
+  }else{
+    const [parsedOwner,modelId,...rest]=model.split('/');
+    owner=parsedOwner;
+    const provider=ocrProviders.find(row=>row.id===owner);
+    const vertex=owner==='vertex-deepseek-ocr' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(modelId) && modelId!=='deepseek-ocr-maas';
+    if(!provider || rest.length || (!vertex && !provider.models.includes(modelId))){op.notify('Choose an exact OCR model from /omniroute media ocr models.','warning');return;}
+    if(!format || !provider.formats.includes(format)){
+      op.notify('That OCR model does not support the selected local file format.','warning');return;
+    }
+    if(requested!==undefined && (owner!=='mistral' || format!=='pdf')){
+      op.notify('Only Mistral PDF OCR accepts selected pages.','warning');return;
+    }
   }
   const pages=requested===undefined?undefined:[...requested].sort((a,b)=>a-b);
   await op.checkOutput(output);
   const bytes=await op.read(input,inputLimit);
   if(bytes.length>inputLimit || !validDocument(bytes,format)){op.notify('The input does not match its format or is not a supported document.','warning');return;}
   const scope=pages?`${pages.length} selected pages`:'all pages';
+  const targetLabel=comboTarget?`combo ${op.safe(comboTarget,128)}`:op.safe(model);
   // Mistral page selection limits extraction, not the document bytes sent.
   if(!op.current() || !await op.confirm('Run omniroute OCR?',
-    `Send the complete file ${op.safe(input,512)} (${bytes.length} bytes, ${mime[format]}) via the gateway (${gatewayHost(op)}) to ${op.safe(model)}. `+
+    `Send the complete file ${op.safe(input,512)} (${bytes.length} bytes, ${mime[format]}) via the gateway (${gatewayHost(op)}) to ${targetLabel}. `+
     `One OCR request (${scope}); provider charges may apply, including per-page charges. The cost is not quoted. `+
     `Publish only returned page text to ${op.safe(output,220)} in the working directory.${pages?` Zero-based page indexes: ${pages.join(', ')}.`:''}`) || !op.current())return;
   let deliver:(()=>Promise<void>)|undefined;
@@ -245,8 +278,8 @@ async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput
     const url=`data:${mime[format]};base64,${bytes.toString('base64')}`;
     const document=isImageFormat(format)?{type:'image_url',image_url:url}:{type:'document_url',document_url:url};
     const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
-    const result=await op.request('ocr',{method:'POST',timeoutMs,maxBytes:24*mib,body:{model,document,
-      ...(owner==='mistral'?{include_image_base64:false,...(pages?{pages}:{})}:{})}});
+    const result=await op.request('ocr',{method:'POST',timeoutMs,maxBytes:24*mib,body:{model:wireModel,document,
+      ...(owner==='mistral'?{include_image_base64:false,...(pages?{pages}:{})}:pages?{pages}:{})}});
     if(!op.current())return;
     const artifact=ocrText(result,pages);
     if(!artifact){op.notify('No valid inline OCR page text was returned. Nothing was saved; the request may still incur a charge.','warning');return;}
@@ -260,7 +293,7 @@ async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput
       const bytes=elapsedMs===undefined?undefined:Buffer.byteLength(artifact.text);
       const complete=async()=>{
         if(!op.current())return;
-        if(elapsedMs!==undefined && await op.resultCard?.({kind:'ocr',status:'completed',modelId:model,path:`./${output}`,bytes,elapsedMs}))return;
+        if(elapsedMs!==undefined && await op.resultCard?.({kind:'ocr',status:'completed',modelId:wireModel,path:`./${output}`,bytes,elapsedMs}))return;
         if(op.current())op.notify(`${summary} to ${op.safe(output,220)}. Review as untrusted text.`);
       };
       // A queued job must deliver before its worker settles; foreground delivery follows label cleanup.

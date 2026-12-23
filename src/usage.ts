@@ -1,6 +1,7 @@
 import {createHash,createHmac} from 'node:crypto';
 import {quotaFreshnessMs,recordQuota} from './usage-evidence.ts';
 import type {UsageProvider,UsageReport,UsageLimit,UsageAmount} from '@oh-my-pi/pi-ai';
+const RETRY_AFTER_WINDOW_ID='retry-after';
 import {PROVIDER,type Config} from './catalog.ts';
 import {getGatewayJson,GatewayError,asRecord,safeLabel} from './gateway.ts';
 import {containsCredential,redactCredentials} from './redaction.ts';
@@ -346,6 +347,33 @@ function mergeSelfStatus(report:Report,root:Record<string,unknown>,readAt:number
  const listPriceUsd=numeric(cost?.listPriceUsd),unpriced=numeric(cost?.unpricedRequests);
  if(listPriceUsd!==undefined)parts.push(`list-price: ${listPriceUsd}`);
  if(unpriced)parts.push(`partial list-price: ${unpriced} unpriced request${unpriced===1?'':'s'}`);
+ // OmniRoute 3.8.56+ /v1/me/status returns usage.daily and usage.weekly summaries (with listPriceUsd).
+ for(const period of ['daily','weekly'] as const){
+  const windowData=asRecord(usage?.[period]);
+  if(!windowData)continue;
+  const winCost=numeric(windowData.costUsd),winList=numeric(windowData.listPriceUsd),winUnpriced=numeric(windowData.unpricedRequests);
+  if(winCost!==undefined){
+   const existing=report.limits.find(row=>row.id===`status:${period}` || row.id===`personal:${period}`);
+   if(!existing){
+    const windowId=`status-${period}`,label=`${period[0].toUpperCase()}${period.slice(1)} spend`;
+    const row:UsageLimit={id:`status:${period}`,label,scope:{provider:PROVIDER,windowId,shared:true,tier:'metered'},
+     window:{id:windowId,label:period},...allowance('usd',winCost,undefined,undefined),
+     ...(winList!==undefined?{notes:[`List-price total: $${winList}.`]}:{})};
+    uncappedWindows.add(row);
+    if(winUnpriced===undefined || winUnpriced===0)recordedSpend.add(row);
+    windowSources.set(row,source);
+    report.limits.push(row);
+   }else if(existing.amount.used===undefined){
+    const merged=allowance('usd',winCost,existing.amount.limit,existing.status==='exhausted'?true:undefined);
+    existing.amount=merged.amount;existing.status=merged.status;
+    if(winList!==undefined)(existing.notes??=[]).push(`List-price total: $${winList}.`);
+   }else if(winList!==undefined && !existing.notes?.some(n=>n.startsWith('List-price total:'))){
+    (existing.notes??=[]).push(`List-price total: $${winList}.`);
+   }
+  }
+  if(winList!==undefined)parts.push(`${period} list-price: ${winList}`);
+  if(winUnpriced)parts.push(`${period} partial list-price: ${winUnpriced} unpriced request${winUnpriced===1?'':'s'}`);
+ }
  if(parts.length)report.notes.push(totalsPrefix+parts.join(', '));
 }
 export async function fetchUsageSnapshot(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal,envKey?:string,mode?:'live'|'stored'):Promise<UsageReport>{
@@ -627,15 +655,119 @@ function nativeReport(report:UsageReport):UsageReport{
  return report;
 }
 const liveRefreshIntervalMs=5*60_000;
+const keyScopeHeader=(headers:Record<string,string>):boolean=>{
+ const scope=(headers['x-omniroute-rate-limit-scope']??headers['x-omniroute-limit-scope']??'').trim().toLowerCase();
+ return scope==='key' || scope==='api_key';
+};
+const parseResetMs=(raw:string|undefined,now:number):number|undefined=>{
+ if(!raw)return;
+ const trimmed=raw.trim();
+ if(/^\d{1,6}$/.test(trimmed)){
+  const secs=Number(trimmed);
+  if(secs>0 && secs<=86400*31)return now+secs*1000;
+ }
+ if(/^\d{10}$/.test(trimmed)){
+  const ts=Number(trimmed)*1000;
+  if(ts>now && ts<=now+86400*366*1000)return ts;
+ }
+ const iso=reset(trimmed);
+ if(iso!==undefined && iso>now)return iso;
+};
+
+/** Parse strictly key-scoped OmniRoute rate-limit headers. Upstream account headers (x-codex-*, anthropic-ratelimit-*) are never misattributed as key-wide blocks. */
+export function parseOmniRouteRateLimitHeaders(headers:Record<string,string>,now=Date.now(),context?:{responseStatus?:number}):UsageReport|null {
+ const normalized:Record<string,string>=Object.create(null);
+ for(const [k,v] of Object.entries(headers))if(typeof v==='string')normalized[k.toLowerCase()]=v;
+ const limits:UsageLimit[]=[];
+ const scoped=keyScopeHeader(normalized);
+ const specs:[string,string,UsageAmount['unit'],string,string,string,boolean][]=[
+  ['key-requests','Key requests','requests','x-omniroute-key-ratelimit-requests-limit','x-omniroute-key-ratelimit-requests-remaining','x-omniroute-key-ratelimit-requests-reset',true],
+  ['key-tokens','Key tokens','tokens','x-omniroute-key-ratelimit-tokens-limit','x-omniroute-key-ratelimit-tokens-remaining','x-omniroute-key-ratelimit-tokens-reset',true],
+  ['key-requests','Key requests','requests','x-ratelimit-limit-requests','x-ratelimit-remaining-requests','x-ratelimit-reset-requests',scoped],
+  ['key-tokens','Key tokens','tokens','x-ratelimit-limit-tokens','x-ratelimit-remaining-tokens','x-ratelimit-reset-tokens',scoped],
+ ];
+ const seen=new Set<string>();
+ for(const [id,label,unit,limitKey,remKey,resetKey,allowed] of specs){
+  if(!allowed || seen.has(id))continue;
+  const limit=numeric(normalized[limitKey]),remaining=numeric(normalized[remKey]);
+  if(limit===undefined || remaining===undefined || limit<=0 || remaining>limit)continue;
+  seen.add(id);
+  const used=limit-remaining,resetsAt=parseResetMs(normalized[resetKey],now);
+  const amount:UsageAmount={unit,used,limit,remaining,usedFraction:usedFraction(used,limit),remainingFraction:remaining/limit};
+  limits.push({id:`header:${id}`,label,scope:{provider:PROVIDER,windowId:id,shared:true},
+   window:{id,label,...(resetsAt!==undefined?{resetsAt}:{})},amount,status:status(amount)});
+ }
+ if(!limits.length && scoped && context?.responseStatus===429){
+  const retry=normalized['retry-after'];
+  if(retry && /^\d{1,5}$/.test(retry.trim())){
+   const wait=Number(retry.trim());
+   if(wait>0 && wait<=86400){
+    limits.push({
+     id:`header:${RETRY_AFTER_WINDOW_ID}`,label:'Key rate limit',
+     scope:{provider:PROVIDER,windowId:RETRY_AFTER_WINDOW_ID,shared:true},
+     window:{id:RETRY_AFTER_WINDOW_ID,label:'retry-after',resetsAt:now+wait*1000},
+     amount:{unit:'requests',usedFraction:1,remainingFraction:0},status:'exhausted',
+    });
+   }
+  }
+ }
+ if(!limits.length)return null;
+ return {provider:PROVIDER,fetchedAt:now,limits,notes:['Key-scoped rate-limit headers from gateway response.']};
+}
+
+function attachModelShares(limits:UsageLimit[],shares:readonly UsageLimit[]):UsageLimit[] {
+ if(!shares.length)return limits;
+ const result=limits.slice();
+ const periodForRange=(id:string)=>id.includes(':1d:')?'daily':id.includes(':7d:')?'weekly':undefined;
+ for(const share of shares){
+  if(!share.modelUsages?.length)continue;
+  const period=periodForRange(share.id);
+  const unit=share.amount.unit;
+  // Attach natively to a matching key-wide limit row when period and unit align,
+  // avoiding synthetic extra UsageLimit rows alongside existing caps.
+  const targetIndex=period?result.findIndex(row=>!row.modelUsages && row.amount.unit===unit &&
+   (row.window?.id===period || row.window?.label===period || row.scope.windowId===period || row.scope.windowId===`status-${period}`)): -1;
+  if(targetIndex>=0){
+   result[targetIndex]={...result[targetIndex],modelUsages:share.modelUsages};
+  }else{
+   result.push(share);
+  }
+ }
+ return result;
+}
+
+function mergePreviousFallback(result:UsageReport,previous:UsageReport|undefined,now:number):void {
+ if(!previous || previous.provider!==PROVIDER || now-previous.fetchedAt>=quotaFreshnessMs)return;
+ const notes=result.notes??[];
+ const legacyTransient=notes.some(n=>n.startsWith('omniroute usage unavailable:'));
+ const statusTransient=notes.some(n=>n.startsWith('omniroute self-service status unavailable:'));
+ if(!legacyTransient && !statusTransient)return;
+ const existingIds=new Set(result.limits.map(row=>row.id));
+ let carried=0;
+ for(const prior of previous.limits){
+  if(existingIds.has(prior.id) || !prior.scope.shared)continue;
+  if(prior.window?.resetsAt!==undefined && prior.window.resetsAt<=now)continue;
+  const fromLegacy=prior.id.startsWith('personal:');
+  const fromStatus=prior.id.startsWith('status:');
+  if((legacyTransient && fromLegacy) || (statusTransient && fromStatus)){
+   result.limits.push(prior);
+   existingIds.add(prior.id);
+   carried++;
+  }
+ }
+ if(carried>0)(result.notes??=[]).push('Retained fresh prior readings from cached report after a transient secondary probe failure.');
+}
+
 export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey?:string,insights?:UsageInsights,guard?:(key:string)=>string|undefined):UsageProvider{
  const live=config.liveQuotaRefresh===true;
  // Stored and live reports and differing warning percentages cannot share a native cache.
  const shares=config.usageShares;
  const usesRequestKey=config.usageScope==='request';
- const cacheVersion=3625+2*(config.quotaWarningPercent-1)+Number(live)+200*Number(usesRequestKey)+400*Number(config.usageIdentity)+800*Number(shares);
+ const cacheVersion=3626+2*(config.quotaWarningPercent-1)+Number(live)+200*Number(usesRequestKey)+400*Number(config.usageIdentity)+800*Number(shares);
  return {id:PROVIDER,cacheVersion,usesRequestKey,retainLastGoodOnFailure:false,validatesCredentials:false,
  ...(live?{onDemandOnly:true,minRefreshIntervalMs:liveRefreshIntervalMs,failureBackoffMs:liveRefreshIntervalMs}:{}),
  supports:params=>params.provider===PROVIDER && params.credential.type==='api_key',
+ parseRateLimitHeaders:parseOmniRouteRateLimitHeaders,
  fetchUsage:async(params,ctx)=>{
   const key=params.credential.apiKey;
   const blocked=live && key && guard?.(key.trim());
@@ -644,7 +776,8 @@ export function createUsageProvider(config:Config,fetchImpl?:typeof fetch,envKey
   // The transport trims bearer padding; the widget and manual commands do too.
   if(key)insights?.observe(key.trim(),report);
   const result=nativeReport(report);
-  if(shares && key && insights)result.limits.push(...insights.modelShares(key.trim()));
+  mergePreviousFallback(result,ctx.previousReport,result.fetchedAt);
+  if(shares && key && insights)result.limits=attachModelShares(result.limits,insights.modelShares(key.trim()));
   return result;
  }};
 }

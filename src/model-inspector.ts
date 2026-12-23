@@ -9,6 +9,7 @@ import {contextEvidence,exactHostModel,hasVerifiedVideoRead,inspectedHostModel,l
   tierObservation,videoInputEvidence,visionWireEvidence,type ModelAvailability,type ModelTierInspection} from './model-diagnostics.ts';
 import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
 import {nativeTierToggle,tierPreference,tierRouteEvidence,type ModelControlHost} from './model-switch.ts';
+import {loadNativeSearchSelect,searchSelectHost} from './operation-picker.ts';
 import {branchRevision} from './recovery.ts';
 import type {RequestRecord} from './telemetry.ts';
 
@@ -46,9 +47,10 @@ export function inspectedModel(catalog:Catalog,target:Target,registered?:Model) 
 function inspectionEntry(catalog:Catalog,{id,speech,selector,details,model}:ModelChoice,registered?:Model) {
   const reasons=speech?undefined:catalog.rejections.get(id);
   if(!model || !details)return reasons?{selector,reasons}:undefined;
-  const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel}=model;
+  const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,premiumMultiplier}=model;
   const video=videoInputEvidence(model,details);
   const mapping={api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,
+    ...(premiumMultiplier!==undefined?{premiumMultiplier}:{}),
     ...modelDiagnostics(inspectedHostModel(registered,id,speech,api)),
     ...(input.includes('audio')?{audioInput:true}:{}),
     ...(hasVerifiedVideoRead(model)?{videoRead:true}:video?{videoInputEvidence:video}:{})};
@@ -102,7 +104,7 @@ export function inspectLocalModel(ctx:ExtensionContext,catalog:Catalog,target:Ta
     ...(exact?{effectivePromotionTarget:modelPolicyTarget(exact.contextPromotionTarget,model.contextPromotionTarget),
       effectiveCompactionModel:modelPolicyTarget(exact.compactionModel,model.compactionModel)}:{}),
     roleEligibility:available && exact && preservesWireId(available) && !cooling?modelRoleEvidence(exact,details):'Not verified for a selectable exact route',
-    ...(details.kind==='chat'?{nativeTierToggle:nativeTierToggle(exact),gatewayTierEvidence:tierRouteEvidence(choice)}:{}),
+    ...(details.kind==='chat'?{nativeTierToggle:nativeTierToggle(exact,details.raw),gatewayTierEvidence:tierRouteEvidence(choice)}:{}),
     ...(preference?{tierPreference:preference}:{}),...(observed?.requestedModel===id?{lastRequestTier:tierObservation(observed)}:{})}};
 }
 
@@ -282,7 +284,26 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
     return index===undefined || !current()?undefined:choices[index];
   };
   if(ui.searchSelect && !structured)return search();
-  // Clients without live search use the same pages with select/input.
+  // On non-TUI Bun hosts without ui.searchSelect, delegate to OMP's native searchSelect() helper.
+  if(!structured){
+    const helper=await loadNativeSearchSelect();
+    if(helper){
+      const index=await helper<number>(searchSelectHost(ui),title,{
+        noun:'models',placeholder:hint,
+        async search(query,cursor,signal){
+          signal.throwIfAborted();
+          if(!current())return {items:[]};
+          const result=page(query,cursor);
+          return {
+            items:result.items.map(item=>({...item,label:`${item.label} · ${item.description}`})),
+            ...(result.next!==undefined?{next:result.next}:{}),
+          };
+        },
+      });
+      return index===undefined || !current()?undefined:choices[index];
+    }
+  }
+  // TUI icon select sheets (and plain Node tests without Bun SDK) paginate with select/input.
   let query='';
   const cursors:(string|undefined)[]=[undefined];
   while(current()){

@@ -1,5 +1,6 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {asRecord} from './gateway.ts';
+import {formatOmniRouteLink,linkClicksAvailable,parseOmniRouteLink} from './links.ts';
 import {isReceiptDisplayFilename,receiptDisplayModel} from './receipts.ts';
 
 export const resultCardType='omniroute-result';
@@ -15,6 +16,7 @@ export interface ResultCardDetails {
   path?:string;
   bytes?:number;
   elapsedMs?:number;
+  links?:readonly string[];
 }
 /** True when the card can replace the notice, including any supplied save location. */
 export type ResultCardEmitter=(ctx:ExtensionContext,details:ResultCardDetails,current:()=>boolean,
@@ -24,7 +26,7 @@ export type ResultCardEmitter=(ctx:ExtensionContext,details:ResultCardDetails,cu
 export function projectResultCard(value:unknown,isPrivate:(value:string)=>boolean):ResultCardDetails|undefined {
   const record=asRecord(value);
   if(!record)return;
-  const {kind:rawKind,status:rawStatus,modelId,receiptId,path,bytes,elapsedMs}=record;
+  const {kind:rawKind,status:rawStatus,modelId,receiptId,path,bytes,elapsedMs,links}=record;
   const kind=resultKinds.find(choice=>choice===rawKind),status=resultStatuses.find(choice=>choice===rawStatus);
   if(!kind || !status)return;
   const details:ResultCardDetails={kind,status};
@@ -37,6 +39,16 @@ export function projectResultCard(value:unknown,isPrivate:(value:string)=>boolea
     if(typeof bytes==='number' && Number.isSafeInteger(bytes) && bytes>=1 && bytes<=64*1024*1024)details.bytes=bytes;
   }
   if(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0)details.elapsedMs=elapsedMs;
+  if(Array.isArray(links)){
+    const safeLinks:string[]=[];
+    for(const item of links.slice(0,16)){
+      if(typeof item==='string' && parseOmniRouteLink(item) && !isPrivate(item) && !safeLinks.includes(item)){
+        safeLinks.push(item);
+        if(safeLinks.length===3)break;
+      }
+    }
+    if(safeLinks.length)details.links=safeLinks;
+  }
   return details;
 }
 
@@ -50,7 +62,11 @@ export async function registerResultCards(pi:ExtensionAPI):Promise<ResultCardEmi
   if(typeof pi.sendMessage!=='function')return;
   return async(ctx,input,current,isPrivate)=>{
     if(!ctx.hasUI || ctx.mode!=='tui' || (ctx.agent && ctx.agent.kind!=='main') || !current())return false;
-    const details=projectResultCard(input,isPrivate);
+    const candidateLinks=input.links??(linkClicksAvailable(ctx)?[
+      formatOmniRouteLink({kind:'receipts'}),
+      ...(input.modelId?[formatOmniRouteLink({kind:'model',modelId:input.modelId})]:[]),
+    ].filter((link):link is string=>!!link):undefined);
+    const details=projectResultCard(candidateLinks?.length?{...input,links:candidateLinks}:input,isPrivate);
     if(!details)return false;
     try{
       const manager=ctx.sessionManager;

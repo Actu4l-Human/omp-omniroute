@@ -25,13 +25,30 @@ const rationale={manual:'OMP selection unchanged',balanced:'role order, then app
   'quota-aware':'exclude confirmed exhausted routes', 'context-aware':'verified capacity for the estimated parent context',
   'subscription-first':'operator-confirmed subscription models first',strict:'exact approved role models with verified capabilities only'};
 
-export const subagentEffortCaveat='OMP 19.8.5+ caps subagent effort at the parent’s effective level when known: off forces off, a higher model floor can win, and explicit ^model:level tags are exempt.';
+export const subagentEffortCaveat='OMP 19.8.5+ caps subagent effort at the parent’s effective level when known (task.capEffortAtParent is on): off forces off, a higher model floor can win, and explicit ^model:level tags are exempt.';
+export const subagentEffortUncapped='Parent effort capping (task.capEffortAtParent) is disabled; subagents use their own configured or model default effort.';
 
-function effortNotes(op:Operation):string[]{
-  if(!op.interactive || op.fromTool || op.ctx.agent?.kind!=='main')return [subagentEffortCaveat];
+async function readCapEffortAtParent(op:Operation):Promise<boolean|undefined> {
+  if(!process.versions.bun)return undefined;
+  try{
+    const [{settings},{lookup}]=await Promise.all([
+      roleSettings(op.ctx,op.profileDir),
+      import('@oh-my-pi/pi-coding-agent/config/registry'),
+    ]);
+    const handle=settings && lookup('task.capEffortAtParent');
+    if(!handle || !settings)return undefined;
+    const value=handle.get(settings);
+    return typeof value==='boolean'?value:undefined;
+  }catch{return undefined;}
+}
+
+async function effortNotes(op:Operation):Promise<string[]>{
+  const cap=await readCapEffortAtParent(op);
+  const caveat=cap===false?subagentEffortUncapped:subagentEffortCaveat;
+  if(!op.interactive || op.fromTool || op.ctx.agent?.kind!=='main')return [caveat];
   const level=op.getThinkingLevel?.();
   const known=level && /^(?:off|minimal|low|medium|high|xhigh|max|persistent)$/.test(level);
-  return [subagentEffortCaveat,`Current parent effort: ${known?level:'unavailable'} (not a prediction of child execution).`];
+  return [caveat,`Current parent effort: ${known?level:'unavailable'} (not a prediction of child execution).`];
 }
 
 function rank({role,patterns,ctx,config,catalog,signals,stats,allowed}:Selection){
@@ -143,12 +160,13 @@ async function inspectNativeRole(op:Operation,role:string){
     pinned||=item.effort!==undefined;
     efforts.push(item.effort??'inherit');
   }
+  const notes=await effortNotes(op);
   await op.report({title:`omniroute · OMP native role · ${role}`,headers:['OMP selector','Input window','Price status','Configured effort'],
     rows:[{cells:[`${PROVIDER}/${model.id}`,model.contextWindow && (details.limits?.contextLength || details.limits?.maxInputTokens)?
       String(Math.min(details.limits.contextWindow,model.contextWindow)):'unknown',details.pricingStatus,pinned?efforts.join(' → '):'—']}],
     notes:['OMP resolves this role locally. No automatic pool is configured for it. Explicit choices, runtime overrides and retries can change the actual selection.',
       ...(pinned?['Configured efforts apply to the listed selector only; this is not the full retry order.']:[]),
-      ...effortNotes(op)]});
+      ...notes]});
 }
 
 export async function inspectRole(op:Operation,input:string){
@@ -159,18 +177,20 @@ export async function inspectRole(op:Operation,input:string){
   if(!Object.hasOwn(config.routingModels,role))return inspectNativeRole(op,role);
   const candidates=rank({role,patterns:config.routingModels[role].map(id=>`${PROVIDER}/${id}`),ctx,config,catalog:op.catalog,
     signals:op.spendSignals,allowed:id=>!op.hasSecret(id),stats:op.activity!.currentModels(op.activityScope)})??[];
+  const notes=await effortNotes(op);
   await op.report({title:`omniroute · ${role} · ${policy}`,headers:['Permitted model','Input + output USD/M','Latency ms','Window','Subscription'],
     rows:candidates.map(row=>({cells:[row.id,String(row.rate??'unknown'),String(row.latency??'unknown'),String(row.window??'unknown'),row.subscription?'confirmed':'unknown']})),
     notes:[rationale[policy]+'. Preview uses configured pool order; live role defaults and explicit selectors take precedence.',
-      ...effortNotes(op),'Prices are estimates. Observed eligibility is not proof of remaining allowance.'],empty:'No eligible routes in this pool.'});
+      ...notes,'Prices are estimates. Observed eligibility is not proof of remaining allowance.'],empty:'No eligible routes in this pool.'});
 }
 export const routingCommands:OperationCommand[]=[{
   name:'route subagents',description:'Review native subagent selection policy and permitted roles [role]',async run(op,role){
     if(role)return inspectRole(op,role);
     const {routingPolicy:policy,routingModels}=op.config;
+    const notes=await effortNotes(op);
     await op.report({title:`omniroute · subagents · ${policy}`,headers:['Role','Permitted candidates'],
       rows:Object.entries(routingModels).filter(([name])=>!op.hasSecret(name)).map(([name,ids])=>({cells:[name,String(ids.length)]})),
-      notes:[rationale[policy]+'. The extension does not reroute explicit selectors. Inspect a pool with /omniroute route subagents <role>.',...effortNotes(op)],
+      notes:[rationale[policy]+'. The extension does not reroute explicit selectors. Inspect a pool with /omniroute route subagents <role>.',...notes],
       empty:'OMP controls assignments. Use /omniroute route subagents @task to inspect a native preference.'});
   },
 }];

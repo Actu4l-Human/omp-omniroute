@@ -23,12 +23,19 @@ const migrationLabels:Record<MigrationReason,string>={
   'retired-claude-web':'Claude Web route retired',
   'retired-copilot-mai-code-1.1-flash':'Copilot MAI Code 1.1 Flash retired',
   'retired-tencent-aistudio-web':'Tencent AI Studio Web retired',
+  'retired-tinycms-web':'TinyCMS Web route retired',
+  'retired-felo-web':'Felo Web route retired',
+  'retired-gemini-cli':'Gemini CLI route retired',
+  'retired-qwen-web':'Qwen Web route retired',
+  'retired-logfare':'Logfare route retired',
+  'retired-cgpt-web':'ChatGPT Web route retired',
+  'retired-microsoft-designer-web':'Microsoft Designer Web route retired',
 };
 
 const checkNames:Record<string,string>={
-  endpoint:'Gateway URL',models:'Model discovery',authentication:'Bearer key',version:'Deployment version',
+  endpoint:'Gateway URL',liveness:'Gateway liveness',models:'Model discovery',authentication:'Bearer key',version:'Deployment version',
   'overrides-file':'Overrides file','overrides-match':'Override matches',health:'Model health',sessions:'Session history',
-  'self-usage':'Spend reports',usage:'Stored quota','self-status':'Live quota',roles:'OMP roles','native-tools':'Tool inventory',
+  'self-usage':'Spend reports',usage:'Stored quota','self-status':'Live quota','codex-ws':'Codex WebSockets',roles:'OMP roles','native-tools':'Tool inventory',
 };
 const severity={error:0,warning:1,unavailable:2,ok:3};
 const labels={error:'Failed',warning:'Review',unavailable:'Unavailable',ok:'Passed'};

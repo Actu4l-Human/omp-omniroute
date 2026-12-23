@@ -324,12 +324,6 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     const cancel=()=>ctx.clearTimer(timer);
     cancelIdleRebind=cancel;
   }
-  // A cached custom row can first appear on a failed online pass. Rehydrate
-  // from OMP's cache after removing the hook without a second gateway request.
-  async function rehydrate(ctx:ExtensionContext,live:()=>boolean):Promise<void> {
-    await ctx.modelRegistry.refreshDiscoverableProviders([PROVIDER],'offline');
-    if(live())provider.syncModels(ctx);
-  }
   function selectionReceipt(ctx:ExtensionContext,id:string,revision:number,floor:number):'waiting'|'accepted'|'invalid' {
     const owner=provider.state,registry=ctx.modelRegistry;
     if(floor!==owner.discoveryFloor)return 'invalid';
@@ -390,7 +384,7 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     if(state)setModelUpdate(ctx,row.id,state);
     else {
       modelUpdate=undefined;
-      if(provider.syncModels(ctx))await rehydrate(ctx,writeLive);
+      provider.syncModels(ctx);
       if(writeLive())updateStatus(ctx);
     }
   }
@@ -587,7 +581,7 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
         if(disabled || owner.settingsUnreadable || providerDisabled(ctx.modelRegistry,PROVIDER)){
           updateStatus(ctx);return observed;
         }
-        if(provider.syncModels(ctx))await rehydrate(ctx,current);
+        provider.syncModels(ctx);
         if(!current())return;
         const selected=ctx.models.current();
         if(result.acceptedCatalog===owner.catalog && revision===owner.controlRevision && !owner.lastError && selected?.provider===PROVIDER)
@@ -618,14 +612,14 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     provider.activity?.release();
     return provider.detach(next?.modelRegistry,shutdown);
   }
-  function start(ctx:ExtensionContext):boolean {
+  function start(ctx:ExtensionContext):void {
     stop(ctx);
     const previous=provider.state;
     provider.attach(ctx);
     activeContext=ctx;
     provider.activity?.bind(ctx);
     if(previous!==provider.state){skippedAt=undefined;failedJudgments=[];alertBaseline=undefined;lastChanges=undefined;}
-    const needsRefresh=provider.syncModels(ctx);
+    provider.syncModels(ctx);
     updateUsageWidget(provider,ctx,'reset');
     const owner=provider.state;
     cancelInterval=attachPeriodic(owner,ctx.modelRegistry,{
@@ -635,7 +629,6 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       },
       refresh:share=>refresh(ctx,false,share),
     });
-    return needsRefresh;
   }
   pi.on('session_start',async(_event,ctx)=>{
     start(ctx);
@@ -644,10 +637,9 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     if(await refresh(ctx,true) && hasWarning())show(ctx,summary(ctx),'warning');
   });
   async function transition(_event:unknown,ctx:ExtensionContext):Promise<void> {
-    if(start(ctx)){
-      if(modelRejectionPainted)updateStatus(ctx);
-      await refresh(ctx);
-    }else {updateStatus(ctx);await access?.update(ctx);}
+    start(ctx);
+    updateStatus(ctx);
+    await access?.update(ctx);
   }
   pi.on('session_switch',transition);
   pi.on('session_branch',transition);
@@ -694,13 +686,14 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     const generation=sessionGeneration;
     // A picker can replace a cached selection, or a different registry can
     // clear the provider-wide hook without changing this session's roster.
-    if(provider.syncModels(ctx,true))await rehydrate(ctx,()=>generation===sessionGeneration);
+    provider.syncModels(ctx,true);
     if(generation!==sessionGeneration)return;
     if(event.type==='before_agent_start')await access?.update(ctx);
     if(generation!==sessionGeneration)return;
     const selected=ctx.models.current();
     provider.foreground(!selected || selected.provider===PROVIDER);
     updateUsageWidget(provider,ctx);
+    // v6-session resume guard: sessions persisted before v7.0 may reference retired omniroute-chat.
     if(event.type!=='agent_start' && selected?.provider===PROVIDER && selected.api==='omniroute-chat') {
       show(ctx,'The legacy omniroute-chat lane was retired. Run /omniroute status refresh and select a current chat model before retrying.','warning');
     }

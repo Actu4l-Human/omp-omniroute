@@ -1,6 +1,6 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
-import {readConfig} from '../src/catalog.ts';import {fetchModelHealth,runDoctor} from '../src/doctor.ts';
+import {readConfig} from '../src/catalog.ts';import {fetchModelHealth,OMNIROUTE_TOOL_NAMES,runDoctor,runLivenessProbe} from '../src/doctor.ts';
 import {doctorView} from '../src/doctor-view.ts';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 const origin='https://127.0.0.1:20128';
@@ -585,4 +585,47 @@ test('catalog outage or missing credentials retain file validation without claim
    }
   }
  }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('canonical OMNIROUTE_TOOL_NAMES includes omniroute_segment and all 20 registered tools',()=>{
+ assert.equal(OMNIROUTE_TOOL_NAMES.length,20);
+ assert.ok(OMNIROUTE_TOOL_NAMES.includes('omniroute_segment'));
+ assert.equal(new Set(OMNIROUTE_TOOL_NAMES).size,20);
+});
+
+test('runLivenessProbe uses HEAD /v1/models and surfaces 403 permission_denied connection-allowlist guidance',async()=>{
+ const methods:string[]=[];
+ const ok=await runLivenessProbe(config,'fixture-key',async(url,init)=>{
+  methods.push(`${init?.method} ${String(url).slice(origin.length)}`);
+  return new Response(null,{status:200,headers:{'x-omniroute-version':'3.8.56'}});
+ });
+ assert.equal(ok.ok,true);
+ assert.equal(ok.version,'3.8.56');
+ assert.deepEqual(methods,['HEAD /v1/models']);
+
+ const denied=await runLivenessProbe(config,'fixture-key',async()=>Response.json(
+  {error:{code:'permission_denied',message:'private-key-detail'}},{status:403}));
+ assert.equal(denied.ok,false);
+ assert.equal(denied.status,403);
+ assert.match(denied.check.message,/connection allowlist/i);
+ assert.doesNotMatch(denied.check.message,/private-key-detail/);
+});
+
+test('doctor probes /v1/ws?handshake=1 when codexWebsockets is enabled and surfaces 403 allowlist guidance',async()=>{
+ const wsConfig={...config,codexWebsockets:true};
+ const seen:string[]=[];
+ const report=await runDoctor(wsConfig,'fixture-key',async url=>{
+  const path=String(url).slice(origin.length);
+  seen.push(path);
+  if(path==='/v1/ws?handshake=1')return Response.json({ok:true,websocket:true});
+  return fixture(path);
+ });
+ assert.ok(seen.includes('/v1/ws?handshake=1'));
+ const wsCheck=report.checks.find(c=>c.id==='codex-ws');
+ assert.equal(wsCheck?.status,'ok');
+
+ const denied=await runDoctor(config,'fixture-key',async()=>Response.json(
+  {error:{code:'permission_denied',message:'private-allowlist'}},{status:403}));
+ assert.match(denied.checks.find(c=>c.id==='authentication')!.message,/connection allowlist/i);
+ assert.doesNotMatch(JSON.stringify(denied),/private-allowlist/);
 });

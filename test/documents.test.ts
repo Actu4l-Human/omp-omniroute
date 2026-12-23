@@ -532,3 +532,22 @@ test('native upscale uses separate approvals for metadata and the exact local im
   assert.deepEqual([...f.saved],[['target.png',png]]);
   assert.doesNotMatch(JSON.stringify(f.reports),/high contrast|other\.png|base64/);
 });
+
+test('OCR supports named combos via combo/<name> and --combo <name>',async()=>{
+  const calls:unknown[]=[];
+  const f=fixture(async(path,options)=>{
+    calls.push({path,body:options?.body});
+    return {pages:[{index:0,markdown:'Combo extracted text'}]};
+  });
+  await ocr(f.op,'combo/my-ocr-combo scan.png out.md');
+  assert.equal(f.saved.get('out.md'),'Combo extracted text\n');
+  assert.equal((calls[0] as {body:{model:string}}).body.model,'my-ocr-combo');
+
+  const f2=fixture(async(path,options)=>{
+    calls.push({path,body:options?.body});
+    return {pages:[{index:0,markdown:'Flag combo text'}]};
+  });
+  await ocr(f2.op,'--combo my-ocr-combo scan.png out2.md');
+  assert.equal(f2.saved.get('out2.md'),'Flag combo text\n');
+  assert.equal((calls[1] as {body:{model:string}}).body.model,'my-ocr-combo');
+});

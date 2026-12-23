@@ -2,6 +2,7 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {isExplicitLegacyGeminiRow,modelTokenizers} from './model-metadata.ts';
 import {positiveInt,PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {SNAPCOMPACT_VARIANT} from './overrides.ts';
 import type {RequestRecord,Tier} from './telemetry.ts';
 import {wireVision} from './vision-wire.ts';
 import {isReplayedRequest} from './context-metrics.ts';
@@ -39,9 +40,10 @@ export function preservesWireId(model:Model):boolean {
 /** Diagnostics describe the OMP mapping, not gateway behavior. Never expose endpoint overrides or alternate model IDs. */
 export function modelDiagnostics(model:Model|undefined) {
   if(!model)return {};
-  const {tokenizer,promptCache,remoteCompaction,snapcompactShape}=model;
+  const {tokenizer,promptCache,remoteCompaction,snapcompactShape,premiumMultiplier}=model;
   const variant=snapcompactShape?.variant;
   const frameSize=positiveInt(snapcompactShape?.frameSize);
+  const multiplier=typeof premiumMultiplier==='number' && Number.isFinite(premiumMultiplier) && premiumMultiplier>0?premiumMultiplier:undefined;
   const short=promptCache?.short,long=promptCache?.long;
   const shortSeconds=typeof short==='number' && Number.isFinite(short) && short>0?short:undefined;
   const longSeconds=typeof long==='number' && Number.isFinite(long) && long>0?long:undefined;
@@ -50,8 +52,9 @@ export function modelDiagnostics(model:Model|undefined) {
     remoteCompaction.enabled===true || remoteCompaction.endpoint?'configured endpoint':'model policy');
   return {...(!preservesWireId(model)?{wireIdOverridden:true}:{}),
     ...(tokenizer && modelTokenizers.includes(tokenizer)?{tokenizer}:{}),
-    ...(variant && /^(?:\d+(?:x|on)\d+|cjk\d+|doc-\d+on\d+)[a-z]?-(?:bw|sent|dim|sent-dim)$/.test(variant)?
+    ...(variant && SNAPCOMPACT_VARIANT.test(variant)?
       {snapcompactShape:{variant,...(frameSize!==undefined?{frameSize}:{})}}:{}),
+    ...(multiplier!==undefined?{premiumMultiplier:multiplier}:{}),
     ...(shortSeconds!==undefined || longSeconds!==undefined?{promptCache:{...(shortSeconds!==undefined?{shortSeconds}:{}),
       ...(longSeconds!==undefined?{longSeconds}:{})}}:{}),...(remote?{remoteCompaction:remote}:{})};
 }

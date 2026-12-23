@@ -25,7 +25,7 @@ const openAICompaction=new Set([...openAIResponses,'gpt-5.5']);
 // classifier to a gateway suffix, mirror, decorated ID, or operator alias.
 const reviewed=new Map<string,ModelTokenizer>();
 const anthropicMessages=new Set<string>();
-const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',
+const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',github:'gh',glm:'zai',
   'qwen-cloud':'qwc','qwen-cloud-token-plan':'qct','xiaomi-mimo':'mimo','xiaomi-mimo-token-plan':'mimotp'};
 const aliasOwners=new Map(Object.entries(providerAliases).map(([owner,alias])=>[alias,owner]));
 function add(prefix:string,tokenizer:ModelTokenizer,models:readonly string[],messages=false){
@@ -43,26 +43,45 @@ for(const provider of ['anthropic','claude']){
   add(provider,'claude-v5-sonnet',sonnet5,true);
   // Both registries now use these API spellings. Keep older catalog IDs below.
   add(provider,'claude-v47',['claude-opus-4-7','claude-opus-4-8'],true);
-  add(provider,'claude-v3',['claude-opus-4-6','claude-sonnet-4-6','claude-haiku-4-5-20251001'],true);
+  add(provider,'claude-v3',['claude-opus-4-6','claude-sonnet-4-6','claude-haiku-4-5-20251001','claude-opus-4-5-20251101','claude-sonnet-4-5-20250929'],true);
 }
 add('anthropic','claude-v47',['claude-opus-4.7','claude-opus-4.8'],true);
 add('anthropic','claude-v3',['claude-opus-4.6','claude-opus-4.5','claude-sonnet-4.6','claude-sonnet-4.5','claude-haiku-4.5'],true);
-add('claude','claude-v3',['claude-opus-4-5-20251101','claude-sonnet-4-5-20250929'],true);
-add('openai','o200k',[...openAICompaction,'gpt-5.4','gpt-5.4-mini','gpt-5.4-nano']);
-add('codex','o200k',['gpt-5.5','gpt-5.6-sol','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna',
+const openAIO200k=[...openAICompaction,'gpt-5.4','gpt-5.4-mini','gpt-5.4-nano','gpt-5.3-codex',
+  'gpt-5.2','gpt-5.2-codex','gpt-5.2-pro','gpt-5.1','gpt-5.1-codex','gpt-5.1-codex-mini','gpt-5.1-codex-max',
+  'gpt-5','gpt-5-mini','gpt-5-nano','gpt-5-codex','gpt-5-pro',
+  'gpt-4.1','gpt-4.1-mini','gpt-4.1-nano','gpt-4o','gpt-4o-mini','o1','o1-pro','o3','o3-mini','o3-pro','o4-mini'];
+add('openai','o200k',openAIO200k);
+add('codex','o200k',['gpt-5.5','gpt-5.3-codex','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna',
   'gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-sol','gpt-6.2-astra','gpt-6.3-astra']);
+add('github','o200k',openAIO200k);
+add('github','claude-v5',claude5);
+add('github','claude-v5-sonnet',sonnet5);
+add('github','claude-v47',['claude-opus-4-7','claude-opus-4-8','claude-opus-4.7','claude-opus-4.8']);
+add('github','claude-v3',['claude-opus-4-6','claude-opus-4.6','claude-opus-4.5','claude-sonnet-4-6','claude-sonnet-4.6',
+  'claude-sonnet-4.5','claude-sonnet-4','claude-haiku-4.5','claude-haiku-4-5-20251001']);
+add('github','gemma3',['gemini-2.5-pro','gemini-2.5-flash','gemini-3-flash-preview','gemini-3-pro-preview']);
+add('github','gemma4',['gemini-3.1-pro-preview','gemini-3.5-flash','gemini-3.7-flash','gemini-3.8-flash']);
+add('github','gemini4',['gemini-4-argon','gemini-4-hydrogen','gemini-4-carbon','gemini-4-neon']);
 add('deepseek','deepseek-v3',['deepseek-v4-pro','deepseek-v4-flash','deepseek-v4.1-flash','deepseek-flash']);
-add('kimi','kimi-k2',['kimi-k2.6','kimi-k2.7-code','kimi-k3','kimi-k3.1-pro','kimi-k3.2-flash']);
-add('glm','glm5',['glm-5','glm-5-turbo','glm-5.1','glm-5.2','glm-5.3','glm-5.3-flash']);
-add('minimax','minimax',['MiniMax-M2.5','MiniMax-M2.7','MiniMax-M3','MiniMax-M3.1-Flash']);
+add('kimi','kimi-k2',['kimi-k2.6','kimi-k2.7-code','kimi-k2.7-code-highspeed','kimi-k3','kimi-k3.1-pro','kimi-k3.1-pro-highspeed','kimi-k3.2-flash']);
+add('glm','glm5',['glm-5','glm-5-turbo','glm-5.1','glm-5.2','glm-5.3','glm-5.3-flash','glm-5.3-flashx','glm-5.4']);
+add('minimax','minimax',['MiniMax-M2.5','MiniMax-M2.5-highspeed','MiniMax-M2.7','MiniMax-M2.7-highspeed','MiniMax-M3','MiniMax-M3.1-Flash']);
 add('qwen-cloud','qwen3',['qwen3.8-max','qwen3.7-max-2026-06-08','qwen3.7-plus','qwen3.6-plus','qwen3.6-27b',
   'qwen3.6-35b-a3b','qwen3.5-plus-2026-04-20','qwen3.5-122b-a10b','qwen3.5-397b-a17b']);
 add('qwen-cloud-token-plan','qwen3',['qwen3.8-max','qwen3.7-max','qwen3.7-plus','qwen3.8-flash','qwen3.6-flash']);
+for(const provider of ['qwen-cloud','qwen-cloud-token-plan']){
+  add(provider,'glm5',['glm-5.2','glm-5.3','glm-5.3-flash']);
+  add(provider,'deepseek-v3',['deepseek-v4','deepseek-v4-pro','deepseek-v4-flash','deepseek-v4.1-flash']);
+  add(provider,'kimi-k2',['kimi-k2.7-code']);
+}
 add('xiaomi-mimo','qwen2',['mimo-v2.5','mimo-v2.5-pro']);
 add('xiaomi-mimo-token-plan','qwen2',['mimo-v2.5','mimo-v2.5-pro','mimo-v2.6-pro','mimo-v2.6-flash']);
-add('gemini','gemma3',['gemini-2.5-pro','gemini-2.5-flash','gemini-2.5-flash-lite','gemini-3-flash-preview']);
-add('gemini','gemma4',['gemini-3.1-pro-preview','gemini-3.1-flash-lite','gemini-3.5-flash']);
-add('gemini','gemini4',['gemini-4-argon','gemini-4-hydrogen','gemini-4-carbon','gemini-4-neon']);
+add('gemini','gemma3',['gemini-2.0-flash','gemini-2.0-flash-lite','gemini-2.5-pro','gemini-2.5-flash','gemini-2.5-flash-lite','gemini-3-flash-preview','gemini-3-pro-preview']);
+add('gemini','gemma4',['gemini-3.1-pro-preview','gemini-3.1-pro-preview-customtools','gemini-3.1-flash-lite','gemini-3.1-flash-lite-preview',
+  'gemini-3.5-flash','gemini-3.5-flash-lite','gemini-3.6-flash','gemini-3.7-flash','gemini-3.8-flash',
+  'gemma-4-e4b','gemma-4-e4b-it','gemma-4-26b-a4b-it','gemma-4-31b-it']);
+add('gemini','gemini4',['gemini-4-argon','gemini-4-hydrogen','gemini-4-carbon','gemini-4-neon','gemini-4-helium','gemini-helium']);
 
 export function isFixedChatRow(id:string,row:Record<string,unknown>):boolean{
   if(row.type!=null && row.type!=='chat' && row.type!=='text' && row.type!=='completion')return false;
@@ -73,13 +92,17 @@ export function isFixedChatRow(id:string,row:Record<string,unknown>):boolean{
 }
 
 function exactDirectRow(id:string,row:Record<string,unknown>,owner:string):boolean{
-  if(row.owned_by!==owner || row.custom!==undefined && row.custom!==false || row.supported_in_api===false)return false;
+  const alias=providerAliases[owner];
+  const ownerMatches=row.owned_by===owner || (owner==='glm' && row.owned_by==='zai') || (owner==='github' && row.owned_by==='gh');
+  if(!ownerMatches || row.custom!==undefined && row.custom!==false || row.supported_in_api===false)return false;
   const separator=id.indexOf('/'),model=id.slice(separator+1);
   if(separator<0 || row.root!==undefined && row.root!==model)return false;
   if(row.parent==null)return true;
   // In dual mode the gateway documents this canonical-primary relationship.
-  const alias=providerAliases[owner];
-  return alias!==undefined && id.startsWith(`${owner}/`) && row.parent===`${alias}/${model}`;
+  return alias!==undefined && (
+    id.startsWith(`${owner}/`) && row.parent===`${alias}/${model}` ||
+    id.startsWith(`${alias}/`) && row.parent===`${owner}/${model}`
+  );
 }
 
 const geminiFormats:readonly unknown[]=['chat','chat-completions','messages','anthropic-messages'];

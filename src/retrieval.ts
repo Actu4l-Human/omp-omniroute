@@ -1,5 +1,6 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
 import type {Catalog,ModelMetadata,OmniRouteModel} from './catalog.ts';
+import {validDocument,type ImageFormat} from './document-formats.ts';
 import {asRecord,classifyGatewayError,GatewayError,MODEL_UNAVAILABLE_MESSAGE,type OperationOptions} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
@@ -454,6 +455,83 @@ export const retrievalActions:NativeAction[]=[
     fields:{model:modelField},run:healthAction},
 ];
 
+const multimodalUsage='Usage: /omniroute memory multimodal models | embed <model> [--image <file.png|.jpg|.webp>] -- <text>';
+const multimodalModelSyntax=/^[a-z0-9][a-z0-9_.:/-]{1,199}$/i;
+const multimodalImageLimit=16*1024*1024;
+const imageMime:Readonly<Record<ImageFormat,string>>={png:'image/png',jpeg:'image/jpeg',webp:'image/webp'};
+
+function multimodalImageFormat(name:string):ImageFormat|undefined {
+  const dot=name.lastIndexOf('.');
+  if(dot<=name.lastIndexOf('/')+1)return;
+  const ext=name.slice(dot+1).toLowerCase();
+  if(ext==='png' || ext==='webp')return ext;
+  if(ext==='jpg' || ext==='jpeg')return 'jpeg';
+}
+
+async function runMultimodal(op:Operation,args:string):Promise<void> {
+  const check=guard(op,false);check();
+  const trimmed=args.trim();
+  if(!trimmed || trimmed==='models'){
+    const root=asRecord(await op.request('multimodal-embeddings',{method:'GET',maxBytes:512*1024}));
+    check();
+    const list=Array.isArray(root?.data)?root.data:Array.isArray(root?.models)?root.models:undefined;
+    if(!root || root.error || root.allowed===false || !list)throw malformed('The gateway did not return a valid multimodal embedding model list.');
+    const rows:OperationReport['rows']=[];
+    for(const item of list.slice(0,200)){
+      const row=asRecord(item);
+      const id=typeof item==='string'?item:typeof row?.id==='string'?row.id:undefined;
+      if(!id || !displayModelId(id,[]) || containsSecret(op,id))continue;
+      const modalities=Array.isArray(row?.input_modalities)?row.input_modalities.filter((m):m is string=>typeof m==='string').slice(0,8).join(', '):'—';
+      rows.push({cells:[id,modalities]});
+    }
+    await op.report({title:'OmniRoute multimodal embedding models',headers:['Model','Input modalities'],rows,
+      empty:'No multimodal embedding models reported by the gateway.',notes:['Read-only listing; does not confirm credentials or quota.']});
+    return;
+  }
+  if(!/^embed(?:\s|$)/.test(trimmed))throw invalid(multimodalUsage);
+  const rest=trimmed.slice(5).trim();
+  const delim=rest.indexOf(' -- ');
+  const headPart=delim>=0?rest.slice(0,delim).trim():rest;
+  const textPart=delim>=0?rest.slice(delim+4).trim():'';
+  const tokens=headPart.split(/\s+/).filter(Boolean);
+  const modelId=tokens[0];
+  let imagePath:string|undefined;
+  if(tokens.length===3 && tokens[1]==='--image')imagePath=tokens[2];
+  else if(tokens.length!==1)throw invalid(multimodalUsage);
+  if(!modelId || !multimodalModelSyntax.test(modelId) || containsSecret(op,modelId))throw invalid('Choose a valid, credential-free multimodal embedding model ID.');
+  const inputItems:Record<string,unknown>[]=[];
+  if(textPart){
+    const cleanText=text(op,textPart,maxText,'multimodal embedding text');
+    inputItems.push({type:'text',text:cleanText});
+  }
+  let imageSummary='';
+  if(imagePath){
+    const format=multimodalImageFormat(imagePath);
+    if(!format)throw invalid('Choose a local .png, .jpg, .jpeg or .webp image file.');
+    const bytes=await op.read(imagePath,multimodalImageLimit);
+    check();
+    if(bytes.length>multimodalImageLimit || !validDocument(bytes,format))throw invalid('The input is not a valid still PNG, JPEG or WebP image.');
+    inputItems.push({type:'image_url',image_url:{url:`data:${imageMime[format]};base64,${bytes.toString('base64')}`}});
+    imageSummary=` and 1 local ${format.toUpperCase()} image (${bytes.length} bytes)`;
+  }
+  if(!inputItems.length)throw invalid(multimodalUsage);
+  const approved=await op.confirm('Create multimodal embedding?',
+    `Send one potentially billable multimodal embedding request to ${modelId} (${textPart?`${Buffer.byteLength(textPart)} bytes text`:'no text'}${imageSummary}). Charges may apply.`);
+  check();
+  if(!approved)return;
+  const payload=await op.request('multimodal-embeddings',{method:'POST',body:{model:modelId,input:inputItems,encoding_format:'float'},maxBytes:maxResponse},()=>{check();return true;});
+  check();
+  const root=asRecord(payload),data=root?.data;
+  const first=Array.isArray(data) && data.length>=1?asRecord(data[0]):undefined;
+  const embedding=first?.embedding;
+  if(!root || root.error || !Array.isArray(data) || !Array.isArray(embedding) || !embedding.length || embedding.length>maxDimensions ||
+    !embedding.every(v=>typeof v==='number' && Number.isFinite(v)))throw malformed('Invalid or incomplete multimodal embedding response.');
+  const full=embedding.length<=1949?JSON.stringify(embedding):undefined,fits=full!==undefined && full.length<=3900;
+  await op.report({title:'OmniRoute multimodal embedding',headers:['Requested model','Items','Dimensions'],
+    rows:[{cells:[modelId,String(data.length),String(embedding.length)],
+      details:[`${fits?'Vector':'Vector preview (first 32 coordinates)'}: ${fits?full:JSON.stringify(embedding.slice(0,32))}`]}],notes:[untrusted]});
+}
+
 export const retrievalCommands:OperationCommand[]=[
   {name:'memory index',description:'Index a terminal-selected collection of pasted documents after explicit approval.',run:(op,args)=>editIndex(op,args,false)},
   {name:'memory reindex',description:'Re-embed or replace the current approved semantic collection.',run:(op,args)=>editIndex(op,args,true)},
@@ -475,4 +553,7 @@ export const retrievalCommands:OperationCommand[]=[
     if(!approved || binding.get()!==index)return;
     binding.forget();op.notify('Forgot the approved semantic collection.');
   }},
+  {name:'memory multimodal',description:'List models or create a multimodal text/image embedding via /v1/multimodal-embeddings.',
+    complete:prefix=>['models','embed'].filter(item=>item.startsWith(prefix.trimStart())),
+    run:runMultimodal},
 ];

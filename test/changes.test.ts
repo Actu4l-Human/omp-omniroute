@@ -123,8 +123,8 @@ test('local transport controls do not read as catalog changes',()=>{
   assert.equal(diffCatalog(mapCatalog({data:rows},config),mapCatalog({data:rows},{...config,inspectRequests:false})),undefined);
 });
 test('reports a switch to Responses without reporting wrapper-only configuration changes',()=>{
-  const before=mapCatalog({data:[row('a')]},config,{},true);
-  const after=mapCatalog({data:[row('a',{api_format:'responses'})]},config,{},true);
+  const before=mapCatalog({data:[row('a')]},config);
+  const after=mapCatalog({data:[row('a',{api_format:'responses'})]},config);
   assert.deepEqual(diffCatalog(before,after)?.changed,[{id:'a',name:'a',categories:['transport']}]);
 });
 const videoId='relay/one';
@@ -134,7 +134,7 @@ const videoRow={...row(videoId),owned_by:'relay',custom:true,api_format:'respons
 const attestation={api:'openai-responses' as const,verified_audio_input:true,verified_video_read:true};
 const video=(video_read:boolean,fields=attestation,evidence=videoEvidence,lastGood=false)=>mapCatalog({data:[{
   ...videoRow,capabilities:{tool_calling:true,video_read},
-}],lastGood},{...config,multimodal:true},{[videoId]:fields},true,lastGood?{...evidence,fresh:false}:evidence);
+}],lastGood},{...config,multimodal:true},{[videoId]:fields},lastGood?{...evidence,fresh:false}:evidence);
 
 test('verified video-read appearance and loss are capability changes independent of audio input',()=>{
   const enabled=video(true),disabled=video(false);
@@ -163,7 +163,7 @@ test('a vision-only gateway overlay retains discovered Responses unless an expli
   const base=row('relay/vision',{owned_by:'relay',api_format:'responses',supported_endpoints:['chat','responses'],
     context_length:16000,max_output_tokens:2048,capabilities:{tool_calling:true,vision:false},input_modalities:['text']});
   const overlays={custom:true,capabilities:{tool_calling:true,vision:true},input_modalities:['text','image']};
-  const map=(entry:object,api?:'openai-completions')=>mapCatalog({data:[entry]},config,api?{[base.id]:{api}}:{},true);
+  const map=(entry:object,api?:'openai-completions')=>mapCatalog({data:[entry]},config,api?{[base.id]:{api}}:{});
   const before=map(base),after=map({...base,...overlays});
   assert.equal(after.models[0].api,'openai-responses');
   assert.deepEqual(after.models[0].input,['text','image']);

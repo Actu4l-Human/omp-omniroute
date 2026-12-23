@@ -171,11 +171,6 @@ export class SessionRoutes {
   retireDiscoveryPeer(pair:DiscoveryPair):void {
     this.#discoveryPeers.delete(pair);
   }
-  hasChat(predicate:(model:Model|undefined)=>boolean):boolean {
-    if(this.#registry?.getProviderModels(PROVIDER).some(predicate))return true;
-    for(const session of this.sessions)if(predicate(session.selected?.()))return true;
-    return false;
-  }
   remember(model:Model):void {
     const image=model.provider===PROVIDER && model.kind==='image';
     if((image || nativeRow(model)) && model.resolveHeaders)model.resolveHeaders=guardHeaders(model.resolveHeaders,this.#ref,image);

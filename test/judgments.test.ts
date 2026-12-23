@@ -42,3 +42,58 @@ test('image support neither synthesizes an unlisted bare ID nor bypasses exclusi
     assert.deepEqual(result.decisions[0].input,['text']);
   }
 });
+
+test('omits apiKey fallback when neither envKey nor oauth is configured',async()=>{
+  const providers=new Map<string,ProviderConfig>();
+  const pi={registerProvider:(name:string,registration:ProviderConfig)=>providers.set(name,registration)};
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://gateway.example/v1',OMNIROUTE_JUDGMENTS:'true'});
+  await registerJudgments(pi as unknown as ExtensionAPI,config,async()=>Response.json({data:[]}));
+  for(const name of ['omniroute-systemone','omniroute-decisions']){
+    assert.equal(providers.get(name)?.apiKey,undefined,name);
+  }
+  const withEnv=new Map<string,ProviderConfig>();
+  await registerJudgments({registerProvider:(name:string,reg:ProviderConfig)=>withEnv.set(name,reg)} as unknown as ExtensionAPI,
+    config,async()=>Response.json({data:[]}),'env-secret');
+  for(const name of ['omniroute-systemone','omniroute-decisions']){
+    assert.equal(withEnv.get(name)?.apiKey,'OMNIROUTE_API_KEY',name);
+  }
+});
+
+test('maps Drex 2.0/1.1, Ollama Cloud, multimodal System One vision, and explicit pricing without breaking wire safety',async()=>{
+  const rows=[
+    {id:'nace/drex-v2.0',api_format:'systemone',type:'decisions',pricing:{input:0.15,output:0.25}},
+    {id:'nace/drex-max-v1.1',api_format:'systemone',type:'decisions',pricing:{input:0,output:0}},
+    {id:'ollama/clef',api_format:'systemone',type:'decisions',input_modalities:['text','image'],capabilities:{vision:true},pricing:{input:0.192,output:0}},
+    {id:'ollama-cloud/clef-2:35b-a3b',api_format:'systemone',type:'decisions',capabilities:{vision:true}},
+    {id:'ollama/nimble',api_format:'systemone',type:'decisions'},
+    {id:'lunaroute/clef-flash',api_format:'systemone',type:'decisions',owned_by:'lunaroute'},
+    {id:'lr/djev',api_format:'systemone',type:'decisions',owned_by:'lr',capabilities:{vision:true}},
+    {id:'gemini/gemini-decision-1',api_format:'systemone',type:'decisions',owned_by:'gemini'},
+    {id:'gemini/gemini-decision-2',api_format:'systemone',type:'decisions',owned_by:'gemini',capabilities:{vision:false}},
+    {id:'typesafe/jev-latest',api_format:'systemone',type:'decisions',pricing:{input:0.042,output:0.042}},
+    {id:'combo/judge-router',api_format:'systemone',type:'decisions',owned_by:'combo',pricing:{input:1,output:1}},
+  ];
+  const {systemone:models}=await discover(rows);
+  const byId=new Map(models.map(m=>[m.id,m]));
+  assert.equal(byId.get('nace/drex-v2.0')?.api,'nace-systemone');
+  assert.deepEqual(byId.get('nace/drex-v2.0')?.cost,{input:0.15,output:0.25,cacheRead:0.15,cacheWrite:0.15});
+  assert.doesNotMatch(byId.get('nace/drex-v2.0')!.name,/price unknown/);
+  assert.equal(byId.get('nace/drex-max-v1.1')?.api,'nace-systemone');
+  assert.deepEqual(byId.get('nace/drex-max-v1.1')?.cost,{input:0,output:0,cacheRead:0,cacheWrite:0});
+  assert.doesNotMatch(byId.get('nace/drex-max-v1.1')!.name,/price unknown/);
+  assert.equal(byId.get('ollama/clef')?.api,'ollama-systemone');
+  assert.deepEqual(byId.get('ollama/clef')?.input,['text','image']);
+  assert.equal(byId.get('ollama/clef')?.cost.input,0.192);
+  assert.equal(byId.get('ollama-cloud/clef-2:35b-a3b')?.api,'ollama-systemone');
+  assert.deepEqual(byId.get('ollama-cloud/clef-2:35b-a3b')?.input,['text','image']);
+  assert.equal(byId.get('ollama/nimble')?.api,'ollama-systemone');
+  assert.deepEqual(byId.get('ollama/nimble')?.input,['text']);
+  assert.equal(byId.get('lunaroute/clef-flash')?.api,'typesafe');
+  assert.deepEqual(byId.get('lunaroute/clef-flash')?.input,['text','image']);
+  assert.deepEqual(byId.get('lr/djev')?.input,['text','image']);
+  assert.equal(byId.get('gemini/gemini-decision-1')?.api,'typesafe');
+  assert.deepEqual(byId.get('gemini/gemini-decision-1')?.input,['text','image']);
+  assert.deepEqual(byId.get('gemini/gemini-decision-2')?.input,['text']);
+  assert.deepEqual(byId.get('typesafe/jev-latest')?.cost,{input:0.042,output:0.042,cacheRead:0.042,cacheWrite:0.042});
+  assert.match(byId.get('combo/judge-router')!.name,/\[price variable\]/);
+});

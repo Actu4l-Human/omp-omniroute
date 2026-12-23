@@ -74,8 +74,16 @@ export interface RequestRecord extends GatewayHints {
   providerSource?:'header'|'response';
   /** Explicit gateway replay marker, independent of semantic cache and incremental price. */
   idempotentReplay?:true;
+  /** OmniRoute flushed an early synthetic SSE keepalive before upstream responded, deferring X-OmniRoute-* headers. */
+  headersDeferredByKeepalive?:true;
   hostFallback?:{confirmed?:true};
   routingDecision?:string; gatewayVersion?:string; status?:number; observedResponses:number;
+  tokensPerSecond?:number;
+  selectedConnectionPlan?:string;
+  gatewayProgress?:string;
+  comboTrace?:string;
+  modalityBridge?:string;
+  videoDrilldown?:string;
   /** Additional gateway routing attempts reported for the final response. Omission is not proof of zero. */
   fallbackAttempts?:number;
   /** Gateway-reported translated upstream names from the final response. Omission is not proof of zero. */
@@ -304,12 +312,63 @@ function readEffortRemap(value:unknown,secrets:string[]):RequestRecord['effortRe
     case 'requested=minimal; effective=none':return {requested:'minimal',effective:'none'};
   }
 }
+function headerNumber(value:unknown,min=0,max=1_000_000):number|undefined {
+  if(typeof value==='number')return Number.isFinite(value)&&value>=min&&value<=max?value:undefined;
+  if(typeof value==='string'&&/^\d+(?:\.\d{1,6})?$/.test(value.trim())){
+    const n=Number(value.trim());
+    if(Number.isFinite(n)&&n>=min&&n<=max)return n;
+  }
+}
+function safeTelemetryHeader(value:unknown,secrets:string[],maxLen:number):string|undefined {
+  if(typeof value!=='string')return;
+  const trimmed=value.trim();
+  if(!trimmed || trimmed.length>maxLen || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(trimmed) || containsCredential(trimmed,secrets))return;
+  const redacted=redactText(trimmed,secrets).trim();
+  if(redacted && redacted===trimmed && !/\[redacted\]/.test(redacted))return redacted;
+}
+// Middleware-only headers (e.g. x-omniroute-route-class: CLIENT_API) are emitted
+// even when OmniRoute flushes a synthetic SSE keepalive before upstream responds.
+// Only real route/telemetry headers prove headers were not deferred by keepalive.
+const ROUTE_TELEMETRY_HEADERS=new Set([
+  'x-omniroute-model','x-omniroute-provider','x-omniroute-decision',
+  'x-omniroute-request-id','x-omniroute-version','x-omniroute-cache',
+  'x-omniroute-response-cost',
+]);
+const CONNECTION_PLAN_PATTERN=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|plus|pro\+?|max(?: (?:5x|20x))?|team|teams|business|enterprise|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
+function safeConnectionPlan(value:unknown,secrets:string[]):string|undefined {
+  const label=safeTelemetryHeader(value,secrets,64);
+  return label && CONNECTION_PLAN_PATTERN.test(label)?label:undefined;
+}
+function safeDrilldownHandle(value:unknown,secrets:string[]):string|undefined {
+  if(typeof value!=='string')return;
+  const trimmed=value.trim();
+  if(/^[A-Za-z0-9._:-]{1,160}$/.test(trimmed) && !containsCredential(trimmed,secrets))return trimmed;
+}
+function isEmptyChatKeepaliveChunk(frame:Record<string,unknown>):boolean {
+  if(frame.object!=='chat.completion.chunk')return false;
+  if(typeof frame.model==='string' && frame.model.trim().length>0)return false;
+  const choices=frame.choices;
+  if(choices===undefined)return true;
+  if(!Array.isArray(choices) || choices.length===0)return true;
+  if(choices.length>1)return false;
+  const first=obj(choices[0]);
+  if(first.finish_reason!=null)return false;
+  const delta=obj(first.delta);
+  const content=delta.content,reasoning=delta.reasoning_content??delta.reasoning;
+  if(typeof content==='string' && content.length>0)return false;
+  if(typeof reasoning==='string' && reasoning.length>0)return false;
+  if(Array.isArray(delta.tool_calls) && delta.tool_calls.length>0)return false;
+  return true;
+}
 function readRequestedReasoning(payload:unknown):RequestedReasoning|undefined {
   const body=obj(payload);
   const reasoning=obj(body.reasoning),thinking=obj(body.thinking),template=obj(body.chat_template_kwargs);
   const enabled=reasoning.enabled??body.enable_thinking??template.enable_thinking??template.thinking;
   const mode=reasoning.mode??thinking.type??(typeof enabled==='boolean'?(enabled?'enabled':'disabled'):undefined);
-  const effort=body.reasoning_effort??reasoning.effort??thinking.effort??obj(body.output_config).effort??template.reasoning_effort;
+  // Adaptive Claude requests can carry a default output_config.effort even when thinking is disabled/absent.
+  const thinkingActive=thinking.type==='adaptive'||thinking.type==='enabled';
+  const outputEffort=thinkingActive?obj(body.output_config).effort:undefined;
+  const effort=body.reasoning_effort??reasoning.effort??thinking.effort??outputEffort??template.reasoning_effort;
   const summary=reasoning.summary;
   const recognizedMode=literal(mode,REASONING_MODES),recognizedEffort=literal(effort,REASONING_EFFORTS),recognizedSummary=literal(summary,REASONING_SUMMARIES);
   if(recognizedMode||recognizedEffort||recognizedSummary)return {
@@ -344,7 +403,7 @@ export function redactText(s:string,secrets:string[]=[]):string {
 export function sessionTag(sessionId:string):string {
   return 'omp-'+createHash('sha256').update('omp-omniroute/session/'+sessionId).digest('hex').slice(0,32);
 }
-export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={},compression?:CompressionRequest):Record<string,string> {
+export function buildRequestHeaders(controls:RequestControls,sessionId?:string,headers:Record<string,string>={},compression?:CompressionRequest,priority?:'background'):Record<string,string> {
   const result={...headers};
   const set=(name:string,value:string)=>{for(const old of Object.keys(result))if(old.toLowerCase()===name.toLowerCase())delete result[old];result[name]=value;};
   if(sessionId) {
@@ -358,6 +417,7 @@ export function buildRequestHeaders(controls:RequestControls,sessionId?:string,h
   if(controls.bypassMemory)set('x-omniroute-no-memory','true');
   if(controls.noLog)set('x-omniroute-no-log','true');
   if(compression!==undefined)set('x-omniroute-compression',compression);
+  if(priority==='background')set('x-omniroute-priority','background');
   return result;
 }
 export interface AttemptObserver {
@@ -449,9 +509,10 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   let retries:RequestRecord['retries'];
   let emptyRetry=false,streamFailure=false,modelUnavailable=false;
   let streamErrorCode:StreamErrorCode|undefined;
+  let sawRouteHeader=false,sawSseFrame=false;
   const resetAttempt=()=>{
     info={};served=reasoningTokens=streamErrorCode=undefined;emptyRetry=streamFailure=modelUnavailable=false;
-    tokenSources=undefined;suppliedTokens=0;
+    tokenSources=undefined;suppliedTokens=0;sawRouteHeader=false;sawSseFrame=false;
   };
   const retireFailure=()=>{
     if(failed||streamFailure)priorFailures++;
@@ -487,6 +548,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const h:Record<string,unknown>=Object.create(null);
       for(const [key,value] of Object.entries(obj(response.headers))){
         const name=key.toLowerCase();
+        if(ROUTE_TELEMETRY_HEADERS.has(name) && value!==undefined && value!=='')sawRouteHeader=true;
         // Fetch joins repeats with commas, but response hooks can supply a plain record.
         h[name]=inspect&&(name.startsWith('x-codex-')||name==='x-omniroute-prompt-compacted')&&Object.hasOwn(h,name)?undefined:value;
       }
@@ -547,6 +609,18 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       if(remap)info.effortRemap=remap;
       info.gatewayVersion=text(h['x-omniroute-version']);
       info.costSavedUsd=headerUsd(h['x-omniroute-cost-saved']);
+      const tps=headerNumber(h['x-omniroute-tokens-per-second'],0.000001,1_000_000);
+      if(tps!==undefined)info.tokensPerSecond=tps;
+      const connectionPlan=safeConnectionPlan(h['x-omniroute-selected-connection-plan'],secrets);
+      if(connectionPlan)info.selectedConnectionPlan=connectionPlan;
+      const progress=safeTelemetryHeader(h['x-omniroute-progress'],secrets,120);
+      if(progress)info.gatewayProgress=progress;
+      const comboTrace=safeTelemetryHeader(h['x-omniroute-combo-trace'],secrets,240);
+      if(comboTrace)info.comboTrace=comboTrace;
+      const modalityBridge=safeTelemetryHeader(h['x-omniroute-modality-bridge'],secrets,120);
+      if(modalityBridge)info.modalityBridge=modalityBridge;
+      const videoDrilldown=safeDrilldownHandle(h['x-omniroute-video-drilldown'],secrets);
+      if(videoDrilldown)info.videoDrilldown=videoDrilldown;
       // Per-key policy may forward upstream anthropic-ratelimit-* headers (OmniRoute 3.8.54).
       const rateLimits:Record<string,string>={};
       for(const [name,value] of Object.entries(h))if((RATE_LIMIT.test(name)||UNIFIED_LIMIT.test(name)) && typeof value==='string' && value.trim())rateLimits[name]=redactText(value,secrets);
@@ -612,17 +686,35 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     /** One SSE frame; `event` is the frame's `event:` name when the transport supplies one. */
     sse(data:string,event?:string|null,observe?:ObserveUsage) {
       // Read only bounded metadata and usage. Never retain content or error prose.
+      const firstFrame=!sawSseFrame;
+      sawSseFrame=true;
+      // SSE comment keepalives (e.g. `: keepalive`) carry non-JSON data.
+      if(event==='comment' && firstFrame && !sawRouteHeader){
+        if(inspect)info.headersDeferredByKeepalive=true;
+        return;
+      }
       try {
         const payload:unknown=JSON.parse(data);
         const frame=obj(payload);
-        // OmniRoute opens slow streams with a synthetic chunk that names no real model or request.
-        if(frame.id==='chatcmpl-keepalive')return;
+        // OmniRoute opens slow streams (~1s TTFT) with a synthetic keepalive that flushes HTTP
+        // headers early, stripping X-OmniRoute-* route headers before upstream responds.
+        if(frame.id==='chatcmpl-keepalive' || (firstFrame && !sawRouteHeader && isEmptyChatKeepaliveChunk(frame))){
+          if(inspect && !sawRouteHeader)info.headersDeferredByKeepalive=true;
+          return;
+        }
         const type=typeof frame.type==='string'?frame.type:event??'';
+        if(firstFrame && !sawRouteHeader && type==='ping'){
+          if(inspect)info.headersDeferredByKeepalive=true;
+          return;
+        }
         const terminal=(RESPONSE_TERMINAL as readonly string[]).includes(type);
         const response=obj(frame.response);
         const provisional=type==='response.created'||type==='response.in_progress';
         const keepalive=provisional&&typeof response.id==='string'&&/^resp_keepalive_omniroute(?:_|$)/.test(response.id);
-        if(type==='response.in_progress'&&keepalive)return;
+        if(keepalive){
+          if(inspect && !sawRouteHeader)info.headersDeferredByKeepalive=true;
+          if(type==='response.in_progress' || type==='response.created')return;
+        }
         // Feed counters for sparse terminal receipts without treating
         // provisional envelope usage as a settlement.
         if(provisional&&!keepalive&&response.usage&&typeof response.usage==='object'&&!Array.isArray(response.usage)){
@@ -634,6 +726,23 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         if(envelope!==frame.usage)noteUsage(envelope,type,observe);
         noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
+        // Parse any trailing OmniRoute metadata emitted in SSE frames (e.g. after keepalive flush).
+        const trailing=obj(frame.omniroute??frame.x_omniroute??frame.omniroute_metadata??response.omniroute??response.x_omniroute);
+        if(Object.keys(trailing).length){
+          info.servedModel??=routeLabel(trailing.served_model??trailing.model,secrets);
+          if(info.upstreamProvider===undefined){
+            const provider=routeLabel(trailing.provider,secrets);
+            if(provider!==undefined){info.upstreamProvider=provider;info.providerSource='response';}
+          }
+          info.requestId??=text(trailing.request_id??trailing.requestId);
+          info.routingDecision??=text(trailing.decision??trailing.routing_decision);
+          info.tokensPerSecond??=headerNumber(trailing.tokens_per_second??trailing.tokensPerSecond,0.000001,1_000_000);
+          info.selectedConnectionPlan??=safeConnectionPlan(trailing.selected_connection_plan??trailing.connection_plan,secrets);
+          info.gatewayProgress??=safeTelemetryHeader(trailing.progress,secrets,120);
+          info.comboTrace??=safeTelemetryHeader(trailing.combo_trace,secrets,240);
+          info.modalityBridge??=safeTelemetryHeader(trailing.modality_bridge,secrets,120);
+          info.videoDrilldown??=safeDrilldownHandle(trailing.video_drilldown,secrets);
+        }
         const failure=readStreamFailure(frame,type);
         if(failure){
           streamFailure=true;streamErrorCode??=failure.code;

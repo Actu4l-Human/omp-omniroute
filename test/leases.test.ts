@@ -11,7 +11,7 @@ import {runOperation} from '../src/operations.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://test.invalid/team/v1',OMNIROUTE_LEASES:'true'}),key='lease-test-credential';
 const id='vendor/chat';
 function fixture(){
-  const catalog=mapCatalog({data:[{id,type:'chat'}]},config,{},true);
+  const catalog=mapCatalog({data:[{id,type:'chat'}]},config);
   const inspection=new RequestHistory().bind('owner-transcript','main');
   const provider={inspection,state:{config,catalog,lastSuccess:Date.now()},wireSessionId:()=>undefined,ownsSource:()=>true,ownsCatalog:()=>true} as unknown as Registration;
   const notices:string[]=[],requests:{owner:string|null;body:Record<string,unknown>}[]=[];

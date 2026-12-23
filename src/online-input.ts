@@ -30,15 +30,30 @@ export function providerOption(op:Operation,value:string|undefined):string|undef
   return value;
 }
 
+export function comboOption(op:Operation,value:string|undefined):string|undefined {
+  if(value===undefined)return;
+  if(!/^[a-z0-9][a-z0-9_.:/-]{0,127}$/i.test(value)||value.endsWith('/')||value.split('/').some(part=>part==='.'||part==='..'||!part)||
+    containsSecret(op,value)||op.safe(value,128)!==value)
+    throw invalidInput('Use a valid, credential-free combo name.');
+  return value;
+}
+
 // Text after `--` is taken literally, never parsed as command flags or an @file.
-export function textArgs(args:string,allowed:readonly string[],usage:string){
+export function textArgs(args:string,allowed:readonly string[],usage:string,booleans:readonly string[]=[]){
   let rest=args.trimStart();
   const values=new Map<string,string>();
   if(rest.length>textBytes+4096)throw invalidInput(usage);
   while(rest.startsWith('--')){
     const delimiter=/^--(?:\r\n|\s|$)/.exec(rest);
     if(delimiter)return {values,text:rest.slice(delimiter[0].length)};
-    const flag=/^(--[a-z]+)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?=\s|$)/.exec(rest);
+    const boolFlag=/^(--[a-z][a-z-]*)(?=\s|$)/.exec(rest);
+    if(boolFlag && booleans.includes(boolFlag[1])){
+      if(values.has(boolFlag[1]))throw invalidInput(usage);
+      values.set(boolFlag[1],'true');
+      rest=rest.slice(boolFlag[0].length).trimStart();
+      continue;
+    }
+    const flag=/^(--[a-z][a-z-]*)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?=\s|$)/.exec(rest);
     if(!flag||!allowed.includes(flag[1])||values.has(flag[1]))throw invalidInput(usage);
     const value=flag[2]??flag[3]??flag[4];
     if(value.startsWith('--'))throw invalidInput(usage);
