@@ -1,5 +1,17 @@
 # Changelog
 
+## [7.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.0.0...v7.1.0) (2026-12-23)
+
+
+### Features
+
+* sync native OMP 19.8.10 integrations, OmniRoute 3.8.56 features, and live fixes ([#66](https://github.com/Actu4l-Human/omp-omniroute/issues/66)) ([f532144](https://github.com/Actu4l-Human/omp-omniroute/commit/f532144d376e2116666b90008850dd397466105a))
+
+
+### Bug Fixes
+
+* **ci:** verify OMP SDK pins meet minimum host instead of npm latest ([#68](https://github.com/Actu4l-Human/omp-omniroute/issues/68)) ([d00a4e3](https://github.com/Actu4l-Human/omp-omniroute/commit/d00a4e32ecbc322d958e0a3a4eb8f7f8a7d2792b))
+
 ## [7.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v6.2.0...v7.0.0) (2026-12-22)
 
 
