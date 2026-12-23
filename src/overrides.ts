@@ -7,6 +7,8 @@ import {isPublicModelRow,modelMigration,uniqueCatalogRows,type MigrationHint} fr
 
 export const SPEECH_FORMATS = ['mp3','wav','pcm','opus','aac','flac'] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
+export const SIDE_TURN_CACHE_MODES = ['always','turn-end','never'] as const;
+export type SideTurnCacheMode = (typeof SIDE_TURN_CACHE_MODES)[number];
 const apis = {
   'openai-completions': {type:'chat'},
   'openai-responses': {type:'chat'},
@@ -39,6 +41,8 @@ export interface ModelOverride {
   encrypted_reasoning_trace?: boolean;
   signing_endpoint?: boolean;
   prefer_websockets?: boolean;
+  side_turn_cache?: SideTurnCacheMode;
+  omit_max_output_tokens?: boolean;
   tokenizer?: ModelTokenizer;
   prompt_cache?: ModelPromptCache;
   verified_audio_input?: boolean;
@@ -75,7 +79,7 @@ const fields:Record<keyof ModelOverride,true>={
   name:true,type:true,subtype:true,api:true,context_length:true,max_input_tokens:true,max_output_tokens:true,
   max_context_window:true,context_promotion_target:true,compaction_model:true,verified_audio_input:true,verified_video_read:true,
   remote_compaction:true,server_compaction:true,snapcompact_shape:true,premium_multiplier:true,
-  encrypted_reasoning_trace:true,signing_endpoint:true,prefer_websockets:true,tokenizer:true,prompt_cache:true,
+  encrypted_reasoning_trace:true,signing_endpoint:true,prefer_websockets:true,side_turn_cache:true,omit_max_output_tokens:true,tokenizer:true,prompt_cache:true,
   speech_formats:true,image_count_budget:true,capabilities:true,input_modalities:true,pricing:true,pricingStatus:true,
 };
 class OverrideError extends Error {}
@@ -109,8 +113,9 @@ function validate(value:unknown):ModelOverrides {
         !/^omniroute\/[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$/.test(v)))fail();
       if(key==='image_count_budget'&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<1||v>2000)) fail();
       if(key==='tokenizer') choices(v,modelTokenizers);
+      if(key==='side_turn_cache') choices(v,SIDE_TURN_CACHE_MODES);
       if(key==='remote_compaction') choices(v,['v1','v2']);
-      if(key==='server_compaction' || key==='encrypted_reasoning_trace' || key==='signing_endpoint' || key==='prefer_websockets'){
+      if(key==='server_compaction' || key==='encrypted_reasoning_trace' || key==='signing_endpoint' || key==='prefer_websockets' || key==='omit_max_output_tokens'){
         if(typeof v!=='boolean') fail();
       }
       if(key==='premium_multiplier' && (typeof v!=='number' || !Number.isFinite(v) || v<=0 || v>1000)) fail();
@@ -146,7 +151,8 @@ function validate(value:unknown):ModelOverrides {
     if(row.speech_formats && type && subtype!=='speech') fail();
     if(row.tokenizer!==undefined || row.prompt_cache!==undefined || row.remote_compaction!==undefined ||
       row.server_compaction!==undefined || row.snapcompact_shape!==undefined || row.premium_multiplier!==undefined ||
-      row.encrypted_reasoning_trace!==undefined || row.signing_endpoint!==undefined || row.prefer_websockets!==undefined){
+      row.encrypted_reasoning_trace!==undefined || row.signing_endpoint!==undefined || row.prefer_websockets!==undefined ||
+      row.side_turn_cache!==undefined || row.omit_max_output_tokens!==undefined){
       if(!exactMetadataId.test(id) || /^omniroute(?:-speech)?\//i.test(id) || type!==undefined && type!=='chat')fail();
       if((row.prompt_cache!==undefined || row.server_compaction!==undefined || row.signing_endpoint!==undefined) &&
         row.api!==undefined && row.api!=='anthropic-messages')fail();
@@ -179,6 +185,7 @@ export async function loadOverrides(path?:string):Promise<ModelOverrides> {
         row.compaction_model || row.verified_audio_input || row.verified_video_read || row.remote_compaction!==undefined ||
         row.server_compaction!==undefined || row.snapcompact_shape!==undefined || row.premium_multiplier!==undefined ||
         row.encrypted_reasoning_trace!==undefined || row.signing_endpoint!==undefined || row.prefer_websockets!==undefined ||
+        row.side_turn_cache!==undefined || row.omit_max_output_tokens!==undefined ||
         row.tokenizer!==undefined || row.prompt_cache!==undefined))
         throw new OverrideError('Native model metadata, context policy and verified attachment overrides require an absolute trusted OMNIROUTE_OVERRIDES_FILE path.');
       return entries;

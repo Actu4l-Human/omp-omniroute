@@ -47,10 +47,12 @@ export function inspectedModel(catalog:Catalog,target:Target,registered?:Model) 
 function inspectionEntry(catalog:Catalog,{id,speech,selector,details,model}:ModelChoice,registered?:Model) {
   const reasons=speech?undefined:catalog.rejections.get(id);
   if(!model || !details)return reasons?{selector,reasons}:undefined;
-  const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,premiumMultiplier}=model;
+  const {api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,premiumMultiplier,sideTurnCache,omitMaxOutputTokens}=model;
   const video=videoInputEvidence(model,details);
   const mapping={api,input,speechFormats,imageCountBudget,maxContextWindow,contextPromotionTarget,compactionModel,
     ...(premiumMultiplier!==undefined?{premiumMultiplier}:{}),
+    ...(sideTurnCache!==undefined?{sideTurnCache}:{}),
+    ...(omitMaxOutputTokens!==undefined?{omitMaxOutputTokens}:{}),
     ...modelDiagnostics(inspectedHostModel(registered,id,speech,api)),
     ...(input.includes('audio')?{audioInput:true}:{}),
     ...(hasVerifiedVideoRead(model)?{videoRead:true}:video?{videoInputEvidence:video}:{})};

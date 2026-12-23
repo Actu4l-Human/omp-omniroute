@@ -1,9 +1,14 @@
+import {commandWords} from './command-args.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import {canConfirmRemoteMutation,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 
 const disabledMessage='OmniRoute management observability is disabled. Set OMNIROUTE_MANAGEMENT_API=true to opt in.';
 const idPattern=/^[A-Za-z0-9._:-]{1,128}$/;
+const comboIdPattern=/^[A-Za-z0-9._:@/-]{1,128}$/;
 const runIdPattern=/^[A-Za-z0-9._:-]{1,160}$/;
+const comboHealthRanges=['1h','24h','7d','30d'] as const;
+type ComboHealthRange=typeof comboHealthRanges[number];
+const comboHealthUsage='Usage: /omniroute usage combo-health [--range 1h|24h|7d|30d] [--combo <id>]';
 const maxRows=80;
 const numbers=new Intl.NumberFormat('en-US',{maximumFractionDigits:6});
 
@@ -53,6 +58,62 @@ function checkOptIn(op:Operation):boolean {
   return false;
 }
 
+function finiteNumber(value:unknown):number|undefined {
+  return typeof value==='number' && Number.isFinite(value)?value:undefined;
+}
+
+function formatUsd(value:unknown):string {
+  const n=finiteNumber(value);
+  return n===undefined?'—':`$${numbers.format(n)}`;
+}
+
+function summarizeRecord(op:Operation,value:unknown,limit=5):string {
+  if(value===null || value===undefined)return '—';
+  if(typeof value!=='object')return formatValue(op,value);
+  if(Array.isArray(value)){
+    const scalars=value.map(v=>typeof v==='string' || typeof v==='number' || typeof v==='boolean'?formatValue(op,v):undefined)
+      .filter((v):v is string=>v!==undefined && v!=='—');
+    if(scalars.length===value.length && scalars.length>0){
+      const shown=scalars.slice(0,4).join(', ');
+      return scalars.length>4?`${shown} (+${scalars.length-4} more)`:shown;
+    }
+    return `${value.length} item${value.length===1?'':'s'}`;
+  }
+  const rec=asRecord(value);
+  if(!rec)return '—';
+  const parts:string[]=[];
+  for(const [k,v] of Object.entries(rec)){
+    if(parts.length>=limit)break;
+    if(op.hasSecret(k) || v===null || v===undefined)continue;
+    if(typeof v==='object'){
+      const nested=summarizeRecord(op,v,3);
+      if(nested!=='—')parts.push(`${op.safe(k,32)}=${nested}`);
+    }else{
+      parts.push(`${op.safe(k,32)}=${formatValue(op,v)}`);
+    }
+  }
+  return parts.length?parts.join(', '):'—';
+}
+
+function formatRunRow(op:Operation,r:Record<string,unknown>):OperationReport['rows'][number] {
+  const model=formatValue(op,r.model??r.servedModel??r.served_model??r.requestedModel??r.requested_model);
+  const provider=formatValue(op,r.provider??r.upstreamProvider??r.upstream_provider);
+  const input=finiteNumber(r.inputTokens??r.input_tokens??r.promptTokens??r.prompt_tokens??r.tokensIn??r.tokens_in);
+  const output=finiteNumber(r.outputTokens??r.output_tokens??r.completionTokens??r.completion_tokens??r.tokensOut??r.tokens_out);
+  const total=finiteNumber(r.totalTokens??r.total_tokens??r.tokens);
+  const tokens=input!==undefined || output!==undefined
+    ?`${input!==undefined?numbers.format(input):'—'} / ${output!==undefined?numbers.format(output):'—'}`
+    :total!==undefined?numbers.format(total):'—';
+  const cost=formatUsd(r.costUsd??r.cost_usd??r.cost??r.estimatedCost??r.estimated_cost);
+  const statusRaw=r.status??r.httpStatus??r.http_status??r.statusCode??r.status_code??r.outcome;
+  const statusStr=statusRaw!==undefined && statusRaw!==null?formatValue(op,statusRaw):undefined;
+  const latency=finiteNumber(r.latencyMs??r.latency_ms??r.durationMs??r.duration_ms??r.duration);
+  const latencyStr=latency!==undefined?`${numbers.format(Math.round(latency))}ms`:undefined;
+  const statusLatency=[statusStr,latencyStr].filter((part):part is string=>!!part && part!=='—').join(' · ') || '—';
+  const details=kvRows(op,r).map(({cells:[k,v]})=>`${k}: ${v}`);
+  return {cells:[model,provider,tokens,cost,statusLatency],details};
+}
+
 export async function runUsageByRun(op:Operation,args:string):Promise<void> {
   if(!checkOptIn(op))return;
   const runId=args.trim() || op.sessionTag;
@@ -66,6 +127,28 @@ export async function runUsageByRun(op:Operation,args:string):Promise<void> {
   if(!op.current())return;
   const root=asRecord(payload);
   if(!root)throw new GatewayError('omniroute usage by-run returned an invalid shape','invalid-shape');
+  if(Array.isArray(root.rows)){
+    const rows:OperationReport['rows']=root.rows.slice(0,maxRows).flatMap(item=>{
+      const r=asRecord(item);
+      return r?[formatRunRow(op,r)]:[];
+    });
+    const notes:string[]=[`Calls returned: ${root.rows.length}${root.rows.length>maxRows?` (showing first ${maxRows})`:''}.`];
+    const summaryParts:string[]=[];
+    for(const [key,value] of Object.entries(root)){
+      if(key==='rows' || key==='runId' || key==='run_id' || op.hasSecret(key))continue;
+      summaryParts.push(`${op.safe(key,40)}=${summarizeRecord(op,value,3)}`);
+    }
+    if(summaryParts.length)notes.push(`Summary: ${summaryParts.slice(0,6).join(' · ')}`);
+    notes.push('Management-key observability read from GET /api/usage/by-run.');
+    await op.report({
+      title:`omniroute · usage by run · ${op.safe(runId,64)}`,
+      headers:['Model','Provider','Tokens (in/out)','Cost','Status / Latency'],
+      rows,
+      notes,
+      empty:'No usage records found for this run ID.',
+    });
+    return;
+  }
   await op.report({
     title:`omniroute · usage by run · ${op.safe(runId,64)}`,
     headers:['Metric','Value'],
@@ -115,31 +198,87 @@ export async function runCacheHealth(op:Operation,args:string):Promise<void> {
   });
 }
 
+function parseComboHealthArgs(op:Operation,args:string):{range:ComboHealthRange;comboId?:string}|undefined {
+  if(!args.trim())return {range:'24h'};
+  const words=commandWords(args);
+  if(!words)return;
+  let range:ComboHealthRange|undefined,comboId:string|undefined;
+  for(let i=0;i<words.length;i+=2){
+    const flag=words[i],val=words[i+1];
+    if(!val)return;
+    if(flag==='--range'){
+      if(range!==undefined || !(comboHealthRanges as readonly string[]).includes(val))return;
+      range=val as ComboHealthRange;
+    }else if(flag==='--combo'){
+      if(comboId!==undefined || !comboIdPattern.test(val) || op.hasSecret(val))return;
+      comboId=val;
+    }else return;
+  }
+  return {range:range??'24h',...(comboId?{comboId}:{})};
+}
+
+function isComboHealthRecord(record:Record<string,unknown>):boolean {
+  return 'comboId' in record || 'comboName' in record || 'targetHealth' in record ||
+    'quotaHealth' in record || 'usageSkew' in record || 'performance' in record;
+}
+
+function formatComboHealthRow(op:Operation,r:Record<string,unknown>):OperationReport['rows'][number] {
+  const name=formatValue(op,r.comboName??r.name??r.combo??r.comboId??r.id);
+  const strategy=formatValue(op,r.strategy);
+  const directStatus=r.status??r.health??r.state;
+  const healthParts:string[]=[];
+  if(directStatus!==undefined && directStatus!==null)healthParts.push(formatValue(op,directStatus));
+  if(r.targetHealth!==undefined && r.targetHealth!==null)healthParts.push(`targets: ${summarizeRecord(op,r.targetHealth,4)}`);
+  if(r.quotaHealth!==undefined && r.quotaHealth!==null)healthParts.push(`quota: ${summarizeRecord(op,r.quotaHealth,3)}`);
+  const health=healthParts.filter(p=>p && p!=='—').join(' · ') || '—';
+  const perf=r.performance!==undefined && r.performance!==null
+    ?summarizeRecord(op,r.performance,4)
+    :r.latencyMs!==undefined?`latencyMs=${formatValue(op,r.latencyMs)}`:'—';
+  const details:string[]=[];
+  const structuredKeys=['comboId','comboName','strategy','models','targetHealth','quotaHealth','usageSkew','performance'] as const;
+  const seen=new Set<string>();
+  for(const key of structuredKeys){
+    if(!(key in r) || r[key]===undefined)continue;
+    seen.add(key);
+    details.push(`${key}: ${summarizeRecord(op,r[key],8)}`);
+  }
+  for(const {cells:[k,v]} of kvRows(op,r)){
+    const top=k.split('.')[0];
+    if(seen.has(top))continue;
+    details.push(`${k}: ${v}`);
+  }
+  return {cells:[name,strategy,health,perf],details};
+}
+
 export async function runComboHealth(op:Operation,args:string):Promise<void> {
   if(!checkOptIn(op))return;
-  if(args.trim()){op.notify('Usage: /omniroute usage combo-health','warning');return;}
+  const parsed=parseComboHealthArgs(op,args);
+  if(!parsed){op.notify(comboHealthUsage,'warning');return;}
+  const query:Record<string,string>={range:parsed.range,...(parsed.comboId?{comboId:parsed.comboId}:{})};
   let payload:unknown;
-  try{payload=await op.request('api/usage/combo-health',{method:'GET'});}
+  try{payload=await op.request('api/usage/combo-health',{method:'GET',query});}
   catch(error){throw managementError(error,'combo health');}
   if(!op.current())return;
   const root=asRecord(payload);
-  if(!root)throw new GatewayError('omniroute combo health returned an invalid shape','invalid-shape');
-  const combos=Array.isArray(root.combos)?root.combos:Array.isArray(root.data)?root.data:undefined;
-  const rows:OperationReport['rows']=combos
-    ?combos.slice(0,maxRows).flatMap(item=>{
+  const list=Array.isArray(payload)?payload
+    :root && Array.isArray(root.combos)?root.combos
+    :root && Array.isArray(root.data)?root.data
+    :root && isComboHealthRecord(root)?[root]
+    :undefined;
+  if(!root && !list)throw new GatewayError('omniroute combo health returned an invalid shape','invalid-shape');
+  const rows:OperationReport['rows']=list
+    ?list.slice(0,maxRows).flatMap(item=>{
       const r=asRecord(item);
-      if(!r)return [];
-      const name=formatValue(op,r.name??r.combo??r.id);
-      const status=formatValue(op,r.status??r.health??r.state);
-      const details=kvRows(op,r).map(({cells:[k,v]})=>`${k}: ${v}`);
-      return [{cells:[name,status],details}];
+      return r?[formatComboHealthRow(op,r)]:[];
     })
-    :kvRows(op,root);
+    :kvRows(op,root!);
   await op.report({
-    title:'omniroute · combo health',
-    headers:combos?['Combo','Status']:['Metric','Value'],
+    title:parsed.comboId
+      ?`omniroute · combo health · ${op.safe(parsed.comboId,64)} (${parsed.range})`
+      :`omniroute · combo health (${parsed.range})`,
+    headers:list?['Combo','Strategy','Health','Performance']:['Metric','Value'],
     rows,
-    notes:['Management-key observability read from GET /api/usage/combo-health.'],
+    notes:[`Management-key observability read from GET /api/usage/combo-health (range=${parsed.range}${parsed.comboId?`, comboId=${op.safe(parsed.comboId,64)}`:''}).`],
     empty:'No combo health metrics returned.',
   });
 }
@@ -209,7 +348,20 @@ export const managementCommands:OperationCommand[]=[
   {name:'usage run',description:'Inspect per-run gateway usage attribution [run-id] (opt-in management API)',run:runUsageByRun},
   {name:'route explain',description:'Inspect gateway route explanation [request-id] (opt-in management API)',run:runRouteExplain},
   {name:'usage cache-health',description:'Inspect gateway cache health metrics (opt-in management API)',noArguments:true,run:runCacheHealth},
-  {name:'usage combo-health',description:'Inspect gateway combo health metrics (opt-in management API)',noArguments:true,run:runComboHealth},
+  {name:'usage combo-health',description:'Inspect gateway combo health metrics [--range 1h|24h|7d|30d] [--combo <id>] (opt-in management API)',
+    complete:prefix=>{
+      const trimmed=prefix.trimStart();
+      if(/(?:^|\s)--range\s+\S*$/.test(trimmed)){
+        const last=trimmed.split(/\s+/).at(-1)??'';
+        const head=trimmed.slice(0,trimmed.length-last.length);
+        return comboHealthRanges.filter(r=>r.startsWith(last)).map(r=>head+r);
+      }
+      const flags=['--range','--combo'].filter(f=>!trimmed.includes(f));
+      const parts=trimmed.split(/\s+/);
+      const partial=trimmed.endsWith(' ') || !trimmed?'':parts.pop()!;
+      const head=trimmed.slice(0,trimmed.length-partial.length);
+      return flags.filter(f=>f.startsWith(partial)).map(f=>head+f);
+    },run:runComboHealth},
   {name:'usage cache-stats',description:'Inspect or clear gateway cache statistics [clear] (opt-in management API)',
     complete:prefix=>'clear'.startsWith(prefix.trimStart())?['clear']:[],run:runCacheStats},
   {name:'online analytics',description:'Inspect gateway search analytics (opt-in management API)',noArguments:true,run:runSearchAnalytics},

@@ -1229,3 +1229,104 @@ test('new OmniRoute 3.8.56 telemetry headers and background priority header are 
   assert.equal(r.modalityBridge,'audio->transcript');
   assert.equal(r.videoDrilldown,'vb_12345');
 });
+
+test('X-OmniRoute-Version from middleware (PR #23818) does not suppress headersDeferredByKeepalive',()=>{
+  for(const [label,frame,event] of [
+    ['responses keepalive',JSON.stringify({type:'response.in_progress',response:{id:'resp_keepalive_omniroute_99'}}),undefined],
+    ['chat empty chunk',JSON.stringify({id:'chatcmpl-1',object:'chat.completion.chunk',model:'',choices:[{index:0,delta:{},finish_reason:null}]}),undefined],
+    ['anthropic ping',JSON.stringify({type:'ping'}),'ping'],
+    ['sse comment','keepalive','comment'],
+  ] as const){
+    const o=createRequestObserver('cx/gpt-6.2-sol','estimated',0);
+    o.response({status:200,headers:{
+      'content-type':'text/event-stream',
+      'x-omniroute-version':'3.8.56',
+      'x-omniroute-route-class':'CLIENT_API',
+    }});
+    o.sse(frame,event);
+    const r=o.finish({stopReason:'stop'},1200);
+    assert.equal(r.headersDeferredByKeepalive,true,label);
+    assert.equal(r.gatewayVersion,'3.8.56',label);
+  }
+  // A real route header alongside X-OmniRoute-Version still proves headers were not deferred.
+  const normal=createRequestObserver('cx/gpt-6.2-sol','estimated',0);
+  normal.response({status:200,headers:{
+    'content-type':'text/event-stream',
+    'x-omniroute-version':'3.8.56',
+    'x-omniroute-route-class':'CLIENT_API',
+    'x-omniroute-model':'cx/gpt-6.2-sol',
+  }});
+  normal.sse(JSON.stringify({type:'ping'}),'ping');
+  const normalRecord=normal.finish({stopReason:'stop'},200);
+  assert.equal(normalRecord.headersDeferredByKeepalive,undefined);
+  assert.equal(normalRecord.gatewayVersion,'3.8.56');
+});
+
+test('connection plan allowlist accepts all 12 CODEX_PLAN_TIERS and rejects private labels',()=>{
+  const validPlans=[
+    'free','go','plus','pro','prolite','promax','team','chatgptteam','business','enterprise','edu','education',
+    'ChatGPT Go','Codex ProLite','Codex ProMax','ChatGPT Team','Codex Edu','ChatGPT Education',
+  ];
+  for(const plan of validPlans){
+    const o=createRequestObserver('cx/gpt-6.2-sol','estimated',0);
+    o.response({status:200,headers:{'x-omniroute-selected-connection-plan':plan}});
+    assert.equal(o.finish({stopReason:'stop'},10).selectedConnectionPlan,plan,plan);
+  }
+  for(const invalid of ['private-plan','secret-tier','org-internal-123']){
+    const o=createRequestObserver('cx/gpt-6.2-sol','estimated',0);
+    o.response({status:200,headers:{'x-omniroute-selected-connection-plan':invalid}});
+    assert.equal(o.finish({stopReason:'stop'},10).selectedConnectionPlan,undefined,invalid);
+  }
+});
+
+test('video drilldown accepts up to 4 comma-separated handles and modality bridge accepts multi-modality headers',()=>{
+  const hexHandles=[
+    'a'.repeat(64),'b'.repeat(64),'c'.repeat(64),'d'.repeat(64),
+  ];
+  const fourHex=hexHandles.join(',');
+  assert.equal(fourHex.length,259);
+  const v1Handles=[
+    `v1.${'A'.repeat(43)}`,`v1.${'B'.repeat(43)}`,`v1.${'C'.repeat(43)}`,`v1.${'D'.repeat(43)}`,
+  ];
+  const longBridge=`video=${'provider/long-video-bridge-model-name-'.repeat(5)}; audio=${'provider/long-audio-bridge-model-name-'.repeat(5)}; image=${'provider/long-image-bridge-model-name-'.repeat(5)}`;
+  assert.ok(longBridge.length>500 && longBridge.length<=768);
+
+  const o=createRequestObserver('combo/multi','estimated',0,['secret-handle-token']);
+  o.response({status:200,headers:{
+    'x-omniroute-video-drilldown':fourHex,
+    'x-omniroute-modality-bridge':longBridge,
+  }});
+  const r=o.finish({stopReason:'stop'},50);
+  assert.equal(r.videoDrilldown,fourHex);
+  assert.equal(r.modalityBridge,longBridge);
+
+  const oV1=createRequestObserver('combo/multi','estimated',0);
+  oV1.response({status:200,headers:{'x-omniroute-video-drilldown':v1Handles.join(', ')}});
+  assert.equal(oV1.finish({stopReason:'stop'},50).videoDrilldown,v1Handles.join(','));
+
+  // Trailing SSE modality_bridge also accepts > 120 chars.
+  const oSse=createRequestObserver('combo/multi','estimated',0);
+  oSse.response({status:200,headers:{'content-type':'text/event-stream','x-omniroute-route-class':'CLIENT_API'}});
+  oSse.sse(JSON.stringify({id:'c1',object:'chat.completion.chunk',model:'m',choices:[],omniroute:{modality_bridge:longBridge,video_drilldown:fourHex}}));
+  const sseRecord=oSse.finish({stopReason:'stop'},60);
+  assert.equal(sseRecord.modalityBridge,longBridge);
+  assert.equal(sseRecord.videoDrilldown,fourHex);
+
+  // Reject >4 handles, empty tokens, invalid characters, secrets, and oversized bridge headers.
+  for(const bad of [
+    [...hexHandles,'e'.repeat(64)].join(','),
+    `${hexHandles[0]},,${hexHandles[1]}`,
+    `,${hexHandles[0]}`,
+    `${hexHandles[0]},`,
+    `${hexHandles[0]},bad handle`,
+    `${hexHandles[0]},secret-handle-token`,
+  ]){
+    const b=createRequestObserver('combo/multi','estimated',0,['secret-handle-token']);
+    b.response({status:200,headers:{'x-omniroute-video-drilldown':bad}});
+    assert.equal(b.finish({stopReason:'stop'},10).videoDrilldown,undefined,bad);
+  }
+  const tooLongBridge='x'.repeat(769);
+  const b2=createRequestObserver('combo/multi','estimated',0);
+  b2.response({status:200,headers:{'x-omniroute-modality-bridge':tooLongBridge}});
+  assert.equal(b2.finish({stopReason:'stop'},10).modalityBridge,undefined);
+});

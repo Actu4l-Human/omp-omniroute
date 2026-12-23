@@ -21,9 +21,10 @@ const embeddings=(...vectors:number[][])=>({object:'list',model,data:vectors.map
 const chat=(id:string,content:string,finish_reason='stop')=>({object:'chat.completion',model:id,choices:[{index:0,message:{role:'assistant',content},finish_reason}],usage:{prompt_tokens:3,completion_tokens:3,total_tokens:6}});
 
 type Transport=(path:string,options:OperationOptions)=>unknown;
-function fixture(transport:Transport,settings:{store?:RetrievalStore;owner?:AbortController;enable?:boolean;tag?:string;branch?:number}={}){
+function fixture(transport:Transport,settings:{store?:RetrievalStore;owner?:AbortController;enable?:boolean;tag?:string;branch?:number;file?:Buffer}={}){
   const store=settings.store??new RetrievalStore(),owner=settings.owner??new AbortController(),invocation=new AbortController();
   const approvals:{title:string;details:string}[]=[],reports:OperationReport[]=[],calls:{path:string;options:OperationOptions}[]=[],notices:string[]=[];
+  const reads:{name:string;maxBytes?:number}[]=[];
   const prompts:string[]=[],selections:string[]=[],decisions:(boolean|(()=>boolean))[]=[];
   let credential=key,current=true,approved=false,liveCatalog=true;
   const sessionManager={branchNavigationRevision:settings.branch??0,getSessionId:()=>settings.tag??'fixture-session'};
@@ -39,6 +40,7 @@ function fixture(transport:Transport,settings:{store?:RetrievalStore;owner?:Abor
       return approved=typeof answer==='function'?answer():answer;
     },
     input:async()=>prompts.shift(),choose:async()=>selections.shift(),
+    read:async(name:string,maxBytes?:number)=>{reads.push({name,maxBytes});return settings.file??Buffer.alloc(0);},
     request:async(path:string,options:OperationOptions={})=>{
       if(options.method==='POST'){assert.ok(approved,'a billable request requires its own preceding approval');approved=false;}
       calls.push({path,options});return transport(path,options);
@@ -51,7 +53,7 @@ function fixture(transport:Transport,settings:{store?:RetrievalStore;owner?:Abor
     confirm:(title,description,requests)=>op.confirm(title,`${description}\nExact agent proposal (data only):\n${JSON.stringify(input,null,2)}`,requests),
   },input);
   const select=(collection=docs)=>{prompts.push(model,JSON.stringify(collection));};
-  return {approvals,reports,calls,notices,prompts,selections,decisions,run,call,select,op,store,owner,invocation,
+  return {approvals,reports,calls,notices,reads,prompts,selections,decisions,run,call,select,op,store,owner,invocation,
     stale:()=>{current=false;},expireCatalog:()=>{liveCatalog=false;},
     rotate:()=>{credential='rotated-fixture-key';credentials.generation++;},
     branch:()=>{sessionManager.branchNavigationRevision++;},
@@ -379,4 +381,26 @@ test('memory multimodal lists models and creates multimodal embeddings with cons
     encoding_format:'float',
   });
   assert.deepEqual(embed.reports[0]?.rows[0]?.cells,['jina-ai/jina-clip-v2','1','2']);
+});
+
+test('memory multimodal sends canonical base64 image input and enforces 8 MiB per-inline-item cap',async()=>{
+  const pngB64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGM4EZDHAAAE8QGHteX2zwAAAABJRU5ErkJggg==';
+  const pngBytes=Buffer.from(pngB64,'base64');
+  const f=fixture(()=>({data:[{index:0,embedding:[0.1,0.9]}]}),{file:pngBytes});
+  await f.run('multimodal','embed jina-ai/jina-clip-v2 --image sample.png -- sample caption');
+  assert.deepEqual(f.reads,[{name:'sample.png',maxBytes:8*1024*1024}]);
+  assert.equal(f.approvals.length,1);
+  assert.deepEqual(f.calls[0]?.options.body,{
+    model:'jina-ai/jina-clip-v2',
+    input:[
+      {type:'text',text:'sample caption'},
+      {type:'image',source:{type:'base64',data:pngB64,media_type:'image/png'}},
+    ],
+    encoding_format:'float',
+  });
+
+  const oversized=fixture(()=>assert.fail('oversized multimodal image must not dispatch'),{file:Buffer.alloc(8*1024*1024+1)});
+  await assert.rejects(oversized.run('multimodal','embed jina-ai/jina-clip-v2 --image big.png'),/8 MiB/i);
+  assert.deepEqual(oversized.approvals,[]);
+  assert.deepEqual(oversized.calls,[]);
 });

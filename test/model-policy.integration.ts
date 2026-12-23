@@ -254,3 +254,30 @@ test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, prem
     expect(routerModel.compat).toMatchObject({modelRouter:true});
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
+
+test('real OMP 19.8.11 ModelRegistry preserves sideTurnCache, omitMaxOutputTokens and accepts optionalRules',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-omp1911-models-')),auth=await AuthStorage.create(':memory:');
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings:Settings.isolated(),
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  const combo={id:'combo/work',owned_by:'combo'};
+  const proxy={id:'ollama/proxy',owned_by:'ollama'};
+  const mapped=mapCatalog({data:[combo,proxy]},config,{
+    [combo.id]:{side_turn_cache:'never',omit_max_output_tokens:false},
+    [proxy.id]:{side_turn_cache:'turn-end',omit_max_output_tokens:true},
+  },{fresh:true,trustedOverrides:true});
+  try{
+    registry.registerProvider('omniroute',{
+      baseUrl,apiKey:key,api:'openai-completions',
+      rules:{},
+      optionalRules:{'future-unrecognized-directive-19-9':true},
+      fetchDynamicModels:async()=>mapped.models,
+    },root);
+    await registry.refreshRuntimeProviders('online');
+    const comboModel=registry.find('omniroute',combo.id)!;
+    expect(comboModel.sideTurnCache).toBe('never');
+    expect(comboModel.omitMaxOutputTokens).toBe(false);
+    const proxyModel=registry.find('omniroute',proxy.id)!;
+    expect(proxyModel.sideTurnCache).toBe('turn-end');
+    expect(proxyModel.omitMaxOutputTokens).toBe(true);
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+});

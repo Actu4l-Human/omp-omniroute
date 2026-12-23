@@ -196,11 +196,12 @@ test('loader errors identify the setting and remedy without exposing paths or in
   } finally {await rm(dir,{recursive:true,force:true});}
 });
 
-test('validates snapcompact_shape, premium_multiplier, compat flags and prefer_websockets strictly',async()=>{
+test('validates snapcompact_shape, premium_multiplier, compat flags, prefer_websockets, side_turn_cache and omit_max_output_tokens strictly',async()=>{
   const valid={
-    'cc/claude-sonnet-5-6':{snapcompact_shape:{variant:'8x8u-bw',frameSize:768},server_compaction:true,signing_endpoint:true},
-    'gh/gpt-6-luna':{premium_multiplier:0.33,encrypted_reasoning_trace:false},
-    'cx/gpt-6.2-sol':{prefer_websockets:true,snapcompact_shape:{variant:'11on16-sent-dim',frame_size:512}},
+    'cc/claude-sonnet-5-6':{snapcompact_shape:{variant:'8x8u-bw',frameSize:768},server_compaction:true,signing_endpoint:true,side_turn_cache:'turn-end' as const},
+    'gh/gpt-6-luna':{premium_multiplier:0.33,encrypted_reasoning_trace:false,omit_max_output_tokens:true},
+    'cx/gpt-6.2-sol':{prefer_websockets:true,snapcompact_shape:{variant:'11on16-sent-dim',frame_size:512},side_turn_cache:'always' as const,omit_max_output_tokens:false},
+    'combo/work':{side_turn_cache:'never' as const},
   };
   await withFile(JSON.stringify(valid),async path=>{
     assert.deepEqual(await loadOverrides(path),valid);
@@ -219,8 +220,29 @@ test('validates snapcompact_shape, premium_multiplier, compat flags and prefer_w
     {'cx/gpt-6.2-sol':{api:'openai-completions',prefer_websockets:true}},
     {'cc/claude-sonnet-5-6':{api:'anthropic-messages',encrypted_reasoning_trace:true}},
     {'vendor/embed':{type:'embedding',premium_multiplier:1}},
+    {'cc/claude-sonnet-5-6':{side_turn_cache:'sometimes'}},
+    {'cc/claude-sonnet-5-6':{side_turn_cache:false}},
+    {'cc/claude-sonnet-5-6':{omit_max_output_tokens:'true'}},
+    {'cc/claude-sonnet-5-6':{omit_max_output_tokens:1}},
+    {'vendor/embed':{type:'embedding',side_turn_cache:'never'}},
+    {'vendor/embed':{type:'embedding',omit_max_output_tokens:true}},
+    {'omniroute/vendor/chat':{side_turn_cache:'never'}},
+    {'omniroute/vendor/chat':{omit_max_output_tokens:true}},
   ];
   for(const value of invalid) await withFile(JSON.stringify(value),async path=>{
     await assert.rejects(loadOverrides(path),/override/i);
   });
+  // Relative path rejects trusted side_turn_cache and omit_max_output_tokens overrides.
+  const dir=await mkdtemp(join(tmpdir(),'omp-overrides-rel-'));
+  const prev=process.cwd();
+  try {
+    process.chdir(dir);
+    for(const payload of [{'combo/work':{side_turn_cache:'never'}},{'vendor/proxy':{omit_max_output_tokens:true}}]){
+      await writeFile(join(dir,'rel.json'),JSON.stringify(payload));
+      await assert.rejects(loadOverrides('rel.json'),/absolute trusted/i);
+    }
+  } finally {
+    process.chdir(prev);
+    await rm(dir,{recursive:true,force:true});
+  }
 });

@@ -672,3 +672,14 @@ test('declared gateway service_tiers restricts native tier toggle and switch rev
     context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:272000,max_output_tokens:128000,
     service_tiers:[{id:'priority',name:'Fast'}],capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','high']}}]});
 });
+
+test('details display sideTurnCache and omitMaxOutputTokens from host model diagnostics',async()=>{
+  await display(async({term,screen,state,resize})=>{
+    resize(180,40);
+    state.models=state.models.map(model=>model.id===atlas?{...model,sideTurnCache:'never',omitMaxOutputTokens:true}:model);
+    term.press('enter');
+    const details=allFacts(term,screen);
+    expect(details).toContain('Side-turn cache: never');
+    expect(details).toContain('Omit max output tokens: Yes');
+  });
+});

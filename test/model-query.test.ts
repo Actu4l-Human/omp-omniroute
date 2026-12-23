@@ -68,6 +68,17 @@ test('shortlist drill-in opens the exact local target without another request or
   }
 });
 
+test('shortlist drill-in displays sideTurnCache and omitMaxOutputTokens from trusted overrides',async()=>{
+  const local=mapCatalog({data:[{id:'combo/work',context_length:128000}]},config,
+    {'combo/work':{side_turn_cache:'never',omit_max_output_tokens:true}},{trustedOverrides:true,fresh:true});
+  const h=fixture({object:'list',data:[{id:'combo/work',owned_by:'combo'}]});
+  Object.assign(h.op,{catalog:local,ctx:{},interactive:true,choose:async(_title:string,labels:string[])=>labels[0]});
+  await runModelQuery(h.op,'');
+  const rows=h.reports[0]?.rows.map(r=>r.cells)??[];
+  assert.ok(rows.some(([k,v])=>k==='Side-turn cache' && v==='never'));
+  assert.ok(rows.some(([k,v])=>k==='Omit max output tokens' && v==='Yes'));
+});
+
 test('shortlists preserve owner order and both known audio directions but never drill into an untyped twin',async()=>{
   const id='voice/shared';
   const catalog=mapCatalog({data:['speech','transcription'].map(subtype=>({id,type:'audio',subtype}))},config);

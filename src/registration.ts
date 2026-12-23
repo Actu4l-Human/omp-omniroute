@@ -321,6 +321,34 @@ function optionalSdkModule(error:unknown):undefined {
   if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
 }
 
+/** Safe probe for OMP 19.8.11+ catalog rule directives; degrades to false on 19.8.10 hosts. */
+export function supportsCatalogRule(pi:Partial<Pick<ExtensionAPI,'supportsCatalogRule'>>,name:string):boolean {
+  return typeof pi.supportsCatalogRule==='function' && pi.supportsCatalogRule(name)===true;
+}
+
+/**
+ * Filter forward-compatible 19.8.11+ catalog directives for `ProviderConfig.optionalRules`.
+ * Baseline 19.8.10 rules stay in `rules` and take precedence when both name a directive;
+ * unknown directives are skipped so 19.8.10 hosts never reject registration.
+ */
+export function filterOptionalCatalogRules(
+  pi:Partial<Pick<ExtensionAPI,'supportsCatalogRule'>>,
+  candidates:Readonly<Record<string,unknown>>,
+  requiredRules?:Readonly<Record<string,unknown>>,
+):Record<string,unknown>|undefined {
+  const supported:Record<string,unknown>={};
+  for(const [name,value] of Object.entries(candidates)){
+    if(requiredRules && Object.hasOwn(requiredRules,name))continue;
+    if(supportsCatalogRule(pi,name))supported[name]=value;
+  }
+  return Object.keys(supported).length?supported:undefined;
+}
+
+// Future 19.8.11+ directives go here so 19.8.10 hosts stay unaffected.
+// Keep existing 19.8.10 directives in `registration.rules`, and do NOT adopt
+// `"handoff-session": "live"` (OmniRoute is a stateless HTTP/SSE relay).
+const OPTIONAL_CATALOG_RULES:Readonly<Record<string,unknown>>={};
+
 export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
   env:Record<string,string|undefined>,adapter?:ProviderConfig['streamSimple'],login?:ProfileLogin,insights?:UsageInsights,search?:SearchMetrics,store?:LocalStore):Promise<Registration> {
   let profile:string|undefined;
@@ -807,6 +835,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         'decoded-audio-bytes-per-second':48_000,
       };
     }
+    const optionalRules=filterOptionalCatalogRules(pi,OPTIONAL_CATALOG_RULES,registration.rules);
+    if(optionalRules)registration.optionalRules=optionalRules;
     const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
     cached=readModelCache(PROVIDER,0,Date.now)?.models;
     if(speechProvider)cachedSpeech=()=>readModelCache(speechProvider,0,Date.now)?.models;
@@ -816,7 +846,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const sentinel:NonNullable<ProviderConfig['streamSimple']>=()=>{throw new Error('OmniRoute sentinel API cannot be invoked directly.');};
     pi.registerProvider(PROVIDER,{api:alias,streamSimple:sentinel});
     const registered=()=>getCustomApi(alias)?.streamSimple===sentinel;
-    if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,generateImage,registered,rules:registration.rules};
+    const effectiveRules=registration.rules || registration.optionalRules
+      ? {...registration.optionalRules,...registration.rules}
+      : undefined;
+    if(table && effectiveRules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,generateImage,registered,rules:effectiveRules};
     let observed=false;
     liveSource=()=>{
       if(cli && !cli.active)return false;
@@ -908,7 +941,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       return currentTransport()==='native';
     }
     // Re-arm the notification for subsequent overlapping source removals.
-    pi.registerProvider(PROVIDER,witnessedHook?{...pair,rules:registration.rules??{}}:pair);
+    pi.registerProvider(PROVIDER,witnessedHook
+      ? {...pair,rules:registration.rules??{},...(registration.optionalRules?{optionalRules:registration.optionalRules}:{})}
+      : pair);
     return currentTransport()==='native';
   }
   function ensureNative(force=false):boolean {

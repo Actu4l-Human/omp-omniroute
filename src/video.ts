@@ -38,16 +38,16 @@ const falDiscoveryUsage={
   endpoints:'endpoints [--category <c>] [--limit <n>] [--cursor <c>] [query...]',
   endpoint:'endpoint <endpoint_id>',
 } as const;
-const drilldownUsage='Usage: /omniroute media video drilldown <handle> [--tier preview|standard|detail] [--start N] [--end N] [--limit 1-8] [--page N] | drilldown delete <handle>';
-const drilldownHandle=/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/;
-const drilldownTiers=['preview','standard','detail'] as const;
-type DrilldownTier=typeof drilldownTiers[number];
+const drilldownUsage='Usage: /omniroute media video drilldown <handle> [--variant preview|standard|detail] [--start N] [--end N] [--limit 1-8] [--page N] | drilldown delete <handle>';
+const drilldownHandle=/^(?:v1\.[A-Za-z0-9_-]{43}|[0-9a-f]{64})$/;
+const drilldownVariants=['preview','standard','detail'] as const;
+type DrilldownVariant=typeof drilldownVariants[number];
 type DrilldownCommand=
-  | {action:'get';handle:string;tier?:DrilldownTier;start?:number;end?:number;limit?:number;page?:number}
+  | {action:'get';handle:string;variant?:DrilldownVariant;start?:number;end?:number;limit?:number;page?:number}
   | {action:'delete';handle:string};
 
 function validDrilldownHandle(value:unknown):value is string {
-  return typeof value==='string' && drilldownHandle.test(value) && !value.split('/').some(part=>part==='.' || part==='..');
+  return typeof value==='string' && drilldownHandle.test(value);
 }
 
 function parseDrilldown(args:string):DrilldownCommand|undefined {
@@ -58,14 +58,15 @@ function parseDrilldown(args:string):DrilldownCommand|undefined {
   }
   const handle=words[1];
   if(!validDrilldownHandle(handle))return;
-  let tier:DrilldownTier|undefined,start:number|undefined,end:number|undefined,limit:number|undefined,page:number|undefined;
+  let variant:DrilldownVariant|undefined,start:number|undefined,end:number|undefined,limit:number|undefined,page:number|undefined;
   for(let i=2;i<words.length;i+=2){
     const flag=words[i],value=words[i+1];
     if(!value)return;
     switch(flag){
+      case '--variant':
       case '--tier':
-        if(tier!==undefined || !drilldownTiers.includes(value as DrilldownTier))return;
-        tier=value as DrilldownTier;break;
+        if(variant!==undefined || !drilldownVariants.includes(value as DrilldownVariant))return;
+        variant=value as DrilldownVariant;break;
       case '--start':
         if(start!==undefined || !/^\d+(?:\.\d+)?$/.test(value))return;
         start=Number(value);break;
@@ -76,13 +77,13 @@ function parseDrilldown(args:string):DrilldownCommand|undefined {
         if(limit!==undefined || !/^[1-8]$/.test(value))return;
         limit=Number(value);break;
       case '--page':
-        if(page!==undefined || !/^[1-9]\d{0,5}$/.test(value))return;
+        if(page!==undefined || !/^(?:0|[1-9]\d{0,5})$/.test(value))return;
         page=Number(value);break;
       default:return;
     }
   }
-  if(start!==undefined && end!==undefined && end<start)return;
-  return {action:'get',handle,tier,start,end,limit,page};
+  if(start!==undefined && end!==undefined && end<=start)return;
+  return {action:'get',handle,variant,start,end,limit,page};
 }
 
 async function runDrilldown(op:Operation,command:DrilldownCommand):Promise<void> {
@@ -99,6 +100,10 @@ async function runDrilldown(op:Operation,command:DrilldownCommand):Promise<void>
       const reply=asRecord(await op.request('video-bridge/drilldown',{method:'DELETE',query:{handle:command.handle},timeoutMs:statusTimeoutMs,maxBytes:64*1024},ready));
       if(!op.current() || op.signal.aborted)return;
       if(!reply || 'error' in reply || reply.allowed===false){op.notify('Video drill-down cleanup was not confirmed.','warning');return;}
+      if(reply.removed===0 || reply.deleted===false){op.notify('Video drill-down handle not found or already expired.','warning');return;}
+      if(reply.removed!==undefined && (typeof reply.removed!=='number' || !Number.isSafeInteger(reply.removed) || reply.removed<0)){
+        op.notify('Video drill-down cleanup was not confirmed.','warning');return;
+      }
       op.notify('Video drill-down handle deleted.','info');
     }catch(error){
       if(error instanceof GatewayError && error.code==='cancelled')throw error;
@@ -112,7 +117,7 @@ async function runDrilldown(op:Operation,command:DrilldownCommand):Promise<void>
     return;
   }
   const query:Record<string,string>={handle:command.handle,
-    ...(command.tier?{tier:command.tier}:{}),...(command.start!==undefined?{start:String(command.start)}:{}),
+    ...(command.variant?{variant:command.variant}:{}),...(command.start!==undefined?{start:String(command.start)}:{}),
     ...(command.end!==undefined?{end:String(command.end)}:{}),...(command.limit!==undefined?{limit:String(command.limit)}:{}),
     ...(command.page!==undefined?{page:String(command.page)}:{})};
   try{
@@ -122,16 +127,18 @@ async function runDrilldown(op:Operation,command:DrilldownCommand):Promise<void>
     const frames=Array.isArray(root.frames)?root.frames:Array.isArray(root.data)?root.data:[];
     const rows:OperationReport['rows']=frames.slice(0,32).map((item,i)=>{
       const frame=asRecord(item);
-      const ts=typeof frame?.timestamp==='number'?`${frame.timestamp}s`:typeof frame?.time==='number'?`${frame.time}s`:
-        typeof frame?.index==='number'?`#${frame.index}`:`#${i+1}`;
+      const ts=typeof frame?.timestampSeconds==='number' && Number.isFinite(frame.timestampSeconds)?`${frame.timestampSeconds}s`:
+        typeof frame?.timestamp==='number' && Number.isFinite(frame.timestamp)?`${frame.timestamp}s`:
+        typeof frame?.time==='number' && Number.isFinite(frame.time)?`${frame.time}s`:
+        typeof frame?.index==='number' && Number.isSafeInteger(frame.index)?`#${frame.index}`:`#${i+1}`;
       const detail=typeof frame?.caption==='string'?op.safe(frame.caption,160):
         typeof frame?.mime_type==='string'?op.safe(frame.mime_type,64):
         typeof frame?.width==='number' && typeof frame?.height==='number'?`${frame.width}×${frame.height}`:'frame';
       return {cells:[ts,detail]};
     });
-    const notes:string[]=[`Handle: ${op.safe(command.handle,120)}${command.tier?` · tier: ${command.tier}`:''}`];
+    const notes:string[]=[`Handle: ${op.safe(command.handle,120)}${command.variant?` · variant: ${command.variant}`:''}`];
     if(typeof root.total==='number' && Number.isSafeInteger(root.total))notes.push(`Total frames: ${root.total}`);
-    if(root.has_more===true || root.hasMore===true)notes.push(`More frames available; pass --page ${(command.page??1)+1}.`);
+    if(root.has_more===true || root.hasMore===true)notes.push(`More frames available; pass --page ${(command.page??0)+1}.`);
     notes.push('Frame image bytes are not displayed inline. Delete when finished with /omniroute media video drilldown delete <handle>.');
     await op.report({title:'omniroute · video bridge drill-down',headers:['Frame','Details'],rows,empty:'No frames returned for this drill-down window.',notes});
   }catch(error){

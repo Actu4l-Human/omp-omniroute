@@ -1,5 +1,5 @@
 import type { Config } from './catalog.ts';
-import {stripDisplayControls,validCredential} from './redaction.ts';
+import {containsCredential,stripDisplayControls,validCredential} from './redaction.ts';
 import {operationHints,type GatewayHints} from './telemetry.ts';
 import {mediaBill} from './media-billing.ts';
 import {isQueryModelId,validModelQuery} from './model-query-input.ts';
@@ -23,6 +23,7 @@ const operationErrors:Record<string,true>={
 };
 const errorReasons:Record<string,true>={
   background_shed:true,connection_allowlist:true,quota_scope:true,allowlist_denied:true,model_not_allowed:true,
+  upstream_provider_unconfigured:true,
 };
 export const MODEL_UNAVAILABLE_MESSAGE='Model unavailable on this gateway route (model_not_supported)';
 export class GatewayError extends Error {
@@ -123,14 +124,19 @@ type SpecialtyPermissionScope='operation'|'model';
 
 /** Only these fixed permission hints can cross the background job error boundary. */
 export class SpecialtyPermissionError extends GatewayError {
-  constructor(status:401|403,scope:SpecialtyPermissionScope,serviceCode?:string,reason?:string){
-    super(specialtyPermissionMessage(status,scope)!,'http',status,undefined,serviceCode,undefined,reason);
+  constructor(status:401|403,scope:SpecialtyPermissionScope,serviceCode?:string,reason?:string,upstreamProvider?:string){
+    super(specialtyPermissionMessage(status,scope,upstreamProvider)!,'http',status,undefined,serviceCode,undefined,reason);
   }
 }
 
 /** Specialty 403s share one gateway code across model, combo and other key policies. */
-export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissionScope):string|undefined {
-  if(status===401)return 'OmniRoute could not authenticate this operation (HTTP 401). Check the session API key and gateway URL.';
+export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissionScope,upstreamProvider?:string):string|undefined {
+  if(status===401){
+    if(upstreamProvider){
+      return `OmniRoute gateway has no credentials configured for upstream provider "${upstreamProvider}" (HTTP 401). Configure this provider in OmniRoute before retrying.`;
+    }
+    return 'OmniRoute could not authenticate this operation (HTTP 401). Check the session API key and gateway URL.';
+  }
   if(status===403)return 'OmniRoute denied this operation (HTTP 403). Check permissions for this operation'+
     (scope==='model'?' and whether the key allows the model or combo on this route.':'.');
 }
@@ -203,7 +209,9 @@ const specialtyReadPaths:Record<string,true>={search:true,'images/upscale':true,
   'providers/fishaudio/voices':true,'multimodal-embeddings':true};
 const voiceIdRegex=new RegExp(`^${voiceIdPattern}$`);
 const managementIdRegex=/^[A-Za-z0-9._:-]{1,128}$/;
-const drilldownHandleRegex=/^[A-Za-z0-9._:-]{1,160}$/;
+/** OmniRoute canonical video-bridge drill-down handle format (`v1.<43-char-base64url>` or 64-hex). */
+export const DRILLDOWN_HANDLE_PATTERN=/^(?:v1\.[A-Za-z0-9_-]{43}|[0-9a-f]{64})$/;
+const drilldownHandleRegex=DRILLDOWN_HANDLE_PATTERN;
 export function isRecoveryTicket(path:string):boolean{
   const prefix='quota-recoveries/';
   return path.startsWith(prefix) && uuidV4.test(path.slice(prefix.length));
@@ -242,7 +250,7 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
   if(method!=='GET')return true;
   if(path==='ws')return keys.length===1 && keys[0]==='handshake' && query.handshake==='1';
   if(path==='video-bridge/drilldown'){
-    const allowed=['handle','tier','start','end','limit','page'];
+    const allowed=['handle','variant','start','end','limit','page'];
     return typeof query.handle==='string' && drilldownHandleRegex.test(query.handle) &&
       keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0);
   }
@@ -250,7 +258,9 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
     return keys.length===1 && keys[0]==='run_id' && typeof query.run_id==='string' && query.run_id.length>0 && query.run_id.length<=160;
   }
   if(path==='api/usage/cache-health' || path==='api/usage/combo-health' || path==='api/cache/stats' || path==='search/analytics'){
-    const allowed=['range','window','days','limit','provider','model'];
+    const allowed=path==='api/usage/combo-health'
+      ?['range','comboId','window','days','limit','provider','model']
+      :['range','window','days','limit','provider','model'];
     return keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0 && query[k].length<=160);
   }
   if(/^(?:files|batches|api\/usage\/route-explain)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
@@ -334,9 +344,12 @@ export async function probeCodexWebsocket(config:Config,key:string|undefined,fet
   return {payload:result.payload,headers:result.headers};
 }
 
+export type VideoBridgeDrilldownVariant='preview'|'standard'|'detail';
 export interface VideoBridgeDrilldownQuery {
   handle:string;
-  tier?:'preview'|'standard'|'detail';
+  variant?:VideoBridgeDrilldownVariant;
+  /** @deprecated Use `variant`; forwarded on the wire as `variant`. */
+  tier?:VideoBridgeDrilldownVariant;
   start?:number;
   end?:number;
   limit?:number;
@@ -346,15 +359,22 @@ export interface VideoBridgeDrilldownQuery {
 export async function getVideoBridgeDrilldown(config:Config,key:string,fetchImpl:typeof fetch,query:VideoBridgeDrilldownQuery,signal?:AbortSignal):Promise<unknown> {
   if(!drilldownHandleRegex.test(query.handle))throw new GatewayError('Invalid video bridge drilldown handle','config');
   const params:Record<string,string>={handle:query.handle};
-  if(query.tier!==undefined){
-    if(query.tier!=='preview' && query.tier!=='standard' && query.tier!=='detail')throw new GatewayError('Invalid drilldown tier','config');
-    params.tier=query.tier;
+  if(query.variant!==undefined && query.tier!==undefined && query.variant!==query.tier){
+    throw new GatewayError('Conflicting drilldown variant and tier','config');
+  }
+  const variant=query.variant??query.tier;
+  if(variant!==undefined){
+    if(variant!=='preview' && variant!=='standard' && variant!=='detail')throw new GatewayError('Invalid drilldown variant','config');
+    params.variant=variant;
   }
   for(const [name,val] of [['start',query.start],['end',query.end],['limit',query.limit],['page',query.page]] as const){
     if(val===undefined)continue;
     if(typeof val!=='number' || !Number.isFinite(val) || val<0 || (name==='limit' && (!Number.isInteger(val) || val<1 || val>8)) ||
-      (name==='page' && (!Number.isInteger(val) || val<1)))throw new GatewayError(`Invalid drilldown ${name}`,'config');
+      (name==='page' && (!Number.isInteger(val) || val<0)))throw new GatewayError(`Invalid drilldown ${name}`,'config');
     params[name]=String(val);
+  }
+  if(query.start!==undefined && query.end!==undefined && query.start>=query.end){
+    throw new GatewayError('Invalid drilldown window: start must be less than end','config');
   }
   return requestOperation(config,key,fetchImpl,'video-bridge/drilldown',{method:'GET',query:params},signal);
 }
@@ -450,8 +470,9 @@ export async function requestManagement(config:Config,key:string|undefined,fetch
   else if(endpoint==='searchAnalytics')targetPath=`${root}/search/analytics`;
   else throw new GatewayError('Unsupported management endpoint','config');
   base.pathname=targetPath;
-  if(options.query){
-    base.search=new URLSearchParams(options.query).toString();
+  const query=endpoint==='comboHealth'?{range:'24h',...options.query}:options.query;
+  if(query){
+    base.search=new URLSearchParams(query).toString();
     if(base.search.length>4096)throw new GatewayError('Invalid management query','config');
   }
   if(base.pathname!==targetPath)throw new GatewayError('Invalid management endpoint path','config');
@@ -553,21 +574,34 @@ function parseRetryAfter(response:Response,status:number):number|undefined {
   return wait && wait<=86400?wait:undefined;
 }
 
+const upstreamProviderPattern=/^No credentials for provider:\s*([a-z][a-z0-9_-]{1,31})\.?$/i;
+function unconfiguredUpstreamProvider(message:unknown,credential:string):string|undefined {
+  if(typeof message!=='string' || message.length>128)return;
+  const match=upstreamProviderPattern.exec(message.trim());
+  if(!match)return;
+  const provider=match[1].toLowerCase();
+  if(/^(?:sk-|oma_live_|olx_)/i.test(provider) || provider===credential.toLowerCase() || containsCredential(provider,[credential]))return;
+  return provider;
+}
+
 async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean,chatCompletions:boolean,
-  permissionScope?:SpecialtyPermissionScope):Promise<GatewayError>{
+  credential:string,permissionScope?:SpecialtyPermissionScope):Promise<GatewayError>{
   const {status}=response;
   const wait=parseRetryAfter(response,status);
-  if(permissionScope && status===401){
-    discardBody(response);
-    return new SpecialtyPermissionError(401,permissionScope);
-  }
   // Only the gateway's documented OpenAI error envelope and status/code pairs
   // are policy evidence. Never retain its message, details, labels or reset data.
-  const inspectEnvelope=[400,403,410,429,503].includes(status) || operation && [401,404,409].includes(status);
+  const inspectEnvelope=[400,403,410,429,503].includes(status) || (operation || permissionScope!==undefined) && [401,404,409].includes(status);
   if(inspectEnvelope && hasJsonErrorBody(response)){
     try{
       const {payload}=await readResponse(response,Math.min(max,MAX_ERROR_BYTES),signal,expiresAt,true);
       const envelope=asRecord(payload),err=asRecord(envelope?.error);
+      if(status===401){
+        const provider=unconfiguredUpstreamProvider(err?.message??envelope?.message,credential);
+        if(provider){
+          return new SpecialtyPermissionError(401,permissionScope??'operation',undefined,'upstream_provider_unconfigured',provider);
+        }
+        if(permissionScope)return new SpecialtyPermissionError(401,permissionScope);
+      }
       const rejection=chatCompletions?modelRejection(status,payload):undefined;
       if(rejection)return new GatewayError(MODEL_UNAVAILABLE_MESSAGE,'http',400,undefined,rejection);
       const code=err?.code??(status===410?envelope?.code:undefined);
@@ -604,7 +638,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       // Missing, malformed and excessively large envelopes aren't evidence.
     }
   }else discardBody(response);
-  if(permissionScope && status===403)return new SpecialtyPermissionError(403,permissionScope);
+  if(permissionScope && (status===401 || status===403))return new SpecialtyPermissionError(status,permissionScope);
   return new GatewayError(`OmniRoute request failed (HTTP ${status})`,'http',status,undefined,undefined,wait);
 }
 
@@ -671,10 +705,15 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     }
     if(controller.signal.aborted || performance.now()>=expiresAt){discardBody(response);throw timeoutError();}
     const max=Math.min(maxBytes,budget?.remainingBytes??Infinity);
-    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined,options.chatCompletions===true,options.permissionScope);
+    if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined,options.chatCompletions===true,credential,options.permissionScope);
     if(method==='HEAD'){
       discardBody(response);
       return {payload:undefined,status:response.status,headers:response.headers};
+    }
+    if(response.status===204){
+      discardBody(response);
+      const payload=options.output==='bytes'?Buffer.alloc(0):options.output==='text'?'':{};
+      return {payload,status:response.status,headers:response.headers,...(falRequestId?{falRequestId}:{})};
     }
     const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output);
     if(budget)budget.remainingBytes-=bytes;

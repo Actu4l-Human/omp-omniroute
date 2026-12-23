@@ -8,7 +8,7 @@ import {Activity} from '../src/activity.ts';
 import {RequestHistory} from '../src/history.ts';
 import {createReceipts} from '../src/receipts.ts';
 import type {Registration} from '../src/registration.ts';
-import {audioActions,audioCommands} from '../src/audio-tools.ts';
+import {audioActions,audioCommands,parseMultipartMixed} from '../src/audio-tools.ts';
 import {credentialDigest} from '../src/redaction.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
@@ -508,14 +508,14 @@ test('music supports minimax/music-3.0-free, minimax/music-2.6-free, and named c
 
   const soundCombo=fixture(mp3,{inputs:['Door click','click.mp3']});
   await run('sound',soundCombo.op,'combo/my-sound-combo');
-  assert.deepEqual(soundCombo.calls[0].options?.body,{text:'Door click',model:'my-sound-combo'});
+  assert.deepEqual(soundCombo.calls[0].options?.body,{text:'Door click',model_id:'my-sound-combo'});
 
   const trCombo=fixture({text:'Translated via combo'},{inputs:['clip.wav','tr.txt']});
   await run('translate',trCombo.op,'--combo my-translate-combo');
   assert.equal((trCombo.calls[0].options?.body as FormData).get('model'),'my-translate-combo');
 });
 
-test('Fish Audio voice CRUD and native ElevenLabs routes dispatch safely with consent',async()=>{
+test('Fish Audio voice CRUD sends train_mode and handles 204 No Content cleanly',async()=>{
   const getVoice=fixture({_id:'fish_99',title:'Studio Voice',visibility:'private',state:'trained'});
   await run('voices',getVoice.op,'fishaudio get fish_99');
   assert.equal(getVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
@@ -525,31 +525,109 @@ test('Fish Audio voice CRUD and native ElevenLabs routes dispatch safely with co
   await run('voices',createVoice.op,'fishaudio create "My Clone" --audio sample.wav --visibility private');
   assert.equal(createVoice.calls[0].path,'providers/fishaudio/voices');
   assert.equal(createVoice.calls[0].options?.method,'POST');
+  assert.equal((createVoice.calls[0].options?.body as FormData).get('train_mode'),'fast');
   assert.equal(createVoice.reports[0].rows[0].cells[0],'fish_new');
 
-  const updateVoice=fixture({ok:true});
-  await run('voices',updateVoice.op,'fishaudio update fish_99 --title "Renamed"');
-  assert.equal(updateVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
-  assert.equal(updateVoice.calls[0].options?.method,'PATCH');
+  const createCustomMode=fixture({_id:'fish_custom'},{file:wav});
+  await run('voices',createCustomMode.op,'fishaudio create "Custom Clone" --audio sample.wav --train-mode full');
+  assert.equal((createCustomMode.calls[0].options?.body as FormData).get('train_mode'),'full');
 
-  const delVoice=fixture({deleted:true});
-  Object.assign(delVoice.op,{ctx:{mode:'tui',hasUI:true,agent:{kind:'main'},isIdle:()=>true,ui:{confirm:async()=>true}}});
-  await run('voices',delVoice.op,'fishaudio delete fish_99');
-  assert.equal(delVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
-  assert.equal(delVoice.calls[0].options?.method,'DELETE');
+  // HTTP 204 No Content may return {} or undefined from gateway.ts
+  for(const emptyReply of [{},undefined,'']){
+    const updateVoice=fixture(emptyReply);
+    await run('voices',updateVoice.op,'fishaudio update fish_99 --title "Renamed"');
+    assert.equal(updateVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
+    assert.equal(updateVoice.calls[0].options?.method,'PATCH');
+    assert.match(updateVoice.notices.at(-1)??'',/updated/i);
 
+    const delVoice=fixture(emptyReply);
+    Object.assign(delVoice.op,{ctx:{mode:'tui',hasUI:true,agent:{kind:'main'},isIdle:()=>true,ui:{confirm:async()=>true}}});
+    await run('voices',delVoice.op,'fishaudio delete fish_99');
+    assert.equal(delVoice.calls[0].path,'providers/fishaudio/voices/fish_99');
+    assert.equal(delVoice.calls[0].options?.method,'DELETE');
+    assert.match(delVoice.notices.at(-1)??'',/deleted/i);
+  }
+
+  // Error envelopes on PATCH/DELETE are still rejected
+  const errUpdate=fixture({error:'failed'});
+  await run('voices',errUpdate.op,'fishaudio update fish_99 --title "Renamed"');
+  assert.match(errUpdate.notices.at(-1)??'',/not confirmed/i);
+});
+
+test('native ElevenLabs routes use accurate labels, default STT model_id, query output_format, and multipart/mixed music parsing',async()=>{
+  const performLabels:string[]=[];
   const elTts=fixture(mp3);
+  elTts.op.perform=async(label,work)=>{performLabels.push(label);await work();};
   await run('elevenlabs',elTts.op,'tts voice_abc out.mp3 -- Hello world');
   assert.equal(elTts.calls[0].path,'text-to-speech/voice_abc');
   assert.deepEqual(elTts.saves,[{name:'out.mp3',data:mp3}]);
 
   const elStt=fixture({text:'Spoken words'},{file:wav});
+  elStt.op.perform=async(label,work)=>{performLabels.push(label);await work();};
   await run('elevenlabs',elStt.op,'stt clip.wav out.txt');
   assert.equal(elStt.calls[0].path,'speech-to-text');
+  assert.equal((elStt.calls[0].options?.body as FormData).get('model_id'),'scribe_v1');
   assert.deepEqual(elStt.saves,[{name:'out.txt',data:'Spoken words'}]);
+  assert.deepEqual(performLabels,['Speech synthesis','Audio transcription']);
+
+  const elSttCustom=fixture({text:'Custom model words'},{file:wav});
+  await run('elevenlabs',elSttCustom.op,'stt clip.wav out2.txt --model scribe_v2');
+  assert.equal((elSttCustom.calls[0].options?.body as FormData).get('model_id'),'scribe_v2');
 
   const elPlan=fixture({sections:[{name:'Intro'}]});
   await run('elevenlabs',elPlan.op,'music plan plan.json -- Upbeat synth');
   assert.equal(elPlan.calls[0].path,'music/plan');
   assert.match(String(elPlan.saves[0].data),/Intro/);
+
+  // music stream passes output_format in query, not JSON body
+  const elStream=fixture(mp3);
+  await run('elevenlabs',elStream.op,'music stream stream.mp3 -- Ambient pad');
+  assert.equal(elStream.calls[0].path,'music/stream');
+  assert.deepEqual(elStream.calls[0].options?.body,{prompt:'Ambient pad'});
+  assert.deepEqual(elStream.calls[0].options?.query,{output_format:'mp3_44100_128'});
+  assert.deepEqual(elStream.saves,[{name:'stream.mp3',data:mp3}]);
+
+  // music detailed and detailed/stream parse multipart/mixed and save only the binary MP3 part
+  const boundary='eleven_boundary_42';
+  const multipartBody=Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify({composition_plan:{sections:[{name:'Intro'},{name:'Chorus'}]}})}\r\n`),
+    Buffer.from(`--${boundary}\r\nContent-Type: audio/mpeg\r\n\r\n`),
+    mp3,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+  for(const variant of ['detailed','detailed/stream'] as const){
+    const f=fixture(multipartBody);
+    await run('elevenlabs',f.op,`music ${variant} track.mp3 -- Cinematic strings`);
+    assert.equal(f.calls[0].path,`music/${variant}`);
+    assert.deepEqual(f.calls[0].options?.body,{prompt:'Cinematic strings'});
+    assert.deepEqual(f.calls[0].options?.query,{output_format:'mp3_44100_128'});
+    assert.equal(f.saves.length,1);
+    assert.equal(f.saves[0].name,'track.mp3');
+    assert.deepEqual(f.saves[0].data,mp3);
+    assert.match(f.notices.at(-1)??'',/2 sections/);
+  }
+
+  // Malformed multipart metadata or missing audio does not save anything
+  const badMeta=Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Type: application/json\r\n\r\n{"error":"upstream"}\r\n`),
+    Buffer.from(`--${boundary}\r\nContent-Type: audio/mpeg\r\n\r\n`),
+    mp3,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+  const rejected=fixture(badMeta);
+  await run('elevenlabs',rejected.op,'music detailed bad.mp3 -- Prompt');
+  assert.equal(rejected.saves.length,0);
+  assert.match(rejected.notices.at(-1)??'',/invalid.*metadata/i);
+
+  // Direct multipart parser checks (LF endings & unclosed boundary rejection)
+  const lfBody=Buffer.concat([
+    Buffer.from('--b1\nContent-Type: audio/mpeg\n\n'),
+    mp3,
+    Buffer.from('\n--b1\nContent-Type: application/json; charset=utf-8\n\n{"ok":true}\n--b1--'),
+  ]);
+  const parsed=parseMultipartMixed(lfBody);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.audio,mp3);
+  assert.deepEqual(parsed.metadata,{ok:true});
+  assert.equal(parseMultipartMixed(Buffer.from('--b1\r\nContent-Type: audio/mpeg\r\n\r\nnot-closed')),undefined);
 });

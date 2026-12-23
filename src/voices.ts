@@ -99,8 +99,15 @@ export async function selectVoice(op:Operation,vendor:string,voice:string,favour
 }
 
 const fishVoiceId=/^[A-Za-z0-9_-]{1,128}$/;
+const fishTrainMode=/^[a-z][a-z0-9_-]{0,31}$/;
 const fishAudioLimit=16*1024*1024;
-const fishCrudUsage='Usage: /omniroute media voices fishaudio get <voiceId> | create <title> --audio <file> [--description <text>] [--visibility private|public] | update <voiceId> [--title <text>] [--description <text>] [--visibility private|public] | delete <voiceId>';
+const fishCrudUsage='Usage: /omniroute media voices fishaudio get <voiceId> | create <title> --audio <file> [--description <text>] [--visibility private|public] [--train-mode <mode>] | update <voiceId> [--title <text>] [--description <text>] [--visibility private|public] | delete <voiceId>';
+
+function confirmedEmptyOrRecord(value:unknown):boolean {
+  if(value===undefined || value===null || value==='')return true;
+  const record=asRecord(value);
+  return !!record && !('error' in record) && record.allowed!==false;
+}
 
 function audioFileFormat(name:string):AudioFormat|undefined {
   if(!name.includes('.'))return;
@@ -138,7 +145,7 @@ export async function fishAudioVoiceCrud(op:Operation,subcommand:string,rest:str
     if(!words.length){op.notify(fishCrudUsage,'warning');return;}
     const title=safeFishField(op,words[0],120);
     if(!title){op.notify('Provide a valid, credential-free voice title (1–120 characters).','warning');return;}
-    let audioPath:string|undefined,description:string|undefined,visibility='private';
+    let audioPath:string|undefined,description:string|undefined,visibility='private',trainMode:string|undefined;
     for(let i=1;i<words.length;i+=2){
       const flag=words[i],val=words[i+1];
       if(!val){op.notify(fishCrudUsage,'warning');return;}
@@ -148,15 +155,17 @@ export async function fishAudioVoiceCrud(op:Operation,subcommand:string,rest:str
         if(!clean){op.notify('Provide a valid, credential-free description (1–500 characters).','warning');return;}
         description=clean;
       }else if(flag==='--visibility' && (val==='private' || val==='public'))visibility=val;
+      else if(flag==='--train-mode' && trainMode===undefined && fishTrainMode.test(val) && !op.hasSecret(val))trainMode=val;
       else{op.notify(fishCrudUsage,'warning');return;}
     }
+    const effectiveTrainMode=trainMode??'fast';
     if(!audioPath){op.notify(fishCrudUsage,'warning');return;}
     const format=audioFileFormat(audioPath);
     if(!format){op.notify('Choose a supported sample audio file (.mp3, .wav, .flac, .ogg, .oga, .opus).','warning');return;}
     const bytes=await op.read(audioPath,fishAudioLimit);
     if(!hasAudioFormat(bytes,format)){op.notify('The sample audio file does not match its filename format. No upload sent.','warning');return;}
     if(!await op.confirm('Create a Fish Audio cloned voice?',
-      `Upload local audio sample (${bytes.length} bytes, ${format.toUpperCase()}) to OmniRoute / Fish Audio to create voice "${op.safe(title,120)}" (visibility: ${visibility}). Charges may apply.`) ||
+      `Upload local audio sample (${bytes.length} bytes, ${format.toUpperCase()}) to OmniRoute / Fish Audio to create voice "${op.safe(title,120)}" (visibility: ${visibility}, train_mode: ${effectiveTrainMode}). Charges may apply.`) ||
       op.signal.aborted || !op.current())return;
     const form=new FormData();
     const ext=format==='opus'?'ogg':format;
@@ -164,6 +173,7 @@ export async function fishAudioVoiceCrud(op:Operation,subcommand:string,rest:str
     form.append('voices',new Blob([source],{type:audioMime[ext]}),`sample.${ext}`);
     form.append('title',title);
     form.append('type','tts');
+    form.append('train_mode',effectiveTrainMode);
     form.append('visibility',visibility);
     if(description)form.append('description',description);
     const created=asRecord(await op.request('providers/fishaudio/voices',{method:'POST',body:form,response:'json',maxBytes:256*1024}));
@@ -198,9 +208,9 @@ export async function fishAudioVoiceCrud(op:Operation,subcommand:string,rest:str
     if(!Object.keys(body).length){op.notify(fishCrudUsage,'warning');return;}
     if(!await op.confirm('Update Fish Audio voice metadata?',
       `Update Fish Audio voice ${id} fields: ${Object.keys(body).join(', ')}.`) || op.signal.aborted || !op.current())return;
-    const updated=asRecord(await op.request(`providers/fishaudio/voices/${id}`,{method:'PATCH',body,maxBytes:256*1024}));
+    const updated=await op.request(`providers/fishaudio/voices/${id}`,{method:'PATCH',body,maxBytes:256*1024});
     if(op.signal.aborted || !op.current())return;
-    if(!updated || 'error' in updated || updated.allowed===false){op.notify('Fish Audio voice update was not confirmed.','warning');return;}
+    if(!confirmedEmptyOrRecord(updated)){op.notify('Fish Audio voice update was not confirmed.','warning');return;}
     op.notify(`Fish Audio voice ${id} updated.`,'info');
     return;
   }
@@ -212,9 +222,9 @@ export async function fishAudioVoiceCrud(op:Operation,subcommand:string,rest:str
     const approved=await op.confirm('Delete Fish Audio voice?',
       `Permanently delete Fish Audio voice ${id} from OmniRoute / Fish Audio. This cannot be undone.`);
     if(!ready() || approved!==true)return;
-    const deleted=asRecord(await op.request(`providers/fishaudio/voices/${id}`,{method:'DELETE',maxBytes:64*1024},ready));
+    const deleted=await op.request(`providers/fishaudio/voices/${id}`,{method:'DELETE',maxBytes:64*1024},ready);
     if(op.signal.aborted || !op.current())return;
-    if(!deleted || 'error' in deleted || deleted.allowed===false){op.notify('Fish Audio voice deletion was not confirmed.','warning');return;}
+    if(!confirmedEmptyOrRecord(deleted)){op.notify('Fish Audio voice deletion was not confirmed.','warning');return;}
     op.notify(`Fish Audio voice ${id} deleted.`,'info');
     return;
   }
