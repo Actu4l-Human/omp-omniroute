@@ -193,7 +193,7 @@ test('remote batch and file verbs complete only with batches enabled, independen
     for(const [prefix,expected] of [
       ['jobs batches rem',['jobs batches remote']],
       ['jobs batches f',['jobs batches files']],
-      ['jobs batches d',['jobs batches delete','jobs batches delete-file']],
+      ['jobs batches d',['jobs batches delete','jobs batches delete-file','jobs batches delete-completed']],
     ] as const){
       assert.deepEqual(h.complete(prefix).map(item=>item.value.trim()),batches==='true'?expected:[],prefix);
     }
@@ -211,6 +211,21 @@ test('unknown, unavailable and malformed commands never dispatch a nearby operat
     assert.match(output,/\/omniroute/);assert.doesNotMatch(output,/private-marker/);
   }
   assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
+});
+
+test('management-key observability commands mount only when OMNIROUTE_MANAGEMENT_API=true',async()=>{
+  const off=await session({...environment});
+  assert.equal(off.complete('usage run').length,0);
+  assert.equal(off.complete('route explain').length,0);
+  assert.equal(off.complete('online analytics').length,0);
+
+  const on=await session({...environment,OMNIROUTE_MANAGEMENT_API:'true'});
+  assert.ok(on.complete('usage run').some(item=>item.value==='usage run'));
+  assert.ok(on.complete('usage cache-health').some(item=>item.value==='usage cache-health'));
+  assert.ok(on.complete('usage combo-health').some(item=>item.value==='usage combo-health'));
+  assert.ok(on.complete('usage cache-stats').some(item=>item.value==='usage cache-stats'));
+  assert.ok(on.complete('route explain').some(item=>item.value==='route explain'));
+  assert.ok(on.complete('online analytics').some(item=>item.value==='online analytics'));
 });
 
 test('migration hints point to enabled equivalents without copying old arguments or executing the new action',async()=>{
@@ -248,4 +263,19 @@ test('old command input is consumed locally, not rerouted or sent as a prompt, w
     '/usage','/login omniroute','/omniroute usage','Please explain /omniroute-model'])
     assert.equal(await h.input({source:'interactive',text}),undefined);
   assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
+});
+
+test('management-key observability commands mount only when OMNIROUTE_MANAGEMENT_API=true',async()=>{
+  const off=await session({...environment});
+  assert.equal(off.complete('usage run').length,0);
+  assert.equal(off.complete('route explain').length,0);
+  assert.equal(off.complete('online analytics').length,0);
+
+  const on=await session({...environment,OMNIROUTE_MANAGEMENT_API:'true'});
+  assert.ok(on.complete('usage run').some(item=>item.value==='usage run'));
+  assert.ok(on.complete('usage cache-health').some(item=>item.value==='usage cache-health'));
+  assert.ok(on.complete('usage combo-health').some(item=>item.value==='usage combo-health'));
+  assert.ok(on.complete('usage cache-stats').some(item=>item.value==='usage cache-stats'));
+  assert.ok(on.complete('route explain').some(item=>item.value==='route explain'));
+  assert.ok(on.complete('online analytics').some(item=>item.value==='online analytics'));
 });

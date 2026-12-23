@@ -121,7 +121,7 @@ const checkFields=[['Embedding API root','embeddingApiUrl'],['Embedding model','
  ['Memory LLM mode','llmMode'],['Embeddings disabled','noEmbeddings'],['Embedding input type','embeddingInputType'],['Polyphonic recall','polyphonicRecall'],
  ['Enhanced recall','enhancedRecall'],['Proactive linking','proactiveLinking'],['Recall relevance','recallRelevance'],['Memory debug','debug']] as const;
 
-/** Never open a bank or call status: on 19.8.4 even native Mnemopi status can reopen a failed worker. */
+/** Inspect local overlay/provenance checks alongside read-only native ctx.memory.status() (safe on OMP >=19.8.10). */
 export async function inspectMemorySettings(ctx:ExtensionContext,profileDir:string|undefined,apiRoot:string,current:()=>boolean):Promise<string|undefined>{
  try {
   const scope=await memoryScope(ctx,profileDir,current);
@@ -137,7 +137,7 @@ export async function inspectMemorySettings(ctx:ExtensionContext,profileDir:stri
   }
   const backend=reading('memory.backend'),prefix=reading('mnemopi.embeddingQueryPrefix');
   if(!backend || !prefix)return;
-  const lines=['Native memory check · local configuration evidence only'];
+  const lines=['Native memory check · local configuration evidence & read-only status'];
   const files=settings.getConfigFiles(),candidates=files.filter(file=>dirname(file)===dir && overlayName.test(basename(file)));
   const candidate=candidates[0];
   const pattern=candidate && overlayName.exec(basename(candidate));
@@ -166,8 +166,27 @@ export async function inspectMemorySettings(ctx:ExtensionContext,profileDir:stri
    else lines.push('Overlay: active profile file matches the expected launch shape and is last.');
   }
   if(backend.value==='mnemopi'){
-   lines.push(`Native backend: Mnemopi (${backend.source}); read-only live status unsupported here; worker readiness unverified.`);
-   lines.push(`Native memory interface: ${typeof ctx.memory?.status==='function'?'available':'unavailable'}. Open /memory for deliberate native status.`);
+   if(typeof ctx.memory?.status==='function'){
+    let live:Awaited<ReturnType<NonNullable<ExtensionContext['memory']>['status']>>|undefined;
+    try{live=await ctx.memory.status();}catch{/* Read-only probe failure must not block local checks. */}
+    if(!scope.ready())return;
+    if(live){
+     lines.push(`Native backend: Mnemopi (${backend.source}); active: ${live.active?'yes':'no'}, writable: ${live.writable?'yes':'no'}, searchable: ${live.searchable?'yes':'no'}.`);
+     const counts=[
+      typeof live.workingCount==='number' && Number.isSafeInteger(live.workingCount)?`working ${live.workingCount}`:undefined,
+      typeof live.episodicCount==='number' && Number.isSafeInteger(live.episodicCount)?`episodic ${live.episodicCount}`:undefined,
+      typeof live.tripleCount==='number' && Number.isSafeInteger(live.tripleCount)?`triples ${live.tripleCount}`:undefined,
+     ].filter(Boolean);
+     if(counts.length)lines.push(`Native memory counts: ${counts.join(', ')}.`);
+     const retainConfigured=typeof live.retainBank==='string' && live.retainBank.trim().length>0;
+     const recallCount=Array.isArray(live.recallBanks)?live.recallBanks.filter(b=>typeof b==='string' && b.trim().length>0).length:0;
+     if(retainConfigured || recallCount>0)lines.push(`Native memory banks: retain=${retainConfigured?'configured':'none'}, recall=${recallCount}.`);
+    }else{
+     lines.push(`Native backend: Mnemopi (${backend.source}); live read-only status unavailable.`);
+    }
+   }else{
+    lines.push(`Native backend: Mnemopi (${backend.source}); native memory interface unavailable. Open /memory for status.`);
+   }
   }else lines.push(backend.value===undefined?'Native backend: unverified; status skipped.':'Native backend: not Mnemopi; status skipped.');
   if(expected){
    for(const [label,key] of checkFields){

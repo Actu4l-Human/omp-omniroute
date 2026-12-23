@@ -95,6 +95,7 @@ async function drillIn(op:Operation,catalog:Catalog,selected:ShortlistRow):Promi
       const {variant,frameSize}=mapping.snapcompactShape;
       add('OMP Snapcompact shape',`${variant}${frameSize?` · edge ${frameSize}px`:''} · configured, not observed`);
     }
+    if(mapping.premiumMultiplier!==undefined)add('Premium multiplier',`${mapping.premiumMultiplier}x`);
     const limits=mapping.effectiveContext;
     if(limits){
       add('Gateway declared context length',limits.declaredContext);

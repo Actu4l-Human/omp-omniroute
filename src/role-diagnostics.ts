@@ -377,7 +377,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  }
  const liveProjection=live && ids.size?mapCatalog({data:live.payload.data.filter(row=>{
   const id=asRecord(row)?.id;return typeof id==='string' && ids.has(id);
- })},config,live.overrides,true):undefined;
+ })},config,live.overrides):undefined;
  const liveModels=new Map<string,Map<Kind,Catalog['models'][number]>>();
  for(const model of liveProjection?.models??[]){
   const kind=kindOf(model.kind);

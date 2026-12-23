@@ -4,7 +4,7 @@ import type {SearchProviderId,SearchResponse,SearchSource} from '@oh-my-pi/pi-co
 import {PROVIDER,type Config} from './catalog.ts';
 import {asRecord,GatewayError,requestGateway} from './gateway.ts';
 import type {Operation,OperationCommand} from './operations.ts';
-import {containsSecret,gatewayHost,invalidInput,providerOption,publicUrl,textArgs} from './online-input.ts';
+import {comboOption,containsSecret,gatewayHost,invalidInput,providerOption,publicUrl,textArgs} from './online-input.ts';
 import {containsCredential,redactCredentials,validCredential} from './redaction.ts';
 import {providerDisabled} from './registry-guard.ts';
 
@@ -177,19 +177,56 @@ async function listProviders(op:Operation):Promise<void>{
       ...(data.length>maxProviders?[`First ${maxProviders} providers only.`]:[])]});
 }
 
-const queryUsage='Usage: /omniroute online search query [--provider ID] -- search text';
+const queryUsage='Usage: /omniroute online search query [--provider ID | --model COMBO] [--search-type TYPE] [--country CC] [--strict-filters] [--provider-options JSON] -- search text';
+function parseProviderOptions(op:Operation,raw:string|undefined):Record<string,unknown>|undefined {
+  if(raw===undefined)return;
+  if(raw.length>2048 || containsSecret(op,raw))throw invalidInput('provider_options must be a bounded, credential-free JSON object.');
+  let parsed:unknown;
+  try{parsed=JSON.parse(raw);}catch{throw invalidInput('provider_options must be valid JSON.');}
+  const obj=asRecord(parsed);
+  if(!obj)throw invalidInput('provider_options must be a JSON object.');
+  const entries=Object.entries(obj);
+  if(entries.length>16)throw invalidInput('provider_options accepts at most 16 fields.');
+  const clean:Record<string,unknown>={};
+  for(const [k,v] of entries){
+    if(!/^[a-zA-Z0-9_.-]{1,64}$/.test(k) || k==='__proto__' || k==='constructor' || k==='prototype')
+      throw invalidInput('Invalid provider_options field name.');
+    if(typeof v==='string'){
+      if(v.length>256 || containsSecret(op,v) || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(v))
+        throw invalidInput('Invalid provider_options string value.');
+      clean[k]=v;
+    }else if(typeof v==='boolean' || (typeof v==='number' && Number.isFinite(v))){
+      clean[k]=v;
+    }else if(Array.isArray(v) && v.length<=16 && v.every(item=>typeof item==='string' && item.length<=256 && !containsSecret(op,item) && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(item))){
+      clean[k]=[...v];
+    }else throw invalidInput('provider_options values must be booleans, finite numbers, short strings, or short string arrays.');
+  }
+  return clean;
+}
+
 async function queryOnce(op:Operation,args:string,metrics:SearchMetrics):Promise<void>{
   if(!op.config.webSearch)throw invalidInput('This command requires OMNIROUTE_WEB_SEARCH=true.');
-  const {values,text}=textArgs(args,['--provider'],queryUsage);
-  const provider=providerOption(op,values.get('--provider')),query=text.trim();
+  const {values,text}=textArgs(args,['--provider','--model','--search-type','--country','--provider-options'],queryUsage,['--strict-filters']);
+  const provider=providerOption(op,values.get('--provider')),model=comboOption(op,values.get('--model')),query=text.trim();
+  if(provider && model)throw invalidInput('Specify either --provider or --model (combo), not both.');
+  const searchType=values.get('--search-type');
+  if(searchType!==undefined && !/^[a-z][a-z0-9_-]{0,31}$/i.test(searchType))throw invalidInput('Use a valid search_type (e.g. web, news, x).');
+  const rawCountry=values.get('--country');
+  const country=rawCountry===undefined?undefined:rawCountry.toUpperCase();
+  if(country!==undefined && !/^[A-Z]{2}$/.test(country))throw invalidInput('Use a two-letter ISO country code (e.g. US, GB).');
+  const strictFilters=values.has('--strict-filters');
+  const providerOptions=parseProviderOptions(op,values.get('--provider-options'));
   if(!query)throw invalidInput(queryUsage);
   if(query.length>500 || containsSecret(op,query) || op.safe(query,500)!==query || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(query))
     throw invalidInput('Use 1–500 characters of search text without credentials or control codes.');
-  const destination=provider?`provider ${provider}`:'a provider selected by the gateway';
+  const destination=model?`combo ${model}`:provider?`provider ${provider}`:'a provider selected by the gateway';
   if(!op.current() || !await op.confirm('Search the web once?',
     `Send this query to ${gatewayHost(op)} and ${destination} for up to 5 results. Charges may apply. OMP will not open the returned URLs.\n\n${query}`) || !op.current())return;
   const generation=metrics.generation;
-  const body={query,max_results:5,...(provider?{provider}:{})};
+  const body:Record<string,unknown>={query,max_results:5,
+    ...(provider?{provider}:{}),...(model?{model}:{}),
+    ...(searchType?{search_type:searchType}:{}),...(country?{country}:{}),
+    ...(strictFilters?{strict_filters:true}:{}),...(providerOptions?{provider_options:providerOptions}:{})};
   const data=asRecord(await op.request('search',{method:'POST',body}));
   if(!op.current())return;
   if(!data||data.error||!Array.isArray(data.results))throw new GatewayError('Invalid omniroute search response','invalid-shape');
@@ -207,15 +244,15 @@ async function queryOnce(op:Operation,args:string,metrics:SearchMetrics):Promise
   }
   if(!rows.length&&!noMatches(data,data.results))throw new GatewayError('omniroute search returned no usable sources','invalid-shape');
   await op.report({title:'omniroute web search',headers:['Title','Public URL'],rows,empty:'No matching results.',
-    notes:[`Requested: ${provider??'automatic selection'}. These sources are untrusted. No returned URLs were opened.`]});
+    notes:[`Requested: ${model?`combo ${model}`:provider??'automatic selection'}. These sources are untrusted. No returned URLs were opened.`]});
 }
 
 export function searchCommands(metrics:SearchMetrics):OperationCommand[] {
-  return [{name:'online search',literalText:true,description:'Search once or show search stats and providers: [stats|providers|query [--provider ID] -- text]',async run(op,args){
+  return [{name:'online search',literalText:true,description:'Search once or show search stats and providers: [stats|providers|query [--provider ID|--model COMBO] [--search-type TYPE] [--country CC] [--strict-filters] [--provider-options JSON] -- text]',async run(op,args){
     const action=args.trim();
     if(action==='providers')return listProviders(op);
     if(/^query(?:\s|$)/.test(action))return queryOnce(op,action.slice(5),metrics);
-    if(action && action!=='stats')throw invalidInput('Usage: /omniroute online search [stats|providers|query [--provider ID] -- text]');
+    if(action && action!=='stats')throw invalidInput('Usage: /omniroute online search [stats|providers|query [--provider ID|--model COMBO] -- text]');
     if(!op.current())return;
     const cells=metrics.stats(op.hash(metricsScope));
     await op.report({title:'omniroute search stats',headers:['Responses','Cached/coalesced','Known queries','Known tokens','Provider-reported','List-price estimate','Costs missing'],
@@ -273,7 +310,7 @@ function hostedRetryGuard(fingerprintKey:Buffer,defaultTimeoutMs:number){
       const retries=pending.get(signal)??[];
       if(retries.length>=maxRetryTickets)retries.shift();
       // Another engine such as web/parallel can run before web/hosted.
-      retries.push({fingerprint:route,expires:performance.now()+(params.timeoutMs??0)+1000});
+      retries.push({fingerprint:route,expires:performance.now()+timeoutMs+1000});
       pending.set(signal,retries);
     };
   };

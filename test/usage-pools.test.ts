@@ -246,3 +246,24 @@ test('quota lending completion suggests verbs, not providers or pool references 
   assert.deepEqual(command.complete?.('w'),['withdraw']);
   assert.deepEqual(command.complete?.('lend codex '),[]);
 });
+
+test('quota pools display availableModels and anonymized peer members safely',async()=>{
+  const h=operation(true,{respond:()=>({
+    ...fixture,
+    availableModels:['cx/gpt-6.2-sol','cx/test-secret-model'],
+    pools:[pool({
+      availableModels:['cx/gpt-6-luna'],
+      members:[{slot:1,consumed:12.5,isYou:true},{slot:2,consumed:40,isYou:false},{slot:'test-secret',consumed:5,isYou:false}],
+      dimensions:[{window:'daily',unit:'usd',limit:100,yourShare:{fairShare:50,remaining:37.5,consumed:12.5,status:'ok'},
+        members:[{slot:'#1',consumed:12.5,isYou:true},{slot:'#2',consumed:20,isYou:false}]}],
+    })],
+  })});
+  await command.run(h.op,'codex');
+  assert.equal(h.reports.length,1);
+  const serialized=JSON.stringify(h.reports[0]);
+  assert.match(serialized,/cx\/gpt-6\.2-sol/);
+  assert.match(serialized,/cx\/gpt-6-luna/);
+  assert.match(serialized,/Peer #1 \(you\): \$12\.5/);
+  assert.match(serialized,/Peer #2: \$20/);
+  assert.doesNotMatch(serialized,/test-secret/);
+});

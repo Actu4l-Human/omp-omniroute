@@ -360,3 +360,23 @@ test('health fetches only key-scoped metadata for an exact ID and projects allow
   await assert.rejects(f.call('health',{model:'unknown'}),/exact/i);
   assert.equal(f.calls.length,1);
 });
+
+test('memory multimodal lists models and creates multimodal embeddings with consent',async()=>{
+  const list=fixture(()=>({data:[{id:'jina-ai/jina-clip-v2',input_modalities:['text','image']}]}));
+  await list.run('multimodal','models');
+  assert.equal(list.calls[0]?.path,'multimodal-embeddings');
+  assert.equal(list.calls[0]?.options.method,'GET');
+  assert.deepEqual(list.reports[0]?.rows[0]?.cells,['jina-ai/jina-clip-v2','text, image']);
+
+  const embed=fixture(()=>({data:[{index:0,embedding:[0.25,0.75]}]}));
+  await embed.run('multimodal','embed jina-ai/jina-clip-v2 -- sample caption');
+  assert.equal(embed.approvals.length,1);
+  assert.equal(embed.calls[0]?.path,'multimodal-embeddings');
+  assert.equal(embed.calls[0]?.options.method,'POST');
+  assert.deepEqual(embed.calls[0]?.options.body,{
+    model:'jina-ai/jina-clip-v2',
+    input:[{type:'text',text:'sample caption'}],
+    encoding_format:'float',
+  });
+  assert.deepEqual(embed.reports[0]?.rows[0]?.cells,['jina-ai/jina-clip-v2','1','2']);
+});

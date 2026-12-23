@@ -2,7 +2,9 @@ import {catalogKind,isModelId} from './catalog-row.ts';
 import {asRecord} from './gateway.ts';
 
 export type MigrationReason='legacy-stacked-alias'|'retired-claude-web'|
- 'retired-copilot-mai-code-1.1-flash'|'retired-tencent-aistudio-web';
+ 'retired-copilot-mai-code-1.1-flash'|'retired-tencent-aistudio-web'|
+ 'retired-tinycms-web'|'retired-felo-web'|'retired-gemini-cli'|
+ 'retired-qwen-web'|'retired-logfare'|'retired-cgpt-web'|'retired-microsoft-designer-web';
 export interface MigrationHint {reason?:MigrationReason;suggestedId?:string}
 
 type CatalogRow=Record<string,unknown>;
@@ -11,6 +13,20 @@ type ExactRow=(id:string)=>CatalogRow|undefined;
 const retiredClaude:Readonly<Record<string,true>>={'claude-fable-5-1':true,'claude-fable-5':true,'claude-opus-5':true,
  'claude-opus-4-8':true,'claude-opus-4-7':true,'claude-opus-4-6':true,'claude-sonnet-4-6':true,'claude-haiku-4-5-20251001':true};
 const retiredMAI='mai-code-1.1-flash',replacementMAI='mai-code-2-flash';
+type RetiredProviderReason=Exclude<MigrationReason,'legacy-stacked-alias'|'retired-claude-web'|'retired-copilot-mai-code-1.1-flash'>;
+const retiredProviderAliases:Readonly<Record<RetiredProviderReason,readonly string[]>>={
+ 'retired-tencent-aistudio-web':['tasw','tencent-aistudio-web'],
+ 'retired-tinycms-web':['tcw','tinycms-web'],
+ 'retired-felo-web':['felo','felo-web'],
+ 'retired-gemini-cli':['gemini-cli'],
+ 'retired-qwen-web':['qw','qwen-web'],
+ 'retired-logfare':['logfare'],
+ 'retired-cgpt-web':['cgpt-web'],
+ 'retired-microsoft-designer-web':['msdesigner','microsoft-designer-web'],
+};
+const retiredPrefixReason=new Map<string,RetiredProviderReason>(
+ Object.entries(retiredProviderAliases).flatMap(([reason,prefixes])=>prefixes.map(prefix=>[prefix,reason as RetiredProviderReason] as const)),
+);
 const reviewedAliases:Record<string,string>={cc:'claude',trk:'tokenrouter'};
 const routeSuffix=/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
 
@@ -20,7 +36,8 @@ export function retiredSelectorReason(id:string):MigrationReason|undefined {
  const prefix=id.slice(0,slash),bare=id.slice(slash+1);
  if((prefix==='cw' || prefix==='claude-web') && Object.hasOwn(retiredClaude,bare))return 'retired-claude-web';
  if((prefix==='gh' || prefix==='github') && bare===retiredMAI)return 'retired-copilot-mai-code-1.1-flash';
- if((prefix==='tasw' || prefix==='tencent-aistudio-web') && routeSuffix.test(bare))return 'retired-tencent-aistudio-web';
+ const retiredProvider=retiredPrefixReason.get(prefix);
+ if(retiredProvider && routeSuffix.test(bare))return retiredProvider;
 }
 
 /** Only the consolidated API prefix changed, not the Coding or Web routes. */
@@ -84,7 +101,7 @@ export function modelMigration(id:string,visible:Pick<ReadonlySet<string>,'has'>
  }
  if(retired){
   const bare=id.slice(id.indexOf('/')+1);
-  const aliases=retired==='retired-claude-web'?['cw','claude-web']:['tasw','tencent-aistudio-web'];
+  const aliases=retired==='retired-claude-web'?['cw','claude-web']:retiredProviderAliases[retired as RetiredProviderReason];
   if(!aliases.some(prefix=>visible.has(`${prefix}/${bare}`)))return {reason:retired};
   return;
  }

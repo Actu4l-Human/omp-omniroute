@@ -2,7 +2,7 @@ import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,type Config} from './catalog.ts';
 import {fetchModelPresence,type ModelPresence} from './model-lookup.ts';
-import {fetchModelHealth,runDoctor,type DoctorReport} from './doctor.ts';
+import {fetchModelHealth,runDoctor,runLivenessProbe,type DoctorReport} from './doctor.ts';
 import {summarizeRequests} from './history.ts';
 import {providerDisabled,stableOperatorKey} from './registry-guard.ts';
 import {branchRevision} from './recovery.ts';
@@ -501,9 +501,11 @@ export function registerDiagnosticCommands(
     },
   });
   let activeDoctor:AbortController|undefined;
-  add('doctor',{description:`Check OMP roles, local overrides, catalog evidence, version, health and permissions. ${quotaWarning}`,
+  add('doctor',{description:`Check OMP roles, local overrides, catalog evidence, version, health and permissions (or 'probe' for fast HEAD /v1/models liveness). ${quotaWarning}`,
+    getArgumentCompletions:prefix=>completions(prefix.trimStart(),['probe']),
     handler:async(args,ctx)=>{
-      if(args.trim()){show(ctx,'Usage: /omniroute doctor','warning');return;}
+      const trimmed=args.trim();
+      if(trimmed && trimmed!=='probe'){show(ctx,'Usage: /omniroute doctor [probe]','warning');return;}
       // A newer local credential failure must supersede even an in-flight successful probe.
       const previous=activeDoctor;
       const attempt=activeDoctor=new AbortController();
@@ -514,8 +516,14 @@ export function registerDiagnosticCommands(
         if(!current()){show(ctx,'omniroute is no longer the active provider source. Check /omniroute setup.','warning');return;}
         const key=await resolveKey(attempt.signal);
         if(!current())return;
-        const ready=key && provider?!!ctx.models && provider.readiness(ctx):undefined;
         const requestFetch=guardedFetch(current,signal,attempt.signal);
+        if(trimmed==='probe'){
+          const liveness=await runLivenessProbe(settings(),key,requestFetch,env.OMNIROUTE_API_KEY);
+          if(!current())return;
+          show(ctx,liveness,liveness.ok?'info':'error',key);
+          return;
+        }
+        const ready=key && provider?!!ctx.models && provider.readiness(ctx):undefined;
         const report=await runDoctor(settings(),key,requestFetch,ready,env.OMNIROUTE_API_KEY,{ctx,provider,tools:pi});
         if(!current() && (!key || await resolveKey(attempt.signal)!==key))return;
         if(!current())return;

@@ -10,7 +10,6 @@ export function wireVision(model:Model):boolean|undefined {
  switch(model.api){
   case 'openai-completions':case 'openai-responses':case 'anthropic-messages':
    return native?.sendsImageInputOnWire?.(model);
-  // The legacy cache adapter rewrites its descriptor before delegation.
   default:return undefined;
  }
 }

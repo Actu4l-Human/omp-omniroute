@@ -973,7 +973,7 @@ test('compression changes do not enable paid features or accept arbitrary gatewa
   for(const value of ['engine:unknown','engine: rtk']){
     await command.handler('setup controls compression '+value,h.ctx);
     assert.equal(h.noticeTypes.at(-1),'warning');
-    assert.equal(h.notices.at(-1),'Usage: /omniroute setup controls [json] or [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts] [on|off] or compression [inherit|default|off|safe|allow-lossy|engine:<id>]');
+    assert.equal(h.notices.at(-1),'Usage: /omniroute setup controls [json] or [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts|background-priority] [on|off] or compression [inherit|default|off|safe|allow-lossy|engine:<id>]');
   }
   await command.handler('setup controls json',h.ctx);
   assert.equal(JSON.parse(h.notices.at(-1)!).compression,'inherit');

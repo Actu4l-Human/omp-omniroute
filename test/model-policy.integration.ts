@@ -18,7 +18,8 @@ import type {Operation} from '../src/operations.ts';
 import {credentialDigest} from '../src/redaction.ts';
 import {localStore} from '../src/local-store.ts';
 import {applyVoiceDefaults} from '../src/voices.ts';
-import {inspectLocalModel} from '../src/model-inspector.ts';
+import {inspectLocalModel,chooseModel} from '../src/model-inspector.ts';
+import {pickOperationLabel} from '../src/operation-picker.ts';
 import {showPreflight} from '../src/preflight.ts';
 import type {OperationReport} from '../src/operations.ts';
 
@@ -29,7 +30,7 @@ test('effective model inspection follows native context policy, and its tier pre
    fetch:async()=>{throw new Error('Unexpected registry network');}});
  const env=readConfig({OMNIROUTE_BASE_URL:url}),id='cx/gpt-6.2';
  const catalog=mapCatalog({data:[{id,owned_by:'codex',context_length:128000,max_output_tokens:8192,
-   pricing:{input:2,output:8,long_context:{threshold:64000,inclusive:true,input:4,output:12}}}]},env,{},true);
+   pricing:{input:2,output:8,long_context:{threshold:64000,inclusive:true,input:4,output:12}}}]},env);
  const reports:OperationReport[]=[];
  const current=()=>registry.fitContextWindow(registry.find('omniroute',id)!,settings);
  const ctx={models:{current,list:()=>registry.getAvailable()},modelRegistry:registry,getContextBreakdown:async()=>({
@@ -78,7 +79,7 @@ test('exact native Vision diagnostics agree with image encoding on official and 
    fetch:async()=>{throw new Error('Unexpected registry network');}});
  const flash={id:'ds/deepseek-v4-flash',owned_by:'deepseek',input_modalities:['text','image'],capabilities:{vision:true,tool_calling:true}};
  const mirror={...flash,id:'vendor/deepseek-v4-flash',owned_by:'vendor',custom:true};
- const catalog=mapCatalog({data:[flash,mirror]},config,{},true);
+ const catalog=mapCatalog({data:[flash,mirror]},config);
  const ctx={modelRegistry:registry,models:{list:()=>registry.getAvailable()}} as unknown as ExtensionContext;
  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
  try{
@@ -118,7 +119,7 @@ const source={id:'relay/large',owned_by:'relay',custom:true,api_format:'response
 const models={data:[{id:speaker,type:'audio',subtype:'speech',owned_by:'elevenlabs'},source,
   {id:'relay/small',context_length:4096},{id:'relay/compact',context_length:2048}]};
 const catalog=()=>mapCatalog(models,config,{'relay/small':{max_context_window:8192,context_promotion_target:'omniroute/relay/large',compaction_model:'omniroute/relay/compact'},
-  'relay/large':{api:'openai-responses',verified_audio_input:true,verified_video_read:true}},true,{fresh:true,trustedOverrides:true});
+  'relay/large':{api:'openai-responses',verified_audio_input:true,verified_video_read:true}},{fresh:true,trustedOverrides:true});
 
 test('the real registry preserves reviewed cache metadata without warming or enabling ambient compaction',async()=>{
  const root=await mkdtemp(join(tmpdir(),'omniroute-model-policy-')),auth=await AuthStorage.create(':memory:');
@@ -130,7 +131,7 @@ test('the real registry preserves reviewed cache metadata without warming or ena
    {id:v1,...responses},{id:v2,...responses},{id:'relay/unknown',owned_by:'relay',pricing,prompt_cache:{short:300}}];
  try{
   const catalog=mapCatalog({data},{...config,remoteCompaction:true},{[claude]:{prompt_cache:{short:0,long:3600}},
-    [override]:{tokenizer:'cl100k'},[v1]:{remote_compaction:'v1'},[v2]:{remote_compaction:'v2'}},true,
+    [override]:{tokenizer:'cl100k'},[v1]:{remote_compaction:'v1'},[v2]:{remote_compaction:'v2'}},
     {fresh:true,trustedOverrides:true});
   registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>catalog.models},root);
   await registry.refreshRuntimeProviders('online');
@@ -187,4 +188,69 @@ test('native registry retains a confirmed speech default, per-request voice wins
   expect(parts).toContainEqual({type:'input_audio',audio_url:'data:audio/wav;base64,QUJD'});
   expect(parts).toContainEqual({type:'input_video_reference',execution:'client',video_id:'local_video'});
  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+});
+
+test('Bun non-private pickers delegate fallback pagination to OMP native searchSelect()',async()=>{
+  const labels=Array.from({length:40},(_,i)=>`entry-${i}`);
+  let selectCalls=0,inputCalls=0;
+  const picked=await pickOperationLabel({
+    current:()=>true,signal:new AbortController().signal,notify:()=>{},
+    ctx:{ui:{
+      select:async(_title:string,options:string[])=>{
+        selectCalls++;
+        if(selectCalls===1){expect(options).toContain('Search choices…');return 'Search choices…';}
+        return options.find(item=>item==='entry-38');
+      },
+      input:async()=>{inputCalls++;return 'entry-38';},
+      notify:()=>{},setStatus:()=>{},
+    }} as unknown as ExtensionContext,
+  },'Pick entry',labels);
+  expect(picked).toBe('entry-38');
+  expect(selectCalls).toBe(2);
+  expect(inputCalls).toBe(1);
+
+  const cat=mapCatalog({data:[{id:'cx/alpha'},{id:'cx/target-beta'}]},config);
+  let modelSelects=0;
+  const chosen=await chooseModel({
+    mode:'rpc',ui:{
+      select:async(_title:string,options:string[])=>{
+        modelSelects++;
+        if(modelSelects===1){expect(options).toContain('Search models…');return 'Search models…';}
+        return options.find(item=>item.startsWith('omniroute/cx/target-beta'));
+      },
+      input:async()=>'target-beta',
+      notify:()=>{},setStatus:()=>{},
+    },
+  } as unknown as ExtensionContext,cat,undefined,()=>true);
+  expect(chosen).toMatchObject({id:'cx/target-beta',speech:false});
+});
+
+test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, premiumMultiplier and compat flags',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-v71-models-')),auth=await AuthStorage.create(':memory:');
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings:Settings.isolated(),
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  const astra={id:'cx/gpt-6.3-astra',owned_by:'codex',root:'gpt-6.3-astra',api_format:'responses',supported_endpoints:['responses'],
+    context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:272000,max_output_tokens:128000,
+    pricing:{input:2,output:8}};
+  const sonnet={id:'cc/claude-sonnet-5-6',owned_by:'claude',root:'claude-sonnet-5-6',api_format:'messages',supported_endpoints:['messages'],
+    pricing:{input:3,output:15}};
+  const copilot={id:'gh/gpt-6-luna',owned_by:'github',root:'gpt-6-luna',premium_multiplier:0.33,pricing:{input:1,output:2}};
+  const router={id:'openrouter/typesafe/jev-router',owned_by:'openrouter'};
+  const mapped=mapCatalog({data:[astra,sonnet,copilot,router]},{...config,codexWebsockets:true},{
+    [sonnet.id]:{server_compaction:true,snapcompact_shape:{variant:'8x8u-bw',frameSize:768}},
+  },{fresh:true,trustedOverrides:true});
+  try{
+    registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>mapped.models},root);
+    await registry.refreshRuntimeProviders('online');
+    const astraModel=registry.find('omniroute',astra.id)!;
+    expect(astraModel.maxContextWindow).toBe(872000);
+    expect(astraModel.preferWebsockets).toBe(true);
+    const sonnetModel=registry.find('omniroute',sonnet.id)!;
+    expect(sonnetModel.snapcompactShape).toEqual({variant:'8x8u-bw',frameSize:768});
+    expect(sonnetModel.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
+    const copilotModel=registry.find('omniroute',copilot.id)!;
+    expect(copilotModel.premiumMultiplier).toBe(0.33);
+    const routerModel=registry.find('omniroute',router.id)!;
+    expect(routerModel.compat).toMatchObject({modelRouter:true});
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });

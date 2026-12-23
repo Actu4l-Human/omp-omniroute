@@ -17,8 +17,12 @@ type GatewayPolicyCode=keyof typeof policyErrors;
 const operationErrors:Record<string,true>={
   model_not_found:true,persistent_stale_discovery:true,persistent_access_revoked:true,persistent_not_offered:true,persistent_version_mismatch:true,
   persistent_unsupported_transport:true,persistent_steering_unsupported:true,connection_unavailable:true,not_found:true,
+  PROVIDER_RETIRED:true,resource_pressure:true,
   LEASE_SCOPE_REQUIRED:true,LEASE_KEY_CONFIGURATION_INVALID:true,LEASE_CAPACITY_UNAVAILABLE:true,LEASE_FENCE_STALE:true,
   LEASE_CONNECTION_MISMATCH:true,LEASE_NO_ELIGIBLE_CONNECTION:true,LEASE_ELIGIBILITY_UNAVAILABLE:true,LEASE_MODEL_INVALID:true,
+};
+const errorReasons:Record<string,true>={
+  background_shed:true,connection_allowlist:true,quota_scope:true,allowlist_denied:true,model_not_allowed:true,
 };
 export const MODEL_UNAVAILABLE_MESSAGE='Model unavailable on this gateway route (model_not_supported)';
 export class GatewayError extends Error {
@@ -27,11 +31,14 @@ export class GatewayError extends Error {
   readonly policyCode?: GatewayPolicyCode;
   readonly serviceCode?:string;
   readonly retryAfterSeconds?:number;
-  constructor(message:string,code:GatewayErrorCode,status?:number,policyCode?:GatewayPolicyCode,serviceCode?:string,retryAfterSeconds?:number){
+  readonly reason?:string;
+  constructor(message:string,code:GatewayErrorCode,status?:number,policyCode?:GatewayPolicyCode,serviceCode?:string,retryAfterSeconds?:number,reason?:string){
     super(message);this.name='GatewayError';this.code=code;this.status=status;
     this.policyCode=policyCode;this.retryAfterSeconds=retryAfterSeconds;
     if(serviceCode && (Object.hasOwn(operationErrors,serviceCode) ||
-      serviceCode==='model_not_supported' && code==='http' && status===400))this.serviceCode=serviceCode;
+      serviceCode==='model_not_supported' && code==='http' && status===400 ||
+      serviceCode==='permission_denied' && code==='http' && status===403))this.serviceCode=serviceCode;
+    if(reason && Object.hasOwn(errorReasons,reason))this.reason=reason;
   }
 }
 const uuidV4=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -116,8 +123,8 @@ type SpecialtyPermissionScope='operation'|'model';
 
 /** Only these fixed permission hints can cross the background job error boundary. */
 export class SpecialtyPermissionError extends GatewayError {
-  constructor(status:401|403,scope:SpecialtyPermissionScope){
-    super(specialtyPermissionMessage(status,scope)!,'http',status);
+  constructor(status:401|403,scope:SpecialtyPermissionScope,serviceCode?:string,reason?:string){
+    super(specialtyPermissionMessage(status,scope)!,'http',status,undefined,serviceCode,undefined,reason);
   }
 }
 
@@ -130,9 +137,9 @@ export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissi
 
 /** Dispatch one request. Never retry a submission that may already have incurred a charge. */
 export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:string,fetchImpl:typeof fetch,
-  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string;idempotencyKey?:string}):Promise<{payload:unknown;headers:Headers;falRequestId?:string}> {
+  options:{body?:unknown;signal?:AbortSignal;timeoutMs?:number;jobId?:string;idempotencyKey?:string;priority?:'background'}):Promise<{payload:unknown;headers:Headers;falRequestId?:string}> {
   const {base,path}=gatewayBase(config);
-  const {jobId,signal,timeoutMs=config.timeoutMs,body,idempotencyKey}=options;
+  const {jobId,signal,timeoutMs=config.timeoutMs,body,idempotencyKey,priority}=options;
   if(idempotencyKey!==undefined && (endpoint!=='falSubmit' || asRecord(body)?.transport!=='queue' ||
     !/^omp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(idempotencyKey))){
     throw new GatewayError('Invalid Fal queue reservation','config');
@@ -147,7 +154,7 @@ export async function requestGateway(config:Config,endpoint:RequestEndpoint,key:
     base.search='?result=true';
   }else throw new GatewayError('Unsupported OmniRoute endpoint','config');
   return sendGatewayJson(base.toString(),key,fetchImpl,{
-    method:endpoint==='falStatus'?'GET':'POST',body,signal,timeoutMs,falSubmit:endpoint==='falSubmit',idempotencyKey,
+    method:endpoint==='falStatus'?'GET':'POST',body,signal,timeoutMs,falSubmit:endpoint==='falSubmit',idempotencyKey,priority,
     maxBytes:endpoint==='search'?MAX_JSON_BYTES:MAX_MEDIA_BYTES,permissionScope:endpoint==='falStatus'?'operation':'model',
   });
 }
@@ -175,18 +182,28 @@ export interface OperationOptions {
   response?:'json'|'text'|'bytes'|'auto';
   timeoutMs?:number;
   maxBytes?:number;
+  priority?:'background';
 }
 
 // Paths are relative to the configured /v1 surface. No host, escaped path,
-// management endpoint, absolute fallback or server-supplied URL is accepted.
-const getPath=/^(?:combos|search|fal\/models|models\/(?!health$)[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}(?:\/[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}){0,5}|auto-combo\/[a-zA-Z0-9:_-]{1,128}\/candidates|explain\/routing|me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|responses\/[a-zA-Z0-9_-]{1,128}|files(?:\/[a-zA-Z0-9_-]{1,160}(?:\/content)?)?|batches(?:\/[a-zA-Z0-9_-]{1,160})?|images\/upscale|music\/generations|voices|providers\/fishaudio\/voices)$/;
-const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|segment|ocr|images\/upscale|audio\/translations|music(?:\/generations)?|sound-generation)$/;
-const deletePath=/^(?:batches\/batch_[a-f0-9]{24}|files\/file-[a-f0-9]{24}|fal\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/;
-const patchPath=/^me\/quota\/[a-z0-9][a-z0-9._-]{0,63}$/;
+// absolute fallback or server-supplied URL is accepted. Management endpoints
+// require explicit opt-in via config.managementApi.
+const voiceIdPattern='[A-Za-z0-9_-]{1,128}';
+const getPath=/^(?:combos|search|fal\/models|models\/(?!health$)[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}(?:\/[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}){0,5}|auto-combo\/[a-zA-Z0-9:_-]{1,128}\/candidates|explain\/routing|me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|responses\/[a-zA-Z0-9_-]{1,128}|files(?:\/[a-zA-Z0-9_-]{1,160}(?:\/content)?)?|batches(?:\/[a-zA-Z0-9_-]{1,160})?|images\/upscale|music\/generations|voices|providers\/fishaudio\/voices(?:\/[A-Za-z0-9_-]{1,128})?|video-bridge\/drilldown|multimodal-embeddings|ws)$/;
+const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|segment|ocr|images\/upscale|audio\/translations|music(?:\/(?:generations|plan|detailed|stream|detailed\/stream))?|sound-generation|providers\/fishaudio\/voices|text-to-speech\/[A-Za-z0-9_-]{1,128}|speech-to-text|multimodal-embeddings)$/;
+const deletePath=/^(?:batches\/(?:batch_[a-f0-9]{24}|delete-completed)|files\/file-[a-f0-9]{24}|fal\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}|video-bridge\/drilldown|providers\/fishaudio\/voices\/[A-Za-z0-9_-]{1,128})$/;
+const patchPath=/^(?:me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|providers\/fishaudio\/voices\/[A-Za-z0-9_-]{1,128})$/;
+const managementGetPath=/^(?:api\/usage\/(?:by-run|route-explain\/[A-Za-z0-9._:-]{1,128}|cache-health|combo-health)|api\/cache\/stats|search\/analytics)$/;
+const managementDeletePath=/^api\/cache\/stats$/;
 const specialtyModelPaths:Record<string,true>={search:true,'web/fetch':true,'web/map':true,moderations:true,classify:true,
-  segment:true,ocr:true,'images/upscale':true,'audio/translations':true,music:true,'music/generations':true,'sound-generation':true,
-  embeddings:true,rerank:true};
-const specialtyReadPaths:Record<string,true>={search:true,'images/upscale':true,'music/generations':true,voices:true,'providers/fishaudio/voices':true};
+  segment:true,ocr:true,'images/upscale':true,'audio/translations':true,music:true,'music/generations':true,'music/plan':true,
+  'music/detailed':true,'music/stream':true,'music/detailed/stream':true,'sound-generation':true,'speech-to-text':true,
+  embeddings:true,'multimodal-embeddings':true,rerank:true};
+const specialtyReadPaths:Record<string,true>={search:true,'images/upscale':true,'music/generations':true,voices:true,
+  'providers/fishaudio/voices':true,'multimodal-embeddings':true};
+const voiceIdRegex=new RegExp(`^${voiceIdPattern}$`);
+const managementIdRegex=/^[A-Za-z0-9._:-]{1,128}$/;
+const drilldownHandleRegex=/^[A-Za-z0-9._:-]{1,160}$/;
 export function isRecoveryTicket(path:string):boolean{
   const prefix='quota-recoveries/';
   return path.startsWith(prefix) && uuidV4.test(path.slice(prefix.length));
@@ -215,13 +232,29 @@ function lendingBody(value:unknown):boolean{
 }
 
 function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,path:string,query:OperationOptions['query']):boolean{
-  if(query===undefined)return true;
-  if(method==='DELETE'||method==='PATCH'||path==='search')return false;
-  if(method!=='GET')return true;
-  if(/^(?:files|batches)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
-  if(path!=='fal/models' && path!=='batches' && path!=='files')return true;
+  if(query===undefined)return path!=='ws' && path!=='api/usage/by-run';
   if(!asRecord(query))return false;
   const keys=Object.keys(query);
+  if(method==='DELETE'){
+    return path==='video-bridge/drilldown' && keys.length===1 && keys[0]==='handle' && typeof query.handle==='string' && drilldownHandleRegex.test(query.handle);
+  }
+  if(method==='PATCH'||path==='search')return false;
+  if(method!=='GET')return true;
+  if(path==='ws')return keys.length===1 && keys[0]==='handshake' && query.handshake==='1';
+  if(path==='video-bridge/drilldown'){
+    const allowed=['handle','tier','start','end','limit','page'];
+    return typeof query.handle==='string' && drilldownHandleRegex.test(query.handle) &&
+      keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0);
+  }
+  if(path==='api/usage/by-run'){
+    return keys.length===1 && keys[0]==='run_id' && typeof query.run_id==='string' && query.run_id.length>0 && query.run_id.length<=160;
+  }
+  if(path==='api/usage/cache-health' || path==='api/usage/combo-health' || path==='api/cache/stats' || path==='search/analytics'){
+    const allowed=['range','window','days','limit','provider','model'];
+    return keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0 && query[k].length<=160);
+  }
+  if(/^(?:files|batches|api\/usage\/route-explain)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
+  if(path!=='fal/models' && path!=='batches' && path!=='files')return true;
   const allowed=path==='fal/models'?(keys.length===1 && keys[0]==='endpoint_id'?['endpoint_id']:['q','category','limit','cursor']):
     path==='files'?['limit','after','purpose']:['limit','after'];
   return keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0);
@@ -229,7 +262,11 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
 
 export async function requestOperation(config:Config,key:string,fetchImpl:typeof fetch,path:string,
   options:OperationOptions={},signal?:AbortSignal,leaseOwner?:string):Promise<unknown> {
-  const {method='GET',query,body,timeoutMs=config.timeoutMs,maxBytes=MAX_JSON_BYTES,response='json'}=options;
+  const {method='GET',query,body,timeoutMs=config.timeoutMs,maxBytes=MAX_JSON_BYTES,response='json',priority}=options;
+  const isManagement=(method==='GET' && managementGetPath.test(path)) || (method==='DELETE' && managementDeletePath.test(path));
+  if(isManagement && config.managementApi!==true){
+    throw new GatewayError('OmniRoute management API is disabled (set OMNIROUTE_MANAGEMENT_API=true to opt in)','config');
+  }
   const routes=method==='GET'?getPath:method==='POST'?postPath:method==='DELETE'?deletePath:method==='PATCH'?patchPath:undefined;
   const falStatus=method==='GET' && /^fal\/jobs\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(path) &&
     query?.result==='false' && Object.keys(query).length===1;
@@ -243,23 +280,25 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   const retrieval=!recover && method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !query;
   const health=method==='GET' && path==='models/health' && !!query?.ids && Object.keys(query).length===1;
   const search=method==='POST' && path==='search' && typeof asRecord(body)?.query==='string';
-  if(!falStatus && !retrieval && !recover && !ticket && !shortlist && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
-    method!=='POST' && method!=='PATCH' && body!==undefined || method==='PATCH' && !lendingBody(body) || path==='session-leases' && !leaseOwner ||
+  const validPatch=method!=='PATCH' || (path.startsWith('me/quota/')?lendingBody(body):!!asRecord(body));
+  if(!isManagement && !falStatus && !retrieval && !recover && !ticket && !shortlist && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
+    method!=='POST' && method!=='PATCH' && body!==undefined || !validPatch || path==='session-leases' && !leaseOwner ||
     leaseOwner!==undefined && (path!=='session-leases' || !/^vlo_[\w-]{43}$/.test(leaseOwner)) ||
     !Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>MAX_MEDIA_BYTES || timeoutMs>600_000){
     throw new GatewayError('Invalid omniroute operation or limit','config');
   }
   const {base,path:root}=gatewayBase(config);
-  base.pathname=`${root}/${path}`;
+  const expectedPath=path.startsWith('api/')?`${root.slice(0,-3)}/${path}`:`${root}/${path}`;
+  base.pathname=expectedPath;
   if(query)base.search=new URLSearchParams(query).toString();
-  if(base.pathname!==`${root}/${path}` || base.search.length>4096)throw new GatewayError('Invalid omniroute operation path','config');
-  const permissionScope=method==='POST' && Object.hasOwn(specialtyModelPaths,path)?'model':
+  if(base.pathname!==expectedPath || base.search.length>4096)throw new GatewayError('Invalid omniroute operation path','config');
+  const permissionScope=method==='POST' && (Object.hasOwn(specialtyModelPaths,path) || path.startsWith('text-to-speech/'))?'model':
     method==='GET' && Object.hasOwn(specialtyReadPaths,path)?'operation':undefined;
   const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
-    recovery:options.recovery,chatCompletions:path==='chat/completions',permissionScope});
+    recovery:options.recovery,chatCompletions:path==='chat/completions',permissionScope,priority});
   if(recover || ticket)options.onRecoveryResponse?.(result.status,result.headers.get('x-omniroute-recovery-state')==='completed');
   if(shortlist)options.onCatalogAvailability?.(catalogAvailability(result.headers));
-  if(retrieval && options.onServedModel){
+  if((retrieval || path==='multimodal-embeddings') && options.onServedModel){
     const served=result.headers.get('x-omniroute-model');
     if(served!==null)options.onServedModel(/^[a-z0-9][\w.:/+()-]{0,299}$/i.test(served) && !served.includes(key)?served:'');
   }
@@ -274,6 +313,152 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
     }
   }
   return result.payload;
+}
+
+/** Lightweight HEAD /v1/models liveness probe without building a full catalog payload. */
+export async function probeModels(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal):Promise<{status:number;headers:Headers}> {
+  const result=await sendGatewayJson(gatewayUrl(config,'models'),key,fetchImpl,{
+    method:'HEAD',signal,timeoutMs:config.timeoutMs,maxBytes:MAX_ERROR_BYTES,
+  });
+  return {status:result.status,headers:result.headers};
+}
+
+/** Probe Codex Responses WebSocket handshake readiness via GET /v1/ws?handshake=1. */
+export async function probeCodexWebsocket(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,signal?:AbortSignal):Promise<{payload:unknown;headers:Headers}> {
+  const {base,path}=gatewayBase(config);
+  base.pathname=`${path}/ws`;
+  base.search='?handshake=1';
+  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{
+    method:'GET',signal,timeoutMs:config.timeoutMs,maxBytes:MAX_JSON_BYTES,
+  });
+  return {payload:result.payload,headers:result.headers};
+}
+
+export interface VideoBridgeDrilldownQuery {
+  handle:string;
+  tier?:'preview'|'standard'|'detail';
+  start?:number;
+  end?:number;
+  limit?:number;
+  page?:number;
+}
+
+export async function getVideoBridgeDrilldown(config:Config,key:string,fetchImpl:typeof fetch,query:VideoBridgeDrilldownQuery,signal?:AbortSignal):Promise<unknown> {
+  if(!drilldownHandleRegex.test(query.handle))throw new GatewayError('Invalid video bridge drilldown handle','config');
+  const params:Record<string,string>={handle:query.handle};
+  if(query.tier!==undefined){
+    if(query.tier!=='preview' && query.tier!=='standard' && query.tier!=='detail')throw new GatewayError('Invalid drilldown tier','config');
+    params.tier=query.tier;
+  }
+  for(const [name,val] of [['start',query.start],['end',query.end],['limit',query.limit],['page',query.page]] as const){
+    if(val===undefined)continue;
+    if(typeof val!=='number' || !Number.isFinite(val) || val<0 || (name==='limit' && (!Number.isInteger(val) || val<1 || val>8)) ||
+      (name==='page' && (!Number.isInteger(val) || val<1)))throw new GatewayError(`Invalid drilldown ${name}`,'config');
+    params[name]=String(val);
+  }
+  return requestOperation(config,key,fetchImpl,'video-bridge/drilldown',{method:'GET',query:params},signal);
+}
+
+export async function deleteVideoBridgeDrilldown(config:Config,key:string,fetchImpl:typeof fetch,handle:string,signal?:AbortSignal):Promise<unknown> {
+  if(!drilldownHandleRegex.test(handle))throw new GatewayError('Invalid video bridge drilldown handle','config');
+  return requestOperation(config,key,fetchImpl,'video-bridge/drilldown',{method:'DELETE',query:{handle}},signal);
+}
+
+export async function deleteCompletedBatches(config:Config,key:string,fetchImpl:typeof fetch,signal?:AbortSignal):Promise<unknown> {
+  return requestOperation(config,key,fetchImpl,'batches/delete-completed',{method:'DELETE'},signal);
+}
+
+export async function createFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,body:FormData|Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
+  return requestOperation(config,key,fetchImpl,'providers/fishaudio/voices',{method:'POST',body,maxBytes:MAX_MEDIA_BYTES},signal);
+}
+
+export async function getFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,signal?:AbortSignal):Promise<unknown> {
+  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid Fish Audio voice ID','config');
+  return requestOperation(config,key,fetchImpl,`providers/fishaudio/voices/${voiceId}`,{method:'GET'},signal);
+}
+
+export async function updateFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,body:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
+  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid Fish Audio voice ID','config');
+  return requestOperation(config,key,fetchImpl,`providers/fishaudio/voices/${voiceId}`,{method:'PATCH',body},signal);
+}
+
+export async function deleteFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,signal?:AbortSignal):Promise<unknown> {
+  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid Fish Audio voice ID','config');
+  return requestOperation(config,key,fetchImpl,`providers/fishaudio/voices/${voiceId}`,{method:'DELETE'},signal);
+}
+
+export async function elevenLabsTextToSpeech(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,body:Record<string,unknown>,
+  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'>):Promise<Buffer> {
+  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid ElevenLabs voice ID','config');
+  return await requestOperation(config,key,fetchImpl,`text-to-speech/${voiceId}`,{
+    method:'POST',body,response:'bytes',maxBytes:options?.maxBytes??MAX_MEDIA_BYTES,timeoutMs:options?.timeoutMs,onHints:options?.onHints,
+  },signal) as Buffer;
+}
+
+export async function elevenLabsSpeechToText(config:Config,key:string,fetchImpl:typeof fetch,body:FormData|Record<string,unknown>,
+  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'>):Promise<unknown> {
+  return requestOperation(config,key,fetchImpl,'speech-to-text',{
+    method:'POST',body,response:'json',maxBytes:options?.maxBytes??MAX_MEDIA_BYTES,timeoutMs:options?.timeoutMs,onHints:options?.onHints,
+  },signal);
+}
+
+export type ElevenLabsMusicVariant='plan'|'detailed'|'stream'|'detailed/stream';
+export async function elevenLabsMusic(config:Config,key:string,fetchImpl:typeof fetch,variant:ElevenLabsMusicVariant,body:Record<string,unknown>,
+  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'>):Promise<unknown> {
+  if(variant!=='plan' && variant!=='detailed' && variant!=='stream' && variant!=='detailed/stream')
+    throw new GatewayError('Invalid ElevenLabs music variant','config');
+  return requestOperation(config,key,fetchImpl,`music/${variant}`,{
+    method:'POST',body,response:variant==='plan'?'json':'auto',maxBytes:options?.maxBytes??MAX_MEDIA_BYTES,timeoutMs:options?.timeoutMs,onHints:options?.onHints,
+  },signal);
+}
+
+export async function listMultimodalEmbeddings(config:Config,key:string,fetchImpl:typeof fetch,signal?:AbortSignal):Promise<unknown> {
+  return requestOperation(config,key,fetchImpl,'multimodal-embeddings',{method:'GET'},signal);
+}
+
+export async function createMultimodalEmbedding(config:Config,key:string,fetchImpl:typeof fetch,body:Record<string,unknown>,
+  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'|'onServedModel'>):Promise<unknown> {
+  return requestOperation(config,key,fetchImpl,'multimodal-embeddings',{
+    method:'POST',body,response:'json',maxBytes:options?.maxBytes??MAX_JSON_BYTES,timeoutMs:options?.timeoutMs,
+    onHints:options?.onHints,onServedModel:options?.onServedModel,
+  },signal);
+}
+
+export type ManagementEndpoint='usageByRun'|'routeExplain'|'cacheHealth'|'comboHealth'|'cacheStats'|'searchAnalytics';
+export async function requestManagement(config:Config,key:string|undefined,fetchImpl:typeof fetch,endpoint:ManagementEndpoint,
+  options:{id?:string;query?:Record<string,string>;method?:'GET'|'DELETE';signal?:AbortSignal;timeoutMs?:number}={}):Promise<{payload:unknown;headers:Headers}> {
+  if(config.managementApi!==true){
+    throw new GatewayError('OmniRoute management API is disabled (set OMNIROUTE_MANAGEMENT_API=true to opt in)','config');
+  }
+  const method=options.method??'GET';
+  if(method!=='GET' && !(method==='DELETE' && endpoint==='cacheStats')){
+    throw new GatewayError('Unsupported management HTTP method','config');
+  }
+  const {base,path:root}=gatewayBase(config);
+  const apiRoot=root.slice(0,-3);
+  let targetPath:string;
+  if(endpoint==='usageByRun'){
+    const runId=options.query?.run_id;
+    if(!runId || runId.length>160)throw new GatewayError('Invalid run_id for usage by-run query','config');
+    targetPath=`${apiRoot}/api/usage/by-run`;
+  }else if(endpoint==='routeExplain'){
+    if(!options.id || !managementIdRegex.test(options.id))throw new GatewayError('Invalid request ID for route-explain','config');
+    targetPath=`${apiRoot}/api/usage/route-explain/${options.id}`;
+  }else if(endpoint==='cacheHealth')targetPath=`${apiRoot}/api/usage/cache-health`;
+  else if(endpoint==='comboHealth')targetPath=`${apiRoot}/api/usage/combo-health`;
+  else if(endpoint==='cacheStats')targetPath=`${apiRoot}/api/cache/stats`;
+  else if(endpoint==='searchAnalytics')targetPath=`${root}/search/analytics`;
+  else throw new GatewayError('Unsupported management endpoint','config');
+  base.pathname=targetPath;
+  if(options.query){
+    base.search=new URLSearchParams(options.query).toString();
+    if(base.search.length>4096)throw new GatewayError('Invalid management query','config');
+  }
+  if(base.pathname!==targetPath)throw new GatewayError('Invalid management endpoint path','config');
+  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{
+    method,signal:options.signal,timeoutMs:options.timeoutMs??config.timeoutMs,maxBytes:MAX_JSON_BYTES,
+  });
+  return {payload:result.payload,headers:result.headers};
 }
 
 function encodeBody(value:unknown,maxBytes:number):string {
@@ -360,42 +545,72 @@ export async function readChatModelRejection(response:Response,signal?:AbortSign
   }
 }
 
+function parseRetryAfter(response:Response,status:number):number|undefined {
+  if(status!==429 && status!==503)return undefined;
+  const retry=response.headers.get('retry-after');
+  if(!retry || !/^\d{1,5}$/.test(retry))return undefined;
+  const wait=Number(retry);
+  return wait && wait<=86400?wait:undefined;
+}
+
 async function responseError(response:Response,signal:AbortSignal,expiresAt:number,max:number,operation:boolean,chatCompletions:boolean,
   permissionScope?:SpecialtyPermissionScope):Promise<GatewayError>{
   const {status}=response;
-  if(permissionScope && (status===401 || status===403)){
+  const wait=parseRetryAfter(response,status);
+  if(permissionScope && status===401){
     discardBody(response);
-    return new SpecialtyPermissionError(status,permissionScope);
+    return new SpecialtyPermissionError(401,permissionScope);
   }
   // Only the gateway's documented OpenAI error envelope and status/code pairs
   // are policy evidence. Never retain its message, details, labels or reset data.
-  if((status===400 || status===429 || operation && [401,403,404,409,503].includes(status)) && hasJsonErrorBody(response)){
+  const inspectEnvelope=[400,403,410,429,503].includes(status) || operation && [401,404,409].includes(status);
+  if(inspectEnvelope && hasJsonErrorBody(response)){
     try{
       const {payload}=await readResponse(response,Math.min(max,MAX_ERROR_BYTES),signal,expiresAt,true);
+      const envelope=asRecord(payload),err=asRecord(envelope?.error);
       const rejection=chatCompletions?modelRejection(status,payload):undefined;
       if(rejection)return new GatewayError(MODEL_UNAVAILABLE_MESSAGE,'http',400,undefined,rejection);
-      const code=asRecord(asRecord(payload)?.error)?.code;
+      const code=err?.code??(status===410?envelope?.code:undefined);
+      const rawReason=err?.reason??envelope?.reason;
+      const reason=typeof rawReason==='string' && Object.hasOwn(errorReasons,rawReason)?rawReason:undefined;
+      if(status===403 && permissionScope){
+        return new SpecialtyPermissionError(403,permissionScope,code==='permission_denied'?'permission_denied':undefined,reason);
+      }
+      if(status===403 && code==='permission_denied'){
+        const message=reason==='connection_allowlist'
+          ?'OmniRoute denied this request (permission_denied: connection_allowlist, HTTP 403). Check the key connection allowlist.'
+          :reason==='quota_scope'
+          ?'OmniRoute denied this request (permission_denied: quota_scope, HTTP 403). Check the key quota scopes.'
+          :'OmniRoute request failed (HTTP 403)';
+        return new GatewayError(message,'http',403,undefined,'permission_denied',undefined,reason);
+      }
+      if(status===410 && code==='PROVIDER_RETIRED'){
+        return new GatewayError('OmniRoute provider retired (PROVIDER_RETIRED, HTTP 410)','http',410,undefined,'PROVIDER_RETIRED');
+      }
+      if(status===503 && code==='resource_pressure'){
+        const detail=reason==='background_shed'?'resource_pressure: background_shed':'resource_pressure';
+        return new GatewayError(`omniroute ${detail} (HTTP 503)`,'http',503,undefined,'resource_pressure',wait,reason);
+      }
       if(operation && typeof code==='string' && Object.hasOwn(operationErrors,code)){
-        return new GatewayError(`omniroute ${code} (HTTP ${status})`,'http',status,undefined,code);
+        return new GatewayError(`omniroute ${code} (HTTP ${status})`,'http',status,undefined,code,wait,reason);
       }
       if(typeof code==='string' && Object.hasOwn(policyErrors,code)){
         const policyCode=code as GatewayPolicyCode;
         const [expected,message]=policyErrors[policyCode];
-        if(status===expected)return new GatewayError(`${message} (HTTP ${status})`,'http',status,policyCode);
+        if(status===expected)return new GatewayError(`${message} (HTTP ${status})`,'http',status,policyCode,undefined,wait);
       }
     }catch(error){
       if(signal.aborted || performance.now()>=expiresAt || error instanceof GatewayError && error.code==='timeout')throw timeoutError();
       // Missing, malformed and excessively large envelopes aren't evidence.
     }
   }else discardBody(response);
-  const retry=response.headers.get('retry-after');
-  const wait=status===429 && retry && /^\d{1,5}$/.test(retry)?Number(retry):undefined;
-  return new GatewayError(`OmniRoute request failed (HTTP ${status})`,'http',status,undefined,undefined,wait && wait<=86400?wait:undefined);
+  if(permissionScope && status===403)return new SpecialtyPermissionError(403,permissionScope);
+  return new GatewayError(`OmniRoute request failed (HTTP ${status})`,'http',status,undefined,undefined,wait);
 }
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean;recovery?:OperationOptions['recovery'];permissionScope?:SpecialtyPermissionScope}){
+  options:{method:'GET'|'HEAD'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean;recovery?:OperationOptions['recovery'];permissionScope?:SpecialtyPermissionScope;priority?:'background'}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   const credential=validCredential(key);
   if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
@@ -406,6 +621,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
   const headers:Record<string,string>={Authorization:`Bearer ${credential}`,Accept:'application/json'};
   if(options.idempotencyKey)headers['Idempotency-Key']=options.idempotencyKey;
   if(options.leaseOwner)headers['X-OmniRoute-Lease-Owner']=options.leaseOwner;
+  if(options.priority==='background')headers['x-omniroute-priority']='background';
   if(options.recovery){
     headers['X-OmniRoute-Quota-Recovery']='auto';
     headers['X-OmniRoute-Session']=options.recovery.session;
@@ -456,6 +672,10 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
     if(controller.signal.aborted || performance.now()>=expiresAt){discardBody(response);throw timeoutError();}
     const max=Math.min(maxBytes,budget?.remainingBytes??Infinity);
     if(!response.ok)throw await responseError(response,controller.signal,expiresAt,max,options.output!==undefined,options.chatCompletions===true,options.permissionScope);
+    if(method==='HEAD'){
+      discardBody(response);
+      return {payload:undefined,status:response.status,headers:response.headers};
+    }
     const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output);
     if(budget)budget.remainingBytes-=bytes;
     return {payload,status:response.status,headers:response.headers,...(falRequestId?{falRequestId}:{})};

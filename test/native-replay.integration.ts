@@ -24,7 +24,7 @@ import type {RequestRecord} from '../src/telemetry.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-key'});
 const context:Context={messages:[{role:'user',content:'Hello',timestamp:1}]};
 function model(entry:Record<string,unknown>){
-  const row=mapCatalog({data:[entry]},config,{},true).models[0]!;
+  const row=mapCatalog({data:[entry]},config).models[0]!;
   return buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl});
 }
 const messages=model({id:'cc/claude-sonnet-5-5',owned_by:'claude',pricing:{input:1,output:2,cache_creation:1.25}});
@@ -627,7 +627,7 @@ test('a real Messages session journals the provider empty replay without another
   let session:AgentSession|undefined;
   try{
     const adapter=createOmniRouteStream({getSettings:()=>({...config,baseUrl,reportedCost:true,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
-    const spec=mapCatalog({data:[{id:messages.id,owned_by:'claude',pricing:{input:1,output:2,cache_creation:1.25}}]},config,{},true).models[0]!;
+    const spec=mapCatalog({data:[{id:messages.id,owned_by:'claude',pricing:{input:1,output:2,cache_creation:1.25}}]},config).models[0]!;
     registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'anthropic-messages',models:[spec],stream:adapter},root);
     const selected=registry.find('omniroute',messages.id);
     expect(selected?.api).toBe('anthropic-messages');
@@ -685,7 +685,7 @@ test('a cut Chat answer cannot replay committed text or run the accompanying too
   let effects=0;
   try{
     const adapter=createOmniRouteStream({getSettings:()=>({...config,baseUrl,reportedCost:true,inspectRequests:true}),onRequest:r=>records.push(r)},builtins);
-    const spec=mapCatalog({data:[{id:pricedChat.id,api_format:'chat',pricing}]},config,{},true).models[0]!;
+    const spec=mapCatalog({data:[{id:pricedChat.id,api_format:'chat',pricing}]},config).models[0]!;
     registry.registerProvider('omniroute',{apiKey:'fixture-key',baseUrl,api:'openai-completions',models:[spec],stream:adapter},root);
     ({session}=await createAgentSession({cwd:root,agentDir:root,model:registry.find('omniroute',pricedChat.id),modelRegistry:registry,
       settings,sessionManager:manager,bindProcessState:false,restrictToolNames:true,allowRestrictedCustomTools:true,toolNames:[toolName],

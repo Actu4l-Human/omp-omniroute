@@ -66,8 +66,16 @@ export function explainRequest(row:RequestRecord,label:(value:unknown)=>string|u
   if(gatewayProvider)route.push([replay?'Cached gateway provider':'Gateway provider',gatewayProvider]);
   if(bodyModel)route.push([replay?'Replayed response model':'Response model',bodyModel]);
   if(bodyProvider)route.push([replay?'Replayed response provider':'Response provider',bodyProvider]);
-  if(!gatewayModel && !gatewayProvider && !replay)route.push(['Route evidence',bodyModel && bodyModel===requested?
-    'Gateway did not report a route; response repeated the requested alias.':'Gateway did not report a route.']);
+  if(!gatewayModel && !gatewayProvider && !replay){
+    if(row.headersDeferredByKeepalive){
+      route.push(['Route evidence',bodyModel && bodyModel===requested
+        ?'Gateway flushed an early SSE keepalive before upstream responded (X-OmniRoute-* headers deferred); response repeated the requested alias.'
+        :'Gateway flushed an early SSE keepalive before upstream responded (X-OmniRoute-* headers deferred).']);
+    }else{
+      route.push(['Route evidence',bodyModel && bodyModel===requested?
+        'Gateway did not report a route; response repeated the requested alias.':'Gateway did not report a route.']);
+    }
+  }
   if(row.promptCompacted)route.push([replay?'Replayed prompt compaction':'Prompt compacted','Gateway trimmed or omitted messages.']);
   const tokens=tokenBuckets.map(field=>({field,label:tokenLabels[field],...tokenEvidence(row,field)}));
   const final=reportedReplyUsd(row),other=row.discardedAttempts?.reportedUsd;
@@ -240,6 +248,7 @@ export function registerUsageWidget({pi,add}:ActionHost,provider:Registration,in
       const body=routeLabel(request.responseModel);
       if(replay)data.route=request.idempotentReplay?'Idempotent replay':'Cached reply';
       else if(gateway)data.route=`Gateway reported · ${gateway}`;
+      else if(request.headersDeferredByKeepalive)data.route=body?`SSE keepalive flush · ${body}`:'SSE keepalive flush · route headers deferred';
       else if(body)data.route=`Response label only · ${body}`;
       if(data.route)lines.push(data.route);
       data.latency=`${measurement(request.elapsedMs)} ms${request.ttftMs===undefined?'':` · TTFT ${measurement(request.ttftMs)} ms`}`;

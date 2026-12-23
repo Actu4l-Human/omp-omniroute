@@ -189,7 +189,7 @@ test('links fetch does not create a file when no returned links are usable',asyn
 
 test('invalid fetch options are refused before approval or dispatch',async()=>{
   for(const [flags,reason] of [
-    ['--format screenshot',/format|usage/i],
+    ['--format pdf',/format|usage/i],
     ['--provider path/provider',/provider|usage/i],
     ['--provider '+key,/provider|credential/i],
     ['--provider "has spaces"',/provider|usage/i],
@@ -510,7 +510,7 @@ function capacityFixture(window:number,ceiling?:number,verifiedMaximum?:number){
   const catalog=mapCatalog({data:[{id,context_length:128000,max_input_tokens:ceiling,max_output_tokens:12000,
     pricing:{input:1,output:2,long_context:{threshold:80000,inclusive:true,input:4,output:8}}},
     {id:other,context_length:96000,max_output_tokens:10000}]},config,
-    verifiedMaximum?{[id]:{max_context_window:verifiedMaximum}}:{},true,{fresh:true,trustedOverrides:true});
+    verifiedMaximum?{[id]:{max_context_window:verifiedMaximum}}:{},{fresh:true,trustedOverrides:true});
   const models=catalog.models.map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,contextWindow:model.id===id?window:96000} as Model));
   let selected=models[0];
   const breakdown=()=>({model:selected,usedTokens:80000,contextWindow:window,categories:[],freeTokens:0,
@@ -548,7 +548,7 @@ test('local preflight distinguishes standard, extended, verified and observed wi
 test('preflight warns when the proposed output no longer fits the last real combo route, not a replay or the next route',async()=>{
   const h=capacityFixture(128000);
   const config=h.op.config;
-  const combo=mapCatalog({data:[{id:h.id,owned_by:'combo',context_length:128000,max_input_tokens:100000,max_output_tokens:12000}]},config,{},true);
+  const combo=mapCatalog({data:[{id:h.id,owned_by:'combo',context_length:128000,max_input_tokens:100000,max_output_tokens:12000}]},config,{});
   Object.assign(h.op,{catalog:combo,requests:[
     {requestedModel:h.id,contextWindow:128000,idempotentReplay:true},
     {requestedModel:h.id,contextWindow:64000,cacheSyntheticLatency:true},
@@ -601,4 +601,32 @@ test('a malformed local preflight does not fall through to a paid token count',a
   await assert.rejects(f.run('context local','--model fixture-model'),/model ID/);
   assert.equal(f.approvals.length,0);
   assert.equal(f.requests.length,0);
+});
+
+test('moderation accepts FlexAI Llama Guard S1-S14 categories with optional/derived flagged',async()=>{
+  const f=fixture({results:[{categories:{S1:false,S2:true,S14:false},category_scores:{S1:0.01,S2:0.95,S14:0.02}}]});
+  await f.run('online moderate','--model flexai/Llama-Guard-4-12B --out mod.json -- check text');
+  assert.deepEqual(f.requests,[{path:'moderations',body:{model:'flexai/Llama-Guard-4-12B',input:['check text']}}]);
+  const saved=JSON.parse(f.files.get('mod.json')!);
+  assert.equal(saved.flagged,true);
+  assert.equal(saved.categories.S2.flagged,true);
+  assert.equal(saved.categories.S14.flagged,false);
+  assert.match(f.reports[0].notes?.join(' ')??'',/Flagged overall: Yes/);
+});
+
+test('web fetch supports named combos, depth, wait_for_selector, and screenshot format',async()=>{
+  const pngB64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGM4EZDHAAAE8QGHteX2zwAAAABJRU5ErkJggg==';
+  const f=fixture({provider:'firecrawl',format:'screenshot',screenshot:`data:image/png;base64,${pngB64}`});
+  await f.run('online fetch','https://example.com/page --model my-fetch-combo --format screenshot --depth 1 --wait-for-selector ".article" --out cap.png');
+  assert.deepEqual(f.requests,[{path:'web/fetch',body:{
+    url:'https://example.com/page',format:'screenshot',depth:1,include_metadata:true,
+    model:'my-fetch-combo',wait_for_selector:'.article',
+  }}]);
+  assert.ok(Buffer.isBuffer(f.files.get('cap.png')));
+  assert.equal(f.reports[0].title,'omniroute page screenshot');
+  assert.doesNotMatch(JSON.stringify(f.reports),new RegExp(pngB64.slice(0,16)));
+
+  const conflict=fixture({});
+  await assert.rejects(conflict.run('online fetch','https://example.com/ --provider firecrawl --model my-combo'),/not both/i);
+  await assert.rejects(conflict.call('fetch',{url:'https://example.com/',provider:'firecrawl',model:'my-combo'}),/not both/i);
 });

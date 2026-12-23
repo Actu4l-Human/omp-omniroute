@@ -195,3 +195,32 @@ test('loader errors identify the setting and remedy without exposing paths or in
     });
   } finally {await rm(dir,{recursive:true,force:true});}
 });
+
+test('validates snapcompact_shape, premium_multiplier, compat flags and prefer_websockets strictly',async()=>{
+  const valid={
+    'cc/claude-sonnet-5-6':{snapcompact_shape:{variant:'8x8u-bw',frameSize:768},server_compaction:true,signing_endpoint:true},
+    'gh/gpt-6-luna':{premium_multiplier:0.33,encrypted_reasoning_trace:false},
+    'cx/gpt-6.2-sol':{prefer_websockets:true,snapcompact_shape:{variant:'11on16-sent-dim',frame_size:512}},
+  };
+  await withFile(JSON.stringify(valid),async path=>{
+    assert.deepEqual(await loadOverrides(path),valid);
+  });
+  const invalid=[
+    {'cc/claude-sonnet-5-6':{snapcompact_shape:{variant:'bad-variant'}}},
+    {'cc/claude-sonnet-5-6':{snapcompact_shape:{variant:'8x8u-bw',frameSize:0}}},
+    {'cc/claude-sonnet-5-6':{snapcompact_shape:{variant:'8x8u-bw',frameSize:768,frame_size:768}}},
+    {'cc/claude-sonnet-5-6':{snapcompact_shape:{variant:'8x8u-bw',extra:true}}},
+    {'gh/gpt-6-luna':{premium_multiplier:0}},
+    {'gh/gpt-6-luna':{premium_multiplier:-1}},
+    {'gh/gpt-6-luna':{premium_multiplier:1001}},
+    {'gh/gpt-6-luna':{premium_multiplier:'1'}},
+    {'cc/claude-sonnet-5-6':{api:'openai-completions',server_compaction:true}},
+    {'cc/claude-sonnet-5-6':{api:'openai-responses',signing_endpoint:true}},
+    {'cx/gpt-6.2-sol':{api:'openai-completions',prefer_websockets:true}},
+    {'cc/claude-sonnet-5-6':{api:'anthropic-messages',encrypted_reasoning_trace:true}},
+    {'vendor/embed':{type:'embedding',premium_multiplier:1}},
+  ];
+  for(const value of invalid) await withFile(JSON.stringify(value),async path=>{
+    await assert.rejects(loadOverrides(path),/override/i);
+  });
+});

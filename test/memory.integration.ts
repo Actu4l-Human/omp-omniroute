@@ -126,7 +126,7 @@ test('reviewed overlay wins native parser precedence, binds a dedicated key to t
     memory.registerMemoryCheck({add:(_path,command)=>{action=command;}} as ActionHost,checkHost);
     const invoke=async(current:Settings,revoke=false)=>{
      const scoped={...ctx,sessionManager:session.sessionManager,modelRegistry:{mirrorInputs:()=>({settings:current}),getApiKeyForProvider:effect},
-      memory:{...native,status:effect,search:effect,save:effect},ui:{notify:(text:string)=>notices.push(text)}} as unknown as ExtensionContext;
+      memory:{...native,search:effect,save:effect},ui:{notify:(text:string)=>notices.push(text)}} as unknown as ExtensionContext;
      const previous=notices.length;
      await withActiveSettings(current,()=>{
       const pending=action!.handler('',scoped);
@@ -167,7 +167,7 @@ test('reviewed overlay wins native parser precedence, binds a dedicated key to t
      assert.match(shape,/Overlay: file shape or private ownership could not be verified/i);
      assert.doesNotMatch(shape,/Embedding model: matches/i);
     }
-    assert.match(healthy,/Mnemopi.*status unsupported.*worker readiness unverified/i);
+    assert.match(healthy,/Native backend: Mnemopi.*active: yes/i);
     assert.match(healthy,/does not prove.*review.*embedding/i);
     const prefix='MNEMOPI_EMBEDDING_QUERY_PREFIX',batch='MNEMOPI_EMBEDDING_BATCH_SIZE';
     const oldPrefix=process.env[prefix],oldBatch=process.env[batch];

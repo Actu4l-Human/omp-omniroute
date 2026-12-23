@@ -26,7 +26,7 @@ function fixture({key=secret,base='https://example.test/v1',receipts={},noLog=fa
   let confirm=()=>true,readInput=()=>prompt;
   const config=readConfig({OMNIROUTE_BASE_URL:base,OMNIROUTE_JOBS:'true'});
   const controller=new AbortController();
-  const catalog=mapCatalog({data:rows},config,{},true);
+  const catalog=mapCatalog({data:rows},config);
   const requests:{path:string;options:RequestOptions}[]=[],notices:string[]=[],approvals:string[]=[],costs:unknown[]=[];
   const reports:{data:OperationReport;options:unknown}[]=[];
   let reads=0,beforeDispatch=()=>{};

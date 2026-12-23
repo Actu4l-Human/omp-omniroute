@@ -15,6 +15,9 @@ const nonChatFormats:Record<string,true>={
   audio:true,'audio-translations':true,'audio-generation':true,video:true,videos:true,music:true,ocr:true,decisions:true,systemone:true,
   'image-edits':true,'images-edits':true,search:true,'web-fetch':true,moderation:true,'ws:/responses':true,
 };
+// Live-synced OpenAI/Gemini realtime, audio-only, transcribe, TTS, and AQA rows
+// can omit `type`, `api_format`, and `supported_endpoints`. Never default them to chat.
+const untypedNonChatId=/^(?:openai\/(?:gpt-(?:realtime|audio|live)(?:$|[-.])|.*(?:^|-)transcribe(?:$|[-.])|.*(?:^|-)tts(?:$|[-.]))|gemini\/(?:gemini-live(?:$|[-.])|aqa$))/i;
 
 // An explicit type wins. A conversation endpoint can coexist with media;
 // otherwise require one unambiguous specialty, never guess from a model name.
@@ -22,7 +25,9 @@ function endpointKind(row:Record<string,unknown>):ModelKind|undefined {
   const endpoints=row.supported_endpoints,format=row.api_format;
   if(!Array.isArray(endpoints) || !endpoints.length){
     if(typeof format==='string' && Object.hasOwn(endpointKinds,format))return endpointKinds[format];
-    return typeof format==='string' && Object.hasOwn(nonChatFormats,format)?undefined:'chat';
+    if(typeof format==='string' && Object.hasOwn(nonChatFormats,format))return;
+    if(format==null && row.custom!==true && typeof row.id==='string' && untypedNonChatId.test(row.id))return;
+    return 'chat';
   }
   let kind:ModelKind|undefined,ambiguous=false;
   for(const endpoint of endpoints){

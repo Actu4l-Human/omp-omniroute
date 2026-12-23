@@ -1151,3 +1151,81 @@ test('zero streaming placeholders are omitted without hiding measured latency or
   const uncached=o.finish({stopReason:'stop'},25);
   assert.equal(uncached.gatewayLatencyMs,14);assert.equal(uncached.cacheSimilarity,undefined);
 });
+
+test('SSE keepalive header flush records headersDeferredByKeepalive and explains route deferral',async()=>{
+  const {explainRequest}=await import('../src/request-tools.ts');
+  const {routeLabel}=await import('../src/telemetry.ts');
+  // 1) /responses keepalive with middleware-only x-omniroute-route-class header (live v3.8.56 behavior)
+  const o=createRequestObserver('cx/gpt-6.2-sol','estimated',0);
+  o.response({status:200,headers:{'content-type':'text/event-stream','x-request-id':'req-uuid','x-omniroute-route-class':'CLIENT_API'}});
+  o.sse(JSON.stringify({type:'response.in_progress',response:{id:'resp_keepalive_omniroute_123'}}));
+  o.sse(JSON.stringify({type:'response.completed',response:{id:'resp_real',model:'cx/gpt-6.2-sol',usage:{input_tokens:10,output_tokens:5}}}));
+  const respRecord=o.finish({stopReason:'stop'},1500);
+  assert.equal(respRecord.headersDeferredByKeepalive,true);
+  const explained=explainRequest(respRecord,routeLabel);
+  assert.ok(explained.route.some(([,v])=>/SSE keepalive.*headers deferred/i.test(v)));
+
+  // 2) /chat/completions empty first chunk with x-omniroute-route-class header + trailing metadata
+  const o2=createRequestObserver('zai/glm-5.3-flash','estimated',0);
+  o2.response({status:200,headers:{'content-type':'text/event-stream','x-omniroute-route-class':'CLIENT_API'}});
+  o2.sse(JSON.stringify({id:'chatcmpl-1',object:'chat.completion.chunk',model:'',choices:[{index:0,delta:{},finish_reason:null}]}));
+  o2.sse(JSON.stringify({id:'chatcmpl-1',object:'chat.completion.chunk',model:'glm-5.3-flash',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],
+    omniroute:{tokens_per_second:42.5,connection_plan:'Pro',progress:'100%',combo_trace:'primary->ok',modality_bridge:'video->frames',video_drilldown:'vb_handle_1'}}));
+  const chatRecord=o2.finish({stopReason:'stop'},1200);
+  assert.equal(chatRecord.headersDeferredByKeepalive,true);
+  assert.equal(chatRecord.tokensPerSecond,42.5);
+  assert.equal(chatRecord.selectedConnectionPlan,'Pro');
+  assert.equal(chatRecord.gatewayProgress,'100%');
+  assert.equal(chatRecord.comboTrace,'primary->ok');
+  assert.equal(chatRecord.modalityBridge,'video->frames');
+  assert.equal(chatRecord.videoDrilldown,'vb_handle_1');
+
+  // 3) Anthropic /messages ping first-frame keepalive and SSE comment keepalive with x-omniroute-route-class
+  const o3=createRequestObserver('cc/claude-haiku-5-5','estimated',0);
+  o3.response({status:200,headers:{'content-type':'text/event-stream','x-omniroute-route-class':'CLIENT_API'}});
+  o3.sse(JSON.stringify({type:'ping'}),'ping');
+  o3.sse(JSON.stringify({type:'message_start',message:{id:'msg_1',model:'claude-haiku-5-5',usage:{input_tokens:10}}}));
+  assert.equal(o3.finish({stopReason:'stop'},1600).headersDeferredByKeepalive,true);
+
+  const o4=createRequestObserver('cc/claude-haiku-5-5','estimated',0);
+  o4.response({status:200,headers:{'content-type':'text/event-stream','x-omniroute-route-class':'CLIENT_API'}});
+  o4.sse('keepalive','comment');
+  o4.sse(JSON.stringify({type:'message_start',message:{id:'msg_2',model:'claude-haiku-5-5',usage:{input_tokens:10}}}));
+  assert.equal(o4.finish({stopReason:'stop'},1600).headersDeferredByKeepalive,true);
+});
+
+test('adaptive Claude with thinking disabled/absent does not record preparedReasoning effort',()=>{
+  const o=createRequestObserver('cc/claude-haiku-5-5','estimated',0);
+  o.prepare({model:'cc/claude-haiku-5-5',output_config:{effort:'low'}});
+  o.payload();
+  assert.equal(o.finish({stopReason:'stop'},10).preparedReasoning,undefined);
+
+  o.prepare({model:'cc/claude-haiku-5-5',thinking:{type:'disabled'},output_config:{effort:'low'}});
+  o.payload();
+  assert.deepEqual(o.finish({stopReason:'stop'},20).preparedReasoning,{mode:'disabled'});
+
+  o.prepare({model:'cc/claude-sonnet-5-6',thinking:{type:'adaptive'},output_config:{effort:'high'}});
+  o.payload();
+  assert.deepEqual(o.finish({stopReason:'stop'},30).preparedReasoning,{mode:'adaptive',effort:'high'});
+});
+
+test('new OmniRoute 3.8.56 telemetry headers and background priority header are handled safely',()=>{
+  const headers=buildRequestHeaders({stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false},'sess-1',{},undefined,'background');
+  assert.equal(headers['x-omniroute-priority'],'background');
+  const o=createRequestObserver('combo/a','estimated',0,['secret-token']);
+  o.response({status:200,headers:{
+    'x-omniroute-tokens-per-second':'88.25',
+    'x-omniroute-selected-connection-plan':'Claude Max 20x',
+    'x-omniroute-progress':'stage=2/3',
+    'x-omniroute-combo-trace':'step1:skip,step2:ok',
+    'x-omniroute-modality-bridge':'audio->transcript',
+    'x-omniroute-video-drilldown':'vb_12345',
+  }});
+  const r=o.finish({stopReason:'stop'},50);
+  assert.equal(r.tokensPerSecond,88.25);
+  assert.equal(r.selectedConnectionPlan,'Claude Max 20x');
+  assert.equal(r.gatewayProgress,'stage=2/3');
+  assert.equal(r.comboTrace,'step1:skip,step2:ok');
+  assert.equal(r.modalityBridge,'audio->transcript');
+  assert.equal(r.videoDrilldown,'vb_12345');
+});

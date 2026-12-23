@@ -121,7 +121,8 @@ export interface RequestInspection {
 // The observer has already redacted and bounded these fields. Project typed
 // Codex quota evidence, not the raw rate-limit header map reserved for /last.
 function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry {
-  const {requestedModel,servedModel,responseModel,upstreamProvider,providerSource,hostFallback,tokenSources,idempotentReplay,requestId,routingDecision,gatewayVersion,
+  const {requestedModel,servedModel,responseModel,upstreamProvider,providerSource,hostFallback,tokenSources,idempotentReplay,headersDeferredByKeepalive,
+    requestId,routingDecision,gatewayVersion,tokensPerSecond,selectedConnectionPlan,gatewayProgress,comboTrace,modalityBridge,videoDrilldown,
     status,observedResponses,fallbackAttempts,startedAt,finishedAt,elapsedMs,ttftMs,outcome,inStreamFailure,streamErrorCode,gatewayErrorCode,tokens,suppliedTokens,cost,estimatedUsd,reportedUsd,
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
@@ -129,6 +130,10 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     gatewayLatencyMs,requestedCompression,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
     ...(providerSource?{providerSource}:{}),...(tokenSources?{tokenSources}:{}),...(idempotentReplay?{idempotentReplay}:{}),
+    ...(headersDeferredByKeepalive?{headersDeferredByKeepalive}:{}),
+    ...(tokensPerSecond!==undefined?{tokensPerSecond}:{}),...(selectedConnectionPlan?{selectedConnectionPlan}:{}),
+    ...(gatewayProgress?{gatewayProgress}:{}),...(comboTrace?{comboTrace}:{}),
+    ...(modalityBridge?{modalityBridge}:{}),...(videoDrilldown?{videoDrilldown}:{}),
     ...(suppliedTokens!==undefined?{suppliedTokens}:{}),
     ...(hostFallback?{hostFallback}:{}),...(record.measurement?{measurement:record.measurement}:{}),
     gatewayVersion,status,observedResponses,startedAt,finishedAt,elapsedMs,ttftMs,outcome,tokens,cost,estimatedUsd,

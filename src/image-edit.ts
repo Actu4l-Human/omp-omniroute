@@ -9,7 +9,7 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type MediaBackground,type MediaGuard} from './media-form.ts';
-import {imageChoices,imageEditDescriptor,imageEditModels} from './media-descriptors.ts';
+import {imageChoices,imageEditDescriptor,imageEditModels,isSupportedImageEditCatalogRow,isSupportedImageEditModelId} from './media-descriptors.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaObserver} from './media-receipts.ts';
 import {perform,withWorkingMessage,type Operation} from './operations.ts';
@@ -26,7 +26,7 @@ import {catalogAccepted} from './catalog-acceptance.ts';
 
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
-const usage='Usage: /omniroute media edit <openai/gpt-image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
+const usage='Usage: /omniroute media edit <provider/image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
 const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each); a PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
 const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
 class EditRefusal extends Error {}
@@ -88,9 +88,10 @@ function structuredEdit(input:Record<string,unknown>){
 
 function imageOptions(words:string[],prompt:string):Command|undefined{
   const [id,output]=words;
-  if(!id || !output || !prompt || !imageEditModels.includes(id))return;
+  if(!id || !output || !prompt || !isSupportedImageEditModelId(id))return;
   const format=pathFormat(output,true);
   if(!format)return;
+  const openaiModel=imageEditModels.includes(id);
   const paths:string[]=[],options:Command['options']={};
   const seen=new Set<string>();
   let mask:string|undefined;
@@ -103,14 +104,14 @@ function imageOptions(words:string[],prompt:string):Command|undefined{
       case '--mask':if(pathFormat(value)!=='png')return; mask=value;break;
       case '--format':if(value!==format)return;break;
       case '--compression':if(format==='png' || !/^(?:100|[1-9]?\d)$/.test(value))return; options.output_compression=Number(value);break;
-      case '--size':if(!validSize(value,id.startsWith('openai/gpt-image-2')))return; options.size=value;break;
+      case '--size':if(!validSize(value,!openaiModel || id.startsWith('openai/gpt-image-2')))return; options.size=value;break;
       case '--background':if(value==='transparent' && format==='jpeg')return;
         // falls through: enum validation is shared with the other text flags
       case '--quality':
       case '--input-fidelity': {
         const name=flag.slice(2);
         if(!imageChoices[name].includes(value) || name==='input-fidelity' && (
-          id.startsWith('openai/gpt-image-2') || value==='high' && id.endsWith('-mini')))return;
+          !openaiModel || id.startsWith('openai/gpt-image-2') || value==='high' && id.endsWith('-mini')))return;
         options[name.replace('-','_')]=value;
         break;
       }
@@ -385,17 +386,22 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         const {id,output,paths,mask,prompt,format,options}=command;
         const cwd=ctx.cwd,session=ctx.sessionManager.getSessionId(),wire=provider.wireSessionId(ctx),binding=provider.inspection.binding;
         const witness=()=>provider.sourceWitness?provider.sourceWitness(ctx):registry.getProviderWebSearch?.(PROVIDER);
-        const baseUrl=config.baseUrl,source=witness();
-        const cardConfig=op?.config??config;
+        const baseUrl=provider.state.config.baseUrl,source=witness();
+        const cardConfig=op?.config??provider.state.config;
         const canCard=!op?.fromTool && cardConfig.resultCards==='on' && !cardConfig.noLog && !!(op?op.resultCard:resultCards);
         const cardBranch=canCard?branchRevision(ctx):undefined;
+        let expectedOwner:unknown=undefined;
+        let ownerCaptured=false;
         const matchingRow=(requireFresh:boolean)=>{
-          if(signal.aborted || op && !op.current() || !session || !binding || ctx.mode!=='tui' || ctx.hasUI!==true || config.baseUrl!==baseUrl || ctx.modelRegistry!==registry ||
+          if(signal.aborted || op && !op.current() || !session || !binding || ctx.mode!=='tui' || ctx.hasUI!==true || provider.state.config.baseUrl!==baseUrl || ctx.modelRegistry!==registry ||
             ctx.cwd!==cwd || ctx.sessionManager.getCwd()!==cwd || ctx.sessionManager.getSessionId()!==session ||
             provider.inspection.binding!==binding || provider.wireSessionId(ctx)!==wire || !provider.ownsSource(ctx) || providerDisabled(registry,PROVIDER))return;
           const state=provider.state;
           const metadata=state.catalog.metadata.get(id);
-          if(metadata?.kind!=='image' || metadata.raw.owned_by!=='openai' || metadata.raw.custom===true)return;
+          const endpoints=Array.isArray(metadata?.raw?.supported_endpoints)?metadata.raw.supported_endpoints:undefined;
+          const declaresEdit=endpoints?.some(e=>e==='image-edits' || e==='images-edits')===true;
+          if(!metadata || (metadata.kind!=='image' && !declaresEdit) || !isSupportedImageEditCatalogRow(id,metadata.raw))return;
+          if(ownerCaptured && metadata.raw.owned_by!==expectedOwner)return;
           if(requireFresh){
             if(source!==witness() || !catalogAccepted(state,state.catalog,registry))return;
             // OMP's cache can supply rows, but only a separately confirmed
@@ -405,11 +411,14 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
               discovery.stale || discovery.error!==undefined || !discovery.models.includes(id))return;
           }
           const row=registry.find(PROVIDER,id);
-          if(row?.id===id && row.provider===PROVIDER && row.kind==='image' && row.api==='openai-images' && row.baseUrl===baseUrl)return row;
+          if(row?.id===id && row.provider===PROVIDER && (row.kind==='image' || declaresEdit) &&
+            (row.api==='openai-images' || row.api==='openrouter-images' || declaresEdit) && row.baseUrl===baseUrl)return row;
         };
         const row=matchingRow(true);
-        const stale='The live OmniRoute model, session, working directory or authorization changed. Check /omniroute status refresh and use an exact OpenAI image model ID.';
+        const stale='The live OmniRoute model, session, working directory or authorization changed. Check /omniroute status refresh and use an exact gateway image edit model ID.';
         if(!row)throw new EditRefusal(stale);
+        expectedOwner=provider.state.catalog.metadata.get(id)?.raw.owned_by;
+        ownerCaptured=true;
         const current=()=>{if(matchingRow(true)!==row)throw new EditRefusal(stale);};
         // After POST, local publication still requires the same authority, not the same catalog snapshot.
         const deliverable=()=>{if(!matchingRow(false))throw new EditRefusal(stale);};

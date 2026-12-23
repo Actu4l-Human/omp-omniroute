@@ -29,7 +29,7 @@ const env={OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fix
 const config=readConfig(env);
 const context:Context={messages:[{role:'user',content:'Hello',timestamp:1}]};
 const priced={id:'fixture-chat',pricing:{input:1,output:2}};
-const [chat,responses]=mapCatalog({data:[priced,{id:'codex/gpt-6.1-sol',api_format:'responses'}]},config,{},true)
+const [chat,responses]=mapCatalog({data:[priced,{id:'codex/gpt-6.1-sol',api_format:'responses'}]},config)
   .models.map(row=>buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl}));
 const hostBefore1985=Bun.semver.satisfies(VERSION,'<19.8.5');
 const hostBefore1986=Bun.semver.satisfies(VERSION,'<19.8.6');
@@ -71,7 +71,7 @@ for(const [id,owned_by,fixed] of [
     const settings={reportedCost:false,inspectRequests:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
     const adapter=createOmniRouteStream({getSettings:()=>settings},builtins);
     const capabilities={reasoning:true,tool_calling:true,effort_tiers:['none','low','high','max']};
-    const row=mapCatalog({data:[{id,owned_by,capabilities}]},config,{},true).models[0]!;
+    const row=mapCatalog({data:[{id,owned_by,capabilities}]},config).models[0]!;
     const projected=buildModel({...row,api:'openai-completions',provider:'omniroute',baseUrl:config.baseUrl}) as Model<'openai-completions'>;
     const extraBody={...projected.compat.extraBody,thinking:{type:'enabled'},fixture_tag:'keep'};
     const target={...projected,api:row.api!,compat:{...projected.compat,extraBody}};
@@ -830,7 +830,7 @@ test('a real fork retains inherited cache affinity through staged model and thin
         expect(stateMap.get(stateKey)).toBe(originalState);
         // Use the catalog mapper's fresh projections with the same registered credentials.
         const repriced={...a,pricing:{input:4,output:6}};
-        const refreshed=mapCatalog({data:[repriced]},readConfig(environment),{},true).models[0]!;
+        const refreshed=mapCatalog({data:[repriced]},readConfig(environment)).models[0]!;
         const priceRefresh={...find(a.id),cost:refreshed.cost};
         await session.setModel(priceRefresh);
         await ask('Continue after a pricing-only refresh.');
@@ -840,7 +840,7 @@ test('a real fork retains inherited cache affinity through staged model and thin
 
         // Same ID but a different wire route. The host parks the old state immediately
         // and retires it only once the new route sends. This is separate from inherited affinity.
-        const chatRoute=mapCatalog({data:[{...repriced,api_format:'chat'}]},readConfig(environment),{},true).models[0]!;
+        const chatRoute=mapCatalog({data:[{...repriced,api_format:'chat'}]},readConfig(environment)).models[0]!;
         await session.setModel(buildModel({...chatRoute,api:'openai-completions',provider:'omniroute',baseUrl}));
         expect(stateMap.has(stateKey)).toBe(false);
         expect(originalState?.closeCount).toBe(0);

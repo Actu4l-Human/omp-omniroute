@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {readConfig} from '../src/catalog.ts';
 import {GatewayError,requestOperation} from '../src/gateway.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
-import {SearchMetrics,searchCommands} from '../src/web-search.ts';
+import {SearchMetrics,searchCommands,webSearchConfig} from '../src/web-search.ts';
 
 const command=searchCommands(new SearchMetrics())[0];
 
@@ -118,4 +118,47 @@ test('malformed or unavailable search provider lists expose only fixed errors',a
     assert.doesNotMatch(String(error),/PRIVATE|model or combo/i);
     return true;
   });
+});
+
+test('one-shot search supports named combos, search_type, country, strict_filters, and provider_options',async()=>{
+  const f=queryFixture({provider:'exa-search',results:[{url:'https://example.com/a',title:'Result A',snippet:'Summary'}]});
+  await f.run('query --model research-combo --search-type news --country us --strict-filters --provider-options \'{"include_text":true,"max_chars":500}\' -- latest releases');
+  assert.deepEqual(f.calls,[{
+    path:'search',method:'POST',body:{
+      query:'latest releases',max_results:5,model:'research-combo',search_type:'news',country:'US',
+      strict_filters:true,provider_options:{include_text:true,max_chars:500},
+    },
+  }]);
+  assert.match(f.prompts[0],/combo research-combo/);
+  await assert.rejects(f.run('query --provider brave-search --model research-combo -- clash'),/not both/i);
+});
+
+test('worker hostedRetryGuard uses defaultTimeoutMs when params.timeoutMs is omitted',async t=>{
+  let now=1000;
+  t.mock.method(performance,'now',()=>now);
+  const cfg=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1',OMNIROUTE_WEB_SEARCH:'true',OMNIROUTE_TIMEOUT_MS:'10000'});
+  let calls=0;
+  const hook=webSearchConfig(cfg,async()=>{
+    calls++;
+    return new Response(null,{status:503});
+  }).webSearch!;
+  const signal=new AbortController().signal;
+  const registry={
+    getApiKey:async()=>'fixture-key',
+    getProviderWebSearch:()=>hook,
+  };
+  const baseParams={
+    model:{provider:'omniroute',id:'openai/gpt-6-luna',kind:'chat'},
+    modelRegistry:registry,
+    query:'test retry ticket',
+    parsedQuery:{sites:[],excludedSites:[],hasConstraints:false},
+    fetch:undefined,
+    signal,
+  };
+  await assert.rejects(hook({...baseParams,explicit:true} as never));
+  assert.equal(calls,1);
+  // Advance 2500ms (> 1000ms old bug window, < 10000ms + 1000ms defaultTimeoutMs window)
+  now+=2500;
+  await assert.rejects(hook({...baseParams,explicit:false} as never),/already attempted/i);
+  assert.equal(calls,1);
 });

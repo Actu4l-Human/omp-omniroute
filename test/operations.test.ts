@@ -822,9 +822,11 @@ test('transport rejects unsupported metadata queries, methods and paths before f
   assert.equal(sent,0);
 });
 
-test('transport refuses bulk batch deletion, malformed item IDs and query or body on DELETE',async()=>{
+test('transport refuses arbitrary batch deletion, malformed item IDs and query or body on DELETE',async()=>{
   const cases:readonly [string,OperationOptions][]=[
-    ['batches/delete-completed',{method:'DELETE'}],
+    ['batches/delete-all',{method:'DELETE'}],
+    ['batches/delete-completed',{method:'DELETE',query:{}}],
+    ['batches/delete-completed',{method:'DELETE',body:{}}],
     ['files/arbitrary',{method:'DELETE'}],
     [`batches/${batch}/cancel`,{method:'DELETE'}],
     [`files/${file}/content`,{method:'DELETE'}],

@@ -18,7 +18,7 @@ function fixture(change:string,protocol?:'v1'|'v2'){
   const mode=protocol??(change==='v2'?'v2':'v1');
   const credentials={generation:1};
   let epoch={};
-  const catalog=mapCatalog({data:[raw]},config,{[raw.id]:{remote_compaction:mode}},true,{trustedOverrides:true,fresh:true});
+  const catalog=mapCatalog({data:[raw]},config,{[raw.id]:{remote_compaction:mode}},{trustedOverrides:true,fresh:true});
   const selected=buildModel({...catalog.models[0],provider:'omniroute',baseUrl:config.baseUrl});
   const settings=Settings.isolated({'secrets.enabled':change==='scanner'?'on':'auto'});
   // OMP expands Windows 8.3 paths in its project scope, unlike process.cwd().

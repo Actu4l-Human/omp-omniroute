@@ -4,12 +4,13 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {chooseModel,inspectLocalModel,inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
+import {declaredServiceTiers} from '../src/model-switch.ts';
 import {tierObservation,type ModelTierInspection} from '../src/model-diagnostics.ts';
 import type {ModelOverride} from '../src/overrides.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid'});
 const id='cx/gpt-6.2';
-const catalog=mapCatalog({data:[{id,api_format:'responses',capabilities:{tool_calling:true}}]},config,{},true);
+const catalog=mapCatalog({data:[{id,api_format:'responses',capabilities:{tool_calling:true}}]},config);
 const legacyGemini={id:'gemini/gemini-2.5-flash',owned_by:'gemini',root:'gemini-2.5-flash',parent:null,
   type:'chat',api_format:'chat',supported_endpoints:['chat'],capabilities:{tool_calling:true,structured_output:true}};
 const advertisedVideoInput='advertises video input (Chat video_url); not sendable from OMP';
@@ -63,18 +64,18 @@ test('inspection cautions about tool-bearing schema requests on canonical Gemini
   const older={...legacyGemini,id:'gemini/gemini-1.5-pro',root:'gemini-1.5-pro',api_format:undefined,
     supported_endpoints:undefined,capabilities:undefined};
   const cases=[
-    {row:legacyGemini,native:true,api:'openai-completions',schema:true},
-    {row:older,native:false,api:'openai-completions',schema:undefined},
-    {row:{...older,id:'gemini/Gemini-2',root:'Gemini-2'},native:true,api:'openai-completions',schema:undefined},
+    {row:legacyGemini,api:'openai-completions',schema:true},
+    {row:older,api:'openai-completions',schema:undefined},
+    {row:{...older,id:'gemini/Gemini-2',root:'Gemini-2'},api:'openai-completions',schema:undefined},
     {row:{...legacyGemini,api_format:'chat-completions',supported_endpoints:['responses','chat']},
-      native:true,api:'openai-completions',schema:true},
+      api:'openai-completions',schema:true},
     ...['messages','anthropic-messages'].map(format=>({
       row:{...legacyGemini,api_format:format,supported_endpoints:['messages'],capabilities:{tool_calling:true,structured_output:false}},
-      native:true,api:'anthropic-messages',schema:false,
+      api:'anthropic-messages',schema:false,
     })),
   ];
-  for(const {row,native,api,schema} of cases){
-    const catalog=mapCatalog({data:[row]},config,api==='anthropic-messages'?{[row.id]:{api}}:{},native);
+  for(const {row,api,schema} of cases){
+    const catalog=mapCatalog({data:[row]},config,api==='anthropic-messages'?{[row.id]:{api}}:{});
     const result=inspectedModel(catalog,{id:row.id,speech:false});
     assert.equal(result?.mapping?.api,api);
     assert.equal(result?.details?.structuredOutput,schema);
@@ -109,7 +110,7 @@ test('inspection omits the caution when canonical Gemini identity, tool support 
   ];
   for(const [label,fields,override] of cases){
     const row={...legacyGemini,...fields};
-    const catalog=mapCatalog({data:[row]},{...config,requireTools:false},override?{[row.id]:override}:{},true);
+    const catalog=mapCatalog({data:[row]},{...config,requireTools:false},override?{[row.id]:override}:{});
     const mapping=inspectedModel(catalog,{id:row.id,speech:false})?.mapping;
     assert.ok(mapping,`${label} should still be mapped for inspection`);
     assert.equal('structuredOutputCaution' in mapping,false,label);
@@ -119,14 +120,12 @@ test('inspection omits the caution when canonical Gemini identity, tool support 
 test('inspection reports advertised Chat video input without enabling it or mistaking an override for raw metadata',()=>{
   const id='example/chat-video';
   const row={id,api_format:'chat',input_modalities:['text','image','video']};
-  for(const native of [true,false]){
-    const catalog=mapCatalog({data:[row]},config,{[id]:{input_modalities:['text','image']}},native);
-    const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
-    assert.ok(mapping && 'videoInputEvidence' in mapping);
-    assert.equal(mapping.videoInputEvidence,advertisedVideoInput);
-    assert.deepEqual(mapping.input,['text','image']);
-    assert.equal('videoRead' in mapping,false);
-  }
+  const catalog=mapCatalog({data:[row]},config,{[id]:{input_modalities:['text','image']}});
+  const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
+  assert.ok(mapping && 'videoInputEvidence' in mapping);
+  assert.equal(mapping.videoInputEvidence,advertisedVideoInput);
+  assert.deepEqual(mapping.input,['text','image']);
+  assert.equal('videoRead' in mapping,false);
 });
 
 test('inspection requires an exact advertised video input modality on a mapped chat row',()=>{
@@ -141,13 +140,13 @@ test('inspection requires an exact advertised video input modality on a mapped c
     ['embedding',{type:'embedding',input_modalities:['text','video']}],
   ];
   for(const [label,fields] of cases){
-    const catalog=mapCatalog({data:[{id,...fields}]},config,{},true);
+    const catalog=mapCatalog({data:[{id,...fields}]},config);
     const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
     assert.ok(mapping,`${label} should still be mapped for inspection`);
     assert.equal('videoInputEvidence' in mapping,false,label);
     assert.equal('videoRead' in mapping,false,label);
   }
-  const rejected=mapCatalog({data:[{id,type:'other',input_modalities:['text','video']}]},config,{},true);
+  const rejected=mapCatalog({data:[{id,type:'other',input_modalities:['text','video']}]},config);
   const result=inspectedModel(rejected,{id,speech:false});
   assert.deepEqual(result?.reasons,['unsupported-type']);
   assert.equal(result?.mapping,undefined);
@@ -159,7 +158,7 @@ test('only fresh verified Responses video read supersedes the advertised input w
     input_modalities:['text','image','audio','video'],capabilities:{tool_calling:true,video_read:true}};
   const overrides:Record<string,ModelOverride>={[id]:{api:'openai-responses',verified_audio_input:true,verified_video_read:true}};
   for(const fresh of [true,false]){
-    const catalog=mapCatalog({data:[row]},{...config,multimodal:true},overrides,true,{trustedOverrides:true,fresh});
+    const catalog=mapCatalog({data:[row]},{...config,multimodal:true},overrides,{trustedOverrides:true,fresh});
     const mapping=inspectedModel(catalog,{id,speech:false})?.mapping;
     assert.ok(mapping);
     assert.equal(mapping.api,'openai-responses');
@@ -198,7 +197,7 @@ test('capability support separates native mappings, gateway-only reports, unsupp
       reasoning:{class:'unsupported',evidence:'fixed off'}}],
   ];
   for(const [label,row,expected,override] of cases){
-    const catalog=mapCatalog({data:[row]},{...config,requireTools:false},override?{[row.id as string]:override}:{},true);
+    const catalog=mapCatalog({data:[row]},{...config,requireTools:false},override?{[row.id as string]:override}:{});
     const mapping=inspectedModel(catalog,{id:row.id as string,speech:false})?.mapping;
     assert.ok(mapping && 'capabilitySupport' in mapping,label);
     for(const [name,verdict] of Object.entries(expected))
@@ -206,7 +205,7 @@ test('capability support separates native mappings, gateway-only reports, unsupp
     assert.equal('audioInput' in mapping.capabilitySupport,false,label);
     assert.equal('videoRead' in mapping.capabilitySupport,false,label);
   }
-  const embedding=mapCatalog({data:[{id:'lab/embed',type:'embedding',capabilities:{tool_calling:true}}]},config,{},true);
+  const embedding=mapCatalog({data:[{id:'lab/embed',type:'embedding',capabilities:{tool_calling:true}}]},config);
   assert.equal('capabilitySupport' in (inspectedModel(embedding,{id:'lab/embed',speech:false})?.mapping??{}),false);
 });
 
@@ -214,8 +213,8 @@ test('audio and video support require a verifiable direct Responses lane before 
   const relay='relay/media';
   const media={owned_by:'relay',api_format:'responses',supported_endpoints:['responses'],context_length:8000,
     input_modalities:['text','image','audio','video'],capabilities:{tool_calling:true,video_read:true}};
-  const support=(rows:Record<string,unknown>[],target:string,overrides:Record<string,ModelOverride>={},fresh=true,native=true)=>{
-    const catalog=mapCatalog({data:rows},{...config,multimodal:true},overrides,native,{trustedOverrides:true,fresh});
+  const support=(rows:Record<string,unknown>[],target:string,overrides:Record<string,ModelOverride>={},fresh=true)=>{
+    const catalog=mapCatalog({data:rows},{...config,multimodal:true},overrides,{trustedOverrides:true,fresh});
     const mapping=inspectedModel(catalog,{id:target,speech:false})?.mapping;
     assert.ok(mapping && 'capabilitySupport' in mapping);
     return mapping.capabilitySupport as Record<string,unknown>;
@@ -244,12 +243,12 @@ test('audio and video support require a verifiable direct Responses lane before 
     {class:'native-mapped',evidence:'video_read with frame and audio extraction'}]);
   const advertised={class:'gateway-advertised',evidence:'no OMP audio lane on this route'};
   const video={class:'gateway-advertised',evidence:'no OMP video_read lane on this route'};
-  for(const [label,row,native] of [
-    ['codex-app-server',{...media,id:'cxa/gpt-media',owned_by:'codex-app-server'},true],
-    ['chat lane',{...media,id:'relay/chat',api_format:'chat',supported_endpoints:['chat']},true],
-    ['messages lane',{...media,id:'anthropic/claude-opus-5-6',owned_by:'anthropic',api_format:'messages',supported_endpoints:['messages']},true],
+  for(const [label,row] of [
+    ['codex-app-server',{...media,id:'cxa/gpt-media',owned_by:'codex-app-server'}],
+    ['chat lane',{...media,id:'relay/chat',api_format:'chat',supported_endpoints:['chat']}],
+    ['messages lane',{...media,id:'anthropic/claude-opus-5-6',owned_by:'anthropic',api_format:'messages',supported_endpoints:['messages']}],
   ] as const){
-    const result=support([row],row.id,{[row.id]:{verified_audio_input:true,verified_video_read:true}},true,native);
+    const result=support([row],row.id,{[row.id]:{verified_audio_input:true,verified_video_read:true}},true);
     assert.deepEqual(result.audioInput,advertised,label);
     assert.deepEqual(result.videoRead,video,label);
   }
@@ -313,4 +312,15 @@ test('Node RPC and hosts that decline a custom UI never load TUI or consult nati
   assert.equal(await openModelBrowser(headless,pi,catalog,undefined,()=>true,health,undefined,undefined,undefined,{
     latestInspection:()=>assert.fail('Unavailable UI must not read request diagnostics'),
   }),false);
+});
+
+test('inspection reports premiumMultiplier and parses declared service_tiers',()=>{
+  const target={id,speech:false};
+  const model={...registered,premiumMultiplier:0.33};
+  const mapping=inspectedModel(catalog,target,model)?.mapping;
+  assert.equal(mapping?.premiumMultiplier,0.33);
+  assert.deepEqual(declaredServiceTiers({service_tiers:[{id:'priority',name:'Fast'}]}),new Set(['priority']));
+  assert.deepEqual(declaredServiceTiers({service_tiers:['priority','flex']}),new Set(['priority','flex']));
+  assert.equal(declaredServiceTiers({service_tiers:[]}),undefined);
+  assert.equal(declaredServiceTiers({}),undefined);
 });

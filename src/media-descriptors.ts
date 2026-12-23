@@ -1,15 +1,51 @@
 import type {Descriptor} from './media-form.ts';
 
-// Only exact built-in edit routes: a bare name can resolve to a combo or an unrelated provider.
+// Built-in OpenAI GPT Image edit models plus gateway-supported multi-provider edit routes.
 export const imageEditModels:readonly string[]=[
   'openai/gpt-image-2','openai/gpt-image-1.5','openai/gpt-image-1-mini',
   'openai/gpt-image-2.6-flare','openai/gpt-image-2.6-sunburst',
 ];
+export const imageEditProviderOwners:Readonly<Record<string,readonly string[]>>={
+  openai:['openai'],
+  codex:['codex'],cx:['codex'],
+  gemini:['gemini','google'],google:['gemini','google'],
+  antigravity:['antigravity'],ag:['antigravity'],
+  openrouter:['openrouter'],
+  lunaroute:['lunaroute'],lr:['lunaroute'],
+  fal:['fal','fal-ai'],
+  'fal-ai':['fal','fal-ai'],
+  leonardo:['leonardo'],
+};
+const editModelSyntax=/^[a-z0-9][a-z0-9_-]{0,63}(?:\/[a-z0-9][a-z0-9_.:@-]{0,127}){1,3}$/i;
+
+export function isSupportedImageEditModelId(id:string):boolean {
+  if(id.length>300 || !editModelSyntax.test(id))return false;
+  if(imageEditModels.includes(id))return true;
+  const prefix=id.slice(0,id.indexOf('/')).toLowerCase();
+  if(prefix==='openai')return false;
+  return Object.hasOwn(imageEditProviderOwners,prefix) || id.includes('/');
+}
+
+export function isSupportedImageEditCatalogRow(id:string,raw:Record<string,unknown>):boolean {
+  if(!editModelSyntax.test(id))return false;
+  const prefix=id.slice(0,id.indexOf('/')).toLowerCase();
+  const owner=typeof raw.owned_by==='string'?raw.owned_by.trim().toLowerCase():undefined;
+  const endpoints=Array.isArray(raw.supported_endpoints)?raw.supported_endpoints:undefined;
+  const declaresEdit=endpoints?.some(e=>e==='image-edits' || e==='images-edits')===true;
+  if(imageEditModels.includes(id))return owner==='openai' && raw.custom!==true;
+  if(prefix==='openai')return raw.custom===true && (declaresEdit || raw.type==='image');
+  if(raw.custom===true)return declaresEdit || raw.type==='image' || raw.type===undefined;
+  const expectedOwners=imageEditProviderOwners[prefix];
+  if(!expectedOwners)return declaresEdit;
+  if(owner!==undefined && !expectedOwners.includes(owner))return false;
+  return true;
+}
+
 export const imageChoices:Readonly<Record<string,readonly string[]>>={quality:['auto','low','medium','high'],background:['auto','opaque','transparent'],'input-fidelity':['low','high']};
 export const imageEditDescriptor:Descriptor={name:'omniroute_image_edit',label:'Image edit',access:'paid',background:true,
-  description:'Edit local images with a supported OpenAI GPT Image model and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
+  description:'Edit local images with a gateway-supported image edit model (OpenAI GPT Image, Codex, Gemini, Antigravity, OpenRouter e.g. openrouter/krea/k3-edit, LunaRoute, Fal, Leonardo, or custom OpenAI-compat nodes) and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
   fields:{
-    model:{type:'string',description:'Exact OpenAI image model',enum:imageEditModels},
+    model:{type:'string',description:'Exact gateway image edit model ID (e.g. openai/gpt-image-1.5, openrouter/krea/k3-edit)',max:300},
     output:{type:'string',description:'New PNG, JPEG or WebP filename',max:255},
     images:{type:'strings',description:'Reference images in order (1–16 workspace paths, one per line)',min:1,max:16},
     mask:{type:'string',description:'Optional PNG alpha mask for the first reference',max:512,optional:true},

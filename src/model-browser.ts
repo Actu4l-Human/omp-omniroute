@@ -83,7 +83,7 @@ function verdictText({class:kind,evidence}:CapabilityVerdict):string {
 /** Host toggle, gateway route evidence, session intent and the last observation stay separate facts. */
 function tierFacts(choice:ModelChoice,model:Model|undefined,tiers:Readonly<ServiceTierByFamily>|undefined,
   inspection:ModelTierInspection|undefined):Fact[] {
-  const toggle=nativeTierToggle(model),route=tierRouteEvidence(choice);
+  const toggle=nativeTierToggle(model,choice.details?.raw),route=tierRouteEvidence(choice);
   let host:string,verdict:string;
   if(toggle.state==='unconfirmed')host=verdict=toggle.reason==='wire-id'?'Unconfirmed · OMP can change the wire ID':
     toggle.reason==='host-policy'?'Unconfirmed · OMP tier policy unavailable':'Unconfirmed · no current selectable mapping';
@@ -170,6 +170,8 @@ function facts(choice:ModelChoice,registered:Model|undefined,selected:Model|unde
       const {variant,frameSize}=diagnostics.snapcompactShape;
       rows.push(['OMP Snapcompact shape',`${variant}${frameSize?` · edge ${frameSize}px`:''} · configured, not observed`]);
     }
+    const multiplier=diagnostics.premiumMultiplier??model.premiumMultiplier;
+    if(multiplier!==undefined)rows.push(['Premium multiplier',`${multiplier}x`]);
   }
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);

@@ -23,7 +23,7 @@ import {clearCliConflicts,CliOwner,cliOwners,handoffCompanions,registerCompanion
 import {validCredential} from './redaction.ts';
 import {sessionTag} from './telemetry.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
-import {activeRoutes,imageGateway,nativeRow,resetWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
+import {activeRoutes,imageGateway,resetWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import type {UsageInsights} from './usage-insights.ts';
 import {webSearchConfig,type SearchMetrics} from './web-search.ts';
@@ -160,8 +160,8 @@ export interface Registration {
   resetWireSession():void;
   compacting(id?:string):void;
   foreground(active:boolean):void;
-  /** True when replacing the registration cleared OMP's in-memory roster. */
-  syncModels(ctx:ExtensionContext,beforeTurn?:boolean):boolean;
+  /** Track current provider models and repair the native hook if displaced. */
+  syncModels(ctx:ExtensionContext,beforeTurn?:boolean):void;
   readiness(ctx:ExtensionContext):boolean;
   ownsSource(ctx:ExtensionContext):boolean;
   sourceWitness?(ctx:ExtensionContext):object|undefined;
@@ -180,8 +180,7 @@ const {registries,hooks,installedHooks,subscribed}=sharedOwners('registries',()=
   subscribed:new WeakSet<object>(),
 }));
 
-// A cached legacy chat uses only the scoped adapter, but its image hook
-// still identifies this installation when another registry clears the table.
+// Image-only registrations still identify this installation when another registry clears the table.
 const imageInstalls=sharedOwners('image-installs',()=>new WeakMap<ImageHook,NativeHook>());
 export function invalidateDiscovery(owner:ProviderState):void {
   owner.discoveryFloor=++owner.discoveryGeneration;
@@ -666,9 +665,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           remaining();
           // Never publish native rows before the hook is active. A one-shot
           // CLI may queue a late registration without ever draining it.
-          const nativeChat=!!pair && (currentTransport()==='native' || resumeNative());
+          const nativeChat=!pair || currentTransport()==='native' || resumeNative();
+          if(!nativeChat)throw new GatewayError('OmniRoute native chat hook is not active; refusing to publish native rows','config');
           const fresh=payload.lastGood!==true;
-          const catalog=mapCatalog(payload,owner.config,overrides,true,{
+          const catalog=mapCatalog(payload,owner.config,overrides,{
             trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,
           });
           const credential=validCredential(key);
@@ -744,6 +744,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       getSettings:()=>owner.config,
       getSessionId:()=>target.wireId??(target.synthetic?target.id:undefined),
       ownerTag:target.synthetic?undefined:sessionTag(target.id),
+      isBackground:target.agent==='sub',
       getInheritedPromptCacheKey:()=>target.inheritedKey,
       getSecrets:()=>[target.id,target.wireId??'',env.OMNIROUTE_API_KEY??''],
       allowsMedia(model,key,video){
@@ -797,6 +798,14 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         // Witness even an offline native install without enabling a search backend.
         registration.rules??={};
       }
+    }
+    if(config.multimodal) {
+      // OpenAI/Codex Responses audio decoder limits (60 MiB against 64 MiB cap at 48 kB/s).
+      registration.rules={
+        ...registration.rules,
+        'decoded-audio-byte-budget':60*1024*1024,
+        'decoded-audio-bytes-per-second':48_000,
+      };
     }
     const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
     cached=readModelCache(PROVIDER,0,Date.now)?.models;
@@ -864,7 +873,6 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function registerPrimary(hooks?:ProviderConfig) {
     // OMP treats apiKey beside oauth as a fallback. Until sign-in binds this
     // profile, publish them separately so unrelated stored keys cannot win.
-    // Unregistering a legacy roster removes both; always restore them together.
     if(login?.preferEnvironment)pi.registerProvider(PROVIDER,{oauth:login.oauth});
     const oauth=login?.preferEnvironment?undefined:login?.oauth;
     pi.registerProvider(PROVIDER,hooks || oauth?{...registration,...hooks,oauth}:registration);
@@ -906,20 +914,19 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function ensureNative(force=false):boolean {
     return state.routes.guard.registered && ((!force || witnessedHook) && currentTransport()==='native' || resumeNative());
   }
-  function syncModels(ctx:ExtensionContext,beforeTurn=false):boolean {
+  function syncModels(ctx:ExtensionContext,beforeTurn=false):void {
     if(beforeTurn && !state.routes.sessions.has(session)){
       bindWarmPeer(ctx);
-      return false;
+      return;
     }
-    if(!pair || !state.routes.guard.registered || providerDisabled(ctx.modelRegistry,PROVIDER))return false;
+    if(!pair || !state.routes.guard.registered || providerDisabled(ctx.modelRegistry,PROVIDER))return;
     const installed=currentTransport();
     const selected=ctx.models.current();
     if(selected?.provider===PROVIDER)state.routes.remember(selected);
-    if(beforeTurn && installed==='native')return false;
+    if(beforeTurn && installed==='native')return;
     const models=ctx.modelRegistry.getProviderModels(PROVIDER);
     for(const model of models)state.routes.remember(model);
     if(installed!=='native')resumeNative();
-    return false;
   }
   function detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext):void|Promise<void> {
     if(retiringContext)bindWarmPeer(retiringContext);
@@ -1032,6 +1039,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   function readiness(ctx:ExtensionContext):boolean {
     const selected=ctx.models?.current();
     if(registry && !state.routes.guard.registered)return false;
+    // v6-session resume guard: sessions persisted before v7.0 may reference retired omniroute-chat.
     if(selected?.provider===PROVIDER && selected.api==='omniroute-chat')return false;
     if(pair)return currentTransport()==='native';
     return true;

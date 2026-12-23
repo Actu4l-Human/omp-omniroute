@@ -42,7 +42,7 @@ test('explicit model query makes one bounded POST and reports safe matches witho
 test('shortlist drill-in opens the exact local target without another request or exposing server fields',async()=>{
   const local=mapCatalog({data:[{id:'query',context_length:128000},{id:'omniroute/query',context_length:64000},
     {id:'vendor/after.123/nested',context_length:32000},
-    ...['speech','transcription'].map(subtype=>({id:'vendor/voice',type:'audio',subtype}))]},config,{},true);
+    ...['speech','transcription'].map(subtype=>({id:'vendor/voice',type:'audio',subtype}))]},config);
   for(const {id,type,subtype,selector} of [
     {id:'query',selector:'omniroute/query'},
     {id:'omniroute/query',selector:'omniroute/omniroute/query'},
@@ -70,7 +70,7 @@ test('shortlist drill-in opens the exact local target without another request or
 
 test('shortlists preserve owner order and both known audio directions but never drill into an untyped twin',async()=>{
   const id='voice/shared';
-  const catalog=mapCatalog({data:['speech','transcription'].map(subtype=>({id,type:'audio',subtype}))},config,{},true);
+  const catalog=mapCatalog({data:['speech','transcription'].map(subtype=>({id,type:'audio',subtype}))},config);
   const h=fixture({object:'list',data:[{id:'z/nested',owned_by:'A'},
     {id,owned_by:'B',type:'audio',subtype:'speech'},{id,owned_by:'C',type:'audio',subtype:'transcription'}]});
   Object.assign(h.op,{catalog});

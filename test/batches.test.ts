@@ -1353,3 +1353,17 @@ test('the result action stops when a status response names another input file',a
   assert.deepEqual(f.saves,[]);
   assert.deepEqual(f.cards,[]);
 });
+
+test('delete-completed sweeps key-scoped completed batches after idle TUI confirmation',async()=>{
+  const f=fixtures({request:async(path,opts)=>{
+    assert.equal(path,'batches/delete-completed');
+    assert.equal(opts?.method,'DELETE');
+    return {deleted:true,deletedBatches:3,deletedFiles:5,hasMore:true};
+  }});
+  await f.run('delete-completed');
+  assert.equal(f.approvals.length,1);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.reports.length,1);
+  assert.deepEqual(f.reports[0].rows[0].cells,['Yes','3','5','Yes']);
+  assert.match(f.reports[0].notes?.join(' ')??'',/delete-completed again/);
+});

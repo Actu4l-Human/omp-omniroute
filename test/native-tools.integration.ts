@@ -89,7 +89,7 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
   return {tools,calls,ctx,notices,prompts,renders,sends,run,dispatch:(args:string)=>command.handler(args,ctx as Parameters<typeof command.handler>[1]),
     get sendAttempts(){return sendAttempts;},get discoveries(){return discoveries;},rotate(){active='changed-key';},
     focus(agentId?:string){for(const listener of focusChanges)listener({agentId},ctx);},
-    present(result:unknown){return present?.({type:'toolCall',toolName:'omniroute_models',id:'tool-fixture',isError:false,isPartial:false,result} as never);}};
+    present(result:unknown,toolName='omniroute_models'){return present?.({type:'toolCall',toolName,id:'tool-fixture',isError:false,isPartial:false,result} as never);}};
 }
 const local=['omniroute_models','omniroute_preflight','omniroute_route'];
 
@@ -742,4 +742,12 @@ test('in-turn tool cannot make an implicit or stale charge, even in a UI-bearing
   Object.assign(h.ctx.ui,{approve:async()=>{h.rotate();return 'once';}});
   expect((await h.run('moderate',{text})).isError).toBe(true);
   expect(h.calls).toEqual([]);
+});
+
+test('registerTranscriptPresenter renders concise 1-row summaries for all non-models omniroute_* tools',async()=>{
+  const h=await fixture(enabled);
+  const res=await h.run('moderate',{text});
+  expect(res.isError).toBe(false);
+  const compact=h.present(res,'omniroute_moderate');
+  expect(compact?.compact?.label).toMatch(/OmniRoute Moderation · Completed · \d+ ms/);
 });

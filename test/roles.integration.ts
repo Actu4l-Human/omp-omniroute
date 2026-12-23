@@ -34,7 +34,7 @@ const data=[{id:base,context_length:32000,capabilities:{tool_calling:true}},
  {id:literal,capabilities:{tool_calling:true}},
  {id:'kimi/cached-only',capabilities:{tool_calling:true}},
  {id:'kimi/no-tools',capabilities:{tool_calling:false}}];
-const catalog=mapCatalog({data},config,{},true);
+const catalog=mapCatalog({data},config);
 const models:Model[]=catalog.models.filter(row=>row.id!=='kimi/cached-only').map(row=>buildModel({
  ...row,provider:'omniroute',api:row.api??'openai-completions',baseUrl:config.baseUrl,
 }));
@@ -344,7 +344,7 @@ test('Vision alternatives exclude image declarations that OMP strips or cannot v
  const responses={...flash,id:'vendor/responses',owned_by:'vendor',api_format:'responses'};
  const legacy={...flash,id:'vendor/legacy',owned_by:'vendor'};
  const locallyStripped={...flash,id:'vendor/locally-stripped',owned_by:'vendor'};
- const fixtures=mapCatalog({data:[flash,mirror,custom,text,responses,locallyStripped]},config,{},true);
+ const fixtures=mapCatalog({data:[flash,mirror,custom,text,responses,locallyStripped]},config);
  const rows=fixtures.models.map(row=>{
   const model=buildModel({...row,provider:'omniroute',baseUrl:config.baseUrl,api:row.api!});
   return row.id===locallyStripped.id?applyModelOverride(model,{compat:{stripImageInput:true}}):model;

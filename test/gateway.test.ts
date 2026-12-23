@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fetchCatalog, mapCatalog, readConfig } from '../src/catalog.ts';
 import { getCatalogPages } from '../src/catalog-pages.ts';
-import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, readChatModelRejection, requestGateway, requestOperation } from '../src/gateway.ts';
+import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, readChatModelRejection, requestGateway, requestOperation,
+  probeModels, probeCodexWebsocket, getVideoBridgeDrilldown, deleteVideoBridgeDrilldown, deleteCompletedBatches,
+  createFishAudioVoice, getFishAudioVoice, updateFishAudioVoice, deleteFishAudioVoice,
+  elevenLabsTextToSpeech, elevenLabsSpeechToText, elevenLabsMusic,
+  listMultimodalEmbeddings, createMultimodalEmbedding, requestManagement } from '../src/gateway.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
 test('derived endpoints preserve proxy prefix and refuse arbitrary destinations',()=>{
  assert.equal(gatewayUrl(config,'usage'),'https://example.test/prefix/api/usage/om-usage?format=json');
@@ -712,4 +716,89 @@ test('the chat probe stops on its own deadline or caller abort without waiting o
    assert.equal(response.bodyUsed,false);
    assert.equal(await response.text(),part+'}}');
  }
+});
+
+test('HTTP 410 PROVIDER_RETIRED, HTTP 503 resource_pressure (+ Retry-After) and 403 permission_denied parse cleanly',async()=>{
+ await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json(
+  {error:{code:'PROVIDER_RETIRED',message:'private provider detail'}},{status:410})),
+  e=>e instanceof GatewayError && e.status===410 && e.serviceCode==='PROVIDER_RETIRED' && !e.message.includes('private'));
+ await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json(
+  {code:'PROVIDER_RETIRED'},{status:410})),
+  e=>e instanceof GatewayError && e.status===410 && e.serviceCode==='PROVIDER_RETIRED');
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+  {error:{code:'resource_pressure',reason:'background_shed',message:'private'}},
+  {status:503,headers:{'retry-after':'12'}}),'search',{method:'POST',body:{query:'q'}}),
+  e=>e instanceof GatewayError && e.status===503 && e.serviceCode==='resource_pressure' &&
+    e.reason==='background_shed' && e.retryAfterSeconds===12 && !e.message.includes('private'));
+ await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>new Response('busy',{status:503,headers:{'retry-after':'30'}})),
+  e=>e instanceof GatewayError && e.status===503 && e.retryAfterSeconds===30);
+ await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json(
+  {error:{code:'permission_denied',reason:'connection_allowlist',message:'private'}},{status:403})),
+  e=>e instanceof GatewayError && e.status===403 && e.serviceCode==='permission_denied' &&
+    e.reason==='connection_allowlist' && /connection_allowlist/.test(e.message) && !e.message.includes('private'));
+});
+
+test('v7.1 gateway client helpers dispatch bounded requests to exact endpoints and gate management API',async()=>{
+ const calls:[string,string,string|null][]=[];
+ const send:typeof fetch=async(url,init)=>{
+  calls.push([init?.method??'GET',String(url),new Headers(init?.headers).get('x-omniroute-priority')]);
+  return init?.method==='HEAD'?new Response(null,{status:200,headers:{'x-omniroute-version':'3.8.56'}}):
+    Response.json({ok:true});
+ };
+ const head=await probeModels(local,'fixture-key',send);
+ assert.equal(head.status,200);assert.equal(head.headers.get('x-omniroute-version'),'3.8.56');
+ await probeCodexWebsocket(local,'fixture-key',send);
+ await getVideoBridgeDrilldown(local,'fixture-key',send,{handle:'vb_abc123',tier:'detail',start:0,end:10,limit:4,page:1});
+ await deleteVideoBridgeDrilldown(local,'fixture-key',send,'vb_abc123');
+ await deleteCompletedBatches(local,'fixture-key',send);
+ await createFishAudioVoice(local,'fixture-key',send,{title:'Sample'});
+ await getFishAudioVoice(local,'fixture-key',send,'voice_1');
+ await updateFishAudioVoice(local,'fixture-key',send,'voice_1',{title:'Updated'});
+ await deleteFishAudioVoice(local,'fixture-key',send,'voice_1');
+ await elevenLabsTextToSpeech(local,'fixture-key',send,'el_voice_1',{text:'hi'});
+ await elevenLabsSpeechToText(local,'fixture-key',send,{audio:'data'});
+ await elevenLabsMusic(local,'fixture-key',send,'plan',{prompt:'ambient'});
+ await listMultimodalEmbeddings(local,'fixture-key',send);
+ await createMultimodalEmbedding(local,'fixture-key',send,{model:'jina/clip',input:'hi'});
+ await requestOperation(local,'fixture-key',send,'combos',{method:'GET',priority:'background'});
+ assert.deepEqual(calls,[
+  ['HEAD','http://127.0.0.1:8888/prefix/v1/models',null],
+  ['GET','http://127.0.0.1:8888/prefix/v1/ws?handshake=1',null],
+  ['GET','http://127.0.0.1:8888/prefix/v1/video-bridge/drilldown?handle=vb_abc123&tier=detail&start=0&end=10&limit=4&page=1',null],
+  ['DELETE','http://127.0.0.1:8888/prefix/v1/video-bridge/drilldown?handle=vb_abc123',null],
+  ['DELETE','http://127.0.0.1:8888/prefix/v1/batches/delete-completed',null],
+  ['POST','http://127.0.0.1:8888/prefix/v1/providers/fishaudio/voices',null],
+  ['GET','http://127.0.0.1:8888/prefix/v1/providers/fishaudio/voices/voice_1',null],
+  ['PATCH','http://127.0.0.1:8888/prefix/v1/providers/fishaudio/voices/voice_1',null],
+  ['DELETE','http://127.0.0.1:8888/prefix/v1/providers/fishaudio/voices/voice_1',null],
+  ['POST','http://127.0.0.1:8888/prefix/v1/text-to-speech/el_voice_1',null],
+  ['POST','http://127.0.0.1:8888/prefix/v1/speech-to-text',null],
+  ['POST','http://127.0.0.1:8888/prefix/v1/music/plan',null],
+  ['GET','http://127.0.0.1:8888/prefix/v1/multimodal-embeddings',null],
+  ['POST','http://127.0.0.1:8888/prefix/v1/multimodal-embeddings',null],
+  ['GET','http://127.0.0.1:8888/prefix/v1/combos','background'],
+ ]);
+ // Management API is strictly gated on config.managementApi === true.
+ await assert.rejects(requestManagement(local,'fixture-key',send,'cacheHealth'),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',send,'api/usage/cache-health'),{code:'config'});
+ const mgmt={...local,managementApi:true};
+ const mgmtCalls:[string,string][]=[];
+ const mgmtFetch:typeof fetch=async(url,init)=>{mgmtCalls.push([init?.method??'GET',String(url)]);return Response.json({ok:true});};
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'usageByRun',{query:{run_id:'omp-1234'}});
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'routeExplain',{id:'req_123'});
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheHealth');
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth');
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheStats');
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheStats',{method:'DELETE'});
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'searchAnalytics');
+ await assert.rejects(requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheHealth',{method:'DELETE'}),{code:'config'});
+ assert.deepEqual(mgmtCalls,[
+  ['GET','http://127.0.0.1:8888/prefix/api/usage/by-run?run_id=omp-1234'],
+  ['GET','http://127.0.0.1:8888/prefix/api/usage/route-explain/req_123'],
+  ['GET','http://127.0.0.1:8888/prefix/api/usage/cache-health'],
+  ['GET','http://127.0.0.1:8888/prefix/api/usage/combo-health'],
+  ['GET','http://127.0.0.1:8888/prefix/api/cache/stats'],
+  ['DELETE','http://127.0.0.1:8888/prefix/api/cache/stats'],
+  ['GET','http://127.0.0.1:8888/prefix/v1/search/analytics'],
+ ]);
 });
