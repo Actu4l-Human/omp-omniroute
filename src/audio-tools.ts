@@ -294,7 +294,7 @@ async function sound(op:Operation,args:string,description?:string,output?:string
     `Save MP3 audio to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
   await perform(op,'Sound generation',async()=>{
     const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;
-    const body=combo?{text,model}:{text,model_id:model};
+    const body={text,model_id:model};
     const audio=await op.request('sound-generation',{method:'POST',body,query:{output_format:mp3Output},
       response:'bytes',timeoutMs:generationTimeout,maxBytes:8*mib});
     if(stopped(op))return;
@@ -307,6 +307,95 @@ async function sound(op:Operation,args:string,description?:string,output?:string
 
 const elevenMusicVariants=['plan','detailed','stream','detailed/stream'] as const;
 type ElevenMusicVariant=typeof elevenMusicVariants[number];
+const defaultElevenSttModel='scribe_v1';
+const maxMultipartParts=16;
+const maxMultipartHeaderBytes=8*1024;
+const maxMultipartJsonBytes=2*mib;
+const multipartBoundaryLine=/^--([0-9A-Za-z'()+_,\-./:=? ]{1,128}?)[ \t]*$/;
+
+/** Parse an ElevenLabs `multipart/mixed` response into its binary MP3 audio and optional JSON metadata parts. */
+export function parseMultipartMixed(raw:Buffer):{audio?:Buffer;metadata?:Record<string,unknown>;invalidMetadata?:boolean}|undefined {
+  if(raw.length<6 || raw[0]!==0x2d || raw[1]!==0x2d)return;
+  const firstLf=raw.indexOf(0x0a,2);
+  if(firstLf<3 || firstLf>140)return;
+  const lineEnd=raw[firstLf-1]===0x0d?firstLf-1:firstLf;
+  const opening=raw.subarray(0,lineEnd).toString('latin1');
+  const match=multipartBoundaryLine.exec(opening);
+  if(!match)return;
+  const boundary=match[1].trimEnd();
+  if(!boundary || boundary.endsWith('--'))return;
+  const delimiter=Buffer.from(`--${boundary}`,'latin1');
+  let pos=firstLf+1;
+  let audio:Buffer|undefined,fallbackAudio:Buffer|undefined,metadata:Record<string,unknown>|undefined,invalidMetadata=false;
+  let closed=false;
+  for(let partCount=0;partCount<maxMultipartParts && pos<raw.length;partCount++){
+    let headerEnd=-1,bodyStart=-1;
+    if(raw[pos]===0x0d && raw[pos+1]===0x0a){headerEnd=pos;bodyStart=pos+2;}
+    else if(raw[pos]===0x0a){headerEnd=pos;bodyStart=pos+1;}
+    else{
+      const headerLimit=Math.min(raw.length,pos+maxMultipartHeaderBytes);
+      const slice=raw.subarray(pos,headerLimit);
+      const crlfcrlf=slice.indexOf('\r\n\r\n');
+      const lflf=slice.indexOf('\n\n');
+      if(crlfcrlf>=0 && (lflf<0 || crlfcrlf<lflf)){headerEnd=pos+crlfcrlf;bodyStart=headerEnd+4;}
+      else if(lflf>=0){headerEnd=pos+lflf;bodyStart=headerEnd+2;}
+      else return;
+    }
+    let contentType='';
+    if(headerEnd>pos){
+      for(const line of raw.subarray(pos,headerEnd).toString('latin1').split(/\r?\n/)){
+        const colon=line.indexOf(':');
+        if(colon>0 && line.slice(0,colon).trim().toLowerCase()==='content-type'){
+          contentType=line.slice(colon+1).split(';',1)[0].trim().toLowerCase();
+        }
+      }
+    }
+    let searchFrom=bodyStart,partEnd=-1,nextPos=-1;
+    while(searchFrom<raw.length){
+      const idx=raw.indexOf(delimiter,searchFrom);
+      if(idx<0)return;
+      let candidateEnd=-1;
+      if(idx===bodyStart)candidateEnd=idx;
+      else if(idx>=bodyStart+2 && raw[idx-2]===0x0d && raw[idx-1]===0x0a)candidateEnd=idx-2;
+      else if(idx>=bodyStart+1 && raw[idx-1]===0x0a)candidateEnd=idx-1;
+      if(candidateEnd>=0){
+        const after=idx+delimiter.length;
+        if(after+1<raw.length && raw[after]===0x2d && raw[after+1]===0x2d){
+          partEnd=candidateEnd;closed=true;break;
+        }
+        let tail=after;
+        while(tail<raw.length && (raw[tail]===0x20 || raw[tail]===0x09))tail++;
+        if(tail+1<raw.length && raw[tail]===0x0d && raw[tail+1]===0x0a){
+          partEnd=candidateEnd;nextPos=tail+2;break;
+        }
+        if(tail<raw.length && raw[tail]===0x0a){
+          partEnd=candidateEnd;nextPos=tail+1;break;
+        }
+      }
+      searchFrom=idx+1;
+    }
+    if(partEnd<bodyStart)return;
+    const body=raw.subarray(bodyStart,partEnd);
+    if(contentType==='application/json' || contentType.endsWith('+json')){
+      if(body.length>maxMultipartJsonBytes){invalidMetadata=true;}
+      else{
+        try{
+          const parsed=asRecord(JSON.parse(body.toString('utf8')));
+          if(parsed)metadata=parsed;
+          else invalidMetadata=true;
+        }catch{invalidMetadata=true;}
+      }
+    }else if(contentType.startsWith('audio/') || contentType==='application/octet-stream'){
+      if(!audio && hasAudioFormat(body,'mp3'))audio=Buffer.from(body);
+    }else if(!fallbackAudio && hasAudioFormat(body,'mp3')){
+      fallbackAudio=Buffer.from(body);
+    }
+    if(closed)break;
+    pos=nextPos;
+  }
+  if(!closed)return;
+  return {audio:audio??fallbackAudio,metadata,invalidMetadata};
+}
 
 async function elevenLabs(op:Operation,args:string):Promise<void>{
   const trimmed=args.trim();
@@ -330,7 +419,7 @@ async function elevenLabs(op:Operation,args:string):Promise<void>{
     if(!target || stopped(op))return;
     if(!await op.confirm('Synthesize speech via native ElevenLabs route?',
       `Voice: ${id}${modelId?` · model: ${modelId}`:''}. Send ${text.length} characters to POST /v1/text-to-speech/${id} and save MP3 to ${op.safe(target,220)}. Charges may apply.`) || stopped(op))return;
-    await perform(op,'Audio translation',async()=>{
+    await perform(op,'Speech synthesis',async()=>{
       const audio=await op.request(`text-to-speech/${id}`,{method:'POST',body:{text,...(modelId?{model_id:modelId}:{})},
         query:{output_format:mp3Output},response:'bytes',timeoutMs:generationTimeout,maxBytes:maxInlineAudioBytes});
       if(stopped(op))return;
@@ -349,6 +438,7 @@ async function elevenLabs(op:Operation,args:string):Promise<void>{
     if(tokens.length===4 && tokens[2]==='--model')modelId=tokens[3];
     else if(tokens.length!==2){warning(op,elevenLabsUsage);return;}
     if(modelId && (!/^[A-Za-z0-9_.-]{1,128}$/.test(modelId) || op.hasSecret(modelId))){warning(op,elevenLabsUsage);return;}
+    const effectiveModel=modelId??defaultElevenSttModel;
     const format=inputFormat(inputPath);
     if(!format){warning(op,'Choose a supported audio file: .mp3, .wav, .flac, .ogg, .oga or .opus.');return;}
     const bytes=await op.read(inputPath,uploadLimit);
@@ -357,12 +447,12 @@ async function elevenLabs(op:Operation,args:string):Promise<void>{
     if(!target || stopped(op))return;
     const ext=format==='opus'?'ogg':format;
     if(!await op.confirm('Transcribe audio via native ElevenLabs STT?',
-      `Upload one ${ext.toUpperCase()} file (${bytes.length} bytes)${modelId?` using ${modelId}`:''} to POST /v1/speech-to-text and save transcript to ${op.safe(target,220)}. Charges may apply.`) || stopped(op))return;
-    await perform(op,'Audio translation',async()=>{
+      `Upload one ${ext.toUpperCase()} file (${bytes.length} bytes) using ${effectiveModel} to POST /v1/speech-to-text and save transcript to ${op.safe(target,220)}. Charges may apply.`) || stopped(op))return;
+    await perform(op,'Audio transcription',async()=>{
       const form=new FormData();
       const source=bytes.buffer instanceof ArrayBuffer?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):new Uint8Array(bytes);
       form.append('file',new Blob([source],{type:audioMime[ext]}),`audio.${ext}`);
-      if(modelId)form.append('model_id',modelId);
+      form.append('model_id',effectiveModel);
       const reply=asRecord(await op.request('speech-to-text',{method:'POST',body:form,response:'json',timeoutMs:generationTimeout}));
       if(stopped(op))return;
       const text=reply?.text;
@@ -383,6 +473,7 @@ async function elevenLabs(op:Operation,args:string):Promise<void>{
     warning(op,elevenLabsUsage);return;
   }
   const isPlan=variant==='plan';
+  const isDetailed=variant==='detailed' || variant==='detailed/stream';
   const target=await outputFile(op,'music',isPlan?'json':'mp3',out);
   if(!target || stopped(op))return;
   if(!await op.confirm(`Run ElevenLabs music (${variant})?`,
@@ -398,13 +489,33 @@ async function elevenLabs(op:Operation,args:string):Promise<void>{
       if(!stopped(op))op.notify(`ElevenLabs music plan saved to ${op.safe(target,220)}.`);
       return;
     }
-    const audio=await op.request(`music/${variant}`,{method:'POST',body:{prompt,output_format:mp3Output},
+    const raw=await op.request(`music/${variant}`,{method:'POST',body:{prompt},query:{output_format:mp3Output},
       response:'bytes',timeoutMs:generationTimeout,maxBytes:maxInlineAudioBytes});
     if(stopped(op))return;
-    if(!Buffer.isBuffer(audio) || !hasAudioFormat(audio,'mp3')){
+    let audio:Buffer|undefined;
+    let sections:number|undefined;
+    if(Buffer.isBuffer(raw)){
+      if(isDetailed){
+        const parsed=parseMultipartMixed(raw);
+        if(parsed){
+          if(parsed.invalidMetadata || (parsed.metadata && ('error' in parsed.metadata || parsed.metadata.allowed===false))){
+            warning(op,'The gateway returned invalid ElevenLabs detailed music metadata. Nothing was saved; the request may have been charged.');return;
+          }
+          audio=parsed.audio;
+          const plan=asRecord(parsed.metadata?.composition_plan);
+          if(Array.isArray(plan?.sections))sections=plan.sections.length;
+        }else if(hasAudioFormat(raw,'mp3')){
+          audio=raw;
+        }
+      }else if(hasAudioFormat(raw,'mp3')){
+        audio=raw;
+      }
+    }
+    if(!audio || !hasAudioFormat(audio,'mp3')){
       warning(op,'No valid MP3 audio was returned. Nothing was saved; the request may have been charged.');return;
     }
-    await publish(op,target,audio,'Music','music',`elevenlabs/music/${variant}`,startedAt);
+    const label=sections!==undefined?`Music (${sections} section${sections===1?'':'s'})`:'Music';
+    await publish(op,target,audio,label,'music',`elevenlabs/music/${variant}`,startedAt);
   },{working:'Music generation'});
 }
 

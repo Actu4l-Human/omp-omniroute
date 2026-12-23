@@ -980,7 +980,7 @@ Copy [overrides.example.json](../overrides.example.json), replacing its key with
 export OMNIROUTE_OVERRIDES_FILE="$HOME/omp-extensions/omniroute-overrides.json"
 ```
 
-Ordinary relative paths resolve from OMP's working directory. **Use a trusted absolute path** if any entry sets `tokenizer`, `prompt_cache`, `remote_compaction`, `max_context_window`, `context_promotion_target` or `compaction_model`, or enables `verified_audio_input` or `verified_video_read`. A relative path in those cases fails the entire refresh.
+Ordinary relative paths resolve from OMP's working directory. **Use a trusted absolute path** if any entry sets `tokenizer`, `prompt_cache`, `remote_compaction`, `side_turn_cache`, `omit_max_output_tokens`, `max_context_window`, `context_promotion_target` or `compaction_model`, or enables `verified_audio_input` or `verified_video_read`. A relative path in those cases fails the entire refresh.
 
 Allowed fields and constraints:
 
@@ -1002,12 +1002,14 @@ Allowed fields and constraints:
 | `tokenizer` | An OMP family such as `o200k`, `cl100k`, `claude-v5`, `claude-v5-sonnet`, `qwen3`, `glm5`, `kimi-k2` or `deepseek-v3`. Use only a verified local encoding. |
 | `prompt_cache` | Object with optional `short` and `long` lifetimes in seconds, integers from 0 to 2,147,483. For example `{"short":300,"long":3600}` only on a route verified to support both. |
 | `remote_compaction` | `v1` or `v2`, explicit attestation for [manual remote compaction](#manual-remote-compaction), not an automatic endpoint switch |
+| `side_turn_cache` | `always`, `turn-end`, or `never` (chat models only, requires a trusted absolute path); forwarded as `sideTurnCache` so OMP 19.8.11+ can restrict or suppress forked automatic side turns on non-sticky, combo, or proxied routes (ignored on 19.8.10) |
+| `omit_max_output_tokens` | Boolean (chat models only, requires a trusted absolute path); forwarded as `omitMaxOutputTokens` so OMP 19.8.11+ omits or retains the output-token cap override on proxies with unknown upstream caps (ignored on 19.8.10) |
 | `pricing` | Finite nonnegative numbers for `input`, `output`, `cached`, `cache_creation`, in USD per million tokens |
 | `pricingStatus` | `estimated`, `unknown`, `variable` |
 
-For `tokenizer`, `prompt_cache` and `remote_compaction`, use a chat model's raw ID without an `omniroute/` or `omniroute-speech/` prefix. Each slash-separated segment must start with an ASCII letter or digit and contain only letters, digits, dots, underscores or hyphens. If you specify `api`, use `anthropic-messages` for `prompt_cache` and `openai-responses` for `remote_compaction`.
+For `tokenizer`, `prompt_cache`, `remote_compaction`, `side_turn_cache` and `omit_max_output_tokens`, use a chat model's raw ID without an `omniroute/` or `omniroute-speech/` prefix. Each slash-separated segment must start with an ASCII letter or digit and contain only letters, digits, dots, underscores or hyphens. If you specify `api`, use `anthropic-messages` for `prompt_cache` and `openai-responses` for `remote_compaction`.
 
-The extension assigns native tokenizers to reviewed exact, unambiguous fixed-price chat routes with fresh evidence. OMP can still infer a tokenizer on other rows. With inspection enabled, three consecutive comparable main-turn estimates that undercount by more than 5% on the same confirmed, non-replayed route can produce extra headroom advice. Gateway estimates, unmarked or unknown prompt evidence, and cache replays do not establish a measurement. If verified route or comparable prompt evidence changes, the advice does not carry across the break. This does not change pricing or OMP's context limits.
+The extension assigns native tokenizers to reviewed exact, unambiguous direct chat routes with fresh evidence (both estimated and unknown pricing; variable/router rows stay excluded). OMP can still infer a tokenizer on other rows. With inspection enabled, three consecutive comparable main-turn estimates that undercount by more than 5% on the same confirmed, non-replayed route can produce extra headroom advice. Gateway estimates, unmarked or unknown prompt evidence, and cache replays do not establish a measurement. If verified route or comparable prompt evidence changes, the advice does not carry across the break. This does not change pricing or OMP's context limits.
 
 Verified lifetime overrides apply to reviewed direct Anthropic Messages routes. The expanded widget and cache inspector estimate expiry from an observed cache read or write, not a gateway response-cache hit. `/omniroute requests cache` distinguishes estimated read/write economics from gateway-reported savings. A tier lifetime does not force a long cache write, prove cache affinity or make the relay eligible for OMP warming.
 

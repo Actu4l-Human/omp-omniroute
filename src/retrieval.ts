@@ -457,7 +457,8 @@ export const retrievalActions:NativeAction[]=[
 
 const multimodalUsage='Usage: /omniroute memory multimodal models | embed <model> [--image <file.png|.jpg|.webp>] -- <text>';
 const multimodalModelSyntax=/^[a-z0-9][a-z0-9_.:/-]{1,199}$/i;
-const multimodalImageLimit=16*1024*1024;
+const multimodalImageLimit=8*1024*1024;
+const multimodalTotalInlineLimit=16*1024*1024;
 const imageMime:Readonly<Record<ImageFormat,string>>={png:'image/png',jpeg:'image/jpeg',webp:'image/webp'};
 
 function multimodalImageFormat(name:string):ImageFormat|undefined {
@@ -500,8 +501,10 @@ async function runMultimodal(op:Operation,args:string):Promise<void> {
   else if(tokens.length!==1)throw invalid(multimodalUsage);
   if(!modelId || !multimodalModelSyntax.test(modelId) || containsSecret(op,modelId))throw invalid('Choose a valid, credential-free multimodal embedding model ID.');
   const inputItems:Record<string,unknown>[]=[];
+  let inlineBytes=0;
   if(textPart){
     const cleanText=text(op,textPart,maxText,'multimodal embedding text');
+    inlineBytes+=Buffer.byteLength(cleanText);
     inputItems.push({type:'text',text:cleanText});
   }
   let imageSummary='';
@@ -510,8 +513,10 @@ async function runMultimodal(op:Operation,args:string):Promise<void> {
     if(!format)throw invalid('Choose a local .png, .jpg, .jpeg or .webp image file.');
     const bytes=await op.read(imagePath,multimodalImageLimit);
     check();
-    if(bytes.length>multimodalImageLimit || !validDocument(bytes,format))throw invalid('The input is not a valid still PNG, JPEG or WebP image.');
-    inputItems.push({type:'image_url',image_url:{url:`data:${imageMime[format]};base64,${bytes.toString('base64')}`}});
+    if(bytes.length>multimodalImageLimit)throw invalid('Inline multimodal images must be at most 8 MiB.');
+    if(inlineBytes+bytes.length>multimodalTotalInlineLimit)throw invalid('Inline multimodal inputs must total at most 16 MiB.');
+    if(!validDocument(bytes,format))throw invalid('The input is not a valid still PNG, JPEG or WebP image.');
+    inputItems.push({type:'image',source:{type:'base64',data:bytes.toString('base64'),media_type:imageMime[format]}});
     imageSummary=` and 1 local ${format.toUpperCase()} image (${bytes.length} bytes)`;
   }
   if(!inputItems.length)throw invalid(multimodalUsage);

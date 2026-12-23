@@ -2,7 +2,15 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19810) is **19.8.10**. The target gateway is the [OmniRoute 3.8.56 development branch](#omniroute-3856-development-review-82213a7), not a required deployment version. The public [3.8.55 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.55) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19811) is **19.8.11**. The target gateway is the [OmniRoute 3.8.56 development branch](#omniroute-3856-development-review-82213a7), not a required deployment version. The public [3.8.55 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.55) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+
+## OMP 19.8.11
+
+The [stable release](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.11) and the published [pi-ai](https://registry.npmjs.org/@oh-my-pi/pi-ai/19.8.11), [pi-coding-agent](https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/19.8.11) and [pi-catalog](https://registry.npmjs.org/@oh-my-pi/pi-catalog/19.8.11) packages agree and retain Bun 1.4.4. The minimum host floor stays **`>=19.8.10`** (`omp.compatibility.tested: ["19.8.10", "19.8.11"]`) with zero breaking changes from 19.8.10:
+
+- **Per-model `sideTurnCache` and `omitMaxOutputTokens`:** Trusted exact-ID overrides can set `side_turn_cache` (`"always"`, `"turn-end"`, or `"never"`) and `omit_max_output_tokens` (`boolean`) on chat models, forwarded onto `OmniRouteModel` and displayed in `/omniroute model` inspection, browser details, and shortlist drill-in. This lets operators suppress cold automatic side turns on non-sticky, combo, or proxied rows and omit output caps where upstream ceilings are unknown, while OMP 19.8.10 hosts ignore unknown model fields safely.
+- **Forward-compatible `optionalRules`:** Provider registration supports `optionalRules` gated through `pi.supportsCatalogRule?.(name)` (`supportsCatalogRule` and `filterOptionalCatalogRules`) so future 19.8.11+ catalog directives can be declared without breaking 19.8.10 hosts. Existing 19.8.10 rules remain in `rules`. `"handoff-session": "live"` is explicitly **not** adopted because OmniRoute is a stateless HTTP/SSE relay (`statefulResponses: false`).
+- **Keep-custom guardrails unchanged:** Native `ProviderHooks.stream`, Chat policy-refusal normalization, manual OpenAI Responses V1/V2 compaction, `hostedRetryGuard`, and local `pricingStatus` tracking remain required on 19.8.11.
 
 ## OmniRoute 3.8.56 development review (82213a7)
 

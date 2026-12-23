@@ -76,9 +76,115 @@ test('management handlers query exact endpoints with safe defaults and confirmat
   assert.equal(h.reports.length,7);
   assert.doesNotMatch(JSON.stringify(h.reports),/secret-key/);
   assert.match(JSON.stringify(h.reports[3]),/fast-combo/);
+  assert.deepEqual((h.calls[3][1] as {query?:Record<string,string>})?.query,{range:'24h'});
 });
 
 test('management 403 error maps to clear management-key guidance without leaking internals',async()=>{
   const h=mockOp({managementApi:true,respond:()=>{throw new GatewayError('private','http',403);}});
   await assert.rejects(runCacheHealth(h.op,''),e=>e instanceof GatewayError && e.status===403 && /management-scoped API key/i.test(e.message) && !e.message.includes('private'));
+});
+
+test('combo-health sends required range, supports --range/--combo, and maps OmniRoute comboHealth fields',async()=>{
+  const comboCmd=managementCommands.find(c=>c.name==='usage combo-health');
+  assert.ok(comboCmd);
+  assert.equal(comboCmd.noArguments,undefined);
+  assert.deepEqual(comboCmd.complete?.('--range 2'),['--range 24h']);
+
+  const h=mockOp({managementApi:true,respond:()=>({
+    combos:[{
+      comboId:'combo_1',
+      comboName:'coding-primary',
+      strategy:'priority',
+      models:['cc/claude-sonnet-5-6','cx/gpt-6.2-sol'],
+      targetHealth:{status:'healthy',healthy:2,total:2},
+      quotaHealth:{status:'ok',remainingPercent:85},
+      usageSkew:{maxShare:0.72,skewed:false},
+      performance:{avgLatencyMs:420,errorRate:0.01,requests:50},
+    }],
+  })});
+
+  await runComboHealth(h.op,'');
+  await runComboHealth(h.op,'--range 7d --combo combo_1');
+  assert.deepEqual(h.calls.map(([,o])=>(o as {query?:Record<string,string>}).query),[
+    {range:'24h'},
+    {range:'7d',comboId:'combo_1'},
+  ]);
+  const report=h.reports[0];
+  assert.deepEqual(report.headers,['Combo','Strategy','Health','Performance']);
+  assert.equal(report.rows.length,1);
+  assert.equal(report.rows[0].cells[0],'coding-primary');
+  assert.equal(report.rows[0].cells[1],'priority');
+  assert.match(report.rows[0].cells[2],/targets:.*healthy.*quota:.*ok/);
+  assert.match(report.rows[0].cells[3],/avgLatencyMs=420/);
+  const detailText=report.rows[0].details?.join('\n')??'';
+  assert.match(detailText,/comboId: combo_1/);
+  assert.match(detailText,/models: cc\/claude-sonnet-5-6, cx\/gpt-6\.2-sol/);
+  assert.match(detailText,/usageSkew: maxShare=0\.72, skewed=no/);
+
+  // Single combo root object shape (when filtered by comboId) also maps cleanly.
+  const single=mockOp({managementApi:true,respond:()=>({
+    comboId:'combo_2',
+    comboName:'fast-fallback',
+    strategy:'round-robin',
+    models:['zai/glm-5.3-flash'],
+    targetHealth:{healthy:1,total:1},
+    quotaHealth:{status:'ok'},
+    usageSkew:{maxShare:1},
+    performance:{avgLatencyMs:180},
+  })});
+  await runComboHealth(single.op,'--range 1h --combo combo_2');
+  assert.equal(single.reports[0].rows[0].cells[0],'fast-fallback');
+  assert.equal(single.reports[0].rows[0].cells[1],'round-robin');
+
+  // Invalid args warn without sending requests.
+  const bad=mockOp({managementApi:true});
+  for(const input of ['--range 2h','--unknown x','--combo secret-key','--range','--range 1h --range 24h']){
+    await runComboHealth(bad.op,input);
+  }
+  assert.equal(bad.calls.length,0);
+  assert.equal(bad.notices.length,5);
+});
+
+test('usage by-run renders per-call rows[] details instead of collapsing rows to N items',async()=>{
+  const h=mockOp({managementApi:true,respond:()=>({
+    runId:'omp-0123456789abcdef0123456789abcdef',
+    totalCostUsd:0.0057,
+    rows:[
+      {
+        model:'cc/claude-haiku-5-5',
+        provider:'claude',
+        inputTokens:1200,
+        outputTokens:340,
+        costUsd:0.0042,
+        latencyMs:412.4,
+        status:200,
+        requestId:'req_1',
+      },
+      {
+        served_model:'cx/gpt-6.2-sol',
+        upstream_provider:'codex',
+        prompt_tokens:500,
+        completion_tokens:100,
+        cost_usd:0.0015,
+        duration_ms:850,
+        http_status:200,
+        note:'contains secret-key',
+      },
+    ],
+  })});
+  await runUsageByRun(h.op,'');
+  assert.equal(h.reports.length,1);
+  const report=h.reports[0];
+  assert.deepEqual(report.headers,['Model','Provider','Tokens (in/out)','Cost','Status / Latency']);
+  assert.equal(report.rows.length,2);
+  assert.deepEqual(report.rows[0].cells,['cc/claude-haiku-5-5','claude','1,200 / 340','$0.0042','200 · 412ms']);
+  assert.deepEqual(report.rows[1].cells,['cx/gpt-6.2-sol','codex','500 / 100','$0.0015','200 · 850ms']);
+  assert.doesNotMatch(JSON.stringify(report),/2 items/);
+  assert.doesNotMatch(JSON.stringify(report),/secret-key/);
+
+  // Empty rows array renders empty state cleanly.
+  const empty=mockOp({managementApi:true,respond:()=>({runId:'run_empty',rows:[]})});
+  await runUsageByRun(empty.op,'run_empty');
+  assert.equal(empty.reports[0].rows.length,0);
+  assert.match(empty.reports[0].empty??'',/No usage records/);
 });

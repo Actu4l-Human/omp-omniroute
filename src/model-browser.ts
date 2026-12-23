@@ -172,6 +172,10 @@ function facts(choice:ModelChoice,registered:Model|undefined,selected:Model|unde
     }
     const multiplier=diagnostics.premiumMultiplier??model.premiumMultiplier;
     if(multiplier!==undefined)rows.push(['Premium multiplier',`${multiplier}x`]);
+    const sideTurnCache=diagnostics.sideTurnCache??model.sideTurnCache;
+    if(sideTurnCache!==undefined)rows.push(['Side-turn cache',sideTurnCache]);
+    const omitMaxOutput=diagnostics.omitMaxOutputTokens??model.omitMaxOutputTokens;
+    if(omitMaxOutput!==undefined)rows.push(['Omit max output tokens',omitMaxOutput?'Yes':'No']);
   }
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);

@@ -3,7 +3,7 @@ import type { Effort, Model, ModelCost } from '@oh-my-pi/pi-ai';
 import {applyOverridesToRow,auditOverrides,SPEECH_FORMATS,type SpeechFormat,type ModelOverrides,type ModelOverride,type OverrideDiagnostics} from './overrides.ts';
 import {catalogAvailability,GatewayError} from './gateway.ts';
 import {getCatalogPages} from './catalog-pages.ts';
-import {catalogKind,isModelId,type ModelKind} from './catalog-row.ts';
+import {catalogKind,isModelId,isUntypedModerationRow,type ModelKind} from './catalog-row.ts';
 import {parseCompressionSetting,type CompressionRequest} from './compression.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';
 import {eligibleAnthropicServerCompaction,eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
@@ -508,7 +508,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       const capabilities=record(row.media_capabilities);
       (video??=new Map()).set(id,{sizes,...(capabilities?{capabilities}:{})});
     }
-    if(type==='moderation' && (config.onlineTools || config.batches))(moderation??=new Set()).add(id);
+    if((type==='moderation' || isUntypedModerationRow(row)) && (config.onlineTools || config.batches))(moderation??=new Set()).add(id);
     const kind=catalogKind(row);
     if((kind==='tts' || kind==='stt') && !applied?.api && !applied?.subtype){
       const endpoints=row.supported_endpoints;
@@ -602,8 +602,10 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]${creditMetered ? ' [credit-metered]' : ''}`;
     const formats=kind==='tts'?speechFormats(id,row,applied):undefined;
-    const fixedChat=freshMetadata && kind==='chat' && !ambiguousIds?.has(id) && !variable && pricingStatus==='estimated' && isFixedChatRow(id,original);
-    const tokenizer=fixedChat?(trustedMetadata?applied?.tokenizer:undefined)??reviewedTokenizer(id,original):undefined;
+    const fixedIdentity=freshMetadata && kind==='chat' && !ambiguousIds?.has(id) && !variable && isFixedChatRow(id,original);
+    const fixedChat=fixedIdentity && pricingStatus==='estimated';
+    const tokenizer=fixedIdentity && (pricingStatus==='estimated' || pricingStatus==='unknown')
+      ?(trustedMetadata?applied?.tokenizer:undefined)??reviewedTokenizer(id,original):undefined;
     const trustedNative=fixedChat && trustedMetadata;
     const promptCache=trustedNative && applied?.prompt_cache!==undefined && !config.bypassCache && api==='anthropic-messages' &&
       reviewedMessagesRoute(id,original)?applied.prompt_cache:undefined;
@@ -620,6 +622,8 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const snapcompactOverride=trustedMetadata && kind==='chat'?applied?.snapcompact_shape:undefined;
     const snapcompactFrame=snapcompactOverride?snapcompactOverride.frameSize??snapcompactOverride.frame_size:undefined;
     const snapcompactShape=snapcompactOverride?{variant:snapcompactOverride.variant,...(snapcompactFrame!==undefined?{frameSize:snapcompactFrame}:{})}:undefined;
+    const sideTurnCache=trustedMetadata && kind==='chat'?applied?.side_turn_cache:undefined;
+    const omitMaxOutputTokens=trustedMetadata && kind==='chat'?applied?.omit_max_output_tokens:undefined;
     const rawMultiplier=positiveFinite(original.premium_multiplier)??positiveFinite(record(original.pricing)?.premium_multiplier);
     const premiumMultiplier=kind==='chat'?(trustedMetadata?applied?.premium_multiplier:undefined)??rawMultiplier:undefined;
     const preferWebsockets=api==='openai-responses'
@@ -642,6 +646,8 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       ...(promptCache!==undefined?{promptCache}:{}),
       ...(snapcompactShape?{snapcompactShape}:{}),
       ...(premiumMultiplier!==undefined?{premiumMultiplier}:{}),
+      ...(sideTurnCache!==undefined?{sideTurnCache}:{}),
+      ...(omitMaxOutputTokens!==undefined?{omitMaxOutputTokens}:{}),
       cost,
       ...(anthropicCompat ? {compat: anthropicCompat} : {}),
       ...(kind === 'chat' && api!=='anthropic-messages' ? {compat: {supportsReasoningEffort: dialsEffort,

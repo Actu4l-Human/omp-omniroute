@@ -630,3 +630,29 @@ test('web fetch supports named combos, depth, wait_for_selector, and screenshot 
   await assert.rejects(conflict.run('online fetch','https://example.com/ --provider firecrawl --model my-combo'),/not both/i);
   await assert.rejects(conflict.call('fetch',{url:'https://example.com/',provider:'firecrawl',model:'my-combo'}),/not both/i);
 });
+
+test('web fetch screenshot decodes data URI in screenshot_url and handles remote screenshot_url safely',async()=>{
+  const pngB64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGM4EZDHAAAE8QGHteX2zwAAAABJRU5ErkJggg==';
+  // Nimble / OmniRoute returns data URI in screenshot_url with empty content
+  const dataUri=fixture({provider:'nimble-fetch',format:'screenshot',content:'',screenshot_url:`data:image/png;base64,${pngB64}`});
+  await dataUri.run('online fetch','https://example.com/ --format screenshot --out nimble.png');
+  assert.ok(Buffer.isBuffer(dataUri.files.get('nimble.png')));
+  assert.equal(dataUri.reports[0].rows[0].cells[0],'png');
+
+  // Remote public HTTPS screenshot_url is surfaced in CLI without fetching or writing a file
+  const remoteCli=fixture({provider:'firecrawl',format:'screenshot',content:'',screenshot_url:'https://cdn.example.com/shots/1.png'});
+  await remoteCli.run('online fetch','https://example.com/ --format screenshot --out shot.png');
+  assert.equal(remoteCli.files.size,0);
+  assert.deepEqual(remoteCli.reports[0].rows[0].cells,['remote-url','https://cdn.example.com/shots/1.png']);
+  assert.match(remoteCli.reports[0].notes?.join(' ')??'',/did not visit or download.*no file was saved/i);
+
+  // Remote screenshot_url is withheld from native tool output
+  const remoteTool=fixture({provider:'firecrawl',format:'screenshot',content:'',screenshot_url:'https://cdn.example.com/shots/1.png'},{tool:true});
+  await remoteTool.call('fetch',{url:'https://example.com/',format:'screenshot'});
+  assert.deepEqual(remoteTool.reports[0].rows[0].cells,['remote-url','Not downloaded']);
+  assert.doesNotMatch(JSON.stringify(remoteTool.reports),/cdn\.example\.com/);
+
+  // Unsafe/private screenshot_url is rejected
+  const unsafe=fixture({provider:'firecrawl',format:'screenshot',content:'',screenshot_url:'http://127.0.0.1/internal.png'});
+  await assert.rejects(unsafe.run('online fetch','https://example.com/ --format screenshot'),/valid inline screenshot/i);
+});

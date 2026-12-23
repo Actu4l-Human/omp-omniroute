@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readConfig, mapCatalog, fetchCatalog, usesChatControls, type OmniRouteModel } from '../src/catalog.ts';
 import {isModelId} from '../src/catalog-row.ts';
+import {filterOptionalCatalogRules,supportsCatalogRule} from '../src/registration.ts';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const env = { OMNIROUTE_BASE_URL: 'https://router.example.com/v1/', OMNIROUTE_API_KEY: 'test-key' };
@@ -1320,4 +1321,180 @@ test('reviewed tokenizers include zai/glm, anthropic 4-5, codex 5.6-terra, gemin
     ['qct/glm-5.2','glm5'],['qwc/deepseek-v4-flash','deepseek-v3'],
     ['openai/gpt-5.3-codex','o200k'],['gh/gpt-6-luna','o200k'],
   ]);
+});
+
+test('forwards sideTurnCache and omitMaxOutputTokens from trusted fresh overrides onto chat models including combos and unpriced routes',()=>{
+  const rows=[
+    chat({id:'combo/work',owned_by:'combo',pricing:undefined}),
+    chat({id:'ollama/proxy',owned_by:'ollama',pricing:undefined}),
+    chat({id:'cc/claude-sonnet-5-6',owned_by:'claude'}),
+  ];
+  const overrides={
+    'combo/work':{side_turn_cache:'never' as const},
+    'ollama/proxy':{side_turn_cache:'turn-end' as const,omit_max_output_tokens:true},
+    'cc/claude-sonnet-5-6':{side_turn_cache:'always' as const,omit_max_output_tokens:false},
+  };
+  const trusted=mapCatalog({data:rows},config(),overrides,modelEvidence).models;
+  assert.deepEqual(trusted.map(m=>[m.id,m.sideTurnCache,m.omitMaxOutputTokens]),[
+    ['combo/work','never',undefined],
+    ['ollama/proxy','turn-end',true],
+    ['cc/claude-sonnet-5-6','always',false],
+  ]);
+  for(const proof of [{trustedOverrides:false,fresh:true},{trustedOverrides:true,fresh:false},undefined]){
+    const gated=mapCatalog({data:rows},config(),overrides,proof).models;
+    for(const model of gated){
+      assert.equal(model.sideTurnCache,undefined);
+      assert.equal(model.omitMaxOutputTokens,undefined);
+    }
+  }
+});
+
+test('optional catalog rule helpers degrade safely on 19.8.10 hosts and respect required rules precedence on 19.8.11+',()=>{
+  assert.equal(supportsCatalogRule({},'side-turn-cache'),false);
+  assert.equal(filterOptionalCatalogRules({},{'side-turn-cache':'turn-end'}),undefined);
+  const host1911={supportsCatalogRule:(name:string)=>name==='side-turn-cache' || name==='omit-max-output-tokens'};
+  assert.equal(supportsCatalogRule(host1911,'side-turn-cache'),true);
+  assert.equal(supportsCatalogRule(host1911,'future-unknown-rule'),false);
+  assert.deepEqual(
+    filterOptionalCatalogRules(
+      host1911,
+      {'side-turn-cache':'turn-end','omit-max-output-tokens':true,'future-unknown-rule':true,'decoded-audio-byte-budget':1},
+      {'decoded-audio-byte-budget':60*1024*1024},
+    ),
+    {'side-turn-cache':'turn-end','omit-max-output-tokens':true},
+  );
+});
+
+test('live tokenizer polish covers github dotted Claude 5.x, unknown-priced direct models, codex bare aliases, zai GLM-4.x, openai snapshots/healthcare and gemini variants',()=>{
+  const rows=[
+    chat({id:'gh/claude-opus-5.5',owned_by:'github',root:'claude-opus-5.5'}),
+    chat({id:'github/claude-opus-5.6',owned_by:'github',root:'claude-opus-5.6'}),
+    chat({id:'gh/claude-sonnet-5.5',owned_by:'github',root:'claude-sonnet-5.5'}),
+    chat({id:'github/claude-sonnet-5.6',owned_by:'github',root:'claude-sonnet-5.6'}),
+    chat({id:'gh/claude-haiku-5.5',owned_by:'github',root:'claude-haiku-5.5'}),
+    chat({id:'gh/claude-haiku-5.6',owned_by:'github',root:'claude-haiku-5.6'}),
+    chat({id:'gh/claude-fable-5.1',owned_by:'github',root:'claude-fable-5.1'}),
+    chat({id:'github/claude-fable-5.2',owned_by:'github',root:'claude-fable-5.2'}),
+    chat({id:'gh/gemini-helium',owned_by:'github',root:'gemini-helium'}),
+    chat({id:'github/kimi-k3.1-pro',owned_by:'github',root:'kimi-k3.1-pro'}),
+    // Unpriced (pricingStatus === 'unknown') direct row must still receive reviewedTokenizer.
+    chat({id:'gemini/gemini-4-helium',owned_by:'gemini',root:'gemini-4-helium',pricing:undefined}),
+    chat({id:'gemini/gemini-flash-latest',owned_by:'gemini',root:'gemini-flash-latest'}),
+    chat({id:'gemini/gemini-flash-lite-latest',owned_by:'gemini',root:'gemini-flash-lite-latest'}),
+    chat({id:'gemini/gemini-pro-latest',owned_by:'gemini',root:'gemini-pro-latest'}),
+    chat({id:'gemini/gemini-2.5-computer-use-preview-10-2025',owned_by:'gemini',root:'gemini-2.5-computer-use-preview-10-2025'}),
+    chat({id:'gemini/gemini-omni-flash-preview',owned_by:'gemini',root:'gemini-omni-flash-preview'}),
+    chat({id:'gemini/deep-research-preview-04-2026',owned_by:'gemini',root:'deep-research-preview-04-2026'}),
+    chat({id:'gemini/gemini-robotics-er-2-preview',owned_by:'gemini',root:'gemini-robotics-er-2-preview'}),
+    // Codex bare aliases + codex-auto-review + gpt-reserve
+    chat({id:'gpt-6.2-sol',owned_by:'codex',root:'gpt-6.2-sol',parent:'codex/gpt-6.2-sol'}),
+    chat({id:'gpt-6.2-astra',owned_by:'codex',root:'gpt-6.2-astra',parent:'cx/gpt-6.2-astra'}),
+    chat({id:'gpt-6-astra',owned_by:'codex',root:'gpt-6-astra',parent:null}),
+    chat({id:'gpt-6.1-sol',owned_by:'cx',root:'gpt-6.1-sol',parent:null}),
+    chat({id:'gpt-5.6-luna',owned_by:'codex',root:'gpt-5.6-luna',parent:'codex/gpt-5.6-luna'}),
+    chat({id:'codex-auto-review',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review'}),
+    chat({id:'cx/codex-auto-review',owned_by:'codex',root:'codex-auto-review'}),
+    chat({id:'codex/gpt-reserve',owned_by:'codex',root:'gpt-reserve',parent:'cx/gpt-reserve'}),
+    // Z.AI GLM-5.3 legal + GLM-4.x
+    chat({id:'zai/glm-5.3-flashx-legal',owned_by:'zai',root:'glm-5.3-flashx-legal'}),
+    chat({id:'zai/glm-4.7',owned_by:'zai',root:'glm-4.7'}),
+    chat({id:'zai/glm-4.6',owned_by:'zai',root:'glm-4.6'}),
+    chat({id:'zai/glm-4.5-air',owned_by:'zai',root:'glm-4.5-air'}),
+    // OpenAI healthcare + dated snapshots + chat-latest + search-api
+    chat({id:'openai/gpt-6.3-astra-healthcare',owned_by:'openai',root:'gpt-6.3-astra-healthcare'}),
+    chat({id:'openai/gpt-5.5-2026-04-23',owned_by:'openai',root:'gpt-5.5-2026-04-23'}),
+    chat({id:'openai/gpt-5.4-mini-2026-03-17',owned_by:'openai',root:'gpt-5.4-mini-2026-03-17'}),
+    chat({id:'openai/gpt-5.2-2025-12-11',owned_by:'openai',root:'gpt-5.2-2025-12-11'}),
+    chat({id:'openai/gpt-5.1-2025-11-13',owned_by:'openai',root:'gpt-5.1-2025-11-13'}),
+    chat({id:'openai/gpt-4.1-2025-04-14',owned_by:'openai',root:'gpt-4.1-2025-04-14'}),
+    chat({id:'openai/gpt-4o-2024-11-20',owned_by:'openai',root:'gpt-4o-2024-11-20'}),
+    chat({id:'openai/gpt-5-chat-latest',owned_by:'openai',root:'gpt-5-chat-latest'}),
+    chat({id:'openai/gpt-5-search-api-2025-10-14',owned_by:'openai',root:'gpt-5-search-api-2025-10-14'}),
+    // Negative cases: variable pricing, wrong owner, custom bare codex, non-date suffix
+    chat({id:'auto/gpt-6.2-sol',owned_by:'combo',pricing:undefined}),
+    chat({id:'gpt-6.2-sol',owned_by:'openrouter',root:'gpt-6.2-sol',custom:true}),
+    chat({id:'openai/gpt-5.5-custom',owned_by:'openai',root:'gpt-5.5-custom'}),
+  ];
+  const mapped=mapCatalog({data:rows},config(),{},modelEvidence);
+  const byId=new Map(mapped.models.map(m=>[m.id,m.tokenizer]));
+  assert.equal(byId.get('gh/claude-opus-5.5'),'claude-v5');
+  assert.equal(byId.get('github/claude-opus-5.6'),'claude-v5');
+  assert.equal(byId.get('gh/claude-sonnet-5.5'),'claude-v5-sonnet');
+  assert.equal(byId.get('github/claude-sonnet-5.6'),'claude-v5-sonnet');
+  assert.equal(byId.get('gh/claude-haiku-5.5'),'claude-v5-sonnet');
+  assert.equal(byId.get('gh/claude-haiku-5.6'),'claude-v5-sonnet');
+  assert.equal(byId.get('gh/claude-fable-5.1'),'claude-v5-sonnet');
+  assert.equal(byId.get('github/claude-fable-5.2'),'claude-v5-sonnet');
+  assert.equal(byId.get('gh/gemini-helium'),'gemini4');
+  assert.equal(byId.get('github/kimi-k3.1-pro'),'kimi-k2');
+  assert.equal(byId.get('gemini/gemini-4-helium'),'gemini4');
+  assert.equal(mapped.metadata.get('gemini/gemini-4-helium')?.pricingStatus,'unknown');
+  assert.equal(byId.get('gemini/gemini-flash-latest'),'gemma3');
+  assert.equal(byId.get('gemini/gemini-flash-lite-latest'),'gemma3');
+  assert.equal(byId.get('gemini/gemini-pro-latest'),'gemma3');
+  assert.equal(byId.get('gemini/gemini-2.5-computer-use-preview-10-2025'),'gemma3');
+  assert.equal(byId.get('gemini/gemini-omni-flash-preview'),'gemma4');
+  assert.equal(byId.get('gemini/deep-research-preview-04-2026'),'gemma4');
+  assert.equal(byId.get('gemini/gemini-robotics-er-2-preview'),'gemma4');
+  assert.equal(byId.get('gpt-6.2-sol'),undefined); // duplicate ID in input -> ambiguous -> skipped tokenizer
+  assert.equal(byId.get('gpt-6.2-astra'),'o200k');
+  assert.equal(byId.get('gpt-6-astra'),'o200k');
+  assert.equal(byId.get('gpt-6.1-sol'),'o200k');
+  assert.equal(byId.get('gpt-5.6-luna'),'o200k');
+  assert.equal(byId.get('codex-auto-review'),'o200k');
+  assert.equal(byId.get('cx/codex-auto-review'),'o200k');
+  assert.equal(byId.get('codex/gpt-reserve'),'o200k');
+  assert.equal(byId.get('zai/glm-5.3-flashx-legal'),'glm5');
+  assert.equal(byId.get('zai/glm-4.7'),'glm5');
+  assert.equal(byId.get('zai/glm-4.6'),'glm5');
+  assert.equal(byId.get('zai/glm-4.5-air'),'glm5');
+  assert.equal(byId.get('openai/gpt-6.3-astra-healthcare'),'o200k');
+  assert.equal(byId.get('openai/gpt-5.5-2026-04-23'),'o200k');
+  assert.equal(byId.get('openai/gpt-5.4-mini-2026-03-17'),'o200k');
+  assert.equal(byId.get('openai/gpt-5.2-2025-12-11'),'o200k');
+  assert.equal(byId.get('openai/gpt-5.1-2025-11-13'),'o200k');
+  assert.equal(byId.get('openai/gpt-4.1-2025-04-14'),'o200k');
+  assert.equal(byId.get('openai/gpt-4o-2024-11-20'),'o200k');
+  assert.equal(byId.get('openai/gpt-5-chat-latest'),'o200k');
+  assert.equal(byId.get('openai/gpt-5-search-api-2025-10-14'),'o200k');
+  assert.equal(byId.get('auto/gpt-6.2-sol'),undefined);
+  assert.equal(byId.get('openai/gpt-5.5-custom'),undefined);
+  // Unique bare codex row works cleanly when not shadowed by a duplicate.
+  const singleBare=mapCatalog({data:[chat({id:'gpt-6.2-sol',owned_by:'codex',root:'gpt-6.2-sol',parent:'codex/gpt-6.2-sol'})]},config(),{},modelEvidence);
+  assert.equal(singleBare.models[0].tokenizer,'o200k');
+});
+
+test('untyped specialty rows classify into image, tts, moderation, or unsupported-type instead of leaking into chat or tools-required',()=>{
+  const data=[
+    {id:'gemini/gemini-2.5-flash-image',owned_by:'gemini',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'gemini/gemini-3-pro-image',owned_by:'gemini',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'gemini/gemini-3.1-flash-image',owned_by:'gemini',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'gemini/gemini-3.1-flash-lite-image',owned_by:'gemini',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'gemini/gemini-nano-banana-2.1',owned_by:'gemini',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'gemini/nano-banana-pro-preview',owned_by:'gemini',capabilities:{tool_calling:true}},
+    {id:'gemini/gemini-nano-banana-3',owned_by:'gemini',capabilities:{tool_calling:true}},
+    {id:'gemini/genie-4',owned_by:'gemini',capabilities:{tool_calling:true}},
+    {id:'openrouter/openai/gpt-audio',owned_by:'openrouter',capabilities:{tool_calling:true}},
+    {id:'openrouter/openai/gpt-audio-mini',owned_by:'openrouter',capabilities:{tool_calling:true}},
+    {id:'openai/tts-1-1106',owned_by:'openai',capabilities:{tool_calling:false}},
+    {id:'openai/tts-1-hd-1106',owned_by:'openai',capabilities:{tool_calling:false}},
+    {id:'openai/omni-moderation-2024-09-26',owned_by:'openai',capabilities:{tool_calling:false}},
+  ];
+  const result=mapCatalog({data},{...config(),onlineTools:true});
+  assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api]),[
+    ['gemini/gemini-2.5-flash-image','image','openai-images'],
+    ['gemini/gemini-3-pro-image','image','openai-images'],
+    ['gemini/gemini-3.1-flash-image','image','openai-images'],
+    ['gemini/gemini-3.1-flash-lite-image','image','openai-images'],
+    ['gemini/gemini-nano-banana-2.1','image','openai-images'],
+    ['gemini/nano-banana-pro-preview','image','openai-images'],
+    ['gemini/gemini-nano-banana-3','image','openai-images'],
+    ['openai/tts-1-1106','tts','openai-speech'],
+    ['openai/tts-1-hd-1106','tts','openai-speech'],
+  ]);
+  for(const skipped of ['gemini/genie-4','openrouter/openai/gpt-audio','openrouter/openai/gpt-audio-mini','openai/omni-moderation-2024-09-26']){
+    assert.deepEqual(result.rejections.get(skipped),['unsupported-type'],skipped);
+  }
+  assert.equal(result.diagnostics.skippedByReason['tools-required'],0);
+  assert.deepEqual([...result.moderation!],['openai/omni-moderation-2024-09-26']);
 });

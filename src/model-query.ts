@@ -96,6 +96,8 @@ async function drillIn(op:Operation,catalog:Catalog,selected:ShortlistRow):Promi
       add('OMP Snapcompact shape',`${variant}${frameSize?` · edge ${frameSize}px`:''} · configured, not observed`);
     }
     if(mapping.premiumMultiplier!==undefined)add('Premium multiplier',`${mapping.premiumMultiplier}x`);
+    if(mapping.sideTurnCache!==undefined)add('Side-turn cache',mapping.sideTurnCache);
+    if(mapping.omitMaxOutputTokens!==undefined)add('Omit max output tokens',mapping.omitMaxOutputTokens?'Yes':'No');
     const limits=mapping.effectiveContext;
     if(limits){
       add('Gateway declared context length',limits.declaredContext);

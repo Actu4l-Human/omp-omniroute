@@ -323,26 +323,40 @@ function safeTelemetryHeader(value:unknown,secrets:string[],maxLen:number):strin
   if(typeof value!=='string')return;
   const trimmed=value.trim();
   if(!trimmed || trimmed.length>maxLen || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(trimmed) || containsCredential(trimmed,secrets))return;
-  const redacted=redactText(trimmed,secrets).trim();
+  const redacted=redactText(trimmed,secrets,maxLen).trim();
   if(redacted && redacted===trimmed && !/\[redacted\]/.test(redacted))return redacted;
 }
-// Middleware-only headers (e.g. x-omniroute-route-class: CLIENT_API) are emitted
-// even when OmniRoute flushes a synthetic SSE keepalive before upstream responds.
-// Only real route/telemetry headers prove headers were not deferred by keepalive.
+// Middleware-only headers (e.g. x-omniroute-route-class: CLIENT_API and
+// x-omniroute-version stamped on every admitted CLIENT_API response since PR #23818)
+// are emitted even when OmniRoute flushes a synthetic SSE keepalive before upstream
+// responds. Only real route/telemetry headers prove headers were not deferred.
 const ROUTE_TELEMETRY_HEADERS=new Set([
   'x-omniroute-model','x-omniroute-provider','x-omniroute-decision',
-  'x-omniroute-request-id','x-omniroute-version','x-omniroute-cache',
+  'x-omniroute-request-id','x-omniroute-cache',
   'x-omniroute-response-cost',
 ]);
-const CONNECTION_PLAN_PATTERN=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|plus|pro\+?|max(?: (?:5x|20x))?|team|teams|business|enterprise|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
+const CONNECTION_PLAN_PATTERN=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|go|plus|pro\+?|pro ?lite|pro ?max|max(?: (?:5x|20x))?|chatgpt ?team|team|teams|business|enterprise|edu|education|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
 function safeConnectionPlan(value:unknown,secrets:string[]):string|undefined {
   const label=safeTelemetryHeader(value,secrets,64);
   return label && CONNECTION_PLAN_PATTERN.test(label)?label:undefined;
 }
+const DRILLDOWN_HANDLE_TOKEN=/^[A-Za-z0-9._:-]{1,160}$/;
+const MAX_DRILLDOWN_HANDLES=4;
+const MAX_MODALITY_BRIDGE_LENGTH=768;
 function safeDrilldownHandle(value:unknown,secrets:string[]):string|undefined {
   if(typeof value!=='string')return;
   const trimmed=value.trim();
-  if(/^[A-Za-z0-9._:-]{1,160}$/.test(trimmed) && !containsCredential(trimmed,secrets))return trimmed;
+  if(!trimmed || trimmed.length>MAX_DRILLDOWN_HANDLES*160+(MAX_DRILLDOWN_HANDLES-1)*2 || containsCredential(trimmed,secrets))return;
+  const rawTokens=trimmed.split(',');
+  if(rawTokens.length>MAX_DRILLDOWN_HANDLES)return;
+  const tokens:string[]=[];
+  for(const raw of rawTokens){
+    const token=raw.trim();
+    if(!DRILLDOWN_HANDLE_TOKEN.test(token) || containsCredential(token,secrets))return;
+    tokens.push(token);
+  }
+  const joined=tokens.join(',');
+  if(!containsCredential(joined,secrets))return joined;
 }
 function isEmptyChatKeepaliveChunk(frame:Record<string,unknown>):boolean {
   if(frame.object!=='chat.completion.chunk')return false;
@@ -396,9 +410,9 @@ function retryReason(status:unknown,reason:unknown):string {
   if(/network|fetch failed|socket|connection|ECONN|ENOTFOUND/i.test(line))return 'network';
   return 'other';
 }
-export function redactText(s:string,secrets:string[]=[]):string {
+export function redactText(s:string,secrets:string[]=[],maxLen=300):string {
   return redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]').replace(/\bsk-[A-Za-z0-9_-]{8,}/g,'[redacted]')
-    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,' ').slice(0,300);
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,' ').slice(0,maxLen);
 }
 export function sessionTag(sessionId:string):string {
   return 'omp-'+createHash('sha256').update('omp-omniroute/session/'+sessionId).digest('hex').slice(0,32);
@@ -617,7 +631,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       if(progress)info.gatewayProgress=progress;
       const comboTrace=safeTelemetryHeader(h['x-omniroute-combo-trace'],secrets,240);
       if(comboTrace)info.comboTrace=comboTrace;
-      const modalityBridge=safeTelemetryHeader(h['x-omniroute-modality-bridge'],secrets,120);
+      const modalityBridge=safeTelemetryHeader(h['x-omniroute-modality-bridge'],secrets,MAX_MODALITY_BRIDGE_LENGTH);
       if(modalityBridge)info.modalityBridge=modalityBridge;
       const videoDrilldown=safeDrilldownHandle(h['x-omniroute-video-drilldown'],secrets);
       if(videoDrilldown)info.videoDrilldown=videoDrilldown;
@@ -740,7 +754,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
           info.selectedConnectionPlan??=safeConnectionPlan(trailing.selected_connection_plan??trailing.connection_plan,secrets);
           info.gatewayProgress??=safeTelemetryHeader(trailing.progress,secrets,120);
           info.comboTrace??=safeTelemetryHeader(trailing.combo_trace,secrets,240);
-          info.modalityBridge??=safeTelemetryHeader(trailing.modality_bridge,secrets,120);
+          info.modalityBridge??=safeTelemetryHeader(trailing.modality_bridge,secrets,MAX_MODALITY_BRIDGE_LENGTH);
           info.videoDrilldown??=safeDrilldownHandle(trailing.video_drilldown,secrets);
         }
         const failure=readStreamFailure(frame,type);

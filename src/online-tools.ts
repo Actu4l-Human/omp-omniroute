@@ -177,8 +177,7 @@ function screenshotFormat(name:string|undefined):ImageFormat|undefined {
   return ext==='jpg'?'jpeg':ext as ImageFormat|undefined;
 }
 
-function decodeScreenshot(data:Record<string,unknown>,expected?:ImageFormat):{bytes:Buffer;format:ImageFormat}|undefined {
-  const raw=typeof data.screenshot==='string'?data.screenshot:typeof data.content==='string'?data.content:undefined;
+function decodeScreenshotString(raw:string,expected?:ImageFormat):{bytes:Buffer;format:ImageFormat}|undefined {
   if(!raw)return;
   const prefix=screenshotPrefix.exec(raw);
   const declared=prefix?prefix[1].toLowerCase()==='jpg'?'jpeg':prefix[1].toLowerCase() as ImageFormat:undefined;
@@ -190,6 +189,14 @@ function decodeScreenshot(data:Record<string,unknown>,expected?:ImageFormat):{by
   for(const format of candidates){
     if(declared && declared!==format)continue;
     if(validDocument(bytes,format))return {bytes,format};
+  }
+}
+
+function decodeScreenshot(data:Record<string,unknown>,expected?:ImageFormat):{bytes:Buffer;format:ImageFormat}|undefined {
+  for(const field of [data.screenshot_url,data.screenshot,data.content]){
+    if(typeof field!=='string'||!field)continue;
+    const decoded=decodeScreenshotString(field,expected);
+    if(decoded)return decoded;
   }
 }
 
@@ -254,12 +261,26 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
   const truncationNotice='The gateway truncated the page content; it is incomplete.';
   if(screenshot){
     const decoded=decodeScreenshot(data,screenshotFormat(name));
-    if(!decoded)throw invalidResponse('The gateway did not return a valid inline screenshot image.');
-    const notes=['Screenshot bytes are not displayed inline.'];
-    if(truncated)notes.push(truncationNotice);
-    await show(op,{title:'omniroute page screenshot',headers:['Format','Bytes'],rows:[{cells:[decoded.format,String(decoded.bytes.byteLength)]}],notes},
-      name,name!==undefined?decoded.bytes:undefined);
-    return;
+    if(decoded){
+      const notes=['Screenshot bytes are not displayed inline.'];
+      if(truncated)notes.push(truncationNotice);
+      await show(op,{title:'omniroute page screenshot',headers:['Format','Bytes'],rows:[{cells:[decoded.format,String(decoded.bytes.byteLength)]}],notes},
+        name,name!==undefined?decoded.bytes:undefined);
+      return;
+    }
+    const remoteUrl=typeof data.screenshot_url==='string'?publicUrl(op,data.screenshot_url):undefined;
+    if(remoteUrl){
+      const notes=[op.fromTool
+        ?'The gateway returned a remote screenshot URL instead of inline image bytes. OMP did not visit or download the URL and withheld it from tool output.'
+        :'The gateway returned a remote screenshot URL instead of inline image bytes. OMP did not visit or download this URL.'];
+      if(name!==undefined)notes.push('No inline screenshot bytes to write; no file was saved.');
+      if(truncated)notes.push(truncationNotice);
+      await show(op,op.fromTool
+        ?{title:'omniroute page screenshot',headers:['Format','Delivery'],rows:[{cells:['remote-url','Not downloaded']}],notes}
+        :{title:'omniroute page screenshot',headers:['Format','Screenshot URL'],rows:[{cells:['remote-url',op.safe(remoteUrl.href,240)]}],notes});
+      return;
+    }
+    throw invalidResponse('The gateway did not return a valid inline screenshot image.');
   }
   if(linkList){
     if(!Array.isArray(data.links)||map&&data.success!==true||!map&&data.links.some(link=>typeof link!=='string'))

@@ -2250,24 +2250,65 @@ test('independent submissions get distinct keys and a bounded reference can be c
   assert.equal(h.marks[17],h.marks[16]);
 });
 
-test('video bridge drilldown inspects frames and confirms deletion of handles',async t=>{
+test('video bridge drilldown inspects frames with variant, 0-indexed paging, timestampSeconds, and removed-aware delete',async t=>{
+  const v1Handle=`v1.${'A'.repeat(43)}`;
+  const hexHandle='a'.repeat(64);
+  let deleteRemoved=1;
   const h=harness(t,init=>{
-    if(init?.method==='DELETE')return Response.json({deleted:true});
-    return Response.json({frames:[{index:0,timestamp:1.5,caption:'Opening scene'}],total:4,has_more:true});
+    if(init?.method==='DELETE')return Response.json({removed:deleteRemoved});
+    return Response.json({
+      frames:[{timestampSeconds:2.5,width:640,height:360,caption:'Opening scene'}],
+      total:4,
+      has_more:true,
+    });
   });
-  await h.run('drilldown vb_handle_123 --tier detail --start 1 --end 5 --limit 4 --page 2');
+
+  // Accepts --variant and 0-indexed --page 0, suggesting --page 1 next
+  await h.run(`drilldown ${v1Handle} --variant detail --start 1 --end 5 --limit 4 --page 0`);
   assert.equal(h.requests.length,1);
   assert.equal(h.requests[0].method,'GET');
   assert.match(h.requests[0].url,/\/v1\/video-bridge\/drilldown\?/);
-  assert.match(h.requests[0].url,/handle=vb_handle_123/);
-  assert.match(h.requests[0].url,/tier=detail/);
-  assert.match(h.notices.at(-1)!.message,/Opening scene/);
+  assert.match(h.requests[0].url,new RegExp(`handle=${v1Handle}`));
+  assert.match(h.requests[0].url,/variant=detail/);
+  assert.doesNotMatch(h.requests[0].url,/tier=/);
+  assert.match(h.requests[0].url,/page=0/);
+  const report1=JSON.parse(h.notices.at(-1)!.message) as OperationReport;
+  assert.deepEqual(report1.rows,[{cells:['2.5s','Opening scene']}]);
+  assert.ok(report1.notes?.some(n=>n.includes('pass --page 1.')));
 
-  await h.run('drilldown delete vb_handle_123');
+  // Accepts --tier CLI alias and forwards as variant on the wire; default page 0 suggests --page 1
+  await h.run(`drilldown ${hexHandle} --tier preview`);
   assert.equal(h.requests.length,2);
-  assert.equal(h.requests[1].method,'DELETE');
-  assert.match(h.requests[1].url,/handle=vb_handle_123/);
+  assert.match(h.requests[1].url,new RegExp(`handle=${hexHandle}`));
+  assert.match(h.requests[1].url,/variant=preview/);
+  assert.doesNotMatch(h.requests[1].url,/tier=/);
+  const report2=JSON.parse(h.notices.at(-1)!.message) as OperationReport;
+  assert.ok(report2.notes?.some(n=>n.includes('pass --page 1.')));
+
+  // Rejects invalid handles and start >= end before sending any request
+  for(const bad of [
+    'drilldown vb_handle_123',
+    `drilldown ${v1Handle} --start 5 --end 5`,
+    `drilldown ${v1Handle} --start 6 --end 5`,
+    `drilldown ${v1Handle} --variant detail --tier preview`,
+  ]){
+    const before=h.requests.length;
+    await h.run(bad);
+    assert.equal(h.requests.length,before,bad);
+    assert.equal(h.notices.at(-1)!.type,'warning',bad);
+  }
+
+  // DELETE reports deleted when removed > 0, and not-found/expired when removed === 0
+  await h.run(`drilldown delete ${v1Handle}`);
+  assert.equal(h.requests.at(-1)!.method,'DELETE');
+  assert.match(h.requests.at(-1)!.url,new RegExp(`handle=${v1Handle}`));
+  assert.equal(h.notices.at(-1)!.type,'info');
   assert.match(h.notices.at(-1)!.message,/deleted/i);
+
+  deleteRemoved=0;
+  await h.run(`drilldown delete ${v1Handle}`);
+  assert.equal(h.notices.at(-1)!.type,'warning');
+  assert.match(h.notices.at(-1)!.message,/not found|expired/i);
 });
 
 test('foreground video command reads live provider.state.config.noLog instead of launch config',async t=>{

@@ -314,11 +314,22 @@ test('Node RPC and hosts that decline a custom UI never load TUI or consult nati
   }),false);
 });
 
-test('inspection reports premiumMultiplier and parses declared service_tiers',()=>{
+test('inspection reports premiumMultiplier, sideTurnCache, omitMaxOutputTokens and parses declared service_tiers',()=>{
   const target={id,speech:false};
-  const model={...registered,premiumMultiplier:0.33};
+  const model={...registered,premiumMultiplier:0.33,sideTurnCache:'turn-end',omitMaxOutputTokens:true} as Model;
   const mapping=inspectedModel(catalog,target,model)?.mapping;
   assert.equal(mapping?.premiumMultiplier,0.33);
+  assert.equal(mapping?.sideTurnCache,'turn-end');
+  assert.equal(mapping?.omitMaxOutputTokens,true);
+  const forged={...registered,sideTurnCache:'invalid',omitMaxOutputTokens:'yes'} as unknown as Model;
+  const clean=inspectedModel(catalog,target,forged)?.mapping;
+  assert.equal(clean?.sideTurnCache,undefined);
+  assert.equal(clean?.omitMaxOutputTokens,undefined);
+  const mappedCatalog=mapCatalog({data:[{id,api_format:'responses',capabilities:{tool_calling:true}}]},config,
+    {[id]:{side_turn_cache:'never',omit_max_output_tokens:false}},{trustedOverrides:true,fresh:true});
+  const mappedOnly=inspectedModel(mappedCatalog,target)?.mapping;
+  assert.equal(mappedOnly?.sideTurnCache,'never');
+  assert.equal(mappedOnly?.omitMaxOutputTokens,false);
   assert.deepEqual(declaredServiceTiers({service_tiers:[{id:'priority',name:'Fast'}]}),new Set(['priority']));
   assert.deepEqual(declaredServiceTiers({service_tiers:['priority','flex']}),new Set(['priority','flex']));
   assert.equal(declaredServiceTiers({service_tiers:[]}),undefined);
