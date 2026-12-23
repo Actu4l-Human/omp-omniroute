@@ -33,6 +33,7 @@ const [chat,responses]=mapCatalog({data:[priced,{id:'codex/gpt-6.1-sol',api_form
   .models.map(row=>buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl}));
 const hostBefore1985=Bun.semver.satisfies(VERSION,'<19.8.5');
 const hostBefore1986=Bun.semver.satisfies(VERSION,'<19.8.6');
+const hostBefore19812=Bun.semver.satisfies(VERSION,'<19.8.12');
 const pixelPng='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const frame=(value:unknown)=>`data: ${JSON.stringify(value)}\n\n`;
 const responsesEvents=(events:readonly {type:string}[])=>new Response(
@@ -1130,37 +1131,53 @@ test('malformed in-band calls are not executed through native OmniRoute Chat',as
     const broken=`{"input":@${opener}@} trailing {`;
     const usage={prompt_tokens:8,completion_tokens:2,total_tokens:10};
     type ChatMessage={role:string;content:string|{type:string;text?:string}[]};
-    const posts:ChatMessage[][]=[];
     const text=(message:ChatMessage)=>typeof message.content==='string'?message.content:message.content?.map(part=>part.text??'').join('')??'';
-    let executions=0;
-    const agent=new Agent({initialState:{model,tools:[{name:toolName,label:'Measure text',description:'Measure supplied text',
-      parameters:type({input:'string'}),intent:'omit',execute:async()=>{executions++;return {content:[{type:'text',text:'executed'}],details:{}};}}]},
-      getApiKey:async()=>'fixture-key',streamFn:(target,input,options)=>streamSimple(target,input,{
-        ...options,signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
-          const request=new Request(input,init);
-          expect(new URL(request.url).pathname).toBe('/v1/chat/completions');
-          const body=await request.json() as {model:string;messages:ChatMessage[]};
-          expect(body.model).toBe(id);
-          posts.push(body.messages);
-          if(posts.length===1)return chatReply('malformed-call',markup(broken),usage,id);
-          if(posts.length===2)return chatReply('quoted-sample',text(body.messages.find(message=>message.role==='user')!).replace('Quote this text: ',''),usage,id);
-          return new Response(null,{status:400});
-        },
-      })});
-    await agent.prompt(`Quote this text: ${quote}`);
-    expect(executions).toBe(0);
-    expect(posts).toHaveLength(2);
-    const user=posts[1]!.find(message=>message.role==='user')!;
+    const runCase=async(textToolCalls?:boolean)=>{
+      const posts:ChatMessage[][]=[];
+      let executions=0;
+      const agent=new Agent({initialState:{model,tools:[{name:toolName,label:'Measure text',description:'Measure supplied text',
+        parameters:type({input:'string'}),intent:'omit',execute:async()=>{executions++;return {content:[{type:'text',text:'executed'}],details:{}};}}]},
+        getApiKey:async()=>'fixture-key',streamFn:(target,input,options)=>streamSimple(target,input,{
+          ...options,...(textToolCalls===undefined?{}:{textToolCalls}),signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+            const request=new Request(input,init);
+            expect(new URL(request.url).pathname).toBe('/v1/chat/completions');
+            const body=await request.json() as {model:string;messages:ChatMessage[]};
+            expect(body.model).toBe(id);
+            posts.push(body.messages);
+            if(posts.length===1)return chatReply('malformed-call',markup(broken),usage,id);
+            if(posts.length===2)return chatReply('quoted-sample',text(body.messages.find(message=>message.role==='user')!).replace('Quote this text: ',''),usage,id);
+            return new Response(null,{status:400});
+          },
+        })});
+      await agent.prompt(`Quote this text: ${quote}`);
+      return {agent,posts,executions};
+    };
+
+    // With textToolCalls enabled, malformed in-band calls are never executed and keep repair evidence.
+    const enabled=await runCase(true);
+    expect(enabled.executions).toBe(0);
+    expect(enabled.posts).toHaveLength(2);
+    const user=enabled.posts[1]!.find(message=>message.role==='user')!;
     expect(text(user)).not.toContain(opener);
     expect(text(user).replaceAll('\u200b','')).toBe(`Quote this text: ${quote}`);
-    const diagnostic=posts[1]!.find(message=>message.role==='tool')!;
+    const diagnostic=enabled.posts[1]!.find(message=>message.role==='tool')!;
     expect(text(diagnostic)).toContain('Tool call arguments are not valid JSON');
     // Newer hosts preserve model-authored repair evidence, unlike quotes read from user context.
     if(hostBefore1985){
       expect(text(diagnostic)).not.toContain(broken);
       expect(text(diagnostic).replaceAll('\u200b','')).toContain(broken);
     }else expect(text(diagnostic)).toContain(broken);
-    expect(agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:quote}]});
+    expect(enabled.agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:quote}]});
+
+    // On OMP 19.8.12+, omitting textToolCalls applies the default-off refusal policy without executing.
+    if(!hostBefore19812){
+      const defaultOff=await runCase();
+      expect(defaultOff.executions).toBe(0);
+      expect(defaultOff.posts).toHaveLength(2);
+      const refused=defaultOff.posts[1]!.find(message=>message.role==='tool')!;
+      expect(text(refused)).toContain('this tool call was written as text');
+      expect(defaultOff.agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:quote}]});
+    }
   });
 },10000);
 

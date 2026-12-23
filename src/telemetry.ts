@@ -36,7 +36,7 @@ const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','pe
   'model_not_supported','model_shutdown','rate_limit_exceeded','client_disconnected','internal_server_error',
   'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error','stream_interrupted',
   'upstream_http2_stream_error','upstream_stream_truncated',
-  'context_length_exceeded','context_window_exceeded','rate_limit_error','content_filter','data_inspection_failed','sensitive_words_detected',
+  'context_length_exceeded','context_window_exceeded','rate_limit_error','overloaded_error','content_filter','data_inspection_failed','sensitive_words_detected',
   'moderation_blocked','billing_api_budget_exhausted'] as const;
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
 const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;
@@ -340,19 +340,20 @@ function safeConnectionPlan(value:unknown,secrets:string[]):string|undefined {
   const label=safeTelemetryHeader(value,secrets,64);
   return label && CONNECTION_PLAN_PATTERN.test(label)?label:undefined;
 }
-const DRILLDOWN_HANDLE_TOKEN=/^[A-Za-z0-9._:-]{1,160}$/;
+/** OmniRoute canonical video-bridge drill-down handle format (`v1.<43-char-base64url>` or 64-hex). */
+export const DRILLDOWN_HANDLE_PATTERN=/^(?:v1\.[A-Za-z0-9_-]{43}|[0-9a-f]{64})$/;
 const MAX_DRILLDOWN_HANDLES=4;
 const MAX_MODALITY_BRIDGE_LENGTH=768;
 function safeDrilldownHandle(value:unknown,secrets:string[]):string|undefined {
   if(typeof value!=='string')return;
   const trimmed=value.trim();
-  if(!trimmed || trimmed.length>MAX_DRILLDOWN_HANDLES*160+(MAX_DRILLDOWN_HANDLES-1)*2 || containsCredential(trimmed,secrets))return;
+  if(!trimmed || trimmed.length>MAX_DRILLDOWN_HANDLES*64+(MAX_DRILLDOWN_HANDLES-1)*4 || containsCredential(trimmed,secrets))return;
   const rawTokens=trimmed.split(',');
   if(rawTokens.length>MAX_DRILLDOWN_HANDLES)return;
   const tokens:string[]=[];
   for(const raw of rawTokens){
     const token=raw.trim();
-    if(!DRILLDOWN_HANDLE_TOKEN.test(token) || containsCredential(token,secrets))return;
+    if(!DRILLDOWN_HANDLE_PATTERN.test(token) || containsCredential(token,secrets))return;
     tokens.push(token);
   }
   const joined=tokens.join(',');

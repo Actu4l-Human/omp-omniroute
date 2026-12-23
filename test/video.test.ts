@@ -2250,20 +2250,33 @@ test('independent submissions get distinct keys and a bounded reference can be c
   assert.equal(h.marks[17],h.marks[16]);
 });
 
-test('video bridge drilldown inspects frames with variant, 0-indexed paging, timestampSeconds, and removed-aware delete',async t=>{
+test('video bridge drilldown inspects frames with 32 MiB ceiling, variant/page/durationSeconds/hasMore metadata, and removed-aware delete',async t=>{
   const v1Handle=`v1.${'A'.repeat(43)}`;
   const hexHandle='a'.repeat(64);
   let deleteRemoved=1;
+  let responseMode:'normal'|'large6m'|'over32m'='normal';
   const h=harness(t,init=>{
     if(init?.method==='DELETE')return Response.json({removed:deleteRemoved});
+    if(responseMode==='over32m')return new Response('{}',{headers:{'content-length':String(32*1024*1024+1)}});
+    if(responseMode==='large6m'){
+      return Response.json({
+        frames:[{timestampSeconds:4.2,width:1280,height:720,dataUri:`data:image/jpeg;base64,${'A'.repeat(6*1024*1024)}`}],
+        durationSeconds:45.5,
+        page:1,
+        variant:'detail',
+        hasMore:false,
+      });
+    }
     return Response.json({
       frames:[{timestampSeconds:2.5,width:640,height:360,caption:'Opening scene'}],
-      total:4,
-      has_more:true,
+      durationSeconds:18.5,
+      page:0,
+      variant:'detail',
+      hasMore:true,
     });
   });
 
-  // Accepts --variant and 0-indexed --page 0, suggesting --page 1 next
+  // Accepts --variant and 0-indexed --page 0, displaying durationSeconds, page, variant, hasMore and suggesting --page 1 next
   await h.run(`drilldown ${v1Handle} --variant detail --start 1 --end 5 --limit 4 --page 0`);
   assert.equal(h.requests.length,1);
   assert.equal(h.requests[0].method,'GET');
@@ -2274,6 +2287,12 @@ test('video bridge drilldown inspects frames with variant, 0-indexed paging, tim
   assert.match(h.requests[0].url,/page=0/);
   const report1=JSON.parse(h.notices.at(-1)!.message) as OperationReport;
   assert.deepEqual(report1.rows,[{cells:['2.5s','Opening scene']}]);
+  const notes1=report1.notes?.join(' ')??'';
+  assert.match(notes1,/variant: detail/);
+  assert.match(notes1,/page: 0/);
+  assert.match(notes1,/duration: 18\.5s/);
+  assert.match(notes1,/hasMore: yes/);
+  assert.doesNotMatch(notes1,/Total frames:/);
   assert.ok(report1.notes?.some(n=>n.includes('pass --page 1.')));
 
   // Accepts --tier CLI alias and forwards as variant on the wire; default page 0 suggests --page 1
@@ -2284,6 +2303,25 @@ test('video bridge drilldown inspects frames with variant, 0-indexed paging, tim
   assert.doesNotMatch(h.requests[1].url,/tier=/);
   const report2=JSON.parse(h.notices.at(-1)!.message) as OperationReport;
   assert.ok(report2.notes?.some(n=>n.includes('pass --page 1.')));
+
+  // Accepts >5 MiB (6 MiB) detail drill-down payloads up to OmniRoute's 32 MiB ceiling without leaking dataUri
+  responseMode='large6m';
+  await h.run(`drilldown ${v1Handle} --variant detail --page 1`);
+  const reportLarge=JSON.parse(h.notices.at(-1)!.message) as OperationReport;
+  assert.deepEqual(reportLarge.rows,[{cells:['4.2s','1280×720']}]);
+  const notesLarge=reportLarge.notes?.join(' ')??'';
+  assert.match(notesLarge,/duration: 45\.5s/);
+  assert.match(notesLarge,/page: 1/);
+  assert.match(notesLarge,/hasMore: no/);
+  assert.doesNotMatch(notesLarge,/pass --page/);
+  assert.doesNotMatch(h.notices.at(-1)!.message,/data:image\/jpeg/);
+
+  // Still rejects >32 MiB payloads
+  responseMode='over32m';
+  await h.run(`drilldown ${v1Handle} --variant detail`);
+  assert.equal(h.notices.at(-1)!.type,'warning');
+  assert.match(h.notices.at(-1)!.message,/inspection failed/i);
+  responseMode='normal';
 
   // Rejects invalid handles and start >= end before sending any request
   for(const bad of [

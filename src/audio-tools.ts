@@ -309,23 +309,47 @@ const elevenMusicVariants=['plan','detailed','stream','detailed/stream'] as cons
 type ElevenMusicVariant=typeof elevenMusicVariants[number];
 const defaultElevenSttModel='scribe_v1';
 const maxMultipartParts=16;
+const maxMultipartPreambleBytes=4*1024;
 const maxMultipartHeaderBytes=8*1024;
 const maxMultipartJsonBytes=2*mib;
 const multipartBoundaryLine=/^--([0-9A-Za-z'()+_,\-./:=? ]{1,128}?)[ \t]*$/;
 
+function validMultipartPreambleLine(raw:Buffer,start:number,end:number):boolean {
+  for(let i=start;i<end;i++){
+    const b=raw[i];
+    if(b!==0x09 && (b<0x20 || b>0x7e))return false;
+  }
+  return true;
+}
+
 /** Parse an ElevenLabs `multipart/mixed` response into its binary MP3 audio and optional JSON metadata parts. */
 export function parseMultipartMixed(raw:Buffer):{audio?:Buffer;metadata?:Record<string,unknown>;invalidMetadata?:boolean}|undefined {
-  if(raw.length<6 || raw[0]!==0x2d || raw[1]!==0x2d)return;
-  const firstLf=raw.indexOf(0x0a,2);
-  if(firstLf<3 || firstLf>140)return;
-  const lineEnd=raw[firstLf-1]===0x0d?firstLf-1:firstLf;
-  const opening=raw.subarray(0,lineEnd).toString('latin1');
-  const match=multipartBoundaryLine.exec(opening);
-  if(!match)return;
-  const boundary=match[1].trimEnd();
-  if(!boundary || boundary.endsWith('--'))return;
+  if(raw.length<6)return;
+  let boundary:string|undefined;
+  let pos=-1;
+  let lineStart=0;
+  const scanLimit=Math.min(raw.length,maxMultipartPreambleBytes);
+  while(lineStart<scanLimit){
+    const lf=raw.indexOf(0x0a,lineStart);
+    if(lf<0 || lf-lineStart>140+maxMultipartPreambleBytes)return;
+    const lineEnd=lf>lineStart && raw[lf-1]===0x0d?lf-1:lf;
+    const lineLen=lineEnd-lineStart;
+    if(lineLen>=3 && lineLen<=140 && raw[lineStart]===0x2d && raw[lineStart+1]===0x2d){
+      const opening=raw.subarray(lineStart,lineEnd).toString('latin1');
+      const match=multipartBoundaryLine.exec(opening);
+      const candidate=match?.[1].trimEnd();
+      if(candidate && !candidate.endsWith('--') &&
+        raw.indexOf(Buffer.from(`--${candidate}--`,'latin1'),lf+1)>=0){
+        boundary=candidate;
+        pos=lf+1;
+        break;
+      }
+    }
+    if(!validMultipartPreambleLine(raw,lineStart,lineEnd))return;
+    lineStart=lf+1;
+  }
+  if(!boundary || pos<0)return;
   const delimiter=Buffer.from(`--${boundary}`,'latin1');
-  let pos=firstLf+1;
   let audio:Buffer|undefined,fallbackAudio:Buffer|undefined,metadata:Record<string,unknown>|undefined,invalidMetadata=false;
   let closed=false;
   for(let partCount=0;partCount<maxMultipartParts && pos<raw.length;partCount++){

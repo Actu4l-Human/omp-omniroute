@@ -1498,3 +1498,109 @@ test('untyped specialty rows classify into image, tts, moderation, or unsupporte
   assert.equal(result.diagnostics.skippedByReason['tools-required'],0);
   assert.deepEqual([...result.moderation!],['openai/omni-moderation-2024-09-26']);
 });
+
+test('Claude Mythos 5.1/5.2 receive claude-v5-sonnet tokenizer, signingEndpoint, cache/compaction eligibility, and guard reasoning without effort_tiers',()=>{
+  const liveCaps={tool_calling:true,reasoning:true,file_input:true};
+  const rows=[
+    {id:'cc/claude-mythos-5-1',owned_by:'claude',root:'claude-mythos-5-1',parent:null,context_length:1000000,max_output_tokens:128000,
+      capabilities:liveCaps,pricing:{input:10,output:50,cached:0.25,cache_creation:12.5}},
+    {id:'claude/claude-mythos-5-1',owned_by:'claude',root:'claude-mythos-5-1',parent:'cc/claude-mythos-5-1',context_length:1000000,max_output_tokens:128000,
+      capabilities:liveCaps,pricing:{input:10,output:50,cached:0.25,cache_creation:12.5}},
+    {id:'cc/claude-mythos-5-2',owned_by:'claude',root:'claude-mythos-5-2',parent:null,context_length:1000000,max_output_tokens:128000,
+      capabilities:liveCaps,pricing:{input:8,output:40,cached:0.2,cache_creation:10}},
+    {id:'claude/claude-mythos-5-2',owned_by:'claude',root:'claude-mythos-5-2',parent:'cc/claude-mythos-5-2',context_length:1000000,max_output_tokens:128000,
+      capabilities:liveCaps,pricing:{input:8,output:40,cached:0.2,cache_creation:10}},
+    chat({id:'anthropic/claude-mythos-5-1',owned_by:'anthropic',root:'claude-mythos-5-1',parent:null}),
+    chat({id:'anthropic/claude-mythos-5-2',owned_by:'anthropic',root:'claude-mythos-5-2',parent:null}),
+    chat({id:'openrouter/anthropic/claude-mythos-5-1',owned_by:'openrouter',root:'anthropic/claude-mythos-5-1',parent:null}),
+  ];
+  const overrides=Object.fromEntries(rows.map(({id})=>[id,{prompt_cache:{short:300},server_compaction:true}]));
+  const {models}=mapCatalog({data:rows},config(),overrides,modelEvidence);
+  const byId=new Map(models.map(m=>[m.id,m]));
+  for(const id of ['cc/claude-mythos-5-1','claude/claude-mythos-5-1','cc/claude-mythos-5-2','claude/claude-mythos-5-2']){
+    const model=byId.get(id)!;
+    assert.equal(model.api,'anthropic-messages',id);
+    assert.equal(model.tokenizer,'claude-v5-sonnet',id);
+    assert.equal(model.reasoning,false,id);
+    assert.equal(model.thinking,undefined,id);
+    assert.deepEqual(model.promptCache,{short:300},id);
+    assert.deepEqual(model.compat,{signingEndpoint:true,supportsServerCompaction:true},id);
+  }
+  for(const id of ['anthropic/claude-mythos-5-1','anthropic/claude-mythos-5-2']){
+    const model=byId.get(id)!;
+    assert.equal(model.api,'anthropic-messages',id);
+    assert.equal(model.tokenizer,'claude-v5-sonnet',id);
+    assert.equal(model.reasoning,true,id);
+    assert.deepEqual(model.thinking,{mode:'anthropic-adaptive',efforts:['low','medium','high']},id);
+    assert.deepEqual(model.compat,{signingEndpoint:true,supportsServerCompaction:true},id);
+  }
+  const mirror=byId.get('openrouter/anthropic/claude-mythos-5-1')!;
+  assert.equal(mirror.api,'openai-completions');
+  assert.equal(mirror.tokenizer,undefined);
+  assert.equal(mirror.promptCache,undefined);
+  assert.equal('signingEndpoint' in (mirror.compat??{}),false);
+});
+
+test('openai/chat-latest and unsuffixed Codex base models receive o200k while unreviewed GitHub models keep undefined tokenizer',()=>{
+  const rows=[
+    chat({id:'openai/chat-latest',owned_by:'openai',root:'chat-latest',parent:null}),
+    chat({id:'codex/gpt-5.4',owned_by:'codex',root:'gpt-5.4',parent:'cx/gpt-5.4'}),
+    chat({id:'cx/gpt-5.4',owned_by:'codex',root:'gpt-5.4',parent:null}),
+    chat({id:'gpt-5.4',owned_by:'codex',root:'gpt-5.4',parent:'codex/gpt-5.4'}),
+    chat({id:'codex/gpt-5.4-mini',owned_by:'codex',root:'gpt-5.4-mini',parent:null}),
+    chat({id:'cx/gpt-5.3-codex-spark',owned_by:'codex',root:'gpt-5.3-codex-spark',parent:null}),
+    chat({id:'codex/gpt-5.2-codex',owned_by:'codex',root:'gpt-5.2-codex',parent:null}),
+    chat({id:'cx/gpt-5.1-codex',owned_by:'codex',root:'gpt-5.1-codex',parent:null}),
+    chat({id:'gpt-5.1-codex',owned_by:'cx',root:'gpt-5.1-codex',parent:null}),
+    chat({id:'gh/claude-mythos-5.1',owned_by:'github',root:'claude-mythos-5.1',parent:null}),
+    chat({id:'github/claude-mythos-5.2',owned_by:'github',root:'claude-mythos-5.2',parent:null}),
+    chat({id:'gh/grok-4.7',owned_by:'github',root:'grok-4.7',parent:null,api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'gh/mai-code-2',owned_by:'github',root:'mai-code-2',parent:null,api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'github/mai-code-2-flash',owned_by:'github',root:'mai-code-2-flash',parent:null,api_format:'responses',supported_endpoints:['responses']}),
+  ];
+  const byId=new Map(mapCatalog({data:rows},config(),{},modelEvidence).models.map(m=>[m.id,m.tokenizer]));
+  for(const id of ['openai/chat-latest','codex/gpt-5.4','cx/gpt-5.4','gpt-5.4','codex/gpt-5.4-mini',
+    'cx/gpt-5.3-codex-spark','codex/gpt-5.2-codex','cx/gpt-5.1-codex','gpt-5.1-codex']){
+    assert.equal(byId.get(id),'o200k',id);
+  }
+  assert.equal(byId.get('gh/claude-mythos-5.1'),'claude-v5-sonnet');
+  assert.equal(byId.get('github/claude-mythos-5.2'),'claude-v5-sonnet');
+  for(const id of ['gh/grok-4.7','gh/mai-code-2','github/mai-code-2-flash']){
+    assert.equal(byId.get(id),undefined,id);
+  }
+});
+
+test('untyped OpenRouter Google Lyria and Gemini image rows never leak into chat even when OMNIROUTE_REQUIRE_TOOLS=false',()=>{
+  const data=[
+    {id:'openrouter/google/lyria-4',owned_by:'openrouter',root:'google/lyria-4',capabilities:{tool_calling:false}},
+    {id:'openrouter/google/lyria-3-pro-preview',owned_by:'openrouter',root:'google/lyria-3-pro-preview',capabilities:{tool_calling:false}},
+    {id:'openrouter/google/lyria-3-clip-preview',owned_by:'openrouter',root:'google/lyria-3-clip-preview',capabilities:{tool_calling:false}},
+    {id:'openrouter/google/gemini-2.5-flash-image',owned_by:'openrouter',root:'google/gemini-2.5-flash-image',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'openrouter/google/gemini-2.5-flash-image-preview',owned_by:'openrouter',root:'google/gemini-2.5-flash-image-preview',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'openrouter/google/gemini-3.1-flash-image',owned_by:'openrouter',root:'google/gemini-3.1-flash-image',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'openrouter/google/gemini-3.1-flash-lite-image',owned_by:'openrouter',root:'google/gemini-3.1-flash-lite-image',output_modalities:['text','image'],capabilities:{tool_calling:false}},
+    {id:'openrouter/google/gemini-nano-banana-3',owned_by:'openrouter',root:'google/gemini-nano-banana-3',capabilities:{tool_calling:false}},
+    chat({id:'openrouter/google/gemini-2.5-flash',owned_by:'openrouter',root:'google/gemini-2.5-flash'}),
+    chat({id:'openrouter/google/gemini-3.1-pro-preview',owned_by:'openrouter',root:'google/gemini-3.1-pro-preview'}),
+  ];
+  for(const requireTools of [true,false]){
+    const result=mapCatalog({data},{...config(),requireTools});
+    assert.deepEqual(result.models.map(m=>[m.id,m.kind,m.api]),[
+      ['openrouter/google/gemini-2.5-flash-image','image','openai-images'],
+      ['openrouter/google/gemini-2.5-flash-image-preview','image','openai-images'],
+      ['openrouter/google/gemini-3.1-flash-image','image','openai-images'],
+      ['openrouter/google/gemini-3.1-flash-lite-image','image','openai-images'],
+      ['openrouter/google/gemini-nano-banana-3','image','openai-images'],
+      ['openrouter/google/gemini-2.5-flash','chat','openai-completions'],
+      ['openrouter/google/gemini-3.1-pro-preview','chat','openai-completions'],
+    ]);
+    for(const music of ['openrouter/google/lyria-4','openrouter/google/lyria-3-pro-preview','openrouter/google/lyria-3-clip-preview']){
+      assert.deepEqual(result.rejections.get(music),['unsupported-type'],`${music} (requireTools=${requireTools})`);
+    }
+    assert.equal(result.diagnostics.skippedByReason['tools-required'],0);
+  }
+  const overridden=mapCatalog({data:[{id:'openrouter/google/gemini-2.5-flash-image',owned_by:'openrouter'}]},config(),{
+    'openrouter/google/gemini-2.5-flash-image':{type:'chat'},
+  });
+  assert.deepEqual(overridden.models.map(m=>[m.id,m.kind,m.api]),[['openrouter/google/gemini-2.5-flash-image','chat','openai-completions']]);
+});

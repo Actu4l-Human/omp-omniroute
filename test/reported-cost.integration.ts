@@ -4559,3 +4559,69 @@ test('response metadata forwards credentialId without retaining it in request hi
       {agentDir:root,profilesDir:join(root,'profiles'),name:'test',broker:false});
   });
 },10000);
+
+test('StreamOptions.oneOff tags background priority when enabled and stays backward-compatible when omitted',async()=>{
+  const run=async(backgroundPriority:boolean,oneOff?:boolean)=>{
+    let priority:string|null=null;
+    const adapter=createOmniRouteStream({
+      getSettings:()=>({...noControls,reportedCost:false,inspectRequests:false,backgroundPriority}),
+    });
+    const events=adapter(model,context,{
+      apiKey:'fixture-key',
+      ...(oneOff===undefined?{}:{oneOff}),
+      fetch:async(_url,init)=>{
+        priority=new Headers(init?.headers).get('x-omniroute-priority');
+        return new Response(frame({id:'r',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],
+          usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}})+'data: [DONE]\n\n',
+        {headers:{'content-type':'text/event-stream'}});
+      },
+    });
+    for await(const _ of events){}
+    expect((await events.result()).stopReason).toBe('stop');
+    return priority;
+  };
+  expect(await run(true,true)).toBe('background');
+  expect(await run(true,false)).toBeNull();
+  expect(await run(true,undefined)).toBeNull();
+  expect(await run(false,true)).toBeNull();
+},10000);
+
+test('StreamOptions.oneOff excludes one-off calls sharing the primary wire ID from primary diagnostics',async()=>{
+  await withNativeRegistry(async(_registry,bind)=>{
+    const sessionId='oneoff-primary-gate';
+    const owner=await bind(sessionId,{OMNIROUTE_BACKGROUND_PRIORITY:'true'});
+    await owner.beginTurn();
+    // Establish primary turn diagnostics with a normal foreground request.
+    const primaryHeaders=await owner.completeTurn('primary-normal',sessionId);
+    expect(primaryHeaders.get('x-omniroute-priority')).toBeNull();
+
+    // A one-off call reusing the primary wire ID + providerSessionState + stallSignal must:
+    // 1. carry X-OmniRoute-Priority: background when OMNIROUTE_BACKGROUND_PRIORITY=true, and
+    // 2. NOT trigger primary modelRejection diagnostics even on a model_not_supported 400.
+    // Note: use stream() directly because OMP 19.8.12's streamSimple/mapOptionsForApi only
+    // forwards oneOff on antigravity-acp and custom APIs; stream() forwards it to ProviderHooks.
+    let oneOffPriority:string|null=null;
+    await owner.traceTurn(sessionId,async(target,options)=>{
+      const events=stream(target,context,{
+        ...options,
+        apiKey:'fixture-key',
+        oneOff:true,
+        signal:AbortSignal.timeout(2500),
+        fetch:async(_url,init)=>{
+          oneOffPriority=new Headers(init?.headers).get('x-omniroute-priority');
+          return Response.json(
+            {error:{code:'model_not_supported',message:'one-off model unavailable'}},
+            {status:400},
+          );
+        },
+      });
+      for await(const _ of events){}
+      const result=await events.result();
+      expect(result.stopReason).toBe('error');
+    });
+    expect(oneOffPriority).toBe('background');
+    // Status must NOT claim the selected model was rejected by the gateway (primary-only diagnostic).
+    const status=await owner.command('status');
+    expect(status).not.toMatch(/gateway rejected|rejected by the gateway|model_not_supported/i);
+  });
+},10000);

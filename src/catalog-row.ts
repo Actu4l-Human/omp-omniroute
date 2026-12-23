@@ -15,13 +15,13 @@ const nonChatFormats:Record<string,true>={
   audio:true,'audio-translations':true,'audio-generation':true,video:true,videos:true,music:true,ocr:true,decisions:true,systemone:true,
   'image-edits':true,'images-edits':true,search:true,'web-fetch':true,moderation:true,'ws:/responses':true,
 };
-// Live-synced OpenAI/Gemini realtime, audio-only, transcribe, TTS, world-model, moderation,
-// image-generation, and AQA rows can omit `type`, `api_format`, and `supported_endpoints`.
-// Never default them to chat or let them fail `tools-required`.
-const untypedImageId=/^gemini\/(?:gemini-[^/]+-image(?:$|[-.])|(?:gemini-)?nano-banana(?:$|[-.]))/i;
+// Live-synced OpenAI/Gemini/OpenRouter realtime, audio-only, transcribe, TTS, world-model,
+// moderation, image-generation, music, and AQA rows can omit `type`, `api_format`, and
+// `supported_endpoints`. Never default them to chat or let them fail `tools-required`.
+const untypedImageId=/^(?:gemini|openrouter\/google)\/(?:gemini-[^/]+-image(?:$|[-.])|(?:gemini-)?nano-banana(?:$|[-.]))/i;
 const untypedTtsId=/^openai\/tts-1(?:-hd)?-\d{4}$/i;
 const untypedModerationId=/^openai\/(?:omni|text)-moderation(?:$|[-.])/i;
-const untypedNonChatId=/^(?:(?:openrouter\/)?openai\/(?:gpt-(?:realtime|audio|live)(?:$|[-.])|.*(?:^|-)transcribe(?:$|[-.])|.*(?:^|-)tts(?:$|[-.]))|gemini\/(?:gemini-live(?:$|[-.])|genie-\d+(?:$|[-.])|aqa$))/i;
+const untypedNonChatId=/^(?:(?:openrouter\/)?openai\/(?:gpt-(?:realtime|audio|live)(?:$|[-.])|.*(?:^|-)transcribe(?:$|[-.])|.*(?:^|-)tts(?:$|[-.]))|(?:gemini|openrouter\/google)\/lyria(?:$|[-.])|gemini\/(?:gemini-live(?:$|[-.])|genie-\d+(?:$|[-.])|aqa$))/i;
 
 export function isUntypedModerationRow(row:Record<string,unknown>):boolean {
   if(row.type!=null || row.api_format!=null || row.custom===true || typeof row.id!=='string')return false;

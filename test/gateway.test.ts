@@ -785,23 +785,37 @@ test('v7.1 gateway client helpers dispatch bounded requests to exact endpoints a
  const mgmt={...local,managementApi:true};
  const mgmtCalls:[string,string][]=[];
  const mgmtFetch:typeof fetch=async(url,init)=>{mgmtCalls.push([init?.method??'GET',String(url)]);return Response.json({ok:true});};
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'usageByRun',{query:{run_id:'omp-1234'}});
+ const comboUuid='11111111-2222-4333-8444-555555555555';
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'usageByRun',{query:{run_id:'main/omp-1234'}});
  await requestManagement(mgmt,'fixture-key',mgmtFetch,'routeExplain',{id:'req_123'});
  await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheHealth');
  await requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth');
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth',{query:{range:'7d',comboId:'fast-combo'}});
- await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{range:'24h',comboId:'fast-combo'}});
+ await requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth',{query:{range:'7d',comboId:comboUuid}});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET'});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{comboId:comboUuid}});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{range:'7d',comboId:comboUuid}});
  await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheStats');
  await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheStats',{method:'DELETE'});
  await requestManagement(mgmt,'fixture-key',mgmtFetch,'searchAnalytics');
  await assert.rejects(requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheHealth',{method:'DELETE'}),{code:'config'});
+ // Reject non-UUID comboId and invalid run_id in both requestManagement and requestOperation.
+ for(const badCombo of ['fast-combo','combo_1','11111111-2222-6333-8444-555555555555','11111111-2222-4333-0444-555555555555','']){
+  await assert.rejects(requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth',{query:{comboId:badCombo}}),{code:'config'},badCombo);
+  await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{range:'24h',comboId:badCombo}}),{code:'config'},badCombo);
+ }
+ for(const badRun of ['','../bad','lane/../bad','/leading','trailing/','lane//run','has space',`lane/${'x'.repeat(252)}`]){
+  await assert.rejects(requestManagement(mgmt,'fixture-key',mgmtFetch,'usageByRun',{query:{run_id:badRun}}),{code:'config'},badRun);
+  await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/by-run',{method:'GET',query:{run_id:badRun}}),{code:'config'},badRun);
+ }
  assert.deepEqual(mgmtCalls,[
-  ['GET','http://127.0.0.1:8888/prefix/api/usage/by-run?run_id=omp-1234'],
+  ['GET','http://127.0.0.1:8888/prefix/api/usage/by-run?run_id=main%2Fomp-1234'],
   ['GET','http://127.0.0.1:8888/prefix/api/usage/route-explain/req_123'],
   ['GET','http://127.0.0.1:8888/prefix/api/usage/cache-health'],
   ['GET','http://127.0.0.1:8888/prefix/api/usage/combo-health?range=24h'],
-  ['GET','http://127.0.0.1:8888/prefix/api/usage/combo-health?range=7d&comboId=fast-combo'],
-  ['GET','http://127.0.0.1:8888/prefix/api/usage/combo-health?range=24h&comboId=fast-combo'],
+  ['GET',`http://127.0.0.1:8888/prefix/api/usage/combo-health?range=7d&comboId=${comboUuid}`],
+  ['GET','http://127.0.0.1:8888/prefix/api/usage/combo-health?range=24h'],
+  ['GET',`http://127.0.0.1:8888/prefix/api/usage/combo-health?range=24h&comboId=${comboUuid}`],
+  ['GET',`http://127.0.0.1:8888/prefix/api/usage/combo-health?range=7d&comboId=${comboUuid}`],
   ['GET','http://127.0.0.1:8888/prefix/api/cache/stats'],
   ['DELETE','http://127.0.0.1:8888/prefix/api/cache/stats'],
   ['GET','http://127.0.0.1:8888/prefix/v1/search/analytics'],
@@ -874,5 +888,50 @@ test('video-bridge drilldown enforces OmniRoute variant, 0-based page, start < e
  for(const bad of ['vb_abc123','v1.short','A'.repeat(64),'0'.repeat(63),'../etc/passwd']){
   await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:bad}),{code:'config'},bad);
   await assert.rejects(deleteVideoBridgeDrilldown(local,'fixture-key',okFetch,bad),{code:'config'},bad);
+ }
+});
+
+test('video-bridge drilldown allows up to 32 MiB JSON while normal JSON endpoints stay capped at 5 MiB',async()=>{
+ const hexHandle='0123456789abcdef'.repeat(4);
+ const sixMibBody=JSON.stringify({frames:[{timestampSeconds:1,dataUri:'A'.repeat(6*1024*1024)}],variant:'detail',page:0,durationSeconds:12,hasMore:false});
+ const bigFetch:typeof fetch=async()=>new Response(sixMibBody,{headers:{'content-type':'application/json'}});
+ const viaHelper=await getVideoBridgeDrilldown(local,'fixture-key',bigFetch,{handle:hexHandle,variant:'detail'});
+ assert.equal((viaHelper as {variant:string}).variant,'detail');
+ const viaOp=await requestOperation(local,'fixture-key',bigFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle}});
+ assert.equal((viaOp as {variant:string}).variant,'detail');
+ await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',async()=>new Response('{}',{
+  headers:{'content-length':String(32*1024*1024+1)},
+ }),{handle:hexHandle}),{code:'too-large'});
+ await assert.rejects(requestOperation(local,'fixture-key',bigFetch,'combos',{method:'GET'}),{code:'too-large'});
+});
+
+test('Fish Audio CRUD routes enforce SpecialtyPermissionError on HTTP 401 and 403',async()=>{
+ const routes:[string,'GET'|'POST'|'PATCH'|'DELETE',Record<string,unknown>|undefined][]=[
+  ['providers/fishaudio/voices','POST',{title:'Clone'}],
+  ['providers/fishaudio/voices/voice_1','GET',undefined],
+  ['providers/fishaudio/voices/voice_1','PATCH',{title:'Renamed'}],
+  ['providers/fishaudio/voices/voice_1','DELETE',undefined],
+ ];
+ for(const [path,method,body] of routes){
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+   {error:{type:'authentication_error',code:'invalid_api_key',message:'private-detail'}},{status:401}
+  ),path,{method,body}),error=>{
+   assert.ok(error instanceof SpecialtyPermissionError,`${method} ${path} 401`);
+   assert.equal(error.status,401);
+   assert.match(error.message,/session API key/i);
+   assert.doesNotMatch(error.message,/private-detail/);
+   return true;
+  });
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+   {error:{type:'permission_error',code:'permission_denied',reason:'allowlist_denied',message:'private-detail'}},{status:403}
+  ),path,{method,body}),error=>{
+   assert.ok(error instanceof SpecialtyPermissionError,`${method} ${path} 403`);
+   assert.equal(error.status,403);
+   assert.equal(error.serviceCode,'permission_denied');
+   assert.equal(error.reason,'allowlist_denied');
+   assert.match(error.message,/denied this operation.*HTTP 403/i);
+   assert.doesNotMatch(error.message,/private-detail|model or combo/i);
+   return true;
+  });
  }
 });
