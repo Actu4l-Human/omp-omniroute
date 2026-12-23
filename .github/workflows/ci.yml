@@ -62,31 +62,46 @@ jobs:
           node-version: '26'
           check-latest: true
           package-manager-cache: false
-      - name: Require latest stable OMP SDK pins
+      - name: Require supported OMP SDK pins
+        id: sdk-pins
         shell: bash
         run: |
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { readFileSync } from 'node:fs';
+          const stable = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+          const parse = version => version.split('.').map(Number);
+          const atLeast = (version, floor) => {
+            const [a, b] = [parse(version), parse(floor)];
+            for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+            return true;
+          };
           const manifest = JSON.parse(readFileSync('package.json', 'utf8'));
           const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+          const host = manifest.omp?.compatibility?.host;
+          const tested = manifest.omp?.compatibility?.tested;
+          assert.equal(typeof host, 'string', 'Missing omp.compatibility.host');
+          assert.ok(host.startsWith('>=') && stable.test(host.slice(2)), `Invalid omp.compatibility.host: ${host}`);
+          const floor = host.slice(2);
+          assert.ok(Array.isArray(tested) && tested.includes(floor), `Missing tested minimum host: ${floor}`);
+          let pinned;
           for (const name of ['@oh-my-pi/pi-ai', '@oh-my-pi/pi-coding-agent']) {
-            let latest;
-            try {
-              const response = await fetch(`https://registry.npmjs.org/${name.replace('/', '%2F')}/latest`, { signal: AbortSignal.timeout(10000) });
-              assert.ok(response.ok);
-              const metadata = await response.json();
-              assert.equal(typeof metadata.version, 'string');
-              assert.match(metadata.version, /^\d+\.\d+\.\d+$/);
-              latest = metadata.version;
-            } catch {
-              throw new Error(`Cannot verify latest OMP SDK: ${name}`);
+            const actuals = [
+              manifest.devDependencies?.[name],
+              lock.packages?.['']?.devDependencies?.[name],
+              lock.packages?.[`node_modules/${name}`]?.version,
+            ];
+            for (const actual of actuals) {
+              assert.equal(typeof actual, 'string', `Missing OMP SDK pin: ${name}`);
+              assert.match(actual, stable, `Non-exact OMP SDK pin: ${name}: ${actual}`);
+              assert.equal(actual, actuals[0], `Mismatched OMP SDK pin/lockfile for ${name}: ${actual} !== ${actuals[0]}`);
             }
-            for (const actual of [manifest.devDependencies?.[name], lock.packages?.['']?.devDependencies?.[name], lock.packages?.[`node_modules/${name}`]?.version]) {
-              assert.equal(actual, latest, `Stale OMP SDK: ${name}: expected ${latest}, found ${actual}`);
-            }
-            console.log(`${name}: ${latest}`);
+            if (pinned === undefined) pinned = actuals[0];
+            else assert.equal(actuals[0], pinned, `Mismatched OMP SDK pins: ${name} (${actuals[0]}) !== ${pinned}`);
           }
+          assert.ok(atLeast(pinned, floor), `OMP SDK pin ${pinned} is below minimum supported host ${floor}`);
+          assert.ok(tested.includes(pinned), `Missing tested OMP SDK pin: ${pinned}`);
+          console.log(`OMP SDK pins: ${pinned} (minimum host >=${floor})`);
           NODE
 
       # Never evaluate PR code with the evidence token. Read the verifier from
