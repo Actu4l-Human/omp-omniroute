@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.1.0...v7.2.0) (2026-12-23)
+
+
+### Features
+
+* support OMP 19.8.11 features and fix OmniRoute 3.8.56 endpoint contracts ([#69](https://github.com/Actu4l-Human/omp-omniroute/issues/69)) ([15ddebf](https://github.com/Actu4l-Human/omp-omniroute/commit/15ddebfe51ad76bad1d1190be80c4c5fcaecdc0f))
+
 ## [7.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.0.0...v7.1.0) (2026-12-23)
 
 
