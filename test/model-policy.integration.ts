@@ -282,16 +282,14 @@ test('real ModelRegistry preserves sideTurnCache, omitMaxOutputTokens and accept
     const proxyModel=registry.find('omniroute',proxy.id)!;
     expect(comboModel.id).toBe(combo.id);
     expect(proxyModel.id).toBe(proxy.id);
+    expect(comboModel.omitMaxOutputTokens).toBe(false);
+    expect(proxyModel.omitMaxOutputTokens).toBe(true);
     if(supports19811){
       expect(comboModel.sideTurnCache).toBe('never');
-      expect(comboModel.omitMaxOutputTokens).toBe(false);
       expect(proxyModel.sideTurnCache).toBe('turn-end');
-      expect(proxyModel.omitMaxOutputTokens).toBe(true);
     }else{
       expect(comboModel.sideTurnCache).toBeUndefined();
-      expect(comboModel.omitMaxOutputTokens).toBeUndefined();
       expect(proxyModel.sideTurnCache).toBeUndefined();
-      expect(proxyModel.omitMaxOutputTokens).toBeUndefined();
     }
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
