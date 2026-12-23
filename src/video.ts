@@ -8,7 +8,7 @@ import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
-import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,requestGateway,specialtyPermissionMessage} from './gateway.ts';
+import {asRecord,DRILLDOWN_HANDLE_PATTERN,FalSubmissionError,GatewayError,isFalJobId,localFalId,MAX_DRILLDOWN_JSON_BYTES,requestGateway,specialtyPermissionMessage} from './gateway.ts';
 import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import {branchRevision} from './recovery.ts';
 import type {ResultCardDetails,ResultCardEmitter,ResultStatus} from './result-cards.ts';
@@ -39,7 +39,7 @@ const falDiscoveryUsage={
   endpoint:'endpoint <endpoint_id>',
 } as const;
 const drilldownUsage='Usage: /omniroute media video drilldown <handle> [--variant preview|standard|detail] [--start N] [--end N] [--limit 1-8] [--page N] | drilldown delete <handle>';
-const drilldownHandle=/^(?:v1\.[A-Za-z0-9_-]{43}|[0-9a-f]{64})$/;
+const drilldownHandle=DRILLDOWN_HANDLE_PATTERN;
 const drilldownVariants=['preview','standard','detail'] as const;
 type DrilldownVariant=typeof drilldownVariants[number];
 type DrilldownCommand=
@@ -121,7 +121,7 @@ async function runDrilldown(op:Operation,command:DrilldownCommand):Promise<void>
     ...(command.end!==undefined?{end:String(command.end)}:{}),...(command.limit!==undefined?{limit:String(command.limit)}:{}),
     ...(command.page!==undefined?{page:String(command.page)}:{})};
   try{
-    const root=asRecord(await op.request('video-bridge/drilldown',{method:'GET',query,maxBytes:4*1024*1024}));
+    const root=asRecord(await op.request('video-bridge/drilldown',{method:'GET',query,maxBytes:MAX_DRILLDOWN_JSON_BYTES}));
     if(!op.current() || op.signal.aborted)return;
     if(!root || 'error' in root || root.allowed===false){op.notify('The gateway returned an invalid video drill-down response.','warning');return;}
     const frames=Array.isArray(root.frames)?root.frames:Array.isArray(root.data)?root.data:[];
@@ -136,9 +136,20 @@ async function runDrilldown(op:Operation,command:DrilldownCommand):Promise<void>
         typeof frame?.width==='number' && typeof frame?.height==='number'?`${frame.width}×${frame.height}`:'frame';
       return {cells:[ts,detail]};
     });
-    const notes:string[]=[`Handle: ${op.safe(command.handle,120)}${command.variant?` · variant: ${command.variant}`:''}`];
-    if(typeof root.total==='number' && Number.isSafeInteger(root.total))notes.push(`Total frames: ${root.total}`);
-    if(root.has_more===true || root.hasMore===true)notes.push(`More frames available; pass --page ${(command.page??0)+1}.`);
+    const effectiveVariant=typeof root.variant==='string' && (drilldownVariants as readonly string[]).includes(root.variant)
+      ?root.variant:command.variant;
+    const effectivePage=typeof root.page==='number' && Number.isSafeInteger(root.page) && root.page>=0
+      ?root.page:command.page;
+    const durationSeconds=typeof root.durationSeconds==='number' && Number.isFinite(root.durationSeconds) && root.durationSeconds>=0
+      ?root.durationSeconds:undefined;
+    const hasMore=root.hasMore===true || root.has_more===true;
+    const metaParts:string[]=[`Handle: ${op.safe(command.handle,120)}`];
+    if(effectiveVariant)metaParts.push(`variant: ${effectiveVariant}`);
+    if(effectivePage!==undefined)metaParts.push(`page: ${effectivePage}`);
+    if(durationSeconds!==undefined)metaParts.push(`duration: ${durationSeconds}s`);
+    metaParts.push(`hasMore: ${hasMore?'yes':'no'}`);
+    const notes:string[]=[metaParts.join(' · ')];
+    if(hasMore)notes.push(`More frames available; pass --page ${(effectivePage??0)+1}.`);
     notes.push('Frame image bytes are not displayed inline. Delete when finished with /omniroute media video drilldown delete <handle>.');
     await op.report({title:'omniroute · video bridge drill-down',headers:['Frame','Details'],rows,empty:'No frames returned for this drill-down window.',notes});
   }catch(error){

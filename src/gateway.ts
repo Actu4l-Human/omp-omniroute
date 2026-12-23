@@ -1,6 +1,7 @@
 import type { Config } from './catalog.ts';
 import {containsCredential,stripDisplayControls,validCredential} from './redaction.ts';
-import {operationHints,type GatewayHints} from './telemetry.ts';
+import {DRILLDOWN_HANDLE_PATTERN,operationHints,type GatewayHints} from './telemetry.ts';
+export {DRILLDOWN_HANDLE_PATTERN};
 import {mediaBill} from './media-billing.ts';
 import {isQueryModelId,validModelQuery} from './model-query-input.ts';
 export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
@@ -72,6 +73,8 @@ export function classifyGatewayError(error: unknown): GatewayFailure | undefined
 }
 const MAX_JSON_DEPTH=64;
 const MAX_JSON_BYTES=5*1024*1024;
+/** OmniRoute caps GET /v1/video-bridge/drilldown JSON responses at 32 MiB (detail pages embed base64 JPEGs). */
+export const MAX_DRILLDOWN_JSON_BYTES=32*1024*1024;
 const MAX_ERROR_BYTES=8*1024;
 export const MAX_MEDIA_BYTES=64*1024*1024;
 function jsonDepthExceeded(root:unknown):boolean {
@@ -209,8 +212,15 @@ const specialtyReadPaths:Record<string,true>={search:true,'images/upscale':true,
   'providers/fishaudio/voices':true,'multimodal-embeddings':true};
 const voiceIdRegex=new RegExp(`^${voiceIdPattern}$`);
 const managementIdRegex=/^[A-Za-z0-9._:-]{1,128}$/;
-/** OmniRoute canonical video-bridge drill-down handle format (`v1.<43-char-base64url>` or 64-hex). */
-export const DRILLDOWN_HANDLE_PATTERN=/^(?:v1\.[A-Za-z0-9_-]{43}|[0-9a-f]{64})$/;
+/** OmniRoute combo-health strictly validates comboId as UUID v1–v5. */
+export const COMBO_ID_PATTERN=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+/** OmniRoute usage by-run accepts `<lane>/<run-id>` up to 256 chars without traversal, leading/trailing `/`, whitespace or controls. */
+const runIdSegmentPattern=/^[A-Za-z0-9._:-]+(?:\/[A-Za-z0-9._:-]+)*$/;
+export function isValidRunId(value:unknown):value is string {
+  return typeof value==='string' && value.length>=1 && value.length<=256 &&
+    runIdSegmentPattern.test(value) && !value.includes('..') &&
+    !value.split('/').some(segment=>segment==='.' || segment==='..');
+}
 const drilldownHandleRegex=DRILLDOWN_HANDLE_PATTERN;
 export function isRecoveryTicket(path:string):boolean{
   const prefix='quota-recoveries/';
@@ -255,12 +265,15 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
       keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0);
   }
   if(path==='api/usage/by-run'){
-    return keys.length===1 && keys[0]==='run_id' && typeof query.run_id==='string' && query.run_id.length>0 && query.run_id.length<=160;
+    return keys.length===1 && keys[0]==='run_id' && isValidRunId(query.run_id);
   }
-  if(path==='api/usage/cache-health' || path==='api/usage/combo-health' || path==='api/cache/stats' || path==='search/analytics'){
-    const allowed=path==='api/usage/combo-health'
-      ?['range','comboId','window','days','limit','provider','model']
-      :['range','window','days','limit','provider','model'];
+  if(path==='api/usage/combo-health'){
+    const allowed=['range','comboId','window','days','limit','provider','model'];
+    return keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0 && query[k].length<=160) &&
+      (query.comboId===undefined || COMBO_ID_PATTERN.test(query.comboId));
+  }
+  if(path==='api/usage/cache-health' || path==='api/cache/stats' || path==='search/analytics'){
+    const allowed=['range','window','days','limit','provider','model'];
     return keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0 && query[k].length<=160);
   }
   if(/^(?:files|batches|api\/usage\/route-explain)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
@@ -272,26 +285,31 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
 
 export async function requestOperation(config:Config,key:string,fetchImpl:typeof fetch,path:string,
   options:OperationOptions={},signal?:AbortSignal,leaseOwner?:string):Promise<unknown> {
-  const {method='GET',query,body,timeoutMs=config.timeoutMs,maxBytes=MAX_JSON_BYTES,response='json',priority}=options;
+  const method=options.method??'GET';
+  const defaultMaxBytes=method==='GET' && path==='video-bridge/drilldown'?MAX_DRILLDOWN_JSON_BYTES:MAX_JSON_BYTES;
+  const {query,body,timeoutMs=config.timeoutMs,maxBytes=defaultMaxBytes,response='json',priority}=options;
+  const effectiveQuery=method==='GET' && path==='api/usage/combo-health'
+    ?(query===undefined?{range:'24h'}:asRecord(query) && !Object.hasOwn(query,'range')?{range:'24h',...query}:query)
+    :query;
   const isManagement=(method==='GET' && managementGetPath.test(path)) || (method==='DELETE' && managementDeletePath.test(path));
   if(isManagement && config.managementApi!==true){
     throw new GatewayError('OmniRoute management API is disabled (set OMNIROUTE_MANAGEMENT_API=true to opt in)','config');
   }
   const routes=method==='GET'?getPath:method==='POST'?postPath:method==='DELETE'?deletePath:method==='PATCH'?patchPath:undefined;
   const falStatus=method==='GET' && /^fal\/jobs\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(path) &&
-    query?.result==='false' && Object.keys(query).length===1;
+    effectiveQuery?.result==='false' && Object.keys(effectiveQuery).length===1;
   const recover=options.recovery!==undefined;
-  const ticket=isRecoveryTicket(path) && (method==='GET' || method==='DELETE') && query===undefined;
-  const shortlist=method==='POST' && path==='models/query' && query===undefined && validModelQuery(body);
+  const ticket=isRecoveryTicket(path) && (method==='GET' || method==='DELETE') && effectiveQuery===undefined;
+  const shortlist=method==='POST' && path==='models/query' && effectiveQuery===undefined && validModelQuery(body);
   if(recover && (config.noLog || !recoverySubmission(path,options)) ||
     (recover || ticket || shortlist) && (response!=='json' || maxBytes>MAX_JSON_BYTES)){
     throw new GatewayError('Invalid omniroute operation or limit','config');
   }
-  const retrieval=!recover && method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !query;
-  const health=method==='GET' && path==='models/health' && !!query?.ids && Object.keys(query).length===1;
+  const retrieval=!recover && method==='POST' && (path==='embeddings'||path==='rerank'||path==='chat/completions') && !effectiveQuery;
+  const health=method==='GET' && path==='models/health' && !!effectiveQuery?.ids && Object.keys(effectiveQuery).length===1;
   const search=method==='POST' && path==='search' && typeof asRecord(body)?.query==='string';
   const validPatch=method!=='PATCH' || (path.startsWith('me/quota/')?lendingBody(body):!!asRecord(body));
-  if(!isManagement && !falStatus && !retrieval && !recover && !ticket && !shortlist && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,query) ||
+  if(!isManagement && !falStatus && !retrieval && !recover && !ticket && !shortlist && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,effectiveQuery) ||
     method!=='POST' && method!=='PATCH' && body!==undefined || !validPatch || path==='session-leases' && !leaseOwner ||
     leaseOwner!==undefined && (path!=='session-leases' || !/^vlo_[\w-]{43}$/.test(leaseOwner)) ||
     !Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>MAX_MEDIA_BYTES || timeoutMs>600_000){
@@ -300,10 +318,11 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   const {base,path:root}=gatewayBase(config);
   const expectedPath=path.startsWith('api/')?`${root.slice(0,-3)}/${path}`:`${root}/${path}`;
   base.pathname=expectedPath;
-  if(query)base.search=new URLSearchParams(query).toString();
+  if(effectiveQuery)base.search=new URLSearchParams(effectiveQuery).toString();
   if(base.pathname!==expectedPath || base.search.length>4096)throw new GatewayError('Invalid omniroute operation path','config');
+  const isFishAudioVoiceRoute=path==='providers/fishaudio/voices' || path.startsWith('providers/fishaudio/voices/');
   const permissionScope=method==='POST' && (Object.hasOwn(specialtyModelPaths,path) || path.startsWith('text-to-speech/'))?'model':
-    method==='GET' && Object.hasOwn(specialtyReadPaths,path)?'operation':undefined;
+    (method==='GET' && Object.hasOwn(specialtyReadPaths,path) || isFishAudioVoiceRoute)?'operation':undefined;
   const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
     recovery:options.recovery,chatCompletions:path==='chat/completions',permissionScope,priority});
   if(recover || ticket)options.onRecoveryResponse?.(result.status,result.headers.get('x-omniroute-recovery-state')==='completed');
@@ -376,7 +395,7 @@ export async function getVideoBridgeDrilldown(config:Config,key:string,fetchImpl
   if(query.start!==undefined && query.end!==undefined && query.start>=query.end){
     throw new GatewayError('Invalid drilldown window: start must be less than end','config');
   }
-  return requestOperation(config,key,fetchImpl,'video-bridge/drilldown',{method:'GET',query:params},signal);
+  return requestOperation(config,key,fetchImpl,'video-bridge/drilldown',{method:'GET',query:params,maxBytes:MAX_DRILLDOWN_JSON_BYTES},signal);
 }
 
 export async function deleteVideoBridgeDrilldown(config:Config,key:string,fetchImpl:typeof fetch,handle:string,signal?:AbortSignal):Promise<unknown> {
@@ -459,13 +478,18 @@ export async function requestManagement(config:Config,key:string|undefined,fetch
   let targetPath:string;
   if(endpoint==='usageByRun'){
     const runId=options.query?.run_id;
-    if(!runId || runId.length>160)throw new GatewayError('Invalid run_id for usage by-run query','config');
+    if(!isValidRunId(runId))throw new GatewayError('Invalid run_id for usage by-run query','config');
     targetPath=`${apiRoot}/api/usage/by-run`;
   }else if(endpoint==='routeExplain'){
     if(!options.id || !managementIdRegex.test(options.id))throw new GatewayError('Invalid request ID for route-explain','config');
     targetPath=`${apiRoot}/api/usage/route-explain/${options.id}`;
   }else if(endpoint==='cacheHealth')targetPath=`${apiRoot}/api/usage/cache-health`;
-  else if(endpoint==='comboHealth')targetPath=`${apiRoot}/api/usage/combo-health`;
+  else if(endpoint==='comboHealth'){
+    if(options.query?.comboId!==undefined && !COMBO_ID_PATTERN.test(options.query.comboId)){
+      throw new GatewayError('Invalid comboId for combo-health query','config');
+    }
+    targetPath=`${apiRoot}/api/usage/combo-health`;
+  }
   else if(endpoint==='cacheStats')targetPath=`${apiRoot}/api/cache/stats`;
   else if(endpoint==='searchAnalytics')targetPath=`${root}/search/analytics`;
   else throw new GatewayError('Unsupported management endpoint','config');

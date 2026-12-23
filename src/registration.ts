@@ -19,7 +19,7 @@ import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.t
 import {RequestHistory,type RequestInspection} from './history.ts';
 import type {ProfileLogin} from './login.ts';
 import {loadOverrides} from './overrides.ts';
-import {clearCliConflicts,CliOwner,cliOwners,handoffCompanions,registerCompanion,rememberLaunchAuthority,sameDiscoveryScope,sharedOwners,type CliHook,type DiscoveryPair} from './registration-owners.ts';
+import {clearCliConflicts,cliHookOwner,CliOwner,cliOwners,handoffCompanions,registerCompanion,rememberLaunchAuthority,sameDiscoveryScope,sharedOwners,type CliHook,type DiscoveryPair} from './registration-owners.ts';
 import {validCredential} from './redaction.ts';
 import {sessionTag} from './telemetry.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
@@ -221,31 +221,32 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
   function installed(stream:NativeHook,native:boolean):void {
     if(!hooks.has(stream) || installedHooks.get(stream)===read)return;
     installedHooks.set(stream,read);
-    for(const owner of cliOwners()) {
-      const hook=owner.hook;
-      if(hook?.table!==read || hook.stream!==stream || !hook.registered())continue;
-      const source=getCustomApi(hook.alias)?.sourceId;
-      if(!source)return;
-      // The installed stream also guards native rows from unseen SDK caches.
-      if(native)owner.hasNative=true;
-      // Even an idle installation can clear another's hook. Count distinct
-      // drains, not paths or restorations of a previously witnessed stream.
-      if(++installs===1)owner.startAlone();
-      const previous=sources.get(source);
-      // A live CLI can be serving images from a cache invisible to the factory.
-      if(overlapping || previous && !getCustomApi(previous.alias) && previous.owner.deref()?.active) {
-        // After the collision, a clear cannot tell us *which* registry left.
-        overlapping=true;
-        sources.clear();
-        // Another same-path drain may replace this alias before any clear.
-        // Its cache need not contain the displaced registry's warm rows.
-        for(const candidate of cliOwners()) {
-          const prior=candidate.hook;
-          if(prior?.table===read && installedHooks.get(prior.stream)===read && !prior.registered())candidate.displace();
-        }
-      } else sources.set(source,{alias:hook.alias,owner:new WeakRef(owner)});
-      return;
-    }
+    const owner=cliHookOwner(stream);
+    const hook=owner?.hook;
+    if(!owner || hook?.table!==read || hook.stream!==stream || !hook.registered())return;
+    const source=getCustomApi(hook.alias)?.sourceId;
+    if(!source)return;
+    // A throwaway provider trial (OMP 19.8.12 auth-gateway serve) drops and
+    // replays the exact same pending registrations onto the live registry.
+    if(!owner.active)owner.reactivate();
+    // The installed stream also guards native rows from unseen SDK caches.
+    if(native)owner.hasNative=true;
+    // Even an idle installation can clear another's hook. Count distinct
+    // drains, not paths or restorations of a previously witnessed stream.
+    if(++installs===1)owner.startAlone();
+    const previous=sources.get(source);
+    // A live CLI can be serving images from a cache invisible to the factory.
+    if(overlapping || previous && !getCustomApi(previous.alias) && previous.owner.deref()?.active) {
+      // After the collision, a clear cannot tell us *which* registry left.
+      overlapping=true;
+      sources.clear();
+      // Another same-path drain may replace this alias before any clear.
+      // Its cache need not contain the displaced registry's warm rows.
+      for(const candidate of cliOwners()) {
+        const prior=candidate.hook;
+        if(prior?.table===read && installedHooks.get(prior.stream)===read && !prior.registered())candidate.displace();
+      }
+    } else sources.set(source,{alias:hook.alias,owner:new WeakRef(owner)});
   }
   let restoring=false;
   cascade.onCascadeRulesChange(()=>{
@@ -259,7 +260,14 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
     if(installs) {
       installs--;
       const before=sources.size;
-      for(const [source,{alias}] of sources)if(!getCustomApi(alias))sources.delete(source);
+      for(const [source,{alias,owner}] of sources)if(!getCustomApi(alias)) {
+        sources.delete(source);
+        const cleared=owner.deref();
+        if(cleared?.hook?.table===read) {
+          installedHooks.delete(cleared.hook.stream);
+          cleared.suspend();
+        }
+      }
       // unregisterProvider leaves aliases behind. Without a disappearing
       // source we cannot tell which CLI retired, even on the next drain.
       if(!installs || sources.size===before) {
@@ -267,7 +275,10 @@ function watchNativeClear(table:typeof hookSdk,cascade:typeof cascadeSdk,getCust
           const hook=owner.hook;
           if(hook?.table!==read || installedHooks.get(hook.stream)!==read)continue;
           if(installs)owner.displace();
-          else owner.detach();
+          else {
+            installedHooks.delete(hook.stream);
+            owner.suspend();
+          }
         }
         if(!installs)clearCliConflicts(read);
         sources.clear();
@@ -788,10 +799,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       onRequest:target.inspection.record,
       accounting:(model,options,retention)=>{
         const {inspection}=target,signal=inspection.diagnosticSignal;
-        // Exclude judges, advisors, warmers, detached requests and compactors
-        // from primary diagnostics, even when they reuse the primary wire ID.
+        // Exclude judges, advisors, warmers, detached requests, compactors and
+        // 19.8.12+ one-off calls from primary diagnostics, even when they reuse the primary wire ID.
         const primary=target.agent==='main' && options.sessionId===target.wireId && !options.parentSessionId &&
-          !options.parentProviderSessionState && !!options.providerSessionState && !!options.stallSignal;
+          !options.parentProviderSessionState && !!options.providerSessionState && !!options.stallSignal && !options.oneOff;
         const capture=primary?provider.activity?.capture(inspection,model,retention):undefined;
         // Consecutive turns can share a wire and diagnostic signal.
         const revision=foregroundRevision,host=primary?owner.routes.registry:undefined;

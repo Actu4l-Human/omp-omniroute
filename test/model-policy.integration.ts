@@ -293,3 +293,37 @@ test('real ModelRegistry preserves sideTurnCache, omitMaxOutputTokens and accept
     }
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
+
+test('real ModelRegistry preserves Claude Mythos 5.1/5.2 reviewed tokenizer, signingEndpoint, cache/compaction and reasoning guard',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-mythos-models-')),auth=await AuthStorage.create(':memory:');
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings:Settings.isolated(),
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  const mythos51={id:'cc/claude-mythos-5-1',owned_by:'claude',root:'claude-mythos-5-1',parent:null,
+    context_length:1000000,max_output_tokens:128000,capabilities:{tool_calling:true,reasoning:true,file_input:true},
+    pricing:{input:10,output:50,cached:0.25,cache_creation:12.5}};
+  const mythos52={id:'claude/claude-mythos-5-2',owned_by:'claude',root:'claude-mythos-5-2',parent:'cc/claude-mythos-5-2',
+    context_length:1000000,max_output_tokens:128000,capabilities:{tool_calling:true,reasoning:true,file_input:true},
+    pricing:{input:8,output:40,cached:0.2,cache_creation:10}};
+  const chatLatest={id:'openai/chat-latest',owned_by:'openai',root:'chat-latest',parent:null,
+    context_length:128000,pricing:{input:5,output:30}};
+  const mapped=mapCatalog({data:[mythos51,mythos52,chatLatest]},config,{
+    [mythos51.id]:{prompt_cache:{short:300},server_compaction:true},
+    [mythos52.id]:{server_compaction:true},
+  },{fresh:true,trustedOverrides:true});
+  try{
+    registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>mapped.models},root);
+    await registry.refreshRuntimeProviders('online');
+    const m51=registry.find('omniroute',mythos51.id)!;
+    expect(m51.api).toBe('anthropic-messages');
+    expect(m51.tokenizer).toBe('claude-v5-sonnet');
+    expect(m51.reasoning).toBe(false);
+    expect(m51.promptCache).toEqual({short:300});
+    expect(m51.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
+    const m52=registry.find('omniroute',mythos52.id)!;
+    expect(m52.api).toBe('anthropic-messages');
+    expect(m52.tokenizer).toBe('claude-v5-sonnet');
+    expect(m52.reasoning).toBe(false);
+    expect(m52.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
+    expect(registry.find('omniroute',chatLatest.id)?.tokenizer).toBe('o200k');
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+});

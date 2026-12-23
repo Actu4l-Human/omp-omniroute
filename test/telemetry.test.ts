@@ -89,13 +89,27 @@ test('inspection excludes session identities echoed in gateway metadata',()=>{
   assert.equal(record.responseModel,'served');
   assert.ok(!JSON.stringify(record).includes('private/'));
 });
-test('observer classifies context_window_exceeded stream errors from OmniRoute combos',()=>{
+test('observer classifies context_window_exceeded and overloaded_error stream errors from OmniRoute combos',()=>{
   const o=createRequestObserver('combo/work','variable',100);
   o.response({status:200,headers:{}});
   o.sse(JSON.stringify({type:'response.failed',response:{status:'failed',error:{code:'context_window_exceeded',message:'Context window exceeded'}}}));
   const r=o.finish({stopReason:'error'},150);
   assert.equal(r.inStreamFailure,true);
   assert.equal(r.streamErrorCode,'context_window_exceeded');
+
+  // HTTP 529 overloaded_error mid-stream error frames (OmniRoute PR #23772) across all 3 transports.
+  for(const frame of [
+    {error:{code:'overloaded_error',message:'Overloaded'}},
+    {type:'response.failed',response:{status:'failed',error:{code:'overloaded_error',message:'Overloaded'}}},
+    {type:'error',error:{code:'overloaded_error',message:'Overloaded'}},
+  ]){
+    const obs=createRequestObserver('combo/work','variable',100);
+    obs.response({status:200,headers:{}});
+    obs.sse(JSON.stringify(frame));
+    const rec=obs.finish({stopReason:'error'},160);
+    assert.equal(rec.inStreamFailure,true);
+    assert.equal(rec.streamErrorCode,'overloaded_error');
+  }
 });
 test('observer records whitelisted metadata, separates reported from estimated and excludes prompts/headers',()=>{
   const o=createRequestObserver('auto/fast','variable',100);
@@ -1166,11 +1180,12 @@ test('SSE keepalive header flush records headersDeferredByKeepalive and explains
   assert.ok(explained.route.some(([,v])=>/SSE keepalive.*headers deferred/i.test(v)));
 
   // 2) /chat/completions empty first chunk with x-omniroute-route-class header + trailing metadata
+  const validDrillHandle=`v1.${'A'.repeat(43)}`;
   const o2=createRequestObserver('zai/glm-5.3-flash','estimated',0);
   o2.response({status:200,headers:{'content-type':'text/event-stream','x-omniroute-route-class':'CLIENT_API'}});
   o2.sse(JSON.stringify({id:'chatcmpl-1',object:'chat.completion.chunk',model:'',choices:[{index:0,delta:{},finish_reason:null}]}));
   o2.sse(JSON.stringify({id:'chatcmpl-1',object:'chat.completion.chunk',model:'glm-5.3-flash',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],
-    omniroute:{tokens_per_second:42.5,connection_plan:'Pro',progress:'100%',combo_trace:'primary->ok',modality_bridge:'video->frames',video_drilldown:'vb_handle_1'}}));
+    omniroute:{tokens_per_second:42.5,connection_plan:'Pro',progress:'100%',combo_trace:'primary->ok',modality_bridge:'video->frames',video_drilldown:validDrillHandle}}));
   const chatRecord=o2.finish({stopReason:'stop'},1200);
   assert.equal(chatRecord.headersDeferredByKeepalive,true);
   assert.equal(chatRecord.tokensPerSecond,42.5);
@@ -1178,7 +1193,7 @@ test('SSE keepalive header flush records headersDeferredByKeepalive and explains
   assert.equal(chatRecord.gatewayProgress,'100%');
   assert.equal(chatRecord.comboTrace,'primary->ok');
   assert.equal(chatRecord.modalityBridge,'video->frames');
-  assert.equal(chatRecord.videoDrilldown,'vb_handle_1');
+  assert.equal(chatRecord.videoDrilldown,validDrillHandle);
 
   // 3) Anthropic /messages ping first-frame keepalive and SSE comment keepalive with x-omniroute-route-class
   const o3=createRequestObserver('cc/claude-haiku-5-5','estimated',0);
@@ -1212,6 +1227,7 @@ test('adaptive Claude with thinking disabled/absent does not record preparedReas
 test('new OmniRoute 3.8.56 telemetry headers and background priority header are handled safely',()=>{
   const headers=buildRequestHeaders({stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false},'sess-1',{},undefined,'background');
   assert.equal(headers['x-omniroute-priority'],'background');
+  const hexHandle='0123456789abcdef'.repeat(4);
   const o=createRequestObserver('combo/a','estimated',0,['secret-token']);
   o.response({status:200,headers:{
     'x-omniroute-tokens-per-second':'88.25',
@@ -1219,7 +1235,7 @@ test('new OmniRoute 3.8.56 telemetry headers and background priority header are 
     'x-omniroute-progress':'stage=2/3',
     'x-omniroute-combo-trace':'step1:skip,step2:ok',
     'x-omniroute-modality-bridge':'audio->transcript',
-    'x-omniroute-video-drilldown':'vb_12345',
+    'x-omniroute-video-drilldown':hexHandle,
   }});
   const r=o.finish({stopReason:'stop'},50);
   assert.equal(r.tokensPerSecond,88.25);
@@ -1227,7 +1243,7 @@ test('new OmniRoute 3.8.56 telemetry headers and background priority header are 
   assert.equal(r.gatewayProgress,'stage=2/3');
   assert.equal(r.comboTrace,'step1:skip,step2:ok');
   assert.equal(r.modalityBridge,'audio->transcript');
-  assert.equal(r.videoDrilldown,'vb_12345');
+  assert.equal(r.videoDrilldown,hexHandle);
 });
 
 test('X-OmniRoute-Version from middleware (PR #23818) does not suppress headersDeferredByKeepalive',()=>{
@@ -1312,8 +1328,12 @@ test('video drilldown accepts up to 4 comma-separated handles and modality bridg
   assert.equal(sseRecord.modalityBridge,longBridge);
   assert.equal(sseRecord.videoDrilldown,fourHex);
 
-  // Reject >4 handles, empty tokens, invalid characters, secrets, and oversized bridge headers.
+  // Reject >4 handles, non-canonical handles, empty tokens, invalid characters, secrets, and oversized bridge headers.
   for(const bad of [
+    'vb_handle_1',
+    'vb_12345',
+    'v1.short',
+    'A'.repeat(64),
     [...hexHandles,'e'.repeat(64)].join(','),
     `${hexHandles[0]},,${hexHandles[1]}`,
     `,${hexHandles[0]}`,

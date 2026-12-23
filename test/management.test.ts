@@ -90,9 +90,11 @@ test('combo-health sends required range, supports --range/--combo, and maps Omni
   assert.equal(comboCmd.noArguments,undefined);
   assert.deepEqual(comboCmd.complete?.('--range 2'),['--range 24h']);
 
+  const comboUuid1='11111111-2222-4333-8444-555555555555';
+  const comboUuid2='22222222-3333-5444-9555-666666666666';
   const h=mockOp({managementApi:true,respond:()=>({
     combos:[{
-      comboId:'combo_1',
+      comboId:comboUuid1,
       comboName:'coding-primary',
       strategy:'priority',
       models:['cc/claude-sonnet-5-6','cx/gpt-6.2-sol'],
@@ -104,10 +106,10 @@ test('combo-health sends required range, supports --range/--combo, and maps Omni
   })});
 
   await runComboHealth(h.op,'');
-  await runComboHealth(h.op,'--range 7d --combo combo_1');
+  await runComboHealth(h.op,`--range 7d --combo ${comboUuid1}`);
   assert.deepEqual(h.calls.map(([,o])=>(o as {query?:Record<string,string>}).query),[
     {range:'24h'},
-    {range:'7d',comboId:'combo_1'},
+    {range:'7d',comboId:comboUuid1},
   ]);
   const report=h.reports[0];
   assert.deepEqual(report.headers,['Combo','Strategy','Health','Performance']);
@@ -117,39 +119,87 @@ test('combo-health sends required range, supports --range/--combo, and maps Omni
   assert.match(report.rows[0].cells[2],/targets:.*healthy.*quota:.*ok/);
   assert.match(report.rows[0].cells[3],/avgLatencyMs=420/);
   const detailText=report.rows[0].details?.join('\n')??'';
-  assert.match(detailText,/comboId: combo_1/);
+  assert.match(detailText,new RegExp(`comboId: ${comboUuid1}`));
   assert.match(detailText,/models: cc\/claude-sonnet-5-6, cx\/gpt-6\.2-sol/);
   assert.match(detailText,/usageSkew: maxShare=0\.72, skewed=no/);
 
-  // Single combo root object shape (when filtered by comboId) also maps cleanly.
-  const single=mockOp({managementApi:true,respond:()=>({
-    comboId:'combo_2',
+  // Single combo root object shape with nested OmniRoute targetHealth / quotaHealth.providers / usageSkew.modelDistribution arrays.
+  const nested=mockOp({managementApi:true,respond:()=>({
+    comboId:comboUuid2,
     comboName:'fast-fallback',
     strategy:'round-robin',
-    models:['zai/glm-5.3-flash'],
-    targetHealth:{healthy:1,total:1},
-    quotaHealth:{status:'ok'},
-    usageSkew:{maxShare:1},
-    performance:{avgLatencyMs:180},
+    models:['cc/claude-sonnet-5-6','cx/gpt-6.2-sol'],
+    targetHealth:[
+      {model:'cc/claude-sonnet-5-6',status:'healthy',circuitState:'closed',successRate:0.99,requests:42},
+      {model:'cx/gpt-6.2-sol',status:'degraded',circuitState:'open',errorRate:0.4,requests:8,note:'secret-key'},
+    ],
+    quotaHealth:{
+      status:'warning',
+      providers:[
+        {provider:'codex',status:'exhausted',remainingPercent:0},
+        {provider:'claude',status:'ok',remainingPercent:85},
+      ],
+    },
+    usageSkew:{
+      skewed:true,
+      maxShare:0.84,
+      modelDistribution:[
+        {model:'cc/claude-sonnet-5-6',share:0.84,requests:42},
+        {model:'cx/gpt-6.2-sol',share:0.16,requests:8},
+      ],
+    },
+    performance:{avgLatencyMs:180,requests:50},
   })});
-  await runComboHealth(single.op,'--range 1h --combo combo_2');
-  assert.equal(single.reports[0].rows[0].cells[0],'fast-fallback');
-  assert.equal(single.reports[0].rows[0].cells[1],'round-robin');
+  await runComboHealth(nested.op,`--range 1h --combo ${comboUuid2}`);
+  const nestedRow=nested.reports[0].rows[0];
+  assert.equal(nestedRow.cells[0],'fast-fallback');
+  assert.equal(nestedRow.cells[1],'round-robin');
+  assert.match(nestedRow.cells[2],/targets:.*cc\/claude-sonnet-5-6.*healthy.*cx\/gpt-6\.2-sol.*degraded/);
+  assert.match(nestedRow.cells[2],/quota:.*codex.*exhausted.*claude.*ok/);
+  assert.match(nestedRow.cells[2],/skew:.*modelDistribution=cc\/claude-sonnet-5-6.*0\.84/);
+  assert.doesNotMatch(nestedRow.cells[2],/\b2 items\b/);
+  const nestedDetails=nestedRow.details?.join('\n')??'';
+  assert.match(nestedDetails,/targetHealth\[0\]: cc\/claude-sonnet-5-6.*circuitState=closed/);
+  assert.match(nestedDetails,/targetHealth\[1\]: cx\/gpt-6\.2-sol.*circuitState=open/);
+  assert.match(nestedDetails,/quotaHealth\.providers\[0\]: codex.*remainingPercent=0/);
+  assert.match(nestedDetails,/quotaHealth\.providers\[1\]: claude.*remainingPercent=85/);
+  assert.match(nestedDetails,/usageSkew\.modelDistribution\[0\]: cc\/claude-sonnet-5-6.*share=0\.84/);
+  assert.match(nestedDetails,/usageSkew\.modelDistribution\[1\]: cx\/gpt-6\.2-sol.*share=0\.16/);
+  assert.doesNotMatch(JSON.stringify(nested.reports[0]),/\b2 items\b|secret-key/);
 
-  // Invalid args warn without sending requests.
+  // Invalid args and non-UUID combo IDs warn without sending requests.
   const bad=mockOp({managementApi:true});
-  for(const input of ['--range 2h','--unknown x','--combo secret-key','--range','--range 1h --range 24h']){
+  for(const input of [
+    '--range 2h','--unknown x','--combo secret-key','--range','--range 1h --range 24h',
+    '--combo combo_1','--combo fast-combo',
+    '--combo 11111111-2222-6333-8444-555555555555', // version 6 (not v1-v5)
+    '--combo 11111111-2222-4333-0444-555555555555', // invalid variant nibble
+  ]){
     await runComboHealth(bad.op,input);
   }
   assert.equal(bad.calls.length,0);
-  assert.equal(bad.notices.length,5);
+  assert.equal(bad.notices.length,9);
 });
 
-test('usage by-run renders per-call rows[] details instead of collapsing rows to N items',async()=>{
+test('usage by-run maps OmniRoute costLedger fields, fallback names, and <lane>/<run-id> validation',async()=>{
   const h=mockOp({managementApi:true,respond:()=>({
-    runId:'omp-0123456789abcdef0123456789abcdef',
-    totalCostUsd:0.0057,
+    runId:'main/omp-0123456789abcdef0123456789abcdef',
+    totalCostUsd:0.0157,
     rows:[
+      // Live OmniRoute costLedger.ts shape
+      {
+        model:'cc/claude-sonnet-5-6',
+        provider:'claude',
+        tokensInput:2400,
+        tokensOutput:510,
+        tokensCacheRead:1200,
+        tokensCacheCreation:300,
+        tokensReasoning:90,
+        amountUsd:0.01,
+        requestId:'req_ledger_1',
+        timestamp:'2026-12-23T11:20:00Z',
+      },
+      // Legacy / fallback field names
       {
         model:'cc/claude-haiku-5-5',
         provider:'claude',
@@ -172,19 +222,37 @@ test('usage by-run renders per-call rows[] details instead of collapsing rows to
       },
     ],
   })});
-  await runUsageByRun(h.op,'');
+  await runUsageByRun(h.op,'main/omp-0123456789abcdef0123456789abcdef');
   assert.equal(h.reports.length,1);
+  assert.deepEqual((h.calls[0][1] as {query?:Record<string,string>})?.query,{run_id:'main/omp-0123456789abcdef0123456789abcdef'});
   const report=h.reports[0];
-  assert.deepEqual(report.headers,['Model','Provider','Tokens (in/out)','Cost','Status / Latency']);
-  assert.equal(report.rows.length,2);
-  assert.deepEqual(report.rows[0].cells,['cc/claude-haiku-5-5','claude','1,200 / 340','$0.0042','200 · 412ms']);
-  assert.deepEqual(report.rows[1].cells,['cx/gpt-6.2-sol','codex','500 / 100','$0.0015','200 · 850ms']);
-  assert.doesNotMatch(JSON.stringify(report),/2 items/);
+  assert.deepEqual(report.headers,['Model','Provider','Tokens (in/out)','Cost','Request / Status']);
+  assert.equal(report.rows.length,3);
+  assert.deepEqual(report.rows[0].cells,[
+    'cc/claude-sonnet-5-6',
+    'claude',
+    '2,400 / 510 (cache-r 1,200, cache-w 300, rsn 90)',
+    '$0.01',
+    'req_ledger_1 · 2026-12-23T11:20:00Z',
+  ]);
+  assert.deepEqual(report.rows[1].cells,['cc/claude-haiku-5-5','claude','1,200 / 340','$0.0042','200 · 412ms']);
+  assert.deepEqual(report.rows[2].cells,['cx/gpt-6.2-sol','codex','500 / 100','$0.0015','200 · 850ms']);
+  assert.doesNotMatch(JSON.stringify(report),/3 items/);
   assert.doesNotMatch(JSON.stringify(report),/secret-key/);
 
-  // Empty rows array renders empty state cleanly.
-  const empty=mockOp({managementApi:true,respond:()=>({runId:'run_empty',rows:[]})});
-  await runUsageByRun(empty.op,'run_empty');
-  assert.equal(empty.reports[0].rows.length,0);
-  assert.match(empty.reports[0].empty??'',/No usage records/);
+  // Accepts <lane>/<run-id> up to 256 chars; rejects traversal, leading/trailing '/', empty segments, whitespace, and >256 chars.
+  const longRun=`lane-a/${'r'.repeat(249)}`;
+  assert.equal(longRun.length,256);
+  const longOk=mockOp({managementApi:true,respond:()=>({runId:longRun,rows:[]})});
+  await runUsageByRun(longOk.op,longRun);
+  assert.equal(longOk.calls.length,1);
+  assert.equal(longOk.reports[0].rows.length,0);
+  assert.match(longOk.reports[0].empty??'',/No usage records/);
+
+  const badRun=mockOp({managementApi:true});
+  for(const invalid of ['../escape','lane/../run','/leading','trailing/','lane//run','./run','lane/./run','has space','a\tb',`lane/${'x'.repeat(252)}`]){
+    await runUsageByRun(badRun.op,invalid);
+  }
+  assert.equal(badRun.calls.length,0);
+  assert.equal(badRun.notices.length,10);
 });

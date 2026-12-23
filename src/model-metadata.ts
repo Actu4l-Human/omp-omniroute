@@ -37,7 +37,7 @@ function add(prefix:string,tokenizer:ModelTokenizer,models:readonly string[],mes
   }
 }
 const claude5=['claude-opus-5','claude-opus-5-5','claude-opus-5-6'];
-const sonnet5=['claude-sonnet-5','claude-sonnet-5-5','claude-sonnet-5-6','claude-haiku-5-5','claude-fable-5','claude-fable-5-1','claude-fable-5-2'];
+const sonnet5=['claude-sonnet-5','claude-sonnet-5-5','claude-sonnet-5-6','claude-haiku-5-5','claude-fable-5','claude-fable-5-1','claude-fable-5-2','claude-mythos-5','claude-mythos-5-1','claude-mythos-5-2'];
 for(const provider of ['anthropic','claude']){
   add(provider,'claude-v5',claude5,true);
   add(provider,'claude-v5-sonnet',sonnet5,true);
@@ -51,21 +51,22 @@ const openAIO200k=[...openAICompaction,'gpt-5.5-mini','gpt-5.5-nano','gpt-5.4','
   'gpt-5.6-cyber','gpt-5.6-sol-pro','gpt-5.6-terra-pro','gpt-5.6-luna-pro',
   'gpt-6-astra-healthcare','gpt-6-luna-healthcare','gpt-6.1-sol-healthcare','gpt-6.1-terra-healthcare',
   'gpt-6.2-astra-healthcare','gpt-6.2-sol-healthcare','gpt-6.3-astra-healthcare',
-  'gpt-chat-latest','gpt-5-chat-latest','gpt-5.1-chat-latest','gpt-5.2-chat-latest','gpt-5.3-chat-latest','gpt-5.4-chat-latest','gpt-5.5-chat-latest','chatgpt-4o-latest',
+  'chat-latest','gpt-chat-latest','gpt-5-chat-latest','gpt-5.1-chat-latest','gpt-5.2-chat-latest','gpt-5.3-chat-latest','gpt-5.4-chat-latest','gpt-5.5-chat-latest','chatgpt-4o-latest',
   'gpt-5-search-api','gpt-4o-search-preview','gpt-4o-mini-search-preview','codex-mini-latest',
   'gpt-5.2','gpt-5.2-codex','gpt-5.2-pro','gpt-5.1','gpt-5.1-codex','gpt-5.1-codex-mini','gpt-5.1-codex-max',
   'gpt-5','gpt-5-mini','gpt-5-nano','gpt-5-codex','gpt-5-pro',
   'gpt-4.1','gpt-4.1-mini','gpt-4.1-nano','gpt-4o','gpt-4o-mini','o1','o1-pro','o3','o3-mini','o3-pro','o3-deep-research','o4-mini','o4-mini-deep-research'];
 const openAIO200kSet=new Set(openAIO200k);
 const openAIDatedSnapshot=/-\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
-const codexModels=['gpt-5.5','gpt-5.3-codex','gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna',
+const codexModels=['gpt-5.5','gpt-5.4','gpt-5.4-mini','gpt-5.3-codex','gpt-5.3-codex-spark','gpt-5.2-codex','gpt-5.1-codex',
+  'gpt-5.6-sol','gpt-5.6-terra','gpt-5.6-luna','gpt-6-astra','gpt-6-sol','gpt-6-luna',
   'gpt-6.1-sol','gpt-6.1-terra','gpt-6.2-sol','gpt-6.2-astra','gpt-6.3-astra','codex-auto-review','gpt-reserve'];
 const codexBareSet=new Set(codexModels);
 add('openai','o200k',openAIO200k);
 add('codex','o200k',codexModels);
 add('github','o200k',openAIO200k);
 add('github','claude-v5',[...claude5,'claude-opus-5.5','claude-opus-5.6']);
-add('github','claude-v5-sonnet',[...sonnet5,'claude-sonnet-5.5','claude-sonnet-5.6','claude-haiku-5.5','claude-haiku-5.6','claude-fable-5.1','claude-fable-5.2']);
+add('github','claude-v5-sonnet',[...sonnet5,'claude-sonnet-5.5','claude-sonnet-5.6','claude-haiku-5.5','claude-haiku-5.6','claude-fable-5.1','claude-fable-5.2','claude-mythos-5.1','claude-mythos-5.2']);
 add('github','claude-v47',['claude-opus-4-7','claude-opus-4-8','claude-opus-4.7','claude-opus-4.8']);
 add('github','claude-v3',['claude-opus-4-6','claude-opus-4.6','claude-opus-4.5','claude-sonnet-4-6','claude-sonnet-4.6',
   'claude-sonnet-4.5','claude-sonnet-4','claude-haiku-4.5','claude-haiku-4-5-20251001']);

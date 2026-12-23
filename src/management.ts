@@ -1,14 +1,12 @@
 import {commandWords} from './command-args.ts';
-import {asRecord,GatewayError} from './gateway.ts';
+import {asRecord,COMBO_ID_PATTERN,GatewayError,isValidRunId} from './gateway.ts';
 import {canConfirmRemoteMutation,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 
 const disabledMessage='OmniRoute management observability is disabled. Set OMNIROUTE_MANAGEMENT_API=true to opt in.';
 const idPattern=/^[A-Za-z0-9._:-]{1,128}$/;
-const comboIdPattern=/^[A-Za-z0-9._:@/-]{1,128}$/;
-const runIdPattern=/^[A-Za-z0-9._:-]{1,160}$/;
 const comboHealthRanges=['1h','24h','7d','30d'] as const;
 type ComboHealthRange=typeof comboHealthRanges[number];
-const comboHealthUsage='Usage: /omniroute usage combo-health [--range 1h|24h|7d|30d] [--combo <id>]';
+const comboHealthUsage='Usage: /omniroute usage combo-health [--range 1h|24h|7d|30d] [--combo <uuid>]';
 const maxRows=80;
 const numbers=new Intl.NumberFormat('en-US',{maximumFractionDigits:6});
 
@@ -67,15 +65,53 @@ function formatUsd(value:unknown):string {
   return n===undefined?'—':`$${numbers.format(n)}`;
 }
 
-function summarizeRecord(op:Operation,value:unknown,limit=5):string {
+const summaryLabelKeys=['model','provider','name','target','comboName','id'] as const;
+
+function summarizeObjectItem(op:Operation,rec:Record<string,unknown>,fieldLimit=4):string {
+  let labelKey:string|undefined,label:string|undefined;
+  for(const candidate of summaryLabelKeys){
+    const raw=rec[candidate];
+    if(typeof raw==='string' && raw.trim() && !op.hasSecret(candidate)){
+      const formatted=formatValue(op,raw);
+      if(formatted!=='—'){labelKey=candidate;label=formatted;break;}
+    }
+  }
+  const parts:string[]=[];
+  for(const [k,v] of Object.entries(rec)){
+    if(parts.length>=fieldLimit)break;
+    if(k===labelKey || op.hasSecret(k) || v===null || v===undefined)continue;
+    if(typeof v==='object'){
+      const nested=summarizeRecord(op,v,3,2);
+      if(nested!=='—')parts.push(`${op.safe(k,32)}=${nested}`);
+    }else{
+      parts.push(`${op.safe(k,32)}=${formatValue(op,v)}`);
+    }
+  }
+  if(label)return parts.length?`${label} (${parts.join(', ')})`:label;
+  return parts.length?parts.join(', '):'—';
+}
+
+function summarizeRecord(op:Operation,value:unknown,limit=5,depth=0):string {
   if(value===null || value===undefined)return '—';
   if(typeof value!=='object')return formatValue(op,value);
   if(Array.isArray(value)){
+    if(!value.length)return 'none';
     const scalars=value.map(v=>typeof v==='string' || typeof v==='number' || typeof v==='boolean'?formatValue(op,v):undefined)
       .filter((v):v is string=>v!==undefined && v!=='—');
-    if(scalars.length===value.length && scalars.length>0){
+    if(scalars.length===value.length){
       const shown=scalars.slice(0,4).join(', ');
       return scalars.length>4?`${shown} (+${scalars.length-4} more)`:shown;
+    }
+    if(depth<3){
+      const objectItems=value.map(item=>{
+        const rec=asRecord(item);
+        return rec?summarizeObjectItem(op,rec,3):undefined;
+      }).filter((s):s is string=>!!s && s!=='—');
+      if(objectItems.length){
+        const maxItems=Math.min(Math.max(limit,1),3);
+        const shown=objectItems.slice(0,maxItems).join('; ');
+        return objectItems.length>maxItems?`${shown} (+${objectItems.length-maxItems} more)`:shown;
+      }
     }
     return `${value.length} item${value.length===1?'':'s'}`;
   }
@@ -86,7 +122,7 @@ function summarizeRecord(op:Operation,value:unknown,limit=5):string {
     if(parts.length>=limit)break;
     if(op.hasSecret(k) || v===null || v===undefined)continue;
     if(typeof v==='object'){
-      const nested=summarizeRecord(op,v,3);
+      const nested=summarizeRecord(op,v,3,depth+1);
       if(nested!=='—')parts.push(`${op.safe(k,32)}=${nested}`);
     }else{
       parts.push(`${op.safe(k,32)}=${formatValue(op,v)}`);
@@ -95,29 +131,53 @@ function summarizeRecord(op:Operation,value:unknown,limit=5):string {
   return parts.length?parts.join(', '):'—';
 }
 
+function formatTimestamp(op:Operation,value:unknown):string|undefined {
+  if(typeof value==='number' && Number.isFinite(value) && value>=1_000_000_000_000 && value<=9_999_999_999_999){
+    return new Date(value).toISOString();
+  }
+  if(value===null || value===undefined)return undefined;
+  const formatted=formatValue(op,value);
+  return formatted==='—'?undefined:formatted;
+}
+
 function formatRunRow(op:Operation,r:Record<string,unknown>):OperationReport['rows'][number] {
   const model=formatValue(op,r.model??r.servedModel??r.served_model??r.requestedModel??r.requested_model);
   const provider=formatValue(op,r.provider??r.upstreamProvider??r.upstream_provider);
-  const input=finiteNumber(r.inputTokens??r.input_tokens??r.promptTokens??r.prompt_tokens??r.tokensIn??r.tokens_in);
-  const output=finiteNumber(r.outputTokens??r.output_tokens??r.completionTokens??r.completion_tokens??r.tokensOut??r.tokens_out);
+  const input=finiteNumber(r.tokensInput??r.tokens_input??r.inputTokens??r.input_tokens??r.promptTokens??r.prompt_tokens??r.tokensIn??r.tokens_in);
+  const output=finiteNumber(r.tokensOutput??r.tokens_output??r.outputTokens??r.output_tokens??r.completionTokens??r.completion_tokens??r.tokensOut??r.tokens_out);
+  const cacheRead=finiteNumber(r.tokensCacheRead??r.tokens_cache_read??r.cacheReadTokens??r.cache_read_tokens);
+  const cacheCreation=finiteNumber(r.tokensCacheCreation??r.tokens_cache_creation??r.cacheCreationTokens??r.cache_creation_tokens);
+  const reasoning=finiteNumber(r.tokensReasoning??r.tokens_reasoning??r.reasoningTokens??r.reasoning_tokens);
   const total=finiteNumber(r.totalTokens??r.total_tokens??r.tokens);
-  const tokens=input!==undefined || output!==undefined
+  const tokenExtras:string[]=[];
+  if(cacheRead && cacheRead>0)tokenExtras.push(`cache-r ${numbers.format(cacheRead)}`);
+  if(cacheCreation && cacheCreation>0)tokenExtras.push(`cache-w ${numbers.format(cacheCreation)}`);
+  if(reasoning && reasoning>0)tokenExtras.push(`rsn ${numbers.format(reasoning)}`);
+  const baseTokens=input!==undefined || output!==undefined
     ?`${input!==undefined?numbers.format(input):'—'} / ${output!==undefined?numbers.format(output):'—'}`
-    :total!==undefined?numbers.format(total):'—';
-  const cost=formatUsd(r.costUsd??r.cost_usd??r.cost??r.estimatedCost??r.estimated_cost);
+    :total!==undefined?numbers.format(total):undefined;
+  const tokens=baseTokens
+    ?(tokenExtras.length?`${baseTokens} (${tokenExtras.join(', ')})`:baseTokens)
+    :(tokenExtras.length?tokenExtras.join(', '):'—');
+  const cost=formatUsd(r.amountUsd??r.amount_usd??r.costUsd??r.cost_usd??r.cost??r.estimatedCost??r.estimated_cost);
   const statusRaw=r.status??r.httpStatus??r.http_status??r.statusCode??r.status_code??r.outcome;
   const statusStr=statusRaw!==undefined && statusRaw!==null?formatValue(op,statusRaw):undefined;
   const latency=finiteNumber(r.latencyMs??r.latency_ms??r.durationMs??r.duration_ms??r.duration);
   const latencyStr=latency!==undefined?`${numbers.format(Math.round(latency))}ms`:undefined;
-  const statusLatency=[statusStr,latencyStr].filter((part):part is string=>!!part && part!=='—').join(' · ') || '—';
+  const statusParts=[statusStr,latencyStr].filter((part):part is string=>!!part && part!=='—');
+  const requestIdRaw=r.requestId??r.request_id;
+  const requestIdStr=requestIdRaw!==undefined && requestIdRaw!==null?formatValue(op,requestIdRaw):undefined;
+  const timestampStr=formatTimestamp(op,r.timestamp??r.createdAt??r.created_at);
+  const requestParts=[requestIdStr,timestampStr].filter((part):part is string=>!!part && part!=='—');
+  const statusOrRequest=(statusParts.length?statusParts:requestParts).join(' · ') || '—';
   const details=kvRows(op,r).map(({cells:[k,v]})=>`${k}: ${v}`);
-  return {cells:[model,provider,tokens,cost,statusLatency],details};
+  return {cells:[model,provider,tokens,cost,statusOrRequest],details};
 }
 
 export async function runUsageByRun(op:Operation,args:string):Promise<void> {
   if(!checkOptIn(op))return;
   const runId=args.trim() || op.sessionTag;
-  if(!runId || !runIdPattern.test(runId) || op.hasSecret(runId)){
+  if(!runId || !isValidRunId(runId) || op.hasSecret(runId)){
     op.notify('Usage: /omniroute usage run [run-id] (defaults to the active session tag).','warning');
     return;
   }
@@ -142,7 +202,7 @@ export async function runUsageByRun(op:Operation,args:string):Promise<void> {
     notes.push('Management-key observability read from GET /api/usage/by-run.');
     await op.report({
       title:`omniroute · usage by run · ${op.safe(runId,64)}`,
-      headers:['Model','Provider','Tokens (in/out)','Cost','Status / Latency'],
+      headers:['Model','Provider','Tokens (in/out)','Cost','Request / Status'],
       rows,
       notes,
       empty:'No usage records found for this run ID.',
@@ -210,7 +270,7 @@ function parseComboHealthArgs(op:Operation,args:string):{range:ComboHealthRange;
       if(range!==undefined || !(comboHealthRanges as readonly string[]).includes(val))return;
       range=val as ComboHealthRange;
     }else if(flag==='--combo'){
-      if(comboId!==undefined || !comboIdPattern.test(val) || op.hasSecret(val))return;
+      if(comboId!==undefined || !COMBO_ID_PATTERN.test(val) || op.hasSecret(val))return;
       comboId=val;
     }else return;
   }
@@ -222,6 +282,56 @@ function isComboHealthRecord(record:Record<string,unknown>):boolean {
     'quotaHealth' in record || 'usageSkew' in record || 'performance' in record;
 }
 
+function isObjectArray(value:unknown):value is Record<string,unknown>[] {
+  return Array.isArray(value) && value.length>0 && value.every(item=>!!asRecord(item));
+}
+
+function pushObjectArrayDetails(op:Operation,details:string[],label:string,items:readonly unknown[],maxItems=16):void {
+  if(!items.length){details.push(`${label}: none`);return;}
+  let shown=0;
+  for(let i=0;i<items.length && shown<maxItems;i++){
+    const rec=asRecord(items[i]);
+    if(!rec)continue;
+    details.push(`${label}[${i}]: ${summarizeObjectItem(op,rec,8)}`);
+    shown++;
+  }
+  if(items.length>maxItems)details.push(`${label}: (+${items.length-maxItems} more)`);
+}
+
+function pushStructuredDetail(op:Operation,details:string[],key:string,value:unknown):void {
+  if(Array.isArray(value)){
+    if(value.length===0 || isObjectArray(value)){
+      pushObjectArrayDetails(op,details,key,value);
+      return;
+    }
+    details.push(`${key}: ${summarizeRecord(op,value,8)}`);
+    return;
+  }
+  const rec=asRecord(value);
+  if(rec){
+    const objectArrayEntries:[string,unknown[]][]=[];
+    const flatCopy:Record<string,unknown>={};
+    for(const [subKey,subVal] of Object.entries(rec)){
+      if(op.hasSecret(subKey) || subVal===undefined || subVal===null)continue;
+      if(Array.isArray(subVal) && (subVal.length===0 || isObjectArray(subVal))){
+        objectArrayEntries.push([subKey,subVal]);
+      }else{
+        flatCopy[subKey]=subVal;
+      }
+    }
+    if(Object.keys(flatCopy).length){
+      details.push(`${key}: ${summarizeRecord(op,flatCopy,8)}`);
+    }else if(!objectArrayEntries.length){
+      details.push(`${key}: —`);
+    }
+    for(const [subKey,arr] of objectArrayEntries){
+      pushObjectArrayDetails(op,details,`${key}.${op.safe(subKey,48)}`,arr);
+    }
+    return;
+  }
+  details.push(`${key}: ${formatValue(op,value)}`);
+}
+
 function formatComboHealthRow(op:Operation,r:Record<string,unknown>):OperationReport['rows'][number] {
   const name=formatValue(op,r.comboName??r.name??r.combo??r.comboId??r.id);
   const strategy=formatValue(op,r.strategy);
@@ -230,6 +340,7 @@ function formatComboHealthRow(op:Operation,r:Record<string,unknown>):OperationRe
   if(directStatus!==undefined && directStatus!==null)healthParts.push(formatValue(op,directStatus));
   if(r.targetHealth!==undefined && r.targetHealth!==null)healthParts.push(`targets: ${summarizeRecord(op,r.targetHealth,4)}`);
   if(r.quotaHealth!==undefined && r.quotaHealth!==null)healthParts.push(`quota: ${summarizeRecord(op,r.quotaHealth,3)}`);
+  if(r.usageSkew!==undefined && r.usageSkew!==null)healthParts.push(`skew: ${summarizeRecord(op,r.usageSkew,3)}`);
   const health=healthParts.filter(p=>p && p!=='—').join(' · ') || '—';
   const perf=r.performance!==undefined && r.performance!==null
     ?summarizeRecord(op,r.performance,4)
@@ -240,7 +351,7 @@ function formatComboHealthRow(op:Operation,r:Record<string,unknown>):OperationRe
   for(const key of structuredKeys){
     if(!(key in r) || r[key]===undefined)continue;
     seen.add(key);
-    details.push(`${key}: ${summarizeRecord(op,r[key],8)}`);
+    pushStructuredDetail(op,details,key,r[key]);
   }
   for(const {cells:[k,v]} of kvRows(op,r)){
     const top=k.split('.')[0];

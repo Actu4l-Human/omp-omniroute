@@ -17,6 +17,15 @@ const {owners,inputs}=sharedOwners('cli',()=>({
   // array through discovery, projection and the auth-resolved shallow copy.
   inputs:new WeakMap<object,WeakRef<CliOwner>>(),
 }));
+const hookOwners=sharedOwners('cli-hooks',()=>new WeakMap<NativeHook,WeakRef<CliOwner>>());
+
+export function cliHookOwner(stream:NativeHook):CliOwner|undefined {
+  const ref=hookOwners.get(stream);
+  if(!ref)return;
+  const owner=ref.deref();
+  if(!owner)hookOwners.delete(stream);
+  return owner;
+}
 
 // A displaced CLI can still serve rows from a private cache we cannot inspect.
 // Retain only the affected endpoint until the overlapping installations clear.
@@ -121,6 +130,7 @@ export class CliOwner {
       }
     }
     owners.add(this.#ref);
+    if(hook)hookOwners.set(hook.stream,this.#ref);
   }
   // Access through the original class: other module graphs have distinct brands.
   get cached():ReadonlyMap<string,string> {return this.#cached;}
@@ -128,7 +138,25 @@ export class CliOwner {
   // A replacement factory can be prepared before the previous registry is
   // cleared. Only the drain tells us it actually starts a new installation set.
   startAlone():void {this.#sharedCache=undefined;}
-  detach():void {owners.delete(this.#ref);}
+  // Suspend removes this owner from active lookup on hook clear while keeping
+  // stream provenance so an exact replay (e.g. a throwaway provider trial) can
+  // reactivate it. Permanent retirement uses detach().
+  suspend():void {owners.delete(this.#ref);}
+  reactivate():void {
+    if(this.active)return;
+    this.#sharedCache=undefined;
+    if(this.#cached.size)for(const owner of cliOwners()) {
+      if(owner.hook?.table!==this.hook?.table || owner.baseUrl!==this.baseUrl || !owner.cached.size || !owner.live())continue;
+      for(const [id,api] of this.#cached)if(owner.cached.get(id)===api) {
+        (this.#sharedCache??=new Map()).set(id,api);
+      }
+    }
+    owners.add(this.#ref);
+  }
+  detach():void {
+    owners.delete(this.#ref);
+    if(this.hook && hookOwners.get(this.hook.stream)===this.#ref)hookOwners.delete(this.hook.stream);
+  }
   displace():void {
     this.detach();
     if(!this.hook)return;

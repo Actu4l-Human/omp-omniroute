@@ -619,7 +619,7 @@ test('native ElevenLabs routes use accurate labels, default STT model_id, query 
   assert.equal(rejected.saves.length,0);
   assert.match(rejected.notices.at(-1)??'',/invalid.*metadata/i);
 
-  // Direct multipart parser checks (LF endings & unclosed boundary rejection)
+  // Direct multipart parser checks (LF endings, RFC 2046 preambles/CRLF, raw MP3 rejection & unclosed boundary rejection)
   const lfBody=Buffer.concat([
     Buffer.from('--b1\nContent-Type: audio/mpeg\n\n'),
     mp3,
@@ -630,4 +630,34 @@ test('native ElevenLabs routes use accurate labels, default STT model_id, query 
   assert.deepEqual(parsed.audio,mp3);
   assert.deepEqual(parsed.metadata,{ok:true});
   assert.equal(parseMultipartMixed(Buffer.from('--b1\r\nContent-Type: audio/mpeg\r\n\r\nnot-closed')),undefined);
+
+  // RFC 2046 leading CRLF, LF, text preamble, and decorative `-- note` preamble lines are tolerated.
+  for(const preamble of [
+    '\r\n',
+    '\n',
+    '\r\n\r\n',
+    'This is a multi-part message in MIME format.\r\n',
+    'This is a multi-part message in MIME format.\r\n-- decorative line\r\n\r\n',
+  ]){
+    const withPreamble=Buffer.concat([Buffer.from(preamble),multipartBody]);
+    const p=parseMultipartMixed(withPreamble);
+    assert.ok(p,JSON.stringify(preamble));
+    assert.deepEqual(p.audio,mp3,JSON.stringify(preamble));
+    assert.deepEqual(p.metadata,{composition_plan:{sections:[{name:'Intro'},{name:'Chorus'}]}},JSON.stringify(preamble));
+  }
+
+  // End-to-end detailed & detailed/stream with leading CRLF preamble never discards charged MP3 responses.
+  const crlfPrefixed=Buffer.concat([Buffer.from('\r\n'),multipartBody]);
+  for(const variant of ['detailed','detailed/stream'] as const){
+    const f=fixture(crlfPrefixed);
+    await run('elevenlabs',f.op,`music ${variant} preamble.mp3 -- Cinematic strings`);
+    assert.equal(f.saves.length,1,variant);
+    assert.deepEqual(f.saves[0].data,mp3,variant);
+    assert.match(f.notices.at(-1)??'',/2 sections/);
+  }
+
+  // Binary/non-ASCII preamble and raw MP3 buffers return undefined so raw MP3 fallback stays intact.
+  assert.equal(parseMultipartMixed(mp3),undefined);
+  assert.equal(parseMultipartMixed(Buffer.concat([Buffer.from([0x00,0x01]),Buffer.from('\r\n'),multipartBody])),undefined);
+  assert.equal(parseMultipartMixed(Buffer.concat([Buffer.from('x'.repeat(5000)+'\r\n'),multipartBody])),undefined);
 });

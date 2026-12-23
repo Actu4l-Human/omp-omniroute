@@ -33,7 +33,7 @@ export interface AdapterDependencies {
   /** Session IDs route the observation locally; they are not part of the record. */
   onRequest?(record:RequestRecord,sessionId?:string,parentSessionId?:string):void;
   /** Per-dispatch accounting sink. The wire authority never enters a request record. */
-  accounting?(model:Model,options:Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'|'parentProviderSessionState'|'stallSignal'>,
+  accounting?(model:Model,options:Pick<StreamOptions,'sessionId'|'parentSessionId'|'providerSessionState'|'parentProviderSessionState'|'stallSignal'|'oneOff'>,
     retention:StreamOptions['cacheRetention']):(record:RequestRecord,key?:string,wire?:string)=>void;
 }
 type NativeChatStreams=Pick<typeof defaultBuiltins,'streamOpenAICompletions'|'streamOpenAIResponses'|'streamAnthropic'>;
@@ -289,7 +289,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     const parentSessionId=options.parentSessionId;
     const sideOwner=auxiliaryOwner(sessionId);
     const summaryOwner=sessionId?.endsWith(STEP_SUMMARY_SUFFIX)?sessionId.slice(0,-STEP_SUMMARY_SUFFIX.length):undefined;
-    const priority=settings.backgroundPriority && (deps.isBackground || !!parentSessionId || !!options.parentProviderSessionState || !!summaryOwner)?'background':undefined;
+    const priority=settings.backgroundPriority && (deps.isBackground || !!parentSessionId || !!options.parentProviderSessionState || !!summaryOwner || options.oneOff===true)?'background':undefined;
     const headers=controls?buildRequestHeaders(settings,sessionId,options.headers,settings.compression,priority):options.headers;
     const nativeOptions={...options,headers};
     const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;
