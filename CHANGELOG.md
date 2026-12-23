@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.3.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.2.0...v7.3.0) (2026-12-23)
+
+
+### Features
+
+* support OMP 19.8.12 auth-gateway trials, oneOff priority, and OmniRoute 297a5710 fixes ([#71](https://github.com/Actu4l-Human/omp-omniroute/issues/71)) ([2b8f3cb](https://github.com/Actu4l-Human/omp-omniroute/commit/2b8f3cb1aeac6e521fccc091b5b8747bbdf10081))
+
 ## [7.2.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.1.0...v7.2.0) (2026-12-23)
 
 
