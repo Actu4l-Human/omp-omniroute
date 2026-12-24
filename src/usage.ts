@@ -5,6 +5,7 @@ const RETRY_AFTER_WINDOW_ID='retry-after';
 import {PROVIDER,type Config} from './catalog.ts';
 import {getGatewayJson,GatewayError,asRecord,safeLabel} from './gateway.ts';
 import {containsCredential,redactCredentials} from './redaction.ts';
+import {CONNECTION_PLAN_PATTERN} from './telemetry.ts';
 import type {UsageInsights} from './usage-insights.ts';
 export const SELF_STATUS_SKIPPED='Self-status not checked: OMNIROUTE_LIVE_QUOTA_REFRESH is disabled. A live quota refresh can trigger billable inference.';
 const numeric=(v:unknown):number|undefined=>typeof v==='number' && Number.isFinite(v) && v>=0?v:typeof v==='string' && /^\d+(\.\d+)?$/.test(v) && Number.isFinite(Number(v))?Number(v):undefined;
@@ -105,7 +106,6 @@ const accountUnavailableReasons:Readonly<Record<string,string>>={connection_look
  not_supported:'This provider/account does not support upstream quotas.',fetch_failed:'The provider quota refresh failed.',
  not_available:'The provider did not return quota windows.'};
 // Plan can contain arbitrary upstream text, not only plan names. Show known names, never account labels.
-const planPattern=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|go|plus|pro\+?|pro ?lite|pro ?max|max(?: (?:5x|20x))?|chatgpt ?team|team|teams|business|enterprise|edu|education|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
 const accountDisplayOnly=new WeakSet<UsageLimit>();
 /** Whether a row explains the account instead of measuring a quota window. */
 export const isAccountNotice=(row:UsageLimit):boolean=>accountDisplayOnly.has(row);
@@ -152,9 +152,9 @@ function mapAccounts(readings:Map<string,AccountReading>,snapshots:unknown[],lab
    group.unavailable=snapshot.available===false
     ?typeof reason==='string' && Object.hasOwn(accountUnavailableReasons,reason)?accountUnavailableReasons[reason]:'No upstream quota reading was made available.'
     :undefined;
-   if(typeof snapshot.plan==='string' && planPattern.test(snapshot.plan.trim())){
+   if(typeof snapshot.plan==='string' && CONNECTION_PLAN_PATTERN.test(snapshot.plan.trim())){
     const label=labelText(snapshot.plan,'',rawAccount);
-    if(planPattern.test(label))group.plan=label;
+    if(CONNECTION_PLAN_PATTERN.test(label))group.plan=label;
    }
   }
   const cutoffs=asRecord(snapshot.quotaWindowThresholds);

@@ -4,7 +4,7 @@ import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
 import {headerUsd} from './media-billing.ts';
 import { containsCredential, redactCredentials } from './redaction.ts';
-import {parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
+import {compressionEngines,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 
 /** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
@@ -17,7 +17,10 @@ const REASONING_MODES=['adaptive','enabled','disabled','between_tools','pro','of
 const REASONING_EFFORTS=['off','none','minimal','low','medium','high','xhigh','max'] as const;
 const REASONING_SUMMARIES=['auto','concise','detailed'] as const;
 const ACCOUNT_FALLBACK_REASONS=['capacity','stream_early_eof','stream_readiness','empty_content_sibling','pre_response_timeout','upstream_error'] as const;
-const COMPRESSION_MODES=['off','lite','standard','aggressive','ultra','rtk','codex-responses','omniglyph','stacked'] as const;
+const COMPRESSION_MODES=[
+  'off','default','safe','allow-lossy','lite','standard','aggressive','ultra','rtk','codex-responses','omniglyph','stacked',
+  ...compressionEngines.map(engine=>`engine:${engine}` as const),
+] as const;
 const COMPRESSION_SOURCES=['request-header','api-key','routing-override','active-profile','auto-trigger','default','off'] as const;
 const MAX_REASONING_BODY_CHARS=32*1024;
 // The gateway's recovery includes names taken from upstream error bodies. Its
@@ -25,9 +28,12 @@ const MAX_REASONING_BODY_CHARS=32*1024;
 const DROPPED_FIELD_NAMES:Readonly<Record<string,true>>={reasoning:true,reasoning_effort:true,reasoning_budget:true,reasoning_content:true,
   thinking:true,think:true,chat_template:true,context_management:true,diagnostics:true,verbosity:true,top_k:true,top_p:true,
   temperature:true,seed:true,user:true,response_format:true,tools:true,tool_choice:true,parallel_tool_calls:true,service_tier:true,speed:true,
+  stream_options:true,cache_control:true,'cache_control.ttl':true,
   'messages.*.name':true,'messages.*.reasoning_content':true};
 const MAX_DROPPED_FIELDS=32,MAX_DROPPED_FIELD_LENGTH=128;
 const DROPPED_FIELDS_HEADER='x-omniroute-dropped-fields';
+const DROPPED_UPSTREAM_HEADERS_HEADER='x-omniroute-dropped-upstream-headers';
+const MAX_DROPPED_UPSTREAM_HEADERS=1000;
 type ProviderLatchName=typeof PROVIDER_LATCHES[number];
 type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REASONING_EFFORTS[number];summary?:typeof REASONING_SUMMARIES[number];};
 /** Responses API events whose `response` envelope reports the served tier and usage. */
@@ -89,6 +95,8 @@ export interface RequestRecord extends GatewayHints {
   fallbackAttempts?:number;
   /** Gateway-reported translated upstream names from the final response. Omission is not proof of zero. */
   droppedFields?:{names:readonly string[];omitted:number};
+  /** Count of upstream response headers dropped by OmniRoute's forwarding budget. Omission is not proof of zero. */
+  droppedUpstreamHeaders?:number;
   accountFallbacks?:number; accountFallbackReasons?:Record<string,number>; sameAccountRetries?:number; routingWaitMs?:number;
   emergencyFallback?:{from:string;to:string};
   contextWindow?:number; contextWindowBelowRequested?:true;
@@ -337,7 +345,7 @@ const ROUTE_TELEMETRY_HEADERS=new Set([
   'x-omniroute-request-id','x-omniroute-cache',
   'x-omniroute-response-cost',
 ]);
-const CONNECTION_PLAN_PATTERN=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|go|plus|pro\+?|pro ?lite|pro ?max|max(?: (?:5x|20x))?|chatgpt ?team|team|teams|business|enterprise|edu|education|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
+export const CONNECTION_PLAN_PATTERN=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|go|plus|pro\+?|pro ?lite|pro ?max|max(?: (?:5x|20x))?|chatgpt ?team|team|teams|business|enterprise|edu|education|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
 function safeConnectionPlan(value:unknown,secrets:string[]):string|undefined {
   const label=safeTelemetryHeader(value,secrets,64);
   return label && CONNECTION_PLAN_PATTERN.test(label)?label:undefined;
@@ -559,6 +567,9 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     const droppedFields=readDroppedFields(h(DROPPED_FIELDS_HEADER),secrets);
     if(droppedFields)info.droppedFields=droppedFields;
     else delete info.droppedFields;
+    const droppedUpstreamHeaders=headerInteger(h(DROPPED_UPSTREAM_HEADERS_HEADER),1,MAX_DROPPED_UPSTREAM_HEADERS);
+    if(droppedUpstreamHeaders!==undefined)info.droppedUpstreamHeaders=droppedUpstreamHeaders;
+    else delete info.droppedUpstreamHeaders;
   }
   return {
     response(response:ProviderResponseMetadata) {

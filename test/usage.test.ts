@@ -1,6 +1,7 @@
 import {test} from 'node:test'; import assert from 'node:assert/strict';
 import {usageView} from '../src/usage-view.ts';
 import {readConfig} from '../src/catalog.ts'; import {accountProvider,fetchUsageSnapshot,createUsageProvider,usageFreshness} from '../src/usage.ts';
+import {CONNECTION_PLAN_PATTERN} from '../src/telemetry.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
 import {RequestHistory} from '../src/history.ts';
 import type {Registration} from '../src/registration.ts';
@@ -1311,7 +1312,9 @@ test('usage account plan allowlist accepts Go, Pro Lite, Pro Max, ChatGPT Team, 
  const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,providers}));
  const notes=r.limits.flatMap(l=>l.notes??[]);
  for(const plan of validPlans){
+  assert.equal(CONNECTION_PLAN_PATTERN.test(plan),true,`shared CONNECTION_PLAN_PATTERN should match ${plan}`);
   assert.ok(notes.includes(`Plan: ${plan}.`),`expected plan badge for ${plan}`);
  }
+ assert.equal(CONNECTION_PLAN_PATTERN.test('private-internal-plan'),false);
  assert.ok(!notes.some(n=>n.includes('private-internal-plan')));
 });

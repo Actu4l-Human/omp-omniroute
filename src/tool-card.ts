@@ -1,6 +1,6 @@
 import type {ExtensionAPI,MessageRenderer} from '@oh-my-pi/pi-coding-agent';
 import {node,text} from './dashboard-ui.ts';
-import {OMNIROUTE_TOOL_NAME_SET} from './doctor.ts';
+import {OMNIROUTE_TOOL_NAME_SET,type OMNIROUTE_TOOL_NAMES} from './doctor.ts';
 import {parseOmniRouteLink} from './links.ts';
 import type {ToolDetails} from './native-tools.ts';
 import {catalogCaveats} from './native-api.ts';
@@ -27,8 +27,9 @@ export function toolCard(label:string,details?:ToolDetails,expanded=false,summar
 
 const compactCatalogNotes=['Cached metadata, not live availability.','Prices are estimates; refresh may reorder rows.','Expand for IDs and exact OMP selectors.'];
 
-const toolDisplayNames:Readonly<Record<string,string>>={
-  omniroute_models:'Model catalog',
+type CompactToolName=Exclude<(typeof OMNIROUTE_TOOL_NAMES)[number],'omniroute_models'>;
+
+const toolDisplayNames:Readonly<Record<CompactToolName,string>>={
   omniroute_route:'Routing',
   omniroute_preflight:'Context preflight',
   omniroute_translate:'Audio translation',
@@ -75,7 +76,7 @@ export function registerLocalToolPresenter(pi:Partial<Pick<ExtensionAPI,'registe
       return;
     }
     if(!isToolDetails(details))return;
-    const toolLabel=toolDisplayNames[block.toolName]??block.toolName;
+    const toolLabel=toolDisplayNames[block.toolName as CompactToolName]??block.toolName;
     const parts=[`OmniRoute ${toolLabel}`,details.state,formatElapsed(details.elapsedMs),details.cost];
     if(details.stage)parts.push(details.stage);
     return {compact:{label:parts.join(' · ')}};

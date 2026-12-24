@@ -220,6 +220,9 @@ const mp3OnlySpeech: Record<string,true> = {
 const wavOnlySpeech: Record<string,true> = {
   'flexai/Kokoro-82M':true,
   'coqui/tts_models/en/ljspeech/tacotron2-DDC':true,
+  'nvidia/fastpitch':true,
+  'nvidia/tacotron2':true,
+  'tortoise/tortoise-v2':true,
 };
 const mp3WavSpeech: Record<string,true> = {
   'cartesia/sonic-2':true, 'cartesia/sonic-3':true,
@@ -242,6 +245,7 @@ function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]
   const owner=row.owned_by;
   if(row.custom!==true || typeof owner!=='string' || !id.startsWith(`${owner}/`) || id.length<=owner.length+1)return;
   if(owner==='minimax'||owner==='minimax-cn'||owner==='hyperbolic')return ['mp3'];
+  if(owner==='nvidia')return ['wav'];
   if(owner==='google'||owner==='vertex')return ['wav','pcm'];
 }
 function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
@@ -394,15 +398,27 @@ function isNonChatType(value:unknown):boolean {
 function hasTransport(row:Record<string,unknown>):boolean {
   return row.api_format!==undefined || Array.isArray(row.supported_endpoints) && row.supported_endpoints.length>0;
 }
+function rowEffortTiers(row:Record<string,unknown>):unknown[]|undefined {
+  const caps=record(row.capabilities);
+  if(Array.isArray(caps?.effort_tiers))return caps.effort_tiers;
+  if(Array.isArray(row.effort_tiers))return row.effort_tiers;
+}
+function rowDeclaresReasoning(row:Record<string,unknown>):boolean {
+  const caps=record(row.capabilities);
+  if(!caps)return false;
+  return [caps.reasoning,caps.thinking,caps.supportsThinking].find(x=>typeof x==='boolean')===true;
+}
 function inheritRowMetadata(id:string,original:Record<string,unknown>,rawById:ReadonlyMap<string,Record<string,unknown>|null>):Record<string,unknown> {
   if(original.custom===true)return original;
   let type=original.type,subtype=original.subtype;
   let apiFormat=original.api_format,endpoints=original.supported_endpoints;
+  let inheritedEffortTiers:unknown[]|undefined;
   let needType=type==null,needTransport=!hasTransport(original);
-  if(!needType && !needTransport)return original;
+  let needEffortTiers=!id.startsWith('no-think/') && rowDeclaresReasoning(original) && rowEffortTiers(original)===undefined;
+  if(!needType && !needTransport && !needEffortTiers)return original;
   const visited=new Set<string>([id]);
   let current:Record<string,unknown>=original;
-  for(let depth=0;depth<4 && (needType || needTransport);depth++){
+  for(let depth=0;depth<4 && (needType || needTransport || needEffortTiers);depth++){
     const parentId=current.parent;
     if(typeof parentId!=='string' || !isModelId(parentId) || visited.has(parentId))break;
     visited.add(parentId);
@@ -417,6 +433,13 @@ function inheritRowMetadata(id:string,original:Record<string,unknown>,rawById:Re
       apiFormat=parentRow.api_format;
       endpoints=parentRow.supported_endpoints;
       needTransport=false;
+    }
+    if(needEffortTiers){
+      const parentTiers=rowEffortTiers(parentRow);
+      if(parentTiers!==undefined){
+        inheritedEffortTiers=parentTiers;
+        needEffortTiers=false;
+      }
     }
     current=parentRow;
   }
@@ -445,13 +468,16 @@ function inheritRowMetadata(id:string,original:Record<string,unknown>,rawById:Re
       }
     }
   }
-  if(type===original.type && subtype===original.subtype && apiFormat===original.api_format && endpoints===original.supported_endpoints)return original;
+  if(type===original.type && subtype===original.subtype && apiFormat===original.api_format &&
+    endpoints===original.supported_endpoints && inheritedEffortTiers===undefined)return original;
+  const originalCaps=record(original.capabilities);
   return {
     ...original,
     ...(type!==undefined?{type}:{}),
     ...(subtype!==undefined?{subtype}:{}),
     ...(apiFormat!==undefined?{api_format:apiFormat}:{}),
     ...(endpoints!==undefined?{supported_endpoints:endpoints}:{}),
+    ...(inheritedEffortTiers!==undefined?{capabilities:{...(originalCaps??{}),effort_tiers:inheritedEffortTiers}}:{}),
   };
 }
 

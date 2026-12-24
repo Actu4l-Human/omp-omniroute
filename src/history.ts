@@ -127,7 +127,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     reportedCostSource,ompTotalUsd,gatewayCostHeaderUsd,cacheHit,costSavedUsd,providerCredits,discardedAttempts,
     retries,failedAttempts,providerLatches,requestedTier,servedTier,requestedReasoning,preparedReasoning,reasoningSummaryObserved,
     accountFallbacks,accountFallbackReasons,codexQuota,sameAccountRetries,routingWaitMs,emergencyFallback,contextWindow,contextWindowBelowRequested,
-    gatewayLatencyMs,requestedCompression,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields}=record;
+    gatewayLatencyMs,requestedCompression,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency,droppedFields,droppedUpstreamHeaders}=record;
   return {agent,sessionTag:tag,requestedModel,servedModel,responseModel,upstreamProvider,requestId,routingDecision,
     ...(providerSource?{providerSource}:{}),...(tokenSources?{tokenSources}:{}),...(idempotentReplay?{idempotentReplay}:{}),
     ...(headersDeferredByKeepalive?{headersDeferredByKeepalive}:{}),
@@ -142,6 +142,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     ...(streamErrorCode?{streamErrorCode}:{}),
     ...(gatewayErrorCode?{gatewayErrorCode}:{}),
     ...(droppedFields?{droppedFields}:{}),
+    ...(droppedUpstreamHeaders!==undefined?{droppedUpstreamHeaders}:{}),
     ...(codexQuota?{codexQuota}:{}),
     ...(record.effortRemap?{effortRemap:record.effortRemap}:{}),
     ...(record.promptCompacted?{promptCompacted:true}:{}),

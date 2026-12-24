@@ -43,7 +43,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const settings={row:{...available},session:'fixture-session',wire:'fixture-wire',binding:inspection.binding,
     owns:true,disabled:false,stale:false,discovery:'ok',listed:true,lastSuccess:1 as number|undefined,
     lastGood:false,lastError:undefined as string|undefined,
-    catalogOwner:'openai',cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
+    catalogOwner:'openai',catalogRaw:{} as Record<string,unknown>,cwd,confirm:async()=>true,key:async():Promise<string|undefined>=>key};
   const confirms:{title:string;detail:string;initial?:number}[]=[];
   const notices:string[]=[];
   const progress:unknown[][]=[];
@@ -67,7 +67,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const config=readConfig({OMNIROUTE_BASE_URL:root,OMNIROUTE_RESULT_CARDS:options.cards,OMNIROUTE_NO_LOG:options.noLog?'true':undefined,
     OMNIROUTE_BACKGROUND_JOBS:options.background?'true':undefined});
   const cards:ResultCardDetails[]=[];
-  const state={config,catalog:{get metadata(){return new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner}}]]);}},
+  const state={config,catalog:{get metadata(){return new Map([[settings.row.id,{kind:'image',raw:{owned_by:settings.catalogOwner,...settings.catalogRaw}}]]);}},
     get lastSuccess(){return settings.lastSuccess;},get lastGood(){return settings.lastGood;},get lastError(){return settings.lastError;}};
   const provider={ownsSource:(context:ExtensionCommandContext)=>settings.owns && context.modelRegistry===ctx.modelRegistry,
     ownsCatalog:()=>true,get inspection(){return options.background?inspection:{binding:settings.binding};},
@@ -612,14 +612,18 @@ test('foreground image edit reads live provider.state.config.noLog instead of la
   assert.equal(h.cards[0].path,'./result.png');
 });
 
-test('multi-provider image edit supports OpenRouter krea/k3-edit, Codex, Gemini, Fal, and custom OpenAI-compat nodes',async t=>{
+test('multi-provider image edit supports OpenRouter, Codex, Antigravity, Fal, Leonardo, Adobe Firefly, Syntx, Muse Code and excludes built-in gemini/* unless supported_endpoints declares edits',async t=>{
   for(const [editId,owner] of [
     ['openrouter/krea/k3-edit','openrouter'],
     ['codex/gpt-image-1.5','codex'],
-    ['gemini/gemini-2.5-flash-image','gemini'],
     ['agy/gemini-2.5-flash-image','antigravity'],
     ['fal/flux-pro-edit','fal'],
     ['leonardo/phoenix-edit','leonardo'],
+    ['adobe-firefly/firefly-image-3','adobe-firefly'],
+    ['firefly/firefly-image-3','adobe-firefly'],
+    ['syntx/syntx-edit-v1','syntx'],
+    ['stx/syntx-edit-v1','syntx'],
+    ['muse-code/muse-edit-1','muse-code'],
   ] as const){
     const h=harness(t);
     h.settings.row.id=editId;
@@ -629,13 +633,38 @@ test('multi-provider image edit supports OpenRouter krea/k3-edit, Codex, Gemini,
     assert.equal((h.calls[0].body as {model:string}).model,editId);
     assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
   }
+  // Built-in AI Studio gemini/* and google/* rows without explicit supported_endpoints are rejected.
+  for(const [id,owner] of [['gemini/gemini-2.5-flash-image','gemini'],['google/gemini-2.5-flash-image','google']] as const){
+    assert.equal(isSupportedImageEditCatalogRow(id,{owned_by:owner}),false,id);
+    const h=harness(t);
+    h.settings.row.id=id;
+    h.settings.catalogOwner=owner;
+    await h.run(`${id} result.png --image input.png -- ${prompt}`);
+    assert.equal(h.calls.length,0,`${id} must not dispatch without explicit edit endpoint`);
+  }
+  // Rows explicitly declaring image-edits or images-edits in supported_endpoints remain eligible.
+  for(const endpoint of ['image-edits','images-edits'] as const){
+    assert.equal(isSupportedImageEditCatalogRow('gemini/gemini-2.5-flash-image',{owned_by:'gemini',supported_endpoints:[endpoint]}),true,endpoint);
+    const h=harness(t);
+    h.settings.row.id='gemini/gemini-2.5-flash-image';
+    h.settings.catalogOwner='gemini';
+    h.settings.catalogRaw={supported_endpoints:[endpoint]};
+    await h.run(`gemini/gemini-2.5-flash-image result.png --image input.png -- ${prompt}`);
+    assert.equal(h.calls.length,1,endpoint);
+  }
   assert.equal(isSupportedImageEditCatalogRow('agy/gemini-2.5-flash-image',{owned_by:'antigravity'}),true);
   assert.equal(isSupportedImageEditCatalogRow('agy/gemini-2.5-flash-image',{owned_by:'openai'}),false);
+  assert.equal(isSupportedImageEditCatalogRow('firefly/image-3',{owned_by:'adobe-firefly'}),true);
+  assert.equal(isSupportedImageEditCatalogRow('firefly/image-3',{owned_by:'openai'}),false);
+  assert.equal(isSupportedImageEditCatalogRow('stx/edit-1',{owned_by:'syntx'}),true);
+  assert.equal(isSupportedImageEditCatalogRow('stx/edit-1',{owned_by:'openai'}),false);
+  assert.equal(isSupportedImageEditCatalogRow('muse-code/edit-1',{owned_by:'muse-code'}),true);
+  assert.equal(isSupportedImageEditCatalogRow('muse-code/edit-1',{owned_by:'openai'}),false);
 });
 
-test('image edit preflight enforces PNG-only output for codex/gpt-image-* and 4-image cap for lunaroute/lr',async t=>{
-  // codex/gpt-image-* and cx/gpt-image-* reject jpeg/webp and output_compression, accept png.
-  for(const codexId of ['codex/gpt-image-1.5','cx/gpt-image-1.5']){
+test('image edit preflight enforces PNG-only for all codex/* models, mask guards, and provider reference-image caps',async t=>{
+  // All codex/* and cx/* image models (including gpt-image-*, gpt-6.1-sol, gpt-5.6-*) reject jpeg/webp and output_compression, accept png.
+  for(const codexId of ['codex/gpt-image-1.5','cx/gpt-image-1.5','codex/gpt-6.1-sol','cx/gpt-6.1-sol','codex/gpt-5.6-terra','cx/gpt-5.6-luna']){
     const h=harness(t);
     h.settings.row.id=codexId;
     h.settings.catalogOwner='codex';
@@ -649,15 +678,15 @@ test('image edit preflight enforces PNG-only output for codex/gpt-image-* and 4-
     }
     assert.deepEqual(h.marks,[],`expected preflight rejection for ${codexId}`);
     assert.deepEqual(h.calls,[],`expected no POST for ${codexId}`);
-    assert.ok(h.notices.some(n=>/codex\/gpt-image-\*.*PNG/i.test(n)),codexId);
+    assert.ok(h.notices.some(n=>/codex.*PNG/i.test(n)),codexId);
 
-    // Native structured tool path also rejects non-png for codex/gpt-image-*.
+    // Native structured tool path also rejects non-png for codex/* models.
     const opNotices:string[]=[];
     const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,
       current:()=>true,notify:(msg:string)=>opNotices.push(msg),confirm:async()=>true} as unknown as Operation;
     await h.action.run(op,{model:codexId,output:'result.webp',images:['input.png'],prompt,format:'webp',compression:75});
     assert.equal(h.calls.length,0);
-    assert.match(opNotices.at(-1)!,/codex\/gpt-image-\*.*PNG.*No request sent/i);
+    assert.match(opNotices.at(-1)!,/codex.*PNG.*No request sent/i);
 
     // Valid PNG succeeds and omits output_compression.
     await h.run(`${codexId} result.png --image input.png -- ${prompt}`);
@@ -667,30 +696,78 @@ test('image edit preflight enforces PNG-only output for codex/gpt-image-* and 4-
     assert.equal(Object.hasOwn(body,'output_compression'),false);
   }
 
-  // lunaroute/ and lr/ reject >4 reference images and allow up to 4.
-  for(const lunaId of ['lunaroute/gpt-image-edit','lr/gpt-image-edit']){
+  // Mask is rejected before consent on codex/gpt-6.1-sol, cx/gpt-6.1-sol, and antigravity/ag/agy models.
+  for(const [maskBlockedId,owner,pattern] of [
+    ['codex/gpt-6.1-sol','codex',/gpt-6\.1-sol.*--mask.*No request sent/i],
+    ['cx/gpt-6.1-sol','codex',/gpt-6\.1-sol.*--mask.*No request sent/i],
+    ['antigravity/gemini-2.5-flash-image','antigravity',/Antigravity.*--mask.*No request sent/i],
+    ['ag/gemini-2.5-flash-image','antigravity',/Antigravity.*--mask.*No request sent/i],
+    ['agy/gemini-2.5-flash-image','antigravity',/Antigravity.*--mask.*No request sent/i],
+  ] as const){
     const h=harness(t);
-    h.settings.row.id=lunaId;
-    h.settings.catalogOwner='lunaroute';
-    for(let i=1;i<=5;i++)h.put(`ref-${i}.png`);
-    const five=Array.from({length:5},(_,i)=>`--image ref-${i+1}.png`).join(' ');
-    await h.run(`${lunaId} result.png ${five} -- ${prompt}`);
-    assert.deepEqual(h.marks,[],`expected 5-image preflight rejection for ${lunaId}`);
+    h.settings.row.id=maskBlockedId;
+    h.settings.catalogOwner=owner;
+    h.put('mask.png');
+    await h.run(`${maskBlockedId} result.png --image input.png --mask mask.png -- ${prompt}`);
+    assert.deepEqual(h.marks,[],`expected mask rejection for ${maskBlockedId}`);
     assert.deepEqual(h.calls,[]);
-    assert.match(h.notices.at(-1)!,/at most 4 reference images.*No request sent/i);
+    assert.match(h.notices.at(-1)!,pattern);
 
-    // Native structured tool path also enforces the 4-image cap.
     const opNotices:string[]=[];
     const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,
       current:()=>true,notify:(msg:string)=>opNotices.push(msg),confirm:async()=>true} as unknown as Operation;
-    await h.action.run(op,{model:lunaId,output:'result.png',images:['ref-1.png','ref-2.png','ref-3.png','ref-4.png','ref-5.png'],prompt});
+    await h.action.run(op,{model:maskBlockedId,output:'result.png',images:['input.png'],mask:'mask.png',prompt});
     assert.equal(h.calls.length,0);
-    assert.match(opNotices.at(-1)!,/at most 4 reference images.*No request sent/i);
+    assert.match(opNotices.at(-1)!,pattern);
+  }
 
-    // 4 reference images succeed.
-    const four=Array.from({length:4},(_,i)=>`--image ref-${i+1}.png`).join(' ');
-    await h.run(`${lunaId} result.png ${four} -- ${prompt}`);
-    assert.equal(h.calls.length,1,lunaId);
-    assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,4);
+  // Mask still succeeds on codex/gpt-image-1.5.
+  {
+    const h=harness(t);
+    h.settings.row.id='codex/gpt-image-1.5';
+    h.settings.catalogOwner='codex';
+    h.put('mask.png');
+    await h.run(`codex/gpt-image-1.5 result.png --image input.png --mask mask.png -- ${prompt}`);
+    assert.equal(h.calls.length,1);
+    assert.ok((h.calls[0].body as Record<string,unknown>).mask);
+  }
+
+  // Provider-specific reference-image caps: antigravity/ag/agy <= 14, adobe-firefly/firefly <= 4,
+  // openrouter/leonardo <= 1, direct lunaroute/lr <= 1.
+  for(const [modelId,owner,maxRefs,pattern] of [
+    ['antigravity/gemini-2.5-flash-image','antigravity',14,/at most 14 reference images.*No request sent/i],
+    ['ag/gemini-2.5-flash-image','antigravity',14,/at most 14 reference images.*No request sent/i],
+    ['agy/gemini-2.5-flash-image','antigravity',14,/at most 14 reference images.*No request sent/i],
+    ['adobe-firefly/firefly-image-3','adobe-firefly',4,/at most 4 reference images.*No request sent/i],
+    ['firefly/firefly-image-3','adobe-firefly',4,/at most 4 reference images.*No request sent/i],
+    ['openrouter/krea/k3-edit','openrouter',1,/at most 1 reference image.*No request sent/i],
+    ['leonardo/phoenix-edit','leonardo',1,/at most 1 reference image.*No request sent/i],
+    ['lunaroute/gpt-image-edit','lunaroute',1,/at most 1 reference image.*single-model route.*No request sent/i],
+    ['lr/gpt-image-edit','lunaroute',1,/at most 1 reference image.*single-model route.*No request sent/i],
+  ] as const){
+    const h=harness(t);
+    h.settings.row.id=modelId;
+    h.settings.catalogOwner=owner;
+    for(let i=1;i<=maxRefs+1;i++)h.put(`ref-${i}.png`);
+    const overNames=Array.from({length:maxRefs+1},(_,i)=>`ref-${i+1}.png`);
+    const overFlags=overNames.map(n=>`--image ${n}`).join(' ');
+    await h.run(`${modelId} result.png ${overFlags} -- ${prompt}`);
+    assert.deepEqual(h.marks,[],`expected ${maxRefs+1}-image preflight rejection for ${modelId}`);
+    assert.deepEqual(h.calls,[]);
+    assert.match(h.notices.at(-1)!,pattern);
+
+    // Native structured tool path also enforces the exact provider cap.
+    const opNotices:string[]=[];
+    const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,
+      current:()=>true,notify:(msg:string)=>opNotices.push(msg),confirm:async()=>true} as unknown as Operation;
+    await h.action.run(op,{model:modelId,output:'result.png',images:overNames,prompt});
+    assert.equal(h.calls.length,0);
+    assert.match(opNotices.at(-1)!,pattern);
+
+    // Exact cap succeeds.
+    const okFlags=Array.from({length:maxRefs},(_,i)=>`--image ref-${i+1}.png`).join(' ');
+    await h.run(`${modelId} result.png ${okFlags} -- ${prompt}`);
+    assert.equal(h.calls.length,1,modelId);
+    assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,maxRefs);
   }
 });

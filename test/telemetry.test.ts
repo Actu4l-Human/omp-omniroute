@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildRequestHeaders, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
+import {buildRequestHeaders, CONNECTION_PLAN_PATTERN, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
+import {compressionEngines} from '../src/compression.ts';
 const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
 
 test('Claude effort remaps are final-response evidence, distinct from the effort sent on the wire',()=>{
@@ -1410,4 +1411,75 @@ test('observer records model_shutdown (410) and model_not_found (404) rejections
     assert.equal(rec.streamErrorCode,code,code);
     assert.equal(rec.gatewayErrorCode,code,code);
   }
+});
+
+test('dropped-field evidence includes stream_options, cache_control, and cache_control.ttl (PR #23941)',()=>{
+  const o=createRequestObserver('combo/prompt','estimated',0);
+  o.response({status:200,headers:{[dropHeader]:'stream_options, cache_control, cache_control.ttl, unknown_private_field'}});
+  const record=o.finish({stopReason:'stop'},10);
+  assert.deepEqual(record.droppedFields,{names:['stream_options','cache_control','cache_control.ttl'],omitted:1});
+  assert.doesNotMatch(JSON.stringify(record),/unknown_private_field/);
+});
+
+test('compression echo accepts default, safe, allow-lossy, and all engine:<id> modes from request-header',()=>{
+  const echoedModes=['default','safe','allow-lossy',...compressionEngines.map(engine=>`engine:${engine}`)] as const;
+  for(const mode of echoedModes){
+    const o=createRequestObserver('combo/compress','estimated',0);
+    o.response({status:200,headers:{'x-omniroute-compression':`${mode}; source=request-header`}});
+    assert.deepEqual(o.finish({stopReason:'stop'},10).compression,{mode,source:'request-header'},mode);
+  }
+  const withTokens=createRequestObserver('combo/compress','estimated',0);
+  withTokens.response({status:200,headers:{'x-omniroute-compression':'engine:rtk; source=request-header; tokens=800->420; rules: private-rule'}});
+  const rec=withTokens.finish({stopReason:'stop'},10);
+  assert.deepEqual(rec.compression,{mode:'engine:rtk',source:'request-header',beforeTokens:800,afterTokens:420});
+  assert.doesNotMatch(JSON.stringify(rec),/private-rule/);
+
+  for(const invalid of [
+    'engine:unknown-engine; source=request-header',
+    'engine:RTK; source=request-header',
+    'engine:; source=request-header',
+    'inherit; source=request-header',
+    'safe; source=private-source',
+  ]){
+    const o=createRequestObserver('combo/compress','estimated',0);
+    o.response({status:200,headers:{'x-omniroute-compression':invalid}});
+    assert.equal(o.finish({stopReason:'stop'},10).compression,undefined,invalid);
+  }
+});
+
+test('X-OmniRoute-Dropped-Upstream-Headers parses bounded integer 1..1000 and resets per attempt',()=>{
+  const header='X-OmniRoute-Dropped-Upstream-Headers';
+  for(const [raw,expected] of [['1',1],['7',7],['1000',1000]] as const){
+    const o=createRequestObserver('combo/hdrs','estimated',0);
+    o.response({status:200,headers:{[header]:raw}});
+    assert.equal(o.finish({stopReason:'stop'},10).droppedUpstreamHeaders,expected,raw);
+  }
+  for(const invalid of [undefined,'','0','-1','1001','1.5','2, 3','abc','private-secret']){
+    const o=createRequestObserver('combo/hdrs','estimated',0);
+    o.response({status:200,headers:invalid===undefined?{}:{[header]:invalid}});
+    const r=o.finish({stopReason:'stop'},10);
+    assert.equal(r.droppedUpstreamHeaders,undefined,String(invalid));
+    assert.doesNotMatch(JSON.stringify(r),/private-secret/);
+  }
+  const lifecycle=createRequestObserver('combo/hdrs','estimated',0);
+  lifecycle.response({status:200,headers:{[header]:'4'}});
+  assert.equal(lifecycle.finish({stopReason:'stop'},10).droppedUpstreamHeaders,4);
+  lifecycle.discarded({},'provider-error');
+  assert.equal(lifecycle.finish({stopReason:'error'},11).droppedUpstreamHeaders,undefined);
+  lifecycle.response({status:200,headers:{[header]:'2'}});
+  lifecycle.payload({});
+  assert.equal(lifecycle.finish({stopReason:'stop'},12).droppedUpstreamHeaders,undefined);
+  lifecycle.failedResponse(502);
+  lifecycle.failedRouting(new Headers({[header]:'5'}));
+  assert.equal(lifecycle.finish({stopReason:'error'},13).droppedUpstreamHeaders,5);
+  const disabled=createRequestObserver('combo/hdrs','estimated',0,[],false);
+  disabled.response({status:200,headers:{[header]:'3'}});
+  disabled.failedRouting(new Headers({[header]:'3'}));
+  assert.equal(disabled.finish({stopReason:'stop'},10).droppedUpstreamHeaders,undefined);
+});
+
+test('exported CONNECTION_PLAN_PATTERN matches canonical plan labels and rejects arbitrary text',()=>{
+  assert.equal(CONNECTION_PLAN_PATTERN.test('Claude Max 20x'),true);
+  assert.equal(CONNECTION_PLAN_PATTERN.test('ChatGPT Go'),true);
+  assert.equal(CONNECTION_PLAN_PATTERN.test('private-org-plan'),false);
 });

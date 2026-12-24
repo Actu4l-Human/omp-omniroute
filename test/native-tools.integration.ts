@@ -745,9 +745,14 @@ test('in-turn tool cannot make an implicit or stale charge, even in a UI-bearing
 });
 
 test('registerTranscriptPresenter renders concise 1-row summaries for all non-models omniroute_* tools',async()=>{
-  const h=await fixture(enabled);
+  const h=await fixture({...enabled,OMNIROUTE_RETRIEVAL:'true'});
   const res=await h.run('moderate',{text});
   expect(res.isError).toBe(false);
   const compact=h.present(res,'omniroute_moderate');
   expect(compact?.compact?.label).toMatch(/OmniRoute Moderation · Completed · \d+ ms/);
+  const health=await h.run('health',{model:'example/chat'});
+  expect(health.isError).toBe(false);
+  expect(h.present(health,'omniroute_health')?.compact?.label).toMatch(/OmniRoute Model health · Completed · \d+ ms/);
+  // Unmarked omniroute_models never falls through to toolDisplayNames.
+  expect(h.present(res,'omniroute_models')).toBeUndefined();
 });

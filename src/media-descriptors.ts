@@ -8,13 +8,15 @@ export const imageEditModels:readonly string[]=[
 export const imageEditProviderOwners:Readonly<Record<string,readonly string[]>>={
   openai:['openai'],
   codex:['codex'],cx:['codex'],
-  gemini:['gemini','google'],google:['gemini','google'],
   antigravity:['antigravity'],ag:['antigravity'],agy:['antigravity'],
   openrouter:['openrouter'],
   lunaroute:['lunaroute'],lr:['lunaroute'],
   fal:['fal','fal-ai'],
   'fal-ai':['fal','fal-ai'],
   leonardo:['leonardo'],
+  'adobe-firefly':['adobe-firefly'],firefly:['adobe-firefly'],
+  syntx:['syntx'],stx:['syntx'],
+  'muse-code':['muse-code'],
 };
 const editModelSyntax=/^[a-z0-9][a-z0-9_-]{0,63}(?:\/[a-z0-9][a-z0-9_.:@-]{0,127}){1,3}$/i;
 
@@ -43,7 +45,7 @@ export function isSupportedImageEditCatalogRow(id:string,raw:Record<string,unkno
 
 export const imageChoices:Readonly<Record<string,readonly string[]>>={quality:['auto','low','medium','high'],background:['auto','opaque','transparent'],'input-fidelity':['low','high']};
 export const imageEditDescriptor:Descriptor={name:'omniroute_image_edit',label:'Image edit',access:'paid',background:true,
-  description:'Edit local images with a gateway-supported image edit model (OpenAI GPT Image, Codex, Gemini, Antigravity, OpenRouter e.g. openrouter/krea/k3-edit, LunaRoute, Fal, Leonardo, or custom OpenAI-compat nodes) and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
+  description:'Edit local images with a gateway-supported image edit model (OpenAI GPT Image, Codex, Antigravity, OpenRouter e.g. openrouter/krea/k3-edit, LunaRoute, Fal, Leonardo, Adobe Firefly, Syntx, Muse Code, or custom OpenAI-compat nodes) and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
   fields:{
     model:{type:'string',description:'Exact gateway image edit model ID (e.g. openai/gpt-image-1.5, openrouter/krea/k3-edit)',max:300},
     output:{type:'string',description:'New PNG, JPEG or WebP filename',max:255},
