@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.5.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.4.0...v7.5.0) (2026-12-24)
+
+
+### Features
+
+* sync OmniRoute 3.8.57 telemetry, error envelopes, image-edit guards, and catalog inheritance ([#78](https://github.com/Actu4l-Human/omp-omniroute/issues/78)) ([3fce141](https://github.com/Actu4l-Human/omp-omniroute/commit/3fce1410d7d95b268aee0f7fea37df9393411ae9))
+
 ## [7.4.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.3.0...v7.4.0) (2026-12-24)
 
 
