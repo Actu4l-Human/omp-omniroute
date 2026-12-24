@@ -1630,3 +1630,110 @@ test('direct Mistral 5 nano and flash chat rows restrict samplingParameters to t
     assert.equal('samplingParameters' in openAICompat(model),false,model.id);
   }
 });
+
+test('reasoning chat aliases inherit missing effort_tiers along validated same-catalog parent chains',()=>{
+  const data=[
+    {id:'cx/codex-auto-review',owned_by:'codex',root:'codex-auto-review',parent:null,
+      api_format:'responses',supported_endpoints:['responses'],context_length:200000,max_output_tokens:64000,
+      capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','medium','high','xhigh']}},
+    {id:'codex/codex-auto-review',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review',
+      context_length:200000,max_output_tokens:64000,capabilities:{tool_calling:true,reasoning:true}},
+    {id:'codex-auto-review',owned_by:'codex',root:'codex-auto-review',parent:'codex/codex-auto-review',
+      context_length:200000,max_output_tokens:64000,capabilities:{tool_calling:true,reasoning:true}},
+    // Guard: non-reasoning child must not inherit effort_tiers.
+    {id:'codex/no-reasoning-child',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review',
+      capabilities:{tool_calling:true,reasoning:false}},
+    {id:'codex/unmarked-reasoning-child',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review',
+      capabilities:{tool_calling:true}},
+    // Guard: explicit empty effort_tiers must not be overwritten by parent.
+    {id:'codex/empty-tiers-child',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review',
+      capabilities:{tool_calling:true,reasoning:true,effort_tiers:[]}},
+    // Guard: no-think prefix never inherits.
+    {id:'no-think/codex-auto-review',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review',
+      capabilities:{tool_calling:true,reasoning:true}},
+    // Guard: incompatible owner or mismatched root must not inherit.
+    {id:'foreign/codex-auto-review',owned_by:'openrouter',root:'codex-auto-review',parent:'cx/codex-auto-review',
+      capabilities:{tool_calling:true,reasoning:true}},
+    {id:'codex/different-root',owned_by:'codex',root:'other-model',parent:'cx/codex-auto-review',
+      capabilities:{tool_calling:true,reasoning:true}},
+    // Guard: custom child or custom parent must not inherit.
+    {id:'codex/custom-child',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review',custom:true,
+      capabilities:{tool_calling:true,reasoning:true}},
+    {id:'cx/custom-parent',owned_by:'codex',root:'custom-parent',custom:true,
+      capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','high']}},
+    {id:'codex/of-custom-parent',owned_by:'codex',root:'custom-parent',parent:'cx/custom-parent',
+      capabilities:{tool_calling:true,reasoning:true}},
+    // Guard: cycles terminate cleanly.
+    {id:'codex/effort-cycle-a',owned_by:'codex',root:'cycle',parent:'codex/effort-cycle-b',
+      capabilities:{tool_calling:true,reasoning:true}},
+    {id:'codex/effort-cycle-b',owned_by:'codex',root:'cycle',parent:'codex/effort-cycle-a',
+      capabilities:{tool_calling:true,reasoning:true}},
+    // Guard: ambiguous/duplicate parent ID cannot be inherited.
+    {id:'cx/dup-parent',owned_by:'codex',root:'dup-parent',
+      capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','high']}},
+    {id:'cx/dup-parent',owned_by:'codex',root:'dup-parent',
+      capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','high']}},
+    {id:'codex/of-dup-parent',owned_by:'codex',root:'dup-parent',parent:'cx/dup-parent',
+      capabilities:{tool_calling:true,reasoning:true}},
+  ];
+  const {models,metadata}=mapCatalog({data},config());
+  const byId=new Map(models.map(m=>[m.id,m]));
+  for(const id of ['cx/codex-auto-review','codex/codex-auto-review','codex-auto-review']){
+    const model=byId.get(id)!;
+    assert.equal(model.api,'openai-responses',id);
+    assert.equal(model.reasoning,true,id);
+    assert.deepEqual(model.thinking,{mode:'effort',efforts:['low','medium','high','xhigh']},id);
+    assert.equal(openAICompat(model).supportsReasoningEffort,true,id);
+  }
+  // Original raw metadata stays unmutated.
+  assert.equal((metadata.get('codex/codex-auto-review')?.raw.capabilities as Record<string,unknown>)?.effort_tiers,undefined);
+  // All guarded rows must not inherit effort_tiers.
+  for(const id of [
+    'codex/no-reasoning-child','codex/unmarked-reasoning-child','codex/empty-tiers-child',
+    'no-think/codex-auto-review','foreign/codex-auto-review','codex/different-root',
+    'codex/custom-child','codex/of-custom-parent','codex/effort-cycle-a','codex/effort-cycle-b',
+    'codex/of-dup-parent',
+  ]){
+    const model=byId.get(id)!;
+    assert.equal(model.thinking,undefined,id);
+    assert.equal(openAICompat(model).supportsReasoningEffort,false,id);
+  }
+  // Explicit user override still takes precedence over inherited parent tiers.
+  const overridden=mapCatalog({data:data.slice(0,3)},config(),{
+    'codex/codex-auto-review':{capabilities:{effort_tiers:['low','high']}},
+  });
+  assert.deepEqual(overridden.models.find(m=>m.id==='codex/codex-auto-review')?.thinking,{mode:'effort',efforts:['low','high']});
+});
+
+test('fixedSpeechFormats enforces WAV-only codecs for nvidia/fastpitch, nvidia/tacotron2, tortoise/tortoise-v2, and custom nvidia speech rows',()=>{
+  const speech={type:'audio',subtype:'speech',speech_formats:['mp3','wav']};
+  const custom={type:'audio',subtype:'speech',custom:true,api_format:'audio-speech',supported_endpoints:['audio-speech'],speech_formats:['mp3']};
+  const data=[
+    {...speech,id:'nvidia/fastpitch',owned_by:'nvidia'},
+    {...speech,id:'nvidia/tacotron2',owned_by:'nvidia'},
+    {...speech,id:'tortoise/tortoise-v2',owned_by:'tortoise'},
+    {...custom,id:'nvidia/custom-riva-voice',owned_by:'nvidia',root:'custom-riva-voice'},
+    {...custom,id:'nvidia/foreign-owner',owned_by:'other',root:'foreign-owner'},
+    {...custom,id:'other/nvidia-owned',owned_by:'nvidia',root:'nvidia-owned'},
+    {...speech,id:'nvidia/unregistered',owned_by:'nvidia',custom:false,speech_formats:['mp3']},
+  ];
+  assert.deepEqual(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]),[
+    ['nvidia/fastpitch',['wav']],
+    ['nvidia/tacotron2',['wav']],
+    ['tortoise/tortoise-v2',['wav']],
+    ['nvidia/custom-riva-voice',['wav']],
+    ['nvidia/foreign-owner',['mp3']],
+    ['other/nvidia-owned',['mp3']],
+    ['nvidia/unregistered',['mp3']],
+  ]);
+  const overridden=mapCatalog({data:[data[0],data[2],data[3]]},config(),{
+    'nvidia/fastpitch':{speech_formats:['mp3']},
+    'tortoise/tortoise-v2':{speech_formats:['mp3','wav']},
+    'nvidia/custom-riva-voice':{speech_formats:['opus']},
+  });
+  assert.deepEqual(overridden.models.map(m=>[m.id,m.speechFormats]),[
+    ['nvidia/fastpitch',['wav']],
+    ['tortoise/tortoise-v2',['wav']],
+    ['nvidia/custom-riva-voice',['wav']],
+  ]);
+});

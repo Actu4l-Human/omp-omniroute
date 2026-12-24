@@ -1025,3 +1025,96 @@ test('readChatModelRejection detects HTTP 410 model_shutdown and HTTP 404 model_
   assert.equal(await response.text(),body);
  }
 });
+
+test('HTTP 413 payload/budget/history envelopes surface clean non-leaking structured diagnostics',async()=>{
+ for(const [payload,serviceCode,reason,pattern] of [
+  [{error:{code:'PAYLOAD_TOO_LARGE',message:'PRIVATE payload bytes'}}, 'PAYLOAD_TOO_LARGE', undefined, /PAYLOAD_TOO_LARGE.*HTTP 413/],
+  [{error:'PRIVATE string',code:'PAYLOAD_TOO_LARGE'}, 'PAYLOAD_TOO_LARGE', undefined, /PAYLOAD_TOO_LARGE.*HTTP 413/],
+  [{error:{code:'body_exceeds_budget',message:'PRIVATE byte cap'}}, 'body_exceeds_budget', undefined, /body_exceeds_budget.*HTTP 413/],
+  [{error:{code:'chat_history_too_large',message:'PRIVATE history'}}, 'chat_history_too_large', undefined, /chat_history_too_large, HTTP 413/],
+  [{error:{code:'chat_history_too_large',reason:'message_limit',message:'PRIVATE 999 msgs'}}, 'chat_history_too_large', 'message_limit', /chat_history_too_large: message_limit.*HTTP 413/],
+  [{error:{code:'chat_history_too_large',reason:'structure_limit',message:'PRIVATE depth'}}, 'chat_history_too_large', 'structure_limit', /chat_history_too_large: structure_limit.*HTTP 413/],
+  [{error:{code:'chat_history_too_large',reason:'private_reason',message:'PRIVATE'}}, 'chat_history_too_large', undefined, /chat_history_too_large, HTTP 413/],
+ ] as const){
+  for(const invoke of [
+   ()=>getGatewayJson(local,'models','fixture-key',async()=>Response.json(payload,{status:413})),
+   ()=>requestOperation(local,'fixture-key',async()=>Response.json(payload,{status:413}),'chat/completions',{method:'POST',body:{model:'cx/gpt',messages:[{role:'user',content:'hi'}]}}),
+  ]){
+   await assert.rejects(invoke(),e=>{
+    assert.ok(e instanceof GatewayError);
+    assert.equal(e.status,413);
+    assert.equal(e.serviceCode,serviceCode);
+    assert.equal(e.reason,reason);
+    assert.match(e.message,pattern);
+    assert.equal(classifyGatewayError(e),'invalid');
+    assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE|private_reason/);
+    return true;
+   });
+  }
+ }
+ // Non-JSON or unrecognized 413 falls back cleanly without leaking body.
+ await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>new Response('PRIVATE body',{status:413})),e=>{
+  assert.ok(e instanceof GatewayError);
+  assert.equal(e.status,413);
+  assert.equal(e.serviceCode,undefined);
+  assert.equal(e.message,'OmniRoute request failed (HTTP 413)');
+  return true;
+ });
+});
+
+test('HTTP 415 media type and content encoding envelopes surface clean non-leaking diagnostics',async()=>{
+ for(const [status,payload,serviceCode,pattern] of [
+  [415,{error:{code:'unsupported_media_type',message:'PRIVATE content type'}},'unsupported_media_type',/unsupported_media_type.*HTTP 415/],
+  [415,{error:'PRIVATE',code:'unsupported_media_type'},'unsupported_media_type',/unsupported_media_type.*HTTP 415/],
+  [415,{error:{code:'unsupported_content_encoding',message:'PRIVATE encoding'}},'unsupported_content_encoding',/unsupported_content_encoding.*HTTP 415/],
+  [415,{error:{code:'invalid_content_encoding',message:'PRIVATE malformed'}},'invalid_content_encoding',/invalid_content_encoding.*HTTP 415/],
+  [400,{error:{code:'invalid_content_encoding',message:'PRIVATE malformed'}},'invalid_content_encoding',/invalid_content_encoding.*HTTP 400/],
+ ] as const){
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(payload,{status}),
+   'chat/completions',{method:'POST',body:{model:'cx/gpt',messages:[{role:'user',content:'hi'}]}}),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.status,status);
+   assert.equal(e.serviceCode,serviceCode);
+   assert.match(e.message,pattern);
+   assert.equal(classifyGatewayError(e),'invalid');
+   assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
+   return true;
+  });
+ }
+ await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json({error:{code:'unknown_415',message:'PRIVATE'}},{status:415})),e=>{
+  assert.ok(e instanceof GatewayError);
+  assert.equal(e.status,415);
+  assert.equal(e.serviceCode,undefined);
+  assert.equal(e.message,'OmniRoute request failed (HTTP 415)');
+  return true;
+ });
+});
+
+test('HTTP 503 chat_admission_busy surfaces structured error and respects bounded Retry-After',async()=>{
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+  {error:{code:'chat_admission_busy',message:'PRIVATE admission queue full'}},
+  {status:503,headers:{'retry-after':'15'}}),
+  'chat/completions',{method:'POST',body:{model:'cx/gpt',messages:[{role:'user',content:'hi'}]}}),e=>{
+  assert.ok(e instanceof GatewayError);
+  assert.equal(e.status,503);
+  assert.equal(e.serviceCode,'chat_admission_busy');
+  assert.equal(e.retryAfterSeconds,15);
+  assert.match(e.message,/chat_admission_busy, HTTP 503.*Retry after 15s\./);
+  assert.equal(classifyGatewayError(e),'unreachable');
+  assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
+  return true;
+ });
+ for(const headers of [{},{'retry-after':'0'},{'retry-after':'PRIVATE'}] as Record<string,string>[]){
+  await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json(
+   {error:{code:'chat_admission_busy',message:'PRIVATE busy'}},
+   {status:503,headers})),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.status,503);
+   assert.equal(e.serviceCode,'chat_admission_busy');
+   assert.equal(e.retryAfterSeconds,undefined);
+   assert.match(e.message,/chat_admission_busy, HTTP 503/);
+   assert.doesNotMatch(e.message,/Retry after|PRIVATE/);
+   return true;
+  });
+ }
+});

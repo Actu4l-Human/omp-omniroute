@@ -27,7 +27,7 @@ import {catalogAccepted} from './catalog-acceptance.ts';
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
 const usage='Usage: /omniroute media edit <provider/image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
-const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 4 for lunaroute/lr); a PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/gpt-image-* requires PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
+const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 14 for antigravity/ag/agy, max 4 for adobe-firefly/firefly, max 1 for openrouter, leonardo, and direct lunaroute/lr); a PNG mask (4 MiB) needs alpha, must match the first PNG, and is unsupported on codex/gpt-6.1-sol and antigravity/ag/agy. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/* and cx/* require PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
 const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
 class EditRefusal extends Error {}
 type Format='png'|'jpeg'|'webp';
@@ -86,15 +86,34 @@ function structuredEdit(input:Record<string,unknown>){
   return imageOptions(words,prompt);
 }
 
-const isCodexGptImage=(id:string)=>/^(?:codex|cx)\/gpt-image-/i.test(id);
+const isCodexImage=(id:string)=>/^(?:codex|cx)\//i.test(id);
+const isCodexSolImage=(id:string)=>/^(?:codex|cx)\/gpt-6\.1-sol$/i.test(id);
+const isAntigravityImage=(id:string)=>/^(?:antigravity|ag|agy)\//i.test(id);
+const isAdobeFireflyImage=(id:string)=>/^(?:adobe-firefly|firefly)\//i.test(id);
+const isOpenRouterOrLeonardoImage=(id:string)=>/^(?:openrouter|leonardo)\//i.test(id);
 const isLunaRouteImage=(id:string)=>/^(?:lunaroute|lr)\//i.test(id);
 
 function providerEditConstraintError(command:Command):string|undefined {
-  if(isCodexGptImage(command.id) && command.format!=='png'){
-    return 'codex/gpt-image-* models only support PNG output (output_format: png; output_compression is unsupported).';
+  if(isCodexImage(command.id) && (command.format!=='png' || command.options.output_compression!==undefined)){
+    return 'Codex (codex/*, cx/*) image edit models only support PNG output (output_format: png; output_compression is unsupported).';
   }
-  if(isLunaRouteImage(command.id) && command.paths.length>4){
-    return 'LunaRoute image edit models accept at most 4 reference images.';
+  if(command.mask && isCodexSolImage(command.id)){
+    return 'codex/gpt-6.1-sol (cx/gpt-6.1-sol) image edits do not support --mask.';
+  }
+  if(command.mask && isAntigravityImage(command.id)){
+    return 'Antigravity (antigravity/*, ag/*, agy/*) image edits do not support --mask.';
+  }
+  if(isAntigravityImage(command.id) && command.paths.length>14){
+    return 'Antigravity image edit models accept at most 14 reference images.';
+  }
+  if(isAdobeFireflyImage(command.id) && command.paths.length>4){
+    return 'Adobe Firefly image edit models accept at most 4 reference images.';
+  }
+  if(isOpenRouterOrLeonardoImage(command.id) && command.paths.length>1){
+    return 'OpenRouter and Leonardo image edit models accept at most 1 reference image.';
+  }
+  if(isLunaRouteImage(command.id) && command.paths.length>1){
+    return "Direct LunaRoute image edit models accept at most 1 reference image (OmniRoute's single-model route enforces 1 reference image).";
   }
 }
 

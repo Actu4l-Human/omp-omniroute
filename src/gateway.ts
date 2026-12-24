@@ -20,12 +20,14 @@ const operationErrors:Record<string,true>={
   model_not_found:true,model_shutdown:true,persistent_stale_discovery:true,persistent_access_revoked:true,persistent_not_offered:true,persistent_version_mismatch:true,
   persistent_unsupported_transport:true,persistent_steering_unsupported:true,connection_unavailable:true,not_found:true,
   PROVIDER_RETIRED:true,resource_pressure:true,
+  PAYLOAD_TOO_LARGE:true,body_exceeds_budget:true,chat_history_too_large:true,
+  unsupported_media_type:true,unsupported_content_encoding:true,invalid_content_encoding:true,chat_admission_busy:true,
   LEASE_SCOPE_REQUIRED:true,LEASE_KEY_CONFIGURATION_INVALID:true,LEASE_CAPACITY_UNAVAILABLE:true,LEASE_FENCE_STALE:true,
   LEASE_CONNECTION_MISMATCH:true,LEASE_NO_ELIGIBLE_CONNECTION:true,LEASE_ELIGIBILITY_UNAVAILABLE:true,LEASE_MODEL_INVALID:true,
 };
 const errorReasons:Record<string,true>={
   background_shed:true,connection_allowlist:true,quota_scope:true,allowlist_denied:true,model_not_allowed:true,
-  upstream_provider_unconfigured:true,
+  upstream_provider_unconfigured:true,message_limit:true,structure_limit:true,
 };
 export const MODEL_UNAVAILABLE_MESSAGE='Model unavailable on this gateway route (model_not_supported)';
 export const MODEL_SHUTDOWN_MESSAGE='Model has been shut down and retired (model_shutdown, HTTP 410). Refresh the catalog or switch to a replacement model.';
@@ -635,7 +637,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
   const wait=parseRetryAfter(response,status);
   // Only the gateway's documented OpenAI error envelope and status/code pairs
   // are policy evidence. Never retain its message, details, labels or reset data.
-  const inspectEnvelope=[400,403,410,429,503].includes(status) || (operation || permissionScope!==undefined) && [401,404,409].includes(status);
+  const inspectEnvelope=[400,403,410,413,415,429,503].includes(status) || (operation || permissionScope!==undefined) && [401,404,409].includes(status);
   if(inspectEnvelope && hasJsonErrorBody(response)){
     try{
       const {payload}=await readResponse(response,Math.min(max,MAX_ERROR_BYTES),signal,expiresAt,true);
@@ -649,7 +651,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       }
       const rejection=chatCompletions?modelRejection(status,payload):undefined;
       if(rejection)return new GatewayError(chatModelRejectionMessage(rejection),'http',status,undefined,rejection);
-      const code=err?.code??(status===410?envelope?.code:undefined);
+      const code=err?.code??(status===410 || ((status===413 || status===415) && !err)?envelope?.code:undefined);
       const rawReason=err?.reason??envelope?.reason;
       const reason=typeof rawReason==='string' && Object.hasOwn(errorReasons,rawReason)?rawReason:undefined;
       if(status===403 && permissionScope){
@@ -669,9 +671,32 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       if(status===410 && code==='model_shutdown'){
         return new GatewayError(MODEL_SHUTDOWN_MESSAGE,'http',410,undefined,'model_shutdown');
       }
+      if(status===413 && code==='PAYLOAD_TOO_LARGE'){
+        return new GatewayError('OmniRoute rejected the request payload because it is too large (PAYLOAD_TOO_LARGE, HTTP 413). Reduce input size and retry.','http',413,undefined,'PAYLOAD_TOO_LARGE',undefined,reason);
+      }
+      if(status===413 && code==='body_exceeds_budget'){
+        return new GatewayError('OmniRoute rejected the request body because it exceeds the gateway byte budget (body_exceeds_budget, HTTP 413). Reduce input size and retry.','http',413,undefined,'body_exceeds_budget',undefined,reason);
+      }
+      if(status===413 && code==='chat_history_too_large'){
+        const detail=reason==='message_limit' || reason==='structure_limit'?`chat_history_too_large: ${reason}`:'chat_history_too_large';
+        return new GatewayError(`OmniRoute rejected the conversation history because it exceeds gateway admission limits (${detail}, HTTP 413). Compact or shorten the conversation and retry.`,'http',413,undefined,'chat_history_too_large',undefined,reason);
+      }
+      if(status===415 && code==='unsupported_media_type'){
+        return new GatewayError('OmniRoute rejected the request Content-Type (unsupported_media_type, HTTP 415). Send a supported media type such as application/json.','http',415,undefined,'unsupported_media_type');
+      }
+      if(status===415 && code==='unsupported_content_encoding'){
+        return new GatewayError('OmniRoute rejected the request Content-Encoding (unsupported_content_encoding, HTTP 415).','http',415,undefined,'unsupported_content_encoding');
+      }
+      if((status===415 || status===400) && code==='invalid_content_encoding'){
+        return new GatewayError(`OmniRoute rejected a malformed Content-Encoding header or body (invalid_content_encoding, HTTP ${status}).`,'http',status,undefined,'invalid_content_encoding');
+      }
       if(status===503 && code==='resource_pressure'){
         const detail=reason==='background_shed'?'resource_pressure: background_shed':'resource_pressure';
         return new GatewayError(`omniroute ${detail} (HTTP 503)`,'http',503,undefined,'resource_pressure',wait,reason);
+      }
+      if(status===503 && code==='chat_admission_busy'){
+        const retryHint=wait!==undefined?` Retry after ${wait}s.`:'';
+        return new GatewayError(`OmniRoute chat admission is temporarily busy (chat_admission_busy, HTTP 503).${retryHint}`,'http',503,undefined,'chat_admission_busy',wait,reason);
       }
       if(operation && typeof code==='string' && Object.hasOwn(operationErrors,code)){
         return new GatewayError(`omniroute ${code} (HTTP ${status})`,'http',status,undefined,code,wait,reason);

@@ -243,7 +243,8 @@ function requestSummary(rows:readonly RequestRecord[]):Details {
   if(discarded.reportedUsd!==undefined)items.push(['Discarded · reported',usd(discarded.reportedUsd)]);
   if(discarded.unpriced)items.push(['Discarded · unknown cost',measurement(discarded.unpriced)]);
   for(const [field,label] of [['fallbackAttempts','Reported fallback attempts'],['accountFallbacks','Account fallbacks'],
-    ['sameAccountRetries','Same-account retries'],['routingWaitMs','Gateway routing wait']] as const){
+    ['sameAccountRetries','Same-account retries'],['routingWaitMs','Gateway routing wait'],
+    ['droppedUpstreamHeaders','Dropped upstream headers']] as const){
     let total=0,count=0;
     for(const row of rows){const value=row[field];if(value!==undefined){total+=value;count++;}}
     if(count)items.push([label,`${field==='routingWaitMs'?duration(total):measurement(total)} · ${count} responses`]);

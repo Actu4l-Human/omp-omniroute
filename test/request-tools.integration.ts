@@ -11,8 +11,8 @@ import type {Registration} from '../src/registration.ts';
 import {createReceipts} from '../src/receipts.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import type {Activity} from '../src/activity.ts';
-import {openRequestInspector,registerUsageWidget,updateUsageWidget} from '../src/request-tools.ts';
-import {createRequestObserver} from '../src/telemetry.ts';
+import {explainRequest,openRequestInspector,registerUsageWidget,updateUsageWidget} from '../src/request-tools.ts';
+import {createRequestObserver,routeLabel} from '../src/telemetry.ts';
 import type {UsageInsights} from '../src/usage-insights.ts';
 
 function observed(requested:string,failed=false) {
@@ -676,4 +676,50 @@ test('delayed widget choices are dropped after focus, concurrent, navigation or 
   h.switchSession();h.resolve('fixture-effective-key');await pending;
   expect(h.notices).toHaveLength(notices+1);expect(saves).toHaveLength(1);
   updateUsageWidget(h.provider,h.ctx,'shutdown');
+});
+
+test('dropped upstream headers and echoed compression modes surface in explainRequest, lastRequest, and dashboard views',async()=>{
+  const current=new RequestHistory().bind('dropped-headers-session','main');
+  const obs=createRequestObserver('combo/hdrs','estimated',0);
+  obs.payload({});
+  obs.compressionRequest('engine:rtk');
+  obs.response({status:200,headers:{
+    'x-omniroute-model':'cx/gpt-6.1-sol',
+    'x-omniroute-dropped-upstream-headers':'3',
+    'x-omniroute-compression':'engine:rtk; source=request-header',
+  }});
+  current.record(obs.finish({stopReason:'stop'},25));
+
+  const latest=current.lastRequest!;
+  expect(latest.droppedUpstreamHeaders).toBe(3);
+  expect(latest.compression).toEqual({mode:'engine:rtk',source:'request-header'});
+  const explained=explainRequest(latest,routeLabel);
+  expect(explained.route).toContainEqual([
+    'Dropped upstream headers',
+    'Gateway omitted 3 upstream response headers exceeding its forwarding budget.',
+  ]);
+
+  // Singular wording & replay label.
+  const singular=createRequestObserver('combo/hdrs','estimated',0);
+  singular.response({status:200,headers:{
+    'x-omniroute-cache':'HIT','x-omniroute-response-cost':'0',
+    'x-omniroute-dropped-upstream-headers':'1',
+  }});
+  const replayed=explainRequest(singular.finish({stopReason:'stop'},10),routeLabel);
+  expect(replayed.route).toContainEqual([
+    'Replayed dropped upstream headers',
+    'Gateway omitted 1 upstream response header exceeding its forwarding budget.',
+  ]);
+
+  await display(current,(term,screen,size)=>{
+    size.set({columns:156,rows:34});term.resize(156,34);
+    term.press('enter');
+    expect(screen()).toMatch(/Dropped upstream headers[^\n]*Gateway omitted 3 upstream response headers/);
+    term.press('r');
+    expect(screen()).toMatch(/Dropped upstream headers[^\n]*Gateway omitted 3 upstream response headers/);
+    term.press('c');
+    expect(screen()).toMatch(/Compression applied \(gateway report\)\s+engine:rtk · request-header/);
+    term.press('s');
+    expect(screen()).toMatch(/Dropped upstream headers\s+3 · 1 responses/);
+  });
 });

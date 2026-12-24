@@ -2,7 +2,15 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-1981319814) is **19.8.14**. The target gateway is the [OmniRoute 3.8.56 development branch](#omniroute-3856-development-review-82213a7), not a required deployment version. The public [3.8.55 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.55) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-1981319814) is **19.8.14**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `2b506de2c8`)](#omniroute-3857-development-review-2b506de2c8), not a required deployment version. The public [3.8.55 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.55) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+
+## OmniRoute 3.8.57 development review (2b506de2c8)
+
+The reviewed [`release/v3.8.57` snapshot](https://github.com/cheaper-inference/OmniRoute/tree/2b506de2c8) advances gateway contracts across image edits, TTS codecs, catalog alias metadata, and request telemetry/envelopes:
+
+- **Image-edit providers and preflight bounds:** Built-in AI Studio `gemini/*` rows (`format: "gemini-ai-image"`) are excluded from implicit image-edit eligibility unless they explicitly declare `image-edits`/`images-edits` in `supported_endpoints`. `adobe-firefly`/`firefly`, `syntx`/`stx`, and `muse-code` are recognized as supported edit providers. Preflight guards require PNG-only output (no `output_compression`) across all `codex/*` and `cx/*` image models, reject `--mask` on `codex/gpt-6.1-sol` (`cx/gpt-6.1-sol`) and `antigravity`/`ag`/`agy`, and align reference-image caps (`antigravity`/`ag`/`agy` max 14; `adobe-firefly`/`firefly` max 4; `openrouter`, `leonardo`, and direct `lunaroute`/`lr` max 1).
+- **Parent→child `effort_tiers` inheritance and WAV-only TTS codecs:** Reasoning chat aliases inherit missing `capabilities.effort_tiers` along validated same-catalog `parent` chains (so `codex/codex-auto-review` and `codex-auto-review` retain effort steering from `cx/codex-auto-review`). Built-in `nvidia/fastpitch`, `nvidia/tacotron2`, `tortoise/tortoise-v2`, and custom `nvidia/*` speech rows restrict speech codecs to `wav`.
+- **Telemetry and gateway error envelopes:** `X-OmniRoute-Dropped-Fields` tracks `stream_options`, `cache_control`, and `cache_control.ttl`; `X-OmniRoute-Compression` accepts `default`, `safe`, `allow-lossy`, and `engine:<id>` echo values; `X-OmniRoute-Dropped-Upstream-Headers` is surfaced in request inspection; and HTTP `413`/`415` and `503 chat_admission_busy` structured envelopes are parsed.
 
 ## OMP 19.8.13–19.8.14
 

@@ -77,6 +77,11 @@ export function explainRequest(row:RequestRecord,label:(value:unknown)=>string|u
     }
   }
   if(row.promptCompacted)route.push([replay?'Replayed prompt compaction':'Prompt compacted','Gateway trimmed or omitted messages.']);
+  if(row.droppedUpstreamHeaders!==undefined){
+    const count=row.droppedUpstreamHeaders;
+    route.push([replay?'Replayed dropped upstream headers':'Dropped upstream headers',
+      `Gateway omitted ${measurement(count)} upstream response ${count===1?'header':'headers'} exceeding its forwarding budget.`]);
+  }
   const tokens=tokenBuckets.map(field=>({field,label:tokenLabels[field],...tokenEvidence(row,field)}));
   const final=reportedReplyUsd(row),other=row.discardedAttempts?.reportedUsd;
   const missing=Number(final===undefined)+unpricedDiscards(row.discardedAttempts);
