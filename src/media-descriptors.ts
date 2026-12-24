@@ -9,7 +9,7 @@ export const imageEditProviderOwners:Readonly<Record<string,readonly string[]>>=
   openai:['openai'],
   codex:['codex'],cx:['codex'],
   gemini:['gemini','google'],google:['gemini','google'],
-  antigravity:['antigravity'],ag:['antigravity'],
+  antigravity:['antigravity'],ag:['antigravity'],agy:['antigravity'],
   openrouter:['openrouter'],
   lunaroute:['lunaroute'],lr:['lunaroute'],
   fal:['fal','fal-ai'],

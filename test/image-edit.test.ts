@@ -8,6 +8,7 @@ import {readConfig} from '../src/catalog.ts';
 import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {readReportedCost} from '../src/cost.ts';
 import {registerImageEdit} from '../src/image-edit.ts';
+import {isSupportedImageEditCatalogRow} from '../src/media-descriptors.ts';
 import {runOperation,type Operation} from '../src/operations.ts';
 import {RequestHistory} from '../src/history.ts';
 import {credentialDigest} from '../src/redaction.ts';
@@ -616,6 +617,7 @@ test('multi-provider image edit supports OpenRouter krea/k3-edit, Codex, Gemini,
     ['openrouter/krea/k3-edit','openrouter'],
     ['codex/gpt-image-1.5','codex'],
     ['gemini/gemini-2.5-flash-image','gemini'],
+    ['agy/gemini-2.5-flash-image','antigravity'],
     ['fal/flux-pro-edit','fal'],
     ['leonardo/phoenix-edit','leonardo'],
   ] as const){
@@ -626,5 +628,69 @@ test('multi-provider image edit supports OpenRouter krea/k3-edit, Codex, Gemini,
     assert.equal(h.calls.length,1,editId);
     assert.equal((h.calls[0].body as {model:string}).model,editId);
     assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+  }
+  assert.equal(isSupportedImageEditCatalogRow('agy/gemini-2.5-flash-image',{owned_by:'antigravity'}),true);
+  assert.equal(isSupportedImageEditCatalogRow('agy/gemini-2.5-flash-image',{owned_by:'openai'}),false);
+});
+
+test('image edit preflight enforces PNG-only output for codex/gpt-image-* and 4-image cap for lunaroute/lr',async t=>{
+  // codex/gpt-image-* and cx/gpt-image-* reject jpeg/webp and output_compression, accept png.
+  for(const codexId of ['codex/gpt-image-1.5','cx/gpt-image-1.5']){
+    const h=harness(t);
+    h.settings.row.id=codexId;
+    h.settings.catalogOwner='codex';
+    for(const badArgs of [
+      `${codexId} result.jpg --image input.png -- ${prompt}`,
+      `${codexId} result.jpeg --image input.png --format jpeg -- ${prompt}`,
+      `${codexId} result.webp --image input.png --format webp --compression 80 -- ${prompt}`,
+      `${codexId} result.png --image input.png --compression 80 -- ${prompt}`,
+    ]){
+      await h.run(badArgs);
+    }
+    assert.deepEqual(h.marks,[],`expected preflight rejection for ${codexId}`);
+    assert.deepEqual(h.calls,[],`expected no POST for ${codexId}`);
+    assert.ok(h.notices.some(n=>/codex\/gpt-image-\*.*PNG/i.test(n)),codexId);
+
+    // Native structured tool path also rejects non-png for codex/gpt-image-*.
+    const opNotices:string[]=[];
+    const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,
+      current:()=>true,notify:(msg:string)=>opNotices.push(msg),confirm:async()=>true} as unknown as Operation;
+    await h.action.run(op,{model:codexId,output:'result.webp',images:['input.png'],prompt,format:'webp',compression:75});
+    assert.equal(h.calls.length,0);
+    assert.match(opNotices.at(-1)!,/codex\/gpt-image-\*.*PNG.*No request sent/i);
+
+    // Valid PNG succeeds and omits output_compression.
+    await h.run(`${codexId} result.png --image input.png -- ${prompt}`);
+    assert.equal(h.calls.length,1,codexId);
+    const body=h.calls[0].body as Record<string,unknown>;
+    assert.equal(body.output_format,'png');
+    assert.equal(Object.hasOwn(body,'output_compression'),false);
+  }
+
+  // lunaroute/ and lr/ reject >4 reference images and allow up to 4.
+  for(const lunaId of ['lunaroute/gpt-image-edit','lr/gpt-image-edit']){
+    const h=harness(t);
+    h.settings.row.id=lunaId;
+    h.settings.catalogOwner='lunaroute';
+    for(let i=1;i<=5;i++)h.put(`ref-${i}.png`);
+    const five=Array.from({length:5},(_,i)=>`--image ref-${i+1}.png`).join(' ');
+    await h.run(`${lunaId} result.png ${five} -- ${prompt}`);
+    assert.deepEqual(h.marks,[],`expected 5-image preflight rejection for ${lunaId}`);
+    assert.deepEqual(h.calls,[]);
+    assert.match(h.notices.at(-1)!,/at most 4 reference images.*No request sent/i);
+
+    // Native structured tool path also enforces the 4-image cap.
+    const opNotices:string[]=[];
+    const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,
+      current:()=>true,notify:(msg:string)=>opNotices.push(msg),confirm:async()=>true} as unknown as Operation;
+    await h.action.run(op,{model:lunaId,output:'result.png',images:['ref-1.png','ref-2.png','ref-3.png','ref-4.png','ref-5.png'],prompt});
+    assert.equal(h.calls.length,0);
+    assert.match(opNotices.at(-1)!,/at most 4 reference images.*No request sent/i);
+
+    // 4 reference images succeed.
+    const four=Array.from({length:4},(_,i)=>`--image ref-${i+1}.png`).join(' ');
+    await h.run(`${lunaId} result.png ${four} -- ${prompt}`);
+    assert.equal(h.calls.length,1,lunaId);
+    assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,4);
   }
 });

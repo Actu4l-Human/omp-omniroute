@@ -507,6 +507,9 @@ test('literal upstream tier IDs and unrelated suffixes retain explicit capabilit
     chat({id:'dva/claude-opus-5-low',owned_by:'devin-cli-agentic'}),
     chat({id:'agy/claude-sonnet-5-5-medium',owned_by:'antigravity'}),
     chat({id:'agy/claude-opus-5-6-high',owned_by:'antigravity'}),
+    chat({id:'ag/claude-opus-5-5-xhigh',owned_by:'antigravity'}),
+    chat({id:'antigravity/claude-sonnet-5-6-xhigh',owned_by:'antigravity'}),
+    chat({id:'agy/claude-haiku-5-5-xhigh',owned_by:'agy'}),
     chat({id:'other/claude-opus-5-5-high',owned_by:'devin-desktop'}),
     chat({id:'vendor/chat-high'}),chat({id:'vendor/claude-lookalike-high'}),
   ]};
@@ -1603,4 +1606,27 @@ test('untyped OpenRouter Google Lyria and Gemini image rows never leak into chat
     'openrouter/google/gemini-2.5-flash-image':{type:'chat'},
   });
   assert.deepEqual(overridden.models.map(m=>[m.id,m.kind,m.api]),[['openrouter/google/gemini-2.5-flash-image','chat','openai-completions']]);
+});
+
+test('direct Mistral 5 nano and flash chat rows restrict samplingParameters to top_p without affecting other routes',()=>{
+  const data=[
+    chat({id:'mistral/mistral-5-nano',owned_by:'mistral'}),
+    chat({id:'mistral/mistral-5-flash',owned_by:'mistral'}),
+    chat({id:'mistral/mistral-5-0-nano',owned_by:'mistral'}),
+    chat({id:'mistral/mistral-5-0-flash',owned_by:'mistral'}),
+    chat({id:'mistral/mistral-5-nano',owned_by:'mistral',custom:true}),
+    chat({id:'mistral/mistral-5-flash',owned_by:'combo'}),
+    chat({id:'openrouter/mistral/mistral-5-nano',owned_by:'openrouter'}),
+    chat({id:'mistral/mistral-large-4',owned_by:'mistral'}),
+  ];
+  const {models}=mapCatalog({data},config());
+  assert.deepEqual(models.slice(0,4).map(m=>[m.id,openAICompat(m).samplingParameters]),[
+    ['mistral/mistral-5-nano',['top_p']],
+    ['mistral/mistral-5-flash',['top_p']],
+    ['mistral/mistral-5-0-nano',['top_p']],
+    ['mistral/mistral-5-0-flash',['top_p']],
+  ]);
+  for(const model of models.slice(4)){
+    assert.equal('samplingParameters' in openAICompat(model),false,model.id);
+  }
 });

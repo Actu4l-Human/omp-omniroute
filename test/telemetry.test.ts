@@ -1350,3 +1350,64 @@ test('video drilldown accepts up to 4 comma-separated handles and modality bridg
   b2.response({status:200,headers:{'x-omniroute-modality-bridge':tooLongBridge}});
   assert.equal(b2.finish({stopReason:'stop'},10).modalityBridge,undefined);
 });
+
+test('observer captures subscription_sharing_usage_limit_exceeded stream error and between_tools reasoning mode',()=>{
+  for(const frame of [
+    {error:{type:'rate_limit_error',code:'subscription_sharing_usage_limit_exceeded',message:'PRIVATE quota detail'}},
+    {type:'response.failed',response:{status:'failed',error:{type:'rate_limit_error',code:'subscription_sharing_usage_limit_exceeded'}}},
+    {type:'error',error:{type:'rate_limit_error',code:'subscription_sharing_usage_limit_exceeded'}},
+  ]){
+    const o=createRequestObserver('codex/gpt-5.4','estimated',0);
+    o.response({status:200,headers:{}});
+    o.sse(JSON.stringify(frame));
+    const r=o.finish({stopReason:'error'},15);
+    assert.equal(r.inStreamFailure,true);
+    assert.equal(r.streamErrorCode,'subscription_sharing_usage_limit_exceeded');
+    assert.doesNotMatch(JSON.stringify(r),/PRIVATE/);
+  }
+
+  // Anthropic between_tools thinking mode (OMP supportsBetweenToolsThinking).
+  const anthropic=createRequestObserver('cc/claude-sonnet-5-5','estimated',0);
+  anthropic.payload({thinking:{type:'between_tools'},output_config:{effort:'high'}});
+  anthropic.response({status:200,headers:{}});
+  assert.deepEqual(anthropic.finish({stopReason:'stop'},10).requestedReasoning,{mode:'between_tools'});
+
+  const explicit=createRequestObserver('cc/claude-sonnet-5-5','estimated',0);
+  explicit.payload({reasoning:{mode:'between_tools',effort:'low'}});
+  explicit.response({status:200,headers:{}});
+  assert.deepEqual(explicit.finish({stopReason:'stop'},10).requestedReasoning,{mode:'between_tools',effort:'low'});
+});
+
+test('observer records model_shutdown (410) and model_not_found (404) rejections on matching HTTP or SSE status only',()=>{
+  for(const [code,status,wrongStatus] of [
+    ['model_shutdown',410,404],
+    ['model_not_found',404,410],
+  ] as const){
+    const httpObs=createRequestObserver('retired/model','unknown',0);
+    httpObs.payload({});
+    httpObs.failedResponse(status);
+    httpObs.noteModelUnavailable(code);
+    assert.equal(httpObs.modelUnavailable,true,code);
+    assert.equal(httpObs.modelRejectionCode,code,code);
+    assert.equal(httpObs.finish({stopReason:'error'},10).gatewayErrorCode,code,code);
+
+    // Mismatched status must not record the rejection.
+    const wrongObs=createRequestObserver('retired/model','unknown',0);
+    wrongObs.payload({});
+    wrongObs.failedResponse(wrongStatus);
+    wrongObs.noteModelUnavailable(code);
+    assert.equal(wrongObs.modelUnavailable,false,`wrong status for ${code}`);
+    assert.equal(wrongObs.modelRejectionCode,undefined,`wrong status for ${code}`);
+    assert.equal(wrongObs.finish({stopReason:'error'},10).gatewayErrorCode,undefined,`wrong status for ${code}`);
+
+    // Matching in-stream SSE failure records both streamErrorCode and gatewayErrorCode.
+    const sseObs=createRequestObserver('retired/model','unknown',0);
+    sseObs.payload({});
+    sseObs.response({status:200,headers:{}});
+    sseObs.sse(JSON.stringify({error:{code,status}}));
+    const rec=sseObs.finish({stopReason:'error'},10);
+    assert.equal(rec.inStreamFailure,true,code);
+    assert.equal(rec.streamErrorCode,code,code);
+    assert.equal(rec.gatewayErrorCode,code,code);
+  }
+});

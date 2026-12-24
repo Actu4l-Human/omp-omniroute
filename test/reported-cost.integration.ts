@@ -4,6 +4,7 @@ import type {RequestRecord} from '../src/telemetry.ts';
 import {RequestHistory} from '../src/history.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import { createOmniRouteStream,rejectRedirects } from '../src/reported-cost.ts';
+import {MODEL_NOT_FOUND_MESSAGE,MODEL_SHUTDOWN_MESSAGE} from '../src/gateway.ts';
 import type { AssistantMessage, Model, Context, Effort, SimpleStreamOptions } from '@oh-my-pi/pi-ai';
 import {installOmniRoute} from '../src/install.ts';
 import {pinGateway} from '../src/local-store.ts';
@@ -4624,4 +4625,159 @@ test('StreamOptions.oneOff excludes one-off calls sharing the primary wire ID fr
     const status=await owner.command('status');
     expect(status).not.toMatch(/gateway rejected|rejected by the gateway|model_not_supported/i);
   });
+},10000);
+
+test('stickySessions pseudonymizes cacheAffinitySessionId on OpenAI lanes, clears it on Messages, and always redacts it',async()=>{
+  const rawSession='raw-fork-child-uuid-9991';
+  const rawAffinity='raw-cache-affinity-uuid-7773';
+  const expectedAffinityTag=expectedTag(rawAffinity);
+  const seenOptions:Record<string,{cacheAffinitySessionId?:string;promptCacheKey?:string;metadataUserId?:unknown}>={};
+  // 1. Verify exact native options forwarded to each transport under stickySessions=true (compatible with 19.8.10+).
+  const observations:RequestRecord[]=[];
+  const adapter=createOmniRouteStream({
+    getSettings:()=>({...noControls,reportedCost:false,inspectRequests:true,stickySessions:true}),
+    onRequest:r=>observations.push(r),
+  },{
+    streamOpenAICompletions:(target,_ctx,opts)=>{
+      seenOptions['openai-completions']={cacheAffinitySessionId:opts?.cacheAffinitySessionId,promptCacheKey:opts?.promptCacheKey,metadataUserId:opts?.metadata?.user_id};
+      return builtins.streamOpenAICompletions(target,context,{...opts,fetch:async(url,init)=>opts!.fetch!(url,init)});
+    },
+    streamOpenAIResponses:(_target,_ctx,opts)=>{
+      seenOptions['openai-responses']={cacheAffinitySessionId:opts?.cacheAffinitySessionId,promptCacheKey:opts?.promptCacheKey,metadataUserId:opts?.metadata?.user_id};
+      return builtins.streamOpenAICompletions({...model,baseUrl:'http://127.0.0.1:20128/v1'},context,{apiKey:'fixture-key',fetch:opts!.fetch});
+    },
+    streamAnthropic:(_target,_ctx,opts)=>{
+      seenOptions['anthropic-messages']={cacheAffinitySessionId:opts?.cacheAffinitySessionId,promptCacheKey:opts?.promptCacheKey,metadataUserId:opts?.metadata?.user_id};
+      return builtins.streamOpenAICompletions({...model,baseUrl:'http://127.0.0.1:20128/v1'},context,{apiKey:'fixture-key',fetch:opts!.fetch});
+    },
+  });
+  const okReply=()=>new Response(
+    frame({id:'r',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}})+'data: [DONE]\n\n',
+    {headers:{'content-type':'text/event-stream','x-omniroute-model':`leak/${rawAffinity}`,'x-omniroute-decision':`affinity=${rawAffinity}`}},
+  );
+  const models:Model<any>[]=[
+    {...model,api:'openai-completions',baseUrl:'http://127.0.0.1:20128/v1'},
+    buildModel({...model,id:'fixture-resp',api:'openai-responses',baseUrl:'http://127.0.0.1:20128/v1'}),
+    buildModel({...model,id:'cc/claude-sonnet-5-5',api:'anthropic-messages',baseUrl:'http://127.0.0.1:20128/v1'}),
+  ];
+  for(const target of models){
+    const events=adapter(target,context,{
+      apiKey:'fixture-key',
+      sessionId:rawSession,
+      cacheAffinitySessionId:rawAffinity,
+      promptCacheKey:rawAffinity,
+      metadata:{user_id:JSON.stringify({session_id:rawAffinity})},
+      fetch:async()=>okReply(),
+    });
+    for await(const _ of events){}
+    const res=await events.result();
+    expect(res.stopReason).toBe('stop');
+    expect(res.upstreamModel).toBeUndefined();
+  }
+  expect(seenOptions['openai-completions']).toEqual({
+    cacheAffinitySessionId:expectedAffinityTag,
+    promptCacheKey:expectedAffinityTag,
+    metadataUserId:JSON.stringify({session_id:expectedAffinityTag}),
+  });
+  expect(seenOptions['openai-responses']).toEqual({
+    cacheAffinitySessionId:expectedAffinityTag,
+    promptCacheKey:expectedAffinityTag,
+    metadataUserId:JSON.stringify({session_id:expectedAffinityTag}),
+  });
+  expect(seenOptions['anthropic-messages']).toEqual({
+    cacheAffinitySessionId:undefined,
+    promptCacheKey:expectedAffinityTag,
+    metadataUserId:JSON.stringify({session_id:expectedAffinityTag}),
+  });
+  expect(observations).toHaveLength(3);
+  for(const rec of observations){
+    expect(JSON.stringify(rec)).not.toContain(rawAffinity);
+    expect(JSON.stringify(rec)).not.toContain(rawSession);
+  }
+
+  // 2. Verify real builtins wire requests never leak raw cacheAffinitySessionId under stickySessions=true,
+  //    and reflected headers still redact it even when stickySessions=false.
+  const sentHeaders:Headers[]=[];
+  const sentBodies:string[]=[];
+  const realAdapter=createOmniRouteStream({
+    getSettings:()=>({...noControls,reportedCost:false,inspectRequests:true,stickySessions:true}),
+  });
+  for(const target of [
+    {...model,api:'openai-completions',baseUrl:'http://127.0.0.1:20128/v1'},
+    buildModel({...model,id:'cc/claude-sonnet-5-5',api:'anthropic-messages',baseUrl:'http://127.0.0.1:20128/v1'}),
+  ] as Model<any>[]){
+    const events=realAdapter(target,context,{
+      apiKey:'fixture-key',
+      sessionId:rawSession,
+      cacheAffinitySessionId:rawAffinity,
+      fetch:async(_url,init)=>{
+        sentHeaders.push(new Headers(init?.headers));
+        sentBodies.push(typeof init?.body==='string'?init.body:'');
+        if(target.api==='anthropic-messages'){
+          return new Response(
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"cc/claude-sonnet-5-5","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n'+
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'+
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            {headers:{'content-type':'text/event-stream'}},
+          );
+        }
+        return okReply();
+      },
+    });
+    for await(const _ of events){}
+    expect((await events.result()).stopReason).toBe('stop');
+  }
+  for(const h of sentHeaders)expect(JSON.stringify([...h.entries()])).not.toContain(rawAffinity);
+  for(const b of sentBodies)expect(b).not.toContain(rawAffinity);
+
+  let nonStickyRecord:RequestRecord|undefined;
+  const nonSticky=createOmniRouteStream({
+    getSettings:()=>({...noControls,reportedCost:false,inspectRequests:true,stickySessions:false}),
+    onRequest:r=>{nonStickyRecord=r;},
+  });
+  const nonStickyEvents=nonSticky({...model,baseUrl:'http://127.0.0.1:20128/v1'},context,{
+    apiKey:'fixture-key',
+    cacheAffinitySessionId:rawAffinity,
+    fetch:async()=>okReply(),
+  });
+  for await(const _ of nonStickyEvents){}
+  expect((await nonStickyEvents.result()).upstreamModel).toBeUndefined();
+  expect(JSON.stringify(nonStickyRecord)).not.toContain(rawAffinity);
+},10000);
+
+test('chat responses attribute HTTP 410 model_shutdown and 404 model_not_found cleanly without misclassifying other statuses',async()=>{
+  for(const [status,body,expectedCode,expectedMessage] of [
+    [410,{error:{code:'model_shutdown',message:'private-shutdown-detail'}},'model_shutdown',MODEL_SHUTDOWN_MESSAGE],
+    [410,{code:'model_shutdown',message:'private-shutdown-top'},'model_shutdown',MODEL_SHUTDOWN_MESSAGE],
+    [404,{error:{code:'model_not_found',message:'private-not-found-detail'}},'model_not_found',MODEL_NOT_FOUND_MESSAGE],
+    [404,{error:{code:'not_found',message:'unrelated-404'}},undefined,undefined],
+    [410,{error:{code:'PROVIDER_RETIRED',message:'unrelated-410'}},undefined,undefined],
+  ] as const){
+    let observed:RequestRecord|undefined;
+    const adapter=createOmniRouteStream({
+      getSettings:()=>({...noControls,reportedCost:false,inspectRequests:true}),
+      onRequest:r=>{observed=r;},
+    });
+    const events=adapter({...model,baseUrl:'http://127.0.0.1:20128/v1'},context,{
+      apiKey:'fixture-key',
+      maxHttpAttempts:1,
+      signal:AbortSignal.timeout(2500),
+      fetch:async()=>Response.json(body,{status}),
+    });
+    let errorEvent:AssistantMessage|undefined;
+    for await(const event of events)if(event.type==='error')errorEvent=event.error;
+    const result=await events.result();
+    expect(result.stopReason).toBe('error');
+    if(expectedCode){
+      expect(result.errorMessage).toBe(expectedMessage);
+      expect(result.errorClassificationMessage).toBe(expectedMessage);
+      expect(result.errorId).toBe(status);
+      expect(errorEvent?.errorMessage).toBe(expectedMessage);
+      expect(observed?.gatewayErrorCode).toBe(expectedCode);
+      expect(JSON.stringify(observed)).not.toContain('private-');
+    }else{
+      expect(observed?.gatewayErrorCode).toBeUndefined();
+      expect(result.errorMessage).not.toMatch(/model_shutdown|model_not_found/);
+    }
+  }
 },10000);

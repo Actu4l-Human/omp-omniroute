@@ -27,7 +27,7 @@ import {catalogAccepted} from './catalog-acceptance.ts';
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
 const usage='Usage: /omniroute media edit <provider/image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
-const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each); a PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
+const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 4 for lunaroute/lr); a PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/gpt-image-* requires PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
 const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
 class EditRefusal extends Error {}
 type Format='png'|'jpeg'|'webp';
@@ -84,6 +84,18 @@ function structuredEdit(input:Record<string,unknown>){
     if(value!==undefined)words.push(flag,String(value));
   }
   return imageOptions(words,prompt);
+}
+
+const isCodexGptImage=(id:string)=>/^(?:codex|cx)\/gpt-image-/i.test(id);
+const isLunaRouteImage=(id:string)=>/^(?:lunaroute|lr)\//i.test(id);
+
+function providerEditConstraintError(command:Command):string|undefined {
+  if(isCodexGptImage(command.id) && command.format!=='png'){
+    return 'codex/gpt-image-* models only support PNG output (output_format: png; output_compression is unsupported).';
+  }
+  if(isLunaRouteImage(command.id) && command.paths.length>4){
+    return 'LunaRoute image edit models accept at most 4 reference images.';
+  }
 }
 
 function imageOptions(words:string[],prompt:string):Command|undefined{
@@ -357,6 +369,8 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         }finally{running=undefined;}
       }else command=parseCommand(args.trimStart().slice(deferred?'--background'.length:0).trimStart());
       if(!command)return ctx.ui.notify(`Invalid image edit arguments. No request sent.\n${help}`,'warning');
+      const constraint=providerEditConstraintError(command);
+      if(constraint)return ctx.ui.notify(`${constraint} No request sent.`,'warning');
       if(deferred){
         if(!background)return ctx.ui.notify('Background jobs are unavailable.','warning');
         const request=command;
@@ -368,6 +382,8 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
   return {...imageEditDescriptor,async run(op,input){
     const command=structuredEdit(input);
     if(!command){op.notify('Invalid image model, path, mask or format options. No request sent.','warning');return;}
+    const constraint=providerEditConstraintError(command);
+    if(constraint){op.notify(`${constraint} No request sent.`,'warning');return;}
     await run(op.ctx,command,op);
   }};
 

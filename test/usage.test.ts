@@ -1298,3 +1298,20 @@ test('mergeSelfStatus parses usage.daily and usage.weekly with listPriceUsd even
  assert.match(weekly?.notes?.join(' ')??'',/List-price total: \$32/);
  assert.match(r.notes?.join(' ')??'',/daily list-price: 4\.5.*weekly list-price: 32/);
 });
+
+test('usage account plan allowlist accepts Go, Pro Lite, Pro Max, ChatGPT Team, Edu and Education badges',async()=>{
+ const validPlans=[
+  'Go','Pro Lite','ProLite','Pro Max','ProMax','ChatGPT Team','ChatGPTTeam','Edu','Education',
+  'ChatGPT Go','Codex Pro Lite','Codex Pro Max','Codex Edu','ChatGPT Education',
+ ];
+ const providers=validPlans.map((plan,i)=>({
+  provider:'codex',connectionId:`conn-${i}`,plan,quotas:{weekly:{usedPercentage:10}},
+ }));
+ providers.push({provider:'codex',connectionId:'conn-bad',plan:'private-internal-plan',quotas:{weekly:{usedPercentage:10}}});
+ const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,providers}));
+ const notes=r.limits.flatMap(l=>l.notes??[]);
+ for(const plan of validPlans){
+  assert.ok(notes.includes(`Plan: ${plan}.`),`expected plan badge for ${plan}`);
+ }
+ assert.ok(!notes.some(n=>n.includes('private-internal-plan')));
+});
