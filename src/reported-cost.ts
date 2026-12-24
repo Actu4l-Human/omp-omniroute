@@ -7,7 +7,7 @@ import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {auxiliaryOwner} from './session-routing.ts';
-import {asRecord,MODEL_UNAVAILABLE_MESSAGE,readChatModelRejection} from './gateway.ts';
+import {asRecord,chatModelRejectionMessage,chatModelRejectionStatus,readChatModelRejection} from './gateway.ts';
 import {buildRequestHeaders,confirmedCacheHit,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
 export interface AdapterSettings extends RequestControls {
@@ -287,6 +287,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     const controls=usesChatControls(settings);
     const sessionId=options.sessionId??(controls||deps.wrapFetch?deps.getSessionId?.():undefined);
     const parentSessionId=options.parentSessionId;
+    const cacheAffinitySessionId=options.cacheAffinitySessionId;
     const sideOwner=auxiliaryOwner(sessionId);
     const summaryOwner=sessionId?.endsWith(STEP_SUMMARY_SUFFIX)?sessionId.slice(0,-STEP_SUMMARY_SUFFIX.length):undefined;
     const priority=settings.backgroundPriority && (deps.isBackground || !!parentSessionId || !!options.parentProviderSessionState || !!summaryOwner || options.oneOff===true)?'background':undefined;
@@ -298,17 +299,18 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
       // from these options after merging headers. Keep independent cache keys intact.
       if(sessionId)nativeOptions.sessionId=headers?.['X-Session-Id'];
       if(parentSessionId)nativeOptions.parentSessionId=model.api==='anthropic-messages'?undefined:sessionTag(parentSessionId);
+      if(cacheAffinitySessionId)nativeOptions.cacheAffinitySessionId=model.api==='anthropic-messages'?undefined:sessionTag(cacheAffinitySessionId);
       // Handoff and /tan can use a rotated owner's wire ID without a parent
       // option, independently of the affinity inherited by the transcript.
       const key=options.promptCacheKey;
-      if(key&&(key===sessionId||key===parentSessionId||key===inheritedKey||key===sideOwner)){
+      if(key&&(key===sessionId||key===parentSessionId||key===cacheAffinitySessionId||key===inheritedKey||key===sideOwner)){
         nativeOptions.promptCacheKey=sessionTag(key);
       }
       // OMP's non-Anthropic provider metadata is exactly this single-field JSON
       // string. Don't parse, rewrite, or discard independently supplied user IDs.
       const userId=options.metadata?.user_id;
       if(typeof userId==='string'){
-        const owner=[sessionId,parentSessionId,sideOwner,summaryOwner].find(id=>id&&userId===JSON.stringify({session_id:id}));
+        const owner=[sessionId,parentSessionId,cacheAffinitySessionId,sideOwner,summaryOwner].find(id=>id&&userId===JSON.stringify({session_id:id}));
         if(owner)nativeOptions.metadata={...options.metadata,user_id:JSON.stringify({session_id:sessionTag(owner)})};
       }
     }
@@ -319,7 +321,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     const output=createAssistantMessageEventStream();
     let secrets:string[]|undefined;
     const getSecrets=()=>secrets??=[...(deps.getSecrets?.()??[]),
-      ...[options.apiKey,sessionId,sideOwner,summaryOwner,parentSessionId,inheritedKey].filter((key):key is string=>typeof key==='string'&&key.length>0)];
+      ...[options.apiKey,sessionId,sideOwner,summaryOwner,parentSessionId,cacheAffinitySessionId,inheritedKey].filter((key):key is string=>typeof key==='string'&&key.length>0)];
     const pricing=settings.inspectRequests?deps.getPricingStatus?.(model.id)??snapshotPricing(model):undefined;
     const observer=observe?createRequestObserver(model.id,pricing,Date.now(),settings.inspectRequests?getSecrets():[],settings.inspectRequests,model.contextWindow??undefined):undefined;
     const attempts=observer&&attemptAccounting(model,observer,settings.reportedCost,options.onDiscardedAttempt);
@@ -390,10 +392,10 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         if(!base||requestUrl?.origin!==base.origin||response.redirected||(response.url&&responseUrl?.origin!==base.origin))return;
         if(!response.ok){
           observer?.failedRouting(response.headers);
-          if(settings.inspectRequests&&observer&&response.status===400&&(!responseUrl||responseUrl.pathname===requestUrl.pathname)){
+          if(settings.inspectRequests&&observer&&(response.status===400||response.status===404||response.status===410)&&(!responseUrl||responseUrl.pathname===requestUrl.pathname)){
             if(chatPath(base,requestUrl.pathname)){
               return readChatModelRejection(response,init?.signal??(input instanceof Request?input.signal:undefined)).then(code=>{
-                if(code==='model_not_supported')observer.noteModelUnavailable();
+                if(code)observer.noteModelUnavailable(code);
               });
             }
           }
@@ -427,9 +429,12 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         const reason=mediaFence.signal.reason.message;
         return {...message,stopReason:'error',errorMessage:reason,errorClassificationMessage:reason,errorStatus:undefined,errorId:undefined};
       }
-      return message.stopReason==='error'&&observer?.modelUnavailable?{...message,
-        errorMessage:MODEL_UNAVAILABLE_MESSAGE,errorClassificationMessage:MODEL_UNAVAILABLE_MESSAGE,errorId:400,
-      }:message;
+      const rejection=message.stopReason==='error'?observer?.modelRejectionCode:undefined;
+      if(rejection){
+        const reason=chatModelRejectionMessage(rejection);
+        return {...message,errorMessage:reason,errorClassificationMessage:reason,errorId:chatModelRejectionStatus(rejection)};
+      }
+      return message;
     }
     function attribute(message:AssistantMessage):AssistantMessage {
       if(message.stopReason==='error'||message.stopReason==='aborted'||options.signal?.aborted)return message;

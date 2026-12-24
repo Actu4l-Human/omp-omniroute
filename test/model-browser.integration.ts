@@ -683,3 +683,56 @@ test('details display sideTurnCache and omitMaxOutputTokens from host model diag
     expect(details).toContain('Omit max output tokens: Yes');
   });
 });
+
+test('Tern filter input works via overlay onKey, Tab toggle, and clicked onEdit when ctx.ui.custom marks root ownsKeys=true',async()=>{
+  await display(async({term,root,screen})=>{
+    const supportsOwnsKeys='ownsKeys' in root;
+    (root as UiNode & {ownsKeys?:boolean}).ownsKeys=true;
+    const wire=new Reconciler(term.surface,'models',{cols:()=>108,rows:()=>32,hasFeature:()=>false},()=>{});
+    try{
+      const walk=(node:UiNode):UiNode[]=>[node,...node.children().flatMap(walk)];
+      wire.reconcile();
+      term.press('/');
+      const opened=wire.reconcile();
+      const input=walk(root).find(node=>node.kind==='input' && node.key()==='query');
+      expect(input).toBeDefined();
+      const inputId=wire.idOf(input!)!;
+      expect(inputId).toBeDefined();
+      if(supportsOwnsKeys){
+        // OMP 19.8.14 sets ownsKeys=true on ctx.ui.custom roots so Tern does not steal keys from overlay.onKey.
+        expect(opened.ops).not.toContainEqual(['focus',inputId]);
+      }else{
+        expect(opened.ops).toContainEqual(['focus',inputId]);
+      }
+      term.type('Atlas');
+      expect(screen()).toContain('Atlas');
+      expect(screen()).not.toContain('Luna');
+      // Simulate clicking the <input key="query"> in Tern: focusing the current field emits focus and routes edits through onEdit.
+      const activeInput=walk(root).find(node=>node.kind==='input' && node.key()==='query')!;
+      expect(activeInput).toBeDefined();
+      term.focus(activeInput);
+      const focused=wire.reconcile();
+      if(supportsOwnsKeys)expect(focused.ops).toContainEqual(['focus',inputId]);
+      bubbleEvent(pathTo(term.surface.layer(),activeInput),{type:'edit',key:inputId,from:0,to:5,len:5,text:'Luna',cursor:4});
+      expect(screen()).toContain('Luna');
+      expect(screen()).not.toContain('Atlas');
+      // Redaction still runs on direct Tern onEdit pastes.
+      const updatedInput=walk(root).find(node=>node.kind==='input' && node.key()==='query')!;
+      bubbleEvent(pathTo(term.surface.layer(),updatedInput),{type:'edit',key:inputId,from:0,to:4,len:4,text:'https://private.invalid/v1',cursor:26});
+      expect(screen()).not.toContain('private.invalid');
+      // Escape closes editing and restores key handling to the overlay root cleanly.
+      term.focus(root);
+      term.press('escape');
+      expect(walk(root).some(node=>node.kind==='input')).toBe(false);
+      // Tab opens and closes search cleanly under ownsKeys=true.
+      term.press('tab');
+      expect(walk(root).some(node=>node.kind==='input' && node.key()==='query')).toBe(true);
+      term.press('ctrl+u');
+      term.type('Relay');
+      expect(screen()).toContain('Relay');
+      expect(screen()).not.toContain('Atlas');
+      term.press('tab');
+      expect(walk(root).some(node=>node.kind==='input')).toBe(false);
+    }finally{wire.dispose();}
+  });
+});

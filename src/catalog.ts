@@ -274,9 +274,9 @@ function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean 
   if(Object.hasOwn(literalTierProviders,owner)||Object.hasOwn(literalTierProviders,prefix))return false;
   if(directClaude)return true;
   const bare=id.slice(id.lastIndexOf('/')+1);
-  // Antigravity's Claude 5.x low/medium/high tiers are literal upstream IDs, not aliases.
+  // Antigravity's Claude 5.x low/medium/high/xhigh tiers are literal upstream IDs, not aliases.
   if((Object.hasOwn(antigravityProviders,owner)||Object.hasOwn(antigravityProviders,prefix))&&
-    /^claude-(?:opus|sonnet|haiku)-(?:[5-9]|\d{2,})-\d+-(?:low|medium|high)$/i.test(bare))return false;
+    /^claude-(?:opus|sonnet|haiku)-(?:[5-9]|\d{2,})-\d+-(?:xhigh|high|medium|low)$/i.test(bare))return false;
   const base=bare.slice(0,bare.lastIndexOf('-'));
   // modelSpecs matches canonical IDs by prefix (e.g. opus-5-thinking), but not dotted or Bedrock aliases.
   if(/^claude-(?:opus-4-[5-8]|opus-5|sonnet-4-[56]|sonnet-5|haiku-4-5-20251001|haiku-5-5|fable-5)/i.test(base))return true;
@@ -352,6 +352,12 @@ function isRouterModel(id:string,row:Record<string,unknown>):boolean {
 function isSubqChatModel(id:string,owner:string,original:Record<string,unknown>):boolean {
   if(original.custom===true)return false;
   return owner==='subq' || owner==='subquadratic' || /^(?:subq|subquadratic|openrouter\/subquadratic)\//i.test(id);
+}
+// Mistral 5 nano/flash control temperature via reasoning_effort and reject explicit temperature values (OMP PR #23711).
+function isMistral5TopPOnly(id:string,owner:string,original:Record<string,unknown>):boolean {
+  if(original.custom===true)return false;
+  if(owner!=='' && owner!=='mistral')return false;
+  return /^mistral\/mistral-5-(?:0-)?(?:nano|flash)$/i.test(id);
 }
 function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record<string,unknown>):boolean {
   if(api!=='openai-responses' || original.custom===true)return false;
@@ -654,6 +660,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
         ...(fixedEffort ? {supportsReasoningParams:false,omitReasoningEffort:true,reasoningDisableMode:'omit' as const} : {}),
         ...(pinnedEffort ? {extraBody:{reasoning_effort:pinnedEffort}} : {}),
         ...(input.includes('image') && officialFlashVision(id,owner,original,fixedEffort) ? {stripImageInput:false} : {}),
+        ...(api==='openai-completions' && isMistral5TopPOnly(id,owner,original) ? {samplingParameters:['top_p'] as const} : {}),
         ...(routerModel ? {modelRouter:true} : {}),
         ...(encryptedReasoningTrace ? {encryptedReasoningTrace:true} : {}),
         ...(dialsEffort ? {omitReasoningEffort: false, reasoningEffortMap: effortMap,

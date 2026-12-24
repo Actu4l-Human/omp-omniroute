@@ -4,6 +4,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fetchCatalog, mapCatalog, readConfig } from '../src/catalog.ts';
 import { getCatalogPages } from '../src/catalog-pages.ts';
 import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, SpecialtyPermissionError, readChatModelRejection, requestGateway, requestOperation,
+  MODEL_UNAVAILABLE_MESSAGE, MODEL_SHUTDOWN_MESSAGE, MODEL_NOT_FOUND_MESSAGE, chatModelRejectionMessage, chatModelRejectionStatus,
   DRILLDOWN_HANDLE_PATTERN, probeModels, probeCodexWebsocket, getVideoBridgeDrilldown, deleteVideoBridgeDrilldown, deleteCompletedBatches,
   createFishAudioVoice, getFishAudioVoice, updateFishAudioVoice, deleteFishAudioVoice,
   elevenLabsTextToSpeech, elevenLabsSpeechToText, elevenLabsMusic,
@@ -933,5 +934,94 @@ test('Fish Audio CRUD routes enforce SpecialtyPermissionError on HTTP 401 and 40
    assert.doesNotMatch(error.message,/private-detail|model or combo/i);
    return true;
   });
+ }
+});
+
+test('HTTP 410 model_shutdown and HTTP 404 model_not_found classify as model-unavailable with clear guidance',async()=>{
+ assert.equal(chatModelRejectionMessage('model_not_supported'),MODEL_UNAVAILABLE_MESSAGE);
+ assert.equal(chatModelRejectionMessage('model_shutdown'),MODEL_SHUTDOWN_MESSAGE);
+ assert.equal(chatModelRejectionMessage('model_not_found'),MODEL_NOT_FOUND_MESSAGE);
+ assert.equal(chatModelRejectionStatus('model_not_supported'),400);
+ assert.equal(chatModelRejectionStatus('model_shutdown'),410);
+ assert.equal(chatModelRejectionStatus('model_not_found'),404);
+
+ // 410 model_shutdown on non-chat endpoints (nested and top-level) and chat/completions.
+ for(const payload of [
+  {error:{type:'invalid_request_error',code:'model_shutdown',message:'PRIVATE shutdown detail'}},
+  {code:'model_shutdown',message:'PRIVATE shutdown detail'},
+ ]){
+  await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json(payload,{status:410})),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.status,410);
+   assert.equal(e.serviceCode,'model_shutdown');
+   assert.equal(e.message,MODEL_SHUTDOWN_MESSAGE);
+   assert.equal(classifyGatewayError(e),'model-unavailable');
+   assert.doesNotMatch(e.message,/PRIVATE/);
+   return true;
+  });
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(payload,{status:410}),
+   'chat/completions',{method:'POST',body:{model:'mistral/codestral-latest',messages:[{role:'user',content:'hi'}]}}),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.status,410);
+   assert.equal(e.serviceCode,'model_shutdown');
+   assert.equal(e.message,MODEL_SHUTDOWN_MESSAGE);
+   assert.equal(classifyGatewayError(e),'model-unavailable');
+   assert.doesNotMatch(e.message,/PRIVATE/);
+   return true;
+  });
+ }
+
+ // 404 model_not_found on chat/completions and on operation lookup.
+ const notFoundPayload={error:{type:'invalid_request_error',code:'model_not_found',message:'PRIVATE retired detail'}};
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(notFoundPayload,{status:404}),
+  'chat/completions',{method:'POST',body:{model:'retired/model',messages:[{role:'user',content:'hi'}]}}),e=>{
+  assert.ok(e instanceof GatewayError);
+  assert.equal(e.status,404);
+  assert.equal(e.serviceCode,'model_not_found');
+  assert.equal(e.message,MODEL_NOT_FOUND_MESSAGE);
+  assert.equal(classifyGatewayError(e),'model-unavailable');
+  assert.doesNotMatch(e.message,/PRIVATE/);
+  return true;
+ });
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(notFoundPayload,{status:404}),
+  'models/retired/model',{method:'GET'}),e=>{
+  assert.ok(e instanceof GatewayError);
+  assert.equal(e.status,404);
+  assert.equal(e.serviceCode,'model_not_found');
+  assert.equal(classifyGatewayError(e),'model-unavailable');
+  return true;
+ });
+
+ // Mismatched status/code combinations stay 'invalid'.
+ for(const [status,serviceCode] of [
+  [400,'model_shutdown'],[404,'model_shutdown'],[410,'model_not_found'],[400,'model_not_found'],
+  [404,'not_found'],[410,'PROVIDER_RETIRED'],[404,undefined],
+ ] as const){
+  const err=new GatewayError('fixture','http',status,undefined,serviceCode);
+  assert.equal(classifyGatewayError(err),'invalid',`${status}:${serviceCode}`);
+ }
+});
+
+test('readChatModelRejection detects HTTP 410 model_shutdown and HTTP 404 model_not_found without consuming the body',async()=>{
+ const cases:{body:string;status:number;want?:string}[]=[
+  {status:410,body:JSON.stringify({error:{type:'invalid_request_error',code:'model_shutdown',message:'PRIVATE'}}),want:'model_shutdown'},
+  {status:410,body:JSON.stringify({type:'error',error:{type:'invalid_request_error',code:'model_shutdown',message:'PRIVATE'}}),want:'model_shutdown'},
+  {status:410,body:JSON.stringify({code:'model_shutdown'}),want:'model_shutdown'},
+  {status:410,body:JSON.stringify({code:'model_shutdown',error:{code:'other'}})},
+  {status:410,body:JSON.stringify({error:{code:'PROVIDER_RETIRED'}})},
+  {status:410,body:JSON.stringify({error:{code:'model_not_found'}})},
+  {status:404,body:JSON.stringify({error:{type:'invalid_request_error',code:'model_not_found',message:'PRIVATE'}}),want:'model_not_found'},
+  {status:404,body:JSON.stringify({type:'error',error:{type:'invalid_request_error',code:'model_not_found',message:'PRIVATE'}}),want:'model_not_found'},
+  {status:404,body:JSON.stringify({code:'model_not_found'})},
+  {status:404,body:JSON.stringify({error:{code:'not_found'}})},
+  {status:404,body:JSON.stringify({error:{code:'model_shutdown'}})},
+  {status:400,body:JSON.stringify({error:{code:'model_shutdown'}})},
+  {status:400,body:JSON.stringify({error:{code:'model_not_found'}})},
+ ];
+ for(const {body,status,want} of cases){
+  const response=new Response(body,{status,headers:{'content-type':'application/json'}});
+  assert.equal(await readChatModelRejection(response),want,`${status} ${body}`);
+  assert.equal(response.bodyUsed,false);
+  assert.equal(await response.text(),body);
  }
 });

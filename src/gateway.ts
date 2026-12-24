@@ -1,7 +1,8 @@
 import type { Config } from './catalog.ts';
 import {containsCredential,stripDisplayControls,validCredential} from './redaction.ts';
-import {DRILLDOWN_HANDLE_PATTERN,operationHints,type GatewayHints} from './telemetry.ts';
+import {DRILLDOWN_HANDLE_PATTERN,operationHints,type ChatModelRejectionCode,type GatewayHints} from './telemetry.ts';
 export {DRILLDOWN_HANDLE_PATTERN};
+export type {ChatModelRejectionCode};
 import {mediaBill} from './media-billing.ts';
 import {isQueryModelId,validModelQuery} from './model-query-input.ts';
 export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
@@ -16,7 +17,7 @@ const policyErrors={
 type GatewayPolicyCode=keyof typeof policyErrors;
 // Only expose a stable protocol code, never a server-supplied message or identifier.
 const operationErrors:Record<string,true>={
-  model_not_found:true,persistent_stale_discovery:true,persistent_access_revoked:true,persistent_not_offered:true,persistent_version_mismatch:true,
+  model_not_found:true,model_shutdown:true,persistent_stale_discovery:true,persistent_access_revoked:true,persistent_not_offered:true,persistent_version_mismatch:true,
   persistent_unsupported_transport:true,persistent_steering_unsupported:true,connection_unavailable:true,not_found:true,
   PROVIDER_RETIRED:true,resource_pressure:true,
   LEASE_SCOPE_REQUIRED:true,LEASE_KEY_CONFIGURATION_INVALID:true,LEASE_CAPACITY_UNAVAILABLE:true,LEASE_FENCE_STALE:true,
@@ -27,6 +28,18 @@ const errorReasons:Record<string,true>={
   upstream_provider_unconfigured:true,
 };
 export const MODEL_UNAVAILABLE_MESSAGE='Model unavailable on this gateway route (model_not_supported)';
+export const MODEL_SHUTDOWN_MESSAGE='Model has been shut down and retired (model_shutdown, HTTP 410). Refresh the catalog or switch to a replacement model.';
+export const MODEL_NOT_FOUND_MESSAGE='Model not found or no longer available on this gateway route (model_not_found, HTTP 404). Refresh the catalog or check model visibility.';
+export function chatModelRejectionMessage(code:ChatModelRejectionCode):string {
+  if(code==='model_shutdown')return MODEL_SHUTDOWN_MESSAGE;
+  if(code==='model_not_found')return MODEL_NOT_FOUND_MESSAGE;
+  return MODEL_UNAVAILABLE_MESSAGE;
+}
+export function chatModelRejectionStatus(code:ChatModelRejectionCode):400|404|410 {
+  if(code==='model_shutdown')return 410;
+  if(code==='model_not_found')return 404;
+  return 400;
+}
 export class GatewayError extends Error {
   readonly code: GatewayErrorCode;
   readonly status?: number;
@@ -65,7 +78,11 @@ export type GatewayFailure = 'unauthorized' | 'unreachable' | 'invalid' | 'model
 /** Coarse, display-safe classification of a gateway failure. Cancellation and foreign errors are not gateway failures. */
 export function classifyGatewayError(error: unknown): GatewayFailure | undefined {
   if(!(error instanceof GatewayError) || error.code==='cancelled') return undefined;
-  if(error.code==='http' && error.status===400 && error.serviceCode==='model_not_supported') return 'model-unavailable';
+  if(error.code==='http' && (
+    error.status===400 && error.serviceCode==='model_not_supported' ||
+    error.status===410 && error.serviceCode==='model_shutdown' ||
+    error.status===404 && error.serviceCode==='model_not_found'
+  )) return 'model-unavailable';
   if(error.code==='http' && (error.status===401 || error.status===403)) return 'unauthorized';
   if(error.code==='timeout' || error.code==='network') return 'unreachable';
   if(error.code==='http' && error.status!==undefined && (error.status===408 || error.status===429 || error.status>=500)) return 'unreachable';
@@ -564,13 +581,17 @@ function hasJsonErrorBody(response:Response):boolean {
   return /^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type')??'');
 }
 
-function modelRejection(status:number,payload:unknown):'model_not_supported'|undefined {
-  if(status===400 && asRecord(asRecord(payload)?.error)?.code==='model_not_supported')return 'model_not_supported';
+function modelRejection(status:number,payload:unknown):ChatModelRejectionCode|undefined {
+  const envelope=asRecord(payload),err=asRecord(envelope?.error);
+  const code=err?.code??(status===410?envelope?.code:undefined);
+  if(status===400 && code==='model_not_supported')return 'model_not_supported';
+  if(status===410 && code==='model_shutdown')return 'model_shutdown';
+  if(status===404 && code==='model_not_found')return 'model_not_found';
 }
 
 /** Inspect only the clone; the SDK still owns the real body and its cancellation. */
-export async function readChatModelRejection(response:Response,signal?:AbortSignal):Promise<'model_not_supported'|undefined> {
-  if(response.status!==400 || signal?.aborted || !hasJsonErrorBody(response) || response.bodyUsed ||
+export async function readChatModelRejection(response:Response,signal?:AbortSignal):Promise<ChatModelRejectionCode|undefined> {
+  if((response.status!==400 && response.status!==404 && response.status!==410) || signal?.aborted || !hasJsonErrorBody(response) || response.bodyUsed ||
     !response.body || response.body.locked || Number(response.headers.get('content-length'))>MAX_ERROR_BYTES)return;
   const deadline=new AbortController();
   const observed=signal?AbortSignal.any([signal,deadline.signal]):deadline.signal;
@@ -627,7 +648,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
         if(permissionScope)return new SpecialtyPermissionError(401,permissionScope);
       }
       const rejection=chatCompletions?modelRejection(status,payload):undefined;
-      if(rejection)return new GatewayError(MODEL_UNAVAILABLE_MESSAGE,'http',400,undefined,rejection);
+      if(rejection)return new GatewayError(chatModelRejectionMessage(rejection),'http',status,undefined,rejection);
       const code=err?.code??(status===410?envelope?.code:undefined);
       const rawReason=err?.reason??envelope?.reason;
       const reason=typeof rawReason==='string' && Object.hasOwn(errorReasons,rawReason)?rawReason:undefined;
@@ -644,6 +665,9 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       }
       if(status===410 && code==='PROVIDER_RETIRED'){
         return new GatewayError('OmniRoute provider retired (PROVIDER_RETIRED, HTTP 410)','http',410,undefined,'PROVIDER_RETIRED');
+      }
+      if(status===410 && code==='model_shutdown'){
+        return new GatewayError(MODEL_SHUTDOWN_MESSAGE,'http',410,undefined,'model_shutdown');
       }
       if(status===503 && code==='resource_pressure'){
         const detail=reason==='background_shed'?'resource_pressure: background_shed':'resource_pressure';

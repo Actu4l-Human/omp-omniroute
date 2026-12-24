@@ -105,7 +105,7 @@ const accountUnavailableReasons:Readonly<Record<string,string>>={connection_look
  not_supported:'This provider/account does not support upstream quotas.',fetch_failed:'The provider quota refresh failed.',
  not_available:'The provider did not return quota windows.'};
 // Plan can contain arbitrary upstream text, not only plan names. Show known names, never account labels.
-const planPattern=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|plus|pro\+?|max(?: (?:5x|20x))?|team|teams|business|enterprise|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
+const planPattern=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|go|plus|pro\+?|pro ?lite|pro ?max|max(?: (?:5x|20x))?|chatgpt ?team|team|teams|business|enterprise|edu|education|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
 const accountDisplayOnly=new WeakSet<UsageLimit>();
 /** Whether a row explains the account instead of measuring a quota window. */
 export const isAccountNotice=(row:UsageLimit):boolean=>accountDisplayOnly.has(row);

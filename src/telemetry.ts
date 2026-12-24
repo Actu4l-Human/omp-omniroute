@@ -13,7 +13,7 @@ const CLAUDE_SPEEDS=['fast','standard'] as const;
 // OMP's sticky provider-session serialization changes on our native transports.
 const PROVIDER_LATCHES=['strict-tools','cache-control','cache-control-options','image-cap','thinking-prefix-drop',
   'encrypted-reasoning','native-history','thinking-replay','unsigned-thinking-replay','fast-mode','additional-tools'] as const;
-const REASONING_MODES=['adaptive','enabled','disabled','pro','off','none'] as const;
+const REASONING_MODES=['adaptive','enabled','disabled','between_tools','pro','off','none'] as const;
 const REASONING_EFFORTS=['off','none','minimal','low','medium','high','xhigh','max'] as const;
 const REASONING_SUMMARIES=['auto','concise','detailed'] as const;
 const ACCOUNT_FALLBACK_REASONS=['capacity','stream_early_eof','stream_readiness','empty_content_sibling','pre_response_timeout','upstream_error'] as const;
@@ -33,7 +33,7 @@ type RequestedReasoning={mode?:typeof REASONING_MODES[number];effort?:typeof REA
 /** Responses API events whose `response` envelope reports the served tier and usage. */
 const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.failed','response.done'] as const;
 const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','permission_denied','model_not_found',
-  'model_not_supported','model_shutdown','rate_limit_exceeded','client_disconnected','internal_server_error',
+  'model_not_supported','model_shutdown','rate_limit_exceeded','subscription_sharing_usage_limit_exceeded','client_disconnected','internal_server_error',
   'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error','stream_interrupted',
   'upstream_http2_stream_error','upstream_stream_truncated',
   'context_length_exceeded','context_window_exceeded','rate_limit_error','overloaded_error','content_filter','data_inspection_failed','sensitive_words_detected',
@@ -41,6 +41,7 @@ const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','pe
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
 const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;
 export type StreamErrorCode=typeof STREAM_ERROR_CODES[number]|typeof CASE_INSENSITIVE_STREAM_ERROR_CODES[number];
+export type ChatModelRejectionCode='model_not_supported'|'model_shutdown'|'model_not_found';
 // Codex's default family and the additional family confirmed by the gateway's
 // forwarding contract. An active family does not relabel another family's counters.
 export const codexActiveLimitLabels={codex:'Codex',codex_other:'Additional Codex limit'} as const;
@@ -104,8 +105,8 @@ export interface RequestRecord extends GatewayHints {
   /** The final failed attempt included an error frame, not an HTTP error response. */
   inStreamFailure?:true;
   streamErrorCode?:StreamErrorCode;
-  /** Exact gateway model rejection, distinguished from a generic HTTP 400 or 406. */
-  gatewayErrorCode?:'model_not_supported';
+  /** Exact gateway model rejection, distinguished from a generic HTTP 400, 404, 406 or 410. */
+  gatewayErrorCode?:ChatModelRejectionCode;
   /** Provider waits, including unbilled HTTP retries. Delay is scheduled, not measured. */
   retries?:{count:number;reasons:Record<string,number>;delayMs:number};
   /** Observed failed or interrupted attempts; excludes successful empty completions and does not count retry notices as attempts. */
@@ -188,7 +189,7 @@ function nonemptyError(value:unknown):Record<string,unknown>|undefined {
   if(!value||typeof value!=='object'||Array.isArray(value))return;
   for(const key in value)if(Object.hasOwn(value,key))return value as Record<string,unknown>;
 }
-function readStreamFailure(frame:Record<string,unknown>,type:string):{code?:StreamErrorCode;modelUnavailable?:true}|undefined {
+function readStreamFailure(frame:Record<string,unknown>,type:string):{code?:StreamErrorCode;rejectionCode?:ChatModelRejectionCode}|undefined {
   const top=nonemptyError(frame.error);
   const response=type==='response.failed'||type==='response.completed'?obj(frame.response):undefined;
   const responseFailed=type==='response.failed'||response?.status==='failed';
@@ -198,12 +199,13 @@ function readStreamFailure(frame:Record<string,unknown>,type:string):{code?:Stre
   const code=literal(reportedCode,STREAM_ERROR_CODES)?reportedCode:typeof reportedCode==='string'?
     CASE_INSENSITIVE_STREAM_ERROR_CODES.find(known=>reportedCode.length===known.length&&reportedCode.toLowerCase()===known):undefined;
   if(!code)return {};
-  if(error?.code==='model_not_supported'){
-    const {status,status_code:statusCode}=error;
+  const expectedStatus=error?.code==='model_not_supported'?400:error?.code==='model_shutdown'?410:error?.code==='model_not_found'?404:undefined;
+  if(expectedStatus!==undefined){
+    const {status,status_code:statusCode}=error!;
     const outerStatus=frame.type==='error'&&error!==frame?frame.status_code:undefined;
-    if((status??statusCode??outerStatus)===400&&
-      (status===undefined||status===400)&&(statusCode===undefined||statusCode===400)&&(outerStatus===undefined||outerStatus===400)){
-      return {code,modelUnavailable:true};
+    if((status??statusCode??outerStatus)===expectedStatus&&
+      (status===undefined||status===expectedStatus)&&(statusCode===undefined||statusCode===expectedStatus)&&(outerStatus===undefined||outerStatus===expectedStatus)){
+      return {code,rejectionCode:error!.code as ChatModelRejectionCode};
     }
   }
   return {code};
@@ -522,11 +524,12 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
   let cacheEligibility:'eligible'|'ineligible'|'bypass'|undefined;
   let requestedCompression:RequestRecord['requestedCompression'];
   let retries:RequestRecord['retries'];
-  let emptyRetry=false,streamFailure=false,modelUnavailable=false;
+  let emptyRetry=false,streamFailure=false;
+  let modelRejectionCode:ChatModelRejectionCode|undefined;
   let streamErrorCode:StreamErrorCode|undefined;
   let sawRouteHeader=false,sawSseFrame=false;
   const resetAttempt=()=>{
-    info={};served=reasoningTokens=streamErrorCode=undefined;emptyRetry=streamFailure=modelUnavailable=false;
+    info={};served=reasoningTokens=streamErrorCode=modelRejectionCode=undefined;emptyRetry=streamFailure=false;
     tokenSources=undefined;suppliedTokens=0;sawRouteHeader=false;sawSseFrame=false;
   };
   const retireFailure=()=>{
@@ -673,13 +676,15 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       if(!inspect||!httpStatus(status))return;
       info.status=status;
       delete info.codexQuota;
-      modelUnavailable=false;
+      modelRejectionCode=undefined;
       if(status>=300)failed=true;
     },
-    noteModelUnavailable():void {
-      if(inspect&&info.status===400)modelUnavailable=true;
+    noteModelUnavailable(code:ChatModelRejectionCode='model_not_supported'):void {
+      const expected=code==='model_shutdown'?410:code==='model_not_found'?404:400;
+      if(inspect&&info.status===expected)modelRejectionCode=code;
     },
-    get modelUnavailable():boolean{return modelUnavailable;},
+    get modelUnavailable():boolean{return modelRejectionCode!==undefined;},
+    get modelRejectionCode():ChatModelRejectionCode|undefined{return modelRejectionCode;},
     failedTransport() {
       if(inspect)failed=true;
     },
@@ -761,7 +766,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         const failure=readStreamFailure(frame,type);
         if(failure){
           streamFailure=true;streamErrorCode??=failure.code;
-          if(failure.modelUnavailable&&(info.status===undefined||info.status>=200&&info.status<300))modelUnavailable=true;
+          if(failure.rejectionCode&&(info.status===undefined||info.status>=200&&info.status<300))modelRejectionCode=failure.rejectionCode;
         }
         if((type==='response.reasoning_summary_text.delta'&&typeof frame.delta==='string'&&frame.delta.length)||
           (type==='response.reasoning_summary_text.done'&&typeof frame.text==='string'&&frame.text.length)||
@@ -839,7 +844,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         validTokenCounter(five) && validTokenCounter(hour) && five+hour<=writes;
       return {...info,requestedModel:redactText(modelId,secrets),observedResponses:attempts,
         ...(inStreamFailure?{inStreamFailure:true,...(streamErrorCode?{streamErrorCode}:{})}:{}),
-        ...(modelUnavailable&&m.stopReason==='error'?{gatewayErrorCode:'model_not_supported'}:{}),
+        ...(modelRejectionCode&&m.stopReason==='error'?{gatewayErrorCode:modelRejectionCode}:{}),
         ...(!streamFailure&&info.status===undefined&&m.stopReason==='error'&&httpStatus(m.errorStatus)&&m.errorStatus>=400?{status:m.errorStatus}:{}),
         ...(requestedCompression!==undefined?{requestedCompression}:{}),
         ...(ttftMs!==undefined?{ttftMs}:{}),
