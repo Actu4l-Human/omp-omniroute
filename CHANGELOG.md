@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.6.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.5.0...v7.6.0) (2026-12-26)
+
+
+### Features
+
+* sync OmniRoute 3.8.57@39ddbdf087 contracts, stencil-systemone judges, and magic-edit routing ([#80](https://github.com/Actu4l-Human/omp-omniroute/issues/80)) ([e3ac605](https://github.com/Actu4l-Human/omp-omniroute/commit/e3ac6057f882dad62ab32c1ae7c15a7e01c2ae81))
+
 ## [7.5.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.4.0...v7.5.0) (2026-12-24)
 
 
