@@ -6,6 +6,7 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import {onlineActions,onlineCommands} from '../src/online-tools.ts';
 import {inspectionActions} from '../src/preflight.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
+import {containsCredentialText} from '../src/redaction.ts';
 
 const key='fixture-credential';
 function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occupied?:boolean;stale?:boolean;tool?:boolean}={}){
@@ -72,7 +73,14 @@ test('remote counts preserve literal whitespace and review the exact bytes sent'
 
 test('an unavailable local tokenizer, unknown mode or private input never becomes a remote count',async()=>{
   const f=fixture({input_tokens:99});
-  await assert.rejects(f.run('context count','-- sample'),/local tokenizer.*not sent/i);
+  if(process.versions.bun){
+    await f.run('context count','-- sample');
+    assert.equal(f.reports.length,1);
+    assert.equal(f.reports[0].rows[0].cells[1],'OMP estimate');
+    f.reports.length=0;
+  }else{
+    await assert.rejects(f.run('context count','-- sample'),/local tokenizer.*not sent/i);
+  }
   await assert.rejects(f.run('context count','messag -- sample'),/usage/i);
   await assert.rejects(f.run('context count','gateway -- '+key),/credentials/i);
   await assert.rejects(f.run('context count','gateway --model other -- sample'),/model ID/i);
@@ -655,4 +663,44 @@ test('web fetch screenshot decodes data URI in screenshot_url and handles remote
   // Unsafe/private screenshot_url is rejected
   const unsafe=fixture({provider:'firecrawl',format:'screenshot',content:'',screenshot_url:'http://127.0.0.1/internal.png'});
   await assert.rejects(unsafe.run('online fetch','https://example.com/ --format screenshot'),/valid inline screenshot/i);
+});
+
+test('shared credential detector catches URL-encoded and multi-vendor secrets without false-positiving normal inputs',async()=>{
+  const encodedSecrets=[
+    '%73%6b-1234567890abcdef1234',
+    '%2573%256b-1234567890abcdef1234',
+    'api_key%3Dsecret123',
+    'access_token%3Atok_987654321',
+    'ASIA1234567890ABCDEF',
+    '%41%53%49%411234567890ABCDEF',
+    'xoxb-1234567890-abcdef12345',
+    'AIzaSyA1234567890abcdef_GHIJKLMN1234567',
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+  ];
+  for(const secret of encodedSecrets){
+    assert.equal(containsCredentialText(secret),true,secret);
+    const urlFixture=fixture({provider:'firecrawl',content:'# Clean',links:[]});
+    await assert.rejects(urlFixture.run('online fetch',`https://example.com/${secret}`),/public|credential/i,secret);
+    assert.deepEqual(urlFixture.approvals,[],secret);
+    const textFixture=fixture({num_tokens:2});
+    await assert.rejects(textFixture.run('online segment',`-- check ${secret}`),/credential/i,secret);
+    assert.deepEqual(textFixture.approvals,[],secret);
+  }
+
+  // Normal URLs and prose discussing authentication concepts or percentages pass cleanly.
+  const benignUrls=[
+    'https://example.com/docs/api-key-rotation?region=asia-pacific&coverage=100%25',
+    'https://example.com/blog/bearer-token-overview',
+  ];
+  for(const url of benignUrls){
+    assert.equal(containsCredentialText(url),false,url);
+    const f=fixture({provider:'firecrawl',content:'# Guide',links:[]});
+    await f.run('online fetch',url);
+    assert.equal(f.requests.length,1,url);
+  }
+  const benignText='How to rotate API keys, reset a forgotten password, and review bearer token authentication in Asia-Pacific deployments (99.9% uptime).';
+  assert.equal(containsCredentialText(benignText),false);
+  const seg=fixture({num_tokens:24});
+  await seg.run('online segment',`-- ${benignText}`);
+  assert.equal(seg.requests.length,1);
 });

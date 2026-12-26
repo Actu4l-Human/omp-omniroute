@@ -41,7 +41,12 @@ const routing=sharedOwners('sessions',()=>({
 }));
 const {active,known,mapOwners,guards}=routing;
 const uuidV7=/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+const magicEditSession=/^magic-edit:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const snowflake=process.versions.bun?(await import('@oh-my-pi/pi-utils')).Snowflake:undefined;
+
+export function isMagicEditSessionId(value:string|undefined):boolean {
+  return typeof value==='string' && magicEditSession.test(value);
+}
 
 // OMP appends a hexadecimal Snowflake to /tan and one-shot side requests.
 // Routing and sticky metadata must recognize exactly the same parent.
@@ -266,12 +271,17 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
   if(parentMap!==undefined)return routeDetached(model,id,parent,map,parentMap);
   // Only OMP's main loop adds RequestTrace's stall signal. Advisors share
   // the provider map and judges can carry the same ID and metadata.
-  const loop=!!(map && !parent && options?.stallSignal);
+  const hasStallSignal=!!options?.stallSignal;
+  const loop=!!(map && !parent && hasStallSignal);
   const marker=loop?-1:id?.lastIndexOf(':side:')??-1;
   const primary=marker<0?id:id?.slice(0,marker);
   if(marker>=0 && (!primary || parent && parent!==primary))return refuse();
   const previous=map && mapOwners.get(map)?.deref();
   const mapped=previous?.stateful?previous:undefined;
+  if(id && /^magic-edit:/i.test(id) && (hasStallSignal || parent || !isMagicEditSessionId(id) || mapped || (map && mapOwners.has(map)))) {
+    return refuse();
+  }
+  const magicEdit=!!(map && !parent && !hasStallSignal && !mapped && !mapOwners.has(map) && isMagicEditSessionId(id));
   const tan=map && marker<0 && id?.includes(':tan:')?id:undefined;
   const tanOwner=tan?auxiliaryOwner(id,'tan'):undefined;
   const candidates:Session[]=[];
@@ -336,11 +346,15 @@ export function routeSession(model:Model,options:RouteOptions|undefined,owner:Se
     if(parent)return refuse();
     targets=candidates;
     if(targets.length>1 && loop)targets=targets.filter(session=>session.foreground);
-    else if(targets.length>1 && id && uuidV7.test(id))targets=targets.filter(session=>session.agent==='main');
+    else if(targets.length>1 && id && (uuidV7.test(id) || magicEdit))targets=targets.filter(session=>session.agent==='main');
     if(targets.length>1)targets=targets.filter(session=>sameRow(session.selected?.(),model));
   }
   if(targets.length!==1)return refuse();
   const target=targets[0];
+  if(magicEdit && !direct.length) {
+    if(!target.child)return refuse();
+    return target.child(id!);
+  }
   if(map && target.stateful && !mapped)return refuse();
   if(marker>=0 && (target.wireId && target.wireId!==primary ||
     !target.wireId && target.stateful && target.id===primary))return refuse();

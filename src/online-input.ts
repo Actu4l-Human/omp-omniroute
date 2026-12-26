@@ -1,26 +1,15 @@
 import {GatewayError} from './gateway.ts';
 import type {Operation} from './operations.ts';
+import {containsCredentialText,credentialText,nonTextControls} from './redaction.ts';
+export {credentialText,nonTextControls};
 
 export const textBytes=64*1024;
-export const nonTextControls=/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
-export const credentialText=/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+|\bbearer\s+[a-z0-9._~+/-]{12,}=*|\b(?:sk-[a-z0-9_-]{16,}|oma_live_[a-z0-9_-]{8,}|olx_[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|akia[a-z0-9]{16})(?![a-z0-9_])/i;
 const credentialParam=/^(?:key|api[_-]?key|access[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|password|passwd|secret|signature|session|session[_-]?id|sig|code|x-amz-.+|x-goog-.+)$/i;
 
 export const invalidInput=(message:string)=>new GatewayError(message,'config');
 
 export function containsSecret(op:Operation,value:string):boolean {
-  let clean=value.replace(nonTextControls,'');
-  for(let depth=0;depth<=2;depth++){
-    if(op.hasSecret(clean)||credentialText.test(clean))return true;
-    if(depth===2||!clean.includes('%'))break;
-    // Decode escape runs independently so an unrelated literal `%` does not mask an echo.
-    const decoded=clean.replace(/(?:%[\da-f]{2})+/gi,escapes=>{
-      try{return decodeURIComponent(escapes);}catch{return escapes;}
-    });
-    if(decoded===clean)break;
-    clean=decoded.replace(nonTextControls,'');
-  }
-  return false;
+  return containsCredentialText(value,candidate=>op.hasSecret(candidate));
 }
 
 export function providerOption(op:Operation,value:string|undefined):string|undefined {

@@ -7,7 +7,7 @@ import {catalogKind,isModelId,isUntypedModerationRow,type ModelKind} from './cat
 import {parseCompressionSetting,type CompressionRequest} from './compression.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';
 import {eligibleAnthropicServerCompaction,eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
-import {isFixedChatRow,reviewedMessagesRoute,reviewedTokenizer} from './model-metadata.ts';
+import {isFixedChatRow,isReviewedBareCodexRow,reviewedMessagesRoute,reviewedTokenizer} from './model-metadata.ts';
 import {stripDisplayControls} from './redaction.ts';
 
 export const PROVIDER = 'omniroute';
@@ -365,8 +365,8 @@ function isMistral5TopPOnly(id:string,owner:string,original:Record<string,unknow
 }
 function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record<string,unknown>):boolean {
   if(api!=='openai-responses' || original.custom===true)return false;
-  if(!/^(?:cx|codex)\/[^/]+$/.test(id))return false;
-  return owner==='' || owner==='codex' || owner==='cx';
+  if(/^(?:cx|codex)\/[^/]+$/.test(id))return owner==='' || owner==='codex' || owner==='cx';
+  return isReviewedBareCodexRow(id,original);
 }
 function positiveFinite(value:unknown):number|undefined {
   return typeof value==='number' && Number.isFinite(value) && value>0 ? value : undefined;

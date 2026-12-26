@@ -5,10 +5,7 @@ import { fetchCatalog, mapCatalog, readConfig } from '../src/catalog.ts';
 import { getCatalogPages } from '../src/catalog-pages.ts';
 import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, SpecialtyPermissionError, readChatModelRejection, requestGateway, requestOperation,
   MODEL_UNAVAILABLE_MESSAGE, MODEL_SHUTDOWN_MESSAGE, MODEL_NOT_FOUND_MESSAGE, chatModelRejectionMessage, chatModelRejectionStatus,
-  DRILLDOWN_HANDLE_PATTERN, probeModels, probeCodexWebsocket, getVideoBridgeDrilldown, deleteVideoBridgeDrilldown, deleteCompletedBatches,
-  createFishAudioVoice, getFishAudioVoice, updateFishAudioVoice, deleteFishAudioVoice,
-  elevenLabsTextToSpeech, elevenLabsSpeechToText, elevenLabsMusic,
-  listMultimodalEmbeddings, createMultimodalEmbedding, requestManagement } from '../src/gateway.ts';
+  DRILLDOWN_HANDLE_PATTERN, MAX_MEDIA_BYTES, probeModels, probeCodexWebsocket } from '../src/gateway.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
 test('derived endpoints preserve proxy prefix and refuse arbitrary destinations',()=>{
  assert.equal(gatewayUrl(config,'usage'),'https://example.test/prefix/api/usage/om-usage?format=json');
@@ -739,7 +736,7 @@ test('HTTP 410 PROVIDER_RETIRED, HTTP 503 resource_pressure (+ Retry-After) and 
     e.reason==='connection_allowlist' && /connection_allowlist/.test(e.message) && !e.message.includes('private'));
 });
 
-test('v7.1 gateway client helpers dispatch bounded requests to exact endpoints and gate management API',async()=>{
+test('v7.1 gateway probes and requestOperation dispatch bounded requests to exact endpoints and gate management API',async()=>{
  const calls:[string,string,string|null][]=[];
  const send:typeof fetch=async(url,init)=>{
   calls.push([init?.method??'GET',String(url),new Headers(init?.headers).get('x-omniroute-priority')]);
@@ -750,18 +747,19 @@ test('v7.1 gateway client helpers dispatch bounded requests to exact endpoints a
  const head=await probeModels(local,'fixture-key',send);
  assert.equal(head.status,200);assert.equal(head.headers.get('x-omniroute-version'),'3.8.56');
  await probeCodexWebsocket(local,'fixture-key',send);
- await getVideoBridgeDrilldown(local,'fixture-key',send,{handle:validHandle,variant:'detail',start:0,end:10,limit:4,page:0});
- await deleteVideoBridgeDrilldown(local,'fixture-key',send,validHandle);
- await deleteCompletedBatches(local,'fixture-key',send);
- await createFishAudioVoice(local,'fixture-key',send,{title:'Sample'});
- await getFishAudioVoice(local,'fixture-key',send,'voice_1');
- await updateFishAudioVoice(local,'fixture-key',send,'voice_1',{title:'Updated'});
- await deleteFishAudioVoice(local,'fixture-key',send,'voice_1');
- await elevenLabsTextToSpeech(local,'fixture-key',send,'el_voice_1',{text:'hi'});
- await elevenLabsSpeechToText(local,'fixture-key',send,{audio:'data'});
- await elevenLabsMusic(local,'fixture-key',send,'plan',{prompt:'ambient'});
- await listMultimodalEmbeddings(local,'fixture-key',send);
- await createMultimodalEmbedding(local,'fixture-key',send,{model:'jina/clip',input:'hi'});
+ await requestOperation(local,'fixture-key',send,'video-bridge/drilldown',{method:'GET',query:{handle:validHandle,variant:'detail',start:'0',end:'10',limit:'4',page:'0'}});
+ await requestOperation(local,'fixture-key',send,'video-bridge/drilldown',{method:'DELETE',query:{handle:validHandle}});
+ await requestOperation(local,'fixture-key',send,'batches/delete-completed',{method:'DELETE'});
+ await requestOperation(local,'fixture-key',send,'providers/fishaudio/voices',{method:'POST',body:{title:'Sample'},maxBytes:MAX_MEDIA_BYTES});
+ await requestOperation(local,'fixture-key',send,'providers/fishaudio/voices/voice_1',{method:'GET'});
+ await requestOperation(local,'fixture-key',send,'providers/fishaudio/voices/voice_1',{method:'PATCH',body:{title:'Updated'}});
+ await requestOperation(local,'fixture-key',send,'providers/fishaudio/voices/voice_1',{method:'DELETE'});
+ const ttsBytes=await requestOperation(local,'fixture-key',send,'text-to-speech/el_voice_1',{method:'POST',body:{text:'hi'},response:'bytes',maxBytes:MAX_MEDIA_BYTES});
+ assert.ok(Buffer.isBuffer(ttsBytes));
+ await requestOperation(local,'fixture-key',send,'speech-to-text',{method:'POST',body:{audio:'data'},response:'json',maxBytes:MAX_MEDIA_BYTES});
+ await requestOperation(local,'fixture-key',send,'music/plan',{method:'POST',body:{prompt:'ambient'},response:'json',maxBytes:MAX_MEDIA_BYTES});
+ await requestOperation(local,'fixture-key',send,'multimodal-embeddings',{method:'GET'});
+ await requestOperation(local,'fixture-key',send,'multimodal-embeddings',{method:'POST',body:{model:'jina/clip',input:'hi'}});
  await requestOperation(local,'fixture-key',send,'combos',{method:'GET',priority:'background'});
  assert.deepEqual(calls,[
   ['HEAD','http://127.0.0.1:8888/prefix/v1/models',null],
@@ -780,40 +778,48 @@ test('v7.1 gateway client helpers dispatch bounded requests to exact endpoints a
   ['POST','http://127.0.0.1:8888/prefix/v1/multimodal-embeddings',null],
   ['GET','http://127.0.0.1:8888/prefix/v1/combos','background'],
  ]);
+ // Reject malformed voice IDs and music variants at the allowlist boundary.
+ for(const badVoice of ['','../bad','a/b','voice?x=1']){
+  await assert.rejects(requestOperation(local,'fixture-key',send,`providers/fishaudio/voices/${badVoice}`,{method:'GET'}),{code:'config'});
+  await assert.rejects(requestOperation(local,'fixture-key',send,`providers/fishaudio/voices/${badVoice}`,{method:'PATCH',body:{title:'x'}}),{code:'config'});
+  await assert.rejects(requestOperation(local,'fixture-key',send,`providers/fishaudio/voices/${badVoice}`,{method:'DELETE'}),{code:'config'});
+  await assert.rejects(requestOperation(local,'fixture-key',send,`text-to-speech/${badVoice}`,{method:'POST',body:{text:'hi'}}),{code:'config'});
+ }
+ await assert.rejects(requestOperation(local,'fixture-key',send,'music/unknown',{method:'POST',body:{prompt:'ambient'}}),{code:'config'});
  // Management API is strictly gated on config.managementApi === true.
- await assert.rejects(requestManagement(local,'fixture-key',send,'cacheHealth'),{code:'config'});
  await assert.rejects(requestOperation(local,'fixture-key',send,'api/usage/cache-health'),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',send,'api/cache/stats',{method:'DELETE'}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',send,'search/analytics'),{code:'config'});
  const mgmt={...local,managementApi:true};
  const mgmtCalls:[string,string][]=[];
  const mgmtFetch:typeof fetch=async(url,init)=>{mgmtCalls.push([init?.method??'GET',String(url)]);return Response.json({ok:true});};
  const comboUuid='11111111-2222-4333-8444-555555555555';
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'usageByRun',{query:{run_id:'main/omp-1234'}});
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'routeExplain',{id:'req_123'});
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheHealth');
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth');
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth',{query:{range:'7d',comboId:comboUuid}});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/by-run',{method:'GET',query:{run_id:'main/omp-1234'}});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/route-explain/req_123',{method:'GET'});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/cache-health',{method:'GET'});
  await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET'});
  await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{comboId:comboUuid}});
  await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{range:'7d',comboId:comboUuid}});
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheStats');
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheStats',{method:'DELETE'});
- await requestManagement(mgmt,'fixture-key',mgmtFetch,'searchAnalytics');
- await assert.rejects(requestManagement(mgmt,'fixture-key',mgmtFetch,'cacheHealth',{method:'DELETE'}),{code:'config'});
- // Reject non-UUID comboId and invalid run_id in both requestManagement and requestOperation.
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/cache/stats',{method:'GET'});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'api/cache/stats',{method:'DELETE'});
+ await requestOperation(mgmt,'fixture-key',mgmtFetch,'search/analytics',{method:'GET'});
+ await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/cache-health',{method:'DELETE'}),{code:'config'});
+ await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/by-run',{method:'GET'}),{code:'config'});
+ for(const badId of ['','..','.','req/sub']){
+  await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,`api/usage/route-explain/${badId}`,{method:'GET'}),{code:'config'},badId);
+ }
+ // Reject non-UUID comboId and invalid run_id in requestOperation.
  for(const badCombo of ['fast-combo','combo_1','11111111-2222-6333-8444-555555555555','11111111-2222-4333-0444-555555555555','']){
-  await assert.rejects(requestManagement(mgmt,'fixture-key',mgmtFetch,'comboHealth',{query:{comboId:badCombo}}),{code:'config'},badCombo);
+  await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{comboId:badCombo}}),{code:'config'},badCombo);
   await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/combo-health',{method:'GET',query:{range:'24h',comboId:badCombo}}),{code:'config'},badCombo);
  }
  for(const badRun of ['','../bad','lane/../bad','/leading','trailing/','lane//run','has space',`lane/${'x'.repeat(252)}`]){
-  await assert.rejects(requestManagement(mgmt,'fixture-key',mgmtFetch,'usageByRun',{query:{run_id:badRun}}),{code:'config'},badRun);
   await assert.rejects(requestOperation(mgmt,'fixture-key',mgmtFetch,'api/usage/by-run',{method:'GET',query:{run_id:badRun}}),{code:'config'},badRun);
  }
  assert.deepEqual(mgmtCalls,[
   ['GET','http://127.0.0.1:8888/prefix/api/usage/by-run?run_id=main%2Fomp-1234'],
   ['GET','http://127.0.0.1:8888/prefix/api/usage/route-explain/req_123'],
   ['GET','http://127.0.0.1:8888/prefix/api/usage/cache-health'],
-  ['GET','http://127.0.0.1:8888/prefix/api/usage/combo-health?range=24h'],
-  ['GET',`http://127.0.0.1:8888/prefix/api/usage/combo-health?range=7d&comboId=${comboUuid}`],
   ['GET','http://127.0.0.1:8888/prefix/api/usage/combo-health?range=24h'],
   ['GET',`http://127.0.0.1:8888/prefix/api/usage/combo-health?range=24h&comboId=${comboUuid}`],
   ['GET',`http://127.0.0.1:8888/prefix/api/usage/combo-health?range=7d&comboId=${comboUuid}`],
@@ -825,8 +831,8 @@ test('v7.1 gateway client helpers dispatch bounded requests to exact endpoints a
 
 test('HTTP 204 No Content returns empty payload cleanly without throwing network or invalid-json',async()=>{
  const noContent:typeof fetch=async()=>new Response(null,{status:204});
- assert.deepEqual(await updateFishAudioVoice(local,'fixture-key',noContent,'voice_1',{title:'Renamed'}),{});
- assert.deepEqual(await deleteFishAudioVoice(local,'fixture-key',noContent,'voice_1'),{});
+ assert.deepEqual(await requestOperation(local,'fixture-key',noContent,'providers/fishaudio/voices/voice_1',{method:'PATCH',body:{title:'Renamed'}}),{});
+ assert.deepEqual(await requestOperation(local,'fixture-key',noContent,'providers/fishaudio/voices/voice_1',{method:'DELETE'}),{});
  assert.equal(await requestOperation(local,'fixture-key',noContent,'providers/fishaudio/voices/voice_1',{method:'DELETE',response:'text'}),'');
  const emptyBytes=await requestOperation(local,'fixture-key',noContent,'providers/fishaudio/voices/voice_1',{method:'DELETE',response:'bytes'});
  assert.ok(Buffer.isBuffer(emptyBytes) && emptyBytes.length===0);
@@ -872,23 +878,26 @@ test('video-bridge drilldown enforces OmniRoute variant, 0-based page, start < e
 
  const seenUrls:string[]=[];
  const okFetch:typeof fetch=async url=>{seenUrls.push(String(url));return Response.json({frames:[]});};
- // Legacy `tier` field is forwarded on the wire as `variant`.
- await getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:hexHandle,tier:'standard',start:1.5,end:5,limit:8,page:0});
- await getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:v1Handle,variant:'preview',page:2});
+ await requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,variant:'standard',start:'1.5',end:'5',limit:'8',page:'0'}});
+ await requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:v1Handle,variant:'preview',page:'2'}});
  assert.deepEqual(seenUrls,[
   `http://127.0.0.1:8888/prefix/v1/video-bridge/drilldown?handle=${hexHandle}&variant=standard&start=1.5&end=5&limit=8&page=0`,
   `http://127.0.0.1:8888/prefix/v1/video-bridge/drilldown?handle=${v1Handle}&variant=preview&page=2`,
  ]);
 
- // Reject raw `tier` in operationQueryAllowed, start >= end, negative page, conflicting tier/variant, and non-canonical handles.
+ // Reject raw `tier`, invalid variant/limit, missing query, start >= end, negative page, and non-canonical handles.
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET'}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'DELETE'}),{code:'config'});
  await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,tier:'detail'}}),{code:'config'});
- await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:hexHandle,start:5,end:5}),{code:'config'});
- await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:hexHandle,start:10,end:5}),{code:'config'});
- await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:hexHandle,page:-1}),{code:'config'});
- await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:hexHandle,variant:'preview',tier:'detail'}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,variant:'ultra'}}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,start:'5',end:'5'}}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,start:'10',end:'5'}}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,page:'-1'}}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,limit:'0'}}),{code:'config'});
+ await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,limit:'9'}}),{code:'config'});
  for(const bad of ['vb_abc123','v1.short','A'.repeat(64),'0'.repeat(63),'../etc/passwd']){
-  await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',okFetch,{handle:bad}),{code:'config'},bad);
-  await assert.rejects(deleteVideoBridgeDrilldown(local,'fixture-key',okFetch,bad),{code:'config'},bad);
+  await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'GET',query:{handle:bad}}),{code:'config'},bad);
+  await assert.rejects(requestOperation(local,'fixture-key',okFetch,'video-bridge/drilldown',{method:'DELETE',query:{handle:bad}}),{code:'config'},bad);
  }
 });
 
@@ -896,13 +905,13 @@ test('video-bridge drilldown allows up to 32 MiB JSON while normal JSON endpoint
  const hexHandle='0123456789abcdef'.repeat(4);
  const sixMibBody=JSON.stringify({frames:[{timestampSeconds:1,dataUri:'A'.repeat(6*1024*1024)}],variant:'detail',page:0,durationSeconds:12,hasMore:false});
  const bigFetch:typeof fetch=async()=>new Response(sixMibBody,{headers:{'content-type':'application/json'}});
- const viaHelper=await getVideoBridgeDrilldown(local,'fixture-key',bigFetch,{handle:hexHandle,variant:'detail'});
- assert.equal((viaHelper as {variant:string}).variant,'detail');
+ const viaVariant=await requestOperation(local,'fixture-key',bigFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle,variant:'detail'}});
+ assert.equal((viaVariant as {variant:string}).variant,'detail');
  const viaOp=await requestOperation(local,'fixture-key',bigFetch,'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle}});
  assert.equal((viaOp as {variant:string}).variant,'detail');
- await assert.rejects(getVideoBridgeDrilldown(local,'fixture-key',async()=>new Response('{}',{
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>new Response('{}',{
   headers:{'content-length':String(32*1024*1024+1)},
- }),{handle:hexHandle}),{code:'too-large'});
+ }),'video-bridge/drilldown',{method:'GET',query:{handle:hexHandle}}),{code:'too-large'});
  await assert.rejects(requestOperation(local,'fixture-key',bigFetch,'combos',{method:'GET'}),{code:'too-large'});
 });
 

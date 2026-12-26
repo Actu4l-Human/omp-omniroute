@@ -4781,3 +4781,85 @@ test('chat responses attribute HTTP 410 model_shutdown and 404 model_not_found c
     }
   }
 },10000);
+
+test('parallel magic-edit:<uuid> calls succeed after stateful main turn with concurrent subagent, pseudonymize wire IDs, tag background priority, and preserve primary state',async()=>{
+  await withNativeRegistry(async(registry,bind)=>{
+    const mainId='01965a7d-0800-7000-8000-000000000071';
+    const subId='01965a7d-0800-7000-8000-000000000072';
+    const settings={OMNIROUTE_STICKY_SESSIONS:'true',OMNIROUTE_BACKGROUND_PRIORITY:'true'};
+    const main=await bind(mainId,settings);
+    const sub=await bind(subId,settings,nativeCatalog,'sub');
+    const target=registry.find('omniroute',chatRow.id)!;
+
+    // Stateful interactive turns on both main and concurrent subagent.
+    await main.beginTurn();
+    const firstTurnHeaders=await main.completeTurn('main-turn-1',mainId);
+    expect(firstTurnHeaders.get('x-omniroute-priority')).toBeNull();
+    expect(firstTurnHeaders.get('x-session-id')).toBe(expectedTag(mainId));
+
+    await sub.beginTurn();
+    const subTurnHeaders=await sub.completeTurn('sub-turn-1',subId);
+    expect(subTurnHeaders.get('x-omniroute-priority')).toBe('background');
+
+    // Dispatch parallel magic-edit:<uuid> requests with fresh unowned Maps and no parent/stallSignal.
+    const magicIds=[`magic-edit:${crypto.randomUUID()}`,`magic-edit:${crypto.randomUUID()}`] as const;
+    const wireSeen=await Promise.all(magicIds.map(async magicId=>{
+      let headers!:Headers,rawBody='';
+      const events=streamSimple(target,context,{
+        apiKey:'fixture-key',
+        sessionId:magicId,
+        providerSessionState:new Map(),
+        cacheRetention:'short',
+        signal:AbortSignal.timeout(2500),
+        fetch:async(_url,init)=>{
+          headers=new Headers(init?.headers);
+          rawBody=String(init?.body??'');
+          return new Response(
+            frame({id:'m',choices:[{index:0,delta:{content:'edited'},finish_reason:'stop'}],
+              usage:{prompt_tokens:4,completion_tokens:2,total_tokens:6}})+'data: [DONE]\n\n',
+            {headers:{'content-type':'text/event-stream'}},
+          );
+        },
+      });
+      for await(const _ of events){}
+      expect((await events.result()).stopReason).toBe('stop');
+      return {magicId,headers,rawBody};
+    }));
+
+    expect(wireSeen[0].headers.get('x-session-id')).toBe(expectedTag(magicIds[0]));
+    expect(wireSeen[1].headers.get('x-session-id')).toBe(expectedTag(magicIds[1]));
+    expect(wireSeen[0].headers.get('x-session-id')).not.toBe(wireSeen[1].headers.get('x-session-id'));
+    for(const {magicId,headers,rawBody} of wireSeen){
+      expect(headers.get('x-omniroute-session-id')).toBe(expectedTag(magicId));
+      expect(headers.get('x-omniroute-priority')).toBe('background');
+      const serialized=JSON.stringify([...headers.entries()])+rawBody;
+      expect(serialized).not.toContain(magicId);
+      expect(serialized).not.toContain('magic-edit:');
+    }
+
+    // Spoofed magic-edit with stallSignal or malformed magic-edit ID with an unowned Map must still refuse dispatch.
+    for(const bad of [
+      {sessionId:`magic-edit:${crypto.randomUUID()}`,providerSessionState:new Map(),stallSignal:new AbortController().signal},
+      {sessionId:'magic-edit:not-a-uuid',providerSessionState:new Map()},
+    ]){
+      let fetched=false;
+      const events=stream(target,context,{
+        ...bad,
+        apiKey:'fixture-key',
+        signal:AbortSignal.timeout(2500),
+        fetch:async()=>{fetched=true;return new Response(null,{status:500});},
+      });
+      await expect((async()=>{
+        for await(const _ of events){}
+        await events.result();
+      })()).rejects.toThrow(/refusing dispatch/i);
+      expect(fetched).toBe(false);
+    }
+
+    // Subsequent interactive foreground turn on main's original providerSessionState Map remains intact.
+    await main.beginTurn();
+    const secondTurnHeaders=await main.completeTurn('main-turn-2',mainId);
+    expect(secondTurnHeaders.get('x-session-id')).toBe(expectedTag(mainId));
+    expect(secondTurnHeaders.get('x-omniroute-priority')).toBeNull();
+  });
+},15000);

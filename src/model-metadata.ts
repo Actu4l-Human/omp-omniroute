@@ -133,6 +133,10 @@ function exactBareCodexRow(id:string,row:Record<string,unknown>):boolean{
   return row.parent==null || row.parent===`codex/${id}` || row.parent===`cx/${id}`;
 }
 
+export function isReviewedBareCodexRow(id:string,row:Record<string,unknown>):boolean{
+  return !id.includes('/') && codexBareSet.has(id) && exactBareCodexRow(id,row);
+}
+
 const geminiGemma4Prefix=/^(?:gemini-omni|deep-research)-[a-z0-9][a-z0-9.-]*$/;
 const geminiNonTextSuffix=/-(?:image|tts|live)(?:$|[-.])/i;
 
@@ -147,7 +151,7 @@ export function isExplicitLegacyGeminiRow(id:string,row:Record<string,unknown>):
 
 export function reviewedTokenizer(id:string,row:Record<string,unknown>):ModelTokenizer|undefined{
   const slash=id.indexOf('/');
-  if(slash<0)return codexBareSet.has(id) && exactBareCodexRow(id,row)?'o200k':undefined;
+  if(slash<0)return isReviewedBareCodexRow(id,row)?'o200k':undefined;
   const prefix=id.slice(0,slash),owner=aliasOwners.get(prefix)??prefix;
   const tokenizer=reviewed.get(id);
   if(tokenizer!==undefined)return exactDirectRow(id,row,owner)?tokenizer:undefined;

@@ -9,7 +9,7 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type MediaBackground,type MediaGuard} from './media-form.ts';
-import {imageChoices,imageEditDescriptor,imageEditModels,isSupportedImageEditCatalogRow,isSupportedImageEditModelId} from './media-descriptors.ts';
+import {imageChoices,imageEditDescriptor,imageEditModels,imageEditProviderOwners,isSupportedImageEditCatalogRow,isSupportedImageEditModelId} from './media-descriptors.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaObserver} from './media-receipts.ts';
 import {perform,withWorkingMessage,type Operation} from './operations.ts';
@@ -27,7 +27,7 @@ import {catalogAccepted} from './catalog-acceptance.ts';
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
 const usage='Usage: /omniroute media edit <provider/image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
-const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 14 for antigravity/ag/agy, max 4 for adobe-firefly/firefly, max 1 for openrouter, leonardo, and direct lunaroute/lr); a PNG mask (4 MiB) needs alpha, must match the first PNG, and is unsupported on codex/gpt-6.1-sol and antigravity/ag/agy. Limits: 32 MiB total input, 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/* and cx/* require PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
+const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 14 for antigravity/ag/agy, max 10 for fal/fal-ai flux-2-flex|max|pro, max 4 for adobe-firefly/firefly, max 1 for openrouter, leonardo, syntx/stx, muse-code, custom providers, and direct lunaroute/lr); a PNG mask (4 MiB) needs alpha, must match the first PNG, and is unsupported on codex/gpt-6.1-sol and antigravity/ag/agy. Limits: 32 MiB total input (20 MiB reference images for codex/* and cx/*), 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/* and cx/* require PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
 const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
 class EditRefusal extends Error {}
 type Format='png'|'jpeg'|'webp';
@@ -89,9 +89,23 @@ function structuredEdit(input:Record<string,unknown>){
 const isCodexImage=(id:string)=>/^(?:codex|cx)\//i.test(id);
 const isCodexSolImage=(id:string)=>/^(?:codex|cx)\/gpt-6\.1-sol$/i.test(id);
 const isAntigravityImage=(id:string)=>/^(?:antigravity|ag|agy)\//i.test(id);
+const isLegacyFalFlux2EditImage=(id:string)=>/^(?:fal|fal-ai)\/(?:fal-ai\/)?flux-2-(?:flex|max|pro)$/i.test(id);
 const isAdobeFireflyImage=(id:string)=>/^(?:adobe-firefly|firefly)\//i.test(id);
 const isOpenRouterOrLeonardoImage=(id:string)=>/^(?:openrouter|leonardo)\//i.test(id);
 const isLunaRouteImage=(id:string)=>/^(?:lunaroute|lr)\//i.test(id);
+const isSyntxOrMuseCodeImage=(id:string)=>/^(?:syntx|stx|muse-code)\//i.test(id);
+
+export function maxReferenceImages(id:string):number {
+  const slash=id.indexOf('/');
+  if(slash<0)return 16;
+  const prefix=id.slice(0,slash).toLowerCase();
+  if(prefix==='combo' || prefix==='auto')return 16;
+  if(isAntigravityImage(id))return 14;
+  if(isLegacyFalFlux2EditImage(id))return 10;
+  if(isAdobeFireflyImage(id))return 4;
+  if(isOpenRouterOrLeonardoImage(id) || isLunaRouteImage(id) || isSyntxOrMuseCodeImage(id) || !Object.hasOwn(imageEditProviderOwners,prefix))return 1;
+  return 16;
+}
 
 function providerEditConstraintError(command:Command):string|undefined {
   if(isCodexImage(command.id) && (command.format!=='png' || command.options.output_compression!==undefined)){
@@ -103,17 +117,15 @@ function providerEditConstraintError(command:Command):string|undefined {
   if(command.mask && isAntigravityImage(command.id)){
     return 'Antigravity (antigravity/*, ag/*, agy/*) image edits do not support --mask.';
   }
-  if(isAntigravityImage(command.id) && command.paths.length>14){
-    return 'Antigravity image edit models accept at most 14 reference images.';
-  }
-  if(isAdobeFireflyImage(command.id) && command.paths.length>4){
-    return 'Adobe Firefly image edit models accept at most 4 reference images.';
-  }
-  if(isOpenRouterOrLeonardoImage(command.id) && command.paths.length>1){
-    return 'OpenRouter and Leonardo image edit models accept at most 1 reference image.';
-  }
-  if(isLunaRouteImage(command.id) && command.paths.length>1){
-    return "Direct LunaRoute image edit models accept at most 1 reference image (OmniRoute's single-model route enforces 1 reference image).";
+  const maxRefs=maxReferenceImages(command.id);
+  if(command.paths.length>maxRefs){
+    if(isAntigravityImage(command.id))return 'Antigravity image edit models accept at most 14 reference images.';
+    if(isLegacyFalFlux2EditImage(command.id))return 'Fal FLUX.2 (flux-2-flex, flux-2-max, flux-2-pro) image edit models accept at most 10 reference images.';
+    if(isAdobeFireflyImage(command.id))return 'Adobe Firefly image edit models accept at most 4 reference images.';
+    if(isOpenRouterOrLeonardoImage(command.id))return 'OpenRouter and Leonardo image edit models accept at most 1 reference image.';
+    if(isLunaRouteImage(command.id))return "Direct LunaRoute image edit models accept at most 1 reference image (OmniRoute's single-model route enforces 1 reference image).";
+    if(isSyntxOrMuseCodeImage(command.id))return 'Syntx and Muse Code image edit models accept at most 1 reference image.';
+    return `This image edit model accepts at most ${maxRefs} reference image${maxRefs===1?'':'s'}.`;
   }
 }
 
@@ -468,11 +480,13 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         }
         const inputs:LocalImage[]=[];
         checkFiles(root,target);
-        let remaining=32*mib;
+        let remaining=32*mib,remainingRefs=(isCodexImage(id)?20:32)*mib;
         for(const name of paths){
-          const input=await readImage(root,name,Math.min(20*mib,remaining));
+          const input=await readImage(root,name,Math.min(20*mib,remainingRefs,remaining));
           current();
-          remaining-=Number(input.entry.stat.size);
+          const size=Number(input.entry.stat.size);
+          remaining-=size;
+          remainingRefs-=size;
           inputs.push(input);
         }
         const maskInput=mask?await readImage(root,mask,Math.min(4*mib,remaining)):undefined;

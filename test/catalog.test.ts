@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readConfig, mapCatalog, fetchCatalog, usesChatControls, type OmniRouteModel } from '../src/catalog.ts';
 import {isModelId} from '../src/catalog-row.ts';
+import {isReviewedBareCodexRow} from '../src/model-metadata.ts';
 import {filterOptionalCatalogRules,supportsCatalogRule} from '../src/registration.ts';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
@@ -1736,4 +1737,42 @@ test('fixedSpeechFormats enforces WAV-only codecs for nvidia/fastpitch, nvidia/t
     ['tortoise/tortoise-v2',['wav']],
     ['nvidia/custom-riva-voice',['wav']],
   ]);
+});
+
+test('bare Codex Responses rows get preferWebsockets parity under codexWebsockets while bare combos and openai-owned bare rows do not',()=>{
+  assert.equal(isReviewedBareCodexRow('gpt-6.2-sol',{owned_by:'codex',root:'gpt-6.2-sol',parent:'codex/gpt-6.2-sol'}),true);
+  assert.equal(isReviewedBareCodexRow('codex-auto-review',{owned_by:'cx',root:'codex-auto-review',parent:null}),true);
+  assert.equal(isReviewedBareCodexRow('cx/gpt-6.2-sol',{owned_by:'codex',root:'gpt-6.2-sol'}),false);
+  assert.equal(isReviewedBareCodexRow('gpt-6.2-sol',{owned_by:'openai',root:'gpt-6.2-sol'}),false);
+  assert.equal(isReviewedBareCodexRow('gpt-6.2-sol',{owned_by:'combo'}),false);
+  assert.equal(isReviewedBareCodexRow('gpt-6.2-sol',{owned_by:'codex',custom:true}),false);
+
+  const codexChain=[
+    chat({id:'cx/gpt-6.2-sol',owned_by:'codex',root:'gpt-6.2-sol',parent:null,api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'codex/gpt-6.2-sol',owned_by:'codex',root:'gpt-6.2-sol',parent:'cx/gpt-6.2-sol'}),
+    chat({id:'gpt-6.2-sol',owned_by:'codex',root:'gpt-6.2-sol',parent:'codex/gpt-6.2-sol'}),
+    chat({id:'cx/codex-auto-review',owned_by:'codex',root:'codex-auto-review',parent:null,api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'codex-auto-review',owned_by:'codex',root:'codex-auto-review',parent:'cx/codex-auto-review'}),
+  ];
+  const wsConfig=readConfig({...env,OMNIROUTE_CODEX_WEBSOCKETS:'true'});
+  const enabled=new Map(mapCatalog({data:codexChain},wsConfig,{},modelEvidence).models.map(m=>[m.id,m]));
+  for(const id of ['cx/gpt-6.2-sol','codex/gpt-6.2-sol','gpt-6.2-sol','cx/codex-auto-review','codex-auto-review']){
+    assert.equal(enabled.get(id)?.api,'openai-responses',id);
+    assert.equal(enabled.get(id)?.preferWebsockets,true,id);
+  }
+  const disabled=new Map(mapCatalog({data:codexChain},config(),{},modelEvidence).models.map(m=>[m.id,m]));
+  for(const id of ['cx/gpt-6.2-sol','codex/gpt-6.2-sol','gpt-6.2-sol','cx/codex-auto-review','codex-auto-review']){
+    assert.equal(disabled.get(id)?.preferWebsockets,false,id);
+  }
+
+  for(const nonCodexBare of [
+    chat({id:'gpt-6.2-sol',owned_by:'combo',api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'gpt-6.2-sol',owned_by:'openai',root:'gpt-6.2-sol',api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'gpt-6.2-sol',owned_by:'codex',root:'gpt-6.2-sol',custom:true,api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'unreviewed-bare',owned_by:'codex',root:'unreviewed-bare',api_format:'responses',supported_endpoints:['responses']}),
+  ]){
+    const [mapped]=mapCatalog({data:[nonCodexBare]},wsConfig,{},modelEvidence).models;
+    assert.equal(mapped.api,'openai-responses');
+    assert.equal(mapped.preferWebsockets,false,`${nonCodexBare.id} (${String(nonCodexBare.owned_by)}, custom=${String(nonCodexBare.custom)})`);
+  }
 });

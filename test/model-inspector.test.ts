@@ -13,8 +13,9 @@ const id='cx/gpt-6.2';
 const catalog=mapCatalog({data:[{id,api_format:'responses',capabilities:{tool_calling:true}}]},config);
 const legacyGemini={id:'gemini/gemini-2.5-flash',owned_by:'gemini',root:'gemini-2.5-flash',parent:null,
   type:'chat',api_format:'chat',supported_endpoints:['chat'],capabilities:{tool_calling:true,structured_output:true}};
-const advertisedVideoInput='advertises video input (Chat video_url); not sendable from OMP';
+const advertisedVideoInput='advertises video input (Chat video_url); not mapped to OMP';
 const registered={...catalog.models[0],id,provider:'omniroute',baseUrl:config.baseUrl,tokenizer:'o200k',
+  identity:{class:'openai'},
   promptCache:{short:300,long:3600},remoteCompaction:{enabled:true,api:'openai-responses',v2StreamingEnabled:true,
     endpoint:'https://private.invalid/secret',model:'private-model'}} as Model;
 

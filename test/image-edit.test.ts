@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,symlinkSync,truncateSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {crc32} from 'node:zlib';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {readConfig} from '../src/catalog.ts';
 import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {readReportedCost} from '../src/cost.ts';
-import {registerImageEdit} from '../src/image-edit.ts';
+import {maxReferenceImages,registerImageEdit} from '../src/image-edit.ts';
 import {isSupportedImageEditCatalogRow} from '../src/media-descriptors.ts';
 import {runOperation,type Operation} from '../src/operations.ts';
 import {RequestHistory} from '../src/history.ts';
@@ -769,5 +770,91 @@ test('image edit preflight enforces PNG-only for all codex/* models, mask guards
     await h.run(`${modelId} result.png ${okFlags} -- ${prompt}`);
     assert.equal(h.calls.length,1,modelId);
     assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,maxRefs);
+  }
+});
+
+function paddedValidPng(targetBytes:number):Buffer {
+  const base=Buffer.from(png,'base64');
+  // Insert a valid ancillary tEXt chunk (overhead = 12 bytes: 4 len + 4 type + 4 crc) right before the 12-byte IEND chunk.
+  const iendOffset=base.length-12;
+  const payloadLen=targetBytes-base.length-12;
+  assert.ok(payloadLen>=0,'targetBytes must cover base PNG + 12-byte ancillary chunk frame');
+  const chunk=Buffer.alloc(12+payloadLen);
+  chunk.writeUInt32BE(payloadLen,0);
+  chunk.write('tEXt',4,'latin1');
+  chunk.writeUInt32BE(crc32(chunk.subarray(4,8+payloadLen)),8+payloadLen);
+  return Buffer.concat([base.subarray(0,iendOffset),chunk,base.subarray(iendOffset)]);
+}
+
+test('OmniRoute 3.8.57 image edit enforces syntx/muse-code/custom 1-image caps, Fal FLUX.2 10-image cap, and Codex 20 MiB total reference cap',async t=>{
+  assert.equal(maxReferenceImages('gpt-image-1.5'),16);
+  assert.equal(maxReferenceImages('combo/image-edit'),16);
+  assert.equal(maxReferenceImages('auto/image-edit'),16);
+  assert.equal(maxReferenceImages('fal/flux-pro-edit'),16);
+  assert.equal(maxReferenceImages('fal-ai/flux-2-pro'),10);
+  assert.equal(maxReferenceImages('fal/fal-ai/flux-2-flex'),10);
+  assert.equal(maxReferenceImages('fal-ai/flux-2-max'),10);
+  assert.equal(maxReferenceImages('syntx/syntx-edit-v1'),1);
+  assert.equal(maxReferenceImages('stx/syntx-edit-v1'),1);
+  assert.equal(maxReferenceImages('muse-code/muse-edit-1'),1);
+  assert.equal(maxReferenceImages('my-node/flux'),1);
+
+  for(const [modelId,owner,raw,maxRefs] of [
+    ['syntx/syntx-edit-v1','syntx',{},1],
+    ['stx/syntx-edit-v1','syntx',{},1],
+    ['muse-code/muse-edit-1','muse-code',{},1],
+    ['my-node/flux','my-node',{custom:true,supported_endpoints:['image-edits']},1],
+    ['fal-ai/flux-2-pro','fal-ai',{},10],
+  ] as const){
+    const h=harness(t);
+    h.settings.row.id=modelId;
+    h.settings.catalogOwner=owner;
+    h.settings.catalogRaw=raw;
+    for(let i=1;i<=maxRefs+1;i++)h.put(`ref-${i}.png`);
+
+    const overNames=Array.from({length:maxRefs+1},(_,i)=>`ref-${i+1}.png`);
+    await h.run(`${modelId} result.png ${overNames.map(n=>`--image ${n}`).join(' ')} -- ${prompt}`);
+    assert.deepEqual(h.marks,[],`expected ${maxRefs+1} refs rejected for ${modelId}`);
+    assert.deepEqual(h.calls,[]);
+    assert.match(h.notices.at(-1)!,new RegExp(`at most ${maxRefs} reference images?.*No request sent`,'i'));
+
+    const okFlags=Array.from({length:maxRefs},(_,i)=>`--image ref-${i+1}.png`).join(' ');
+    await h.run(`${modelId} result.png ${okFlags} -- ${prompt}`);
+    assert.equal(h.calls.length,1,modelId);
+    assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,maxRefs);
+  }
+
+  // Codex 20 MiB aggregate decoded reference image cap vs 32 MiB for non-Codex models.
+  const tenMib=10*1024*1024;
+  const exactHalf=paddedValidPng(tenMib);
+  const halfPlusOne=paddedValidPng(tenMib+1);
+  assert.equal(exactHalf.byteLength,tenMib);
+  assert.equal(halfPlusOne.byteLength,tenMib+1);
+
+  // codex/gpt-image-1.5 rejects 20 MiB + 1 byte before consent, accepts exact 20 MiB.
+  {
+    const h=harness(t);
+    h.settings.row.id='codex/gpt-image-1.5';
+    h.settings.catalogOwner='codex';
+    writeFileSync(h.file('a.png'),exactHalf,{mode:0o600});
+    writeFileSync(h.file('b-over.png'),halfPlusOne,{mode:0o600});
+    writeFileSync(h.file('b-exact.png'),exactHalf,{mode:0o600});
+
+    await h.run(`codex/gpt-image-1.5 result.png --image a.png --image b-over.png -- ${prompt}`);
+    assert.deepEqual(h.marks,[],'codex/gpt-image-1.5 must reject > 20 MiB total reference images before consent');
+    assert.deepEqual(h.calls,[]);
+
+    await h.run(`codex/gpt-image-1.5 result.png --image a.png --image b-exact.png -- ${prompt}`);
+    assert.equal(h.calls.length,1,'codex/gpt-image-1.5 must accept exact 20 MiB total reference images');
+    assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,2);
+  }
+
+  // openai/gpt-image-1.5 still accepts 20 MiB + 1 byte under its 32 MiB aggregate cap.
+  {
+    const h=harness(t);
+    writeFileSync(h.file('a.png'),exactHalf,{mode:0o600});
+    writeFileSync(h.file('b-over.png'),halfPlusOne,{mode:0o600});
+    await h.run(`openai/gpt-image-1.5 result.png --image a.png --image b-over.png -- ${prompt}`);
+    assert.equal(h.calls.length,1,'openai/gpt-image-1.5 keeps 32 MiB aggregate cap');
   }
 });

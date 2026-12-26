@@ -1483,3 +1483,30 @@ test('exported CONNECTION_PLAN_PATTERN matches canonical plan labels and rejects
   assert.equal(CONNECTION_PLAN_PATTERN.test('ChatGPT Go'),true);
   assert.equal(CONNECTION_PLAN_PATTERN.test('private-org-plan'),false);
 });
+
+test('readStreamFailure preserves all 7 OmniRoute 3.8.57 streamErrorCode values across SSE transports',()=>{
+  const addedCodes=[
+    'stream_early_eof',
+    'invalid_sse_payload',
+    'misalignment_policy_violation',
+    'content_policy_violation',
+    'provider_safety_rejection',
+    'cyber_policy',
+    'openrouter_prompt_injection_block',
+  ] as const;
+  for(const code of addedCodes){
+    for(const frame of [
+      {error:{code,message:'PRIVATE stream failure detail'}},
+      {type:'response.failed',response:{status:'failed',error:{code,message:'PRIVATE responses detail'}}},
+      {type:'error',error:{code,message:'PRIVATE anthropic detail'}},
+    ]){
+      const o=createRequestObserver('combo/safety','variable',100);
+      o.response({status:200,headers:{}});
+      o.sse(JSON.stringify(frame));
+      const r=o.finish({stopReason:'error'},140);
+      assert.equal(r.inStreamFailure,true,code);
+      assert.equal(r.streamErrorCode,code,code);
+      assert.doesNotMatch(JSON.stringify(r),/PRIVATE/);
+    }
+  }
+});

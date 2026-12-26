@@ -28,12 +28,15 @@ const first={id:jev,object:'model',type:'decisions',api_format:'systemone',owned
 const second={id:luna,object:'model',type:'decisions',api_format:'decisions',owned_by:'openai',pricing:null};
 const drex=['nace/drex-max-v1.2','nace/drex-max-finance'];
 const mirrored='openrouter/nace/drex-max-v1.2';
+const openrouterVision='openrouter/google/gemini-decision-1';
+const openrouterCustom='openrouter/custom/jev-overlay';
 const liquid='liquid/d1.2-ultra';
 const ollamaJudge='ollama-local/clef-2:35b-a3b';
 const geminiJudge='gemini/gemini-decision-1';
 const keys=new Map([['omniroute','fixture-chat'],[systemone,'fixture-systemone'],[decisions,'fixture-decisions']]);
 const providers=new Map<string,ProviderConfig>();
 const posts:{path:string;body:unknown}[]=[];
+const postHeaders:Headers[]=[];
 const discoveryKeys=new Set<string|null>(),chatDiscoveryKeys=new Set<string|null>();
 let server:Bun.Server<undefined>,origin:string,root:string,auth:AuthStorage,registry:ModelRegistry;
 let runtimeSettings:Settings;
@@ -94,6 +97,10 @@ beforeAll(()=>{
         ...drex.map(id=>({id,object:'model',owned_by:'nace',root:id.slice(5),type:'decisions',
           api_format:'systemone',supported_endpoints:['decisions']})),
         {id:mirrored,object:'model',owned_by:'openrouter',type:'decisions',api_format:'systemone'},
+        {id:openrouterVision,object:'model',owned_by:'openrouter',type:'decisions',api_format:'systemone',
+          supported_endpoints:['decisions'],input_modalities:['text','image'],capabilities:{vision:true}},
+        {id:openrouterCustom,object:'model',owned_by:'openrouter',custom:true,type:'decisions',api_format:'systemone',
+          supported_endpoints:['decisions'],input_modalities:['text','image'],capabilities:{vision:true}},
         {id:liquid,object:'model',owned_by:'liquid',type:'decisions',api_format:'systemone',supported_endpoints:['decisions']},
         {id:ollamaJudge,object:'model',owned_by:'ollama-local',type:'decisions',api_format:'systemone',
           supported_endpoints:['decisions'],input_modalities:['text','image'],capabilities:{vision:true}},
@@ -113,6 +120,7 @@ beforeAll(()=>{
     if(request.method==='POST' && path===`${prefix}/systemone` && key==='Bearer fixture-systemone'){
       const body=await request.json();
       posts.push({path,body});
+      postHeaders.push(new Headers(request.headers));
       const state=body && typeof body==='object' && 'state' in body?body.state:undefined;
       if(typeof state==='string'?!state.trim():!state || typeof state!=='object' || Array.isArray(state)){
         return Response.json({error:{message:'Invalid request',type:'invalid_request_error',code:'bad_request'}},{status:400});
@@ -197,7 +205,7 @@ async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=r
 }
 
 beforeEach(async()=>{
-  posts.length=0;status='complete';failedKey=undefined;decisionsRejection=undefined;
+  posts.length=0;postHeaders.length=0;status='complete';failedKey=undefined;decisionsRejection=undefined;
   root=await mkdtemp(join(tmpdir(),'omp-judgment-'));
   restoreDirs=__saveDirsForTests();
   setAgentDir(root);
@@ -506,7 +514,7 @@ test('Liquid, Jev and mirrored System One rows preserve the exact vendor selecto
   const questions={ready:{type:'noul' as const,instructions:'Ready?'}};
   for(const id of [jev,mirrored,liquid]){
     const result=await nativeJudge(systemone,id).judge({state,questions},{signal:AbortSignal.timeout(3000)});
-    expect(result).toMatchObject({api:'typesafe',provider:systemone,model:id,answers:{ready:{type:'noul',noul:0.875}}});
+    expect(result).toMatchObject({api:id===mirrored?'stencil-systemone':'typesafe',provider:systemone,model:id,answers:{ready:{type:'noul',noul:0.875}}});
   }
   expect(posts).toEqual([jev,mirrored,liquid].map(model=>({path:`${prefix}/systemone`,body:{model,state,questions}})));
 },10000);
@@ -852,5 +860,50 @@ test('ollama-local System One rows use native ollama-systemone with image input 
     expect(posts).toHaveLength(1);
     expect(posts[0]!.path).toBe(`${prefix}/systemone`);
     expect(posts[0]!.body).toMatchObject({model:ollamaJudge,images:[png.data]});
+  } finally {status='complete';}
+},10000);
+
+test('openrouter/* SystemOne judges use stencil-systemone portable question remapping and block image inputs before v1SystemOneSchema rejects array state',async()=>{
+  status='drex';
+  try {
+    await registry.refreshRuntimeProviders('online');
+    const vision=registry.find(systemone,openrouterVision);
+    expect(vision).toMatchObject({id:openrouterVision,api:'stencil-systemone',kind:'judge',input:['text']});
+    const textOnly=registry.find(systemone,mirrored);
+    expect(textOnly).toMatchObject({id:mirrored,api:'stencil-systemone',kind:'judge',input:['text']});
+    const customRow=registry.find(systemone,openrouterCustom);
+    expect(customRow).toMatchObject({id:openrouterCustom,api:'typesafe',kind:'judge',input:['text']});
+
+    posts.length=0;postHeaders.length=0;
+    const judge=createNativeJudge(vision!,{apiKey:'fixture-systemone',fetch:loopbackFetch});
+    const answer=await judge.judge({
+      state:{panel:'checkout'},
+      questions:{'ready.check/1':{type:'noul',instructions:'Is checkout visible?'}},
+    },{signal:AbortSignal.timeout(3000)});
+    expect(answer).toMatchObject({
+      api:'stencil-systemone',
+      provider:systemone,
+      model:openrouterVision,
+      answers:{'ready.check/1':{type:'noul',noul:0.875}},
+    });
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.path).toBe(`${prefix}/systemone`);
+    expect(posts[0]!.body).toEqual({
+      model:openrouterVision,
+      state:{panel:'checkout'},
+      questions:{q0:{type:'noul',instructions:'Is checkout visible?'}},
+    });
+    expect(Object.hasOwn(posts[0]!.body as object,'assets')).toBe(false);
+    expect(postHeaders[0]!.get('typesafe-danger-zone-images')).toBeNull();
+
+    // All openrouter/* SystemOne rows (including vision-advertising and custom:true) reject images locally before HTTP dispatch.
+    const before=httpRequests;
+    for(const blocked of [openrouterVision,mirrored,openrouterCustom]){
+      await assert.rejects(
+        nativeJudge(systemone,blocked).judge({state:'Inspect',images:[png],questions:ready},{signal:AbortSignal.timeout(3000)}),
+        /does not support image inputs/,
+      );
+    }
+    expect(httpRequests).toBe(before);
   } finally {status='complete';}
 },10000);

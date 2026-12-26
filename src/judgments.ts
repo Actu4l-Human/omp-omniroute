@@ -170,6 +170,11 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
           const contextWindow=context && input?Math.min(context,input):context??input??8192;
           const drex=format==='systemone' && DREX_IDS.has(id);
           const ollama=format==='systemone' && isOllamaSystemOne(id,row);
+          // OpenRouter System One rows use stencil-systemone for portable question-key remapping
+          // and refusal decoding, but keep input:['text'] because OmniRoute's v1SystemOneSchema
+          // rejects top-level array `state` (`image_url` parts) and strips `assets`/`images`.
+          const openrouterSystemOne=format==='systemone' && id.startsWith('openrouter/') &&
+            (row.owned_by===undefined || row.owned_by==='openrouter') && row.custom!==true;
           const caps=asRecord(row.capabilities);
           const advertisesVision=row.custom!==true && (Array.isArray(row.input_modalities)
             ? row.input_modalities.includes('image') && caps?.vision!==false
@@ -189,7 +194,9 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
             caps?.vision!==false && (row.input_modalities===undefined ||
               Array.isArray(row.input_modalities) && row.input_modalities.includes('image'));
           const {cost,tag}=judgePricing(row);
-          models.push({id,name:`${safeLabel(row.name,id)}${stateHint}${tag}`,api:drex?'nace-systemone':ollama?'ollama-systemone':api,kind:'judge',
+          models.push({id,name:`${safeLabel(row.name,id)}${stateHint}${tag}`,
+            api:drex?'nace-systemone':ollama?'ollama-systemone':openrouterSystemOne?'stencil-systemone':api,
+            kind:'judge',
             input:images||ollamaImages||lunarouteImages||geminiImages?['text','image']:['text'],
             reasoning:false,supportsTools:false,contextWindow,maxTokens:Math.min(positiveInt(row.max_output_tokens)??2048,contextWindow),
             cost});

@@ -41,9 +41,11 @@ const RESPONSE_TERMINAL=['response.completed','response.incomplete','response.fa
 const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','permission_denied','model_not_found',
   'model_not_supported','model_shutdown','rate_limit_exceeded','subscription_sharing_usage_limit_exceeded','client_disconnected','internal_server_error',
   'bad_gateway','service_unavailable','gateway_timeout','invalid_authentication','upstream_error','stream_error','stream_interrupted',
+  'stream_early_eof','invalid_sse_payload',
   'upstream_http2_stream_error','upstream_stream_truncated',
   'context_length_exceeded','context_window_exceeded','rate_limit_error','overloaded_error','content_filter','data_inspection_failed','sensitive_words_detected',
-  'moderation_blocked','billing_api_budget_exhausted'] as const;
+  'moderation_blocked','misalignment_policy_violation','content_policy_violation','provider_safety_rejection','cyber_policy','openrouter_prompt_injection_block',
+  'billing_api_budget_exhausted'] as const;
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
 const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;
 export type StreamErrorCode=typeof STREAM_ERROR_CODES[number]|typeof CASE_INSENSITIVE_STREAM_ERROR_CODES[number];
