@@ -6,7 +6,7 @@ Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` pro
 
 Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54, v3.8.55, v3.8.56, and the `release/v3.8.57` development line through `39ddbdf087`. See [source revisions and verification limits](docs/compatibility.md).
 
-Package version: **7.5.0**. <!-- x-release-please-version -->
+Package version: **7.6.0**. <!-- x-release-please-version -->
 
 **Upgrading from 6.x or earlier?** Upgrade OMP to **19.8.10** or newer first and keep one extension install. This release retires the legacy v1.8.1 `omniroute-chat` custom API lane and routes all chat traffic through OMP's native `openai-completions`, `openai-responses`, and `anthropic-messages` provider hooks. If you have a stale cached `omniroute-chat` selection, run `/omniroute status refresh` and reselect a current chat model. If you must stay on an older host, keep your compatible v6 install or follow [upgrade and rollback](docs/configuration.md#upgrade-and-rollback). After a clean relaunch, run `/omniroute setup check`, `/omniroute status refresh` and `/omniroute route roles validate`. This does not require clearing the model cache or replacing credentials.
 
