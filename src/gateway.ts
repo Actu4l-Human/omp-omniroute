@@ -2,10 +2,9 @@ import type { Config } from './catalog.ts';
 import {containsCredential,stripDisplayControls,validCredential} from './redaction.ts';
 import {DRILLDOWN_HANDLE_PATTERN,operationHints,type ChatModelRejectionCode,type GatewayHints} from './telemetry.ts';
 export {DRILLDOWN_HANDLE_PATTERN};
-export type {ChatModelRejectionCode};
 import {mediaBill} from './media-billing.ts';
 import {isQueryModelId,validModelQuery} from './model-query-input.ts';
-export type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
+type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
 type RequestEndpoint = 'search' | 'video' | 'imageEdit' | 'falSubmit' | 'falStatus';
 export type GatewayErrorCode = 'config' | 'cancelled' | 'timeout' | 'network' | 'http' | 'too-large' | 'too-deep' | 'invalid-json' | 'invalid-shape';
 const policyErrors={
@@ -216,7 +215,6 @@ export interface OperationOptions {
 // Paths are relative to the configured /v1 surface. No host, escaped path,
 // absolute fallback or server-supplied URL is accepted. Management endpoints
 // require explicit opt-in via config.managementApi.
-const voiceIdPattern='[A-Za-z0-9_-]{1,128}';
 const getPath=/^(?:combos|search|fal\/models|models\/(?!health$)[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}(?:\/[A-Za-z0-9][A-Za-z0-9._:@+()-]{0,199}){0,5}|auto-combo\/[a-zA-Z0-9:_-]{1,128}\/candidates|explain\/routing|me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|responses\/[a-zA-Z0-9_-]{1,128}|files(?:\/[a-zA-Z0-9_-]{1,160}(?:\/content)?)?|batches(?:\/[a-zA-Z0-9_-]{1,160})?|images\/upscale|music\/generations|voices|providers\/fishaudio\/voices(?:\/[A-Za-z0-9_-]{1,128})?|video-bridge\/drilldown|multimodal-embeddings|ws)$/;
 const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|segment|ocr|images\/upscale|audio\/translations|music(?:\/(?:generations|plan|detailed|stream|detailed\/stream))?|sound-generation|providers\/fishaudio\/voices|text-to-speech\/[A-Za-z0-9_-]{1,128}|speech-to-text|multimodal-embeddings)$/;
 const deletePath=/^(?:batches\/(?:batch_[a-f0-9]{24}|delete-completed)|files\/file-[a-f0-9]{24}|fal\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}|video-bridge\/drilldown|providers\/fishaudio\/voices\/[A-Za-z0-9_-]{1,128})$/;
@@ -229,8 +227,6 @@ const specialtyModelPaths:Record<string,true>={search:true,'web/fetch':true,'web
   embeddings:true,'multimodal-embeddings':true,rerank:true};
 const specialtyReadPaths:Record<string,true>={search:true,'images/upscale':true,'music/generations':true,voices:true,
   'providers/fishaudio/voices':true,'multimodal-embeddings':true};
-const voiceIdRegex=new RegExp(`^${voiceIdPattern}$`);
-const managementIdRegex=/^[A-Za-z0-9._:-]{1,128}$/;
 /** OmniRoute combo-health strictly validates comboId as UUID v1–v5. */
 export const COMBO_ID_PATTERN=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** OmniRoute usage by-run accepts `<lane>/<run-id>` up to 256 chars without traversal, leading/trailing `/`, whitespace or controls. */
@@ -269,7 +265,7 @@ function lendingBody(value:unknown):boolean{
 }
 
 function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,path:string,query:OperationOptions['query']):boolean{
-  if(query===undefined)return path!=='ws' && path!=='api/usage/by-run';
+  if(query===undefined)return path!=='ws' && path!=='api/usage/by-run' && path!=='video-bridge/drilldown';
   if(!asRecord(query))return false;
   const keys=Object.keys(query);
   if(method==='DELETE'){
@@ -280,8 +276,15 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
   if(path==='ws')return keys.length===1 && keys[0]==='handshake' && query.handshake==='1';
   if(path==='video-bridge/drilldown'){
     const allowed=['handle','variant','start','end','limit','page'];
-    return typeof query.handle==='string' && drilldownHandleRegex.test(query.handle) &&
-      keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0);
+    if(typeof query.handle!=='string' || !drilldownHandleRegex.test(query.handle) ||
+      !keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0))return false;
+    if(query.variant!==undefined && query.variant!=='preview' && query.variant!=='standard' && query.variant!=='detail')return false;
+    if(query.limit!==undefined && !/^[1-8]$/.test(query.limit))return false;
+    if(query.page!==undefined && (!/^(?:0|[1-9]\d*)$/.test(query.page) || !Number.isSafeInteger(Number(query.page))))return false;
+    for(const bound of [query.start,query.end]){
+      if(bound!==undefined && (!/^\d+(?:\.\d+)?$/.test(bound) || !Number.isFinite(Number(bound))))return false;
+    }
+    return query.start===undefined || query.end===undefined || Number(query.start)<Number(query.end);
   }
   if(path==='api/usage/by-run'){
     return keys.length===1 && keys[0]==='run_id' && isValidRunId(query.run_id);
@@ -378,149 +381,6 @@ export async function probeCodexWebsocket(config:Config,key:string|undefined,fet
   base.search='?handshake=1';
   const result=await sendGatewayJson(base.toString(),key,fetchImpl,{
     method:'GET',signal,timeoutMs:config.timeoutMs,maxBytes:MAX_JSON_BYTES,
-  });
-  return {payload:result.payload,headers:result.headers};
-}
-
-export type VideoBridgeDrilldownVariant='preview'|'standard'|'detail';
-export interface VideoBridgeDrilldownQuery {
-  handle:string;
-  variant?:VideoBridgeDrilldownVariant;
-  /** @deprecated Use `variant`; forwarded on the wire as `variant`. */
-  tier?:VideoBridgeDrilldownVariant;
-  start?:number;
-  end?:number;
-  limit?:number;
-  page?:number;
-}
-
-export async function getVideoBridgeDrilldown(config:Config,key:string,fetchImpl:typeof fetch,query:VideoBridgeDrilldownQuery,signal?:AbortSignal):Promise<unknown> {
-  if(!drilldownHandleRegex.test(query.handle))throw new GatewayError('Invalid video bridge drilldown handle','config');
-  const params:Record<string,string>={handle:query.handle};
-  if(query.variant!==undefined && query.tier!==undefined && query.variant!==query.tier){
-    throw new GatewayError('Conflicting drilldown variant and tier','config');
-  }
-  const variant=query.variant??query.tier;
-  if(variant!==undefined){
-    if(variant!=='preview' && variant!=='standard' && variant!=='detail')throw new GatewayError('Invalid drilldown variant','config');
-    params.variant=variant;
-  }
-  for(const [name,val] of [['start',query.start],['end',query.end],['limit',query.limit],['page',query.page]] as const){
-    if(val===undefined)continue;
-    if(typeof val!=='number' || !Number.isFinite(val) || val<0 || (name==='limit' && (!Number.isInteger(val) || val<1 || val>8)) ||
-      (name==='page' && (!Number.isInteger(val) || val<0)))throw new GatewayError(`Invalid drilldown ${name}`,'config');
-    params[name]=String(val);
-  }
-  if(query.start!==undefined && query.end!==undefined && query.start>=query.end){
-    throw new GatewayError('Invalid drilldown window: start must be less than end','config');
-  }
-  return requestOperation(config,key,fetchImpl,'video-bridge/drilldown',{method:'GET',query:params,maxBytes:MAX_DRILLDOWN_JSON_BYTES},signal);
-}
-
-export async function deleteVideoBridgeDrilldown(config:Config,key:string,fetchImpl:typeof fetch,handle:string,signal?:AbortSignal):Promise<unknown> {
-  if(!drilldownHandleRegex.test(handle))throw new GatewayError('Invalid video bridge drilldown handle','config');
-  return requestOperation(config,key,fetchImpl,'video-bridge/drilldown',{method:'DELETE',query:{handle}},signal);
-}
-
-export async function deleteCompletedBatches(config:Config,key:string,fetchImpl:typeof fetch,signal?:AbortSignal):Promise<unknown> {
-  return requestOperation(config,key,fetchImpl,'batches/delete-completed',{method:'DELETE'},signal);
-}
-
-export async function createFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,body:FormData|Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
-  return requestOperation(config,key,fetchImpl,'providers/fishaudio/voices',{method:'POST',body,maxBytes:MAX_MEDIA_BYTES},signal);
-}
-
-export async function getFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,signal?:AbortSignal):Promise<unknown> {
-  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid Fish Audio voice ID','config');
-  return requestOperation(config,key,fetchImpl,`providers/fishaudio/voices/${voiceId}`,{method:'GET'},signal);
-}
-
-export async function updateFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,body:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
-  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid Fish Audio voice ID','config');
-  return requestOperation(config,key,fetchImpl,`providers/fishaudio/voices/${voiceId}`,{method:'PATCH',body},signal);
-}
-
-export async function deleteFishAudioVoice(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,signal?:AbortSignal):Promise<unknown> {
-  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid Fish Audio voice ID','config');
-  return requestOperation(config,key,fetchImpl,`providers/fishaudio/voices/${voiceId}`,{method:'DELETE'},signal);
-}
-
-export async function elevenLabsTextToSpeech(config:Config,key:string,fetchImpl:typeof fetch,voiceId:string,body:Record<string,unknown>,
-  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'>):Promise<Buffer> {
-  if(!voiceIdRegex.test(voiceId))throw new GatewayError('Invalid ElevenLabs voice ID','config');
-  return await requestOperation(config,key,fetchImpl,`text-to-speech/${voiceId}`,{
-    method:'POST',body,response:'bytes',maxBytes:options?.maxBytes??MAX_MEDIA_BYTES,timeoutMs:options?.timeoutMs,onHints:options?.onHints,
-  },signal) as Buffer;
-}
-
-export async function elevenLabsSpeechToText(config:Config,key:string,fetchImpl:typeof fetch,body:FormData|Record<string,unknown>,
-  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'>):Promise<unknown> {
-  return requestOperation(config,key,fetchImpl,'speech-to-text',{
-    method:'POST',body,response:'json',maxBytes:options?.maxBytes??MAX_MEDIA_BYTES,timeoutMs:options?.timeoutMs,onHints:options?.onHints,
-  },signal);
-}
-
-export type ElevenLabsMusicVariant='plan'|'detailed'|'stream'|'detailed/stream';
-export async function elevenLabsMusic(config:Config,key:string,fetchImpl:typeof fetch,variant:ElevenLabsMusicVariant,body:Record<string,unknown>,
-  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'>):Promise<unknown> {
-  if(variant!=='plan' && variant!=='detailed' && variant!=='stream' && variant!=='detailed/stream')
-    throw new GatewayError('Invalid ElevenLabs music variant','config');
-  return requestOperation(config,key,fetchImpl,`music/${variant}`,{
-    method:'POST',body,response:variant==='plan'?'json':'auto',maxBytes:options?.maxBytes??MAX_MEDIA_BYTES,timeoutMs:options?.timeoutMs,onHints:options?.onHints,
-  },signal);
-}
-
-export async function listMultimodalEmbeddings(config:Config,key:string,fetchImpl:typeof fetch,signal?:AbortSignal):Promise<unknown> {
-  return requestOperation(config,key,fetchImpl,'multimodal-embeddings',{method:'GET'},signal);
-}
-
-export async function createMultimodalEmbedding(config:Config,key:string,fetchImpl:typeof fetch,body:Record<string,unknown>,
-  signal?:AbortSignal,options?:Pick<OperationOptions,'timeoutMs'|'maxBytes'|'onHints'|'onServedModel'>):Promise<unknown> {
-  return requestOperation(config,key,fetchImpl,'multimodal-embeddings',{
-    method:'POST',body,response:'json',maxBytes:options?.maxBytes??MAX_JSON_BYTES,timeoutMs:options?.timeoutMs,
-    onHints:options?.onHints,onServedModel:options?.onServedModel,
-  },signal);
-}
-
-export type ManagementEndpoint='usageByRun'|'routeExplain'|'cacheHealth'|'comboHealth'|'cacheStats'|'searchAnalytics';
-export async function requestManagement(config:Config,key:string|undefined,fetchImpl:typeof fetch,endpoint:ManagementEndpoint,
-  options:{id?:string;query?:Record<string,string>;method?:'GET'|'DELETE';signal?:AbortSignal;timeoutMs?:number}={}):Promise<{payload:unknown;headers:Headers}> {
-  if(config.managementApi!==true){
-    throw new GatewayError('OmniRoute management API is disabled (set OMNIROUTE_MANAGEMENT_API=true to opt in)','config');
-  }
-  const method=options.method??'GET';
-  if(method!=='GET' && !(method==='DELETE' && endpoint==='cacheStats')){
-    throw new GatewayError('Unsupported management HTTP method','config');
-  }
-  const {base,path:root}=gatewayBase(config);
-  const apiRoot=root.slice(0,-3);
-  let targetPath:string;
-  if(endpoint==='usageByRun'){
-    const runId=options.query?.run_id;
-    if(!isValidRunId(runId))throw new GatewayError('Invalid run_id for usage by-run query','config');
-    targetPath=`${apiRoot}/api/usage/by-run`;
-  }else if(endpoint==='routeExplain'){
-    if(!options.id || !managementIdRegex.test(options.id))throw new GatewayError('Invalid request ID for route-explain','config');
-    targetPath=`${apiRoot}/api/usage/route-explain/${options.id}`;
-  }else if(endpoint==='cacheHealth')targetPath=`${apiRoot}/api/usage/cache-health`;
-  else if(endpoint==='comboHealth'){
-    if(options.query?.comboId!==undefined && !COMBO_ID_PATTERN.test(options.query.comboId)){
-      throw new GatewayError('Invalid comboId for combo-health query','config');
-    }
-    targetPath=`${apiRoot}/api/usage/combo-health`;
-  }
-  else if(endpoint==='cacheStats')targetPath=`${apiRoot}/api/cache/stats`;
-  else if(endpoint==='searchAnalytics')targetPath=`${root}/search/analytics`;
-  else throw new GatewayError('Unsupported management endpoint','config');
-  base.pathname=targetPath;
-  const query=endpoint==='comboHealth'?{range:'24h',...options.query}:options.query;
-  if(query){
-    base.search=new URLSearchParams(query).toString();
-    if(base.search.length>4096)throw new GatewayError('Invalid management query','config');
-  }
-  if(base.pathname!==targetPath)throw new GatewayError('Invalid management endpoint path','config');
-  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{
-    method,signal:options.signal,timeoutMs:options.timeoutMs??config.timeoutMs,maxBytes:MAX_JSON_BYTES,
   });
   return {payload:result.payload,headers:result.headers};
 }

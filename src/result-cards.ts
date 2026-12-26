@@ -3,7 +3,7 @@ import {asRecord} from './gateway.ts';
 import {formatOmniRouteLink,linkClicksAvailable,parseOmniRouteLink} from './links.ts';
 import {isReceiptDisplayFilename,receiptDisplayModel} from './receipts.ts';
 
-export const resultCardType='omniroute-result';
+const resultCardType='omniroute-result';
 const resultKinds=['video','falVideo','batch','job','imageEdit','ocr','upscale','music','sound','translation'] as const;
 const resultStatuses=['completed','failed','cancelled','expired','incomplete'] as const;
 export type ResultKind=typeof resultKinds[number];

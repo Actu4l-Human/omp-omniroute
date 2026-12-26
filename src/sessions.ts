@@ -17,12 +17,12 @@ export interface AgentSessionRequest {
 }
 export interface AgentSessionDetail {session:AgentSessionSummary; recentRequests:AgentSessionRequest[];}
 export type SessionRead={offset:number;limit:number}|{id:string};
-export interface TranscriptTurn {
+interface TranscriptTurn {
   id:number;at?:string;provider?:string;model?:string;ok:boolean;tools:string[];truncated:boolean;user?:string;assistant?:string;
 }
 export interface TranscriptPage {capturing:boolean;turns:TranscriptTurn[];nextCursor?:number;omitted:number;}
 export interface TranscriptQuery {limit?:number;cursor?:number;order?:'asc'|'desc';}
-export const TRANSCRIPT_FIELD_CHARS=4000,TRANSCRIPT_PAGE_BYTES=256*1024;
+const TRANSCRIPT_FIELD_CHARS=4000,TRANSCRIPT_PAGE_BYTES=256*1024;
 const count=(v:unknown)=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0?v:undefined;
 export const sessionIdPattern=/^[\w.:-]{1,256}$/;
 const sessionTagPattern=/^omp-[a-f0-9]{32}$/;

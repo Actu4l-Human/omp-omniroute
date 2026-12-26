@@ -191,7 +191,7 @@ test('Gemini details add a conditional schema caution without changing the struc
 
 test('advertised Chat video input is a read-only fact in details and comparison',async()=>{
   const advertised='lab/advertises-video',plain='lab/ordinary-chat';
-  const label='advertises video input (Chat video_url); not sendable from OMP';
+  const label='advertises video input (Chat video_url); not mapped to OMP';
   const common={name:'Example chat',api_format:'chat',input_modalities:['text','image']};
   await display(async({term,screen,resize,switched,healthIds,changes})=>{
     resize(180,32);

@@ -97,3 +97,25 @@ test('maps Drex 2.0/1.1, Ollama Cloud, multimodal System One vision, and explici
   assert.deepEqual(byId.get('typesafe/jev-latest')?.cost,{input:0.042,output:0.042,cacheRead:0.042,cacheWrite:0.042});
   assert.match(byId.get('combo/judge-router')!.name,/\[price variable\]/);
 });
+
+test('routes openrouter/* SystemOne judges to stencil-systemone as text-only (v1SystemOneSchema rejects array state) with custom:true fallback to typesafe',async()=>{
+  const rows=[
+    {id:'openrouter/google/gemini-decision-1',api_format:'systemone',type:'decisions',owned_by:'openrouter',input_modalities:['text','image']},
+    {id:'openrouter/typesafe/jev-vision',api_format:'systemone',type:'decisions',capabilities:{vision:true}},
+    {id:'openrouter/nace/drex-max-v1.2',api_format:'systemone',type:'decisions',owned_by:'openrouter',input_modalities:['text']},
+    {id:'openrouter/custom/judge',api_format:'systemone',type:'decisions',owned_by:'openrouter',custom:true,input_modalities:['text','image'],capabilities:{vision:true}},
+    {id:'openrouter/foreign/judge',api_format:'systemone',type:'decisions',owned_by:'other',input_modalities:['text','image']},
+    {id:'openrouter/openai/gpt-6-luna',api_format:'decisions',type:'decisions',owned_by:'openrouter',input_modalities:['text','image']},
+  ];
+  const discovered=await discover(rows);
+  assert.deepEqual(discovered.systemone.map(m=>[m.id,m.api,m.input]),[
+    ['openrouter/google/gemini-decision-1','stencil-systemone',['text']],
+    ['openrouter/typesafe/jev-vision','stencil-systemone',['text']],
+    ['openrouter/nace/drex-max-v1.2','stencil-systemone',['text']],
+    ['openrouter/custom/judge','typesafe',['text']],
+    ['openrouter/foreign/judge','typesafe',['text']],
+  ]);
+  assert.deepEqual(discovered.decisions.map(m=>[m.id,m.api,m.input]),[
+    ['openrouter/openai/gpt-6-luna','openai-decisions',['text']],
+  ]);
+});

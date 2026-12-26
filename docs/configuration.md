@@ -134,7 +134,7 @@ The extension does not edit dotenv files or load [.env.example](../.env.example)
 | `OMNIROUTE_JOBS` | `false` | Explicit background Responses jobs, receipts and standalone [quota recovery](#quota-recovery) |
 | `OMNIROUTE_BATCHES` | `false` | File-backed batches, monitoring and output retrieval |
 | `OMNIROUTE_LEASES` | `false` | Exclusive upstream connection reservations for the current chat session |
-| `OMNIROUTE_CODEX_WEBSOCKETS` | `false` | Opt eligible Codex Responses routes into `preferWebsockets: true`; doctor probes `/v1/ws?handshake=1` when enabled |
+| `OMNIROUTE_CODEX_WEBSOCKETS` | `false` | Opt eligible Codex Responses routes (`codex/*`, `cx/*`, and bare Codex Responses rows) into `preferWebsockets: true`; doctor probes `/v1/ws?handshake=1` when enabled |
 | `OMNIROUTE_MANAGEMENT_API` | `false` | Mount opt-in management-key observability commands (`usage run`, `usage cache-health`, `usage combo-health`, `usage cache-stats`, `route explain`, `online analytics`) |
 | `OMNIROUTE_BACKGROUND_PRIORITY` | `false` | Emit `x-omniroute-priority: background` on background jobs and subagent requests |
 | `OMNIROUTE_COMPRESSION` | `inherit` | `inherit`, `default`, `off`, `safe`, `allow-lossy` or `engine:<id>`; independent of cache bypass |
@@ -280,7 +280,7 @@ OMP protects tool syntax quoted in messages, files and web results before sendin
 
 For intercepted Chat, Responses and Messages requests, two specific refusals end the request without rotating credentials or retrying a server error: HTTP 403 with `invalid_request_error` / `cyber_policy`, and NewAPI HTTP 500 with `sensitive_words_detected` and type `server_error` or `invalid_request_error`. Inspection preserves the gateway status; OMP receives a local 422 with a fixed safety-policy message. Those HTTP checks apply before streaming. On Chat Completions, an in-stream `server_error` with the exact code `sensitive_words_detected` and no choices is also treated as a terminal refusal, not a transient 500. Other errors retain normal OMP handling, and a separately configured model fallback may still run.
 
-Rows with `api_format: "responses"` or HTTP `responses` without `chat` in `supported_endpoints` use `/v1/responses`. Direct Claude rows with matching gateway ownership (`cc/claude-…` or `claude/claude-…` owned by `claude`, or `anthropic/claude-…` owned by `anthropic`) normally use `/v1/messages`. The extension preserves exact model IDs, the configured proxy path, and gateway authentication. It does not force a long-context beta, enable Responses WebSockets, or use stored-response continuation.
+Rows with `api_format: "responses"` or HTTP `responses` without `chat` in `supported_endpoints` use `/v1/responses`. Direct Claude rows with matching gateway ownership (`cc/claude-…` or `claude/claude-…` owned by `claude`, or `anthropic/claude-…` owned by `anthropic`) normally use `/v1/messages`. The extension preserves exact model IDs, the configured proxy path, and gateway authentication. It does not force a long-context beta or use stored-response continuation; Responses WebSockets stay disabled by default unless `OMNIROUTE_CODEX_WEBSOCKETS=true` (covering `codex/*`, `cx/*`, and bare Codex Responses rows) or a trusted `prefer_websockets` exact-ID override is set.
 
 Other chat rows keep `/v1/chat/completions`. For example, the gateway can translate Chat requests for `openai/gpt-6.3-astra` into Responses upstream. This alone does not tell OMP to switch endpoints or enable remote compaction. Use an exact-ID `api` override to opt a verified route into Responses or Messages when its catalog metadata is missing, or to keep a route on Chat Completions. The extension does not automatically resend a failed turn over another protocol. These transport choices do not change gateway-wide settings.
 
@@ -307,7 +307,7 @@ Both use the key-scoped, paged `GET /v1/systemone/models` catalog. The gateway's
 
 | `api_format` | OMP selector | API | Inference |
 | --- | --- | --- | --- |
-| `systemone` | `omniroute-systemone/<gateway-id>` | `typesafe`, `nace-systemone` (Drex models), or `ollama-systemone` (Ollama Local/Cloud models) | `POST /v1/systemone` |
+| `systemone` | `omniroute-systemone/<gateway-id>` | `typesafe`, `stencil-systemone` (`openrouter/*`), `nace-systemone` (Drex models), or `ollama-systemone` (Ollama Local/Cloud models) | `POST /v1/systemone` |
 | `decisions` | `omniroute-decisions/<gateway-id>` | `openai-decisions` | `POST /v1/decisions` |
 
 Use `/model` → **Roles** → **judge** or set `modelRoles.judge` in the active profile's `agent/config.yml`. Copy the full selector, including slashes inside the gateway ID. The provider prefix distinguishes a judge from a chat model with the same ID; the ID sent for inference is unchanged.
@@ -316,11 +316,11 @@ Use `/model` → **Roles** → **judge** or set `modelRoles.judge` in the active
 
 For Liquid AI and TypeSafe Jev, choose the exact `omniroute-systemone/<gateway-id>` returned by discovery. A System One entry is not an ordinary chat selector, even when the gateway separately lists a chat model from that vendor.
 
-OpenRouter decision models can appear as `omniroute-systemone/openrouter/typesafe/jev-1.13`. Keep the entire nested selector. These models use System One, not the OpenAI Decisions endpoint. OMP rejects yes/no probabilities outside 0–1; rejected answers can still incur charges.
+OpenRouter decision models can appear as `omniroute-systemone/openrouter/typesafe/jev-1.13`. Keep the entire nested selector. `openrouter/*` System One rows route through OMP's native `stencil-systemone` wire (supporting portable question-key remapping and OpenRouter refusal decoding while remaining text-only because OmniRoute's `v1SystemOneSchema` rejects top-level array `state`), not the OpenAI Decisions endpoint. OMP rejects yes/no probabilities outside 0–1; rejected answers can still incur charges.
 
-**Nace Drex & Ollama System One:** recognized Nace Drex IDs (`nace/drex-max-v1.2`, `nace/drex-max-finance`, `nace/drex-v2.0`, `nace/drex-max-v1.1`) use `nace-systemone` (batching up to 512 questions and substituting descriptions for inline media data URLs). Ollama Local (`ollama-local/*`) and Ollama Cloud (`clef`, `nimble`, `clef-2:*`) rows use `ollama-systemone` (up to 64 questions). Other System One rows keep `typesafe`.
+**Nace Drex & Ollama System One:** recognized Nace Drex IDs (`nace/drex-max-v1.2`, `nace/drex-max-finance`, `nace/drex-v2.0`, `nace/drex-max-v1.1`) use `nace-systemone` (batching up to 512 questions and substituting descriptions for inline media data URLs). Ollama Local (`ollama-local/*`) and Ollama Cloud (`clef`, `nimble`, `clef-2:*`) rows use `ollama-systemone` (up to 64 questions). `openrouter/*` rows use `stencil-systemone`; other System One rows keep `typesafe`.
 
-**Image judgments.** Image inputs are enabled on eligible OpenAI Decisions rows (`openai/gpt-6-luna` / `gpt-6-luna`), `ollama-systemone` rows, `lunaroute/*`, `gemini/gemini-decision-{1,2}`, and verified vision-capable System One rows. There is no separate image endpoint. OMP can send PNG, JPEG or WebP images as inline data URLs alongside text. The native policy limits each call to eight images, 1.5 MiB decoded per image and 2 MiB decoded in total. The gateway enforces the **4 MiB total JSON limit** including base64, state and questions. Large text can still cause a 413. Review possible fallback judges before sharing images.
+**Image judgments.** Image inputs are enabled on eligible OpenAI Decisions rows (`openai/gpt-6-luna` / `gpt-6-luna`), `ollama-systemone` rows, `lunaroute/*`, and `gemini/gemini-decision-{1,2}` System One rows (`openrouter/*` System One rows stay text-only because OmniRoute's `v1SystemOneSchema` rejects top-level array `state`). There is no separate image endpoint. OMP can send PNG, JPEG or WebP images as inline data URLs alongside text. The native policy limits each call to eight images, 1.5 MiB decoded per image and 2 MiB decoded in total. The gateway enforces the **4 MiB total JSON limit** including base64, state and questions. Large text can still cause a 413. Review possible fallback judges before sharing images.
 
 **Decisions accepts up to 400 questions per request.** This limit does not apply to System One. OMP splits larger sets, combines the answers and sums token usage. One judgment can therefore make several billable requests. Neither judge inherits chat pricing; zero-valued placeholders mean unknown cost.
 
@@ -551,7 +551,7 @@ Use a private working directory. Choose an explicit relative input file inside i
 | `/omniroute context count [--model ID] [--reserve N] [--out count.json]` | **Local by default.** Enter text in the prompt to estimate it with OMP’s native tokenizer. No gateway request, upload, or automatic fallback. Saving a numeric report requires separate confirmation. |
 | `/omniroute context count gateway [--model ID]` | The former Responses estimator. After confirmation, sends the supplied text to the configured gateway, not to the model provider. |
 | `/omniroute context count messages [--model ID]` | The gateway may forward the supplied text to the model provider. This command and the following five require `OMNIROUTE_ONLINE_TOOLS=true`. |
-| `/omniroute online fetch URL [--provider ID] [--format FORMAT] [--out FILE]` | Fetch a public URL. Defaults to automatic selection and Markdown. A truncation warning means the gateway clipped the result, including any saved copy. |
+| `/omniroute online fetch URL [--provider ID \| --model COMBO] [--format FORMAT] [--depth 0\|1\|2] [--wait-for-selector CSS] [--out FILE]` | Fetch a public URL. Defaults to automatic selection, `markdown`, and `--depth 0`. Pass `--provider` or `--model <combo>` (not both). A truncation warning means the gateway clipped the result, including any saved copy. |
 | `/omniroute online map URL [--limit N] [--out links.txt]` | Request up to 1,000 links; the extension does not visit returned URLs. |
 | `/omniroute online moderate [--model ID] [--out result.json]` | Check explicit text against the provider's supported categories. |
 | `/omniroute online classify --labels A,B [--model ID] [--out result.json]` | Supply 2–20 distinct labels. Needs a working gateway and provider classification route. |
@@ -566,9 +566,10 @@ For a single fetch, put flags after the public URL. The gateway's fetch provider
 /omniroute online fetch https://example.com --provider jina-reader --out page.md
 /omniroute online fetch https://example.com --format links --out links.txt
 /omniroute online fetch https://example.com --format html --out page.html
+/omniroute online fetch https://example.com --model fetch-combo --format screenshot --depth 1 --wait-for-selector ".article" --out shot.png
 ```
 
-`markdown` accepts `.md` or `.txt`; `links` saves distinct public links to `.txt` without visiting them. DeepSeek Fetch supports Markdown only. `html` previews source as text and can save `.html` or `.txt`. **Untrusted HTML can run scripts or contact other sites if opened in a browser.** Prefer `.txt` for inspection. OMP does not render or open the file. Screenshots are not supported.
+Use `--model <combo>` to target a named gateway web-fetch combo instead of `--provider <id>` (never both), `--depth 0|1|2` (default `0`) to set extraction depth, and `--wait-for-selector <css>` (1–256 credential-free characters) to wait for a selector on providers that render pages. `markdown` accepts `.md` or `.txt`; `links` saves distinct public links to `.txt` without visiting them. DeepSeek Fetch supports Markdown only. `html` previews source as text and can save `.html` or `.txt`. **Untrusted HTML can run scripts or contact other sites if opened in a browser.** Prefer `.txt` for inspection. OMP does not render or open the file. `screenshot` decodes inline PNG, JPEG or WebP data (up to 16 MiB) and saves `.png`, `.jpg`/`.jpeg` or `.webp`; if a provider returns only a remote `screenshot_url`, OMP never visits or downloads that URL (and withholds it from agent tool output).
 
 Segmentation asks for approval before sending text; charges may apply. The report and approved agent tool return counts and lengths, not chunk contents. **A JSON export includes the requested chunk text.** This does not change how retrieval embeds documents.
 
@@ -587,14 +588,16 @@ Choose **Speech voices** or run `/omniroute media voices` in the idle main termi
 | Command | Operation |
 | --- | --- |
 | `/omniroute media ocr models` | List supported OCR models and input formats. This is a compatibility list, not a permission check. |
-| `/omniroute media ocr <provider/model> <input> <output.md\|.txt>` | Extract page text from one local file. PNG, JPEG, WebP, PDF, DOCX, PPTX and XLSX support varies by model. Mistral PDF requests can add `--pages 0,2-5` (zero-based). **The entire file is uploaded**, even for a page selection. |
+| `/omniroute media ocr <provider/model\|combo/<name>> <input> <output.md\|.txt>` | Extract page text from one local file (or target a named OCR combo via `combo/<name>` or `--combo <name>`). PNG, JPEG, WebP, PDF, DOCX, PPTX and XLSX support varies by model. Mistral PDF requests can add `--pages 0,2-5` (zero-based). **The entire file is uploaded**, even for a page selection. |
 | `/omniroute media upscale models` | List the gateway's supported inline upscalers, valid factors and prompt requirements. URL-only Firefly routes are not offered. |
 | `/omniroute media upscale <provider/model> <input> <output.png\|.jpg\|.webp>` | Enlarge a local still image. Use the listed `--factor N`, `--creativity 0-100`, `--format png\|jpeg\|webp` and `-- guidance text` only where supported. |
-| `/omniroute media translate [model]` | Choose OpenAI Whisper or Groq Whisper and a local MP3, WAV, FLAC, Ogg or Opus file. The full audio is uploaded under a generic filename; English text is saved as `.txt`. |
+| `/omniroute media translate [model\|combo/<name>\|--combo <name>]` | Choose OpenAI Whisper (`openai/whisper-1`), Groq Whisper (`groq/whisper-large-v3`), or a named combo and a local MP3, WAV, FLAC, Ogg or Opus file. The full audio is uploaded under a generic filename; English text is saved as `.txt`. |
 | `/omniroute media voices [pick] [elevenlabs\|fishaudio [page]]` | Browse voice names and IDs without synthesis. `pick` selects the `voice_id` field for OMP's `tts` tool and inserts it into a supported composer, or displays it for copying. It does not send a message or change the default speech model. |
 | `/omniroute media voices default` or `favourite` followed by the same provider and optional page | Save a confirmed provider voice for one matching speech model or keep a private favourite. `defaults` and `favourites` show saved IDs; `clear` removes a default and `remove` removes a favourite. Explicit `tts` voice arguments win. Choose only **shared, public voice IDs** as defaults: OMP can retain the selected model and its voice across key changes and outages. |
-| `/omniroute media music [model]` | Choose a compatible model, enter a prompt and save its first inline MP3 or WAV result. MiniMax requests instrumental output. |
-| `/omniroute media sound [model]` | Generate one ElevenLabs sound effect as MP3. |
+| `/omniroute media voices fishaudio <get\|create\|update\|delete> …` | Manage Fish Audio cloned voices via `/v1/providers/fishaudio/voices`: `get <voiceId>`, `create <title> --audio <file> [--description <text>] [--visibility private\|public] [--train-mode <mode>]`, `update <voiceId> [--title <text>] [--description <text>] [--visibility private\|public]`, or `delete <voiceId>` (idle main terminal confirmation required). |
+| `/omniroute media music [model\|combo/<name>\|--combo <name>]` | Choose a compatible inline model (ElevenLabs, Vertex/Gemini Lyria, MiniMax including `-free`, Udio, Syntx/Suno) or named combo, enter a prompt and save its first inline MP3 or WAV result. MiniMax requests instrumental output. |
+| `/omniroute media sound [model\|combo/<name>\|--combo <name>]` | Generate one sound effect (`eleven_text_to_sound_v2`, `eleven_text_to_sound_v3`, or a named combo) as MP3. |
+| `/omniroute media elevenlabs <tts\|stt\|music> …` | Call native ElevenLabs proxy routes directly: `tts <voiceId> <output.mp3> [--model <id>] -- <text>` (`POST /v1/text-to-speech/<voiceId>`), `stt <input-audio> <output.txt> [--model <id>]` (`POST /v1/speech-to-text`, defaulting to `scribe_v1`), or `music <plan\|detailed\|stream\|detailed/stream> <output.json\|.mp3> -- <prompt>` (`POST /v1/music/<variant>`, unpacking `multipart/mixed` detailed MP3 results). |
 
 Omit file arguments to use the prompts. File inputs are capped at 16 MiB and individual providers may set lower limits. The extension checks file structure and reported format, not fidelity, safety of document content or media playability. Image and audio commands never follow returned URLs. A provider can charge even if it returns only a URL or an invalid file.
 
@@ -659,14 +662,15 @@ To find a lost batch or file, request one page of metadata for the active key. `
 
 Lists default to 20 rows (maximum 100). Continue with the displayed `--after` ID and the same filters. `tracked` means a matching local receipt exists, not that the batch is ready. A missing route on an older gateway may return 404.
 
-To delete a remote resource and remove its matching local receipt, use one of these commands:
+To delete a remote resource and remove its matching local receipt, or sweep completed batches for the active key, use one of these commands:
 
 ```text
 /omniroute jobs batches delete <batch-id>
 /omniroute jobs batches delete-file <file-id>
+/omniroute jobs batches delete-completed
 ```
 
-Deletion requires separate confirmation in the idle main terminal outside plan mode. Only terminal batches can be deleted. The gateway may also remove their unshared input, output and error files. **Deleting a file directly can break active batches or remove their results.** After an uncertain response, check the inventory before retrying. There is no bulk delete.
+Deletion requires separate confirmation in the idle main terminal outside plan mode. Only terminal batches can be deleted. The gateway may also remove their unshared input, output and error files. **Deleting a file directly can break active batches or remove their results.** `delete-completed` sweeps completed batches and unreferenced files owned by the active API key (`DELETE /v1/batches/delete-completed`) without touching active or pending batches; if the report indicates more remain, run `delete-completed` again (local receipts remain until inspected or removed). After an uncertain response, check the inventory before retrying.
 
 ### Exclusive session leases
 
@@ -815,12 +819,13 @@ Both send `vendor/duplex` unchanged. The companion comes from the main catalog, 
 
 If `/omniroute status` reports an `omniroute-speech` refresh failure, the primary catalog can still be current while the speech selector is missing or cached. Check for a competing `omniroute-speech` discovery entry in `models.yml`: its success does not confirm that the extension updated the speech rows. Retry `/omniroute status refresh` or **F5** and check the speech selector before using it.
 
-**Speech formats.** Fixed-codec routes constrain both the catalog and exact-ID overrides:
+**Speech formats and combos.** Discovered speech combos (`omniroute/combo/<name>`, or `omniroute-speech/combo/<name>` when paired with a transcription twin) can be assigned to `modelRoles.speech`, and media audio/OCR commands accept `combo/<name>` or `--combo <name>`. Fixed-codec routes constrain both the catalog and exact-ID overrides:
 
 - `aws-polly/standard`, `aws-polly/neural`, `aws-polly/long-form` and `aws-polly/generative` support `mp3`, `pcm` and `opus`. A WAV request would return headerless PCM.
-- `azure-speech/neural` supports `mp3`, `wav`, `pcm` and `opus`. Nested gateway IDs such as Vercel's keep their full prefix.
-- Ollama Phonon (`ollama-local/phonon`), recognized Gemini TTS routes and registered custom Google or Vertex speech rows use `wav` or `pcm`.
-- MP3-only routes include `uc/jade`, `hyperbolic/melo-tts`, `minimax/speech-2.8-hd`, registered custom MiniMax and Hyperbolic speech rows, `gtts/default` and `qwen-cloud-token-plan/qwen-audio-3.0-tts-plus`.
+- `azure-speech/neural` and `inworld/inworld-tts-{2,1.5-mini}` support `mp3`, `wav`, `pcm` and `opus`; `cartesia/sonic-{2,3}` and `xiaomi-mimo`/`mimo` `mimo-v2.5-tts*` support `mp3` and `wav`. Nested gateway IDs such as Vercel's keep their full prefix.
+- Ollama Phonon (`ollama-local/phonon`), recognized `google/gemini-*-tts` and `vertex/gemini-*-tts` speech routes (including `gemini-2.5-{flash,pro}-preview-tts`, `gemini-3.1-flash-tts-preview` and `gemini-3.8-flash{-lite,}-tts`), and registered custom `google` or `vertex` speech rows use `wav` or `pcm`.
+- WAV-only routes include `flexai/Kokoro-82M` (`flexai`), `coqui/tts_models/en/ljspeech/tacotron2-DDC`, `nvidia/fastpitch`, `nvidia/tacotron2`, `tortoise/tortoise-v2` and registered custom `nvidia/*` speech rows.
+- MP3-only routes include `stepfun/*` (plus `hcnsec/stepaudio-2.5-tts` and custom `stepfun/*` speech rows), `deapi/*` (`deapi/Kokoro`, `deapi/Chatterbox`, `deapi/Qwen3_TTS_12Hz_1_7B_CustomVoice`, `deapi/Qwen3_TTS_12Hz_1_7B_VoiceDesign`), `uc/jade`, `hyperbolic/melo-tts`, `minimax/speech-2.8-{hd,turbo}`, `minimax-cn/speech-2.8-{hd,turbo}`, registered custom MiniMax and Hyperbolic speech rows, `gtts/default` and `qwen-cloud-token-plan/qwen-audio-3.0-tts-plus` (`qct/qwen-audio-3.0-tts-plus`).
 
 Custom routes require `custom: true` and a matching `owned_by` and ID prefix; a name alone is not enough. On constrained routes, a `speech_formats` override can narrow the supported set. If none of its entries match, the fixed set applies. On other routes the override takes precedence but does **not** transcode audio; an incorrect override can leave the filename inconsistent with the bytes. OMP's `tts` tool writes MP3 or WAV and can switch between them when the requested format is unavailable. An absent format list does not mean every format works.
 
@@ -841,20 +846,23 @@ Set `OMNIROUTE_IMAGE_EDIT=true` in trusted launch settings and restart from a cl
 ```text
 /omniroute media edit openai/gpt-image-2 result.png --image source.png --mask mask.png --quality high -- Replace the sky with clouds
 /omniroute media edit openai/gpt-image-1.5 result.webp --image "refs/first photo.jpg" --image refs/second.png --compression 85 -- Combine the two landscapes
+/omniroute media edit openrouter/krea/k3-edit edited.png --image source.png -- Relight as golden hour
 ```
 
-Use the raw `openai/` ID, an unused output filename in the working directory, one or more `--image` paths, then `--` and the edit instruction. Reference order matters. Use relative paths with `/`, quoting spaces. The reviewed built-in routes are `gpt-image-1.5`, `gpt-image-1-mini`, `gpt-image-2`, `gpt-image-2.6-flare` and `gpt-image-2.6-sunburst`. Only use options the selected model and deployed gateway support.
+Use the raw `<provider>/<model>` gateway ID, an unused output filename in the working directory, one or more `--image` paths, then `--` and the edit instruction. Reference order matters. Use relative paths with `/`, quoting spaces. Supported edit families include built-in OpenAI GPT Image (`openai/gpt-image-1.5`, `gpt-image-1-mini`, `gpt-image-2`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`), Codex (`codex/*`, `cx/*`), Antigravity (`antigravity/*`, `ag/*`, `agy/*`), OpenRouter (for example `openrouter/krea/k3-edit`), LunaRoute (`lunaroute/*`, `lr/*`), Fal (`fal/*`, `fal-ai/*`), Leonardo (`leonardo/*`), Adobe Firefly (`adobe-firefly/*`, `firefly/*`), Syntx (`syntx/*`, `stx/*`), Muse Code (`muse-code/*`), and custom OpenAI-compatible image-edit nodes (`custom: true` or explicit `image-edits`/`images-edits` in `supported_endpoints`; built-in AI Studio `gemini-ai-image` rows stay excluded unless they explicitly declare `image-edits`/`images-edits`). Only use options the selected model and deployed gateway support.
 
 | Option | Values |
 | --- | --- |
-| `--image` | 1–16 local PNG, JPEG or WebP references, at most 20 MiB each |
-| `--mask` | Optional PNG with alpha, at most 4 MiB, same dimensions as the first PNG reference |
-| `--format` | `png`, `jpeg` or `webp`, matching the output filename (`.jpg` and `.jpeg` are JPEG) |
+| `--image` | 1–16 local PNG, JPEG or WebP references, at most 20 MiB each (lower per-provider reference and byte caps apply below) |
+| `--mask` | Optional PNG with alpha, at most 4 MiB, same dimensions as the first PNG reference (unsupported on `codex/gpt-6.1-sol`, `cx/gpt-6.1-sol`, and `antigravity`/`ag`/`agy`) |
+| `--format` | `png`, `jpeg` or `webp`, matching the output filename (`.jpg` and `.jpeg` are JPEG; `codex/*` and `cx/*` require `png`) |
 | `--quality` | `auto`, `low`, `medium`, `high` |
-| `--compression` | 0–100, JPEG and WebP only |
+| `--compression` | 0–100, JPEG and WebP only (unsupported on `codex/*` and `cx/*`) |
 | `--size` | `auto` or a supported `WIDTHxHEIGHT` |
 | `--background` | `auto`, `opaque`, `transparent` (PNG or WebP output only) |
-| `--input-fidelity` | `low` or `high` for GPT Image 1.5, `low` only for 1 Mini. Omit it for the 2 series. |
+| `--input-fidelity` | `low` or `high` for GPT Image 1.5, `low` only for 1 Mini. Omit it for the 2 series and non-OpenAI providers. |
+
+**Per-provider reference and byte limits:** OpenAI GPT Image accepts up to **16** references (32 MiB total input including mask); Antigravity (`antigravity/*`, `ag/*`, `agy/*`) accepts up to **14** references without `--mask`; legacy Fal FLUX.2 edit routes accept up to **10** references; Adobe Firefly (`adobe-firefly/*`, `firefly/*`) accepts up to **4** references; and OpenRouter (`openrouter/*`), Leonardo (`leonardo/*`), direct LunaRoute (`lunaroute/*`, `lr/*`), Syntx (`syntx/*`, `stx/*`), Muse Code (`muse-code/*`), and custom OpenAI-compatible edit nodes accept **1** reference image. Codex (`codex/*`, `cx/*`) enforces a **20 MiB total decoded reference-image byte limit** across references and PNG-only output.
 
 Use the canonical working directory, not a symlink. Inputs must be ordinary files, not symlinks or hard links. On POSIX, use directories and files that are not group- or world-writable. Paths use ASCII letters, digits, spaces, `_`, `-` and internal dots. The output must not exist. Publication uses a hard link; Windows needs staging on the same volume as the profile. The command checks image container structure and dimensions, not decoded pixel validity. Export motion photos or multi-picture JPEGs as one still image; trailing media is rejected so it is not uploaded unintentionally.
 
@@ -980,7 +988,7 @@ Copy [overrides.example.json](../overrides.example.json), replacing its key with
 export OMNIROUTE_OVERRIDES_FILE="$HOME/omp-extensions/omniroute-overrides.json"
 ```
 
-Ordinary relative paths resolve from OMP's working directory. **Use a trusted absolute path** if any entry sets `tokenizer`, `prompt_cache`, `remote_compaction`, `side_turn_cache`, `omit_max_output_tokens`, `max_context_window`, `context_promotion_target` or `compaction_model`, or enables `verified_audio_input` or `verified_video_read`. A relative path in those cases fails the entire refresh.
+Ordinary relative paths resolve from OMP's working directory. **Use a trusted absolute path** if any entry sets `tokenizer`, `prompt_cache`, `remote_compaction`, `server_compaction`, `snapcompact_shape`, `premium_multiplier`, `encrypted_reasoning_trace`, `signing_endpoint`, `prefer_websockets`, `side_turn_cache`, `omit_max_output_tokens`, `max_context_window`, `context_promotion_target` or `compaction_model`, or enables `verified_audio_input` or `verified_video_read`. A relative path in those cases fails the entire refresh.
 
 Allowed fields and constraints:
 
@@ -1002,12 +1010,18 @@ Allowed fields and constraints:
 | `tokenizer` | An OMP family such as `o200k`, `cl100k`, `claude-v5`, `claude-v5-sonnet`, `qwen3`, `glm5`, `kimi-k2` or `deepseek-v3`. Use only a verified local encoding. |
 | `prompt_cache` | Object with optional `short` and `long` lifetimes in seconds, integers from 0 to 2,147,483. For example `{"short":300,"long":3600}` only on a route verified to support both. |
 | `remote_compaction` | `v1` or `v2`, explicit attestation for [manual remote compaction](#manual-remote-compaction), not an automatic endpoint switch |
+| `server_compaction` | Boolean (`anthropic-messages` chat models only, requires a trusted absolute path); attests Anthropic server compaction (`compat.supportsServerCompaction`) on fresh fixed-price direct Claude routes |
+| `snapcompact_shape` | Object `{"variant": "<shape>", "frameSize"?: <1-8192>}` (or `"frame_size"`, not both; chat models only, requires a trusted absolute path), for example `{"variant":"8x8u-bw","frameSize":768}` |
+| `premium_multiplier` | Finite number `> 0` and `<= 1000` (chat models only, requires a trusted absolute path); overrides the gateway's `premium_multiplier` / `pricing.premium_multiplier` onto `premiumMultiplier` |
+| `encrypted_reasoning_trace` | Boolean (non-`anthropic-messages` chat models only, requires a trusted absolute path); enables or disables `compat.encryptedReasoningTrace` (enabled by default on non-custom SubQ chat rows) |
+| `signing_endpoint` | Boolean (`anthropic-messages` chat models only, requires a trusted absolute path); enables or disables `compat.signingEndpoint` for signed Anthropic thinking replay (enabled by default on reviewed direct Claude Messages routes) |
+| `prefer_websockets` | Boolean (`openai-responses` chat models only, requires a trusted absolute path); sets `preferWebsockets` on that Responses model, overriding `OMNIROUTE_CODEX_WEBSOCKETS` |
 | `side_turn_cache` | `always`, `turn-end`, or `never` (chat models only, requires a trusted absolute path); forwarded as `sideTurnCache` so OMP 19.8.11+ can restrict or suppress forked automatic side turns on non-sticky, combo, or proxied routes (ignored on 19.8.10) |
 | `omit_max_output_tokens` | Boolean (chat models only, requires a trusted absolute path); forwarded as `omitMaxOutputTokens` so OMP 19.8.11+ omits or retains the output-token cap override on proxies with unknown upstream caps (ignored on 19.8.10) |
 | `pricing` | Finite nonnegative numbers for `input`, `output`, `cached`, `cache_creation`, in USD per million tokens |
 | `pricingStatus` | `estimated`, `unknown`, `variable` |
 
-For `tokenizer`, `prompt_cache`, `remote_compaction`, `side_turn_cache` and `omit_max_output_tokens`, use a chat model's raw ID without an `omniroute/` or `omniroute-speech/` prefix. Each slash-separated segment must start with an ASCII letter or digit and contain only letters, digits, dots, underscores or hyphens. If you specify `api`, use `anthropic-messages` for `prompt_cache` and `openai-responses` for `remote_compaction`.
+For `tokenizer`, `prompt_cache`, `remote_compaction`, `server_compaction`, `snapcompact_shape`, `premium_multiplier`, `encrypted_reasoning_trace`, `signing_endpoint`, `prefer_websockets`, `side_turn_cache` and `omit_max_output_tokens`, use a chat model's raw ID without an `omniroute/` or `omniroute-speech/` prefix. Each slash-separated segment must start with an ASCII letter or digit and contain only letters, digits, dots, underscores or hyphens. If you specify `api`, use `anthropic-messages` for `prompt_cache`, `server_compaction` and `signing_endpoint`, use `openai-responses` for `remote_compaction` and `prefer_websockets`, and do not use `anthropic-messages` with `encrypted_reasoning_trace`.
 
 The extension assigns native tokenizers to reviewed exact, unambiguous direct chat routes with fresh evidence (both estimated and unknown pricing; variable/router rows stay excluded). OMP can still infer a tokenizer on other rows. With inspection enabled, three consecutive comparable main-turn estimates that undercount by more than 5% on the same confirmed, non-replayed route can produce extra headroom advice. Gateway estimates, unmarked or unknown prompt evidence, and cache replays do not establish a measurement. If verified route or comparable prompt evidence changes, the advice does not carry across the break. This does not change pricing or OMP's context limits.
 
@@ -1015,7 +1029,7 @@ Verified lifetime overrides apply to reviewed direct Anthropic Messages routes. 
 
 Select a model in `/omniroute model` and press **P** in Details to review and save a context policy in the active profile. Confirm only destinations allowed to receive the conversation. File settings take precedence. OMP controls promotion, compaction and fallback, and can restore cached metadata during outages. Check the refreshed model and your host's Auto-Promote Context setting.
 
-Audio and video understanding also require `OMNIROUTE_MULTIMODAL=true`, fresh native Responses discovery and original gateway evidence (`api_format: "responses"`, `responses` endpoint and `audio` input). Native `video_read` additionally needs verified image, tool and video-read capability; OMP handles local frame and audio extraction. Combos, Codex routes and unverified translators are excluded. Confirm your deployment preserves each attachment type end to end before attesting it. A model name, audio output, or success with text alone is insufficient. `/omniroute doctor` reports the current declaration, not a live media probe.
+Audio and video understanding also require `OMNIROUTE_MULTIMODAL=true`, fresh native Responses discovery and original gateway evidence (`api_format: "responses"`, `responses` endpoint and `audio` input). Native `video_read` additionally needs verified image, tool and video-read capability; OMP handles local frame and audio extraction. Direct Codex Responses routes (`codex/*`, `cx/*`, and bare Codex Responses rows with non-empty `owned_by`) are eligible when attested; combos, `auto/*`, `no-think/*`, `codex-app-server` (`cxa/*`), rows without `owned_by`, and unverified translators are excluded. Confirm your deployment preserves each attachment type end to end before attesting it. A model name, audio output, or success with text alone is insufficient. `/omniroute doctor` reports the current declaration, not a live media probe.
 
 An `api` alone selects its corresponding kind. For example, `{"api":"openai-speech","speech_formats":["wav"]}` declares a WAV speech route, `{"api":"openai-transcriptions"}` is equivalent to `{"type":"audio","subtype":"transcription"}`, and `{"api":"openrouter-rerank"}` selects `type: "rerank"`. If you supply multiple declarations, `type`, `subtype` and `api` must agree.
 

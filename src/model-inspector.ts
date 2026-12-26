@@ -111,7 +111,7 @@ export function inspectLocalModel(ctx:ExtensionContext,catalog:Catalog,target:Ta
 }
 
 /** `host-gated`: OMP has a lane for this route, but only after deployment, freshness and trust checks pass. */
-export type CapabilityClass='native-mapped'|'gateway-advertised'|'host-gated'|'override-required'|'unsupported'|'not-reported';
+type CapabilityClass='native-mapped'|'gateway-advertised'|'host-gated'|'override-required'|'unsupported'|'not-reported';
 export const capabilityClassLabels:Readonly<Record<CapabilityClass,string>>={'native-mapped':'Native mapped',
   'gateway-advertised':'Gateway advertised only','host-gated':'Host supported if verified','override-required':'Override required',
   unsupported:'Unsupported','not-reported':'Not reported'};
@@ -219,7 +219,7 @@ function filter(term:string):(choice:ModelChoice)=>boolean {
   }
 }
 
-export function modelChoices(catalog:Catalog,diff:CatalogDiff|undefined):ModelChoice[] {
+function modelChoices(catalog:Catalog,diff:CatalogDiff|undefined):ModelChoice[] {
   const changes=new Map<string,'added'|'changed'>();
   if(diff)for(const category of ['added','changed'] as const){
     for(const item of diff[category])changes.set(item.selector??primaryPrefix+item.id,category);
@@ -336,7 +336,7 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
   }
 }
 
-export interface ModelBrowserOptions {
+interface ModelBrowserOptions {
   /** Return only the current owner's latest observation; it is displayed only against its exact requested ID. */
   latestInspection?:()=>ModelTierInspection|undefined;
   /** Recheck credential generation, discovery authority and ownership before each native change. */

@@ -404,3 +404,32 @@ test('memory multimodal sends canonical base64 image input and enforces 8 MiB pe
   assert.deepEqual(oversized.approvals,[]);
   assert.deepEqual(oversized.calls,[]);
 });
+
+test('retrieval blocks URL-encoded and multi-vendor secrets before approval without false-positiving normal queries',async()=>{
+  const blockedInputs=[
+    'leak %73%6b-1234567890abcdef1234',
+    'double %2573%256b-1234567890abcdef1234',
+    'query with api_key%3Dsecret123 inline',
+    'temp key ASIA1234567890ABCDEF',
+    'encoded %41%53%49%411234567890ABCDEF',
+    'slack xoxp-1234567890-abcdef12345',
+    'google AIzaSyA1234567890abcdef_GHIJKLMN1234567',
+    'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+  ];
+  const denied=fixture(()=>assert.fail('credential-bearing retrieval input must not dispatch'));
+  for(const sample of blockedInputs){
+    await assert.rejects(denied.call('embed',{model,text:sample}),/credential/i,sample);
+    await assert.rejects(denied.call('rerank',{model:ranker,query:sample,documents:docs}),/credential/i,sample);
+    await assert.rejects(denied.run('multimodal',`embed jina-ai/jina-clip-v2 -- ${sample}`),/credential/i,sample);
+  }
+  await assert.rejects(denied.run('multimodal','embed jina-ai/%73%6b-1234567890abcdef -- hello'),/credential/i);
+  assert.equal(denied.approvals.length,0);
+  assert.equal(denied.calls.length,0);
+
+  // Normal search/embedding prose with security terminology and percentages succeeds cleanly.
+  const normal='API key rotation guide for Asia-Pacific services with 99.9% availability, password reset UX, and bearer token overview';
+  const ok=fixture(()=>embeddings([0.6,0.8]));
+  await ok.call('embed',{model,text:normal});
+  assert.equal(ok.approvals.length,1);
+  assert.equal(ok.calls.length,1);
+});

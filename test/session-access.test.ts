@@ -7,7 +7,11 @@ import {RequestHistory} from '../src/history.ts';
 import {registerOmniRouteProvider,sameCatalogAuthority,type Registration} from '../src/registration.ts';
 import {ToolVisibility} from '../src/tool-visibility.ts';
 import {sessionAccess} from '../src/session-access.ts';
+import {isMagicEditSessionId,routeSession,SessionRoutes,type Session} from '../src/session-routing.ts';
+import {sessionTag} from '../src/telemetry.ts';
 import {completeOmniRouteArguments} from '../src/composer.ts';
+import {randomUUID} from 'node:crypto';
+import type {Model} from '@oh-my-pi/pi-ai';
 
 const key='sensitive-fixture-identity';
 test('separate catalogs without a credential witness are not one discovery authority',()=>{
@@ -154,4 +158,100 @@ test('live completions and tool availability expire with their credential; plan 
   h.limit(false);await h.service.update(h.ctx);assert.ok(h.active.includes('omniroute_ocr'));
   h.rotate();assert.deepEqual(h.suggestions('prov'),[]);
   await h.service.update(h.ctx);assert.deepEqual(h.active,['read','unrelated']);
+});
+
+test('isMagicEditSessionId validates exact magic-edit:<uuid> ephemeral section session IDs',()=>{
+  assert.equal(isMagicEditSessionId(`magic-edit:${randomUUID()}`),true);
+  assert.equal(isMagicEditSessionId('magic-edit:550e8400-e29b-41d4-a716-446655440000'),true);
+  assert.equal(isMagicEditSessionId('magic-edit:01965A7D-0800-7000-8000-000000000001'),true);
+  for(const invalid of [
+    undefined,'','magic-edit:','magic-edit:not-a-uuid','550e8400-e29b-41d4-a716-446655440000',
+    'magic-edit:00000000-0000-0000-8000-000000000000',
+    'magic-edit:550e8400-e29b-41d4-0716-446655440000',
+    'magic-edit:550e8400-e29b-41d4-a716-446655440000:extra',
+    'other:550e8400-e29b-41d4-a716-446655440000',
+  ]){
+    assert.equal(isMagicEditSessionId(invalid),false,String(invalid));
+  }
+});
+
+test('routeSession routes parallel magic-edit:<uuid> calls as ephemeral children of main without stealing stateful primary tracking',t=>{
+  const baseUrl='https://loopback.invalid/v1';
+  const model={id:'provider/eligible',provider:'omniroute',api:'openai-completions',kind:'chat',baseUrl,
+    cost:{input:1,output:2,cacheRead:0,cacheWrite:0},identity:{}} as unknown as Model;
+  const routes=new SessionRoutes(baseUrl);
+  const registry={find:(provider:string,id:string)=>provider==='omniroute' && id===model.id?model:undefined} as unknown as ExtensionContext['modelRegistry'];
+  routes.guard.start(registry,{fetcher:async()=>[],search:{} as never,baseUrl},()=>{},()=>{});
+  routes.remember(model);
+  const history=new RequestHistory();
+  const noop=(()=>{throw new Error('noop');}) as unknown as NonNullable<Session['stream']>;
+  const makeChild=(owner:'main'|'sub')=>(id:string):Session=>({
+    id,wireId:id,synthetic:false,agent:'sub',inspection:history.bind(`${owner}:${id}`,'sub'),stream:noop,
+  });
+  const main:Session={
+    id:'transcript-main',foreground:true,synthetic:false,agent:'main',
+    selected:()=>model,inspection:history.bind('transcript-main','main'),stream:noop,child:makeChild('main'),
+  };
+  routes.attach(registry,main);
+  t.after(()=>routes.detach(main,false));
+
+  // 1. Interactive foreground turn establishes stateful primary wire tracking on mainMap.
+  const mainMap=new Map<string,{close():void}>();
+  const mainWire='01965a7d-0800-7000-8000-000000000010';
+  const stall=new AbortController().signal;
+  assert.equal(routeSession(model,{sessionId:mainWire,providerSessionState:mainMap,stallSignal:stall},routes),main);
+  assert.equal(main.stateful,true);
+  assert.equal(main.wireId,mainWire);
+  assert.equal(main.wireState?.map,mainMap);
+  assert.equal(mainMap.size,1);
+
+  // 2. Parallel magic-edit:<uuidV4> calls with fresh Maps succeed as distinct ephemeral children and leave mainMap intact.
+  const sectionA=`magic-edit:${randomUUID()}`,sectionB=`magic-edit:${randomUUID()}`;
+  const mapA=new Map<string,{close():void}>(),mapB=new Map<string,{close():void}>();
+  const routedA=routeSession(model,{sessionId:sectionA,providerSessionState:mapA},routes);
+  const routedB=routeSession(model,{sessionId:sectionB,providerSessionState:mapB},routes);
+  assert.notEqual(typeof routedA,'string');
+  assert.notEqual(typeof routedB,'string');
+  const childA=routedA as Session,childB=routedB as Session;
+  assert.notEqual(childA,main);
+  assert.notEqual(childB,main);
+  assert.equal(childA.agent,'sub');
+  assert.equal(childB.agent,'sub');
+  assert.equal(childA.wireId,sectionA);
+  assert.equal(childB.wireId,sectionB);
+  assert.notEqual(sessionTag(childA.wireId!),sessionTag(childB.wireId!));
+  assert.match(sessionTag(childA.wireId!),/^omp-[0-9a-f]{32}$/);
+  assert.equal(mapA.size,0);
+  assert.equal(mapB.size,0);
+  assert.equal(main.wireId,mainWire);
+  assert.equal(main.wireState?.map,mainMap);
+  assert.equal(routes.wireId(main),mainWire);
+
+  // Subsequent interactive turn on mainMap continues seamlessly.
+  assert.equal(routeSession(model,{sessionId:mainWire,providerSessionState:mainMap,stallSignal:stall},routes),main);
+
+  // 3. Concurrent attached subagent (candidates.length > 1): magic-edit:<uuidV4> narrows to main and succeeds.
+  const sub:Session={
+    id:'transcript-sub',foreground:true,synthetic:false,agent:'sub',
+    selected:()=>model,inspection:history.bind('transcript-sub','sub'),stream:noop,child:()=>assert.fail('must narrow to main, not sub'),
+  };
+  routes.attach(registry,sub);
+  t.after(()=>routes.detach(sub,false));
+  const subMap=new Map<string,{close():void}>();
+  const subWire='01965a7d-0800-7000-8000-000000000020';
+  assert.equal(routeSession(model,{sessionId:subWire,providerSessionState:subMap,stallSignal:stall},routes),sub);
+  assert.equal(sub.stateful,true);
+
+  const sectionC=`magic-edit:${randomUUID()}`;
+  const routedC=routeSession(model,{sessionId:sectionC,providerSessionState:new Map()},routes) as Session;
+  assert.equal(routedC.wireId,sectionC);
+  assert.equal(main.wireId,mainWire);
+  assert.equal(sub.wireId,subWire);
+
+  // 4. Spoofed interactive turn (stallSignal present), malformed magic-edit ID, or reused/parented Map still refuses!
+  assert.throws(()=>routeSession(model,{sessionId:`magic-edit:${randomUUID()}`,providerSessionState:new Map(),stallSignal:stall},routes),/refusing dispatch/i);
+  assert.throws(()=>routeSession(model,{sessionId:'magic-edit:not-a-uuid',providerSessionState:new Map()},routes),/refusing dispatch/i);
+  assert.throws(()=>routeSession(model,{sessionId:`magic-edit:${randomUUID()}`,providerSessionState:mainMap},routes),/refusing dispatch/i);
+  assert.throws(()=>routeSession(model,{sessionId:`magic-edit:${randomUUID()}`,providerSessionState:new Map(),parentSessionId:mainWire},routes),/refusing dispatch/i);
+  assert.throws(()=>routeSession(model,{sessionId:'unlinked-random-session',providerSessionState:new Map()},routes),/refusing dispatch/i);
 });

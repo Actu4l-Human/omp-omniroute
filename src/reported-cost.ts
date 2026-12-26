@@ -6,7 +6,7 @@ import {usesChatControls} from './catalog.ts';
 import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
-import {auxiliaryOwner} from './session-routing.ts';
+import {auxiliaryOwner,isMagicEditSessionId} from './session-routing.ts';
 import {asRecord,chatModelRejectionMessage,chatModelRejectionStatus,readChatModelRejection} from './gateway.ts';
 import {buildRequestHeaders,confirmedCacheHit,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
@@ -290,7 +290,8 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     const cacheAffinitySessionId=options.cacheAffinitySessionId;
     const sideOwner=auxiliaryOwner(sessionId);
     const summaryOwner=sessionId?.endsWith(STEP_SUMMARY_SUFFIX)?sessionId.slice(0,-STEP_SUMMARY_SUFFIX.length):undefined;
-    const priority=settings.backgroundPriority && (deps.isBackground || !!parentSessionId || !!options.parentProviderSessionState || !!summaryOwner || options.oneOff===true)?'background':undefined;
+    const magicEdit=!options.stallSignal && isMagicEditSessionId(options.sessionId);
+    const priority=settings.backgroundPriority && (deps.isBackground || !!parentSessionId || !!options.parentProviderSessionState || !!summaryOwner || magicEdit || options.oneOff===true)?'background':undefined;
     const headers=controls?buildRequestHeaders(settings,sessionId,options.headers,settings.compression,priority):options.headers;
     const nativeOptions={...options,headers};
     const inheritedKey=settings.stickySessions?deps.getInheritedPromptCacheKey?.():undefined;

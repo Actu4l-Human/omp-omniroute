@@ -63,7 +63,7 @@ export function modelDiagnostics(model:Model|undefined) {
       ...(longSeconds!==undefined?{longSeconds}:{})}}:{}),...(remote?{remoteCompaction:remote}:{})};
 }
 
-export const STRUCTURED_OUTPUT_CAUTION='structured output may be omitted when tools are present' as const;
+const STRUCTURED_OUTPUT_CAUTION='structured output may be omitted when tools are present' as const;
 export function structuredOutputCaution(model:OmniRouteModel,details:ModelMetadata):typeof STRUCTURED_OUTPUT_CAUTION|undefined{
   if(details.kind!=='chat' || model.supportsTools===false || !model.api ||
     !['openai-completions','anthropic-messages'].includes(model.api) ||
@@ -73,7 +73,7 @@ export function structuredOutputCaution(model:OmniRouteModel,details:ModelMetada
   return STRUCTURED_OUTPUT_CAUTION;
 }
 
-export const ADVERTISED_VIDEO_INPUT='advertises video input (Chat video_url); not sendable from OMP' as const;
+const ADVERTISED_VIDEO_INPUT='advertises video input (Chat video_url); not mapped to OMP' as const;
 export function hasVerifiedVideoRead(model:OmniRouteModel):boolean{
   return model.api==='openai-responses' && !!model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead===true;
 }
