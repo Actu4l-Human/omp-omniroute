@@ -7,6 +7,7 @@ import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {RequestHistory} from '../src/history.ts';
 import {leaseCommand,registerLeaseExit,wrapLeaseFetch} from '../src/leases.ts';
 import {runOperation} from '../src/operations.ts';
+import {parkReloadWireSession,restoreReloadWireSession,type Session} from '../src/session-routing.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://test.invalid/team/v1',OMNIROUTE_LEASES:'true'}),key='lease-test-credential';
 const id='vendor/chat';
@@ -140,4 +141,41 @@ test('extension hot-reload preserves an active exclusive lease for the same sess
   await handlers2.get('session_before_shutdown')!({type:'session_before_shutdown'},ctx);
   assert.equal(requests.length,2);
   assert.deepEqual(requests[1],{owner:reloadOwner,body:{action:'release',reason:'OWNER_EXIT',generation:29}});
+});
+
+test('restoreReloadWireSession does not let a non-matching session on the same manager consume the parked wire entry',()=>{
+  const manager={getSessionId:()=>'target-session'};
+  const inspection=new RequestHistory().bind('target-session','main');
+  const map=new Map();
+  const parkedSession:Session={
+    id:'target-session',wireId:'rotated-wire-id',stateful:true,
+    ownedMap:new WeakRef(map),synthetic:false,agent:'main',inspection,
+  };
+  parkReloadWireSession(manager,parkedSession);
+
+  // Another non-synthetic session sharing the manager reference must NOT consume target-session's parked state!
+  const otherSession:Session={
+    id:'other-session',synthetic:false,agent:'sub',
+    inspection:new RequestHistory().bind('other-session','sub'),
+  };
+  restoreReloadWireSession(manager,otherSession);
+  assert.equal(otherSession.wireId,undefined);
+  assert.equal(otherSession.stateful,undefined);
+
+  // The real session still restores its parked wireId, stateful flag, and map binding cleanly (and consumes it once).
+  const restoredSession:Session={
+    id:'target-session',synthetic:false,agent:'main',
+    inspection:new RequestHistory().bind('target-session','main'),
+  };
+  restoreReloadWireSession(manager,restoredSession);
+  assert.equal(restoredSession.wireId,'rotated-wire-id');
+  assert.equal(restoredSession.stateful,true);
+  assert.equal(restoredSession.wireState?.map,map);
+
+  const duplicateSession:Session={
+    id:'target-session',synthetic:false,agent:'main',
+    inspection:new RequestHistory().bind('target-session','main'),
+  };
+  restoreReloadWireSession(manager,duplicateSession);
+  assert.equal(duplicateSession.wireId,undefined);
 });

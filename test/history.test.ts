@@ -309,3 +309,52 @@ test('retained summaries do not count excluded lookups as misses or synthetic la
   assert.equal(cache.savedTokens,12);
   assert.equal(cache.syntheticLatency,1);
 });
+
+test('hot-reload snapshot/restore preserves lastRequest rateLimits without leaking rateLimits into shared select() or normal session switches',()=>{
+  const history1=new RequestHistory();
+  const main1=history1.bind('reload-session','main');
+  const sub1=history1.bind('reload-sub','sub');
+  const obs=createRequestObserver('cc/claude-haiku-5-5',undefined,0);
+  obs.response({status:200,headers:{
+    'x-omniroute-request-id':'req-main-rl',
+    'anthropic-ratelimit-tokens-remaining':'88',
+    'anthropic-ratelimit-unified-7d-status':'allowed',
+  }});
+  main1.record(obs.finish({stopReason:'stop'},12));
+  assert.deepEqual(main1.lastRequest?.rateLimits,{
+    'anthropic-ratelimit-tokens-remaining':'88',
+    'anthropic-ratelimit-unified-7d-status':'allowed',
+  });
+  // Even if 51 sibling subagent turns evict main's entry from #entries, active main1.lastRequest and its reload snapshot survive!
+  for(let i=1;i<=51;i++)sub1.record(request(`sub-${i}`));
+
+  const snap=history1.snapshot();
+  main1.detach();
+  sub1.detach();
+
+  const history2=new RequestHistory();
+  history2.restore(snap);
+  const main2=history2.bind('reload-session','main');
+  assert.equal(main2.lastRequest?.requestId,'req-main-rl');
+  assert.deepEqual(main2.lastRequest?.rateLimits,{
+    'anthropic-ratelimit-tokens-remaining':'88',
+    'anthropic-ratelimit-unified-7d-status':'allowed',
+  });
+  for(const row of main2.select('last 50')!)assert.ok(!('rateLimits' in row));
+
+  // Consecutive reload without an intervening turn still preserves lastRequest and rateLimits!
+  const snap2=history2.snapshot();
+  main2.detach();
+  const history3=new RequestHistory();
+  history3.restore(snap2);
+  const main3=history3.bind('reload-session','main');
+  assert.deepEqual(main3.lastRequest?.rateLimits,{
+    'anthropic-ratelimit-tokens-remaining':'88',
+    'anthropic-ratelimit-unified-7d-status':'allowed',
+  });
+
+  // Normal detach + rebind on the same RequestHistory (session switch/branch, not reload) does not resurrect lastRequest!
+  main3.detach();
+  const rebound=history3.bind('reload-session','main');
+  assert.equal(rebound.lastRequest,undefined);
+});

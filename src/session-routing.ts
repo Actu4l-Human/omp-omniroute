@@ -98,8 +98,9 @@ export function restoreReloadWireSession(manager:object|undefined,session:Sessio
   if(!manager || session.synthetic)return;
   const saved=reloadWires.get(manager);
   if(!saved)return;
+  if(Date.now()-saved.at>=reloadWireTtlMs){reloadWires.delete(manager);return;}
+  if(saved.id!==session.id)return;
   reloadWires.delete(manager);
-  if(Date.now()-saved.at>=reloadWireTtlMs || saved.id!==session.id)return;
   const map=saved.map?.deref();
   if(saved.wireId){
     if(map)trackPrimary(session,saved.wireId,map);

@@ -155,23 +155,53 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency};
 }
 
+export interface HistorySnapshot {
+  entries:{owner:string;request:HistoryEntry}[];
+  latest?:[string,RequestRecord][];
+}
+
 export class RequestHistory {
   // Side requests can use a different wire session from the binding that owns them.
   readonly #entries:{owner:string;request:HistoryEntry}[]=[];
+  readonly #activeLatest=new Map<symbol,{key:string;request:RequestRecord}>();
+  readonly #restoredLatest=new Map<string,RequestRecord>();
 
-  snapshot():{owner:string;request:HistoryEntry}[] {
-    return structuredClone(this.#entries);
+  snapshot():HistorySnapshot {
+    const latest=new Map<string,RequestRecord>();
+    for(const [key,request] of this.#restoredLatest)latest.set(key,structuredClone(request));
+    for(const {key,request} of this.#activeLatest.values())latest.set(key,structuredClone(request));
+    return {entries:structuredClone(this.#entries),latest:[...latest]};
   }
-  restore(entries:readonly {owner:string;request:HistoryEntry}[]):void {
-    if(this.#entries.length)return;
+  restore(snapshot:HistorySnapshot|readonly {owner:string;request:HistoryEntry}[]):void {
+    if(this.#entries.length || this.#activeLatest.size || this.#restoredLatest.size)return;
+    const legacy=Array.isArray(snapshot);
+    const entries=legacy?(snapshot as readonly {owner:string;request:HistoryEntry}[]):(snapshot as HistorySnapshot).entries;
     for(const entry of entries.slice(0,capacity))this.#entries.push(structuredClone(entry));
+    if(legacy){
+      for(const {owner,request} of entries){
+        const key=`${owner}\0${request.agent}`;
+        if(!this.#restoredLatest.has(key))this.#restoredLatest.set(key,structuredClone(request));
+      }
+      return;
+    }
+    const latest=(snapshot as HistorySnapshot).latest;
+    if(Array.isArray(latest)){
+      for(const [key,request] of latest.slice(-capacity)){
+        if(typeof key==='string' && request && typeof request==='object')this.#restoredLatest.set(key,structuredClone(request));
+      }
+    }
   }
 
   bind(sessionId:string,agent:AgentKind):RequestInspection {
     const owner=sessionTag(sessionId);
+    const key=`${owner}\0${agent}`;
     let binding:symbol|undefined=Symbol();
     let diagnostics:AbortController|undefined;
-    let lastRequest:RequestRecord|undefined=this.#entries.find(entry=>entry.owner===owner && entry.request.agent===agent)?.request;
+    let lastRequest:RequestRecord|undefined=this.#restoredLatest.get(key);
+    if(lastRequest){
+      this.#restoredLatest.delete(key);
+      this.#activeLatest.set(binding,{key,request:lastRequest});
+    }
     function cancelDiagnostics():void {
       const pending=diagnostics;
       diagnostics=undefined;
@@ -182,7 +212,8 @@ export class RequestHistory {
       get diagnosticSignal(){return binding?(diagnostics??=new AbortController()).signal:undefined;},
       get lastRequest(){return lastRequest;},
       cancelDiagnostics,
-      detach(){
+      detach:()=>{
+        if(binding)this.#activeLatest.delete(binding);
         binding=undefined;lastRequest=undefined;
         cancelDiagnostics();
       },
@@ -191,6 +222,7 @@ export class RequestHistory {
         const tag=wireSessionId && wireSessionId!==sessionId?sessionTag(wireSessionId):owner;
         const request=metadata(record,agent,tag);
         lastRequest=record.rateLimits?{...request,rateLimits:record.rateLimits}:request;
+        this.#activeLatest.set(binding,{key,request:lastRequest});
         if(this.#entries.length===capacity)this.#entries.pop();
         this.#entries.unshift({owner,request});
       },

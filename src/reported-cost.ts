@@ -386,7 +386,9 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         if(!base || url?.origin!==base.origin || url.pathname!==`${base.pathname.replace(/\/+$/,'')}${expectedPath}` ||
           media.id!==model.id || !key || actual.has('x-api-key') || !checkMedia(model,key,media.video,media.audio,media.unsupported)){
           const reason=new Error(model.api==='openai-completions'
-            ?'OmniRoute video input requires OMNIROUTE_MULTIMODAL=true and a fresh verified Chat Completions model (verified_video_input) for this credential. Refresh the catalog before sending video.'
+            ?(media.audio || media.unsupported
+              ?'OmniRoute Chat Completions routes do not support inline audio or file attachments. Use a fresh verified Responses model (OMNIROUTE_MULTIMODAL=true and verified_audio_input) for audio.'
+              :'OmniRoute video input requires OMNIROUTE_MULTIMODAL=true and a fresh verified Chat Completions model (verified_video_input) for this credential. Refresh the catalog before sending video.')
             :'OmniRoute media input requires a fresh verified Responses model for this credential. Refresh the catalog before sending attachments.');
           mediaFence!.abort(reason);
           throw reason;

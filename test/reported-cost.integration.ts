@@ -815,7 +815,8 @@ function responsesReply(id:string){
       output:[message],usage:{input_tokens:8,output_tokens:2,total_tokens:10,cost:0.0123}}});
 }
 
-async function nativeExchange(target:Model,requestId:string,options:SimpleStreamOptions,send:typeof streamSimple|typeof stream=streamSimple){
+async function nativeExchange(target:Model,requestId:string,options:SimpleStreamOptions,send:typeof streamSimple|typeof stream=streamSimple,
+  extraHeaders:Record<string,string>={}){
   const messages=target.api==='anthropic-messages';const responses=target.api==='openai-responses';
   const calls:{path:string;headers:Headers;redirect:RequestRedirect;body:Record<string,unknown>}[]=[];
   let dispatches=0;
@@ -828,7 +829,7 @@ async function nativeExchange(target:Model,requestId:string,options:SimpleStream
       const body=messages?messagesReply(target.id):responses?responsesReply(target.id):
         frame({id:'r',service_tier:'default',choices:[{index:0,delta:{content:'ok'},finish_reason:'stop'}],
           usage:{prompt_tokens:8,completion_tokens:2,total_tokens:10,cost:0.0123}})+'data: [DONE]\n\n';
-      return new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-request-id':requestId}});
+      return new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-request-id':requestId,...extraHeaders}});
     },
   });
   for await(const _ of events){}
@@ -4911,12 +4912,17 @@ test('Chat Completions media fence blocks unattested inline video/audio and perm
     };
     expect((await sendVideo()).stopReason).toBe('stop');
     expect(sentBodies[0]).toContain('"video_url"');
-    // Unattested audio patched onto openai-completions is still fenced!
+    // Unattested audio patched onto openai-completions is still fenced with an audio/file message (not verified_video_input)!
     const audioPatched={...verified,input:['text','image','video','audio'] as any};
-    expect((await sendVideo(audioPatched,[{type:'audio',data:'QUJD',mimeType:'audio/wav'}])).stopReason).toBe('error');
+    const audioDenied=await sendVideo(audioPatched,[{type:'audio',data:'QUJD',mimeType:'audio/wav'}]);
+    expect(audioDenied.stopReason).toBe('error');
+    expect(audioDenied.errorMessage).toMatch(/do not support inline audio or file attachments/i);
+    expect(audioDenied.errorMessage).not.toMatch(/verified_video_input/i);
     expect(sentBodies).toHaveLength(1);
-    // Stale last-good catalog fences video_url at dispatch!
-    expect((await sendVideo(verified,[{type:'video',data:'QUJD',mimeType:'video/mp4'}],true)).stopReason).toBe('error');
+    // Stale last-good catalog fences video_url at dispatch with the verified_video_input guidance!
+    const staleDenied=await sendVideo(verified,[{type:'video',data:'QUJD',mimeType:'video/mp4'}],true);
+    expect(staleDenied.stopReason).toBe('error');
+    expect(staleDenied.errorMessage).toMatch(/verified_video_input/);
     expect(sentBodies).toHaveLength(1);
   });
 },15000);
@@ -4983,14 +4989,14 @@ test('OMP 19.8.15 extension hot-reload preserves post-/fresh wire routing for /t
       expect(selected).toBeDefined();
 
       // Run initial turn on transcriptId, then simulate /fresh rotating wire ID to rotatedWireId, run a turn + acquire lease!
-      const runTracedTurn=async(handlers:Map<string,Function>,ctx:any,wireId:string,reqId:string)=>{
+      const runTracedTurn=async(handlers:Map<string,Function>,ctx:any,wireId:string,reqId:string,respHeaders:Record<string,string>={})=>{
         await handlers.get('before_agent_start')?.({type:'before_agent_start',reason:'prompt',prompt:'Hi',systemPrompt:[]},ctx);
         await handlers.get('agent_start')?.({type:'agent_start'},ctx);
         const target=registry.find('omniroute',chatRow.id)!;
         const opts={sessionId:wireId,providerSessionState};
         const trace=RequestTrace.forModel(target);
         try {
-          const res=await nativeExchange(target,reqId,{...opts,...trace.instrument(opts)});
+          const res=await nativeExchange(target,reqId,{...opts,...trace.instrument(opts)},streamSimple,respHeaders);
           await handlers.get('agent_end')?.({type:'agent_end',messages:[]},ctx);
           return res.headers;
         } finally {trace.end();}
@@ -4998,7 +5004,7 @@ test('OMP 19.8.15 extension hot-reload preserves post-/fresh wire routing for /t
       await runTracedTurn(handlers1,ctx1,transcriptId,'turn-before-fresh');
       for(const state of providerSessionState.values())state.close();
       providerSessionState.clear();
-      await runTracedTurn(handlers1,ctx1,rotatedWireId,'turn-after-fresh');
+      await runTracedTurn(handlers1,ctx1,rotatedWireId,'turn-after-fresh',{'anthropic-ratelimit-tokens-remaining':'88'});
 
       await commands1.get('omniroute').handler('route lease acquire',ctx1);
       expect(leaseOwner).toMatch(/^vlo_/);
@@ -5031,10 +5037,13 @@ test('OMP 19.8.15 extension hot-reload preserves post-/fresh wire routing for /t
       // Attach a concurrent subagent so multi-session /btw routing requires exact rotatedWireId match!
       const sub=await bind(subWireId,{OMNIROUTE_STICKY_SESSIONS:'true'},discover,'sub',undefined,{reuseSource:true});
 
-      // 1. Inspection history and Activity session spend survived reload!
+      // 1. Inspection history, latest rateLimits, and Activity session spend survived reload!
       await commands2.get('omniroute').handler('requests current',ctx2);
       const retained=JSON.parse(notice2).requests;
       expect(retained.length).toBe(2);
+      expect('rateLimits' in retained[0]).toBe(false);
+      await commands2.get('omniroute').handler('requests latest',ctx2);
+      expect(JSON.parse(notice2).rateLimits).toEqual({'anthropic-ratelimit-tokens-remaining':'88'});
       await commands2.get('omniroute').handler('usage guard',ctx2);
       expect(notice2).toContain('$0.0246');
 
