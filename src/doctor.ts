@@ -236,8 +236,8 @@ export async function runLivenessProbe(config:Config,key:string|undefined,fetchI
   }catch(error){
     const failure=error instanceof GatewayError?error:undefined;
     if(failure?.status===403){
-      const allowlist=failure.serviceCode==='permission_denied'
-        ?'Gateway denied liveness probe (HTTP 403 permission_denied); check the key\'s connection allowlist, endpoint permissions, or quota scope.'
+      const allowlist=failure.serviceCode==='permission_denied' || failure.serviceCode==='blocked_by_key_policy'
+        ?`Gateway denied liveness probe (HTTP 403 ${failure.serviceCode}); check the key's connection allowlist, endpoint permissions, or quota scope.`
         :'Gateway denied liveness probe (HTTP 403); check API key permissions, connection allowlist, or quota scope.';
       return {ok:false,status:403,check:{id:'liveness',status:'error',message:allowlist}};
     }
@@ -361,8 +361,8 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   else if(failure?.status===404)permissions.models='not-found';
   report.checks.push({id:'models',status:'error',message:`${failure?.message??'Catalog check failed'}. Inference was not tested.`});
   const authMessage=failure?.status===403
-    ?(failure.serviceCode==='permission_denied'
-      ?'Catalog access denied (HTTP 403 permission_denied); check the key\'s connection allowlist, endpoint permissions, or quota scope.'
+    ?(failure.serviceCode==='permission_denied' || failure.serviceCode==='blocked_by_key_policy'
+      ?`Catalog access denied (HTTP 403 ${failure.serviceCode}); check the key's connection allowlist, endpoint permissions, or quota scope.`
       :'Catalog access denied (HTTP 403); check your API key permissions, connection allowlist, or quota scope.')
     :denied?`Catalog access denied (HTTP ${failure.status}); check your API key and permissions.`:'Credentials could not be validated.';
   report.checks.push({id:'authentication',status:denied || failure?.code==='config'?'error':'warning',message:authMessage});
@@ -438,8 +438,8 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
    }
    if(status===403){
     permissions[id]='denied';
-    const detail=error instanceof GatewayError && error.serviceCode==='permission_denied'
-      ?`Optional ${id} access refused (HTTP 403 permission_denied); check the key's ${permission}, connection allowlist, or quota scope.`
+    const detail=error instanceof GatewayError && (error.serviceCode==='permission_denied' || error.serviceCode==='blocked_by_key_policy')
+      ?`Optional ${id} access refused (HTTP 403 ${error.serviceCode}); check the key's ${permission}, connection allowlist, or quota scope.`
       :`Optional ${id} access refused (HTTP 403); check the key's ${permission}, connection allowlist, or quota scope.`;
     return warning(detail);
    }
@@ -460,7 +460,7 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
     message:supported?'Codex Responses WebSocket handshake (/v1/ws?handshake=1) succeeded.':'Codex Responses WebSocket handshake did not confirm readiness.'});
   }catch(error){
    const failure=error instanceof GatewayError?error:undefined;
-   const hint=failure?.status===403?'Gateway denied /v1/ws?handshake=1 (HTTP 403); check connection allowlist or key permissions.':
+   const hint=failure?.status===403?`Gateway denied /v1/ws?handshake=1 (HTTP 403${failure.serviceCode?` ${failure.serviceCode}`:''}); check connection allowlist or key permissions.`:
     failure?.status===404?'Codex Responses WebSocket endpoint (/v1/ws?handshake=1) is unavailable on this gateway (HTTP 404).':
     `Codex Responses WebSocket handshake failed${failure?.status?` (HTTP ${failure.status})`:''}.`;
    checks.push({id:'codex-ws',status:'warning',message:hint});

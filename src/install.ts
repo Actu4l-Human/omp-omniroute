@@ -90,7 +90,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
   // A new profile may not have a URL until /login. Capture only the trusted
   // controls now; never consult fresh project variables during sign-in.
   const flags=Object.fromEntries([...launchControls,'OMNIROUTE_REFRESH_MS','OMNIROUTE_TIMEOUT_MS','OMNIROUTE_INCLUDE',
-    'OMNIROUTE_EXCLUDE','OMNIROUTE_REQUIRE_TOOLS','OMNIROUTE_REPORTED_COST','OMNIROUTE_CATALOG_ALERTS',
+    'OMNIROUTE_EXCLUDE','OMNIROUTE_HIDE_ROUTERS','OMNIROUTE_REQUIRE_TOOLS','OMNIROUTE_REPORTED_COST','OMNIROUTE_CATALOG_ALERTS',
     'OMNIROUTE_VARIABLE_PRICE','OMNIROUTE_IMAGE_COUNT_BUDGET']
     .filter(name=>name.startsWith('OMNIROUTE_') && name!=='OMNIROUTE_MNEMOPI_API_KEY').map(name=>[name,filtered[name]]));
   const reader:ConfigReader=(env,profileUrl)=>{

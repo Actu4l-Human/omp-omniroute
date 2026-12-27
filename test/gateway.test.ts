@@ -5,7 +5,8 @@ import { fetchCatalog, mapCatalog, readConfig } from '../src/catalog.ts';
 import { getCatalogPages } from '../src/catalog-pages.ts';
 import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, SpecialtyPermissionError, readChatModelRejection, requestGateway, requestOperation,
   MODEL_UNAVAILABLE_MESSAGE, MODEL_SHUTDOWN_MESSAGE, MODEL_NOT_FOUND_MESSAGE, chatModelRejectionMessage, chatModelRejectionStatus,
-  DRILLDOWN_HANDLE_PATTERN, MAX_MEDIA_BYTES, probeModels, probeCodexWebsocket } from '../src/gateway.ts';
+  MAX_MEDIA_BYTES, probeModels, probeCodexWebsocket } from '../src/gateway.ts';
+import { DRILLDOWN_HANDLE_PATTERN } from '../src/telemetry.ts';
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1'});
 test('derived endpoints preserve proxy prefix and refuse arbitrary destinations',()=>{
  assert.equal(gatewayUrl(config,'usage'),'https://example.test/prefix/api/usage/om-usage?format=json');
@@ -1123,6 +1124,63 @@ test('HTTP 503 chat_admission_busy surfaces structured error and respects bounde
    assert.equal(e.retryAfterSeconds,undefined);
    assert.match(e.message,/chat_admission_busy, HTTP 503/);
    assert.doesNotMatch(e.message,/Retry after|PRIVATE/);
+   return true;
+  });
+ }
+});
+
+test('HTTP 403 blocked_by_key_policy, HTTP 503 no_eligible_targets, and HTTP 400/404 client_version_unsupported preserve serviceCode and Retry-After',async()=>{
+ // 1. Specialty 403 blocked_by_key_policy
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+  {error:{type:'permission_error',code:'blocked_by_key_policy',reason:'connection_allowlist',message:'PRIVATE pool detail'}},
+  {status:403}),'voices',{method:'GET'}),e=>{
+  assert.ok(e instanceof SpecialtyPermissionError);
+  assert.equal(e.status,403);
+  assert.equal(e.serviceCode,'blocked_by_key_policy');
+  assert.equal(e.reason,'connection_allowlist');
+  assert.equal(classifyGatewayError(e),'unauthorized');
+  assert.match(e.message,/blocked_by_key_policy.*HTTP 403/i);
+  assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
+  return true;
+ });
+ // 2. General GatewayError 403 blocked_by_key_policy
+ await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json(
+  {error:{code:'blocked_by_key_policy',reason:'quota_scope',message:'PRIVATE scope detail'}},
+  {status:403})),e=>{
+  assert.ok(e instanceof GatewayError);
+  assert.equal(e.status,403);
+  assert.equal(e.serviceCode,'blocked_by_key_policy');
+  assert.equal(e.reason,'quota_scope');
+  assert.equal(classifyGatewayError(e),'unauthorized');
+  assert.match(e.message,/blocked_by_key_policy.*HTTP 403/i);
+  assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
+  return true;
+ });
+ // 3. HTTP 503 no_eligible_targets with Retry-After
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+  {error:{code:'no_eligible_targets',message:'PRIVATE empty auto pool'}},
+  {status:503,headers:{'retry-after':'22'}}),
+  'chat/completions',{method:'POST',body:{model:'auto/coding',messages:[{role:'user',content:'hi'}]}}),e=>{
+  assert.ok(e instanceof GatewayError);
+  assert.equal(e.status,503);
+  assert.equal(e.serviceCode,'no_eligible_targets');
+  assert.equal(e.retryAfterSeconds,22);
+  assert.equal(classifyGatewayError(e),'unreachable');
+  assert.match(e.message,/no_eligible_targets, HTTP 503.*Retry after 22s\./);
+  assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
+  return true;
+ });
+ // 4. HTTP 400 and 404 client_version_unsupported
+ for(const status of [400,404] as const){
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+   {error:{code:'client_version_unsupported',message:'PRIVATE codex version'}},
+   {status}),'chat/completions',{method:'POST',body:{model:'cx/gpt-6.3-astra',messages:[{role:'user',content:'hi'}]}}),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.status,status);
+   assert.equal(e.serviceCode,'client_version_unsupported');
+   assert.equal(classifyGatewayError(e),'invalid');
+   assert.match(e.message,new RegExp(`client_version_unsupported, HTTP ${status}`));
+   assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
    return true;
   });
  }

@@ -13,7 +13,7 @@ function signature(catalog:Catalog,model:OmniRouteModel):Record<ChangeCategory,u
   return {
     rates:[model.cost,meta?.pricingStatus,meta?.creditMetered,sorted(meta?.missingPriceFields)],
     capabilities:[model.reasoning,meta?.fixedEffort,meta?.alwaysReasons,model.supportsTools,meta?.tools,meta?.structuredOutput,
-      sorted(model.input.includes('audio')?model.input.filter(kind=>kind!=='audio'):model.input),
+      sorted(model.input.includes('audio')||model.input.includes('video')?model.input.filter(kind=>kind!=='audio'&&kind!=='video'):model.input),
       sorted(model.speechFormats),model.thinking?.mode,sorted(model.thinking?.efforts),
       model.compat && 'supportsReasoningEffort' in model.compat ? model.compat.supportsReasoningEffort : undefined,
       model.compat && 'reasoningDisableMode' in model.compat ? model.compat.reasoningDisableMode : undefined],
@@ -25,6 +25,13 @@ function signature(catalog:Catalog,model:OmniRouteModel):Record<ChangeCategory,u
 // and changed usable inputs. A local attestation or policy change alone is not
 // an availability change reported by the gateway.
 function mediaChanged(a:ModelMetadata|undefined,b:ModelMetadata|undefined,old:OmniRouteModel,next:OmniRouteModel):boolean {
+  if(a?.appliedOverrides?.verified_video_input && b?.appliedOverrides?.verified_video_input){
+    const hadVideo=old.input.includes('video'),hasVideo=next.input.includes('video');
+    if(hadVideo!==hasVideo){
+      const {input_modalities:before}=a.raw,{input_modalities:after}=b.raw;
+      if((Array.isArray(before) && before.includes('video'))!==(Array.isArray(after) && after.includes('video')))return true;
+    }
+  }
   if(!a?.appliedOverrides?.verified_audio_input || !b?.appliedOverrides?.verified_audio_input)return false;
   const hadAudio=old.input.includes('audio'),hasAudio=next.input.includes('audio');
   if(hadAudio!==hasAudio) {

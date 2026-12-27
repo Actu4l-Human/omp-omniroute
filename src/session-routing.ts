@@ -18,6 +18,7 @@ export interface Session {
   child?:(id:string)=>Session;
   foreground?:boolean;
   stateful?:boolean;
+  ownedMap?:WeakRef<StateMap>;
   wireState?:{map:StateMap;key:string;close():void};
   ensureNative?:(force?:boolean)=>boolean;
   registration?:{callbacks:DiscoveryPair;api:ExtensionAPI;manager:ExtensionContext['sessionManager'];cwd:string;restore():void};
@@ -37,9 +38,11 @@ const routing=sharedOwners('sessions',()=>({
   // wire reset, but a retained map must not keep a retired session alive.
   mapOwners:new WeakMap<StateMap,WeakRef<Session>>(),
   guards:new WeakMap<Resolver,{owner:WeakRef<SessionRoutes>;resolve:Resolver}>(),
+  reloadWires:new WeakMap<object,{id:string;wireId?:string;stateful?:boolean;map?:WeakRef<StateMap>;at:number}>(),
   wireBinding:0,
 }));
-const {active,known,mapOwners,guards}=routing;
+const {active,known,mapOwners,guards,reloadWires}=routing;
+const reloadWireTtlMs=30_000;
 const uuidV7=/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const magicEditSession=/^magic-edit:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const snowflake=process.versions.bun?(await import('@oh-my-pi/pi-utils')).Snowflake:undefined;
@@ -76,10 +79,43 @@ function trackPrimary(session:Session,id:string,map:StateMap):void {
   session.wireState=binding;
   if(!session.stateful) {
     mapOwners.set(map,new WeakRef(session));
+    session.ownedMap=new WeakRef(map);
     session.stateful=true;
   }
   session.wireId=id;
   session.foreground=false;
+}
+
+export function parkReloadWireSession(manager:object|undefined,session:Session):void {
+  if(!manager || session.synthetic || (!session.stateful && !session.wireId))return;
+  reloadWires.set(manager,{
+    id:session.id,wireId:session.wireId,stateful:session.stateful,
+    map:session.wireState?new WeakRef(session.wireState.map):session.ownedMap,at:Date.now(),
+  });
+}
+
+export function restoreReloadWireSession(manager:object|undefined,session:Session):void {
+  if(!manager || session.synthetic)return;
+  const saved=reloadWires.get(manager);
+  if(!saved)return;
+  reloadWires.delete(manager);
+  if(Date.now()-saved.at>=reloadWireTtlMs || saved.id!==session.id)return;
+  const map=saved.map?.deref();
+  if(saved.wireId){
+    if(map)trackPrimary(session,saved.wireId,map);
+    else{
+      if(saved.stateful)session.stateful=true;
+      session.wireId=saved.wireId;
+    }
+    return;
+  }
+  if(saved.stateful){
+    session.stateful=true;
+    if(map){
+      mapOwners.set(map,new WeakRef(session));
+      session.ownedMap=new WeakRef(map);
+    }
+  }
 }
 
 export function nativeRow(model:Model|undefined):boolean {

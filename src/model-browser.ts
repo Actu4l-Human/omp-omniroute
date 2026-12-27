@@ -12,6 +12,7 @@ import type {RequestRecord} from './telemetry.ts';
 import {capabilityClassLabels,capabilitySupport,modelFilters,modelProviders,reasoningEvidence,type CapabilityVerdict,type ModelChoice} from './model-inspector.ts';
 import {gatewayTierRoute,modelSwitchCapabilities,nativeTierToggle,sameModel,switchAdvancedOnBranch,tierPreference,tierRouteEvidence,
   type BrowserEffort,type BrowserTier,type ModelControlHost,type TierDelivery,type TierPreference} from './model-switch.ts';
+import {redactKnownTokens} from './redaction.ts';
 import {redactText} from './telemetry.ts';
 
 interface BrowserOptions {
@@ -245,8 +246,8 @@ export function modelBrowser(options:BrowserOptions) {
     update();
   }
   function setQuery(value:string,at:number) {
-    const clean=value.replace(/[\p{Cf}\p{Cc}\u2028\u2029]/gu,' ')
-      .replace(/(?:https?|file):\/\/\S+|\bBearer\s+[^\s;,]+|\bsk-[A-Za-z0-9_-]{8,}/gi,'[redacted]').slice(0,maxQuery);
+    const clean=redactKnownTokens(value.replace(/[\p{Cf}\p{Cc}\u2028\u2029]/gu,' ')
+      .replace(/(?:https?|file):\/\/\S+/gi,'[redacted]')).slice(0,maxQuery);
     cursor=Math.max(0,Math.min(clean.length,at));
     if(query===clean){update();return;}
     query=clean;notice='';refresh();

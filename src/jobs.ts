@@ -7,7 +7,7 @@ import {asRecord,GatewayError} from './gateway.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {recoveryCompletions,runQuotaRecovery} from './quota-recovery.ts';
 import {branchRevision} from './recovery.ts';
-import {stripTerminalText} from './redaction.ts';
+import {containsCredentialText,stripTerminalText} from './redaction.ts';
 import type {ResultCardDetails} from './result-cards.ts';
 
 const actions=['start','agent','reattach','watch','status','cancel','steer','result','recover'] as const;
@@ -369,7 +369,7 @@ function operatorText(message:ExtensionAgentIncomingMessage){
   if(message.operator!==true || message.from!=='user' || message.broadcast)
     throw new Error('Only a direct, confirmed operator instruction can start or steer a remote turn.');
   const {text}=message;
-  if(!text.trim() || Buffer.byteLength(text)>16_000 || /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(text) || credentialPattern.test(text))
+  if(!text.trim() || Buffer.byteLength(text)>16_000 || /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(text) || credentialPattern.test(text) || containsCredentialText(text))
     throw new Error('Use short, credential-free plain text.');
   return text;
 }
@@ -378,7 +378,7 @@ function sharedText(op:Operation,response:Record<string,unknown>,id:string,input
   const text=assistantText(response,true).replace(/[\p{Cf}\p{Cs}]/gu,'');
   const metadata=asRecord(response.metadata);
   const folded=text.replace(/\s+/gu,' ');
-  if(!text.trim() || op.hasSecret(text) || credentialPattern.test(text) ||
+  if(!text.trim() || op.hasSecret(text) || credentialPattern.test(text) || containsCredentialText(text) ||
     /\b(?:resp|thread|turn|msg|rs|fc|req)_[\w-]{3,}\b/i.test(text) ||
     [id,metadata?.thread_id,metadata?.turn_id].some(value=>typeof value==='string' && value.length>=3 && text.includes(value)) ||
     inputs.some(input=>{

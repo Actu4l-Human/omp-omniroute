@@ -25,9 +25,14 @@ const openAICompaction=new Set([...openAIResponses,'gpt-5.5']);
 // classifier to a gateway suffix, mirror, decorated ID, or operator alias.
 const reviewed=new Map<string,ModelTokenizer>();
 const anthropicMessages=new Set<string>();
-const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',github:'gh',glm:'zai',
+export const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',github:'gh',glm:'zai',
   'qwen-cloud':'qwc','qwen-cloud-token-plan':'qct','xiaomi-mimo':'mimo','xiaomi-mimo-token-plan':'mimotp'};
 const aliasOwners=new Map(Object.entries(providerAliases).map(([owner,alias])=>[alias,owner]));
+export function canonicalProviderOwner(value:unknown):string {
+  if(typeof value!=='string')return '';
+  const trimmed=value.trim().toLowerCase();
+  return aliasOwners.get(trimmed)??trimmed;
+}
 function add(prefix:string,tokenizer:ModelTokenizer,models:readonly string[],messages=false){
   const alias=providerAliases[prefix];
   for(const model of models)for(const route of alias?[prefix,alias]:[prefix]){
@@ -113,8 +118,7 @@ export function isFixedChatRow(id:string,row:Record<string,unknown>):boolean{
 
 function exactDirectRow(id:string,row:Record<string,unknown>,owner:string):boolean{
   const alias=providerAliases[owner];
-  const ownerMatches=row.owned_by===owner || (owner==='glm' && row.owned_by==='zai') ||
-    (owner==='github' && row.owned_by==='gh') || (owner==='codex' && row.owned_by==='cx');
+  const ownerMatches=row.owned_by===owner || (alias!==undefined && row.owned_by===alias);
   if(!ownerMatches || row.custom!==undefined && row.custom!==false || row.supported_in_api===false)return false;
   const separator=id.indexOf('/'),model=id.slice(separator+1);
   if(separator<0 || row.root!==undefined && row.root!==model)return false;

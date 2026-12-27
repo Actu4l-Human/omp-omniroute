@@ -1,7 +1,7 @@
 import type {Catalog} from './catalog.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import {readOperationFile} from './operation-files.ts';
-import {containsCredential} from './redaction.ts';
+import {containsCredential,containsCredentialText} from './redaction.ts';
 
 export const generationFlags={
   '--size':'size','--duration':'duration','--aspect-ratio':'aspect_ratio',
@@ -23,7 +23,7 @@ const unsafeText=/[\p{Cc}\p{Cf}\p{Cs}]/u;
 const maxFalInput=32*1024;
 
 export function privateVideoText(value:string,secrets:readonly (string|undefined)[]):boolean {
-  return containsCredential(value,secrets) || secretPattern.test(value);
+  return containsCredential(value,secrets) || containsCredentialText(value) || secretPattern.test(value);
 }
 
 function inputText(value:unknown):value is string {

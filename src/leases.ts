@@ -14,11 +14,24 @@ interface Lease {owner:string;generation:number;expires:number;hash:string;model
 // diagnosticSignal is unique to the actual session binding. A switch, /clear,
 // wire reset or detach aborts it; a transcript ID alone never grants a lease.
 const leases=sharedOwners('exclusive-leases',()=>new WeakMap<AbortSignal,Lease>());
+const reloadLeases=sharedOwners('exclusive-leases-reload',()=>new WeakMap<object,{hold:Lease;baseUrl:string;at:number}>());
+const reloadLeaseTtlMs=30_000;
 function forget(signal:AbortSignal){leases.delete(signal);}
 function active(signal:AbortSignal){
   const hold=leases.get(signal);
   if(!hold || !signal.aborted && hold.expires>Date.now())return hold;
   forget(signal);
+}
+
+/** Restore an exclusive lease parked across an OMP 19.8.15 extension hot-reload (`reason: 'reload'`). */
+export function restoreReloadLease(manager:object|undefined,signal:AbortSignal|undefined,baseUrl:string,enabled:boolean):void {
+  if(!manager || !signal || signal.aborted)return;
+  const saved=reloadLeases.get(manager);
+  if(!saved)return;
+  reloadLeases.delete(manager);
+  if(enabled && Date.now()-saved.at<reloadLeaseTtlMs && saved.hold.expires>Date.now() && saved.baseUrl===baseUrl){
+    leases.set(signal,saved.hold);
+  }
 }
 
 /** Only inject a fence after OMP has chosen the actual bearer for this POST. */
@@ -111,6 +124,20 @@ export const leaseCommand:OperationCommand={
 
 /** Release while still attached. Once ownership is lost, server expiry is safer than a stale POST. */
 export function registerLeaseExit(pi:ExtensionAPI,provider:Registration,fetchImpl:typeof fetch){
+  pi.on('session_shutdown',(event,ctx)=>{
+    if((event as {reason?:string}|undefined)?.reason!=='reload' || !ctx?.sessionManager)return;
+    const signal=provider.inspection.diagnosticSignal,hold=signal && active(signal);
+    if(!signal || !hold || !provider.ownsSource(ctx))return;
+    reloadLeases.set(ctx.sessionManager,{hold:{...hold},baseUrl:provider.state.config.baseUrl,at:Date.now()});
+    forget(signal);
+  });
+  pi.on('session_start',(_event,ctx)=>{
+    if(ctx?.sessionManager && provider.ownsSource(ctx)){
+      restoreReloadLease(ctx.sessionManager,provider.inspection.diagnosticSignal,provider.state.config.baseUrl,provider.state.config.leases);
+    }
+  });
+  pi.on('session_clear',(_event,ctx)=>{if(ctx?.sessionManager)reloadLeases.delete(ctx.sessionManager);});
+  pi.on('session_switch',(_event,ctx)=>{if(ctx?.sessionManager)reloadLeases.delete(ctx.sessionManager);});
   pi.on('session_before_shutdown',async(_event,ctx)=>{
     const signal=provider.inspection.diagnosticSignal,hold=signal && active(signal);
     if(!signal || !hold || !provider.ownsSource(ctx))return;

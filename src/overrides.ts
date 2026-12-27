@@ -47,6 +47,7 @@ export interface ModelOverride {
   prompt_cache?: ModelPromptCache;
   verified_audio_input?: boolean;
   verified_video_read?: boolean;
+  verified_video_input?: boolean;
   speech_formats?: SpeechFormat[];
   image_count_budget?: number;
   capabilities?: { reasoning?: boolean; thinking?: boolean; supportsThinking?: boolean; vision?: boolean; tool_calling?: boolean; effort_tiers?: string[] };
@@ -77,7 +78,7 @@ const MAX_BYTES=256*1024;
 const forbidden=new Set(['__proto__','prototype','constructor']);
 const fields:Record<keyof ModelOverride,true>={
   name:true,type:true,subtype:true,api:true,context_length:true,max_input_tokens:true,max_output_tokens:true,
-  max_context_window:true,context_promotion_target:true,compaction_model:true,verified_audio_input:true,verified_video_read:true,
+  max_context_window:true,context_promotion_target:true,compaction_model:true,verified_audio_input:true,verified_video_read:true,verified_video_input:true,
   remote_compaction:true,server_compaction:true,snapcompact_shape:true,premium_multiplier:true,
   encrypted_reasoning_trace:true,signing_endpoint:true,prefer_websockets:true,side_turn_cache:true,omit_max_output_tokens:true,tokenizer:true,prompt_cache:true,
   speech_formats:true,image_count_budget:true,capabilities:true,input_modalities:true,pricing:true,pricingStatus:true,
@@ -108,7 +109,7 @@ function validate(value:unknown):ModelOverrides {
       if(key==='speech_formats') strings(v,SPEECH_FORMATS,1);
       if(key==='pricingStatus') choices(v,['estimated','unknown','variable']);
       if(['context_length','max_input_tokens','max_output_tokens','max_context_window'].includes(key)&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<=0)) fail();
-      if((key==='verified_audio_input'||key==='verified_video_read') && typeof v!=='boolean')fail();
+      if((key==='verified_audio_input'||key==='verified_video_read'||key==='verified_video_input') && typeof v!=='boolean')fail();
       if((key==='context_promotion_target'||key==='compaction_model') && (typeof v!=='string' || v.length>320 ||
         !/^omniroute\/[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$/.test(v)))fail();
       if(key==='image_count_budget'&&(typeof v!=='number'||!Number.isSafeInteger(v)||v<1||v>2000)) fail();
@@ -152,12 +153,13 @@ function validate(value:unknown):ModelOverrides {
     if(row.tokenizer!==undefined || row.prompt_cache!==undefined || row.remote_compaction!==undefined ||
       row.server_compaction!==undefined || row.snapcompact_shape!==undefined || row.premium_multiplier!==undefined ||
       row.encrypted_reasoning_trace!==undefined || row.signing_endpoint!==undefined || row.prefer_websockets!==undefined ||
-      row.side_turn_cache!==undefined || row.omit_max_output_tokens!==undefined){
+      row.side_turn_cache!==undefined || row.omit_max_output_tokens!==undefined || row.verified_video_input!==undefined){
       if(!exactMetadataId.test(id) || /^omniroute(?:-speech)?\//i.test(id) || type!==undefined && type!=='chat')fail();
       if((row.prompt_cache!==undefined || row.server_compaction!==undefined || row.signing_endpoint!==undefined) &&
         row.api!==undefined && row.api!=='anthropic-messages')fail();
       if((row.remote_compaction!==undefined || row.prefer_websockets!==undefined) &&
         row.api!==undefined && row.api!=='openai-responses')fail();
+      if(row.verified_video_input!==undefined && row.api!==undefined && row.api!=='openai-completions')fail();
       if(row.encrypted_reasoning_trace!==undefined && row.api==='anthropic-messages')fail();
     }
   }
@@ -166,6 +168,9 @@ function validate(value:unknown):ModelOverrides {
 /** A missing path disables overrides; an explicitly configured unreadable file fails closed. */
 export async function loadOverrides(path?:string):Promise<ModelOverrides> {
   if(path===undefined||path==='') return {};
+  if(!isAbsolute(path) && process.env.OMP_UNTRUSTED_PROJECT==='1'){
+    throw new OverrideError('Relative OMNIROUTE_OVERRIDES_FILE paths are refused in untrusted projects; set OMNIROUTE_OVERRIDES_FILE to an absolute trusted path or unset it.');
+  }
   try {
     // A blocking POSIX open would wait for a FIFO writer before handle.stat() can reject it.
     const handle=await open(path,process.platform==='win32'?'r':constants.O_RDONLY|constants.O_NONBLOCK);
@@ -182,7 +187,7 @@ export async function loadOverrides(path?:string):Promise<ModelOverrides> {
       try {parsed=JSON.parse(bytes.subarray(0,total).toString('utf8').replace(/^\uFEFF/,''));} catch {throw new OverrideError('Model overrides file is not valid JSON; correct the JSON in OMNIROUTE_OVERRIDES_FILE.');}
       const entries=validate(parsed);
       if(!isAbsolute(path) && Object.values(entries).some(row=>row.max_context_window || row.context_promotion_target ||
-        row.compaction_model || row.verified_audio_input || row.verified_video_read || row.remote_compaction!==undefined ||
+        row.compaction_model || row.verified_audio_input || row.verified_video_read || row.verified_video_input!==undefined || row.remote_compaction!==undefined ||
         row.server_compaction!==undefined || row.snapcompact_shape!==undefined || row.premium_multiplier!==undefined ||
         row.encrypted_reasoning_trace!==undefined || row.signing_endpoint!==undefined || row.prefer_websockets!==undefined ||
         row.side_turn_cache!==undefined || row.omit_max_output_tokens!==undefined ||

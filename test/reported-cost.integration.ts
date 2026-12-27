@@ -4863,3 +4863,213 @@ test('parallel magic-edit:<uuid> calls succeed after stateful main turn with con
     expect(secondTurnHeaders.get('x-omniroute-priority')).toBeNull();
   });
 },15000);
+
+test('Chat Completions media fence blocks unattested inline video/audio and permits verified_video_input only on fresh multimodal routes',async()=>{
+  if(!Bun.semver.satisfies(VERSION,'>=19.8.15'))return;
+  await withNativeRegistry(async(registry,bind,root)=>{
+    const id='gemini/gemini-3.5-flash',sessionId='chat-video-session',file=join(root,'chat-video.json');
+    await writeFile(file,JSON.stringify({[id]:{verified_video_input:true}}));
+    const row={id,owned_by:'gemini',root:'gemini-3.5-flash',context_length:32768,max_output_tokens:4096,
+      input_modalities:['text','image','video'],capabilities:{tool_calling:true,vision:true},pricing:{input:1,output:2}};
+
+    // 1. Default OMNIROUTE_MULTIMODAL=false blocks inline video_url even if a user modelOverride patches input:['text','image','video'].
+    const gated=await bind('gated-video-session',{OMNIROUTE_MULTIMODAL:'false'},async()=>Response.json({data:[row]}));
+    const patchedModel={...registry.find('omniroute',id)!,input:['text','image','video'] as any};
+    let gatedFetched=false;
+    const gatedEvents=streamSimple(patchedModel,{messages:[{role:'user',content:[
+      {type:'text',text:'Describe clip'},
+      {type:'video',data:'QUJD',mimeType:'video/mp4'} as any,
+    ],timestamp:1}]},{
+      apiKey:'fixture-key',sessionId:'gated-video-session',signal:AbortSignal.timeout(2500),providerRetryWait:async()=>{},
+      fetch:async()=>{gatedFetched=true;return new Response(null,{status:500});},
+    });
+    for await(const _ of gatedEvents){}
+    const gatedResult=await gatedEvents.result();
+    expect(gatedResult.stopReason).toBe('error');
+    expect(gatedFetched).toBe(false);
+    await gated.shutdown();
+
+    // 2. OMNIROUTE_MULTIMODAL=true + trusted verified_video_input permits inline video_url while fresh, blocks when last-good stale or audio is patched in.
+    let stale=false;
+    const session=await bind(sessionId,{OMNIROUTE_MULTIMODAL:'true',OMNIROUTE_OVERRIDES_FILE:file},
+      async()=>Response.json({data:[row]},{headers:stale?{'x-omniroute-catalog':'last-good'}:{}}));
+    const verified=registry.find('omniroute',id)!;
+    expect(verified.input).toEqual(['text','image','video']);
+    const sentBodies:string[]=[];
+    const sendVideo=async(targetModel=verified,content:any=[{type:'text',text:'Watch'},{type:'video',data:'QUJD',mimeType:'video/mp4'}],retire=false)=>{
+      const events=streamSimple(targetModel,{messages:[{role:'user',content,timestamp:1}]},{
+        apiKey:'fixture-key',sessionId,signal:AbortSignal.timeout(2500),providerRetryWait:async()=>{},
+        onPayload:async()=>{if(retire){stale=true;await session.periodic();}},
+        fetch:async(input,init)=>{
+          const body=await new Request(input,init).json();
+          sentBodies.push(JSON.stringify(body.messages));
+          return billingReply('chatcmpl-vid','seen',{prompt_tokens:10,completion_tokens:2,total_tokens:12});
+        },
+      });
+      for await(const _ of events){}
+      return events.result();
+    };
+    expect((await sendVideo()).stopReason).toBe('stop');
+    expect(sentBodies[0]).toContain('"video_url"');
+    // Unattested audio patched onto openai-completions is still fenced!
+    const audioPatched={...verified,input:['text','image','video','audio'] as any};
+    expect((await sendVideo(audioPatched,[{type:'audio',data:'QUJD',mimeType:'audio/wav'}])).stopReason).toBe('error');
+    expect(sentBodies).toHaveLength(1);
+    // Stale last-good catalog fences video_url at dispatch!
+    expect((await sendVideo(verified,[{type:'video',data:'QUJD',mimeType:'video/mp4'}],true)).stopReason).toBe('error');
+    expect(sentBodies).toHaveLength(1);
+  });
+},15000);
+
+test('OMP 19.8.15 extension hot-reload preserves post-/fresh wire routing for /tan & /btw, inspection history, spend guard, and active leases across module graphs',async()=>{
+  await withNativeRegistry(async(registry,bind,root)=>{
+    const reloadRoot=await mkdtemp(join(tmpdir(),'omp-hot-reload-graph-'));
+    try {
+      const reloadedInstall=await separateExtension(reloadRoot);
+      const transcriptId='01965a7d-0800-7000-8000-000000000091';
+      const rotatedWireId='01965a7d-0800-7000-8000-000000000092';
+      const subWireId='01965a7d-0800-7000-8000-000000000093';
+      let selected:Model|undefined;
+      const sharedSessionManager={getSessionId:()=>transcriptId,getCwd:()=>root} as unknown as SessionManager;
+      const providerSessionState:NonNullable<SimpleStreamOptions['providerSessionState']>=new Map();
+      let leaseOwner:string|null=null;
+      const leaseCalls:Record<string,unknown>[]=[];
+      const discover:DiscoveryFetch=async(input,init)=>{
+        const wire=new Request(input,init);
+        if(new URL(wire.url).pathname==='/v1/session-leases'){
+          leaseOwner??=wire.headers.get('X-OmniRoute-Lease-Owner');
+          const body=await wire.json();
+          leaseCalls.push(body);
+          return Response.json({state:body.action==='release'?'RELEASED':'ACTIVE',generation:41,expiresAt:new Date(Date.now()+120000).toISOString()});
+        }
+        return nativeCatalog();
+      };
+
+      // Bind initial extension instance (module graph 1) manually so we can trigger `{ reason: 'reload' }` directly.
+      const handlers1=new Map<string,Function>(),commands1=new Map<string,any>();
+      const pending1:{name:string;config:ProviderConfig}[]=[];
+      let notice1='';
+      const sourceId=join(root,'index.ts');
+      const ctx1:any={
+        cwd:root,modelRegistry:registry,
+        models:{current:()=>selected,list:()=>registry.getAvailableForProviders(new Set(['omniroute']))},
+        isIdle:()=>true,hasUI:true,mode:'tui',
+        agent:{kind:'main',id:'Main',name:'main',depth:0},
+        sessionManager:sharedSessionManager,
+        ui:{confirm:async()=>true,notify:(msg:string)=>{notice1=msg;},setStatus:()=>{}},
+        setTimeout:()=>1,setInterval:()=>1,clearTimer:()=>{},
+      };
+      const pi1:any={
+        on:(name:string,fn:Function)=>{
+          const prev=handlers1.get(name);
+          handlers1.set(name,prev?async(...a:unknown[])=>{await prev(...a);return fn(...a);}:fn);
+        },
+        registerCommand:(name:string,cmd:any)=>commands1.set(name,cmd),
+        registerProvider:(name:string,cfg:ProviderConfig)=>{pending1.push({name,config:cfg});},
+        setModel:async(next:Model)=>{selected=next;return true;},
+      };
+      const settings={
+        OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_API_KEY:'fixture-key',
+        OMNIROUTE_REPORTED_COST:'true',OMNIROUTE_INSPECT_REQUESTS:'true',OMNIROUTE_STICKY_SESSIONS:'true',
+        OMNIROUTE_LEASES:'true',OMNIROUTE_SESSION_BUDGET_USD:'1.00',OMNIROUTE_TIMEOUT_MS:'1000',
+      };
+      await installOmniRoute(pi1,settings,discover as typeof fetch);
+      registry.syncExtensionSources([sourceId]);registry.clearSourceRegistrations(sourceId);
+      for(const {name,config} of pending1)registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:'fixture-key'}:{})},sourceId);
+      pi1.registerProvider=(name:string,config:ProviderConfig)=>registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:'fixture-key'}:{})},sourceId);
+      await registry.refreshRuntimeProviders('offline');
+      await handlers1.get('session_start')!({},ctx1);
+      selected=registry.find('omniroute',chatRow.id);
+      expect(selected).toBeDefined();
+
+      // Run initial turn on transcriptId, then simulate /fresh rotating wire ID to rotatedWireId, run a turn + acquire lease!
+      const runTracedTurn=async(handlers:Map<string,Function>,ctx:any,wireId:string,reqId:string)=>{
+        await handlers.get('before_agent_start')?.({type:'before_agent_start',reason:'prompt',prompt:'Hi',systemPrompt:[]},ctx);
+        await handlers.get('agent_start')?.({type:'agent_start'},ctx);
+        const target=registry.find('omniroute',chatRow.id)!;
+        const opts={sessionId:wireId,providerSessionState};
+        const trace=RequestTrace.forModel(target);
+        try {
+          const res=await nativeExchange(target,reqId,{...opts,...trace.instrument(opts)});
+          await handlers.get('agent_end')?.({type:'agent_end',messages:[]},ctx);
+          return res.headers;
+        } finally {trace.end();}
+      };
+      await runTracedTurn(handlers1,ctx1,transcriptId,'turn-before-fresh');
+      for(const state of providerSessionState.values())state.close();
+      providerSessionState.clear();
+      await runTracedTurn(handlers1,ctx1,rotatedWireId,'turn-after-fresh');
+
+      await commands1.get('omniroute').handler('route lease acquire',ctx1);
+      expect(leaseOwner).toMatch(/^vlo_/);
+      expect(leaseCalls).toHaveLength(1);
+
+      // Now simulate OMP 19.8.15 `/reload`: session_shutdown with reason: 'reload' (NO session_before_shutdown!), clearSourceRegistrations, load module graph 2 (`reloadedInstall`), replay session_start!
+      await handlers1.get('session_shutdown')!({type:'session_shutdown',reason:'reload'},ctx1);
+      expect(leaseCalls).toHaveLength(1); // Lease NOT released on reload!
+
+      const handlers2=new Map<string,Function>(),commands2=new Map<string,any>();
+      const pending2:{name:string;config:ProviderConfig}[]=[];
+      let notice2='';
+      const ctx2:any={...ctx1,ui:{confirm:async()=>true,notify:(msg:string)=>{notice2=msg;},setStatus:()=>{}}};
+      const pi2:any={
+        on:(name:string,fn:Function)=>{
+          const prev=handlers2.get(name);
+          handlers2.set(name,prev?async(...a:unknown[])=>{await prev(...a);return fn(...a);}:fn);
+        },
+        registerCommand:(name:string,cmd:any)=>commands2.set(name,cmd),
+        registerProvider:(name:string,cfg:ProviderConfig)=>{pending2.push({name,config:cfg});},
+        setModel:async(next:Model)=>{selected=next;return true;},
+      };
+      await reloadedInstall(pi2,settings,discover as typeof fetch);
+      registry.clearSourceRegistrations(sourceId);
+      for(const {name,config} of pending2)registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:'fixture-key'}:{})},sourceId);
+      pi2.registerProvider=(name:string,config:ProviderConfig)=>registry.registerProvider(name,{...config,...(config.apiKey?{apiKey:'fixture-key'}:{})},sourceId);
+      await registry.refreshRuntimeProviders('offline');
+      await handlers2.get('session_start')!({},ctx2);
+
+      // Attach a concurrent subagent so multi-session /btw routing requires exact rotatedWireId match!
+      const sub=await bind(subWireId,{OMNIROUTE_STICKY_SESSIONS:'true'},discover,'sub',undefined,{reuseSource:true});
+
+      // 1. Inspection history and Activity session spend survived reload!
+      await commands2.get('omniroute').handler('requests current',ctx2);
+      const retained=JSON.parse(notice2).requests;
+      expect(retained.length).toBe(2);
+      await commands2.get('omniroute').handler('usage guard',ctx2);
+      expect(notice2).toContain('$0.0246');
+
+      // 2. Immediate `/tan` (`rotatedWireId:tan:<snowflake>`) BEFORE any post-reload main turn succeeds!
+      const tanSnow=Snowflake.formatParts(0xabcdef,10);
+      const tanId=`${rotatedWireId}:tan:${tanSnow}`;
+      const target=registry.find('omniroute',chatRow.id)!;
+      const tanMap=new Map();
+      const tanTrace=RequestTrace.forModel(target);
+      try {
+        const tanOpts={sessionId:tanId,promptCacheKey:rotatedWireId,providerSessionState:tanMap};
+        const tanRes=await nativeExchange(target,'tan-after-reload',{...tanOpts,...tanTrace.instrument(tanOpts)});
+        expect(tanRes.headers.get('x-session-id')).toBe(expectedTag(tanId));
+        // Lease only fences the primary wire, never a /tan child!
+        expect(tanRes.headers.has('X-OmniRoute-Lease-Owner')).toBe(false);
+      } finally {tanTrace.end();}
+
+      // 3. Immediate `/btw` (`rotatedWireId:side:conversation:btw:...`, parentSessionId=rotatedWireId) with concurrent subagent succeeds!
+      const btwId=`${rotatedWireId}:side:conversation:btw:q1:${Snowflake.formatParts(0xabcdef,11)}`;
+      const btwRes=await nativeExchange(target,'btw-after-reload',{sessionId:btwId,parentSessionId:rotatedWireId,promptCacheKey:rotatedWireId});
+      expect(btwRes.headers.get('x-session-id')).toBe(expectedTag(btwId));
+
+      // 4. Primary turn on rotatedWireId carries the preserved exclusive lease fence!
+      const postReloadHeaders=await runTracedTurn(handlers2,ctx2,rotatedWireId,'main-after-reload');
+      expect(postReloadHeaders.get('X-OmniRoute-Lease-Owner')).toBe(leaseOwner);
+      expect(postReloadHeaders.get('X-OmniRoute-Lease-Generation')).toBe('41');
+
+      await sub.shutdown();
+      // Real session exit releases the preserved lease!
+      await handlers2.get('session_before_shutdown')?.({},ctx2);
+      await handlers2.get('session_shutdown')?.({},ctx2);
+      expect(leaseCalls).toHaveLength(2);
+      expect(leaseCalls[1]).toEqual({action:'release',reason:'OWNER_EXIT',generation:41});
+    } finally {
+      await rm(reloadRoot,{recursive:true,force:true});
+    }
+  });
+},20000);

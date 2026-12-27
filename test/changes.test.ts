@@ -176,3 +176,18 @@ test('a vision-only gateway overlay retains discovered Responses unless an expli
   assert.equal(diffCatalog(before,disabled),undefined);
   assert.equal(map({...base,...overlays},'openai-completions').models[0].api,'openai-completions');
 });
+
+test('verified Chat Completions video input tracks gateway modality changes without treating local attestation toggles as diffs',()=>{
+  const chatVideoId='gemini/gemini-3.5-flash';
+  const make=(hasVideo:boolean,verified=true,evidence=videoEvidence)=>mapCatalog({data:[row(chatVideoId,{
+    owned_by:'gemini',root:'gemini-3.5-flash',capabilities:{tool_calling:true,vision:true},
+    input_modalities:hasVideo?['text','image','video']:['text','image'],
+  })]},{...config,multimodal:true},{[chatVideoId]:{verified_video_input:verified}},evidence);
+  const withVideo=make(true),withoutVideo=make(false);
+  assert.deepEqual(withVideo.models[0].input,['text','image','video']);
+  assert.deepEqual(withoutVideo.models[0].input,['text','image']);
+  assert.deepEqual(diffCatalog(withoutVideo,withVideo)?.changed,[{id:chatVideoId,name:chatVideoId,categories:['capabilities']}]);
+  assert.deepEqual(diffCatalog(withVideo,withoutVideo)?.changed,[{id:chatVideoId,name:chatVideoId,categories:['capabilities']}]);
+  // Local attestation toggle alone is not a gateway diff.
+  assert.equal(diffCatalog(withVideo,make(true,false)),undefined);
+});

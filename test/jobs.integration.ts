@@ -110,6 +110,10 @@ test('stock OMP main composer reload aliases stop only local watches',async()=>{
     session:{sessionManager,settings,effectiveExtensionRoots:{explicit:[],mode:'explicit-only'},agentKind:'main',customCommands:[],promptTemplates:[],
       extensionRunner:{hasHandlers:()=>true,getCommand:()=>undefined,async emitInput(text:string,_images:unknown,source:string){return onInput({source,text},ctx);}},
       async foldHead(reload:()=>Promise<void>){await reload();return true;},
+      async reloadAll(reload:()=>Promise<unknown>){await reload();return {head:'unchanged' as const,errors:[]};},
+      async reloadSources(_restart?:boolean,hooks?:{beforeExtensionStart?:()=>void;reconnectMcpServers?:()=>Promise<void>;refreshCommands?:()=>void}){
+        reloads++;hooks?.beforeExtensionStart?.();await hooks?.reconnectMcpServers?.();hooks?.refreshCommands?.();return null;
+      },
       async reloadSubagents(keep:boolean){expect(keep).toBe(true);tree++;return {failed:[],reloaded:0,changed:[]};}},
     refreshSkillState:async()=>{reloads++;},refreshSlashCommandState:async()=>{},isGuidedGoalInterviewActive:()=>false,
     showStatus:(text:string)=>outputs.push(text),showWarning:(text:string)=>outputs.push(text),showError:(text:string)=>errors.push(text),

@@ -159,11 +159,19 @@ export class RequestHistory {
   // Side requests can use a different wire session from the binding that owns them.
   readonly #entries:{owner:string;request:HistoryEntry}[]=[];
 
+  snapshot():{owner:string;request:HistoryEntry}[] {
+    return structuredClone(this.#entries);
+  }
+  restore(entries:readonly {owner:string;request:HistoryEntry}[]):void {
+    if(this.#entries.length)return;
+    for(const entry of entries.slice(0,capacity))this.#entries.push(structuredClone(entry));
+  }
+
   bind(sessionId:string,agent:AgentKind):RequestInspection {
     const owner=sessionTag(sessionId);
     let binding:symbol|undefined=Symbol();
     let diagnostics:AbortController|undefined;
-    let lastRequest:RequestRecord|undefined;
+    let lastRequest:RequestRecord|undefined=this.#entries.find(entry=>entry.owner===owner && entry.request.agent===agent)?.request;
     function cancelDiagnostics():void {
       const pending=diagnostics;
       diagnostics=undefined;

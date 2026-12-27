@@ -1776,3 +1776,108 @@ test('bare Codex Responses rows get preferWebsockets parity under codexWebsocket
     assert.equal(mapped.preferWebsockets,false,`${nonCodexBare.id} (${String(nonCodexBare.owned_by)}, custom=${String(nonCodexBare.custom)})`);
   }
 });
+
+test('verified_video_input maps video onto direct Chat Completions routes only under fresh trusted multimodal evidence',()=>{
+  const directRow=chat({
+    id:'gemini/gemini-3.5-flash',owned_by:'gemini',root:'gemini-3.5-flash',
+    input_modalities:['text','image','video'],capabilities:{tool_calling:true,vision:true},
+  });
+  const textLessVideoRow=chat({
+    id:'zai/glm-5.3-flash',owned_by:'zai',root:'glm-5.3-flash',
+    input_modalities:['text','video'],capabilities:{tool_calling:true},
+  });
+  // Default (no override or multimodal off): video is withheld.
+  assert.deepEqual(mapCatalog({data:[directRow]},{...config(),multimodal:true},{},modelEvidence).models[0].input,['text','image']);
+  assert.deepEqual(mapCatalog({data:[directRow]},config(),{'gemini/gemini-3.5-flash':{verified_video_input:true}},modelEvidence).models[0].input,['text','image']);
+  // Trusted + fresh + multimodal + direct Chat Completions + advertised video -> mapped!
+  const enabled=mapCatalog({data:[directRow,textLessVideoRow]},{...config(),multimodal:true},{
+    'gemini/gemini-3.5-flash':{verified_video_input:true},
+    'zai/glm-5.3-flash':{verified_video_input:true},
+  },modelEvidence);
+  assert.deepEqual(enabled.models.map(m=>[m.id,m.input]),[
+    ['gemini/gemini-3.5-flash',['text','image','video']],
+    ['zai/glm-5.3-flash',['text','video']],
+  ]);
+  // Guarded routes never map video even when verified_video_input is set.
+  const ineligible=[
+    chat({id:'openrouter/google/gemini-3.5-flash',owned_by:'openrouter',input_modalities:['text','image','video']}),
+    chat({id:'combo/video-team',owned_by:'combo',input_modalities:['text','image','video']}),
+    chat({id:'auto/coding',owned_by:'combo',input_modalities:['text','image','video']}),
+    chat({id:'no-think/gemini-3.5-flash',owned_by:'gemini',input_modalities:['text','image','video']}),
+    chat({id:'gemini/custom-video',owned_by:'gemini',custom:true,input_modalities:['text','image','video']}),
+    chat({id:'gemini/no-video-advertised',owned_by:'gemini',input_modalities:['text','image']}),
+    chat({id:'gemini/unowned-video',owned_by:'',input_modalities:['text','image','video']}),
+  ];
+  const overrides=Object.fromEntries(ineligible.map(r=>[r.id,{verified_video_input:true}]));
+  for(const model of mapCatalog({data:ineligible},{...config(),multimodal:true},overrides,modelEvidence).models){
+    assert.equal(model.input.includes('video'),false,model.id);
+  }
+  // Stale / untrusted evidence withholds video.
+  assert.equal(mapCatalog({data:[directRow],lastGood:true},{...config(),multimodal:true},
+    {'gemini/gemini-3.5-flash':{verified_video_input:true}},modelEvidence).models[0].input.includes('video'),false);
+  assert.equal(mapCatalog({data:[directRow]},{...config(),multimodal:true},
+    {'gemini/gemini-3.5-flash':{verified_video_input:true}},{trustedOverrides:false,fresh:true}).models[0].input.includes('video'),false);
+});
+
+test('OMNIROUTE_HIDE_ROUTERS skips router and auto-strategy entries while preserving direct models and user combos',()=>{
+  assert.equal(config().hideRouters,false);
+  assert.equal(readConfig({...env,OMNIROUTE_HIDE_ROUTERS:'true'}).hideRouters,true);
+  assert.throws(()=>readConfig({...env,OMNIROUTE_HIDE_ROUTERS:'sometimes'}),/OMNIROUTE_HIDE_ROUTERS must be true or false/);
+  const routers=[
+    'auto','auto/coding','auto/fast','openrouter/auto','openrouter/openrouter/auto',
+    'openrouter/openrouter/auto-code','openrouter/openrouter/auto-beta',
+    'openrouter/openrouter/pareto-code','openrouter/openrouter/bodybuilder',
+    'kilo/auto','kilo/kilo-auto','cursor/auto-cost','cursor/auto-balance','cursor/auto-intelligence',
+    'openrouter/free','vendor/auto:fast','openrouter/typesafe/jev-router','openrouter/nvidia/switchyard',
+  ];
+  const kept=[
+    chat({id:'combo/work',owned_by:'combo'}),
+    chat({id:'local/auto-coder',owned_by:'local',custom:true}),
+    chat({id:'codex/codex-auto-review',owned_by:'codex',root:'codex-auto-review',api_format:'responses',supported_endpoints:['responses']}),
+    chat({id:'openrouter/~z-ai/glm-latest:free',owned_by:'openrouter'}),
+    chat({id:'openai/gpt-5.6',owned_by:'openai',root:'gpt-5.6'}),
+  ];
+  const data=[...routers.map(id=>chat({id,owned_by:'openrouter'})),...kept];
+  const hidden=mapCatalog({data},{...config(),hideRouters:true});
+  assert.deepEqual(hidden.models.map(m=>m.id),kept.map(m=>m.id));
+  for(const id of routers)assert.deepEqual(hidden.rejections.get(id),['exclude'],id);
+});
+
+test('untyped llama-guard safety classifiers are skipped as unsupported-type even when OMNIROUTE_REQUIRE_TOOLS=false',()=>{
+  const data=[
+    {id:'openrouter/meta-llama/llama-guard-4-12b',owned_by:'openrouter',family:'llama-guard',capabilities:{tool_calling:false}},
+    {id:'meta-llama/llama-guard-3-8b',owned_by:'together',capabilities:{tool_calling:false}},
+    chat({id:'openrouter/meta-llama/llama-4-maverick',owned_by:'openrouter',capabilities:{tool_calling:false}}),
+  ];
+  for(const requireTools of [true,false]){
+    const mapped=mapCatalog({data},{...config(),requireTools,onlineTools:true});
+    assert.equal(mapped.models.some(m=>m.id.includes('llama-guard')),false,`requireTools=${requireTools}`);
+    assert.deepEqual(mapped.rejections.get('openrouter/meta-llama/llama-guard-4-12b'),['unsupported-type']);
+    assert.deepEqual(mapped.rejections.get('meta-llama/llama-guard-3-8b'),['unsupported-type']);
+    assert.equal(mapped.moderation,undefined);
+  }
+});
+
+test('custom hcnsec speech rows enforce MP3-only codecs and all 9 short provider aliases match exactDirectRow tokenizers',()=>{
+  const customHcnsec={
+    id:'hcnsec/custom-stepaudio',owned_by:'hcnsec',custom:true,type:'audio',subtype:'speech',
+    api_format:'audio-speech',supported_endpoints:['audio-speech'],speech_formats:['mp3','wav'],
+  };
+  assert.deepEqual(mapCatalog({data:[customHcnsec]},config()).models[0].speechFormats,['mp3']);
+
+  const shortOwnedRows=[
+    chat({id:'deepseek/deepseek-v4-pro',owned_by:'ds',root:'deepseek-v4-pro',parent:'ds/deepseek-v4-pro'}),
+    chat({id:'claude/claude-sonnet-5-6',owned_by:'cc',root:'claude-sonnet-5-6',parent:'cc/claude-sonnet-5-6'}),
+    chat({id:'qwen-cloud/qwen3.8-max',owned_by:'qwc',root:'qwen3.8-max',parent:'qwc/qwen3.8-max'}),
+    chat({id:'qwen-cloud-token-plan/qwen3.8-flash',owned_by:'qct',root:'qwen3.8-flash',parent:'qct/qwen3.8-flash'}),
+    chat({id:'xiaomi-mimo/mimo-v2.5',owned_by:'mimo',root:'mimo-v2.5',parent:'mimo/mimo-v2.5'}),
+    chat({id:'xiaomi-mimo-token-plan/mimo-v2.6-flash',owned_by:'mimotp',root:'mimo-v2.6-flash',parent:'mimotp/mimo-v2.6-flash'}),
+  ];
+  const byId=new Map(mapCatalog({data:shortOwnedRows},config(),{},modelEvidence).models.map(m=>[m.id,m.tokenizer]));
+  assert.equal(byId.get('deepseek/deepseek-v4-pro'),'deepseek-v3');
+  assert.equal(byId.get('claude/claude-sonnet-5-6'),'claude-v5-sonnet');
+  assert.equal(byId.get('qwen-cloud/qwen3.8-max'),'qwen3');
+  assert.equal(byId.get('qwen-cloud-token-plan/qwen3.8-flash'),'qwen3');
+  assert.equal(byId.get('xiaomi-mimo/mimo-v2.5'),'qwen2');
+  assert.equal(byId.get('xiaomi-mimo-token-plan/mimo-v2.6-flash'),'qwen2');
+});

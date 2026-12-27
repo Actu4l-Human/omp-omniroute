@@ -232,17 +232,66 @@ test('validates snapcompact_shape, premium_multiplier, compat flags, prefer_webs
   for(const value of invalid) await withFile(JSON.stringify(value),async path=>{
     await assert.rejects(loadOverrides(path),/override/i);
   });
-  // Relative path rejects trusted side_turn_cache and omit_max_output_tokens overrides.
+  // Relative path rejects trusted side_turn_cache, omit_max_output_tokens, and verified_video_input overrides.
   const dir=await mkdtemp(join(tmpdir(),'omp-overrides-rel-'));
   const prev=process.cwd();
   try {
     process.chdir(dir);
-    for(const payload of [{'combo/work':{side_turn_cache:'never'}},{'vendor/proxy':{omit_max_output_tokens:true}}]){
+    for(const payload of [
+      {'combo/work':{side_turn_cache:'never'}},
+      {'vendor/proxy':{omit_max_output_tokens:true}},
+      {'gemini/gemini-3.5-flash':{verified_video_input:true}},
+    ]){
       await writeFile(join(dir,'rel.json'),JSON.stringify(payload));
       await assert.rejects(loadOverrides('rel.json'),/absolute trusted/i);
     }
   } finally {
     process.chdir(prev);
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('validates verified_video_input on chat completions overrides and refuses relative paths in untrusted projects',async()=>{
+  const valid={
+    'gemini/gemini-3.5-flash':{verified_video_input:true},
+    'zai/glm-5.3-flash':{api:'openai-completions' as const,verified_video_input:false},
+  };
+  await withFile(JSON.stringify(valid),async path=>{
+    assert.deepEqual(await loadOverrides(path),valid);
+  });
+  for(const invalid of [
+    {'gemini/gemini-3.5-flash':{verified_video_input:'true'}},
+    {'cx/gpt-6.2-sol':{api:'openai-responses',verified_video_input:true}},
+    {'cc/claude-sonnet-5-6':{api:'anthropic-messages',verified_video_input:true}},
+    {'vendor/embed':{type:'embedding',verified_video_input:true}},
+    {'omniroute/gemini/gemini-3.5-flash':{verified_video_input:true}},
+  ]){
+    await withFile(JSON.stringify(invalid),async path=>{
+      await assert.rejects(loadOverrides(path),/override/i);
+    });
+  }
+
+  const dir=await mkdtemp(join(tmpdir(),'omp-untrusted-overrides-'));
+  const prevCwd=process.cwd();
+  const prevUntrusted=process.env.OMP_UNTRUSTED_PROJECT;
+  try {
+    process.chdir(dir);
+    const untrustedPayload={'vendor/chat':{pricingStatus:'unknown' as const}};
+    const absPath=join(dir,'abs.json');
+    await writeFile(join(dir,'rel.json'),JSON.stringify(untrustedPayload));
+    await writeFile(absPath,JSON.stringify(untrustedPayload));
+    process.env.OMP_UNTRUSTED_PROJECT='1';
+    await assert.rejects(loadOverrides('rel.json'),(error:Error)=>{
+      assert.match(error.message,/untrusted|absolute/i);
+      assert.ok(!error.message.includes(dir));
+      assert.ok(!error.message.includes('rel.json'));
+      return true;
+    });
+    assert.deepEqual(await loadOverrides(absPath),untrustedPayload);
+  } finally {
+    if(prevUntrusted===undefined)delete process.env.OMP_UNTRUSTED_PROJECT;
+    else process.env.OMP_UNTRUSTED_PROJECT=prevUntrusted;
+    process.chdir(prevCwd);
     await rm(dir,{recursive:true,force:true});
   }
 });

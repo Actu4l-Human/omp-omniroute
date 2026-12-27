@@ -27,7 +27,7 @@ export interface AdapterDependencies {
   getInheritedPromptCacheKey?():string|undefined;
   getSecrets?():string[];
   /** Recheck the exact deployment, catalog and bearer when native media actually leaves the host. */
-  allowsMedia?(model:Model,key:string,video:boolean):boolean;
+  allowsMedia?(model:Model,key:string,video:boolean,audio?:boolean,unsupported?:boolean):boolean;
   /** Wrap the final authenticated chat fetch inside native chat dispatch. */
   wrapFetch?:(fetchImpl:FetchImpl,modelId:string,sessionId:string|undefined)=>FetchImpl;
   /** Session IDs route the observation locally; they are not part of the record. */
@@ -266,8 +266,27 @@ function snapshotPricing(model:Model<Api>):string {
 }
 // Reduce the prepared native request to capability flags, never a second copy of its attachments.
 // Check the flags again at each physical POST: a catalog can retire while OMP waits to retry.
-function mediaRequirements(payload:unknown){
-  const row=asRecord(payload),input=row?.input;
+function mediaRequirements(payload:unknown,api:Api){
+  const row=asRecord(payload);
+  if(api==='openai-completions'){
+    const messages=row?.messages;
+    let video=false,audio=false,unsupported=false;
+    if(Array.isArray(messages)){
+      for(const msg of messages){
+        const content=asRecord(msg)?.content;
+        if(!Array.isArray(content))continue;
+        for(const part of content){
+          const type=asRecord(part)?.type;
+          if(type==='video_url' || type==='video')video=true;
+          else if(type==='input_audio' || type==='audio')audio=true;
+          else if(type==='file' || type==='input_file')unsupported=true;
+        }
+      }
+    }
+    if(video || audio || unsupported)return {id:row?.model,video,audio,unsupported};
+    return;
+  }
+  const input=row?.input;
   const videoTool=(tools:unknown)=>Array.isArray(tools) && tools.some(tool=>tool?.type==='video_read');
   let video=videoTool(row?.tools),audio=false;
   if(Array.isArray(input)){
@@ -277,7 +296,7 @@ function mediaRequirements(payload:unknown){
       if(Array.isArray(item?.content))audio||=item.content.some((part:unknown)=>asRecord(part)?.type==='input_audio');
     }
   }
-  if(video || audio)return {id:row?.model,video};
+  if(video || audio)return {id:row?.model,video,audio,unsupported:false};
 }
 
 /** Provider-scoped native chat hook. The native API is never replaced globally. */
@@ -340,17 +359,17 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
       if(apiKey&&!known.includes(apiKey))known.push(apiKey);
       if(leaseOwner&&!known.includes(leaseOwner))known.push(leaseOwner);
     }
-    const checkMedia=model.api==='openai-responses' && deps.allowsMedia;
+    const checkMedia=(model.api==='openai-responses' || model.api==='openai-completions') && deps.allowsMedia;
     // OMP retries a thrown fetch error even when no bytes were sent. Abort this delegate
     // on a local denial so a later refresh cannot turn a denied retry into an upload.
     const mediaFence=checkMedia?new AbortController():undefined;
     if(mediaFence)nativeOptions.signal=options.signal?AbortSignal.any([options.signal,mediaFence.signal]):mediaFence.signal;
-    let media:{id:unknown;video:boolean}|undefined;
+    let media:{id:unknown;video:boolean;audio?:boolean;unsupported?:boolean}|undefined;
     if(checkMedia || observer){
       nativeOptions.onPayload=async(payload,wireModel,signal)=>{
         const replacement=await options.onPayload?.(payload,wireModel,signal);
         const prepared=replacement===undefined?payload:replacement;
-        if(checkMedia)media=mediaRequirements(prepared);
+        if(checkMedia)media=mediaRequirements(prepared,model.api);
         if(settings.inspectRequests){
           try{observer?.prepare(prepared);}catch{/* Inspection must not break inference. */}
         }
@@ -363,9 +382,12 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         const url=URL.parse(input instanceof Request?input.url:input);
         const actual=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
         const key=actual.get('authorization')?.match(/^Bearer ([^\s,]+)$/i)?.[1];
-        if(!base || url?.origin!==base.origin || url.pathname!==`${base.pathname.replace(/\/+$/,'')}/responses` ||
-          media.id!==model.id || !key || actual.has('x-api-key') || !checkMedia(model,key,media.video)){
-          const reason=new Error('OmniRoute media input requires a fresh verified Responses model for this credential. Refresh the catalog before sending attachments.');
+        const expectedPath=model.api==='openai-completions'?'/chat/completions':'/responses';
+        if(!base || url?.origin!==base.origin || url.pathname!==`${base.pathname.replace(/\/+$/,'')}${expectedPath}` ||
+          media.id!==model.id || !key || actual.has('x-api-key') || !checkMedia(model,key,media.video,media.audio,media.unsupported)){
+          const reason=new Error(model.api==='openai-completions'
+            ?'OmniRoute video input requires OMNIROUTE_MULTIMODAL=true and a fresh verified Chat Completions model (verified_video_input) for this credential. Refresh the catalog before sending video.'
+            :'OmniRoute media input requires a fresh verified Responses model for this credential. Refresh the catalog before sending attachments.');
           mediaFence!.abort(reason);
           throw reason;
         }

@@ -73,13 +73,13 @@ export function structuredOutputCaution(model:OmniRouteModel,details:ModelMetada
   return STRUCTURED_OUTPUT_CAUTION;
 }
 
-const ADVERTISED_VIDEO_INPUT='advertises video input (Chat video_url); not mapped to OMP' as const;
+const ADVERTISED_VIDEO_INPUT='advertises video input (Chat video_url); not mapped by omniroute' as const;
 export function hasVerifiedVideoRead(model:OmniRouteModel):boolean{
   return model.api==='openai-responses' && !!model.compat && 'supportsVideoRead' in model.compat && model.compat.supportsVideoRead===true;
 }
 export function videoInputEvidence(model:OmniRouteModel,details:ModelMetadata):typeof ADVERTISED_VIDEO_INPUT|undefined{
   const inputs=details.raw.input_modalities;
-  if(details.kind==='chat' && Array.isArray(inputs) && inputs.includes('video') && !hasVerifiedVideoRead(model))return ADVERTISED_VIDEO_INPUT;
+  if(details.kind==='chat' && Array.isArray(inputs) && inputs.includes('video') && !hasVerifiedVideoRead(model) && !model.input.includes('video'))return ADVERTISED_VIDEO_INPUT;
 }
 
 export function manualCompaction(details:ModelMetadata) {

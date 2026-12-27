@@ -605,12 +605,14 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       if(live())await access?.update(ctx);
     }
   }
-  function stop(next?:ExtensionContext,shutdown?:ExtensionContext):void|Promise<void> {
+  function stop(next?:ExtensionContext,shutdown?:ExtensionContext,reloading=false):void|Promise<void> {
     sessionGeneration++;clearIdleRebind();modelUpdate=undefined;activeContext=undefined;
     cancelInterval?.();cancelInterval=undefined;
     access?.retire();
+    // Detach first on reload so snapshotReload() sees the live inspection binding before release().
+    const result=provider.detach(next?.modelRegistry,shutdown,reloading);
     provider.activity?.release();
-    return provider.detach(next?.modelRegistry,shutdown);
+    return result;
   }
   function start(ctx:ExtensionContext):void {
     stop(ctx);
@@ -670,9 +672,10 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
   pi.on('session.compacting',event=>provider.compacting(event.sessionId));
   pi.on('session_compact',()=>provider.compacting());
   pi.on('auto_compaction_end',()=>provider.compacting());
-  pi.on('session_shutdown',(_event,ctx)=>{
+  pi.on('session_shutdown',(event,ctx)=>{
+    const reloading=(event as {reason?:string}|undefined)?.reason==='reload';
     if(ctx)updateUsageWidget(provider,ctx,'shutdown');
-    return stop(undefined,ctx);
+    return stop(undefined,ctx,reloading);
   });
   pi.on('agent_end',async(event,ctx)=>{
     provider.foreground(false);

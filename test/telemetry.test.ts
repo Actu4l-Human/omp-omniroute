@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildRequestHeaders, CONNECTION_PLAN_PATTERN, createRequestObserver, redactText, sessionTag} from '../src/telemetry.ts';
+import {buildRequestHeaders, CONNECTION_PLAN_PATTERN, createRequestObserver, redactText, routeLabel, sessionTag} from '../src/telemetry.ts';
 import {compressionEngines} from '../src/compression.ts';
 const off={stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false};
 
@@ -1478,10 +1478,55 @@ test('X-OmniRoute-Dropped-Upstream-Headers parses bounded integer 1..1000 and re
   assert.equal(disabled.finish({stopReason:'stop'},10).droppedUpstreamHeaders,undefined);
 });
 
-test('exported CONNECTION_PLAN_PATTERN matches canonical plan labels and rejects arbitrary text',()=>{
+test('exported CONNECTION_PLAN_PATTERN matches canonical plan labels and Claude OAuth rate_limit_tier slugs while rejecting arbitrary text',()=>{
   assert.equal(CONNECTION_PLAN_PATTERN.test('Claude Max 20x'),true);
   assert.equal(CONNECTION_PLAN_PATTERN.test('ChatGPT Go'),true);
+  for(const slug of ['default_claude_max_20x','default_claude_max_5x','default_claude_pro','default_claude_ai','default_claude_team','default_claude_enterprise','claude_max_20x']){
+    assert.equal(CONNECTION_PLAN_PATTERN.test(slug),true,slug);
+  }
   assert.equal(CONNECTION_PLAN_PATTERN.test('private-org-plan'),false);
+  assert.equal(CONNECTION_PLAN_PATTERN.test('default_claude_private_user'),false);
+});
+
+test('telemetry retains inline-tools latch, maxRetries dropped field, new 3.8.57 streamErrorCodes, 5 live unified Claude rate-limit headers, and scrubs oma_live_/olx_/acl-token',()=>{
+  const o=createRequestObserver('cc/claude-haiku-5-5','estimated',0);
+  o.latch({name:'inline-tools'});
+  o.response({
+    status:200,
+    headers:{
+      'x-omniroute-dropped-fields':'maxRetries, stream_options',
+      'x-omniroute-selected-connection-plan':'default_claude_max_20x',
+      'anthropic-ratelimit-unified-7d-surpassed-threshold':'0.75',
+      'anthropic-ratelimit-unified-fallback-percentage':'0.5',
+      'anthropic-ratelimit-unified-overage-disabled-reason':'org_level_disabled',
+      'anthropic-ratelimit-unified-representative-claim':'seven_day',
+      'anthropic-ratelimit-unified-upgrade-paths':'overage',
+    },
+  });
+  const finished=o.finish({stopReason:'stop'},25);
+  assert.equal(finished.providerLatches?.['inline-tools' as keyof NonNullable<typeof finished.providerLatches>],1);
+  assert.deepEqual(finished.droppedFields,{names:['maxRetries','stream_options'],omitted:0});
+  assert.equal(finished.selectedConnectionPlan,'default_claude_max_20x');
+  assert.deepEqual(finished.rateLimits,{
+    'anthropic-ratelimit-unified-7d-surpassed-threshold':'0.75',
+    'anthropic-ratelimit-unified-fallback-percentage':'0.5',
+    'anthropic-ratelimit-unified-overage-disabled-reason':'org_level_disabled',
+    'anthropic-ratelimit-unified-representative-claim':'seven_day',
+    'anthropic-ratelimit-unified-upgrade-paths':'overage',
+  });
+
+  for(const code of ['blocked_by_key_policy','no_eligible_targets','client_version_unsupported'] as const){
+    const errObs=createRequestObserver('auto','variable',0);
+    errObs.response({status:200,headers:{}});
+    errObs.sse(JSON.stringify({error:{code,message:'PRIVATE'}}));
+    assert.equal(errObs.finish({stopReason:'error'},10).streamErrorCode,code);
+  }
+
+  // redactText and routeLabel scrub oma_live_*, olx_*, and acl-token even without caller secrets.
+  const scrubbed=redactText('leak oma_live_1234567890abcdef and olx_abcdef123456 and acl-token: secret_tok_99');
+  assert.doesNotMatch(scrubbed,/oma_live_|olx_|secret_tok_99/);
+  assert.equal(routeLabel('oma_live_1234567890abcdef'),undefined);
+  assert.equal(routeLabel('vendor/olx_abcdef123456'),undefined);
 });
 
 test('readStreamFailure preserves all 7 OmniRoute 3.8.57 streamErrorCode values across SSE transports',()=>{

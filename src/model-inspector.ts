@@ -1,6 +1,6 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {directMediaRoute,PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {directChatVideoRoute,directMediaRoute,PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
@@ -55,6 +55,7 @@ function inspectionEntry(catalog:Catalog,{id,speech,selector,details,model}:Mode
     ...(omitMaxOutputTokens!==undefined?{omitMaxOutputTokens}:{}),
     ...modelDiagnostics(inspectedHostModel(registered,id,speech,api)),
     ...(input.includes('audio')?{audioInput:true}:{}),
+    ...(input.includes('video')?{videoInput:true}:{}),
     ...(hasVerifiedVideoRead(model)?{videoRead:true}:video?{videoInputEvidence:video}:{})};
   if(details.kind!=='chat')return {selector,details,reasons,mapping};
   const manual=manualCompaction(details),caution=structuredOutputCaution(model,details);
@@ -118,7 +119,7 @@ export const capabilityClassLabels:Readonly<Record<CapabilityClass,string>>={'na
 export interface CapabilityVerdict {class:CapabilityClass;evidence?:string}
 export interface CapabilitySupport {
   tools:CapabilityVerdict;structuredOutput:CapabilityVerdict;vision:CapabilityVerdict;reasoning:CapabilityVerdict;
-  audioInput?:CapabilityVerdict;videoRead?:CapabilityVerdict;
+  audioInput?:CapabilityVerdict;videoInput?:CapabilityVerdict;videoRead?:CapabilityVerdict;
 }
 
 /** What OMP receives on this mapping, kept apart from what the gateway reports. Never inferred from model names or vendor flags. */
@@ -148,6 +149,13 @@ export function capabilitySupport(model:OmniRouteModel,details:ModelMetadata):Ca
   else if(modalities?.includes('audio'))support.audioInput=!direct?{class:'gateway-advertised',evidence:'no OMP audio lane on this route'}:
     applied?.verified_audio_input?{class:'host-gated',evidence:'override set; multimodal or freshness gate unmet'}:
     {class:'override-required',evidence:'trusted verified_audio_input; host gates apply'};
+  if(model.input.includes('video'))support.videoInput={class:'native-mapped',evidence:'verified direct Chat Completions'};
+  else if(modalities?.includes('video') && !hasVerifiedVideoRead(model)){
+    const directVideo=directChatVideoRoute(model.id,model.api,raw);
+    support.videoInput=!directVideo?{class:'gateway-advertised',evidence:'no verified direct Chat Completions video lane on this route'}:
+      applied?.verified_video_input?{class:'host-gated',evidence:'override set; multimodal or freshness gate unmet'}:
+      {class:'override-required',evidence:'trusted verified_video_input; host gates apply'};
+  }
   if(hasVerifiedVideoRead(model))support.videoRead={class:'native-mapped',evidence:'video_read with frame and audio extraction'};
   else if(caps?.video_read===true){
     // video_read also needs explicit tools, image input and an advertised audio input on the same route.
@@ -168,7 +176,7 @@ function reportedReasoning(caps:Record<string,unknown>|undefined): boolean|null 
   return null;
 }
 
-export function visionEvidence({raw,appliedOverrides}:ModelMetadata):'override'|'reported'|'unknown' {
+function visionEvidence({raw,appliedOverrides}:ModelMetadata):'override'|'reported'|'unknown' {
   if(appliedOverrides?.input_modalities || typeof appliedOverrides?.capabilities?.vision==='boolean')return 'override';
   return Array.isArray(raw.input_modalities) || typeof asRecord(raw.capabilities)?.vision==='boolean'?'reported':'unknown';
 }
