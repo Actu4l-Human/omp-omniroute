@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.7.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.0...v7.7.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* preserve reload rateLimits/wire slots and refine Chat media denial copy ([#85](https://github.com/Actu4l-Human/omp-omniroute/issues/85)) ([84e5028](https://github.com/Actu4l-Human/omp-omniroute/commit/84e5028126dce22588f2ee31b61fcef341a5a3e9))
+
 ## [7.7.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.6.0...v7.7.0) (2026-12-27)
 
 
