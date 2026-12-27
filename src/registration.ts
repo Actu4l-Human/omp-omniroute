@@ -193,6 +193,7 @@ interface ReloadStateSnapshot {
 }
 const reloadStateTtlMs=30_000;
 const reloadStates=sharedOwners('reload-states',()=>new WeakMap<ExtensionContext['modelRegistry'],ReloadStateSnapshot>());
+const reloadActivities=sharedOwners('reload-activities',()=>new WeakMap<object,{at:number;baseUrl:string;id:string;activity:ActivityReloadSnapshot}>());
 const pendingActivityRestores=new WeakMap<ProviderState,ActivityReloadSnapshot>();
 
 // Image-only registrations still identify this installation when another registry clears the table.
@@ -996,14 +997,16 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     cli=undefined;
     const routes=state.routes;
     const final=routes.sessions.size===1 && routes.sessions.has(session);
-    if(reloading && registry && final && registry!==nextRegistry){
-      parkReloadWireSession(session.registration?.manager??retiringContext?.sessionManager,session);
-      reloadStates.set(registry,{
+    if(reloading && registry && registry!==nextRegistry){
+      const manager=session.registration?.manager??retiringContext?.sessionManager;
+      parkReloadWireSession(manager,session);
+      const activity=!session.synthetic?provider.activity?.snapshotReload():undefined;
+      if(manager && activity)reloadActivities.set(manager,{at:Date.now(),baseUrl:state.config.baseUrl,id:session.id,activity});
+      if(final)reloadStates.set(registry,{
         at:Date.now(),
         baseUrl:state.config.baseUrl,
         configJson:JSON.stringify(state.config),
         history:state.history.snapshot(),
-        activity:provider.activity?.snapshotReload(),
         catalog:structuredClone(state.catalog),
         catalogDigest:catalogCredentials.get(state.catalog),
         lastGood:state.lastGood,
@@ -1057,7 +1060,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     // A sibling may still be resolving the key or awaiting the live source.
     // The session's lifecycle retires its UI independently of registry work.
     routes.detach(session,reattaching);
-    session.inspection.detach();
+    session.inspection.detach(reloading);
     provider.doctorChecks=undefined;
     session.selected=undefined;
     resetWireSession(session);
@@ -1127,10 +1130,19 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }};
     state.routes.image=registration.generateImage;
     state.routes.attach(registry,session);
-    const restoredActivity=pendingActivityRestores.get(state);
-    if(restoredActivity){
-      pendingActivityRestores.delete(state);
-      provider.activity?.restoreReload(restoredActivity);
+    const parkedActivity=ctx.sessionManager && !session.synthetic?reloadActivities.get(ctx.sessionManager):undefined;
+    if(parkedActivity){
+      if(Date.now()-parkedActivity.at>=reloadStateTtlMs || parkedActivity.baseUrl!==state.config.baseUrl)reloadActivities.delete(ctx.sessionManager);
+      else if(parkedActivity.id===session.id){
+        reloadActivities.delete(ctx.sessionManager);
+        provider.activity?.restoreReload(parkedActivity.activity);
+      }
+    }else{
+      const restoredActivity=pendingActivityRestores.get(state);
+      if(restoredActivity){
+        pendingActivityRestores.delete(state);
+        provider.activity?.restoreReload(restoredActivity);
+      }
     }
   }
   function readiness(ctx:ExtensionContext):boolean {
