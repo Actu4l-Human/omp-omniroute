@@ -4,7 +4,7 @@ Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` pro
 
 **This checkout requires OMP 19.8.10 or a newer stable release.** Both development SDKs are pinned to **19.8.15**. On an older or unverified host, `/omniroute` gives upgrade guidance instead of registering a provider or contacting the gateway. A noninteractive model listing can simply be empty.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54, v3.8.55, v3.8.56, and the `release/v3.8.57` development line through `9fb15cc9e9`. See [source revisions and verification limits](docs/compatibility.md).
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54, v3.8.55, v3.8.56, and the `release/v3.8.57` development line through `2c787b9315`. See [source revisions and verification limits](docs/compatibility.md).
 
 Package version: **7.7.1**. <!-- x-release-please-version -->
 
@@ -214,7 +214,7 @@ OMP's `/usage` summarizes upstream quotas. Its [native bars and resets](docs/con
 
 The extension's [`OMNIROUTE_SESSION_BUDGET_USD` threshold](docs/configuration.md#usage-and-accounting) needs request inspection on to accumulate observed charges. `OMNIROUTE_BUDGET_GUARD=block` refuses new paid extension operations only on measured exhaustion; it does not cap chat or enforce a gateway budget.
 
-**`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), stock OMP through 19.7.0 can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). The live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
+**`session.maxCost` is not a hard spending limit.** With [`OMNIROUTE_REPORTED_COST=true`](docs/configuration.md#reported-chat-costs), stock OMP can journal a $0.004 discarded attempt and a $0.001 replacement separately ($0.005 total). The live cost gate sees only the $0.001 replacement and can allow another call despite a $0.003 cap. The extension does not add the discarded charge to the replacement because that would count it twice in the journal. Use server-enforced spending limits.
 
 ## Self-hosted gateway requirements
 

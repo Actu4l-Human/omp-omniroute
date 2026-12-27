@@ -25,7 +25,7 @@ const rationale={manual:'OMP selection unchanged',balanced:'role order, then app
   'quota-aware':'exclude confirmed exhausted routes', 'context-aware':'verified capacity for the estimated parent context',
   'subscription-first':'operator-confirmed subscription models first',strict:'exact approved role models with verified capabilities only'};
 
-export const subagentEffortCaveat='OMP 19.8.5+ caps subagent effort at the parent’s effective level when known (task.capEffortAtParent is on): off forces off, a higher model floor can win, and explicit ^model:level tags are exempt.';
+export const subagentEffortCaveat='OMP caps subagent effort at the parent’s effective level when known (task.capEffortAtParent is on): off forces off, a higher model floor can win, and explicit ^model:level tags are exempt.';
 const subagentEffortUncapped='Parent effort capping (task.capEffortAtParent) is disabled; subagents use their own configured or model default effort.';
 
 async function readCapEffortAtParent(op:Operation):Promise<boolean|undefined> {

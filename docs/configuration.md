@@ -515,7 +515,7 @@ A provider scope such as `omniroute/*` includes nested IDs like `omniroute/cx/gp
 
 To inspect a role without changing it, use `/omniroute route subagents @task` or the read-only `omniroute_route` tool with `{"role":"task"}`. With no automatic pool for that role, the preview uses OMP’s local role resolver, including ordered fallbacks. Only a verified, available `omniroute` chat target from the current catalog is shown. A missing host resolver, another provider, an incompatible model or an unverified mapping does not expose the original setting. There is no model call, health check or role change.
 
-A role’s `:high` suffix is a configured preference, not proof of runtime effort. OMP 19.8.5+ normally caps a child at its parent’s current effort, including the resolved level under `auto`. An `off` parent disables child thinking. If the child's lowest effort is above a numeric ceiling from its parent, the child can use that lowest effort. A user-tagged `^model:level` keeps its explicit effort. Check OMP’s actual task result rather than inferring the dispatched effort from the preset preview.
+A role’s `:high` suffix is a configured preference, not proof of runtime effort. OMP normally caps a child at its parent’s current effort, including the resolved level under `auto`. An `off` parent disables child thinking. If the child's lowest effort is above a numeric ceiling from its parent, the child can use that lowest effort. A user-tagged `^model:level` keeps its explicit effort. Check OMP’s actual task result rather than inferring the dispatched effort from the preset preview.
 
 When a configured target disappears or would send a different wire ID, non-strict policies can still choose another eligible member of the permitted pool. `strict` refuses the assignment instead. This applies whether or not the unavailable target carried an effort suffix.
 
@@ -792,11 +792,11 @@ The returned link may include or omit `/proxy`; the command applies it exactly o
 
 **Thinking levels.** On adjustable OpenAI-style routes, Chat Completions uses `reasoning_effort` and Responses uses `reasoning.effort`. Thinking "Off" requests `none` if advertised, otherwise the lowest supported effort. Native Claude Messages uses Claude thinking controls instead. Missing, empty or unsupported effort lists do not create a dial, even for a native Claude model whose name OMP recognizes. A `none`-only list has no selectable level. Unsupported effort names and unknown fields remain in the raw metadata.
 
-On an adjustable DeepSeek V4 route offering `low/high/max`, OMP 19.8.6 resolves a `medium` request to `high` instead of `low`. An explicitly offered `medium` stays `medium`. For Gemini Helium, the gateway translates the advertised effort into a native thinking level. Check the actual request under `/omniroute requests` → **G**; it is not evidence of the downstream provider’s final choice.
+On an adjustable DeepSeek V4 route offering `low/high/max`, OMP resolves a `medium` request to `high` instead of `low`. An explicitly offered `medium` stays `medium`. For Gemini Helium, the gateway translates the advertised effort into a native thinking level. Check the actual request under `/omniroute requests` → **G**; it is not evidence of the downstream provider’s final choice.
 
 **DeepSeek V4 Flash vision.** OMP can strip images despite a model's declared input. The extension lifts that restriction for official, non-custom `ds/deepseek-v4-flash` and `deepseek/deepseek-v4-flash` rows and their recognized generated effort variants only when the original gateway row confirms image support and the mapped input still includes images. A local vision override alone cannot grant this exception to a text-only or third-party route.
 
-Check the **input** modalities of Command Code models, including `:free` variants. Image or video output alone does not mean the model can read a screenshot. OMP 19.8.6 keeps evicted images out while the same model’s prompt prefix stays warm, even if a later turn has room for them. Snapcompact uses at most half the model's image budget for archive frames (at least one), leaving space for live images.
+Check the **input** modalities of Command Code models, including `:free` variants. Image or video output alone does not mean the model can read a screenshot. OMP keeps evicted images out while the same model’s prompt prefix stays warm, even if a later turn has room for them. Snapcompact uses at most half the model's image budget for archive frames (at least one), leaving space for live images.
 
 **Token limits.** `/omniroute model` shows the separate limits (`contextLength`, `maxInputTokens`, `maxOutputTokens`) and the mapped OMP values (`contextWindow`, `maxTokens`). For example, a 128,000-token context with a 96,000-token input ceiling and a 4,096-token output limit maps to `contextWindow: 96000` and `maxTokens: 4096`. If neither context nor input limit is valid, the window defaults to 8192 tokens. A missing or invalid output limit defaults to 2048 before clamping. These are placeholders, not model-specific guarantees.
 
@@ -967,7 +967,7 @@ No extra billing request is made. OMP's cost buckets receive proportional shares
 
 ## Exact-ID overrides
 
-OMP 19.8.5+ accepts `*` in `providers.omniroute.modelOverrides` in `models.yml`. It applies matching entries in file order, then the exact ID. For example, `"cx/*"` can affect multiple Codex rows, and an exact entry can override just one field. Inspect the effective OMP row after upgrading. This does **not** expand `OMNIROUTE_OVERRIDES_FILE`, automatic routing pools or trusted per-model permissions.
+OMP accepts `*` in `providers.omniroute.modelOverrides` in `models.yml`. It applies matching entries in file order, then the exact ID. For example, `"cx/*"` can affect multiple Codex rows, and an exact entry can override just one field. Inspect the effective OMP row after upgrading. This does **not** expand `OMNIROUTE_OVERRIDES_FILE`, automatic routing pools or trusted per-model permissions.
 
 Copy [overrides.example.json](../overrides.example.json), replacing its key with an exact ID already in the gateway catalog. For example, if the catalog contains `fixture-chat`, this overrides only that ID:
 
@@ -1295,7 +1295,7 @@ When OMP discards an attempt and retries, `discardedAttempts` records the count,
 
 A retry notification is not a new request. Cancelling during backoff before replay can leave the interrupted attempt's reported charge on the aborted result, not a second discard. Once a new request starts, its status, request ID, usage and reported cost are separate, even if it fails before streaming.
 
-An extra successful chat after a completed interactive turn can be OMP’s **Composer Predictions** request, not a retry. In OMP 19.8.6, `composer.predictions` is on by default and can send the conversation to the active model to predict the next message. Turn it off in OMP settings if you do not want that extra request. This is separate from the extension's `OMNIROUTE_COMPOSER` setting.
+An extra successful chat after a completed interactive turn can be OMP’s **Composer Predictions** request, not a retry. In OMP, `composer.predictions` is on by default and can send the conversation to the active model to predict the next message. Turn it off in OMP settings if you do not want that extra request. This is separate from the extension's `OMNIROUTE_COMPOSER` setting.
 
 Inspection retains observed usage such as Messages `message_start` counters if an interruption clears the native result. The estimate can be partial. If a stream fails or is cancelled before any counters arrive, missing tokens and `estimatedUsd` mean **unknown**, even if `ompTotalUsd` is zero. Explicit zero counters remain distinct from absent usage.
 

@@ -246,7 +246,7 @@ test('previews switching and clearing a scoped preset, including native retry or
   assert.match(role(next,'default').cells[1],/kimi\/k2-test:fast/);
   assert.match(role(next,'default').cells[2],/kimi\/k3-test.*configured effort high.*preset.*overlay/i);
   assert.match(role(next,'task').cells[2],/kimi\/k3-test.*configured effort high/i);
-  assert.match(next.notes!.join(' '),/19\.8\.5\+.*subagent.*parent.*off.*floor.*\^model:level/i);
+  assert.match(next.notes!.join(' '),/OMP caps subagent.*parent.*off.*floor.*\^model:level/i);
   assert.match(JSON.stringify(role(next,'slow')),/cleared|unset/);
   assert.match(JSON.stringify(role(next,'plan')),/kimi\/k3-test/);
   assert.match(JSON.stringify(role(next,'vision')),/enabledModels|unavailable|not-available/);
