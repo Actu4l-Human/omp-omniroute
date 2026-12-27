@@ -80,7 +80,7 @@ test('exact native Vision diagnostics agree with image encoding on official and 
  const flash={id:'ds/deepseek-v4-flash',owned_by:'deepseek',input_modalities:['text','image'],capabilities:{vision:true,tool_calling:true}};
  const mirror={...flash,id:'vendor/deepseek-v4-flash',owned_by:'vendor',custom:true};
  const catalog=mapCatalog({data:[flash,mirror]},config);
- const ctx={modelRegistry:registry,models:{list:()=>registry.getAvailable()}} as unknown as ExtensionContext;
+ const ctx={modelRegistry:registry,models:{list:()=>registry.getAvailable(),current:()=>undefined}} as unknown as ExtensionContext;
  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
  try{
   registry.registerProvider('omniroute',{baseUrl:url,apiKey:'fixture-projection-key',api:'openai-completions',

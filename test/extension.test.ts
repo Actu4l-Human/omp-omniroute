@@ -27,7 +27,7 @@ function harness(fetchImpl:DiscoveryFetch,selectModel:(model:any)=>Promise<boole
   const pi:any={on(name:string,fn:Function){
       const previous=handlers.get(name);
       handlers.set(name,previous?async(...args:unknown[])=>{const result=await previous(...args);return await fn(...args)??result;}:fn);
-    },registerCommand:(name:string,opts:any)=>commands.set(name,opts),
+    },registerCommand:(name:string,opts:any)=>commands.set(name,opts),registerComposerShape:()=>{},
     setModel:async(model:any)=>{if(!await selectModel(model))return false;selections.push(model);ctx.model=model;return true;},
     registerProvider:(name:string,p:any)=>{assert.equal(name,'omniroute');provider=p;registrations++;}};
   return {install:()=>installOmniRoute(pi as ExtensionAPI,{...env,...settings},fetchImpl as typeof fetch,(()=>{throw new Error('not used in lifecycle tests');})),handlers,commands,ctx,notices,noticeTypes,statuses,timers,timeouts,selections,

@@ -53,7 +53,7 @@ test('registerOmniRouteLinks registers omniroute scheme and dispatches only vali
   const pi={
     registerLinkScheme:(scheme:string)=>{schemes.push(scheme);},
     on:(event:string,handler:(e:LinkActivateEvent,ctx:ExtensionContext)=>Promise<void>)=>{handlers.set(event,handler);},
-  } as unknown as Partial<Pick<ExtensionAPI,'registerLinkScheme'|'on'>>;
+  } as unknown as Pick<ExtensionAPI,'registerLinkScheme'|'on'>;
   const router={invoke:async(path:string,args:string)=>{invoked.push([path,args]);}};
 
   assert.equal(registerOmniRouteLinks(pi,router),true);

@@ -50,6 +50,7 @@ async function session(env:Record<string,string>){
     if(event==='input')inputs.push(cb);
     if(event==='session_start')starters.push(cb);
   },registerProvider:(name:string,config:Parameters<ExtensionAPI['registerProvider']>[1])=>{if(name==='omniroute')search=config.webSearch;},
+    registerComposerShape:()=>{},
     registerCommand:(id:string,command:Command)=>{assert.ok(!commands.has(id));commands.set(id,command);},
     getCommands:()=>foreign.map(name=>({name,source:'extension'})),
   } as unknown as ExtensionAPI;

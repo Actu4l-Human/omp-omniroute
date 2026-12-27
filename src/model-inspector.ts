@@ -83,7 +83,7 @@ export function inspectLocalModel(ctx:ExtensionContext,catalog:Catalog,target:Ta
     if(entry)return {...entry,mapping:{source,hostRow:'Skipped by local catalog policy'}};
     return;
   }
-  const active=availability==='current'?(ctx.models?.current?.()??ctx.model):undefined;
+  const active=availability==='current'?(ctx.models.current()??ctx.model):undefined;
   const match=(candidate:Model)=>candidate.baseUrl===options.baseUrl;
   const selected=inspectedHostModel(active,id,speech,model.api);
   const available=availability==='current'?exactHostModel(localHostModels(ctx,details.kind!=='chat'),model,speech,match):undefined;
@@ -285,7 +285,7 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
   const title='Inspect omniroute model';
   // OMP's search selector currently ignores item icons; the native select sheet renders them.
   // Node adapters and clients without structured selections use plain labels.
-  const structured=ctx.mode==='tui' && !!process.versions.bun && typeof ui.select==='function' && typeof ui.searchSelect==='function';
+  const structured=ctx.mode==='tui' && !!process.versions.bun && typeof ui.searchSelect==='function';
   const search=async()=>{
     const index=await ui.searchSelect?.<number>(title,{
       noun:'models',placeholder:hint,
@@ -358,7 +358,7 @@ interface ModelBrowserOptions {
 export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,catalog:Catalog,diff:CatalogDiff|undefined,
   current:(model?:Model)=>boolean,health:(id:string,signal?:AbortSignal)=>Promise<unknown>,store?:LocalStore,signal?:AbortSignal,policy?:ModelPolicyHost,
   options?:ModelBrowserOptions):Promise<boolean> {
-  if(!ctx.hasUI || typeof ctx.ui?.custom!=='function' || ctx.mode && ctx.mode!=='tui')return false;
+  if(!ctx.hasUI || ctx.mode && ctx.mode!=='tui')return false;
   if(signal?.aborted || !current())return true;
   const manager=ctx.sessionManager,owner=manager?.getSessionId?.(),registry=ctx.modelRegistry;
   const credentialGeneration=registry?.authStorage?.credentials?.generation;
@@ -377,7 +377,7 @@ export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,cata
       const {modelBrowser}=await import('./model-browser.ts');
       mounted=true;
       if(!live()){done();return;}
-      const controls:ModelControlHost={canSwitch,model:()=>ctx.models?.current?.()??ctx.model,
+      const controls:ModelControlHost={canSwitch,model:()=>ctx.models.current()??ctx.model,
         branch:typeof manager?.getLeafId==='function' && typeof manager.getEntry==='function'?manager:undefined,
         thinking:typeof pi.getThinkingLevel==='function' && typeof pi.setThinkingLevel==='function'?
           {get:()=>pi.getThinkingLevel(),set:value=>pi.setThinkingLevel(value)}:undefined,

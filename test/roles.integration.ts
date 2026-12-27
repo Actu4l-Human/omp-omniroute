@@ -132,7 +132,8 @@ test('native role inspection follows the host fallback and never exposes unverif
  const revision=settings.revision;
  const reports:OperationReport[]=[],notices:string[]=[];
  const available=models.map(row=>row.id===better?buildModel({...row,reasoning:true,thinking:{mode:'effort',efforts:['low','high']}}):row);
- const registry={mirrorInputs:()=>({settings}),getAvailable:()=>available,getProviderModels:(provider:string)=>available.filter(m=>m.provider===provider)};
+ const registry={mirrorInputs:()=>({settings}),getAvailable:()=>available,getProviderModels:(provider:string)=>available.filter(m=>m.provider===provider),
+  isSelectorSuppressed:()=>false};
  const ctx={cwd:settings.getCwd(),mode:'tui',hasUI:true,agent:{kind:'main'},modelRegistry:registry,
   models:createExtensionModelQuery(registry as never,settings,()=>models[0])} as unknown as ExtensionCommandContext;
  const op={ctx,interactive:true,profileDir:settings.getAgentDir(),config,catalog,current:()=>true,catalogCurrent:()=>true,hasSecret:()=>false,safe:String,
@@ -398,7 +399,7 @@ test('uses native icon options without changing literal lookup or the old string
  const old={ui:{select:async(_title:string,rows:string[])=>{
   assert.ok(rows.every(row=>typeof row==='string'));
   return rows.find(row=>row.startsWith(`omniroute/${literal} · `));
- }}} as unknown as ExtensionCommandContext;
+ },input:async()=>undefined,notify:()=>{},setStatus:()=>{}}} as unknown as ExtensionCommandContext;
  for(const ctx of [live,old]){
   const selected=await chooseModel(ctx,catalog,undefined,()=>true);
   assert.equal(selected?.id,literal);

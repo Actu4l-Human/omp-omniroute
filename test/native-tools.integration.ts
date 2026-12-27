@@ -22,7 +22,7 @@ const base='https://loopback.invalid/org/v1';
 const enabled={OMNIROUTE_AGENT_TOOLS:'approved',OMNIROUTE_ONLINE_TOOLS:'true',OMNIROUTE_IMAGE_EDIT:'true',OMNIROUTE_VIDEO:'true',OMNIROUTE_MEDIA:'true'};
 type CustomSend=Parameters<ExtensionAPI['sendMessage']>;
 type CustomRenderer=Parameters<ExtensionAPI['registerMessageRenderer']>[1];
-type FixtureOptions={cwd?:string;mode?:ExtensionContext['mode'];renderer?:'missing'|'throw';sender?:'missing'|'throw';
+type FixtureOptions={cwd?:string;mode?:ExtensionContext['mode'];renderer?:'throw';sender?:'throw';
   file?:string;ensureOnDisk?:()=>Promise<void>;serve?:(path:string,init?:RequestInit)=>Response|undefined};
 async function fixture(flags:Record<string,string>,catalogExtras:Record<string,unknown>[]=[],options:FixtureOptions={}){
   const tools=new Map<string,ToolDefinition>(),prompts:string[]=[],notices:string[]=[],calls:{path:string;body:unknown}[]=[];
@@ -44,12 +44,12 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
     registerCommand(name:string,definition:typeof command){if(name==='omniroute')command=definition;},
     registerTranscriptPresenter(presenter:Parameters<ExtensionAPI['registerTranscriptPresenter']>[0]){present=presenter;},
     registerTool(tool:ToolDefinition){if(tools.has(tool.name))throw new Error('duplicate tool');tools.set(tool.name,tool);},
-    registerMessageRenderer:options.renderer==='missing'?undefined:(type:string,renderer:CustomRenderer)=>{
+    registerMessageRenderer:(type:string,renderer:CustomRenderer)=>{
       if(options.renderer==='throw')throw new Error('private registration failure');
       if(renders.has(type))throw new Error('duplicate renderer');
       renders.set(type,renderer);
     },
-    sendMessage:options.sender==='missing'?undefined:(...send:CustomSend)=>{
+    sendMessage:(...send:CustomSend)=>{
       sendAttempts++;
       if(options.sender==='throw')throw new Error('private send failure');
       sends.push(send);
@@ -57,7 +57,7 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
   const ctx={mode:options.mode??'tui',hasUI:true,toolContext:{hasUI:true},cwd:options.cwd??process.cwd(),agent:{kind:'main'},isIdle:()=>false,
     models:{current:()=>selected},sessionManager:{getSessionId:()=>session,getSessionFile:()=>options.file,ensureOnDisk:options.ensureOnDisk},
     modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],getApiKeyForProvider:async()=>active},
-    ui:{notify:(message:string)=>notices.push(message),confirm:async(_title:string,message:string)=>{prompts.push(message);return true;},
+    ui:{getLinkClicksAvailable:()=>false,notify:(message:string)=>notices.push(message),confirm:async(_title:string,message:string)=>{prompts.push(message);return true;},
       approve:async({full,session:grant,grants}:any)=>{
         prompts.push(full);if(grant||grants)throw new Error('no remembered grants');return 'once';}}} as unknown as ExtensionContext;
   await installOmniRoute(pi as unknown as ExtensionAPI,{OMNIROUTE_API_KEY:key,OMNIROUTE_BASE_URL:base,...flags},async(url,init)=>{
@@ -456,9 +456,7 @@ test('approved video commands publish a display-only transcript result after sav
 for(const example of [
   {name:'cards off',flags:{OMNIROUTE_RESULT_CARDS:'off'},rendererStillPresent:true},
   {name:'no-log on',flags:{OMNIROUTE_NO_LOG:'true'},rendererStillPresent:true},
-  {name:'renderer missing',options:{renderer:'missing'}},
   {name:'renderer throws during registration',options:{renderer:'throw'}},
-  {name:'send API missing',options:{sender:'missing'}},
   {name:'send API throws',options:{sender:'throw'},sendAttempts:1},
   {name:'session materialization unavailable',options:{file:'session.jsonl'}},
   {name:'session materialization fails',options:{file:'session.jsonl',ensureOnDisk:async()=>{throw new Error('private disk failure');}}},
@@ -560,7 +558,7 @@ async function wireStockCards(sdk:AgentSession,manager:SessionManager){
     accepted.push(sdk.sendCustomMessage(...send));
   }} as unknown as ExtensionAPI);
   expect(emit).toBeDefined();
-  const ctx={mode:'tui',hasUI:true,agent:{kind:'main'},sessionManager:manager} as unknown as ExtensionContext;
+  const ctx={mode:'tui',hasUI:true,agent:{kind:'main'},sessionManager:manager,ui:{getLinkClicksAvailable:()=>false}} as unknown as ExtensionContext;
   const send=async(details:ResultCardDetails=savedCard,replacesNotice=true)=>{
     expect(await emit!(ctx,details,()=>true,value=>value.includes(key))).toBe(replacesNotice);
     await accepted.at(-1);

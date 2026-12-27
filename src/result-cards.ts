@@ -53,13 +53,12 @@ export function projectResultCard(value:unknown,isPrivate:(value:string)=>boolea
 }
 
 export async function registerResultCards(pi:ExtensionAPI):Promise<ResultCardEmitter|undefined> {
-  if(!process.versions.bun || typeof pi.registerMessageRenderer!=='function')return;
+  if(!process.versions.bun)return;
   try{
     // The renderer imports pi-tui, which is not loadable by the Node adapter.
     const {renderResultCard}=await import('./tool-card.ts');
     pi.registerMessageRenderer(resultCardType,renderResultCard);
   }catch{return;}
-  if(typeof pi.sendMessage!=='function')return;
   return async(ctx,input,current,isPrivate)=>{
     if(!ctx.hasUI || ctx.mode!=='tui' || (ctx.agent && ctx.agent.kind!=='main') || !current())return false;
     const candidateLinks=input.links??(linkClicksAvailable(ctx)?[
@@ -75,7 +74,7 @@ export async function registerResultCards(pi:ExtensionAPI):Promise<ResultCardEmi
         if(typeof manager.ensureOnDisk!=='function')return false;
         await manager.ensureOnDisk();
       }
-      if(!current() || typeof pi.sendMessage!=='function')return false;
+      if(!current())return false;
       pi.sendMessage<ResultCardDetails>({customType:resultCardType,content:'OmniRoute operation result.',
         display:true,excludeFromContext:true,details},{triggerTurn:false});
       return input.path===undefined || details.path===input.path;
