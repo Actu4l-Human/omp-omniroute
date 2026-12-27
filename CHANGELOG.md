@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.7.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.6.0...v7.7.0) (2026-12-27)
+
+
+### Features
+
+* support OMP 19.8.15 and sync OmniRoute 3.8.57@9fb15cc9e9 ([#83](https://github.com/Actu4l-Human/omp-omniroute/issues/83)) ([4d54fcb](https://github.com/Actu4l-Human/omp-omniroute/commit/4d54fcb575d8f868404fa32535a1721ff337fb5a))
+
 ## [7.6.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.5.0...v7.6.0) (2026-12-26)
 
 
