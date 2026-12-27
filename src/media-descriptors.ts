@@ -15,6 +15,7 @@ export const imageEditProviderOwners:Readonly<Record<string,readonly string[]>>=
   'fal-ai':['fal','fal-ai'],
   leonardo:['leonardo'],
   'adobe-firefly':['adobe-firefly'],firefly:['adobe-firefly'],
+  agnes:['agnes'],
   syntx:['syntx'],stx:['syntx'],
   'muse-code':['muse-code'],
 };
@@ -25,6 +26,7 @@ export function isSupportedImageEditModelId(id:string):boolean {
   if(imageEditModels.includes(id))return true;
   const prefix=id.slice(0,id.indexOf('/')).toLowerCase();
   if(prefix==='openai')return false;
+  if(prefix==='agnes')return id.toLowerCase()==='agnes/agnes-image-2.5-flash';
   return Object.hasOwn(imageEditProviderOwners,prefix) || id.includes('/');
 }
 
@@ -40,14 +42,15 @@ export function isSupportedImageEditCatalogRow(id:string,raw:Record<string,unkno
   const expectedOwners=imageEditProviderOwners[prefix];
   if(!expectedOwners)return declaresEdit;
   if(owner!==undefined && !expectedOwners.includes(owner))return false;
+  if(prefix==='agnes')return id.toLowerCase()==='agnes/agnes-image-2.5-flash' || declaresEdit;
   return true;
 }
 
 export const imageChoices:Readonly<Record<string,readonly string[]>>={quality:['auto','low','medium','high'],background:['auto','opaque','transparent'],'input-fidelity':['low','high']};
 export const imageEditDescriptor:Descriptor={name:'omniroute_image_edit',label:'Image edit',access:'paid',background:true,
-  description:'Edit local images with a gateway-supported image edit model (OpenAI GPT Image, Codex, Antigravity, OpenRouter e.g. openrouter/krea/k3-edit, LunaRoute, Fal, Leonardo, Adobe Firefly, Syntx, Muse Code, or custom OpenAI-compat nodes) and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
+  description:'Edit local images with a gateway-supported image edit model (OpenAI GPT Image, Codex, Antigravity, Agnes agnes/agnes-image-2.5-flash, OpenRouter e.g. openrouter/krea/k3-edit, LunaRoute, Fal, Leonardo, Adobe Firefly, Syntx, Muse Code, or custom OpenAI-compat nodes) and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
   fields:{
-    model:{type:'string',description:'Exact gateway image edit model ID (e.g. openai/gpt-image-1.5, openrouter/krea/k3-edit)',max:300},
+    model:{type:'string',description:'Exact gateway image edit model ID (e.g. openai/gpt-image-2.6-sunburst, openrouter/krea/k3-edit)',max:300},
     output:{type:'string',description:'New PNG, JPEG or WebP filename',max:255},
     images:{type:'strings',description:'Reference images in order (1–16 workspace paths, one per line)',min:1,max:16},
     mask:{type:'string',description:'Optional PNG alpha mask for the first reference',max:512,optional:true},

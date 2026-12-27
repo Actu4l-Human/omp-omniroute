@@ -628,4 +628,16 @@ test('doctor probes /v1/ws?handshake=1 when codexWebsockets is enabled and surfa
   {error:{code:'permission_denied',message:'private-allowlist'}},{status:403}));
  assert.match(denied.checks.find(c=>c.id==='authentication')!.message,/connection allowlist/i);
  assert.doesNotMatch(JSON.stringify(denied),/private-allowlist/);
+
+ const blockedByPolicy=await runLivenessProbe(config,'fixture-key',async()=>Response.json(
+  {error:{code:'blocked_by_key_policy',message:'private-policy'}},{status:403}));
+ assert.equal(blockedByPolicy.ok,false);
+ assert.equal(blockedByPolicy.status,403);
+ assert.match(blockedByPolicy.check.message,/blocked_by_key_policy/i);
+ assert.doesNotMatch(blockedByPolicy.check.message,/private-policy/);
+
+ const doctorBlocked=await runDoctor(config,'fixture-key',async()=>Response.json(
+  {error:{code:'blocked_by_key_policy',message:'private-policy'}},{status:403}));
+ assert.match(doctorBlocked.checks.find(c=>c.id==='authentication')!.message,/blocked_by_key_policy/i);
+ assert.doesNotMatch(JSON.stringify(doctorBlocked),/private-policy/);
 });

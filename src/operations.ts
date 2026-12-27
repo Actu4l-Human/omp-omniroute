@@ -16,7 +16,7 @@ import {asRecord,GatewayError,isRecoveryTicket,requestOperation,SpecialtyPermiss
 import type {LocalStore} from './local-store.ts';
 import {reserveOperationOutput,readOperationFile,saveOperationFile} from './operation-files.ts';
 import {pickOperationLabel} from './operation-picker.ts';
-import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
+import {containsCredential,containsCredentialText,credentialDigest,redactCredentials,redactKnownTokens} from './redaction.ts';
 import type {Registration} from './registration.ts';
 import {catalogAccepted} from './catalog-acceptance.ts';
 import {sessionTag,type GatewayHints,type RequestRecord} from './telemetry.ts';
@@ -189,8 +189,7 @@ export function canConfirmRemoteMutation(op:Operation):boolean{
 
 function reportText(secrets:readonly string[]){
   const clean=(s:string,max:number,multiline=false)=>{
-    const redacted=redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]')
-      .replace(/\b(?:sk-|oma_live_|olx_)[\w-]{8,}/g,'[redacted]').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,c=>multiline && c==='\n'?'\n':' ');
+    const redacted=redactKnownTokens(redactCredentials(s,secrets)).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,c=>multiline && c==='\n'?'\n':' ');
     return redacted.length>max?redacted.slice(0,Math.max(0,max-1))+'…':redacted;
   };
   const safe=(value:unknown,max=160)=>typeof value==='string'?clean(value,max):'';
@@ -226,7 +225,7 @@ async function viewCatalog({ctx,provider,profileDir,envKey}:Host,run:(view:Catal
   const {clean,safe,project}=reportText(secrets);
   const interactive=()=>ctx.hasUI && ctx.mode==='tui' && ctx.agent?.kind==='main' && ctx.isIdle();
   const op:CatalogView={ctx,config,catalog,profileDir,signal,current,catalogCurrent,
-    hasSecret:value=>containsCredential(value,secrets) || /\b(?:sk-|oma_live_|olx_)[\w-]{8,}/i.test(value),
+    hasSecret:value=>containsCredential(value,secrets) || containsCredentialText(value),
     notify(message,level='info'){if(current())ctx.ui.notify(clean(message,2048,true),level);},
     async choose(title,choices){
       if(!interactive() || !current() || choices.some(label=>safe(label,544)!==label))return;
@@ -380,7 +379,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       if(tool && !job)tool.notify(text,level);
       else if(!monitor || followUp)ctx.ui.notify(text,level);
     };
-    if(tool && (hasSecret(tool.proposal)||/\b(?:sk-|oma_live_|olx_|github_pat_|gh[pousr]_)[\w-]{8,}|\bbearer\s+\S+|-----BEGIN [\w ]*PRIVATE KEY-----/i.test(tool.proposal))){
+    if(tool && (hasSecret(tool.proposal)||containsCredentialText(tool.proposal))){
       warning('Tool arguments may contain a private identifier. Nothing sent.');return;
     }
     const verify=async(attempt?:AbortSignal)=>{

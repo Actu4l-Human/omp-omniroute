@@ -703,4 +703,24 @@ test('shared credential detector catches URL-encoded and multi-vendor secrets wi
   const seg=fixture({num_tokens:24});
   await seg.run('online segment',`-- ${benignText}`);
   assert.equal(seg.requests.length,1);
+
+  // OmniRoute PR #24189 acl-token / acl_token / aclToken & query param redaction
+  for(const aclSecret of [
+    'acl-token: opaque_acl_987654321',
+    'acl_token=opaque_acl_987654321',
+    '"aclToken": "opaque_acl_987654321"',
+    '%61%63%6c%2d%74%6f%6b%65%6e%3a%20opaque_acl_987654321',
+  ]){
+    assert.equal(containsCredentialText(aclSecret),true,aclSecret);
+  }
+  for(const aclUrl of [
+    'https://example.com/feed?acl-token=abc123',
+    'https://example.com/feed?acl_token=abc123',
+    'https://example.com/feed?aclToken=abc123',
+  ]){
+    const f=fixture({provider:'firecrawl',content:'# Blocked',links:[]});
+    await assert.rejects(f.run('online fetch',aclUrl),/public|credential/i,aclUrl);
+    assert.deepEqual(f.approvals,[],aclUrl);
+  }
+  assert.equal(containsCredentialText('Configure ACL token rotation policies in production'),false);
 });

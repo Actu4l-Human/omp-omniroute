@@ -2,10 +2,10 @@ import {PROVIDER,positiveInt} from './catalog.ts';
 import {validDocument,type ImageFormat} from './document-formats.ts';
 import {asRecord,GatewayError,SpecialtyPermissionError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
-import {comboOption,containsSecret,credentialText,gatewayHost,invalidInput,nonTextControls,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
+import {comboOption,containsSecret,gatewayHost,invalidInput,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
 import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
-import {stripDisplayControls} from './redaction.ts';
+import {credentialText,nonTextControls,stripDisplayControls} from './redaction.ts';
 
 const pageBytes=1024*1024;
 const maxMapLinks=1000;

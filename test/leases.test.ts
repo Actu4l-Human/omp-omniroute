@@ -84,3 +84,60 @@ test('lease cancellation, stale generations and cleared sessions cannot leave au
     assert.doesNotMatch(h.notices.join(' '),/private-account|server-private|vlo_/);
   }
 });
+
+test('extension hot-reload preserves an active exclusive lease for the same sessionManager and baseUrl without orphaning it',async()=>{
+  const h=fixture();
+  await h.run('acquire');
+  const owner=h.requests[0].owner;
+  assert.match(owner!,/^vlo_/);
+
+  // Build a full lifecycle harness sharing one sessionManager across a reload boundary.
+  const catalog=mapCatalog({data:[{id,type:'chat'}]},config);
+  const sharedSessionManager={getSessionId:()=>'reload-lease-transcript'};
+  const sharedModelRegistry={getApiKeyForProvider:async()=>key};
+  const handlers1=new Map<string,Function>(),handlers2=new Map<string,Function>();
+  const requests:{owner:string|null;body:Record<string,unknown>}[]=[];
+  const fetchImpl:typeof fetch=async(url,init)=>{
+    assert.equal(String(url),config.baseUrl+'/session-leases');
+    requests.push({owner:new Headers(init?.headers).get('X-OmniRoute-Lease-Owner'),body:JSON.parse(String(init?.body))});
+    return Response.json({state:'ACTIVE',generation:29,expiresAt:new Date(Date.now()+120000).toISOString()});
+  };
+  const makeProvider=(handlers:Map<string,Function>)=>{
+    const inspection=new RequestHistory().bind('reload-lease-transcript','main');
+    const provider={inspection,state:{config,catalog,lastSuccess:Date.now()},wireSessionId:()=>'reload-lease-transcript',ownsSource:()=>true,ownsCatalog:()=>true} as unknown as Registration;
+    recordCatalogAcceptance(provider.state,catalog,sharedModelRegistry as never);
+    registerLeaseExit({on:(name:string,fn:Function)=>handlers.set(name,fn)} as never,provider,fetchImpl);
+    return {inspection,provider};
+  };
+  const p1=makeProvider(handlers1);
+  const ctx={mode:'tui',hasUI:true,agent:{kind:'main'},cwd:process.cwd(),isIdle:()=>true,
+    sessionManager:sharedSessionManager,modelRegistry:sharedModelRegistry,
+    models:{current:()=>({id,provider:'omniroute',kind:'chat',baseUrl:config.baseUrl})},
+    ui:{confirm:async()=>true,notify:()=>{}}} as unknown as ExtensionCommandContext;
+
+  await runOperation({ctx,provider:p1.provider,fetchImpl},op=>leaseCommand.run(op,'acquire'));
+  assert.equal(requests.length,1);
+  const reloadOwner=requests[0].owner;
+  assert.match(reloadOwner!,/^vlo_/);
+
+  // OMP 19.8.15 hot-reload fires session_shutdown with reason: 'reload' (skipping session_before_shutdown), then detaches old inspection.
+  await handlers1.get('session_shutdown')!({type:'session_shutdown',reason:'reload'},ctx);
+  p1.inspection.detach();
+  assert.equal(requests.length,1,'reload shutdown must not release the active lease prematurely');
+
+  // Reloaded extension registers and fires session_start with the same sessionManager & baseUrl.
+  const p2=makeProvider(handlers2);
+  await handlers2.get('session_start')!({type:'session_start'},ctx);
+
+  // Fenced chat POST on p2 immediately carries the preserved lease fence, and status/release work cleanly.
+  const sent:Headers[]=[];
+  await wrapLeaseFetch(async(_input,init)=>{sent.push(new Headers(init?.headers));return Response.json({ok:true});},
+    p2.inspection.diagnosticSignal,config.baseUrl,id)(config.baseUrl+'/responses',{method:'POST',headers:{authorization:`Bearer ${key}`}});
+  assert.equal(sent[0].get('X-OmniRoute-Lease-Owner'),reloadOwner);
+  assert.equal(sent[0].get('X-OmniRoute-Lease-Generation'),'29');
+
+  // Subsequent real exit on p2 releases the reservation at the gateway.
+  await handlers2.get('session_before_shutdown')!({type:'session_before_shutdown'},ctx);
+  assert.equal(requests.length,2);
+  assert.deepEqual(requests[1],{owner:reloadOwner,body:{action:'release',reason:'OWNER_EXIT',generation:29}});
+});

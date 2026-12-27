@@ -21,7 +21,7 @@ const nonChatFormats:Record<string,true>={
 const untypedImageId=/^(?:gemini|openrouter\/google)\/(?:gemini-[^/]+-image(?:$|[-.])|(?:gemini-)?nano-banana(?:$|[-.]))/i;
 const untypedTtsId=/^openai\/tts-1(?:-hd)?-\d{4}$/i;
 const untypedModerationId=/^openai\/(?:omni|text)-moderation(?:$|[-.])/i;
-const untypedNonChatId=/^(?:(?:openrouter\/)?openai\/(?:gpt-(?:realtime|audio|live)(?:$|[-.])|.*(?:^|-)transcribe(?:$|[-.])|.*(?:^|-)tts(?:$|[-.]))|(?:gemini|openrouter\/google)\/lyria(?:$|[-.])|gemini\/(?:gemini-live(?:$|[-.])|genie-\d+(?:$|[-.])|aqa$))/i;
+const untypedNonChatId=/^(?:(?:openrouter\/)?openai\/(?:gpt-(?:realtime|audio|live)(?:$|[-.])|.*(?:^|-)transcribe(?:$|[-.])|.*(?:^|-)tts(?:$|[-.]))|(?:gemini|openrouter\/google)\/lyria(?:$|[-.])|gemini\/(?:gemini-live(?:$|[-.])|genie-\d+(?:$|[-.])|aqa$)|(?:[^/]+\/)*llama-guard(?:$|[-.\d]))/i;
 
 export function isUntypedModerationRow(row:Record<string,unknown>):boolean {
   if(row.type!=null || row.api_format!=null || row.custom===true || typeof row.id!=='string')return false;
@@ -39,7 +39,8 @@ function endpointKind(row:Record<string,unknown>):ModelKind|undefined {
     if(format==null && row.custom!==true && typeof row.id==='string'){
       if(untypedImageId.test(row.id))return 'image';
       if(untypedTtsId.test(row.id))return 'tts';
-      if(untypedModerationId.test(row.id) || untypedNonChatId.test(row.id))return;
+      if(untypedModerationId.test(row.id) || untypedNonChatId.test(row.id) ||
+        typeof row.family==='string' && row.family.trim().toLowerCase()==='llama-guard')return;
     }
     return 'chat';
   }

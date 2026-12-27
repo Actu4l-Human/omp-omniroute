@@ -8,7 +8,8 @@ import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
 import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
-import {asRecord,DRILLDOWN_HANDLE_PATTERN,FalSubmissionError,GatewayError,isFalJobId,localFalId,MAX_DRILLDOWN_JSON_BYTES,requestGateway,specialtyPermissionMessage} from './gateway.ts';
+import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,MAX_DRILLDOWN_JSON_BYTES,requestGateway,specialtyPermissionMessage} from './gateway.ts';
+import {DRILLDOWN_HANDLE_PATTERN} from './telemetry.ts';
 import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import {branchRevision} from './recovery.ts';
 import type {ResultCardDetails,ResultCardEmitter,ResultStatus} from './result-cards.ts';
@@ -39,7 +40,6 @@ const falDiscoveryUsage={
   endpoint:'endpoint <endpoint_id>',
 } as const;
 const drilldownUsage='Usage: /omniroute media video drilldown <handle> [--variant preview|standard|detail] [--start N] [--end N] [--limit 1-8] [--page N] | drilldown delete <handle>';
-const drilldownHandle=DRILLDOWN_HANDLE_PATTERN;
 const drilldownVariants=['preview','standard','detail'] as const;
 type DrilldownVariant=typeof drilldownVariants[number];
 type DrilldownCommand=
@@ -47,7 +47,7 @@ type DrilldownCommand=
   | {action:'delete';handle:string};
 
 function validDrilldownHandle(value:unknown):value is string {
-  return typeof value==='string' && drilldownHandle.test(value);
+  return typeof value==='string' && DRILLDOWN_HANDLE_PATTERN.test(value);
 }
 
 function parseDrilldown(args:string):DrilldownCommand|undefined {

@@ -3,7 +3,7 @@ import type {ContextMeasurement} from './context-metrics.ts';
 import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
 import {headerUsd} from './media-billing.ts';
-import { containsCredential, redactCredentials } from './redaction.ts';
+import { containsCredential, containsCredentialText, redactCredentials, redactKnownTokens } from './redaction.ts';
 import {compressionEngines,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 
 /** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
@@ -12,7 +12,7 @@ const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as c
 const CLAUDE_SPEEDS=['fast','standard'] as const;
 // OMP's sticky provider-session serialization changes on our native transports.
 const PROVIDER_LATCHES=['strict-tools','cache-control','cache-control-options','image-cap','thinking-prefix-drop',
-  'encrypted-reasoning','native-history','thinking-replay','unsigned-thinking-replay','fast-mode','additional-tools'] as const;
+  'encrypted-reasoning','native-history','thinking-replay','unsigned-thinking-replay','fast-mode','additional-tools','inline-tools'] as const;
 const REASONING_MODES=['adaptive','enabled','disabled','between_tools','pro','off','none'] as const;
 const REASONING_EFFORTS=['off','none','minimal','low','medium','high','xhigh','max'] as const;
 const REASONING_SUMMARIES=['auto','concise','detailed'] as const;
@@ -28,7 +28,7 @@ const MAX_REASONING_BODY_CHARS=32*1024;
 const DROPPED_FIELD_NAMES:Readonly<Record<string,true>>={reasoning:true,reasoning_effort:true,reasoning_budget:true,reasoning_content:true,
   thinking:true,think:true,chat_template:true,context_management:true,diagnostics:true,verbosity:true,top_k:true,top_p:true,
   temperature:true,seed:true,user:true,response_format:true,tools:true,tool_choice:true,parallel_tool_calls:true,service_tier:true,speed:true,
-  stream_options:true,cache_control:true,'cache_control.ttl':true,
+  maxRetries:true,stream_options:true,cache_control:true,'cache_control.ttl':true,
   'messages.*.name':true,'messages.*.reasoning_content':true};
 const MAX_DROPPED_FIELDS=32,MAX_DROPPED_FIELD_LENGTH=128;
 const DROPPED_FIELDS_HEADER='x-omniroute-dropped-fields';
@@ -45,7 +45,7 @@ const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','pe
   'upstream_http2_stream_error','upstream_stream_truncated',
   'context_length_exceeded','context_window_exceeded','rate_limit_error','overloaded_error','content_filter','data_inspection_failed','sensitive_words_detected',
   'moderation_blocked','misalignment_policy_violation','content_policy_violation','provider_safety_rejection','cyber_policy','openrouter_prompt_injection_block',
-  'billing_api_budget_exhausted'] as const;
+  'billing_api_budget_exhausted','blocked_by_key_policy','no_eligible_targets','client_version_unsupported'] as const;
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
 const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;
 export type StreamErrorCode=typeof STREAM_ERROR_CODES[number]|typeof CASE_INSENSITIVE_STREAM_ERROR_CODES[number];
@@ -61,7 +61,7 @@ type CodexWindows={primaryUsedPercent?:number;secondaryUsedPercent?:number};
 type CodexQuota={scope:'upstream-account';activeLimit?:keyof typeof codexActiveLimitLabels;reachedType?:keyof typeof codexReachedTypeLabels;
   codex?:CodexWindows;other?:CodexWindows & {name?:typeof codexOtherLimitName}};
 const RATE_LIMIT=/^anthropic-ratelimit-(?:requests|(?:input-|output-)?tokens)-(?:limit|remaining|reset)$/;
-const UNIFIED_LIMIT=/^anthropic-ratelimit-unified-(?:(?:(?:grace-)?(?:5h|7d)|overage|slow(?:-budget)?)-)?(?:status|reset|utilization|in-use|offer|retry-after|max-wait)$/;
+const UNIFIED_LIMIT=/^anthropic-ratelimit-unified-(?:(?:(?:(?:grace-)?(?:5h|7d)|overage|slow(?:-budget)?)-)?(?:status|reset|utilization|in-use|offer|retry-after|max-wait|surpassed-threshold|disabled-reason)|fallback-percentage|representative-claim|upgrade-paths)$/;
 /** Protocol literals kept distinct: a Claude speed is never reported as an OpenAI tier. */
 export type Tier=typeof OPENAI_TIERS[number]|typeof CLAUDE_SPEEDS[number];
 /** `not-requested`: the payload omitted the field. `other`: a value outside the field's allowlist was sent and is not retained. */
@@ -275,8 +275,8 @@ export function operationHints(headers:Headers):GatewayHints|undefined {
 /** A route label safe to display or persist as an OMP assistant identity. Never rewrite an unsafe ID. */
 export function routeLabel(value:unknown,secrets:string[]=[]):string|undefined {
   if(typeof value==='string'&&/^[a-z\d][a-z\d._@:+/()\-]{0,159}$/i.test(value)&&
-    !/:\/\/|\/\/|(?:^|\/)\.\.?(?:\/|$)|^[a-z]:\/|^(?:home|users|var|tmp|etc|root|opt|mnt|private)\/|omp-[\da-f]{32}|(?:^|\/)\bsk-[a-z\d_-]{8,}/i.test(value)&&
-    redactCredentials(value,secrets)===value)return value;
+    !/:\/\/|\/\/|(?:^|\/)\.\.?(?:\/|$)|^[a-z]:\/|^(?:home|users|var|tmp|etc|root|opt|mnt|private)\/|omp-[\da-f]{32}|(?:^|\/)\b(?:sk-|oma_live_|olx_)[a-z\d_-]{8,}/i.test(value)&&
+    !containsCredentialText(value)&&redactCredentials(value,secrets)===value)return value;
 }
 
 function readDroppedFields(value:unknown,secrets:string[]):RequestRecord['droppedFields'] {
@@ -347,7 +347,7 @@ const ROUTE_TELEMETRY_HEADERS=new Set([
   'x-omniroute-request-id','x-omniroute-cache',
   'x-omniroute-response-cost',
 ]);
-export const CONNECTION_PLAN_PATTERN=/^(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|go|plus|pro\+?|pro ?lite|pro ?max|max(?: (?:5x|20x))?|chatgpt ?team|team|teams|business|enterprise|edu|education|individual|standard|premium|advanced|ultra|lite|basic|paid)$/i;
+export const CONNECTION_PLAN_PATTERN=/^(?:(?:(?:chatgpt|claude|codex|gemini|github copilot|copilot|google ai|kimi|z\.ai|zai|cursor) )?(?:free|personal|go|plus|pro\+?|pro ?lite|pro ?max|max(?: (?:5x|20x))?|chatgpt ?team|team|teams|business|enterprise|edu|education|individual|standard|premium|advanced|ultra|lite|basic|paid)|(?:default_)?claude_(?:max(?:_(?:5x|20x))?|pro|ai|team|teams|enterprise|free))$/i;
 function safeConnectionPlan(value:unknown,secrets:string[]):string|undefined {
   const label=safeTelemetryHeader(value,secrets,64);
   return label && CONNECTION_PLAN_PATTERN.test(label)?label:undefined;
@@ -424,7 +424,7 @@ function retryReason(status:unknown,reason:unknown):string {
   return 'other';
 }
 export function redactText(s:string,secrets:string[]=[],maxLen=300):string {
-  return redactCredentials(s,secrets).replace(/Bearer\s+[^\s;,]+/gi,'Bearer [redacted]').replace(/\bsk-[A-Za-z0-9_-]{8,}/g,'[redacted]')
+  return redactKnownTokens(redactCredentials(s,secrets))
     .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu,' ').slice(0,maxLen);
 }
 export function sessionTag(sessionId:string):string {

@@ -1300,21 +1300,22 @@ test('mergeSelfStatus parses usage.daily and usage.weekly with listPriceUsd even
  assert.match(r.notes?.join(' ')??'',/daily list-price: 4\.5.*weekly list-price: 32/);
 });
 
-test('usage account plan allowlist accepts Go, Pro Lite, Pro Max, ChatGPT Team, Edu and Education badges',async()=>{
+test('usage account plan allowlist accepts Go, Pro Lite, Pro Max, ChatGPT Team, Edu, Education and Claude OAuth rate_limit_tier slugs',async()=>{
  const validPlans=[
   'Go','Pro Lite','ProLite','Pro Max','ProMax','ChatGPT Team','ChatGPTTeam','Edu','Education',
   'ChatGPT Go','Codex Pro Lite','Codex Pro Max','Codex Edu','ChatGPT Education',
+  'default_claude_max_20x','default_claude_max_5x','default_claude_pro','default_claude_ai',
  ];
  const providers=validPlans.map((plan,i)=>({
-  provider:'codex',connectionId:`conn-${i}`,plan,quotas:{weekly:{usedPercentage:10}},
+  provider:plan.includes('claude')?'claude':'codex',connectionId:`conn-${i}`,plan,quotas:{weekly:{usedPercentage:10}},
  }));
- providers.push({provider:'codex',connectionId:'conn-bad',plan:'private-internal-plan',quotas:{weekly:{usedPercentage:10}}});
+ providers.push({provider:'claude',connectionId:'conn-bad',plan:'default_claude_private_org',quotas:{weekly:{usedPercentage:10}}});
  const r=await fetchUsageSnapshot(config,'secret',response({allowed:true,providers}));
  const notes=r.limits.flatMap(l=>l.notes??[]);
  for(const plan of validPlans){
   assert.equal(CONNECTION_PLAN_PATTERN.test(plan),true,`shared CONNECTION_PLAN_PATTERN should match ${plan}`);
   assert.ok(notes.includes(`Plan: ${plan}.`),`expected plan badge for ${plan}`);
  }
- assert.equal(CONNECTION_PLAN_PATTERN.test('private-internal-plan'),false);
- assert.ok(!notes.some(n=>n.includes('private-internal-plan')));
+ assert.equal(CONNECTION_PLAN_PATTERN.test('default_claude_private_org'),false);
+ assert.ok(!notes.some(n=>n.includes('default_claude_private_org')));
 });

@@ -1,10 +1,9 @@
 import {GatewayError} from './gateway.ts';
 import type {Operation} from './operations.ts';
-import {containsCredentialText,credentialText,nonTextControls} from './redaction.ts';
-export {credentialText,nonTextControls};
+import {containsCredentialText} from './redaction.ts';
 
 export const textBytes=64*1024;
-const credentialParam=/^(?:key|api[_-]?key|access[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|authorization|password|passwd|secret|signature|session|session[_-]?id|sig|code|x-amz-.+|x-goog-.+)$/i;
+const credentialParam=/^(?:key|api[_-]?key|access[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|acl[_-]?token|auth|authorization|password|passwd|secret|signature|session|session[_-]?id|sig|code|x-amz-.+|x-goog-.+)$/i;
 
 export const invalidInput=(message:string)=>new GatewayError(message,'config');
 

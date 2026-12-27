@@ -1,7 +1,6 @@
 import type { Config } from './catalog.ts';
 import {containsCredential,stripDisplayControls,validCredential} from './redaction.ts';
 import {DRILLDOWN_HANDLE_PATTERN,operationHints,type ChatModelRejectionCode,type GatewayHints} from './telemetry.ts';
-export {DRILLDOWN_HANDLE_PATTERN};
 import {mediaBill} from './media-billing.ts';
 import {isQueryModelId,validModelQuery} from './model-query-input.ts';
 type GatewayEndpoint = 'models' | 'judges' | 'health' | 'usage' | 'sessions' | 'sessionMessages' | 'meStatus' | 'meUsage';
@@ -21,6 +20,7 @@ const operationErrors:Record<string,true>={
   PROVIDER_RETIRED:true,resource_pressure:true,
   PAYLOAD_TOO_LARGE:true,body_exceeds_budget:true,chat_history_too_large:true,
   unsupported_media_type:true,unsupported_content_encoding:true,invalid_content_encoding:true,chat_admission_busy:true,
+  blocked_by_key_policy:true,no_eligible_targets:true,client_version_unsupported:true,
   LEASE_SCOPE_REQUIRED:true,LEASE_KEY_CONFIGURATION_INVALID:true,LEASE_CAPACITY_UNAVAILABLE:true,LEASE_FENCE_STALE:true,
   LEASE_CONNECTION_MISMATCH:true,LEASE_NO_ELIGIBLE_CONNECTION:true,LEASE_ELIGIBILITY_UNAVAILABLE:true,LEASE_MODEL_INVALID:true,
 };
@@ -146,20 +146,25 @@ type SpecialtyPermissionScope='operation'|'model';
 /** Only these fixed permission hints can cross the background job error boundary. */
 export class SpecialtyPermissionError extends GatewayError {
   constructor(status:401|403,scope:SpecialtyPermissionScope,serviceCode?:string,reason?:string,upstreamProvider?:string){
-    super(specialtyPermissionMessage(status,scope,upstreamProvider)!,'http',status,undefined,serviceCode,undefined,reason);
+    super(specialtyPermissionMessage(status,scope,upstreamProvider,serviceCode)!,'http',status,undefined,serviceCode,undefined,reason);
   }
 }
 
-/** Specialty 403s share one gateway code across model, combo and other key policies. */
-export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissionScope,upstreamProvider?:string):string|undefined {
+/** Specialty 403s share gateway codes across model, combo and connection key policies. */
+export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissionScope,upstreamProvider?:string,serviceCode?:string):string|undefined {
   if(status===401){
     if(upstreamProvider){
       return `OmniRoute gateway has no credentials configured for upstream provider "${upstreamProvider}" (HTTP 401). Configure this provider in OmniRoute before retrying.`;
     }
     return 'OmniRoute could not authenticate this operation (HTTP 401). Check the session API key and gateway URL.';
   }
-  if(status===403)return 'OmniRoute denied this operation (HTTP 403). Check permissions for this operation'+
-    (scope==='model'?' and whether the key allows the model or combo on this route.':'.');
+  if(status===403){
+    if(serviceCode==='blocked_by_key_policy'){
+      return 'OmniRoute denied this operation because key policy excluded all eligible connections (blocked_by_key_policy, HTTP 403). Check the key connection allowlist or quota scopes.';
+    }
+    return 'OmniRoute denied this operation (HTTP 403). Check permissions for this operation'+
+      (scope==='model'?' and whether the key allows the model or combo on this route.':'.');
+  }
 }
 
 /** Dispatch one request. Never retry a submission that may already have incurred a charge. */
@@ -236,7 +241,6 @@ export function isValidRunId(value:unknown):value is string {
     runIdSegmentPattern.test(value) && !value.includes('..') &&
     !value.split('/').some(segment=>segment==='.' || segment==='..');
 }
-const drilldownHandleRegex=DRILLDOWN_HANDLE_PATTERN;
 export function isRecoveryTicket(path:string):boolean{
   const prefix='quota-recoveries/';
   return path.startsWith(prefix) && uuidV4.test(path.slice(prefix.length));
@@ -269,14 +273,14 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
   if(!asRecord(query))return false;
   const keys=Object.keys(query);
   if(method==='DELETE'){
-    return path==='video-bridge/drilldown' && keys.length===1 && keys[0]==='handle' && typeof query.handle==='string' && drilldownHandleRegex.test(query.handle);
+    return path==='video-bridge/drilldown' && keys.length===1 && keys[0]==='handle' && typeof query.handle==='string' && DRILLDOWN_HANDLE_PATTERN.test(query.handle);
   }
   if(method==='PATCH'||path==='search')return false;
   if(method!=='GET')return true;
   if(path==='ws')return keys.length===1 && keys[0]==='handshake' && query.handshake==='1';
   if(path==='video-bridge/drilldown'){
     const allowed=['handle','variant','start','end','limit','page'];
-    if(typeof query.handle!=='string' || !drilldownHandleRegex.test(query.handle) ||
+    if(typeof query.handle!=='string' || !DRILLDOWN_HANDLE_PATTERN.test(query.handle) ||
       !keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0))return false;
     if(query.variant!==undefined && query.variant!=='preview' && query.variant!=='standard' && query.variant!=='detail')return false;
     if(query.limit!==undefined && !/^[1-8]$/.test(query.limit))return false;
@@ -515,7 +519,12 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       const rawReason=err?.reason??envelope?.reason;
       const reason=typeof rawReason==='string' && Object.hasOwn(errorReasons,rawReason)?rawReason:undefined;
       if(status===403 && permissionScope){
-        return new SpecialtyPermissionError(403,permissionScope,code==='permission_denied'?'permission_denied':undefined,reason);
+        const serviceCode=code==='permission_denied' || code==='blocked_by_key_policy'?code:undefined;
+        return new SpecialtyPermissionError(403,permissionScope,serviceCode,reason);
+      }
+      if(status===403 && code==='blocked_by_key_policy'){
+        const detail=reason==='connection_allowlist' || reason==='quota_scope'?`blocked_by_key_policy: ${reason}`:'blocked_by_key_policy';
+        return new GatewayError(`OmniRoute denied this request because key policy excluded all eligible connections (${detail}, HTTP 403). Check the key connection allowlist or quota scopes.`,'http',403,undefined,'blocked_by_key_policy',undefined,reason);
       }
       if(status===403 && code==='permission_denied'){
         const message=reason==='connection_allowlist'
@@ -557,6 +566,13 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       if(status===503 && code==='chat_admission_busy'){
         const retryHint=wait!==undefined?` Retry after ${wait}s.`:'';
         return new GatewayError(`OmniRoute chat admission is temporarily busy (chat_admission_busy, HTTP 503).${retryHint}`,'http',503,undefined,'chat_admission_busy',wait,reason);
+      }
+      if(status===503 && code==='no_eligible_targets'){
+        const retryHint=wait!==undefined?` Retry after ${wait}s.`:'';
+        return new GatewayError(`OmniRoute auto router found no eligible targets for this request (no_eligible_targets, HTTP 503).${retryHint}`,'http',503,undefined,'no_eligible_targets',wait,reason);
+      }
+      if((status===400 || status===404) && code==='client_version_unsupported'){
+        return new GatewayError(`OmniRoute upstream rejected the configured Codex client version for this model (client_version_unsupported, HTTP ${status}). Update OmniRoute or choose another model.`,'http',status,undefined,'client_version_unsupported',undefined,reason);
       }
       if(operation && typeof code==='string' && Object.hasOwn(operationErrors,code)){
         return new GatewayError(`omniroute ${code} (HTTP ${status})`,'http',status,undefined,code,wait,reason);

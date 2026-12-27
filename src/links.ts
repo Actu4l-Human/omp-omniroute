@@ -1,8 +1,7 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {isModelId} from './catalog-row.ts';
 import type {CommandRouter} from './command-router.ts';
-import {credentialText} from './online-input.ts';
-import {containsCredential} from './redaction.ts';
+import {containsCredential,containsCredentialText} from './redaction.ts';
 
 export const OMNIROUTE_LINK_SCHEME='omniroute';
 const maxLinkLength=300;
@@ -19,7 +18,7 @@ export type OmniRouteLinkTarget=
  * Never permits billable, mutating, remote-write, or arbitrary slash-command targets. */
 export function parseOmniRouteLink(rawUrl:unknown):OmniRouteLinkTarget|undefined {
   if(typeof rawUrl!=='string' || !rawUrl || rawUrl.length>maxLinkLength || unsafeLinkChars.test(rawUrl))return;
-  if(containsCredential(rawUrl,[]) || credentialText.test(rawUrl))return;
+  if(containsCredential(rawUrl,[]) || containsCredentialText(rawUrl))return;
   const prefix=`${OMNIROUTE_LINK_SCHEME}:`;
   if(!rawUrl.toLowerCase().startsWith(prefix))return;
   const body=rawUrl.slice(prefix.length);

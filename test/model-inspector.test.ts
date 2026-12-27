@@ -13,7 +13,7 @@ const id='cx/gpt-6.2';
 const catalog=mapCatalog({data:[{id,api_format:'responses',capabilities:{tool_calling:true}}]},config);
 const legacyGemini={id:'gemini/gemini-2.5-flash',owned_by:'gemini',root:'gemini-2.5-flash',parent:null,
   type:'chat',api_format:'chat',supported_endpoints:['chat'],capabilities:{tool_calling:true,structured_output:true}};
-const advertisedVideoInput='advertises video input (Chat video_url); not mapped to OMP';
+const advertisedVideoInput='advertises video input (Chat video_url); not mapped by omniroute';
 const registered={...catalog.models[0],id,provider:'omniroute',baseUrl:config.baseUrl,tokenizer:'o200k',
   identity:{class:'openai'},
   promptCache:{short:300,long:3600},remoteCompaction:{enabled:true,api:'openai-responses',v2StreamingEnabled:true,
@@ -335,4 +335,24 @@ test('inspection reports premiumMultiplier, sideTurnCache, omitMaxOutputTokens a
   assert.deepEqual(declaredServiceTiers({service_tiers:['priority','flex']}),new Set(['priority','flex']));
   assert.equal(declaredServiceTiers({service_tiers:[]}),undefined);
   assert.equal(declaredServiceTiers({}),undefined);
+});
+
+test('inspection reports verified Chat Completions video input and omniroute-specific unmapped video guidance',()=>{
+  const chatVideoId='gemini/gemini-3.5-flash';
+  const raw={id:chatVideoId,owned_by:'gemini',root:'gemini-3.5-flash',input_modalities:['text','image','video'],capabilities:{tool_calling:true,vision:true}};
+  const unmapped=mapCatalog({data:[raw]},config);
+  const unmappedEntry=inspectedModel(unmapped,{id:chatVideoId,speech:false})?.mapping;
+  assert.equal(unmappedEntry?.videoInputEvidence,'advertises video input (Chat video_url); not mapped by omniroute');
+  assert.deepEqual(unmappedEntry?.capabilitySupport?.videoInput,{
+    class:'override-required',
+    evidence:'trusted verified_video_input; host gates apply',
+  });
+  const mapped=mapCatalog({data:[raw]},{...config,multimodal:true},{[chatVideoId]:{verified_video_input:true}},{trustedOverrides:true,fresh:true});
+  const mappedEntry=inspectedModel(mapped,{id:chatVideoId,speech:false})?.mapping;
+  assert.equal(mappedEntry?.videoInput,true);
+  assert.equal(mappedEntry?.videoInputEvidence,undefined);
+  assert.deepEqual(mappedEntry?.capabilitySupport?.videoInput,{
+    class:'native-mapped',
+    evidence:'verified direct Chat Completions',
+  });
 });

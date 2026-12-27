@@ -70,11 +70,18 @@ function add(totals:Totals,row:RequestRecord){
   totals.unpriced+=Number(reported===undefined)+unpricedDiscards(row.discardedAttempts);
 }
 
+export interface ActivityReloadSnapshot {
+  saltHex:string;
+  ledgers:{scope:string;requests:number;reportedUsd?:number;estimatedUsd?:number;unpriced:number;fallbacks:number;
+    hints:RecoveryState['hints'];layout?:RecoveryState['layout'];wires:[string,Totals][];warned:string[]}[];
+  timeline:{rows:{cells:string[]}[];samples:Sample[];fallback?:string;mode?:string;lastTurn?:number;lastScope?:string};
+}
+
 /** Spend survives /clear within a binding. The activity pane and timers do not. */
 export class Activity {
   readonly #provider:Registration;
   readonly #insights:UsageInsights;
-  readonly #salt=randomBytes(32);
+  #salt=randomBytes(32);
   readonly #ledgers=new WeakMap<RequestInspection,Map<string,Ledger>>();
   readonly #timelines=new WeakMap<AbortSignal,Timeline>();
   readonly #seen=new WeakSet<RequestRecord>();
@@ -99,6 +106,43 @@ export class Activity {
     this.bind(ctx);
   }
   release(){this.#ctx=undefined;this.#journal=undefined;this.#turn=undefined;this.#fallbackArm=undefined;}
+  snapshotReload():ActivityReloadSnapshot|undefined {
+    const inspection=this.#provider.inspection;
+    if(!inspection.binding)return;
+    const ledgers=[...(this.#ledgers.get(inspection)??[])].map(([scope,ledger])=>({
+      scope,requests:ledger.requests,reportedUsd:ledger.reportedUsd,estimatedUsd:ledger.estimatedUsd,
+      unpriced:ledger.unpriced,fallbacks:ledger.fallbacks,hints:structuredClone(ledger.hints),layout:ledger.layout,
+      wires:[...ledger.wires].map(([wire,totals])=>[wire,{...totals}] as [string,Totals]),warned:[...ledger.warned],
+    }));
+    const current=this.timeline(inspection);
+    return {
+      saltHex:this.#salt.toString('hex'),
+      ledgers,
+      timeline:{rows:structuredClone(current.rows),samples:structuredClone(current.samples),
+        fallback:current.fallback,mode:current.mode,lastTurn:current.lastTurn,lastScope:current.lastScope},
+    };
+  }
+  restoreReload(snapshot:ActivityReloadSnapshot|undefined):void {
+    const inspection=this.#provider.inspection,signal=inspection.diagnosticSignal;
+    if(!snapshot || !inspection.binding || !signal || signal.aborted)return;
+    if(/^[0-9a-f]{64}$/.test(snapshot.saltHex))this.#salt=Buffer.from(snapshot.saltHex,'hex');
+    if(snapshot.ledgers.length){
+      const restored=new Map<string,Ledger>();
+      for(const item of snapshot.ledgers){
+        restored.set(item.scope,{
+          requests:item.requests,reportedUsd:item.reportedUsd,estimatedUsd:item.estimatedUsd,
+          unpriced:item.unpriced,fallbacks:item.fallbacks,hints:structuredClone(item.hints),layout:item.layout,
+          wires:new Map(item.wires.map(([wire,totals])=>[wire,{...totals}])),warned:new Set(item.warned),
+        });
+      }
+      this.#ledgers.set(inspection,restored);
+    }
+    this.#timelines.set(signal,{
+      rows:structuredClone(snapshot.timeline.rows),samples:structuredClone(snapshot.timeline.samples),
+      timers:new Map(),fallback:snapshot.timeline.fallback,mode:snapshot.timeline.mode,
+      lastTurn:snapshot.timeline.lastTurn,lastScope:snapshot.timeline.lastScope,
+    });
+  }
   armFallback(model:string|undefined,role:string,lifetime:AbortSignal):void {
     this.#fallbackArm=model?{model,role,lifetime}:undefined;
   }

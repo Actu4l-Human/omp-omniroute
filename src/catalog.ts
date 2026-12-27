@@ -7,7 +7,7 @@ import {catalogKind,isModelId,isUntypedModerationRow,type ModelKind} from './cat
 import {parseCompressionSetting,type CompressionRequest} from './compression.ts';
 import {readNativeOptions,type NativeOptions} from './native-options.ts';
 import {eligibleAnthropicServerCompaction,eligibleRemoteCompaction,projectModelPolicy} from './model-policy.ts';
-import {isFixedChatRow,isReviewedBareCodexRow,reviewedMessagesRoute,reviewedTokenizer} from './model-metadata.ts';
+import {canonicalProviderOwner,isFixedChatRow,isReviewedBareCodexRow,reviewedMessagesRoute,reviewedTokenizer} from './model-metadata.ts';
 import {stripDisplayControls} from './redaction.ts';
 
 export const PROVIDER = 'omniroute';
@@ -28,6 +28,7 @@ export interface Config extends FeatureOptions {
   timeoutMs: number;
   include: string[];
   exclude: string[];
+  hideRouters: boolean;
   variablePrice: string[];
   requireTools: boolean;
   reportedCost: boolean;
@@ -149,6 +150,7 @@ export function readConfig(env: Record<string, string | undefined>): Config {
     refreshMs: interval('OMNIROUTE_REFRESH_MS', env.OMNIROUTE_REFRESH_MS, 300000, 30000, 86400000),
     timeoutMs: interval('OMNIROUTE_TIMEOUT_MS', env.OMNIROUTE_TIMEOUT_MS, 12000, 100, 14000),
     include: list(env.OMNIROUTE_INCLUDE), exclude: list(env.OMNIROUTE_EXCLUDE),
+    hideRouters: booleanSetting('OMNIROUTE_HIDE_ROUTERS', env.OMNIROUTE_HIDE_ROUTERS, false),
     variablePrice: ['auto/*', 'combo/*', ...list(env.OMNIROUTE_VARIABLE_PRICE)],
     requireTools: booleanSetting('OMNIROUTE_REQUIRE_TOOLS', env.OMNIROUTE_REQUIRE_TOOLS, true),
     reportedCost: booleanSetting('OMNIROUTE_REPORTED_COST', env.OMNIROUTE_REPORTED_COST, false),
@@ -244,7 +246,7 @@ function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]
   // Registered models use the same fixed-codec handlers as the built-in speech routes.
   const owner=row.owned_by;
   if(row.custom!==true || typeof owner!=='string' || !id.startsWith(`${owner}/`) || id.length<=owner.length+1)return;
-  if(owner==='minimax'||owner==='minimax-cn'||owner==='hyperbolic')return ['mp3'];
+  if(owner==='minimax'||owner==='minimax-cn'||owner==='hyperbolic'||owner==='hcnsec')return ['mp3'];
   if(owner==='nvidia')return ['wav'];
   if(owner==='google'||owner==='vertex')return ['wav','pcm'];
 }
@@ -345,10 +347,27 @@ export function directMediaRoute(id:string,api:string|undefined,raw:Record<strin
     !/^(?:auto|combo|no-think|cxa|codex-app-server)(?:\/|$)/.test(id);
 }
 
+/** Direct Chat Completions video_url route eligibility; requires trusted verified_video_input evidence. */
+export function directChatVideoRoute(id:string,api:string|undefined,raw:Record<string,unknown>):boolean {
+  if(api!=='openai-completions' || raw.custom===true || !isFixedChatRow(id,raw))return false;
+  if(raw.api_format!=null && raw.api_format!=='chat' && raw.api_format!=='chat-completions')return false;
+  const owner=canonicalProviderOwner(raw.owned_by);
+  return !!owner && !['combo','auto','openrouter','codex-app-server','cxa'].includes(owner) &&
+    !/^(?:auto|combo|no-think|openrouter|cxa|codex-app-server)(?:\/|$)/i.test(id);
+}
+
 const ROUTER_MODELS:Readonly<Record<string,true>>={
   'openrouter/typesafe/jev-router':true,
   'openrouter/nvidia/switchyard':true,
 };
+const ROUTER_SEGMENTS=new Set([
+  'auto','auto-cost','auto-balance','auto-intelligence','kilo-auto','free','pareto-code','bodybuilder',
+]);
+export function isRouterCatalogEntry(id:string):boolean {
+  if(id==='auto' || id.startsWith('auto/') || id.startsWith('openrouter/openrouter/auto-') || Object.hasOwn(ROUTER_MODELS,id))return true;
+  const segments=id.split('/').slice(1);
+  return segments.some(segment=>ROUTER_SEGMENTS.has(segment) || segment.startsWith('auto:'));
+}
 function isRouterModel(id:string,row:Record<string,unknown>):boolean {
   return row.owned_by==='combo' || id.startsWith('auto/') || id.startsWith('combo/') ||
     id==='openrouter/openrouter/auto' || id.startsWith('openrouter/openrouter/auto-') || Object.hasOwn(ROUTER_MODELS,id);
@@ -371,15 +390,7 @@ function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record
 function positiveFinite(value:unknown):number|undefined {
   return typeof value==='number' && Number.isFinite(value) && value>0 ? value : undefined;
 }
-const ownerAliasMap:Readonly<Record<string,string>>={
-  cx:'codex',cc:'claude',ds:'deepseek',gh:'github',zai:'glm',
-  qwc:'qwen-cloud',qct:'qwen-cloud-token-plan',mimo:'xiaomi-mimo',mimotp:'xiaomi-mimo-token-plan',
-};
-function canonicalOwner(value:unknown):string {
-  if(typeof value!=='string')return '';
-  const trimmed=value.trim().toLowerCase();
-  return Object.hasOwn(ownerAliasMap,trimmed)?ownerAliasMap[trimmed]:trimmed;
-}
+const canonicalOwner=canonicalProviderOwner;
 function compatibleSiblingIdentity(child:Record<string,unknown>,sibling:Record<string,unknown>):boolean {
   const childOwner=canonicalOwner(child.owned_by),siblingOwner=canonicalOwner(sibling.owned_by);
   if(childOwner && siblingOwner && childOwner!==siblingOwner)return false;
@@ -531,7 +542,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const id = original?.id;
     if (!original || !isModelId(id)) { reject('invalid'); continue; }
     if (include.length > 0 && !include.some(pattern => pattern.test(id))) { reject('include', id); continue; }
-    if (exclude.some(pattern => pattern.test(id))) { reject('exclude', id); continue; }
+    if (exclude.some(pattern => pattern.test(id)) || config.hideRouters && isRouterCatalogEntry(id)) { reject('exclude', id); continue; }
     const inherited = inheritRowMetadata(id, original, rawById);
     const {effective:row,applied}=applyOverridesToRow(inherited,overrides);
     const type=typeof row.type==='string'?row.type.toLowerCase():undefined;
@@ -590,6 +601,8 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     // and exact ID. An override cannot manufacture gateway capability evidence.
     const directMedia=trustedMetadata && config.multimodal && directMediaRoute(id,api,original);
     if(directMedia && applied?.verified_audio_input && Array.isArray(original.input_modalities) && original.input_modalities.includes('audio'))input.push('audio');
+    const directChatVideo=trustedMetadata && config.multimodal && directChatVideoRoute(id,api,original);
+    if(directChatVideo && applied?.verified_video_input && Array.isArray(original.input_modalities) && original.input_modalities.includes('video'))input.push('video');
     const videoRead=directMedia && applied?.verified_video_read && record(original.capabilities)?.video_read===true &&
       tools===true && input.includes('image') && input.includes('audio');
     const creditMetered = owner === 'kiro' || owner === 'kr';

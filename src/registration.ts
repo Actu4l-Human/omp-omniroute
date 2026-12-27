@@ -10,7 +10,7 @@ import {isAbsolute} from 'node:path';
 import {PROVIDER,fetchCatalog,mapCatalog,type Catalog,type Config} from './catalog.ts';
 import {catalogAccepted,carryCatalogAcceptance} from './catalog-acceptance.ts';
 import {hasVerifiedVideoRead} from './model-diagnostics.ts';
-import type {Activity} from './activity.ts';
+import type {Activity,ActivityReloadSnapshot} from './activity.ts';
 import type {LocalStore} from './local-store.ts';
 import {applyModelPolicy} from './model-policy.ts';
 import {applyVoiceDefaults} from './voices.ts';
@@ -23,11 +23,11 @@ import {clearCliConflicts,cliHookOwner,CliOwner,cliOwners,handoffCompanions,regi
 import {validCredential} from './redaction.ts';
 import {sessionTag} from './telemetry.ts';
 import {providerDisabled,readDisabledProviders,refreshProvider,rememberDiscovery,settingsWarning} from './registry-guard.ts';
-import {activeRoutes,imageGateway,resetWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
+import {activeRoutes,imageGateway,parkReloadWireSession,resetWireSession,restoreReloadWireSession,routeSession,SessionRoutes,type ImageHook,type NativeHook,type RouteOptions,type Session} from './session-routing.ts';
 import {createUsageProvider} from './usage.ts';
 import type {UsageInsights} from './usage-insights.ts';
 import {webSearchConfig,type SearchMetrics} from './web-search.ts';
-import {wrapLeaseFetch} from './leases.ts';
+import {restoreReloadLease,wrapLeaseFetch} from './leases.ts';
 
 type DiscoveryState=ReturnType<NonNullable<ExtensionContext['modelRegistry']['getProviderDiscoveryState']>>;
 
@@ -155,7 +155,7 @@ export interface Registration {
   doctorChecks?:DoctorCheck[];
   activity?:Activity;
   attach(ctx:ExtensionContext):void;
-  detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext):void|Promise<void>;
+  detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext,reloading?:boolean):void|Promise<void>;
   wireSessionId(ctx:ExtensionContext):string|undefined;
   resetWireSession():void;
   compacting(id?:string):void;
@@ -179,6 +179,21 @@ const {registries,hooks,installedHooks,subscribed}=sharedOwners('registries',()=
   installedHooks:new WeakMap<NativeHook,object>(),
   subscribed:new WeakSet<object>(),
 }));
+
+interface ReloadStateSnapshot {
+  at:number;
+  baseUrl:string;
+  configJson:string;
+  history:ReturnType<RequestHistory['snapshot']>;
+  activity?:ActivityReloadSnapshot;
+  catalog:Catalog;
+  catalogDigest?:string;
+  lastGood:boolean;
+  lastSuccess?:number;
+}
+const reloadStateTtlMs=30_000;
+const reloadStates=sharedOwners('reload-states',()=>new WeakMap<ExtensionContext['modelRegistry'],ReloadStateSnapshot>());
+const pendingActivityRestores=new WeakMap<ProviderState,ActivityReloadSnapshot>();
 
 // Image-only registrations still identify this installation when another registry clears the table.
 const imageInstalls=sharedOwners('image-installs',()=>new WeakMap<ImageHook,NativeHook>());
@@ -786,14 +801,15 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       isBackground:target.agent==='sub',
       getInheritedPromptCacheKey:()=>target.inheritedKey,
       getSecrets:()=>[target.id,target.wireId??'',env.OMNIROUTE_API_KEY??''],
-      allowsMedia(model,key,video){
+      allowsMedia(model,key,video,audio,unsupported){
         const {catalog,config,routes}=owner,host=routes.registry;
-        if(!host || !config.multimodal || model.baseUrl!==config.baseUrl || !target.inspection.binding ||
+        if(unsupported || !host || !config.multimodal || model.baseUrl!==config.baseUrl || !target.inspection.binding ||
           !catalogAccepted(owner,catalog,host) || providerDisabled(host,PROVIDER) ||
           catalogCredentials.get(catalog)!==catalogDigest(config.baseUrl,key))return false;
         const installed=routes.guard.confirm();
         if(!installed || !sameDiscoveryScope(installed,sourcePair))return false;
         const row=catalog.models.find(candidate=>candidate.kind==='chat' && candidate.id===model.id);
+        if(row?.api==='openai-completions')return !audio && video && row.input.includes('video');
         return row?.api==='openai-responses' && row.input.includes('audio') && (!video || hasVerifiedVideoRead(row));
       },
       onRequest:target.inspection.record,
@@ -974,12 +990,26 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     for(const model of models)state.routes.remember(model);
     if(installed!=='native')resumeNative();
   }
-  function detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext):void|Promise<void> {
+  function detach(nextRegistry?:ExtensionContext['modelRegistry'],retiringContext?:ExtensionContext,reloading=false):void|Promise<void> {
     if(retiringContext)bindWarmPeer(retiringContext);
     cli?.detach();
     cli=undefined;
     const routes=state.routes;
     const final=routes.sessions.size===1 && routes.sessions.has(session);
+    if(reloading && registry && final && registry!==nextRegistry){
+      parkReloadWireSession(session.registration?.manager??retiringContext?.sessionManager,session);
+      reloadStates.set(registry,{
+        at:Date.now(),
+        baseUrl:state.config.baseUrl,
+        configJson:JSON.stringify(state.config),
+        history:state.history.snapshot(),
+        activity:provider.activity?.snapshotReload(),
+        catalog:structuredClone(state.catalog),
+        catalogDigest:catalogCredentials.get(state.catalog),
+        lastGood:state.lastGood,
+        lastSuccess:state.lastSuccess,
+      });
+    }
     if(final && !nextRegistry)search?.clear();
     const reattaching=!!registry && registry===nextRegistry;
     let restoreAcceptance:Promise<void>|undefined;
@@ -1048,6 +1078,20 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     if(owner)state=owner;
     else {
       if(registry && registry!==ctx.modelRegistry)state=initialState();
+      const parked=reloadStates.get(ctx.modelRegistry);
+      if(parked){
+        reloadStates.delete(ctx.modelRegistry);
+        if(Date.now()-parked.at<reloadStateTtlMs && parked.baseUrl===state.config.baseUrl){
+          state.history.restore(parked.history);
+          if(parked.activity)pendingActivityRestores.set(state,parked.activity);
+          if(parked.configJson===JSON.stringify(state.config)){
+            state.catalog=parked.catalog;
+            if(parked.catalogDigest)catalogCredentials.set(state.catalog,parked.catalogDigest);
+            state.lastGood=parked.lastGood;
+            state.lastSuccess=parked.lastSuccess;
+          }
+        }
+      }
       registries.set(ctx.modelRegistry,state);
     }
     cli?.detach();
@@ -1068,6 +1112,8 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       });
     }
     session=newSession(ctx);
+    restoreReloadWireSession(ctx.sessionManager,session);
+    restoreReloadLease(ctx.sessionManager,session.inspection.diagnosticSignal,state.config.baseUrl,state.config.leases);
     if(createStream) {
       const attached=state,{inheritedKey}=session;
       session.stream=createStream(session,attached);
@@ -1081,6 +1127,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }};
     state.routes.image=registration.generateImage;
     state.routes.attach(registry,session);
+    const restoredActivity=pendingActivityRestores.get(state);
+    if(restoredActivity){
+      pendingActivityRestores.delete(state);
+      provider.activity?.restoreReload(restoredActivity);
+    }
   }
   function readiness(ctx:ExtensionContext):boolean {
     const selected=ctx.models?.current();

@@ -9,7 +9,7 @@ import {readConfig} from '../src/catalog.ts';
 import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
 import {readReportedCost} from '../src/cost.ts';
 import {maxReferenceImages,registerImageEdit} from '../src/image-edit.ts';
-import {isSupportedImageEditCatalogRow} from '../src/media-descriptors.ts';
+import {imageEditDescriptor,isSupportedImageEditCatalogRow,isSupportedImageEditModelId} from '../src/media-descriptors.ts';
 import {runOperation,type Operation} from '../src/operations.ts';
 import {RequestHistory} from '../src/history.ts';
 import {credentialDigest} from '../src/redaction.ts';
@@ -857,4 +857,43 @@ test('OmniRoute 3.8.57 image edit enforces syntx/muse-code/custom 1-image caps, 
     await h.run(`openai/gpt-image-1.5 result.png --image a.png --image b-over.png -- ${prompt}`);
     assert.equal(h.calls.length,1,'openai/gpt-image-1.5 keeps 32 MiB aggregate cap');
   }
+});
+
+test('Agnes native image edit admits agnes/agnes-image-2.5-flash with 1-2 references and no mask, rejects generation-only 2.0/2.1, and descriptor uses active example',async t=>{
+  assert.match(imageEditDescriptor.fields.model.description,/openai\/gpt-image-2\.6-sunburst/);
+  assert.doesNotMatch(imageEditDescriptor.fields.model.description,/openai\/gpt-image-1\.5/);
+
+  assert.equal(isSupportedImageEditModelId('agnes/agnes-image-2.5-flash'),true);
+  assert.equal(isSupportedImageEditModelId('agnes/agnes-image-2.0-flash'),false);
+  assert.equal(isSupportedImageEditModelId('agnes/agnes-image-2.1-flash'),false);
+  assert.equal(isSupportedImageEditCatalogRow('agnes/agnes-image-2.5-flash',{owned_by:'agnes',type:'image'}),true);
+  assert.equal(isSupportedImageEditCatalogRow('agnes/agnes-image-2.0-flash',{owned_by:'agnes',type:'image'}),false);
+  assert.equal(isSupportedImageEditCatalogRow('agnes/agnes-image-2.1-flash',{owned_by:'agnes',type:'image'}),false);
+  assert.equal(isSupportedImageEditCatalogRow('agnes/agnes-image-2.0-flash',{owned_by:'agnes',type:'image',supported_endpoints:['image-edits']}),true);
+  assert.equal(maxReferenceImages('agnes/agnes-image-2.5-flash'),2);
+
+  const h=harness(t);
+  h.settings.row.id='agnes/agnes-image-2.5-flash';
+  h.settings.catalogOwner='agnes';
+  h.put('ref-2.png');
+  h.put('ref-3.png');
+  h.put('mask.png');
+
+  // Rejects --mask before consent or upload
+  await h.run(`agnes/agnes-image-2.5-flash result.png --image input.png --mask mask.png -- ${prompt}`);
+  assert.deepEqual(h.marks,[]);
+  assert.deepEqual(h.calls,[]);
+  assert.match(h.notices.at(-1)!,/Agnes.*do not support --mask/i);
+
+  // Rejects 3 references (> 2) before consent or upload
+  await h.run(`agnes/agnes-image-2.5-flash result.png --image input.png --image ref-2.png --image ref-3.png -- ${prompt}`);
+  assert.deepEqual(h.marks,[]);
+  assert.deepEqual(h.calls,[]);
+  assert.match(h.notices.at(-1)!,/Agnes.*at most 2 reference images/i);
+
+  // Accepts 2 reference images without mask
+  await h.run(`agnes/agnes-image-2.5-flash result.png --image input.png --image ref-2.png -- ${prompt}`);
+  assert.equal(h.calls.length,1);
+  assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,2);
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
 });
