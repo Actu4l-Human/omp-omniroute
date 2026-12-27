@@ -325,12 +325,12 @@ test('hot-reload snapshot/restore preserves lastRequest rateLimits without leaki
     'anthropic-ratelimit-tokens-remaining':'88',
     'anthropic-ratelimit-unified-7d-status':'allowed',
   });
-  // Even if 51 sibling subagent turns evict main's entry from #entries, active main1.lastRequest and its reload snapshot survive!
+  // Even if 51 sibling subagent turns evict main's entry from #entries AND main detaches for reload before sub snapshots!
   for(let i=1;i<=51;i++)sub1.record(request(`sub-${i}`));
 
+  main1.detach(true);
   const snap=history1.snapshot();
-  main1.detach();
-  sub1.detach();
+  sub1.detach(true);
 
   const history2=new RequestHistory();
   history2.restore(snap);
@@ -342,9 +342,9 @@ test('hot-reload snapshot/restore preserves lastRequest rateLimits without leaki
   });
   for(const row of main2.select('last 50')!)assert.ok(!('rateLimits' in row));
 
-  // Consecutive reload without an intervening turn still preserves lastRequest and rateLimits!
+  // Consecutive reload where main2 detaches for reload BEFORE snapshot() without recording a new request still preserves lastRequest and rateLimits!
+  main2.detach(true);
   const snap2=history2.snapshot();
-  main2.detach();
   const history3=new RequestHistory();
   history3.restore(snap2);
   const main3=history3.bind('reload-session','main');

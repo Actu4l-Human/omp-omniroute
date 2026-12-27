@@ -383,9 +383,12 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         const actual=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
         const key=actual.get('authorization')?.match(/^Bearer ([^\s,]+)$/i)?.[1];
         const expectedPath=model.api==='openai-completions'?'/chat/completions':'/responses';
-        if(!base || url?.origin!==base.origin || url.pathname!==`${base.pathname.replace(/\/+$/,'')}${expectedPath}` ||
-          media.id!==model.id || !key || actual.has('x-api-key') || !checkMedia(model,key,media.video,media.audio,media.unsupported)){
-          const reason=new Error(model.api==='openai-completions'
+        const validRoute=!!base && url?.origin===base.origin && url.pathname===`${base.pathname.replace(/\/+$/,'')}${expectedPath}` &&
+          media.id===model.id && !!key && !actual.has('x-api-key');
+        if(!validRoute || !checkMedia(model,key,media.video,media.audio,media.unsupported)){
+          const reason=new Error(!validRoute
+            ?`OmniRoute ${model.api==='openai-completions'?'Chat Completions':'Responses'} media request was denied because the route, model ID, or Bearer credential did not match this registration.`
+            :model.api==='openai-completions'
             ?(media.audio || media.unsupported
               ?'OmniRoute Chat Completions routes do not support inline audio or file attachments. Use a fresh verified Responses model (OMNIROUTE_MULTIMODAL=true and verified_audio_input) for audio.'
               :'OmniRoute video input requires OMNIROUTE_MULTIMODAL=true and a fresh verified Chat Completions model (verified_video_input) for this credential. Refresh the catalog before sending video.')

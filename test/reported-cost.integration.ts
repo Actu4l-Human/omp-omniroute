@@ -616,7 +616,7 @@ type BoundSession={
   tree:()=>Promise<void>;
   switchTo:(nextId:string)=>Promise<void>;
   start:()=>Promise<void>;
-  shutdown:()=>Promise<void>;
+  shutdown:(reason?:'reload')=>Promise<void>;
 };
 type SelectionHost={sessionManager:SessionManager;current:()=>Model|undefined;setModel:(next:Model)=>Promise<boolean>};
 type BindingOptions={reuseSource?:boolean;deferStart?:boolean;ui?:boolean;isIdle?:()=>boolean;confirm?:()=>Promise<boolean>;storedAuth?:boolean};
@@ -765,11 +765,11 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
           }
           await handlers.get('session_start')!({},ctx);
         },
-        shutdown:async()=>{
+        shutdown:async(reason)=>{
           if(retired)return;
           retired=true;
-          if(active.delete(binding))await handlers.get('session_before_shutdown')?.({},ctx);
-          await handlers.get('session_shutdown')?.({},ctx);
+          if(active.delete(binding) && reason!=='reload')await handlers.get('session_before_shutdown')?.({},ctx);
+          await handlers.get('session_shutdown')?.(reason?{type:'session_shutdown',reason}:{},ctx);
         },
       };
       if(sessionId && !options.deferStart)await binding.start();
@@ -4912,6 +4912,18 @@ test('Chat Completions media fence blocks unattested inline video/audio and perm
     };
     expect((await sendVideo()).stopReason).toBe('stop');
     expect(sentBodies[0]).toContain('"video_url"');
+    // Route/model mismatch on an otherwise attested video model reports route/model/credential mismatch, not verified_video_input!
+    const tamperedEvents=streamSimple(verified,{messages:[{role:'user',content:[{type:'text',text:'Watch'},{type:'video',data:'QUJD',mimeType:'video/mp4'}] as any,timestamp:1}]},{
+      apiKey:'fixture-key',sessionId,signal:AbortSignal.timeout(2500),providerRetryWait:async()=>{},
+      onPayload:payload=>({...(payload as Record<string,unknown>),model:'tampered/other-model'}),
+      fetch:async()=>{sentBodies.push('tampered');return new Response(null,{status:500});},
+    });
+    for await(const _ of tamperedEvents){}
+    const tamperedDenied=await tamperedEvents.result();
+    expect(tamperedDenied.stopReason).toBe('error');
+    expect(tamperedDenied.errorMessage).toMatch(/route, model ID, or Bearer credential did not match/i);
+    expect(tamperedDenied.errorMessage).not.toMatch(/verified_video_input/i);
+    expect(sentBodies).toHaveLength(1);
     // Unattested audio patched onto openai-completions is still fenced with an audio/file message (not verified_video_input)!
     const audioPatched={...verified,input:['text','image','video','audio'] as any};
     const audioDenied=await sendVideo(audioPatched,[{type:'audio',data:'QUJD',mimeType:'audio/wav'}]);
@@ -5010,8 +5022,12 @@ test('OMP 19.8.15 extension hot-reload preserves post-/fresh wire routing for /t
       expect(leaseOwner).toMatch(/^vlo_/);
       expect(leaseCalls).toHaveLength(1);
 
-      // Now simulate OMP 19.8.15 `/reload`: session_shutdown with reason: 'reload' (NO session_before_shutdown!), clearSourceRegistrations, load module graph 2 (`reloadedInstall`), replay session_start!
+      // Attach a concurrent subagent BEFORE reload so main detaches while routes.sessions.size === 2 (final === false)!
+      const sub1=await bind('01965a7d-0800-7000-8000-000000000094',{OMNIROUTE_STICKY_SESSIONS:'true'},discover,'sub',undefined,{reuseSource:true});
+
+      // Now simulate OMP 19.8.15 `/reload`: main shuts down with reason: 'reload' first (final === false), then sub1 shuts down with reason: 'reload' (final === true)!
       await handlers1.get('session_shutdown')!({type:'session_shutdown',reason:'reload'},ctx1);
+      await sub1.shutdown('reload');
       expect(leaseCalls).toHaveLength(1); // Lease NOT released on reload!
 
       const handlers2=new Map<string,Function>(),commands2=new Map<string,any>();

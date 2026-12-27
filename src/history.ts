@@ -113,7 +113,7 @@ export interface RequestInspection {
   readonly diagnosticSignal:AbortSignal|undefined;
   readonly lastRequest:RequestRecord|undefined;
   cancelDiagnostics():void;
-  detach():void;
+  detach(reloading?:boolean):void;
   record(record:RequestRecord,wireSessionId?:string):void;
   select(args:string):HistoryEntry[]|undefined;
 }
@@ -212,8 +212,18 @@ export class RequestHistory {
       get diagnosticSignal(){return binding?(diagnostics??=new AbortController()).signal:undefined;},
       get lastRequest(){return lastRequest;},
       cancelDiagnostics,
-      detach:()=>{
-        if(binding)this.#activeLatest.delete(binding);
+      detach:(reloading=false)=>{
+        if(binding){
+          if(reloading && lastRequest){
+            this.#restoredLatest.delete(key);
+            if(this.#restoredLatest.size>=capacity){
+              const oldest=this.#restoredLatest.keys().next().value;
+              if(oldest!==undefined)this.#restoredLatest.delete(oldest);
+            }
+            this.#restoredLatest.set(key,structuredClone(lastRequest));
+          }
+          this.#activeLatest.delete(binding);
+        }
         binding=undefined;lastRequest=undefined;
         cancelDiagnostics();
       },
