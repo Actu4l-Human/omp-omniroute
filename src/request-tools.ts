@@ -157,7 +157,7 @@ interface ActiveView {
 const widgetContext=(ctx:ExtensionContext)=>ctx.hasUI && ctx.agent?.kind==='main' && (!ctx.mode || ctx.mode==='tui');
 const credentialsGeneration=(ctx:ExtensionContext)=>ctx.modelRegistry.authStorage?.credentials?.generation;
 const selectedOmniRoute=(ctx:ExtensionContext,baseUrl:string)=>{
-  const model=ctx.models?.current();
+  const model=ctx.models.current();
   return model?.provider===PROVIDER && model.baseUrl===baseUrl?model.id:undefined;
 };
 const quotaText=(value:string,key:string)=>redactText(redactCredentials(value,[key])).trim();
@@ -236,7 +236,7 @@ export function registerUsageWidget({pi,add}:ActionHost,provider:Registration,in
     const status=connectivity(provider.state);
     const request=last && last!==view.beforeLatest && last.requestedModel===view.selected?last:undefined;
     const {costLine:cost,quota,rendered}=view;
-    const usage=view.ctx.getContextUsage?.();
+    const usage=view.ctx.getContextUsage();
     const context=usage && usage.contextWindow>0?usage.tokens/usage.contextWindow:undefined;
     const fallback=activity?.overview(view.inspection).fallback;
     const lifetime=mode==='expanded'?cacheLifetime(request?.measurement):undefined;

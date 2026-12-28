@@ -33,7 +33,7 @@ test('effective model inspection follows native context policy, and its tier pre
    pricing:{input:2,output:8,long_context:{threshold:64000,inclusive:true,input:4,output:12}}}]},env);
  const reports:OperationReport[]=[];
  const current=()=>registry.fitContextWindow(registry.find('omniroute',id)!,settings);
- const ctx={models:{current,list:()=>registry.getAvailable()},modelRegistry:registry,getContextBreakdown:async()=>({
+ const ctx={models:{current,list:()=>registry.getAvailable()},modelRegistry:registry,getContextUsage:()=>undefined,getContextBreakdown:async()=>({
    model:current(),contextWindow:current().contextWindow,usedTokens:80000,categories:[],autoCompactBufferTokens:1000,
  })} as unknown as ExtensionContext;
  const op={ctx,config:env,catalog,current:()=>true,catalogCurrent:()=>true,safe:String,hasSecret:()=>false,requests:[],

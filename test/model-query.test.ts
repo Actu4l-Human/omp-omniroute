@@ -53,7 +53,7 @@ test('shortlist drill-in opens the exact local target without another request or
     const h=fixture({object:'list',last_id:'PRIVATE_CURSOR',data:[{id,type,subtype,owned_by:'a',name:'PRIVATE_NAME'},
       {id:'another/missing',owned_by:'b'}]});
     const options:string[][]=[];
-    Object.assign(h.op,{catalog:local,ctx:{models:{current:()=>undefined}},interactive:true,choose:async(_title:string,labels:string[],scope:string)=>{
+    Object.assign(h.op,{catalog:local,ctx:{models:{current:()=>undefined,list:()=>[]},modelRegistry:{getAvailableForProviders:()=>[]}},interactive:true,choose:async(_title:string,labels:string[],scope:string)=>{
       assert.equal(scope,'private');options.push(labels);return labels[0];
     }});
     await runModelQuery(h.op,'');
@@ -72,7 +72,7 @@ test('shortlist drill-in displays sideTurnCache and omitMaxOutputTokens from tru
   const local=mapCatalog({data:[{id:'combo/work',context_length:128000}]},config,
     {'combo/work':{side_turn_cache:'never',omit_max_output_tokens:true}},{trustedOverrides:true,fresh:true});
   const h=fixture({object:'list',data:[{id:'combo/work',owned_by:'combo'}]});
-  Object.assign(h.op,{catalog:local,ctx:{models:{current:()=>undefined}},interactive:true,choose:async(_title:string,labels:string[])=>labels[0]});
+  Object.assign(h.op,{catalog:local,ctx:{models:{current:()=>undefined,list:()=>[]}},interactive:true,choose:async(_title:string,labels:string[])=>labels[0]});
   await runModelQuery(h.op,'');
   const rows=h.reports[0]?.rows.map(r=>r.cells)??[];
   assert.ok(rows.some(([k,v])=>k==='Side-turn cache' && v==='never'));

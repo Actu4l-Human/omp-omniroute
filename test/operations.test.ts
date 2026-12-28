@@ -24,7 +24,7 @@ function fixture(response?:(path:string)=>Response){
   const inspection=new RequestHistory().bind('test-session','main');
   const notices:string[]=[],calls:string[]=[];
   let active=true,credential=key,session='test-session',answer=true;
-  const ctx={mode:'tui',hasUI:true,cwd:process.cwd(),isIdle:()=>true,sessionManager:{getSessionId:()=>session},
+  const ctx={mode:'tui',hasUI:true,cwd:process.cwd(),isIdle:()=>true,models:{current:()=>undefined},sessionManager:{getSessionId:()=>session},
     ui:{notify:(text:string)=>notices.push(text),confirm:async(_title:string,message:string,options:{initialIndex:number})=>{
       assert.equal(options.initialIndex,1);assert.ok(!message.includes(key));return answer;
     }},modelRegistry:{getApiKeyForProvider:async()=>credential}} as unknown as ExtensionCommandContext;

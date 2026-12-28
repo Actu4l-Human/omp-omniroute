@@ -56,7 +56,7 @@ function roleValidation(op:CatalogView,diagnostics:RoleDiagnostics):OperationRep
 function alternatives(op:CatalogView,host:RoleSettings,role:string,targets?:readonly Target[]):Candidate[] {
  // Start with the host's available pool, never its full registry or catalog-only rows.
  const {settings,modules}=host,registry=op.ctx.modelRegistry;
- const models=registry?.getAvailable?.('all')??op.ctx.models?.list?.()??[];
+ const models=registry.getAvailable('all');
  const accepts=settings && modules?.[2]?.getRoleInfo?.(role,settings)?.accepts;
  const disabled=settings && modules?.[3]?.cfgDisabledProviders?.get(settings);
  const mapped=new Map<string,{details:ModelMetadata;efforts?:readonly string[]}>();
@@ -77,7 +77,7 @@ function alternatives(op:CatalogView,host:RoleSettings,role:string,targets?:read
    !/^[^\s,?*\[\]{}]+$/.test(model.id))continue;
   const {details,efforts:gatewayEfforts}=entry;
   // A current model may be ineligible; include it in the comparison, never in the alternatives picker.
-  if(!targets && (disabled?.includes(model.provider) || registry.isSelectorSuppressed?.(selector) ||
+  if(!targets && (disabled?.includes(model.provider) || registry.isSelectorSuppressed(selector) ||
    !roleModelEligible(role,model,accepts,details)))continue;
   const efforts=model.reasoning&&!details.fixedEffort?concreteEfforts.filter(effort=>gatewayEfforts?.includes(effort) &&
    model.thinking?.efforts?.some(level=>level===effort)):[];

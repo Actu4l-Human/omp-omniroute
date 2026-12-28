@@ -96,14 +96,14 @@ const tokens:OperationCommand={
     const rest=mode?trimmed.slice(mode.length).trimStart():trimmed;
     if(rest && !rest.startsWith('--'))throw invalidInput(usage);
     const {values,text}=textArgs(rest,['--model','--reserve','--out'],usage);
-    const active=op.ctx.models?.current?.()??op.ctx.model;
+    const active=op.ctx.models.current();
     const id=values.get('--model')??(active?.provider===PROVIDER?active.id:undefined)??
       (await op.input('omniroute chat model ID (from the model catalog)'))?.trim();
     if(!id)return;
     const {exact:model,meta,selected,current}=preflightTarget(op,id);
     checkModel(op,model,mode!==undefined);
     const entry=op.catalog.models.find(row=>row.id===model && row.kind==='chat');
-    const candidate=current?selected:op.ctx.modelRegistry?.find?.(PROVIDER,model);
+    const candidate=current?selected:op.ctx.modelRegistry.find(PROVIDER,model);
     const live=candidate?.provider===PROVIDER && candidate.id===model && candidate.baseUrl===op.config.baseUrl?candidate:undefined;
     const {limits}=meta;
     const ceiling=limits?.contextWindow??positiveInt(live?.contextWindow)??positiveInt(entry?.contextWindow);

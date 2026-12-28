@@ -1146,7 +1146,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }
   }
   function readiness(ctx:ExtensionContext):boolean {
-    const selected=ctx.models?.current();
+    const selected=ctx.models.current();
     if(registry && !state.routes.guard.registered)return false;
     // v6-session resume guard: sessions persisted before v7.0 may reference retired omniroute-chat.
     if(selected?.provider===PROVIDER && selected.api==='omniroute-chat')return false;

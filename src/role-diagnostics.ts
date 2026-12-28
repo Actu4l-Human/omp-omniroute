@@ -214,7 +214,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
  const discovery=registry?.getProviderDiscoveryState?.(PROVIDER);
  report.localCatalog=state?.lastGood?'last-good':(state?.lastError && state.lastSuccess!==undefined) || discovery?.stale?'stale':
   view?.catalogCurrent || state?.lastSuccess!==undefined?'observed':discovery?.status==='cached'?'cached':'unconfirmed';
- const current=ctx.models?.current?.()??ctx.model;
+ const current=ctx.models.current();
  const safeId=(id:unknown):id is string=>displayModelId(id,secrets) && !view?.hasSecret(id);
  const currentTarget=safeTarget(current,secrets);
  const active=currentTarget && safeId(currentTarget.id)?currentTarget:undefined;
@@ -326,7 +326,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
   let resolved=false;
   // Resolve against the host's eligible models, not a gateway-only pool that
   // could falsely turn an unrelated fallback into the selected model.
-  if(prepared.length<maxRoles && selectors.length && resolver?.resolveModelRoleValue && typeof registry?.getAvailable==='function'){
+  if(prepared.length<maxRoles && selectors.length && resolver?.resolveModelRoleValue){
    available??=registry.getAvailable('all');
    const accepts=settings && modules?.[2]?.getRoleInfo?.(role,settings)?.accepts;
    // These patterns were already expanded, so don't re-expand aliases here.

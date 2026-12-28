@@ -3,7 +3,7 @@ import type {NativeAction} from './native-api.ts';
 
 type Mode='all'|'read'|'none';
 export function toolMode(ctx:ExtensionContext,connected:boolean,blocked:boolean,planning=ctx.sessionModes?.getState().plan.status==='active'):Mode{
-  if(!connected || ctx.models?.current?.()?.supportsTools===false)return 'none';
+  if(!connected || ctx.models.current()?.supportsTools===false)return 'none';
   return blocked || !ctx.hasUI || ctx.mode!=='tui' || ctx.agent?.kind!=='main' || planning?'read':'all';
 }
 

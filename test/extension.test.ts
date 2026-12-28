@@ -14,12 +14,12 @@ function harness(fetchImpl:DiscoveryFetch,selectModel:(model:any)=>Promise<boole
   const timeouts=new Map<number,Function>();let timeoutId=0;let registry:any[]=[];const selections:any[]=[];
   let discoveryKey=settings.OMNIROUTE_API_KEY??env.OMNIROUTE_API_KEY;
   const ctx:any={ui:{notify:(s:string,type:string)=>{notices.push(s);noticeTypes.push(type);},setStatus:(_id:string,status:string)=>statuses.push(status)},isIdle:()=>true,
-    models:{current:()=>ctx.model},
+    models:{current:()=>ctx.model,list:()=>[]},
     setInterval:(f:Function)=>{timers.push(f);return -timers.length;},
     setTimeout:(f:Function)=>{const id=++timeoutId;timeouts.set(id,()=>{timeouts.delete(id);return f();});return id;},
     clearTimer:(id:number)=>{clears++;timeouts.delete(id);},
     sessionManager:{getSessionId:()=>'fixture-session'},
-    modelRegistry:{getApiKeyForProvider:async()=>discoveryKey,hasConcreteAuth:()=>true,
+    modelRegistry:{getApiKeyForProvider:async()=>discoveryKey,hasConcreteAuth:()=>true,isSelectorSuppressed:()=>false,getAvailableForProviders:()=>[],
       refreshDiscoverableProviders:async(ids:string[],strategy:string)=>{
         assert.deepEqual(ids,['omniroute']);assert.equal(strategy,'online');
         try {registry=(await provider.fetchDynamicModels(discoveryKey)).map((model:any)=>({...model,provider:'omniroute'}));} catch { /* OMP retains last-good rows. */ }
@@ -761,7 +761,7 @@ test('rebinds an idle selected OmniRoute model after refreshing cached transport
   const next={provider:'omniroute',id:'m',api:'omniroute-chat'};
   const pi:any={registerProvider:(_n:string,p:any)=>provider=p,registerCommand:()=>{},on:(n:string,f:Function)=>handlers.set(n,f),setModel:async(m:any)=>{selected=m;return true;}};
   await installOmniRoute(pi,{...env,OMNIROUTE_REPORTED_COST:'true'},async()=>new Response('{"data":[{"id":"m"}]}'),(()=>{throw new Error('not used');}));
-  const ctx:any={...h.ctx,model:{provider:'omniroute',id:'m',api:'openai-completions'},models:{current:()=>ctx.model},isIdle:()=>true,
+  const ctx:any={...h.ctx,model:{provider:'omniroute',id:'m',api:'openai-completions'},models:{current:()=>ctx.model,list:()=>[]},isIdle:()=>true,
     modelRegistry:{...h.ctx.modelRegistry,refreshDiscoverableProviders:async()=>{await provider.fetchDynamicModels('test-key');},find:()=>next}};
   await handlers.get('session_start')!({},ctx);
   assert.equal(selected,next);
@@ -772,7 +772,7 @@ test('refresh rebinds changed metadata only while idle after successful discover
   const h=harness(fetchImpl);
   const handlers=new Map<string,Function>();let provider:any;
   let current={provider:'omniroute',id:'m',api:'openai-completions',input:['text'],cost:{input:1,output:2}};
-  const ctx:any={...h.ctx,model:structuredClone(current),models:{current:()=>ctx.model},isIdle:()=>idle,
+  const ctx:any={...h.ctx,model:structuredClone(current),models:{current:()=>ctx.model,list:()=>[]},isIdle:()=>idle,
     modelRegistry:{...h.ctx.modelRegistry,refreshDiscoverableProviders:async()=>{
       try {await provider.fetchDynamicModels('test-key');} catch { /* OMP retains last-good rows. */ }
     },find:()=>structuredClone(current)}};
@@ -799,7 +799,7 @@ test('refresh ignores resolver identity without resolving credentials but retain
   const handlers=new Map<string,Function>();let provider:any;let selections=0;let resolutions=0;
   const resolveHeaders=async()=>{resolutions++;return {Authorization:'Bearer fixture-key'};};
   let current:any={provider:'omniroute',id:'m',api:'openai-completions',headers:{'X-Fixture':'first'},resolveHeaders};
-  const ctx:any={...h.ctx,model:{...current},models:{current:()=>ctx.model},
+  const ctx:any={...h.ctx,model:{...current},models:{current:()=>ctx.model,list:()=>[]},
     modelRegistry:{...h.ctx.modelRegistry,refreshDiscoverableProviders:async()=>{await provider.fetchDynamicModels('test-key');},
       find:()=>({...current,...(current.resolveHeaders?{resolveHeaders:async()=>resolveHeaders()}: {})})}};
   const pi:any={registerProvider:(_name:string,p:any)=>provider=p,registerCommand:()=>{},

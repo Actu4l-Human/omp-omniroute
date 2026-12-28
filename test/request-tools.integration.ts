@@ -39,7 +39,7 @@ function observed(requested:string,failed=false) {
 async function display(inspection:RequestInspection,exercise:(term:TestTerminal,screen:()=>string,size:Signal<{columns:number;rows:number}>)=>void,initial?:'cache'){
   const size=signal({columns:112,rows:34});
   let failure:unknown;
-  const ctx={hasUI:true,mode:'tui',ui:{custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{
+  const ctx={hasUI:true,mode:'tui',getContextUsage:()=>undefined,ui:{custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{
     const {promise,resolve}=Promise.withResolvers<void>();
     const root=await factory({size},undefined,undefined,resolve);
     const term=createTestTerminal(()=>({layer:root}),size());
@@ -470,7 +470,7 @@ function widget(options:{enabled?:boolean;alerts?:boolean;activity?:Activity}={}
   let resolveKey:((value:string)=>void)|undefined;
   let hold=false,idle=true;
   const prompts:Prompt[]=[];
-  const input={mode:'tui',hasUI:true,agent:{kind:'main'},models:{current:()=>model},isIdle:()=>idle,
+  const input={mode:'tui',hasUI:true,agent:{kind:'main'},models:{current:()=>model},getContextUsage:()=>undefined,isIdle:()=>idle,
     sessionManager:{getSessionId:()=>session},modelRegistry:{authStorage:{credentials:{get generation(){return generation;}}},
       getApiKeyForProvider:async(_provider:string,id:string)=>{
         expect(id).toBe(wire);apiReads++;

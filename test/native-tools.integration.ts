@@ -56,7 +56,7 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
     }};
   const ctx={mode:options.mode??'tui',hasUI:true,toolContext:{hasUI:true},cwd:options.cwd??process.cwd(),agent:{kind:'main'},isIdle:()=>false,
     models:{current:()=>selected},sessionManager:{getSessionId:()=>session,getSessionFile:()=>options.file,ensureOnDisk:options.ensureOnDisk},
-    modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],getApiKeyForProvider:async()=>active},
+    modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],find:()=>undefined,getApiKeyForProvider:async()=>active},
     ui:{getLinkClicksAvailable:()=>false,notify:(message:string)=>notices.push(message),confirm:async(_title:string,message:string)=>{prompts.push(message);return true;},
       approve:async({full,session:grant,grants}:any)=>{
         prompts.push(full);if(grant||grants)throw new Error('no remembered grants');return 'once';}}} as unknown as ExtensionContext;

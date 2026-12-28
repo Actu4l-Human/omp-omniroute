@@ -374,7 +374,7 @@ test('approved music saves inline audio while billing the same confirmed charge 
   ] as const){
     const inspection=new RequestHistory().bind('music-session','main'),notices:string[]=[],bills:number[]=[];
     const output=`${scenario}.wav`,config=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1',OMNIROUTE_MEDIA:'true',OMNIROUTE_AGENT_TOOLS:'approved'});
-    const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,agent:{kind:'main'},toolContext:{hasUI:true},
+    const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,agent:{kind:'main'},toolContext:{hasUI:true},models:{current:()=>undefined},
       sessionManager:{getSessionId:()=> 'music-session'},ui:{confirm:async()=>true,notify:(text:string)=>notices.push(text)},
       modelRegistry:{getApiKeyForProvider:async()=>key}} as unknown as ExtensionContext;
     const provider={inspection,ownsSource:()=>true,ownsCatalog:()=>true,wireSessionId:()=>undefined,
@@ -412,7 +412,7 @@ test('a confirmed sound request stops at the gateway permission denial without s
     OMNIROUTE_BACKGROUND_JOBS:'true'});
   let confirms=0,requests=0;
   let outcome:Promise<string>|undefined;
-  const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,agent:{kind:'main'},toolContext:{hasUI:true},
+  const ctx={mode:'tui',hasUI:true,cwd,isIdle:()=>true,agent:{kind:'main'},toolContext:{hasUI:true},models:{current:()=>undefined},
     startAsyncJob:(_name:string,start:(task:{signal:AbortSignal;reportProgress:()=>Promise<void>})=>Promise<string>)=>{
       outcome=start({signal:new AbortController().signal,reportProgress:async()=>{}});
       return 'fixture-sound-job';

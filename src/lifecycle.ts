@@ -200,9 +200,9 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
     const registry=ctx.modelRegistry;
     // Node adapter fixtures do not load the Bun SDK. A real host must supply
     // the routed formatter, including its upstream and literal-suffix rules.
-    if(process.versions.bun && (!modelResolver || typeof registry.isSelectorSuppressed!=='function'))return 'unverified';
+    if(process.versions.bun && !modelResolver)return 'unverified';
     const selector=modelResolver?.formatModelStringWithRouting(row)??`${row.provider}/${row.id}`;
-    if(registry.isSelectorSuppressed?.(selector))return 'cooldown';
+    if(registry.isSelectorSuppressed(selector))return 'cooldown';
   }
 
   function chatRow(ctx:ExtensionContext,selected:Model):Model|'missing'|'incompatible'|'alias'|'unknown' {

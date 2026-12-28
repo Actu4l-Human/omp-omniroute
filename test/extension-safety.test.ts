@@ -16,7 +16,7 @@ async function install(t:TestContext,rows:unknown[],key='fixture-key',hasUI=fals
   };
   const ctx:any={
     ui:{notify:(message:string)=>notices.push(message),setStatus:(_id:string,status?:string)=>{if(status)notices.push(status);}},hasUI,isIdle:()=>true,
-    models:{current:()=>registry[0]},sessionManager:{getSessionId:()=>'fixture-session'},
+    models:{current:()=>registry[0],list:()=>[]},sessionManager:{getSessionId:()=>'fixture-session'},
     setInterval:(callback:Function)=>handlers.set('interval',callback),clearTimer:()=>handlers.delete('interval'),
     modelRegistry:{
       getApiKeyForProvider:async()=>key,

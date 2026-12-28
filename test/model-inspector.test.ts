@@ -41,7 +41,7 @@ test('the native snapcompact preference in inspection is not a new remote compac
 
 test('local inspection does not project a cached, foreign or duplicate host row',()=>{
   const target={id,speech:false};
-  const ctx={models:{list:()=>[registered],current:()=>undefined}} as unknown as ExtensionContext;
+  const ctx={models:{list:()=>[registered],current:()=>undefined},modelRegistry:{isSelectorSuppressed:()=>false}} as unknown as ExtensionContext;
   const base={baseUrl:config.baseUrl,current:()=>true};
   for(const availability of ['cached','incomplete','unverified'] as const){
     const entry=inspectLocalModel(ctx,catalog,target,{...base,availability,

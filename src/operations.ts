@@ -283,7 +283,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
     (!tool || ctx.agent?.kind==='main' && ctx.toolContext?.hasUI===true) &&
     (!(tool || followUp) || ctx.sessionModes?.getState().plan.status!=='active');
   if(followUp && (!monitor || !config.remoteAgents || !config.jobs || config.noLog || !interactive() || ctx.agent?.kind!=='main'))return;
-  if(tool && ctx.models?.current?.()?.supportsTools===false){
+  if(tool && ctx.models.current()?.supportsTools===false){
     warning('The selected model does not support tool calls.');return;
   }
   if(tool && (config.nativeTools==='off' || tool.access==='paid' && (config.nativeTools!=='approved'||!interactive()))){
