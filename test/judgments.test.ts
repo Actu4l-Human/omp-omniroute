@@ -98,6 +98,13 @@ test('maps Drex 2.0/1.1, Ollama Cloud, multimodal System One vision, and explici
   assert.match(byId.get('combo/judge-router')!.name,/\[price variable\]/);
 });
 
+test('judge names carry one short state marker instead of the full request-format rule',async()=>{
+  const found=await discover([systemone('typesafe/jev-latest'),decisions(luna)]);
+  assert.equal(found.systemone[0]!.name,'typesafe/jev-latest [state: string or object] [price unknown]');
+  assert.doesNotMatch(found.systemone[0]!.name,/nonempty string or record|wrap arrays/);
+  assert.doesNotMatch(found.decisions[0]!.name,/\[state:/);
+});
+
 test('routes openrouter/* SystemOne judges to stencil-systemone as text-only (v1SystemOneSchema rejects array state) with custom:true fallback to typesafe',async()=>{
   const rows=[
     {id:'openrouter/google/gemini-decision-1',api_format:'systemone',type:'decisions',owned_by:'openrouter',input_modalities:['text','image']},
