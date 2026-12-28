@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {readConfig} from '../src/catalog.ts';
-import {GatewayError} from '../src/gateway.ts';
+import {GatewayError,requestOperation} from '../src/gateway.ts';
 import {managementCommands,runCacheHealth,runCacheStats,runComboHealth,runRouteExplain,runSearchAnalytics,runUsageByRun} from '../src/management.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 
@@ -9,6 +9,7 @@ function mockOp(opts:{managementApi?:boolean;confirm?:boolean;interactive?:boole
   const calls:[string,unknown][]=[];
   const reports:OperationReport[]=[];
   const notices:[string,string|undefined][]=[];
+  const confirmations:string[]=[];
   const config=readConfig({
     OMNIROUTE_BASE_URL:'https://fixture.invalid/v1',
     ...(opts.managementApi?{OMNIROUTE_MANAGEMENT_API:'true'}:{}),
@@ -18,6 +19,7 @@ function mockOp(opts:{managementApi?:boolean;confirm?:boolean;interactive?:boole
       ui:{confirm:async()=>opts.confirm??true},
       sessionModes:{getState:()=>({plan:{status:'inactive'}})}},
     config,
+    scopedResilienceReset:true,
     interactive:opts.interactive??true,
     fromTool:false,
     background:false,
@@ -28,14 +30,15 @@ function mockOp(opts:{managementApi?:boolean;confirm?:boolean;interactive?:boole
     hasSecret:(v:string)=>v.includes('secret-key'),
     safe:(v:unknown)=>String(v??'').slice(0,160),
     notify:(msg:string,level?:string)=>{notices.push([msg,level]);},
-    confirm:async()=>opts.confirm??true,
+    confirm:async(title:string,detail:string)=>{confirmations.push(`${title}\n${detail}`);return opts.confirm??true;},
     report:async(r:OperationReport)=>{reports.push(r);},
-    request:async(path:string,options?:unknown)=>{
+    request:async(path:string,options?:unknown,ready?:()=>boolean)=>{
+      if(ready && !ready())throw new GatewayError('No gateway request was sent','config');
       calls.push([path,options]);
       return opts.respond?opts.respond(path,options):{ok:true,hits:42};
     },
   } as unknown as Operation;
-  return {op,calls,reports,notices};
+  return {op,calls,reports,notices,confirmations};
 }
 
 test('management handlers refuse when OMNIROUTE_MANAGEMENT_API is false',async()=>{
@@ -52,7 +55,6 @@ test('management handlers refuse when OMNIROUTE_MANAGEMENT_API is false',async()
 });
 
 test('management handlers query exact endpoints with safe defaults and confirmation for DELETE',async()=>{
-  assert.equal(managementCommands.length,6);
   const h=mockOp({managementApi:true,respond:(path)=>{
     if(path==='api/usage/combo-health')return {combos:[{name:'fast-combo',status:'healthy',latencyMs:120}]};
     return {requests:5,secretLeak:'secret-key',nested:{hitRate:0.92}};
@@ -255,4 +257,77 @@ test('usage by-run maps OmniRoute costLedger fields, fallback names, and <lane>/
   }
   assert.equal(badRun.calls.length,0);
   assert.equal(badRun.notices.length,10);
+});
+
+function routeReset(){
+  const command=managementCommands.find(c=>c.name==='route reset');
+  assert.ok(command,'route reset is available as a management command');
+  return command.run;
+}
+
+test('route reset refuses without opt-in, outside a terminal, or when declined',async()=>{
+  const run=routeReset();
+  const off=mockOp();
+  await run(off.op,'codex');
+  assert.match(off.notices[0]?.[0]??'',/management observability is disabled/);
+  assert.deepEqual(off.confirmations,[]);
+  assert.deepEqual(off.calls,[]);
+
+  const rpc=mockOp({managementApi:true});
+  Object.assign(rpc.op.ctx,{mode:'rpc'});
+  await run(rpc.op,'codex');
+  assert.match(rpc.notices[0]?.[0]??'',/requires an idle main OMP terminal/);
+  assert.deepEqual(rpc.confirmations,[]);
+  assert.deepEqual(rpc.calls,[]);
+
+  const declined=mockOp({managementApi:true,confirm:false});
+  await run(declined.op,'codex');
+  assert.match(declined.confirmations[0]??'',/codex/);
+  assert.deepEqual(declined.calls,[]);
+});
+
+test('approved route reset confirms its exact scope and reports the scoped POST result',async()=>{
+  const run=routeReset();
+  const sent:unknown[]=[];
+  const h=mockOp({managementApi:true,respond:(path,options)=>requestOperation(h.op.config,'fixture-key',async(url,init)=>{
+    sent.push([new URL(String(url)).pathname,init?.method,JSON.parse(String(init?.body))]);
+    return Response.json({ok:true,resetCount:0,message:'Reset 0 circuit breaker(s) and model lockouts'});
+  },path,options as Parameters<typeof requestOperation>[4])});
+  await run(h.op,'codex --connection conn_1 --model "vendor/model:small"');
+  assert.equal(h.confirmations.length,1);
+  for(const text of ['codex','conn_1','vendor/model:small','circuit-breaker','lock','gateway'])assert.ok(h.confirmations[0].includes(text),text);
+  assert.deepEqual(sent,[['/api/resilience/reset','POST',{provider:'codex',connectionId:'conn_1',model:'vendor/model:small'}]]);
+  assert.deepEqual(h.reports[0]?.rows.map(r=>r.cells),[
+    ['ok','yes'],['resetCount','0'],['message','Reset 0 circuit breaker(s) and model lockouts'],
+  ]);
+});
+
+test('route reset rejects invalid or secret scopes and rechecks eligibility before dispatch',async()=>{
+  const run=routeReset();
+  const h=mockOp({managementApi:true});
+  for(const args of ['','--model mod','codex --model','codex --unknown x','codex --connection c1 --connection c2',
+    'codex --model " "','codex --connection --model m','secret-key','codex --connection secret-key','codex --model secret-key',
+    'codex --model '+ 'm'.repeat(1024)])await run(h.op,args);
+  assert.deepEqual(h.confirmations,[]);
+  assert.deepEqual(h.calls,[]);
+  assert.doesNotMatch(JSON.stringify(h.notices),/secret-key/);
+  h.op.confirm=async()=>{Object.assign(h.op.ctx,{isIdle:()=>false});return true;};
+  await assert.rejects(run(h.op,'codex'),/No gateway request was sent/);
+  assert.deepEqual(h.calls,[]);
+});
+
+test('route reset keeps management-key errors friendly and reports empty success',async()=>{
+  const run=routeReset();
+  for(const [status,message] of [[401,/requires authentication/],[403,/management-scoped API key/],[400,/HTTP 400/]] as const){
+    const h=mockOp({managementApi:true,respond:(path,options)=>requestOperation(h.op.config,'fixture-key',async()=>
+      Response.json({error:'private response detail'},{status}),path,options as Parameters<typeof requestOperation>[4])});
+    await assert.rejects(run(h.op,'codex'),error=>error instanceof GatewayError && error.status===status &&
+      message.test(error.message) && !error.message.includes('private response detail'));
+  }
+  for(const [status,body] of [[200,null],[200,''],[204,null]] as const){
+    const h=mockOp({managementApi:true,respond:(path,options)=>requestOperation(h.op.config,'fixture-key',async()=>
+      new Response(body,{status}),path,options as Parameters<typeof requestOperation>[4])});
+    await run(h.op,'codex');
+    assert.deepEqual(h.reports[0]?.rows.map(r=>r.cells),[['Result','Completed']]);
+  }
 });

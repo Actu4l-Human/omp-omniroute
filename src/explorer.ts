@@ -41,6 +41,41 @@ function visibleChat(op:Operation):ChatIndex {
   return rows;
 }
 const isCurrent=(op:Operation)=>!op.signal.aborted && op.current();
+const mediaComboSyntax=/^[A-Za-z0-9][A-Za-z0-9_.:-]*(?:\/[A-Za-z0-9_.:-]+)*$/;
+
+export function validMediaComboName(op:Operation,name:string):boolean {
+  return name.length<=128 && mediaComboSyntax.test(name) && !op.hasSecret(name) && op.safe(name,128)===name;
+}
+
+async function readComboRows(op:Operation):Promise<unknown[]|undefined> {
+  const payload=asRecord(await op.request('combos'));
+  if(!isCurrent(op))return;
+  if(!Array.isArray(payload?.data))throw new GatewayError('Invalid omniroute combo list','invalid-shape');
+  return payload.data;
+}
+
+function hasComboName(row:unknown):row is Record<string,unknown>&{name:string} {
+  const name=asRecord(row)?.name;
+  return typeof name==='string' && name.length>0;
+}
+
+export async function verifyStoredCombo(op:Operation,name:string):Promise<boolean> {
+  let found=false;
+  try{
+    const rows=await readComboRows(op);
+    if(!rows || !isCurrent(op))return false;
+    for(const row of rows){
+      if(!hasComboName(row))throw new GatewayError('Invalid omniroute combo row','invalid-shape');
+      if(row.name===name)found=true;
+    }
+  }catch{
+    if(isCurrent(op))op.notify(`Could not confirm a stored combo named "${name}". No media request sent.`,'warning');
+    return false;
+  }
+  if(!found)op.notify(`No stored combo named "${name}". The gateway would read it as a provider/model ID.`,'warning');
+  return found;
+}
+
 async function publish(op:Operation,report:OperationReport):Promise<void> {
   if(isCurrent(op))await op.report(report);
 }
@@ -141,13 +176,11 @@ async function inspectCombos(op:Operation,args:string):Promise<void> {
     if(isCurrent(op))op.notify(notFound,'warning');
     return;
   }
-  const payload=asRecord(await op.request('combos'));
-  if(!isCurrent(op))return;
-  if(!Array.isArray(payload?.data))throw new GatewayError('Invalid omniroute combo list','invalid-shape');
+  const entries=await readComboRows(op);
+  if(!entries || !isCurrent(op))return;
   const combos=new Map<string,Combo>();
-  for(const raw of payload.data){
-    const item=asRecord(raw);
-    if(typeof item?.name!=='string' || combos.has(item.name))continue;
+  for(const item of entries){
+    if(!hasComboName(item) || combos.has(item.name))continue;
     const visible=chat.get(item.name);
     if(visible?.metadata.raw.owned_by!=='combo')continue;
     combos.set(item.name,{name:item.name,chat:visible,strategy:literal(item.strategy,strategies)??unknown,

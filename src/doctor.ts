@@ -22,6 +22,7 @@ export interface DoctorReport {
  native?:Awaited<ReturnType<typeof nativeDiagnostics>>;
  checks:ReportCheck[];version?:string;modelCount?:number;overrides?:DoctorOverrides;roles?:RoleDiagnostics;gateway:GatewayEvidence;
  health?:{total:number;states:Record<string,number>;coverage:{catalog:number;matched:number;unobserved:number;healthOnly:number}};
+ share?:true;
 }
 
 const healthStates:Record<string,true>={ok:true,cooling:true,disabled:true,unavailable:true,unknown:true,blocked:true};
@@ -283,32 +284,67 @@ async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:Doctor
  };
 }
 
-export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string,roleContext?:Runtime):Promise<DoctorReport>{
+function scrubDoctorReport(report:DoctorReport,endpoint:URL|null,secrets:readonly (string|undefined)[]){
+ let pattern:RegExp|undefined;
+ if(endpoint){
+  const {origin,host,hostname,port}=endpoint,path=endpoint.pathname.replace(/\/+$/,'');
+  const prefix=path.endsWith('/v1')?path.slice(0,-3):'';
+  const bareHost=hostname.startsWith('[')?hostname.slice(1,-1):hostname;
+  const literal=(value:string)=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const longest=(values:string[])=>[...new Set(values)].filter(Boolean).sort((a,b)=>b.length-a.length).map(literal);
+  // The public /v1 path is not private, and a short hostname must not match inside an ordinary word.
+  const fragments=[...longest(path==='/v1'?[origin]:[origin+path,origin]),
+   ...longest([host,hostname,bareHost]).map(value=>`(?<![A-Za-z0-9.-])${value}(?![A-Za-z0-9-])`),
+   ...longest(path==='/v1'?[]:[path,prefix]).map(value=>`${value}(?![A-Za-z0-9_-])`)];
+  if(port)fragments.push(`(?<!\\d)${port}(?!\\d)`);
+  pattern=new RegExp(fragments.join('|'),'gi');
+ }
+ // Walk the completed evidence, including nested role and tool diagnostics, before either renderer receives it.
+ function scrub(node:object){
+  for(const field of Object.keys(node)){
+   const value:unknown=Reflect.get(node,field);
+   if(typeof value==='string'){
+    const clean=redactCredentials(pattern?value.replace(pattern,'[hidden]'):value,secrets);
+    if(clean!==value)Reflect.set(node,field,clean);
+   }else if(value && typeof value==='object')scrub(value);
+  }
+ }
+ scrub(report);
+}
+
+export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string,roleContext?:Runtime,mode?:'share'):Promise<DoctorReport>{
  const permissions:GatewayEvidence['permissions']={models:'not-tested',health:'not-tested',sessions:'not-tested',
   'self-usage':'not-tested',usage:'not-tested','self-status':'not-tested'};
  const report:DoctorReport={checks:[],gateway:{inference:'not-tested',bearer:'unconfirmed',permissions}};
  const secrets=[key,envKey];
  const catalogIds=new Set<string>();
  let roleCatalog:RoleCatalog|undefined;
+ let endpointEvidence:{url:URL;check:ReportCheck;transport:string}|undefined;
  async function finish(){
-  if(!roleContext)return report;
-  try{
-   const roles=await describeRoles(roleContext,config,secrets,roleCatalog);
-   report.roles=roles;
-   const issues=!!roles.current?.issues.length || roles.preset?.state==='missing' ||
-    roles.assignments.some(row=>row.selectors.some(selector=>selector.issues.length) || row.presetOverride==='shadowed');
-   report.checks.push({id:'roles',status:issues?'warning':roles.settings==='unavailable'?'unavailable':'ok',message:
-    (roles.settings==='unavailable'?'Effective OMP role settings are unavailable in this host. ':'')+
-    'OmniRoute selections only. Catalog absence means not visible to this key, not proven global removal. A resolved model is a local candidate, not proof of inference. No selections were changed.'});
-  }catch{
-   report.checks.push({id:'roles',status:'unavailable',message:'Could not read current OMP role diagnostics.'});
+  if(roleContext){
+   try{
+    const roles=await describeRoles(roleContext,config,secrets,roleCatalog);
+    report.roles=roles;
+    const issues=!!roles.current?.issues.length || roles.preset?.state==='missing' ||
+     roles.assignments.some(row=>row.selectors.some(selector=>selector.issues.length) || row.presetOverride==='shadowed');
+    report.checks.push({id:'roles',status:issues?'warning':roles.settings==='unavailable'?'unavailable':'ok',message:
+     (roles.settings==='unavailable'?'Effective OMP role settings are unavailable in this host. ':'')+
+     'OmniRoute selections only. Catalog absence means not visible to this key, not proven global removal. A resolved model is a local candidate, not proof of inference. No selections were changed.'});
+   }catch{
+    report.checks.push({id:'roles',status:'unavailable',message:'Could not read current OMP role diagnostics.'});
+   }
+   try{
+    report.native=await nativeDiagnostics(roleContext,config,report,roleCatalog);
+    report.checks.push({id:'native-tools',status:report.native.agentTools.active?'ok':'unavailable',
+     message:'See native for configured gates, discovered model counts and active tools. A local registration is not proof of inference access.'});
+   }catch{
+    report.checks.push({id:'native-tools',status:'unavailable',message:'This OMP session could not report native tool availability.'});
+   }
   }
-  try{
-   report.native=await nativeDiagnostics(roleContext,config,report,roleCatalog);
-   report.checks.push({id:'native-tools',status:report.native.agentTools.active?'ok':'unavailable',
-    message:'See native for configured gates, discovered model counts and active tools. A local registration is not proof of inference access.'});
-  }catch{
-   report.checks.push({id:'native-tools',status:'unavailable',message:'This OMP session could not report native tool availability.'});
+  if(mode==='share'){
+   scrubDoctorReport(report,endpointEvidence?.url??URL.parse(config.baseUrl),secrets);
+   if(endpointEvidence)endpointEvidence.check.message=`Configured API endpoint: hidden (${endpointEvidence.transport}).`;
+   report.share=true;
   }
   return report;
  }
@@ -318,7 +354,9 @@ export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typ
   const loopback=['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname);
   const transport=endpoint.protocol==='https:'?'HTTPS':loopback?'loopback HTTP':'trusted-network HTTP (unencrypted)';
   const display=redactText(redactCredentials(endpoint.toString(),secrets));
-  report.checks.push({id:'endpoint',status:endpoint.protocol==='https:' || loopback?'ok':'warning',message:`Configured API endpoint: ${display} (${transport}).`});
+  const check:ReportCheck={id:'endpoint',status:endpoint.protocol==='https:' || loopback?'ok':'warning',message:`Configured API endpoint: ${display} (${transport}).`};
+  report.checks.push(check);
+  if(mode==='share')endpointEvidence={url:endpoint,check,transport};
  }catch{report.checks.push({id:'endpoint',status:'error',message:'Invalid configured API endpoint; use an HTTP(S) /v1 URL without credentials, query, or fragment. Inference was not tested.'});endpointValid=false;}
  let overrides:ModelOverrides|undefined;
  if(config.overridesFile){

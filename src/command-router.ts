@@ -1,6 +1,7 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type {FeatureOptions} from './catalog.ts';
 import {actionEffect,effectDescription} from './action-effects.ts';
+import {managementDisabledMessage} from './gateway.ts';
 import {completeOmniRouteArguments,type ComposerSnapshot} from './composer.ts';
 
 const topics={
@@ -93,6 +94,9 @@ export function createCommandRouter(pi:ExtensionAPI){
       const [sub,args]=split(tail),path=`${group} ${sub}`;
       if(group==='model' && (sub==='--' || sub==='--health'))return invoke(group,tail,ctx);
       if(actions.has(path))return invoke(path,args??'',ctx);
+      if(path==='route reset' && actions.has('route')){
+        ctx.ui.notify(managementDisabledMessage,'warning');return;
+      }
       if(path==='memory check' || group==='memory' && !actions.has('memory search') && sub==='search' && args?.trim()==='local'){
         ctx.ui.notify('Use native /memory for status and /settings → Memory for configuration.','info');return;
       }

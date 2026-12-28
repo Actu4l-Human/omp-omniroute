@@ -534,20 +534,51 @@ test('native upscale uses separate approvals for metadata and the exact local im
 });
 
 test('OCR supports named combos via combo/<name> and --combo <name>',async()=>{
-  const calls:unknown[]=[];
+  for(const selector of ['combo/my-ocr-combo','--combo my-ocr-combo']){
+    const f=fixture(async(_path,options)=>{
+      assert.equal(asRecord(options?.body)?.model,'my-ocr-combo');
+      return {pages:[{index:0,markdown:'Combo extracted text'}]};
+    });
+    await ocr(f.op,`${selector} scan.png out.md`);
+    assert.deepEqual(f.events.filter(event=>/^(GET|POST):/.test(event)),['POST:ocr']);
+    assert.equal(f.saved.get('out.md'),'Combo extracted text\n');
+  }
+});
+
+for(const [syntax,invoke] of [
+  ['prefix',(op:Operation)=>ocr(op,'combo/team/scan scan.png out.md')],
+  ['flag',(op:Operation)=>ocr(op,'--combo team/scan scan.png out.md')],
+  ['tool',(op:Operation)=>documentActions.find(action=>action.name==='omniroute_ocr')!.run(op,
+    {model:'combo/team/scan',input:'scan.png',output:'out.md'})],
+] as const)test(`OCR resolves a stored slashed combo via ${syntax} before approval`,async()=>{
   const f=fixture(async(path,options)=>{
-    calls.push({path,body:options?.body});
+    if(path==='combos')return {data:[{name:'team/scan'}]};
+    assert.equal(asRecord(options?.body)?.model,'team/scan');
     return {pages:[{index:0,markdown:'Combo extracted text'}]};
   });
-  await ocr(f.op,'combo/my-ocr-combo scan.png out.md');
+  await invoke(f.op);
+  assert.match(f.events.find(event=>event.startsWith('approve:'))??'',/stored combo:? team\/scan/i);
+  assert.equal(f.events[0],'GET:combos');
+  assert.deepEqual(f.events.filter(event=>/^(GET|POST):/.test(event)),['GET:combos','POST:ocr']);
   assert.equal(f.saved.get('out.md'),'Combo extracted text\n');
-  assert.equal((calls[0] as {body:{model:string}}).body.model,'my-ocr-combo');
+});
 
-  const f2=fixture(async(path,options)=>{
-    calls.push({path,body:options?.body});
-    return {pages:[{index:0,markdown:'Flag combo text'}]};
-  });
-  await ocr(f2.op,'--combo my-ocr-combo scan.png out2.md');
-  assert.equal(f2.saved.get('out2.md'),'Flag combo text\n');
-  assert.equal((calls[1] as {body:{model:string}}).body.model,'my-ocr-combo');
+for(const [scenario,list,refusal] of [
+  ['missing',()=>({data:[]}),/no stored combo.*mistral\/mistral-ocr-latest.*provider\/model ID/i],
+  ['unreadable',()=>{throw new Error('HTTP 403: private upstream detail');},/could not confirm.*stored combo.*mistral\/mistral-ocr-latest/i],
+  ['malformed',()=>({data:{name:'mistral/mistral-ocr-latest'}}),/could not confirm.*stored combo.*mistral\/mistral-ocr-latest/i],
+] as const)test(`OCR refuses a ${scenario} slashed combo without an upload`,async()=>{
+  const f=fixture(async()=>list());
+  await ocr(f.op,'combo/mistral/mistral-ocr-latest scan.png out.md');
+  assert.match(f.notifications.join(' '),refusal);
+  assert.doesNotMatch(f.notifications.join(' '),/private upstream detail/);
+  assert.deepEqual(f.events,['GET:combos']);
+  assert.equal(f.saved.size,0);
+});
+
+for(const name of ['a//b','/a','a/',`a/${'b'.repeat(127)}`])test(`OCR rejects malformed combo ${name}`,async()=>{
+  const f=fixture(async()=>assert.fail('malformed combos must not reach the gateway'));
+  await ocr(f.op,`--combo ${name} scan.png out.md`);
+  assert.match(f.notifications.join(' '),/usage:|choose an exact OCR model/i);
+  assert.deepEqual(f.events,[]);
 });

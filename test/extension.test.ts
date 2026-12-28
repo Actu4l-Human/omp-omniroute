@@ -1693,3 +1693,53 @@ test('a gateway echo of an API key containing C1 controls is still redacted',asy
   assert.match(shown,/"note"/);assert.ok(!shown.includes('sk-echosecret'));assert.match(shown,/echo \[redacted\]/);
   await h.handlers.get('session_shutdown')!({},h.ctx);
 });
+
+test('route reset relies on the current authenticated catalog deployment version and does not probe on refusal',async()=>{
+  let version:string|undefined='3.8.57';
+  const requests:[string,string|undefined,string|null][]=[];
+  const h=harness(async(url,init)=>{
+    const path=new URL(String(url)).pathname;
+    requests.push([path,init?.method,new Headers(init?.headers).get('authorization')]);
+    if(path==='/v1/models')return Response.json({data:[{id:'codex/model'}],gatewayVersion:'3.8.58'},
+      {headers:version===undefined?{}:{'X-OmniRoute-Version':version}});
+    assert.equal(path,'/api/resilience/reset');
+    assert.deepEqual(JSON.parse(String(init?.body)),{provider:'codex'});
+    return Response.json({ok:true,resetCount:1,message:'Reset 1 circuit breaker(s) and model lockouts'});
+  },async()=>true,{OMNIROUTE_MANAGEMENT_API:'true'});
+  let confirmations=0,approve=false;
+  Object.assign(h.ctx,{mode:'tui'});
+  h.ctx.ui.confirm=async()=>{confirmations++;return approve;};
+  await h.install();
+  await h.handlers.get('session_start')!({},h.ctx);
+  const command=(args:string)=>h.commands.get('omniroute').handler(args,h.ctx);
+  try{
+    for(const advertised of ['3.8.57','3.8.56',undefined,'not-a-version','3.8.58-rc.1']){
+      if(version!==advertised){version=advertised;await command('status refresh');}
+      const before=requests.length;
+      await command('route reset codex');
+      assert.match(h.notices.at(-1)??'',/scoped reset needs OmniRoute 3\.8\.58 or newer.*older builds ignore the scope/i);
+      assert.equal(confirmations,0);
+      assert.equal(requests.length,before);
+    }
+    version='3.8.58';await command('status refresh');
+    const before=requests.length;
+    await command('route reset codex');
+    assert.equal(confirmations,1);
+    assert.equal(requests.length,before);
+    version='3.9.0';await command('status refresh');
+    approve=true;
+    await command('route reset codex');
+    assert.equal(confirmations,2);
+    assert.deepEqual(requests.filter(([path])=>path==='/api/resilience/reset'),[
+      ['/api/resilience/reset','POST','Bearer test-key'],
+    ]);
+    assert.match(h.notices.at(-1)??'',/Reset 1 circuit breaker/);
+    h.ctx.ui.confirm=async()=>{
+      version='3.8.57';await command('status refresh');return true;
+    };
+    await command('route reset codex');
+    assert.equal(requests.filter(([path])=>path==='/api/resilience/reset').length,1);
+  }finally{
+    await h.handlers.get('session_shutdown')!({},h.ctx);
+  }
+});

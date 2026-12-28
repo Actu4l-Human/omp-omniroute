@@ -1,5 +1,5 @@
 import type { Config } from './catalog.ts';
-import {containsCredential,stripDisplayControls,validCredential} from './redaction.ts';
+import {containsCredential,stripDisplayControls,unsafeDisplayText,validCredential} from './redaction.ts';
 import {DRILLDOWN_HANDLE_PATTERN,operationHints,type ChatModelRejectionCode,type GatewayHints} from './telemetry.ts';
 import {mediaBill} from './media-billing.ts';
 import {isQueryModelId,validModelQuery} from './model-query-input.ts';
@@ -226,6 +226,8 @@ const deletePath=/^(?:batches\/(?:batch_[a-f0-9]{24}|delete-completed)|files\/fi
 const patchPath=/^(?:me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|providers\/fishaudio\/voices\/[A-Za-z0-9_-]{1,128})$/;
 const managementGetPath=/^(?:api\/usage\/(?:by-run|route-explain\/[A-Za-z0-9._:-]{1,128}|cache-health|combo-health)|api\/cache\/stats|search\/analytics)$/;
 const managementDeletePath=/^api\/cache\/stats$/;
+export const managementDisabledMessage='OmniRoute management observability is disabled. Set OMNIROUTE_MANAGEMENT_API=true to opt in.';
+export const resilienceResetPath='api/resilience/reset';
 const specialtyModelPaths:Record<string,true>={search:true,'web/fetch':true,'web/map':true,moderations:true,classify:true,
   segment:true,ocr:true,'images/upscale':true,'audio/translations':true,music:true,'music/generations':true,'music/plan':true,
   'music/detailed':true,'music/stream':true,'music/detailed/stream':true,'sound-generation':true,'speech-to-text':true,
@@ -268,6 +270,29 @@ function lendingBody(value:unknown):boolean{
   return until===undefined || percent>0 && typeof until==='number' && Number.isSafeInteger(until) && until>=100_000_000_000 && until<=8_640_000_000_000_000;
 }
 
+export interface ResilienceResetScope {
+  provider:string;
+  connectionId?:string;
+  model?:string;
+}
+
+export function parseResilienceResetScope(value:unknown):ResilienceResetScope|undefined{
+  const body=asRecord(value);
+  if(!body)return;
+  let provider:string|undefined,connectionId:string|undefined,model:string|undefined;
+  for(const key of Object.keys(body)){
+    if(key!=='provider' && key!=='connectionId' && key!=='model')return;
+    const raw=body[key];
+    if(typeof raw!=='string' || raw.length>(key==='model'?300:128) || unsafeDisplayText.test(raw))return;
+    const id=raw.trim();
+    if(!id)return;
+    if(key==='provider')provider=id;
+    else if(key==='connectionId')connectionId=id;
+    else model=id;
+  }
+  if(provider)return {provider,...(connectionId===undefined?{}:{connectionId}),...(model===undefined?{}:{model})};
+}
+
 function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,path:string,query:OperationOptions['query']):boolean{
   if(query===undefined)return path!=='ws' && path!=='api/usage/by-run' && path!=='video-bridge/drilldown';
   if(!asRecord(query))return false;
@@ -275,7 +300,7 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
   if(method==='DELETE'){
     return path==='video-bridge/drilldown' && keys.length===1 && keys[0]==='handle' && typeof query.handle==='string' && DRILLDOWN_HANDLE_PATTERN.test(query.handle);
   }
-  if(method==='PATCH'||path==='search')return false;
+  if(method==='PATCH'||path==='search'||path===resilienceResetPath)return false;
   if(method!=='GET')return true;
   if(path==='ws')return keys.length===1 && keys[0]==='handshake' && query.handshake==='1';
   if(path==='video-bridge/drilldown'){
@@ -317,7 +342,8 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   const effectiveQuery=method==='GET' && path==='api/usage/combo-health'
     ?(query===undefined?{range:'24h'}:asRecord(query) && !Object.hasOwn(query,'range')?{range:'24h',...query}:query)
     :query;
-  const isManagement=(method==='GET' && managementGetPath.test(path)) || (method==='DELETE' && managementDeletePath.test(path));
+  const resilienceReset=method==='POST' && path===resilienceResetPath;
+  const isManagement=resilienceReset || (method==='GET' && managementGetPath.test(path)) || (method==='DELETE' && managementDeletePath.test(path));
   if(isManagement && config.managementApi!==true){
     throw new GatewayError('OmniRoute management API is disabled (set OMNIROUTE_MANAGEMENT_API=true to opt in)','config');
   }
@@ -335,8 +361,9 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   const health=method==='GET' && path==='models/health' && !!effectiveQuery?.ids && Object.keys(effectiveQuery).length===1;
   const search=method==='POST' && path==='search' && typeof asRecord(body)?.query==='string';
   const validPatch=method!=='PATCH' || (path.startsWith('me/quota/')?lendingBody(body):!!asRecord(body));
+  const scopedReset=resilienceReset?parseResilienceResetScope(body):undefined;
   if(!isManagement && !falStatus && !retrieval && !recover && !ticket && !shortlist && !health && !search && !routes?.test(path) || !operationQueryAllowed(method,path,effectiveQuery) ||
-    method!=='POST' && method!=='PATCH' && body!==undefined || !validPatch || path==='session-leases' && !leaseOwner ||
+    method!=='POST' && method!=='PATCH' && body!==undefined || !validPatch || resilienceReset && !scopedReset || path==='session-leases' && !leaseOwner ||
     leaseOwner!==undefined && (path!=='session-leases' || !/^vlo_[\w-]{43}$/.test(leaseOwner)) ||
     !Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>MAX_MEDIA_BYTES || timeoutMs>600_000){
     throw new GatewayError('Invalid omniroute operation or limit','config');
@@ -349,8 +376,8 @@ export async function requestOperation(config:Config,key:string,fetchImpl:typeof
   const isFishAudioVoiceRoute=path==='providers/fishaudio/voices' || path.startsWith('providers/fishaudio/voices/');
   const permissionScope=method==='POST' && (Object.hasOwn(specialtyModelPaths,path) || path.startsWith('text-to-speech/'))?'model':
     (method==='GET' && Object.hasOwn(specialtyReadPaths,path) || isFishAudioVoiceRoute)?'operation':undefined;
-  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
-    recovery:options.recovery,chatCompletions:path==='chat/completions',permissionScope,priority});
+  const result=await sendGatewayJson(base.toString(),key,fetchImpl,{method,body:scopedReset??body,timeoutMs,signal,maxBytes,output:response,leaseOwner,retrieval,
+    recovery:options.recovery,chatCompletions:path==='chat/completions',permissionScope,priority,allowEmptyJson:resilienceReset});
   if(recover || ticket)options.onRecoveryResponse?.(result.status,result.headers.get('x-omniroute-recovery-state')==='completed');
   if(shortlist)options.onCatalogAvailability?.(catalogAvailability(result.headers));
   if((retrieval || path==='multimodal-embeddings') && options.onServedModel){
@@ -405,8 +432,9 @@ function discardBody(response:Response):void {
   void response.body?.cancel().catch(()=>{});
 }
 
-async function readResponse(response:Response,max:number,signal:AbortSignal,expiresAt:number,strictUtf8=false,output:OperationOptions['response']='json'){
+async function readResponse(response:Response,max:number,signal:AbortSignal,expiresAt:number,strictUtf8=false,output:OperationOptions['response']='json',allowEmptyJson=false){
   if(Number(response.headers.get('content-length'))>max){discardBody(response);throw new GatewayError('OmniRoute response is too large','too-large');}
+  if(!response.body && allowEmptyJson && output==='json')return {payload:{},bytes:0};
   if(!response.body || response.body.locked)throw new GatewayError('OmniRoute response could not be read','network');
   const reader=response.body.getReader();
   const cancelReader=()=>{void reader.cancel().catch(()=>{});};
@@ -435,7 +463,7 @@ async function readResponse(response:Response,max:number,signal:AbortSignal,expi
   try{
     text+=decoder.decode();
     if(output==='text')return {payload:text,bytes};
-    payload=JSON.parse(text);
+    payload=!text && allowEmptyJson && output==='json'?{}:JSON.parse(text);
   }catch{throw new GatewayError('OmniRoute response is not valid JSON','invalid-json');}
   if(jsonDepthExceeded(payload))throw new GatewayError('OmniRoute response is nested too deeply','too-deep');
   // Parsing and immediately settled reads can delay the deadline callback.
@@ -593,7 +621,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
 
 /** Bounded same-origin transport. Never surface upstream error bodies, keys, or arbitrary exception text. */
 async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof fetch,
-  options:{method:'GET'|'HEAD'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean;recovery?:OperationOptions['recovery'];permissionScope?:SpecialtyPermissionScope;priority?:'background'}){
+  options:{method:'GET'|'HEAD'|'POST'|'DELETE'|'PATCH';body?:unknown;signal?:AbortSignal;budget?:GatewayBudget;timeoutMs:number;maxBytes:number;falSubmit?:boolean;idempotencyKey?:string;output?:OperationOptions['response'];leaseOwner?:string;retrieval?:boolean;chatCompletions?:boolean;recovery?:OperationOptions['recovery'];permissionScope?:SpecialtyPermissionScope;priority?:'background';allowEmptyJson?:boolean}){
   const {method,signal,budget,timeoutMs,maxBytes}=options;
   const credential=validCredential(key);
   if(!credential)throw new GatewayError('Set a valid OMNIROUTE_API_KEY','config');
@@ -664,7 +692,7 @@ async function sendGatewayJson(url:string,key:string|undefined,fetchImpl:typeof 
       const payload=options.output==='bytes'?Buffer.alloc(0):options.output==='text'?'':{};
       return {payload,status:response.status,headers:response.headers,...(falRequestId?{falRequestId}:{})};
     }
-    const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output);
+    const {payload,bytes}=await readResponse(response,max,controller.signal,expiresAt,options.output!==undefined,options.output,options.allowEmptyJson);
     if(budget)budget.remainingBytes-=bytes;
     return {payload,status:response.status,headers:response.headers,...(falRequestId?{falRequestId}:{})};
   };

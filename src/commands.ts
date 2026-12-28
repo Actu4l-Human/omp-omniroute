@@ -501,11 +501,12 @@ export function registerDiagnosticCommands(
     },
   });
   let activeDoctor:AbortController|undefined;
-  add('doctor',{description:`Check OMP roles, local overrides, catalog evidence, version, health and permissions (or 'probe' for fast HEAD /v1/models liveness). ${quotaWarning}`,
-    getArgumentCompletions:prefix=>completions(prefix.trimStart(),['probe']),
+  const doctorModes=['probe','share'] as const,doctorOptions=`[${doctorModes.join('|')}]`;
+  add('doctor',{description:`${doctorOptions} Check OMP roles, local overrides, catalog evidence, version, health and permissions. Use 'probe' for fast HEAD /v1/models liveness or 'share' to hide the gateway endpoint. ${quotaWarning}`,
+    getArgumentCompletions:prefix=>completions(prefix.trimStart(),doctorModes),
     handler:async(args,ctx)=>{
       const trimmed=args.trim();
-      if(trimmed && trimmed!=='probe'){show(ctx,'Usage: /omniroute doctor [probe]','warning');return;}
+      if(trimmed && !doctorModes.some(mode=>mode===trimmed)){show(ctx,`Usage: /omniroute doctor ${doctorOptions}`,'warning');return;}
       // A newer local credential failure must supersede even an in-flight successful probe.
       const previous=activeDoctor;
       const attempt=activeDoctor=new AbortController();
@@ -524,7 +525,7 @@ export function registerDiagnosticCommands(
           return;
         }
         const ready=key && provider?provider.readiness(ctx):undefined;
-        const report=await runDoctor(settings(),key,requestFetch,ready,env.OMNIROUTE_API_KEY,{ctx,provider,tools:pi});
+        const report=await runDoctor(settings(),key,requestFetch,ready,env.OMNIROUTE_API_KEY,{ctx,provider,tools:pi},trimmed==='share'?'share':undefined);
         if(!current() && (!key || await resolveKey(attempt.signal)!==key))return;
         if(!current())return;
         try {onDoctor(report);}

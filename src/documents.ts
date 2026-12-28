@@ -1,5 +1,6 @@
 import {compileGlob} from './catalog.ts';
 import {isImageFormat,validDocument,type DocumentFormat,type ImageFormat} from './document-formats.ts';
+import {validMediaComboName,verifyStoredCombo} from './explorer.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import {perform,type Operation,type OperationCommand} from './operations.ts';
@@ -38,16 +39,10 @@ interface OcrInput extends Files {pages?:readonly number[];combo?:string;}
 interface UpscaleInput extends Files {factor?:number;creativity?:number;format?:string;prompt?:string;}
 interface UpscaleModel {id:string;factors:number[];prompt:boolean;creative:boolean;required:boolean;nativeFormat:boolean;}
 
-const comboName=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 function parseComboTarget(op:Operation,model:string,combo?:string):string|undefined {
-  if(combo!==undefined){
-    const trimmed=combo.startsWith('combo/')?combo.slice(6):combo;
-    return comboName.test(trimmed) && !op.hasSecret(trimmed) && op.safe(trimmed,128)===trimmed?trimmed:undefined;
-  }
-  if(model.startsWith('combo/')){
-    const name=model.slice(6);
-    return comboName.test(name) && !op.hasSecret(name) && op.safe(name,128)===name?name:undefined;
-  }
+  const target=combo??model;
+  const name=target.startsWith('combo/')?target.slice(6):combo;
+  if(name!==undefined && validMediaComboName(op,name))return name;
 }
 
 function allowedModel(op:Operation,id:string):boolean {
@@ -261,12 +256,14 @@ async function runOcr(op:Operation,{model,input,output,pages:requested,combo}:Oc
       op.notify('Only Mistral PDF OCR accepts selected pages.','warning');return;
     }
   }
+  const storedCombo=comboTarget!==undefined && comboTarget.includes('/');
+  if(storedCombo && !await verifyStoredCombo(op,comboTarget))return;
   const pages=requested===undefined?undefined:[...requested].sort((a,b)=>a-b);
   await op.checkOutput(output);
   const bytes=await op.read(input,inputLimit);
   if(bytes.length>inputLimit || !validDocument(bytes,format)){op.notify('The input does not match its format or is not a supported document.','warning');return;}
   const scope=pages?`${pages.length} selected pages`:'all pages';
-  const targetLabel=comboTarget?`combo ${op.safe(comboTarget,128)}`:op.safe(model);
+  const targetLabel=comboTarget?`${storedCombo?'stored combo':'combo'} ${op.safe(comboTarget,128)}`:op.safe(model);
   // Mistral page selection limits extraction, not the document bytes sent.
   if(!op.current() || !await op.confirm('Run omniroute OCR?',
     `Send the complete file ${op.safe(input,512)} (${bytes.length} bytes, ${mime[format]}) via the gateway (${gatewayHost(op)}) to ${targetLabel}. `+
@@ -419,6 +416,7 @@ function toolFiles(op:Operation,{model,input,output}:Record<string,unknown>):Fil
 export const documentActions:NativeAction[]=[
   {name:'omniroute_ocr',label:'Document OCR',description:'Extract text from a local document or still image. Returns only an artifact summary; saves untrusted OCR text to a new file.',
     access:'paid',background:true,fields:{...fileFields,
+      model:{...fileFields.model,description:'Exact OmniRoute provider/model ID or combo/<name>.'},
       output:{type:'string',description:'New .md or .txt filename in the working directory.',max:220},
       pages:{type:'integers',description:'Unique zero-based pages to extract, only for Mistral PDF OCR.',optional:true,max:512}},
     async run(op,args){

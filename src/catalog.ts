@@ -91,6 +91,7 @@ export const skipDescriptions:Record<CatalogSkipReason,string>={
 export interface Catalog {
   models: OmniRouteModel[];
   metadata: Map<string, ModelMetadata>;
+  scopedResilienceReset?:true;
   /** For shared audio IDs, metadata holds transcription and this map holds speech. */
   speechTwins?: Map<string, ModelMetadata>;
   /** Intentional command-only catalogs, not OMP inference kinds. */
@@ -726,13 +727,23 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
   return catalog;
 }
 export async function fetchCatalog(config: Config, key?: string, fetchImpl: typeof fetch = fetch, envKey?: string,
-  signal?:AbortSignal,beforeNextPage?:()=>void): Promise<{data: unknown[];lastGood?:true}> {
+  signal?:AbortSignal,beforeNextPage?:()=>void): Promise<{data: unknown[];lastGood?:true;scopedResilienceReset?:true}> {
   try {
     const {payload,headers}=await getCatalogPages(config,key,fetchImpl,'models',envKey,{signal,beforeNextPage});
     if(payload.data.length && !payload.data.some(row=>isModelId(record(row)?.id)))throw new GatewayError('OmniRoute models response has no usable model IDs','invalid-shape');
     const state=catalogAvailability(headers);
     if(state==='incomplete')throw new GatewayError('OmniRoute models catalog is incomplete','invalid-shape');
-    return state==='cached'?{data:payload.data,lastGood:true}:payload;
+    if(state==='cached')return {data:payload.data,lastGood:true};
+    if(config.managementApi===true){
+      const version=headers.get('x-omniroute-version');
+      // Both the global and scoped handlers shipped under 3.8.57 development builds.
+      const match=version && version.length<80 && /^v?(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/.exec(version);
+      if(match){
+        const [,major,minor,patch]=match;
+        if(+major>3 || major==='3' && (+minor>8 || minor==='8' && +patch>=58))return {...payload,scopedResilienceReset:true};
+      }
+    }
+    return payload;
   } catch(error) {
     if(error instanceof GatewayError)throw new GatewayError(error.message.replace(/^OmniRoute (?!models )/,'OmniRoute models '),error.code,error.status);
     throw error;

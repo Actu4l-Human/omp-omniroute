@@ -214,11 +214,14 @@ test('unknown, unavailable and malformed commands never dispatch a nearby operat
   assert.deepEqual(h.requests,[]);assert.equal(h.credentials,0);
 });
 
-test('management-key observability commands mount only when OMNIROUTE_MANAGEMENT_API=true',async()=>{
+test('management-key commands mount only when OMNIROUTE_MANAGEMENT_API=true',async()=>{
   const off=await session({...environment});
   assert.equal(off.complete('usage run').length,0);
   assert.equal(off.complete('route explain').length,0);
+  assert.equal(off.complete('route reset').length,0);
   assert.equal(off.complete('online analytics').length,0);
+  assert.match(await off.run('route reset codex'),/management observability is disabled/);
+  assert.deepEqual(off.requests,[]);
 
   const on=await session({...environment,OMNIROUTE_MANAGEMENT_API:'true'});
   assert.ok(on.complete('usage run').some(item=>item.value==='usage run'));
@@ -226,6 +229,7 @@ test('management-key observability commands mount only when OMNIROUTE_MANAGEMENT
   assert.ok(on.complete('usage combo-health').some(item=>item.value==='usage combo-health'));
   assert.ok(on.complete('usage cache-stats').some(item=>item.value==='usage cache-stats'));
   assert.ok(on.complete('route explain').some(item=>item.value==='route explain'));
+  assert.ok(on.complete('route reset').some(item=>item.value==='route reset'));
   assert.ok(on.complete('online analytics').some(item=>item.value==='online analytics'));
 });
 
