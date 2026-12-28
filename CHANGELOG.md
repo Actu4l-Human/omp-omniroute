@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.7.2](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.1...v7.7.2) (2026-12-28)
+
+
+### Documentation
+
+* record the OmniRoute 3.8.57@2c787b9315 review and drop pre-floor version qualifiers ([#87](https://github.com/Actu4l-Human/omp-omniroute/issues/87)) ([3f245ec](https://github.com/Actu4l-Human/omp-omniroute/commit/3f245ec622a015e62760a88df0d7c3ca99be0ad4))
+
 ## [7.7.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.0...v7.7.1) (2026-12-27)
 
 
