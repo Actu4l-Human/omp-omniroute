@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.7.3](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.2...v7.7.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **online-tools:** restrict html fetch output to .txt files ([#90](https://github.com/Actu4l-Human/omp-omniroute/issues/90)) ([e896fdf](https://github.com/Actu4l-Human/omp-omniroute/commit/e896fdfd0479e0255374a7541696da55e85553d6))
+
 ## [7.7.2](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.1...v7.7.2) (2026-12-28)
 
 
