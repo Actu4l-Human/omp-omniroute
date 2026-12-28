@@ -70,7 +70,7 @@ export function doctorView(report:DoctorReport,secrets:readonly (string|undefine
     if(id==='health' && health)value=`${health.coverage.matched}/${health.coverage.catalog} IDs matched`;
     if(id==='roles' && roles)value=`${roles.assignments.length} assignments`;
     if(id==='native-tools' && native)value=`${count(native.agentTools.active?.length)} active extension tools`;
-    check(checkNames[id]??'Other check',value,status,[message,
+    check(id==='endpoint' && report.share?'Gateway URL (hidden)':checkNames[id]??'Other check',value,status,[message,
       ...(permission && value!==permissions[permission]?[`Gateway access: ${permissions[permission]}.`]:[])]);
   }
   if(catalog || health || overrides){

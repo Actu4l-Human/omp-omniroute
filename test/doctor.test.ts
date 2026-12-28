@@ -1,6 +1,9 @@
 import {test} from 'node:test';import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
-import {readConfig} from '../src/catalog.ts';import {fetchModelHealth,OMNIROUTE_TOOL_NAMES,runDoctor,runLivenessProbe} from '../src/doctor.ts';
+import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {readConfig,type Config} from '../src/catalog.ts';import {fetchModelHealth,OMNIROUTE_TOOL_NAMES,runDoctor,runLivenessProbe,type DoctorReport} from '../src/doctor.ts';
+import {createCommandRouter} from '../src/command-router.ts';
+import {registerDiagnosticCommands} from '../src/commands.ts';
 import {doctorView} from '../src/doctor-view.ts';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 const origin='https://127.0.0.1:20128';
@@ -392,6 +395,67 @@ test('doctor shows validated endpoint and transport before other checks',async()
  assert.equal(r.checks[0].id,'endpoint');assert.ok(r.checks[0].message.includes(config.baseUrl));assert.match(r.checks[0].message,/HTTPS/);
  const local=await runDoctor({...config,baseUrl:'http://localhost:20128/v1'},'secret',(async()=>Response.json({data:[]})) as typeof fetch);assert.match(local.checks[0].message,/loopback HTTP/);
 });
+function doctorCommand(settings:Config,key:string,fetchImpl:typeof fetch,modelId?:string){
+ const commands:Parameters<ExtensionAPI['registerCommand']>[1][]=[];
+ const pi={registerCommand:(_name,command)=>{commands.push(command);}} satisfies Pick<ExtensionAPI,'registerCommand'>;
+ const ctx={mode:'print',hasUI:false,models:{current:()=>modelId?{provider:'omniroute',id:modelId}:undefined},
+  modelRegistry:{getApiKeyForProvider:async()=>key}} as ExtensionContext;
+ let notice='';
+ registerDiagnosticCommands(createCommandRouter(pi as ExtensionAPI),settings,fetchImpl,{OMNIROUTE_API_KEY:key},(_ctx,data)=>{
+  notice=typeof data==='string'?data:JSON.stringify(data);
+ },()=>{});
+ const [command]=commands;
+ assert.ok(command);
+ return {complete:command.getArgumentCompletions,run:async(args:string)=>{await command.handler(`doctor ${args}`.trimEnd(),ctx);return notice;}};
+}
+
+test('doctor share hides endpoint components throughout JSON without dropping diagnostic evidence',async()=>{
+ const hostname='doctor-share-fixture.invalid',port='48291',prefix='/team-private';
+ const gateway=`https://${hostname}:${port}`,baseUrl=`${gateway}${prefix}/v1`,key='fixture-doctor-share-bearer';
+ const selected=`fixture/${hostname.toUpperCase()}:${port}${prefix}/v1/${port}`;
+ const command=doctorCommand(readConfig({OMNIROUTE_BASE_URL:baseUrl}),key,async input=>{
+  const path=String(input).slice(gateway.length).replace(prefix,'');
+  if(path==='/v1/models?limit=500')return Response.json({data:[{id:'a'},{id:'b'}]},
+   {headers:{'x-omniroute-version':'3.8.57','x-model-catalog-version':'model-metadata-v3:static'}});
+  return fixture(path);
+ },selected);
+ const normal:DoctorReport=JSON.parse(await command.run(''));
+ assert.ok(normal.checks.find(check=>check.id==='endpoint')?.message.includes(baseUrl));
+ assert.equal(normal.roles?.current?.id,selected);
+ const output=await command.run('share');
+ assert.ok(output.startsWith('{'),'doctor share must return a JSON report');
+ for(const secret of [hostname,port,prefix,key])assert.ok(!output.toLowerCase().includes(secret),'share report leaked endpoint details or credentials');
+ const shared:DoctorReport=JSON.parse(output);
+ assert.equal(shared.share,true);
+ assert.deepEqual(shared.checks.find(check=>check.id==='endpoint'),{id:'endpoint',status:'ok',message:'Configured API endpoint: hidden (HTTPS).'});
+ assert.equal(shared.version,'3.8.57');assert.equal(shared.modelCount,2);
+ assert.equal(shared.gateway.catalog?.schema,'model-metadata-v3:static');assert.equal(shared.gateway.catalog?.rows,2);
+ assert.deepEqual(shared.gateway,normal.gateway);
+ assert.deepEqual(shared.checks.map(({id,status})=>[id,status]),normal.checks.map(({id,status})=>[id,status]));
+ assert.match(JSON.stringify(doctorView(shared,[key])),/endpoint: hidden \(HTTPS\)/);
+});
+
+test('doctor share scrubs the configured base path from a failing WebSocket check',async()=>{
+ const command=doctorCommand({...config,codexWebsockets:true},'fixture-key',async input=>{
+  const path=String(input).slice(origin.length);
+  return path==='/v1/ws?handshake=1'?Response.json({error:{code:'permission_denied'}},{status:403}):fixture(path);
+ });
+ const normal:DoctorReport=JSON.parse(await command.run(''));
+ assert.match(normal.checks.find(check=>check.id==='codex-ws')!.message,/\/v1\/ws/);
+ const output=await command.run('share');
+ assert.ok(output.startsWith('{'),'doctor share must return a JSON report');
+ assert.doesNotMatch(output,/\/v1/);
+ const shared:DoctorReport=JSON.parse(output);
+ const warning=shared.checks.find(check=>check.id==='codex-ws')!;
+ assert.equal(warning.status,'warning');assert.match(warning.message,/HTTP 403.*connection allowlist/);
+});
+
+test('doctor offers probe and share, and rejects an unknown subcommand with usage',async()=>{
+ const command=doctorCommand(config,'fixture-key',async()=>assert.fail('invalid subcommand must not send a request'));
+ assert.equal(await command.run('unknown'),'Usage: /omniroute doctor [probe|share]');
+ assert.deepEqual(command.complete?.('doctor ')?.map(item=>item.value),['doctor probe','doctor share']);
+});
+
 test('doctor rejects unsafe configured URLs without exposing components or sending requests',async()=>{
  for(const baseUrl of ['https://user:secret@127.0.0.1/v1',origin+'/v1?token=secret',origin+'/v1#secret']){
   let sent=false;const r=await runDoctor({...config,baseUrl},'secret',(async()=>{sent=true;return Response.json({data:[]});}) as typeof fetch);
