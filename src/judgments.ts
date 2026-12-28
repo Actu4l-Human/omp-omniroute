@@ -144,7 +144,8 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
     [judgmentProviders[0],'systemone','typesafe',config.baseUrl.replace(/\/v1$/,'')],
     [judgmentProviders[1],'decisions','openai-decisions',config.baseUrl],
   ] as const){
-    const stateHint=format==='systemone'?' [state: nonempty string or record; wrap arrays in {items}]':'';
+    // OMP shows this name in its pickers. The full rule lives in docs/configuration.md.
+    const stateHint=format==='systemone'?' [state: string or object]':'';
     let generation=0;
     const registration:ProviderConfig={
       api,baseUrl,authHeader:true,

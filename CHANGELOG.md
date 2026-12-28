@@ -1,5 +1,19 @@
 # Changelog
 
+## [7.7.4](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.3...v7.7.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **judgments:** shorten the state marker on System One judge names ([#92](https://github.com/Actu4l-Human/omp-omniroute/issues/92)) ([321f007](https://github.com/Actu4l-Human/omp-omniroute/commit/321f007b5f01a0d5e2ea322bce9f8ebd270f704f))
+
+## [7.7.3](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.2...v7.7.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **online-tools:** restrict html fetch output to .txt files ([#90](https://github.com/Actu4l-Human/omp-omniroute/issues/90)) ([e896fdf](https://github.com/Actu4l-Human/omp-omniroute/commit/e896fdfd0479e0255374a7541696da55e85553d6))
+
 ## [7.7.2](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.1...v7.7.2) (2026-12-28)
 
 
