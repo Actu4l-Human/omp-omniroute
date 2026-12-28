@@ -290,8 +290,12 @@ function scrubDoctorReport(report:DoctorReport,endpoint:URL|null,secrets:readonl
   const {origin,host,hostname,port}=endpoint,path=endpoint.pathname.replace(/\/+$/,'');
   const prefix=path.endsWith('/v1')?path.slice(0,-3):'';
   const bareHost=hostname.startsWith('[')?hostname.slice(1,-1):hostname;
-  const fragments=[...new Set([origin+path,origin,host,hostname,bareHost,path,prefix])].filter(Boolean)
-   .sort((a,b)=>b.length-a.length).map(value=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
+  const literal=(value:string)=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const longest=(values:string[])=>[...new Set(values)].filter(Boolean).sort((a,b)=>b.length-a.length).map(literal);
+  // The public /v1 path is not private, and a short hostname must not match inside an ordinary word.
+  const fragments=[...longest(path==='/v1'?[origin]:[origin+path,origin]),
+   ...longest([host,hostname,bareHost]).map(value=>`(?<![A-Za-z0-9.-])${value}(?![A-Za-z0-9-])`),
+   ...longest(path==='/v1'?[]:[path,prefix]).map(value=>`${value}(?![A-Za-z0-9_-])`)];
   if(port)fragments.push(`(?<!\\d)${port}(?!\\d)`);
   pattern=new RegExp(fragments.join('|'),'gi');
  }

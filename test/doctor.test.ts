@@ -435,19 +435,21 @@ test('doctor share hides endpoint components throughout JSON without dropping di
  assert.match(JSON.stringify(doctorView(shared,[key])),/endpoint: hidden \(HTTPS\)/);
 });
 
-test('doctor share scrubs the configured base path from a failing WebSocket check',async()=>{
- const command=doctorCommand({...config,codexWebsockets:true},'fixture-key',async input=>{
-  const path=String(input).slice(origin.length);
+test('doctor share keeps the public /v1 path and words that contain the hostname',async()=>{
+ const gateway='https://allow:48291';
+ const command=doctorCommand({...readConfig({OMNIROUTE_BASE_URL:`${gateway}/v1`}),codexWebsockets:true},'fixture-key',async input=>{
+  const path=String(input).slice(gateway.length);
   return path==='/v1/ws?handshake=1'?Response.json({error:{code:'permission_denied'}},{status:403}):fixture(path);
  });
  const normal:DoctorReport=JSON.parse(await command.run(''));
- assert.match(normal.checks.find(check=>check.id==='codex-ws')!.message,/\/v1\/ws/);
+ assert.ok(normal.checks.find(check=>check.id==='endpoint')?.message.includes(gateway));
  const output=await command.run('share');
  assert.ok(output.startsWith('{'),'doctor share must return a JSON report');
- assert.doesNotMatch(output,/\/v1/);
+ assert.doesNotMatch(output,/\/\/allow|allow:|48291/);
  const shared:DoctorReport=JSON.parse(output);
  const warning=shared.checks.find(check=>check.id==='codex-ws')!;
- assert.equal(warning.status,'warning');assert.match(warning.message,/HTTP 403.*connection allowlist/);
+ assert.equal(warning.status,'warning');
+ assert.match(warning.message,/\/v1\/ws\?handshake=1/);assert.match(warning.message,/HTTP 403.*connection allowlist/);
 });
 
 test('doctor offers probe and share, and rejects an unknown subcommand with usage',async()=>{
