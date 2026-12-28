@@ -128,7 +128,7 @@ test('role diagnostics only suggest fresh exact gateway IDs and never change rol
   const replacement={id:'cc/claude-opus-4-8',owned_by:'claude',root:'claude-opus-4-8',parent:null,custom:true};
   const data=[replacement,{id:'gh/mai-code-2-flash',owned_by:'github',root:'mai-code-2-flash',parent:null},
     {id:'cc/private',owned_by:'claude',root:'private',parent:null,custom:true}];
-  const ctx={cwd:settings.getCwd(),modelRegistry:{getAvailable:()=>[],getProviderModels:()=>[]}} as unknown as ExtensionCommandContext;
+  const ctx={cwd:settings.getCwd(),models:{current:()=>undefined},modelRegistry:{getAvailable:()=>[],getProviderModels:()=>[]}} as unknown as ExtensionCommandContext;
   const live=(rows:typeof data,fresh:boolean)=>({payload:{data:rows},ids:new Set(rows.map(row=>row.id)),absenceUsable:fresh});
   const describe=(rows:typeof data,fresh:boolean)=>withActiveSettings(settings,()=>roleDiagnostics.describeRoles({ctx},config,['private'],live(rows,fresh)));
   const select=(report:roleDiagnostics.RoleDiagnostics,role:string)=>report.assignments.find(row=>row.role===role)?.selectors[0];

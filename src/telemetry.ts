@@ -4,7 +4,7 @@ import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi
 import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
 import {headerUsd} from './media-billing.ts';
 import { containsCredential, containsCredentialText, redactCredentials, redactKnownTokens } from './redaction.ts';
-import {compressionEngines,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
+import {compressionEngines,compressionRequests,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 
 /** `service_tier` values OMP sends and OpenAI-style responses carry. `standard` is Claude's `speed` value, not an OpenAI tier. */
 const OPENAI_TIERS=['auto','default','flex','scale','priority','ultrafast'] as const;
@@ -18,7 +18,7 @@ const REASONING_EFFORTS=['off','none','minimal','low','medium','high','xhigh','m
 const REASONING_SUMMARIES=['auto','concise','detailed'] as const;
 const ACCOUNT_FALLBACK_REASONS=['capacity','stream_early_eof','stream_readiness','empty_content_sibling','pre_response_timeout','upstream_error'] as const;
 const COMPRESSION_MODES=[
-  'off','default','safe','allow-lossy','lite','standard','aggressive','ultra','rtk','codex-responses','omniglyph','stacked',
+  ...compressionRequests,'lite','standard','aggressive','ultra','rtk','codex-responses','omniglyph','stacked',
   ...compressionEngines.map(engine=>`engine:${engine}` as const),
 ] as const;
 const COMPRESSION_SOURCES=['request-header','api-key','routing-override','active-profile','auto-trigger','default','off'] as const;

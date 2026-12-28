@@ -166,7 +166,7 @@ export async function inspectMemorySettings(ctx:ExtensionContext,profileDir:stri
    else lines.push('Overlay: active profile file matches the expected launch shape and is last.');
   }
   if(backend.value==='mnemopi'){
-   if(typeof ctx.memory?.status==='function'){
+   if(ctx.memory){
     let live:Awaited<ReturnType<NonNullable<ExtensionContext['memory']>['status']>>|undefined;
     try{live=await ctx.memory.status();}catch{/* Read-only probe failure must not block local checks. */}
     if(!scope.ready())return;

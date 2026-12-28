@@ -60,12 +60,10 @@ function isToolDetails(value:unknown):value is ToolDetails {
 
 /** The host enables, lays out and expands transcript presentation; this marker
  * remains local to the original final result and never enters saved details. */
-export function registerLocalToolPresenter(pi:Partial<Pick<ExtensionAPI,'registerTranscriptPresenter'>>){
+export function registerLocalToolPresenter(pi:Pick<ExtensionAPI,'registerTranscriptPresenter'>){
   type Marker=(name:string,details:ToolDetails,report:OperationReport,id:string)=>void;
-  const register=pi.registerTranscriptPresenter;
-  if(!register)return;
   const completed=new WeakMap<object,{id:string;label:string}>();
-  register.call(pi,block=>{
+  pi.registerTranscriptPresenter(block=>{
     if(block.type!=='toolCall' || !OMNIROUTE_TOOL_NAME_SET.has(block.toolName) || block.isPartial)return;
     const details=block.result?.details;
     if(!details || typeof details!=='object')return;

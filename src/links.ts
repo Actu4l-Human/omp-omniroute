@@ -50,12 +50,11 @@ export function formatOmniRouteLink(target:OmniRouteLinkTarget):string|undefined
 
 export function linkClicksAvailable(ctx:Pick<ExtensionContext,'hasUI'|'mode'|'ui'>|undefined):boolean {
   if(!ctx?.hasUI || ctx.mode!=='tui')return false;
-  return typeof ctx.ui?.getLinkClicksAvailable==='function' && ctx.ui.getLinkClicksAvailable()===true;
+  return ctx.ui.getLinkClicksAvailable()===true;
 }
 
 /** Register the read-only `omniroute:` link scheme and `link_activate` handler. */
-export function registerOmniRouteLinks(pi:Partial<Pick<ExtensionAPI,'registerLinkScheme'|'on'>>,router:Pick<CommandRouter,'invoke'>):boolean {
-  if(typeof pi.registerLinkScheme!=='function' || typeof pi.on!=='function')return false;
+export function registerOmniRouteLinks(pi:Pick<ExtensionAPI,'registerLinkScheme'|'on'>,router:Pick<CommandRouter,'invoke'>):boolean {
   try{
     pi.registerLinkScheme(OMNIROUTE_LINK_SCHEME);
   }catch{
@@ -64,7 +63,7 @@ export function registerOmniRouteLinks(pi:Partial<Pick<ExtensionAPI,'registerLin
   pi.on('link_activate',async(event,ctx)=>{
     if(event.scheme!==OMNIROUTE_LINK_SCHEME)return;
     if(!ctx?.hasUI || ctx.mode!=='tui' || ctx.agent?.kind==='sub')return;
-    if(typeof ctx.ui?.getLinkClicksAvailable==='function' && !ctx.ui.getLinkClicksAvailable())return;
+    if(!ctx.ui.getLinkClicksAvailable())return;
     const target=parseOmniRouteLink(event.url);
     if(!target)return;
     switch(target.kind){

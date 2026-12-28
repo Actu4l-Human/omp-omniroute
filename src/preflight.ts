@@ -32,7 +32,7 @@ function rates({pricingStatus,creditMetered,cost}:ModelMetadata,inputTokens:numb
 
 export function preflightTarget(op:Operation,model?:string){
   if(!op.catalogCurrent())throw new GatewayError('Refresh the live catalog before estimating costs.','config');
-  const {ctx,catalog}=op,selected=ctx.models?.current?.()??ctx.model;
+  const {ctx,catalog}=op,selected=ctx.models.current();
   const id=model?.trim() || (selected?.provider===PROVIDER?selected.id:undefined);
   const exact=id?.startsWith(`${PROVIDER}/`) && !catalog.metadata.has(id) && !catalog.rejections.has(id)?id.slice(PROVIDER.length+1):id;
   const meta=exact && catalog.metadata.get(exact);
@@ -59,8 +59,8 @@ export async function countLocalText(input:string,encoding:unknown){
 /** All numbers here come from OMP and the current key's catalog, not a tokenizer POST. */
 export async function showPreflight(op:Operation,model?:string,outputTokens?:number):Promise<void>{
   const {ctx,catalog}=op,{exact,meta,selected}=preflightTarget(op,model);
-  const selectedNow=()=>ctx.models?.current?.()??ctx.model;
-  const usage=ctx.getContextUsage?.(),breakdown=await ctx.getContextBreakdown?.();
+  const selectedNow=()=>ctx.models.current();
+  const usage=ctx.getContextUsage(),breakdown=await ctx.getContextBreakdown();
   const live=selectedNow();
   if(!op.current() || !op.catalogCurrent() || op.catalog!==catalog || !sameModel(live,selected) ||
     live?.contextWindow!==selected?.contextWindow || live?.tokenizer!==selected?.tokenizer ||

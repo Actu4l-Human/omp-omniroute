@@ -10,7 +10,7 @@ let nativeHelper:Promise<NativeSearchSelect|undefined>|undefined;
 export function loadNativeSearchSelect():Promise<NativeSearchSelect|undefined> {
   if(!process.versions.bun)return Promise.resolve(undefined);
   return nativeHelper??=import('@oh-my-pi/pi-coding-agent/extensibility/extensions/search-select')
-    .then(mod=>typeof mod.searchSelect==='function'?mod.searchSelect:undefined)
+    .then(mod=>mod.searchSelect)
     .catch((error:unknown)=>{
       if((error as NodeJS.ErrnoException)?.code==='ERR_MODULE_NOT_FOUND')return undefined;
       throw error;
@@ -18,17 +18,14 @@ export function loadNativeSearchSelect():Promise<NativeSearchSelect|undefined> {
 }
 
 export function searchSelectHost(
-  ui:Pick<Operation['ctx']['ui'],'select'> & Partial<Pick<Operation['ctx']['ui'],'searchSelect'|'input'|'notify'|'setStatus'>>,
-  inputFallback?:(title:string,placeholder?:string)=>Promise<string|undefined>,
+  ui:Pick<Operation['ctx']['ui'],'select'|'input'|'notify'|'setStatus'> & Partial<Pick<Operation['ctx']['ui'],'searchSelect'>>,
 ):SearchSelectHost {
   return {
     ...(typeof ui.searchSelect==='function'?{searchSelect:ui.searchSelect.bind(ui)}:{}),
     select:(title,options,dialogOptions)=>ui.select(title,options,dialogOptions),
-    input:(title,placeholder,dialogOptions)=>typeof ui.input==='function'
-      ?ui.input(title,placeholder,dialogOptions)
-      :inputFallback?inputFallback(title,placeholder):Promise.resolve(undefined),
-    notify:(message,type)=>{ui.notify?.(message,type);},
-    setStatus:(key,text)=>{ui.setStatus?.(key,text);},
+    input:(title,placeholder,dialogOptions)=>ui.input(title,placeholder,dialogOptions),
+    notify:(message,type)=>{ui.notify(message,type);},
+    setStatus:(key,text)=>{ui.setStatus(key,text);},
   };
 }
 
@@ -60,13 +57,13 @@ export async function pickOperationLabel(op:Pick<Operation,'ctx'|'current'|'sign
   if(!scope){
     const helper=await loadNativeSearchSelect();
     if(helper){
-      const selected=await helper(searchSelectHost(ui,op.input),title,source,{signal});
+      const selected=await helper(searchSelectHost(ui),title,source,{signal});
       return op.current() && typeof selected==='number' && Number.isSafeInteger(selected)?labels[selected]:undefined;
     }
   }
   async function select(heading:string,rows:string[]){
     if(!scope)return ui.select(heading,rows,{signal});
-    if(typeof ui.custom!=='function' || !process.versions.bun){
+    if(!process.versions.bun){
       op.notify('A local OMP picker is required for this private selection.','warning');return;
     }
     const choice=await ui.custom<string|undefined>(async(host,_theme,_keys,done)=>{

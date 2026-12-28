@@ -25,7 +25,7 @@ const rationale={manual:'OMP selection unchanged',balanced:'role order, then app
   'quota-aware':'exclude confirmed exhausted routes', 'context-aware':'verified capacity for the estimated parent context',
   'subscription-first':'operator-confirmed subscription models first',strict:'exact approved role models with verified capabilities only'};
 
-export const subagentEffortCaveat='OMP 19.8.5+ caps subagent effort at the parent’s effective level when known (task.capEffortAtParent is on): off forces off, a higher model floor can win, and explicit ^model:level tags are exempt.';
+export const subagentEffortCaveat='OMP caps subagent effort at the parent’s effective level when known (task.capEffortAtParent is on): off forces off, a higher model floor can win, and explicit ^model:level tags are exempt.';
 const subagentEffortUncapped='Parent effort capping (task.capEffortAtParent) is disabled; subagents use their own configured or model default effort.';
 
 async function readCapEffortAtParent(op:Operation):Promise<boolean|undefined> {
@@ -77,15 +77,15 @@ function rank({role,patterns,ctx,config,catalog,signals,stats,allowed}:Selection
   if(signals?.keyBlocked)return [];
   if(!strict)for(const id of permitted)if(!named.has(id))found.set(`${PROVIDER}/${id}`,id);
   const candidates:Candidate[]=[];
-  const required=policy==='context-aware'?ctx.getContextUsage?.()?.tokens:undefined;
+  const required=policy==='context-aware'?ctx.getContextUsage()?.tokens:undefined;
   for(const [selector,id] of found){
     if(!allowed(id) || signals?.blockedModels.has(id))continue;
     const details=catalog.metadata.get(id),current=available.find(model=>model.provider===PROVIDER && model.id===id && model.baseUrl===config.baseUrl);
     if(details?.kind!=='chat' || !current || !preservesWireId(current) || !roleModelEligible(role,current,undefined,details) ||
-      registry.isSelectorSuppressed?.(`${PROVIDER}/${id}`))continue;
+      registry.isSelectorSuppressed(`${PROVIDER}/${id}`))continue;
     // OMP can fuzzy-match an absent base onto an unrelated route. Only
     // consult its suffix parser after the literal base has proved eligible.
-    if(selector.includes(':') && ctx.models?.resolve){
+    if(selector.includes(':')){
       const target=ctx.models.resolve(selector);
       if(target && (target.provider!==PROVIDER || target.id!==id))return;
       if(!target || target.baseUrl!==config.baseUrl || !preservesWireId(target) || !roleModelEligible(role,target,undefined,details))continue;
@@ -141,7 +141,7 @@ async function inspectNativeRole(op:Operation,role:string){
   const result=await describeRoles({ctx},config,[],undefined,{host,catalog,catalogCurrent:true,hasSecret:op.hasSecret,onlyRole:role});
   if(!op.catalogCurrent())return;
   const assignment=result.assignments[0],target=assignment?.resolved;
-  const resolved=target?.provider===PROVIDER && target.kind==='chat' && ctx.models?.resolve?.(`${PROVIDER}/${target.id}`);
+  const resolved=target?.provider===PROVIDER && target.kind==='chat' && ctx.models.resolve(`${PROVIDER}/${target.id}`);
   // A cached model-matcher result identifies the preference, not the current
   // limits or wire route. Check the authenticated listing independently.
   const model=resolved && ctx.models.list().find(row=>row.provider===PROVIDER && row.id===target.id);
@@ -149,7 +149,7 @@ async function inspectNativeRole(op:Operation,role:string){
   if(!assignment || !resolved || !model || resolved.provider!==PROVIDER || resolved.id!==model.id || resolved.api!==model.api ||
     resolved.baseUrl!==config.baseUrl || model.baseUrl!==config.baseUrl || !preservesWireId(resolved) || !preservesWireId(model) ||
     !details || details.kind!=='chat' || !roleModelEligible(role,model,undefined,details) ||
-    ctx.modelRegistry.isSelectorSuppressed?.(`${PROVIDER}/${model.id}`) || op.safe(model.id,300)!==model.id ||
+    ctx.modelRegistry.isSelectorSuppressed(`${PROVIDER}/${model.id}`) || op.safe(model.id,300)!==model.id ||
     !/^[a-z0-9][a-z0-9_.:@/+()-]{0,299}$/i.test(model.id)){
     op.notify('No verified omniroute chat target for this role. Check /omniroute route roles validate.','warning');return;
   }

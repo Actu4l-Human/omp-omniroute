@@ -132,7 +132,8 @@ test('native role inspection follows the host fallback and never exposes unverif
  const revision=settings.revision;
  const reports:OperationReport[]=[],notices:string[]=[];
  const available=models.map(row=>row.id===better?buildModel({...row,reasoning:true,thinking:{mode:'effort',efforts:['low','high']}}):row);
- const registry={mirrorInputs:()=>({settings}),getAvailable:()=>available,getProviderModels:(provider:string)=>available.filter(m=>m.provider===provider)};
+ const registry={mirrorInputs:()=>({settings}),getAvailable:()=>available,getProviderModels:(provider:string)=>available.filter(m=>m.provider===provider),
+  isSelectorSuppressed:()=>false};
  const ctx={cwd:settings.getCwd(),mode:'tui',hasUI:true,agent:{kind:'main'},modelRegistry:registry,
   models:createExtensionModelQuery(registry as never,settings,()=>models[0])} as unknown as ExtensionCommandContext;
  const op={ctx,interactive:true,profileDir:settings.getAgentDir(),config,catalog,current:()=>true,catalogCurrent:()=>true,hasSecret:()=>false,safe:String,
@@ -245,7 +246,7 @@ test('previews switching and clearing a scoped preset, including native retry or
   assert.match(role(next,'default').cells[1],/kimi\/k2-test:fast/);
   assert.match(role(next,'default').cells[2],/kimi\/k3-test.*configured effort high.*preset.*overlay/i);
   assert.match(role(next,'task').cells[2],/kimi\/k3-test.*configured effort high/i);
-  assert.match(next.notes!.join(' '),/19\.8\.5\+.*subagent.*parent.*off.*floor.*\^model:level/i);
+  assert.match(next.notes!.join(' '),/OMP caps subagent.*parent.*off.*floor.*\^model:level/i);
   assert.match(JSON.stringify(role(next,'slow')),/cleared|unset/);
   assert.match(JSON.stringify(role(next,'plan')),/kimi\/k3-test/);
   assert.match(JSON.stringify(role(next,'vision')),/enabledModels|unavailable|not-available/);
@@ -398,7 +399,7 @@ test('uses native icon options without changing literal lookup or the old string
  const old={ui:{select:async(_title:string,rows:string[])=>{
   assert.ok(rows.every(row=>typeof row==='string'));
   return rows.find(row=>row.startsWith(`omniroute/${literal} · `));
- }}} as unknown as ExtensionCommandContext;
+ },input:async()=>undefined,notify:()=>{},setStatus:()=>{}}} as unknown as ExtensionCommandContext;
  for(const ctx of [live,old]){
   const selected=await chooseModel(ctx,catalog,undefined,()=>true);
   assert.equal(selected?.id,literal);

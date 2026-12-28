@@ -33,7 +33,7 @@ test('effective model inspection follows native context policy, and its tier pre
    pricing:{input:2,output:8,long_context:{threshold:64000,inclusive:true,input:4,output:12}}}]},env);
  const reports:OperationReport[]=[];
  const current=()=>registry.fitContextWindow(registry.find('omniroute',id)!,settings);
- const ctx={models:{current,list:()=>registry.getAvailable()},modelRegistry:registry,getContextBreakdown:async()=>({
+ const ctx={models:{current,list:()=>registry.getAvailable()},modelRegistry:registry,getContextUsage:()=>undefined,getContextBreakdown:async()=>({
    model:current(),contextWindow:current().contextWindow,usedTokens:80000,categories:[],autoCompactBufferTokens:1000,
  })} as unknown as ExtensionContext;
  const op={ctx,config:env,catalog,current:()=>true,catalogCurrent:()=>true,safe:String,hasSecret:()=>false,requests:[],
@@ -80,7 +80,7 @@ test('exact native Vision diagnostics agree with image encoding on official and 
  const flash={id:'ds/deepseek-v4-flash',owned_by:'deepseek',input_modalities:['text','image'],capabilities:{vision:true,tool_calling:true}};
  const mirror={...flash,id:'vendor/deepseek-v4-flash',owned_by:'vendor',custom:true};
  const catalog=mapCatalog({data:[flash,mirror]},config);
- const ctx={modelRegistry:registry,models:{list:()=>registry.getAvailable()}} as unknown as ExtensionContext;
+ const ctx={modelRegistry:registry,models:{list:()=>registry.getAvailable(),current:()=>undefined}} as unknown as ExtensionContext;
  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
  try{
   registry.registerProvider('omniroute',{baseUrl:url,apiKey:'fixture-projection-key',api:'openai-completions',

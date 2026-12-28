@@ -37,7 +37,6 @@ test('compact tool display is opt-in, limited to complete owned catalog results,
     const unmarked={...details};mark('omniroute_models',unmarked,incomplete,next.id);
     expect(presenter!({...next,result:{content:[],details:unmarked}})).toBeUndefined();
   }
-  expect(registerLocalToolPresenter({})).toBeUndefined();
 });
 
 for(const choice of ['enter','escape','retired','search','rotated','invalid','draft','busy-editor','draft-rotated','focused-child','attention',

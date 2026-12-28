@@ -39,8 +39,7 @@ function projection(op:CatalogView,catalog:Catalog,host:Required<Pick<RoleSettin
  if(!resolver?.resolveModelRoleValue || !resolver.resolveConfiguredModelPatterns || !resolver.filterAvailableModelsByEnabledPatterns ||
   !rolesSdk?.getRoleInfo || !rolesSdk.getKnownRoleIds || !modelSettings?.cfgEnabledModels || !sessionSettings?.cfgDefaultThinkingLevel ||
   !retry.getRetryFallbackChains || !retry.resolveRetryFallbackChainKey || !retry.findRetryFallbackCandidates || !resolver.resolveRoutedModelSelector ||
-  !thinking.clampThinkingLevelForModel || !auxiliary.cfgOffline ||
-  !registry?.getAvailable || !registry.find || !registry.hasProvider || !registry.hasConfiguredAuth || !registry.isSelectorSuppressed)return;
+  !thinking.clampThinkingLevelForModel || !auxiliary.cfgOffline)return;
  const {resolveModelRoleValue,filterAvailableModelsByEnabledPatterns,resolveRoutedModelSelector,formatModelStringWithRouting}=resolver;
  const {getRoleInfo,MODEL_ROLE_IDS}=rolesSdk;
  // The effective setting is already normalized by Settings, including preset aliases.

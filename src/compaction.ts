@@ -116,8 +116,6 @@ export async function runRemoteCompaction(input:RemoteCompactionInput):Promise<{
     const {detectPastedSecrets}=await import('@oh-my-pi/pi-coding-agent/secrets/detect');
     const {readSseEvents,untilAborted}=await import('@oh-my-pi/pi-utils');
     active();
-    if(typeof sdk.compact!=='function' || (mode==='v1'?typeof sdk.shouldUseOpenAiRemoteCompaction!=='function':
-      typeof sdk.shouldUseCompactionV2Streaming!=='function'))throw failure();
     const checkContent=(value:unknown,depth=0,opaque=false):void=>{
       if(depth>64)throw failure();
       if(typeof value==='string'){

@@ -254,7 +254,7 @@ async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:Doctor
  const gates=settings && process.versions.bun?await import('@oh-my-pi/pi-coding-agent/tools/settings').catch(()=>undefined):undefined;
  const registered=tools?.getAllTools?.().map(tool=>tool.name),active=tools?.getActiveTools?.();
  const models=catalog && mapCatalog(catalog.payload,config,catalog.overrides).models;
- const current=ctx.models?.current?.()??ctx.model;
+ const current=ctx.models.current();
  const selected=current?.provider===PROVIDER && current.baseUrl===config.baseUrl?current:undefined;
  const audio=!!selected?.input?.includes('audio');
  const video=!!selected?.compat && 'supportsVideoRead' in selected.compat && selected.compat.supportsVideoRead===true;

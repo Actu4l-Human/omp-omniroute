@@ -44,7 +44,7 @@ async function preflight(options:{model?:string;tokens?:number;inclusive?:boolea
     long_context:{threshold:1024,inclusive,input:4,output:6}}},{id:'auto/metered',pricing:{input:1,output:2}},{id:'vendor/unknown'}]},config);
   const selected={id:'vendor/large',provider:'omniroute',baseUrl:config.baseUrl};
   const reports:OperationReport[]=[];
-  const op={config,catalog,ctx:{models:{current:()=>selected},getContextUsage:()=>({tokens,contextWindow:4096}),
+  const op={config,catalog,ctx:{models:{current:()=>selected,list:()=>[]},getContextUsage:()=>({tokens,contextWindow:4096}),
     getContextBreakdown:async()=>({model:selected,usedTokens:tokens,contextWindow:4096,autoCompactBufferTokens:128,freeTokens:4096-tokens-128,
       thresholdTokens:3968,categories:[{id:'messages',label:'SENSITIVE_LABEL',tokens:800},{id:'systemTools',label:'tools',tokens:224}]})},
     current:()=>true,catalogCurrent:()=>true,hasSecret:()=>false,safe:(text:string)=>text,requests:inspect?[{requestedModel:'vendor/large',contextWindow:900,contextWindowBelowRequested:true,requestId:'DO_NOT_LOG'}]:[],

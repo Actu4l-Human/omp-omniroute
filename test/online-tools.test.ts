@@ -14,7 +14,7 @@ function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occu
   let current=true;
   const model={provider:'omniroute',id:'fixture-model',kind:'chat',contextWindow:80,maxTokens:20};
   const op={
-    ctx:{model,models:{current:()=>model},getContextUsage:()=>({tokens:23,contextWindow:80}),
+    ctx:{model,models:{current:()=>model,list:()=>[]},getContextUsage:()=>({tokens:23,contextWindow:80}),getContextBreakdown:async()=>undefined,
       get sessionManager(){throw new Error('Session content must not be read');}},
     catalogCurrent:()=>true,
     requests:[],
@@ -524,7 +524,7 @@ function capacityFixture(window:number,ceiling?:number,verifiedMaximum?:number){
   const breakdown=()=>({model:selected,usedTokens:80000,contextWindow:window,categories:[],freeTokens:0,
     autoCompactBufferTokens:4000,thresholdTokens:window-4000,snapcompact:{savedTokens:150}});
   const ctx={models:{list:()=>models,current:()=>selected},getContextUsage:()=>({tokens:80000,contextWindow:window}),
-    getContextBreakdown:async()=>breakdown()};
+    getContextBreakdown:async()=>breakdown(),modelRegistry:{isSelectorSuppressed:()=>false}};
   Object.assign(h.op,{ctx,config,catalog,requests:[{requestedModel:id,contextWindow:72000}]});
   return {...h,id,other,ctx,switchModel(){selected=models[1];},breakdown};
 }

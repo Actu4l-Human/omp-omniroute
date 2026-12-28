@@ -166,7 +166,7 @@ export class Activity {
     if(!turn || !candidate || arm!==candidate.arm || arm.role!==role || turn.inFlight || turn.ambiguous || !turn.current())return;
     const id=await model;
     if(this.#turn!==turn || this.#fallbackArm!==arm || turn.inFlight || turn.ambiguous || !turn.current() || arm.model!==id)return;
-    const selected=ctx.models?.current();
+    const selected=ctx.models.current();
     if(selected?.provider!==PROVIDER || selected.id!==id || selected.baseUrl!==this.#provider.state.config.baseUrl)return;
     this.#fallbackArm=undefined;
     turn.candidate=undefined;
@@ -194,7 +194,7 @@ export class Activity {
     let estimated:number|undefined;
     try{
       const selected=ctx.models.current();
-      if(selected?.provider===PROVIDER && selected.id===model.id && selected.api===model.api)estimated=ctx.getContextUsage?.()?.tokens;
+      if(selected?.provider===PROVIDER && selected.id===model.id && selected.api===model.api)estimated=ctx.getContextUsage()?.tokens;
     }catch{/* Missing host occupancy must not interrupt a stream. */}
     const compat=model.compat;
     const tier=retention==='long' && model.api==='anthropic-messages' &&
@@ -250,7 +250,7 @@ export class Activity {
     const rejection=signal && !signal.aborted && this.#timelines.get(signal)?.modelRejection;
     if(!rejection || !provider.ownsSource(ctx) || provider.wireSessionId(ctx)!==rejection.wire ||
       ctx.modelRegistry.authStorage?.credentials?.generation!==rejection.generation)return false;
-    const model=ctx.models?.current();
+    const model=ctx.models.current();
     return model?.provider===PROVIDER && model.baseUrl===config.baseUrl && model.id===rejection.model;
   }
   clearModelRejection():void{
@@ -427,7 +427,7 @@ export const activityCommands:OperationCommand[]=[
 
 export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:Activity){
   const live=(ctx:ExtensionContext)=>provider.ownsSource(ctx) && provider.state.config.inspectRequests && ctx.agent?.kind!=='sub';
-  const selected=(ctx:ExtensionContext)=>ctx.models?.current?.()?.provider===PROVIDER;
+  const selected=(ctx:ExtensionContext)=>ctx.models.current()?.provider===PROVIDER;
   let parser:Promise<typeof retryFallbackSdk|undefined>|undefined;
   const routed=(value:string)=>value.startsWith(`${PROVIDER}/`);
   async function selector(pattern:string,ctx:ExtensionContext):Promise<string|undefined>{

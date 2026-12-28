@@ -39,7 +39,6 @@ test('the optional native shape changes no input, key binding or active shape',(
   const row=shape!.row({text:'typed draft',pad:'  ',gutter:'› ',paddingX:1,overflow:0,accent:(value:string)=>value,
     surface:(value:string)=>value} as Parameters<NonNullable<typeof shape>['row']>[0]);
   assert.match(Array.isArray(row)?row[0]:row.rows[row.textRow],/› typed draft/);
-  registerOmniRouteComposer({} as ExtensionAPI,true); // older host lacks the API
 });
 
 test('model completions are exact and private or stale values never appear',()=>{

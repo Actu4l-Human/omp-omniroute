@@ -685,6 +685,7 @@ async function withNativeRegistry(run:(registry:ModelRegistry,bind:BindFactory,r
           handlers.set(name,previous?async (...args:unknown[])=>{await previous(...args);return handler(...args);}:handler);
         },
         registerCommand:(name:string,command:any)=>commands.set(name,command),
+        registerComposerShape:()=>{},
         registerProvider:(name:string,config:ProviderConfig)=>{pending.push({name,config});},
         setModel:selection?.setModel??(async(next:Model)=>{selected=next;return true;}),
       };

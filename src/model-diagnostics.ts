@@ -111,14 +111,13 @@ export function exactHostModel(models:readonly Model[],model:OmniRouteModel,spee
 
 export function localHostModels(ctx:ExtensionContext,includeSpecialty:boolean):Model[] {
   // ctx.models.list() normally returns chat only. Specialty views need the scoped, no-refresh registry query.
-  if(includeSpecialty && ctx.modelRegistry?.getAvailableForProviders)return ctx.modelRegistry.getAvailableForProviders(hostProviders,'all');
-  return ctx.models?.list?.()??[];
+  return includeSpecialty?ctx.modelRegistry.getAvailableForProviders(hostProviders,'all'):ctx.models.list();
 }
 const hostProviders=new Set([PROVIDER,'omniroute-speech']);
 
 export function modelCoolingDown(ctx:ExtensionContext,model:Model):boolean {
   // These are exact OmniRoute rows, not aggregator models with a host upstream pin.
-  return ctx.modelRegistry?.isSelectorSuppressed?.(`${model.provider}/${model.id}`)===true;
+  return ctx.modelRegistry.isSelectorSuppressed(`${model.provider}/${model.id}`);
 }
 
 export function visionWireEvidence(model:Model|undefined):string {

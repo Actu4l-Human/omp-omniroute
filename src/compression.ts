@@ -2,8 +2,9 @@ export const compressionEngines=[
   'session-dedup','ccr','lite','rtk','codex-responses','headroom','relevance','caveman',
   'aggressive','llmlingua','lean-ctx','ultra','omniglyph',
 ] as const;
+export const compressionRequests=['default','off','safe','allow-lossy'] as const;
 type CompressionEngine=typeof compressionEngines[number];
-export type CompressionRequest='off'|'default'|'safe'|'allow-lossy'|`engine:${CompressionEngine}`;
+export type CompressionRequest=typeof compressionRequests[number]|`engine:${CompressionEngine}`;
 export type CompressionSetting='inherit'|CompressionRequest;
 
 export function parseCompressionSetting(value:string):CompressionSetting|undefined {
@@ -14,5 +15,8 @@ export function parseCompressionSetting(value:string):CompressionSetting|undefin
   if(isEngine){
     const engine=compressionEngines.find(candidate=>candidate===lower);
     if(engine!==undefined)return `engine:${engine}`;
-  }else if(lower==='inherit'||lower==='default'||lower==='off'||lower==='safe'||lower==='allow-lossy')return lower;
+  }else{
+    if(lower==='inherit')return lower;
+    return compressionRequests.find(candidate=>candidate===lower);
+  }
 }

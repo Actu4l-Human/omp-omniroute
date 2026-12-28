@@ -58,7 +58,7 @@ async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],healt
   },getServiceTiers:()=>({openai:state.openai,...(state.anthropic?{anthropic:state.anthropic}:{})}),setServiceTier:(family:string,value:ServiceTier|undefined)=>{
     changes.push(`${family}:${value}`);state.openai=value;advance('service_tier_change');
   }} as ExtensionAPI;
-  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>state.session,getLeafId:()=>state.leaf.id,getEntry:(id:string)=>entries.get(id)},modelRegistry:{},
+  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>state.session,getLeafId:()=>state.leaf.id,getEntry:(id:string)=>entries.get(id)},modelRegistry:{isSelectorSuppressed:()=>false,getAvailableForProviders:()=>state.models},
     models:{list:()=>state.models,current:()=>state.selected},isIdle:()=>state.idle,ui:{
       notify:(message:string)=>{notices.push(message);},
       custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{

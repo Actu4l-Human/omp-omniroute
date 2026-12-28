@@ -272,14 +272,14 @@ jobs:
           name: npm-package
           path: dist
           digest-mismatch: error
-      - name: Download and verify the pinned OMP, its predecessor and the former minimum
+      - name: Download and verify the pinned OMP, the release below the minimum and the former minimum
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           pinned=$(node -p "require('./package.json').devDependencies['@oh-my-pi/pi-coding-agent']")
-          for version in "$pinned" 19.8.3 19.5.1; do
+          for version in "$pinned" 19.8.9 19.5.1; do
             dir="$RUNNER_TEMP/omp/$version"
             mkdir -p "$dir"
             gh release download "v$version" --repo can1357/oh-my-pi --pattern omp-linux-x64 --pattern SHA256SUMS.txt --dir "$dir"
@@ -325,7 +325,7 @@ jobs:
           VERIFIED_TARBALL: ${{ steps.integrity.outputs.tarball }}
         run: |
           set -euo pipefail
-          for version in 19.8.3 19.5.1; do
+          for version in 19.8.9 19.5.1; do
             OMNIROUTE_SMOKE_CLI="$RUNNER_TEMP/omp/$version/omp-linux-x64" \
               npm run test:cli -- "$VERIFIED_TARBALL" "--expect-unsupported=$version"
           done

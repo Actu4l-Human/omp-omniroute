@@ -15,7 +15,9 @@ function fixture(policy:string,role='task'){
   let key='fixture-routing-key';const blockedModels=new Set<string>();
   let handler:Function;
   const ctx={sessionManager:{getSessionId:()=>'session-a'},getContextUsage:()=>({tokens:2200}),
-    modelRegistry:{getAvailable:()=>catalog.models.map(row=>({...row,provider:'omniroute',baseUrl:config.baseUrl})),
+    models:{resolve:(selector:string)=>ctx.modelRegistry.getAvailable().find(row=>row.id===selector.slice('omniroute/'.length).split(':')[0])},
+    modelRegistry:{isSelectorSuppressed:()=>false,
+      getAvailable:()=>catalog.models.map(row=>({...row,provider:'omniroute',baseUrl:config.baseUrl})),
       getApiKeyForProvider:async()=>key,authStorage:{credentials:{generation:1}}}};
   const provider={state,inspection,ownsSource:()=>true,ownsCatalog:(value:string)=>value==='fixture-routing-key',wireSessionId:()=>'fixture-wire'};
   recordCatalogAcceptance(state as never,catalog,ctx.modelRegistry as never);

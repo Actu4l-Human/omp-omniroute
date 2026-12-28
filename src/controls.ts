@@ -1,7 +1,7 @@
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {PROVIDER,type Config} from './catalog.ts';
 import type {ActionHost} from './command-router.ts';
-import {compressionEngines,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
+import {compressionEngines,compressionRequests,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
 import type {Show} from './lifecycle.ts';
 import {branchRevision} from './recovery.ts';
 import type {Registration} from './registration.ts';
@@ -23,12 +23,12 @@ const compression={label:'Compression',hint:'Inherit sends no override; Default 
 const toggles=Object.keys(controls) as Toggle[];
 const choices=[...toggles,'compression'] as const;
 const values={on:'On',off:'Off',inherit:'Inherit',default:'Default',safe:'Safe','allow-lossy':'Allow lossy'} as const;
-const compressionChoices=['inherit','default','off','safe','allow-lossy'] as const;
+const compressionChoices=['inherit',...compressionRequests] as const;
 type ToggleValue='on'|'off';
 type Change={control:Toggle;value:ToggleValue}|{control:'compression';value:CompressionSetting};
 const completions=[...toggles.flatMap(name=>[`${name} on`,`${name} off`]),...compressionChoices.map(value=>`compression ${value}`),
   ...compressionEngines.map(id=>`compression engine:${id}`),'json'];
-const usage='Usage: /omniroute setup controls [json] or [sticky|cache-bypass|memory-bypass|no-log|private|inspect|alerts|background-priority] [on|off] or compression [inherit|default|off|safe|allow-lossy|engine:<id>]';
+const usage=`Usage: /omniroute setup controls [json] or [${toggles.join('|')}] [on|off] or compression [${compressionChoices.join('|')}|engine:<id>]`;
 const gatewayCaveat='Headers request gateway behavior, not guaranteed enforcement.';
 const reportScope=`Applies to subsequent chats sharing this OMP registry. /reload and /refresh do not restore launch defaults. Change a control explicitly or quit and relaunch from a clean trusted shell. Verify with /omniroute setup controls json. ${gatewayCaveat}`;
 const needsOwner='Request controls require a live authenticated OmniRoute provider. Use /omniroute setup controls json for a text report.';

@@ -15,7 +15,7 @@ export interface ComposerSnapshot {
 export function registerOmniRouteComposer(pi:ExtensionAPI,enabled:boolean):void {
   if(!enabled)return;
   // A registered shape is user-selectable. It does not change the active shape or own input.
-  pi.registerComposerShape?.({id:'omniroute',label:'OmniRoute',description:'Route-accented composer with native status',
+  pi.registerComposerShape({id:'omniroute',label:'OmniRoute',description:'Route-accented composer with native status',
     bottomBar:'full',filled:true,sideBorders:true,paddingX:1,gutter:'› ',sideWidth:padding=>padding+1,
     row(cx){
       const lead=cx.accent('▎')+' '.repeat(cx.paddingX);
