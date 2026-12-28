@@ -83,7 +83,7 @@ export function inspectLocalModel(ctx:ExtensionContext,catalog:Catalog,target:Ta
     if(entry)return {...entry,mapping:{source,hostRow:'Skipped by local catalog policy'}};
     return;
   }
-  const active=availability==='current'?(ctx.models.current()??ctx.model):undefined;
+  const active=availability==='current'?ctx.models.current():undefined;
   const match=(candidate:Model)=>candidate.baseUrl===options.baseUrl;
   const selected=inspectedHostModel(active,id,speech,model.api);
   const available=availability==='current'?exactHostModel(localHostModels(ctx,details.kind!=='chat'),model,speech,match):undefined;
@@ -377,7 +377,7 @@ export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,cata
       const {modelBrowser}=await import('./model-browser.ts');
       mounted=true;
       if(!live()){done();return;}
-      const controls:ModelControlHost={canSwitch,model:()=>ctx.models.current()??ctx.model,
+      const controls:ModelControlHost={canSwitch,model:()=>ctx.models.current(),
         branch:typeof manager?.getLeafId==='function' && typeof manager.getEntry==='function'?manager:undefined,
         thinking:typeof pi.getThinkingLevel==='function' && typeof pi.setThinkingLevel==='function'?
           {get:()=>pi.getThinkingLevel(),set:value=>pi.setThinkingLevel(value)}:undefined,
