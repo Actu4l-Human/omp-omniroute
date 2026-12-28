@@ -523,7 +523,7 @@ export function registerDiagnosticCommands(
           show(ctx,liveness,liveness.ok?'info':'error',key);
           return;
         }
-        const ready=key && provider?!!ctx.models && provider.readiness(ctx):undefined;
+        const ready=key && provider?provider.readiness(ctx):undefined;
         const report=await runDoctor(settings(),key,requestFetch,ready,env.OMNIROUTE_API_KEY,{ctx,provider,tools:pi});
         if(!current() && (!key || await resolveKey(attempt.signal)!==key))return;
         if(!current())return;
