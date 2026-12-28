@@ -1,4 +1,5 @@
 import {asRecord} from './gateway.ts';
+import {validMediaComboName,verifyStoredCombo} from './explorer.ts';
 import {audioMime,decodeInlineAudio,hasAudioFormat,maxInlineAudioBytes,type AudioFormat} from './audio-formats.ts';
 import {perform,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 import type {NativeAction} from './native-api.ts';
@@ -12,7 +13,6 @@ const soundModels=['eleven_text_to_sound_v2','eleven_text_to_sound_v3'] as const
 const mp3Output='mp3_44100_128';
 const voiceId=/^[A-Za-z0-9_-]{1,128}$/;
 const voicePageSize=50;
-const comboSyntax=/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const translateUsage='Usage: /omniroute media translate [openai/whisper-1|groq/whisper-large-v3|combo/<name>|--combo <name>]';
 const voiceUsage='Usage: /omniroute media voices [pick|default|favourite] [elevenlabs|fishaudio [page]] | fishaudio <get|create|update|delete> ... | favourites|defaults|clear|remove';
 const soundUsage='Usage: /omniroute media sound [eleven_text_to_sound_v2|eleven_text_to_sound_v3|combo/<name>|--combo <name>]';
@@ -40,7 +40,7 @@ function parseComboArg(op:Operation,args:string):string|undefined {
   let name:string|undefined;
   if(args.startsWith('combo/'))name=args.slice('combo/'.length);
   else if(args.startsWith('--combo '))name=args.slice('--combo '.length).trim();
-  if(name && comboSyntax.test(name) && !op.hasSecret(name) && op.safe(name,128)===name)return name;
+  if(name!==undefined && validMediaComboName(op,name))return name;
 }
 function complete(values:readonly string[]){
   return (prefix:string)=>values.filter(value=>value.startsWith(prefix));
@@ -94,6 +94,8 @@ async function translate(op:Operation,args:string,input?:string,output?:string):
   const combo=args?parseComboArg(op,args):undefined;
   const model=combo??await chooseModel(op,args,translationModels,'Translate audio to English with which model?',translateUsage);
   if(!model)return;
+  const storedCombo=combo!==undefined && model.includes('/');
+  if(storedCombo && !await verifyStoredCombo(op,model))return;
   const name=input??await op.input('Relative audio filename (.mp3, .wav, .flac, .ogg, .oga or .opus; up to 16 MiB)');
   if(name===undefined)return;
   const format=inputFormat(name);
@@ -106,7 +108,7 @@ async function translate(op:Operation,args:string,input?:string,output?:string):
   if(!target || stopped(op))return;
   const ext=format==='opus'?'ogg':format;
   if(!await op.confirm('Translate one audio file to English?',
-    `Model: ${model}. Upload one ${ext.toUpperCase()} audio file (${bytes.length} bytes) to omniroute and the model provider. `+
+    `${storedCombo?'Stored combo':'Model'}: ${model}. Upload one ${ext.toUpperCase()} audio file (${bytes.length} bytes) to omniroute and the model provider. `+
     `The local filename is not sent. Save English text to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
   await perform(op,'Audio translation',()=>sendTranslation(op,model,bytes,ext,target));
 }
@@ -242,13 +244,15 @@ async function music(op:Operation,args:string,description?:string,output?:string
   const picked=await musicSelection(op,args);
   if(!picked)return;
   const {model,combo,format}=picked;
+  const storedCombo=combo && model.includes('/');
+  if(storedCombo && !await verifyStoredCombo(op,model))return;
   const minimax=!combo && model.startsWith('minimax/');
   const prompt=await generationPrompt(op,minimax?'Describe the instrumental music to generate':'Describe the music to generate',minimax?2000:4100,description);
   if(!prompt)return;
   const target=await outputFile(op,'music',format,output);
   if(!target || stopped(op))return;
   if(!await op.confirm('Generate one piece of music?',
-    `${combo?'Combo':'Model'}: ${model}. Send one ${minimax?'instrumental music':'music'} prompt (${prompt.length} characters) to omniroute and the model provider. `+
+    `${storedCombo?'Stored combo':combo?'Combo':'Model'}: ${model}. Send one ${minimax?'instrumental music':'music'} prompt (${prompt.length} characters) to omniroute and the model provider. `+
     `Save the first ${format.toUpperCase()} result to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
   let saved:{bytes:number;elapsedMs?:number}|undefined;
   await perform(op,'Music generation',async()=>{
@@ -284,13 +288,15 @@ async function sound(op:Operation,args:string,description?:string,output?:string
   const combo=args?parseComboArg(op,args):undefined;
   const model=combo??await chooseModel(op,args,soundModels,'Generate a sound effect with which ElevenLabs model?',soundUsage);
   if(!model)return;
+  const storedCombo=combo!==undefined && model.includes('/');
+  if(storedCombo && !await verifyStoredCombo(op,model))return;
   const text=await generationPrompt(op,'Describe the sound effect to generate',2000,description);
   if(!text)return;
   const target=await outputFile(op,'sound','mp3',output);
   if(!target || stopped(op))return;
   const modelId=combo?model:`elevenlabs/${model}`;
   if(!await op.confirm('Generate one sound effect?',
-    `${combo?'Combo':'Model'}: ${modelId}. Send one sound prompt (${text.length} characters) to omniroute and ${combo?'the combo provider':'ElevenLabs'}. `+
+    `${storedCombo?'Stored combo':combo?'Combo':'Model'}: ${modelId}. Send one sound prompt (${text.length} characters) to omniroute and ${combo?'the combo provider':'ElevenLabs'}. `+
     `Save MP3 audio to ${op.safe(target,220)}. Gateway or provider charges may apply.`) || stopped(op))return;
   await perform(op,'Sound generation',async()=>{
     const startedAt=!op.fromTool && op.resultCard?performance.now():undefined;

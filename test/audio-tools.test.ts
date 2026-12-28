@@ -9,6 +9,7 @@ import {RequestHistory} from '../src/history.ts';
 import {createReceipts} from '../src/receipts.ts';
 import type {Registration} from '../src/registration.ts';
 import {audioActions,audioCommands,parseMultipartMixed} from '../src/audio-tools.ts';
+import {asRecord} from '../src/gateway.ts';
 import {credentialDigest} from '../src/redaction.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {recordCatalogAcceptance} from '../src/catalog-acceptance.ts';
@@ -512,7 +513,62 @@ test('music supports minimax/music-3.0-free, minimax/music-2.6-free, and named c
 
   const trCombo=fixture({text:'Translated via combo'},{inputs:['clip.wav','tr.txt']});
   await run('translate',trCombo.op,'--combo my-translate-combo');
-  assert.equal((trCombo.calls[0].options?.body as FormData).get('model'),'my-translate-combo');
+  assert.deepEqual(trCombo.calls.map(({path})=>path),['audio/translations']);
+  const body=trCombo.calls[0].options?.body;
+  assert.ok(body instanceof FormData);
+  assert.equal(body.get('model'),'my-translate-combo');
+});
+
+for(const [scenario,list,refusal] of [
+  ['stored',()=>({data:[{name:'openai/whisper-1'}]}),undefined],
+  ['missing',()=>({data:[{name:'OpenAI/whisper-1'}]}),/no stored combo.*openai\/whisper-1.*provider\/model ID/i],
+  ['unreadable',()=>{throw new Error('private upstream detail');},/could not confirm.*stored combo.*openai\/whisper-1/i],
+  ['malformed',()=>({data:[{name:'openai/whisper-1'},{name:123}]}),/could not confirm.*stored combo.*openai\/whisper-1/i],
+] as const)test(`translation handles a ${scenario} slashed combo before upload`,async()=>{
+  const f=fixture((path:string)=>path==='combos'?list():{text:'Translated via stored combo'},
+    {inputs:['clip.wav','tr.txt']});
+  await run('translate',f.op,'--combo openai/whisper-1');
+  if(refusal){
+    assert.match(f.notices.join(' '),refusal);
+    assert.doesNotMatch(f.notices.join(' '),/private upstream detail/);
+    assert.deepEqual(f.calls.map(({path})=>path),['combos']);
+    assert.deepEqual(f.confirmations,[]);
+    assert.deepEqual(f.saves,[]);
+  }else{
+    assert.match(f.confirmations.join(' '),/stored combo:? openai\/whisper-1/i);
+    assert.equal(f.events[0],'request');
+    assert.deepEqual(f.calls.map(({path})=>path),['combos','audio/translations']);
+    const body=f.calls[1].options?.body;
+    assert.ok(body instanceof FormData);
+    assert.equal(body.get('model'),'openai/whisper-1');
+    assert.deepEqual(f.saves,[{name:'tr.txt',data:'Translated via stored combo'}]);
+  }
+});
+
+for(const name of ['a//b','/a','a/',`a/${'b'.repeat(127)}`])test(`translation rejects malformed combo ${name}`,async()=>{
+  const f=fixture({text:'Not sent'},{inputs:['clip.wav','tr.txt']});
+  await run('translate',f.op,`combo/${name}`);
+  assert.match(f.notices.join(' '),/usage:/i);
+  assert.deepEqual(f.calls,[]);
+  assert.deepEqual(f.confirmations,[]);
+});
+
+test('native audio model fields resolve slash combos before paying and put names only in request bodies',async()=>{
+  const cases=[
+    {verb:'translate',route:'audio/translations',field:'model',params:{input:'clip.wav',output:'tr.txt'},response:{text:'English'}},
+    {verb:'music',route:'music/generations',field:'model',params:{prompt:'Soft ambience',output:'combo.mp3'},response:inline(mp3,'mp3')},
+    {verb:'sound',route:'sound-generation',field:'model_id',params:{prompt:'Door click',output:'click.mp3'},response:mp3},
+  ];
+  for(const {verb,route,field,params,response} of cases){
+    const name=`studio/${verb}`;
+    const f=fixture((path:string)=>path==='combos'?{data:[{name}]}:response);
+    await audioActions.find(action=>action.name===`omniroute_${verb}`)!.run(f.op,{...params,model:`combo/${name}`});
+    assert.match(f.confirmations.join(' '),new RegExp(`stored combo:? ${name}`,'i'));
+    assert.deepEqual(f.calls.map(({path})=>path),['combos',route]);
+    const body=f.calls[1].options?.body;
+    assert.equal(body instanceof FormData?body.get(field):asRecord(body)?.[field],name);
+    assert.equal(f.saves[0]?.name,params.output);
+  }
 });
 
 test('Fish Audio voice CRUD sends train_mode and handles 204 No Content cleanly',async()=>{

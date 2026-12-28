@@ -602,6 +602,10 @@ Choose **Speech voices** or run `/omniroute media voices` in the idle main termi
 | `/omniroute media sound [model\|combo/<name>\|--combo <name>]` | Generate one sound effect (`eleven_text_to_sound_v2`, `eleven_text_to_sound_v3`, or a named combo) as MP3. |
 | `/omniroute media elevenlabs <tts\|stt\|music> …` | Call native ElevenLabs proxy routes directly: `tts <voiceId> <output.mp3> [--model <id>] -- <text>` (`POST /v1/text-to-speech/<voiceId>`), `stt <input-audio> <output.txt> [--model <id>]` (`POST /v1/speech-to-text`, defaulting to `scribe_v1`), or `music <plan\|detailed\|stream\|detailed/stream> <output.json\|.mp3> -- <prompt>` (`POST /v1/music/<variant>`, unpacking `multipart/mixed` detailed MP3 results). |
 
+OCR, translation, music, and sound commands accept stored combo names containing `/`, such as `combo/studio/voice` or `--combo studio/voice`. The corresponding native tools accept `combo/studio/voice` in the `model` field. The extension accepts names up to 128 characters, with no leading, trailing, or consecutive slashes.
+
+For a slashed name, the extension checks the gateway's stored combo list for an exact match before asking for confirmation. If the name is absent or the list cannot be read, the extension does not send a media request. Plain combo names do not require a list request. On these routes, a stored combo whose name equals a `provider/model` ID runs in place of that model.
+
 Omit file arguments to use the prompts. File inputs are capped at 16 MiB and individual providers may set lower limits. The extension checks file structure and reported format, not fidelity, safety of document content or media playability. Image and audio commands never follow returned URLs. A provider can charge even if it returns only a URL or an invalid file.
 
 On newer gateways, an operator can enable `OMNIROUTE_ELEVENLABS_ACCOUNTING=1` **on the gateway**. In that mode a sound effect can count against the API key's budget without returning a USD amount to OMP. The extension does not turn `character-cost` into dollars. Use gateway usage reports to reconcile that spend.
