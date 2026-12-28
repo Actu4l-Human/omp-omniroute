@@ -568,11 +568,11 @@ For a single fetch, put flags after the public URL. The gateway's fetch provider
 /omniroute online fetch https://example.com --provider deepseek-search
 /omniroute online fetch https://example.com --provider jina-reader --out page.md
 /omniroute online fetch https://example.com --format links --out links.txt
-/omniroute online fetch https://example.com --format html --out page.html
+/omniroute online fetch https://example.com --format html --out page.txt
 /omniroute online fetch https://example.com --model fetch-combo --format screenshot --depth 1 --wait-for-selector ".article" --out shot.png
 ```
 
-Use `--model <combo>` to target a named gateway web-fetch combo instead of `--provider <id>` (never both), `--depth 0|1|2` (default `0`) to set extraction depth, and `--wait-for-selector <css>` (1–256 credential-free characters) to wait for a selector on providers that render pages. `markdown` accepts `.md` or `.txt`; `links` saves distinct public links to `.txt` without visiting them. DeepSeek Fetch supports Markdown only. `html` previews source as text and can save `.html` or `.txt`. **Untrusted HTML can run scripts or contact other sites if opened in a browser.** Prefer `.txt` for inspection. OMP does not render or open the file. `screenshot` decodes inline PNG, JPEG or WebP data (up to 16 MiB) and saves `.png`, `.jpg`/`.jpeg` or `.webp`; if a provider returns only a remote `screenshot_url`, OMP never visits or downloads that URL (and withholds it from agent tool output).
+Use `--model <combo>` to target a named gateway web-fetch combo instead of `--provider <id>` (never both), `--depth 0|1|2` (default `0`) to set extraction depth, and `--wait-for-selector <css>` (1–256 credential-free characters) to wait for a selector on providers that render pages. `markdown` accepts `.md` or `.txt`; `links` saves distinct public links to `.txt` without visiting them. DeepSeek Fetch supports Markdown only. `html` previews source as text and saves only to `.txt` files. **Untrusted HTML can run scripts or contact other sites if rendered in a browser.** Inspect the file as text. OMP does not render or open the file. `screenshot` decodes inline PNG, JPEG or WebP data (up to 16 MiB) and saves `.png`, `.jpg`/`.jpeg` or `.webp`; if a provider returns only a remote `screenshot_url`, OMP never visits or downloads that URL (and withholds it from agent tool output).
 
 Segmentation asks for approval before sending text; charges may apply. The report and approved agent tool return counts and lengths, not chunk contents. **A JSON export includes the requested chunk text.** This does not change how retrieval embeds documents.
 

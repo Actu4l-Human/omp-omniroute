@@ -239,7 +239,7 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
   if(!url)throw invalidInput('Use a public HTTP(S) domain URL without credentials or a nonstandard port.');
   if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);
   const linkList=map||format==='links',html=format==='html',screenshot=format==='screenshot';
-  await output(op,name,linkList?/\.txt$/i:screenshot?/\.(?:png|jpe?g|webp)$/i:html?/\.(?:html|txt)$/i:/\.(?:md|txt)$/i);
+  await output(op,name,linkList||html?/\.txt$/i:screenshot?/\.(?:png|jpe?g|webp)$/i:/\.(?:md|txt)$/i);
   const recipient=map?'Firecrawl':model?`combo ${model}`:provider??'its web-fetch provider';
   const request=map?`Request up to ${limit} links. `:
     `Request ${screenshot?'a page screenshot':html?'HTML source':linkList?'links':'Markdown'}${depth>0?` (depth ${depth})`:''} and metadata to detect a truncated page. `;
@@ -530,7 +530,7 @@ export const onlineActions:NativeAction[]=[
       format:{type:'string',enum:['markdown','html','links','screenshot'],description:'Output format (default: markdown).',optional:true},
       depth:{type:'integer',description:'Crawl depth (0, 1, or 2; default: 0).',optional:true,min:0,max:2},
       wait_for_selector:{type:'string',description:'Optional CSS selector to wait for before capture.',optional:true,max:256},
-      output:{type:'string',description:'Optional new output filename (.md/.txt, .html/.txt, .txt, or .png/.jpg/.webp for screenshot).',optional:true,max:220}},
+      output:{type:'string',description:'Optional new output filename (.md/.txt for Markdown, .txt for HTML or links, or .png/.jpg/.webp for screenshot).',optional:true,max:220}},
     async run(op,{url,provider,model,format,depth,wait_for_selector,output}){
       if(typeof url!=='string'||depth!==undefined&&typeof depth!=='number')throw invalidInput('Provide an explicit public HTTP(S) URL and valid fetch options.');
       const selectedFormat=(optionalString(format)??'markdown') as FetchFormat;
