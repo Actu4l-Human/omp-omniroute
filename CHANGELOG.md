@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.8.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.4...v7.8.0) (2026-12-28)
+
+
+### Features
+
+* add doctor share, slashed combo names and scoped resilience reset ([#94](https://github.com/Actu4l-Human/omp-omniroute/issues/94)) ([4c93e4a](https://github.com/Actu4l-Human/omp-omniroute/commit/4c93e4a259d17dd34da25e54604bb3784e40960d))
+
 ## [7.7.4](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.3...v7.7.4) (2026-12-28)
 
 
