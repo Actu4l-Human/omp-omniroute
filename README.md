@@ -177,7 +177,7 @@ These features are **off by default**. Set only the environment variables you ne
 | `OMNIROUTE_RETRIEVAL=true` | [Index selected documents](docs/configuration.md#semantic-search-and-memory) with approval or run `/omniroute memory multimodal`. `/omniroute memory search local` finds literal text privately without another embedding. Bare `memory search` is a separate, billable semantic query. |
 | `OMNIROUTE_MEMORY_SETUP=true` | Prepare a native Mnemopi overlay or use `/omniroute memory check` to verify settings and live read-only Mnemopi status without opening an uninitialized worker. |
 | `OMNIROUTE_CODEX_WEBSOCKETS=true` | Opt eligible Codex Responses routes into WebSocket transport (`preferWebsockets: true`); `/omniroute doctor` checks `/v1/ws?handshake=1` when enabled. |
-| `OMNIROUTE_MANAGEMENT_API=true` | Mount opt-in management-key observability commands (`/omniroute usage run`, `usage cache-health`, `usage combo-health`, `usage cache-stats`, `route explain`, `online analytics`). |
+| `OMNIROUTE_MANAGEMENT_API=true` | Enable management-key commands (`/omniroute usage run`, `usage cache-health`, `usage combo-health`, `usage cache-stats`, `route explain`, `route reset`, `online analytics`). Scoped reset also requires OmniRoute 3.8.58 or newer. |
 | `OMNIROUTE_BACKGROUND_PRIORITY=true` | Emit `x-omniroute-priority: background` on background jobs and subagent requests for graceful resource-pressure shedding. |
 
 See [optional operations](docs/configuration.md#optional-operations) for the commands and their data, cost and recovery boundaries. **Do not repeat an uncertain submission** just because a request timed out or a local save failed.

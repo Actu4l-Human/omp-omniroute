@@ -726,6 +726,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           const catalog=mapCatalog(payload,owner.config,overrides,{
             trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,
           });
+          if(payload.scopedResilienceReset)catalog.scopedResilienceReset=true;
           const credential=validCredential(key);
           if(fresh && store && credential){
             await applyModelPolicy(catalog,store,credential,settings.baseUrl);

@@ -1,8 +1,9 @@
 import {commandWords} from './command-args.ts';
-import {asRecord,COMBO_ID_PATTERN,GatewayError,isValidRunId} from './gateway.ts';
+import {asRecord,COMBO_ID_PATTERN,GatewayError,isValidRunId,managementDisabledMessage,parseResilienceResetScope,resilienceResetPath,type ResilienceResetScope} from './gateway.ts';
 import {canConfirmRemoteMutation,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
+import {containsCredentialText} from './redaction.ts';
 
-const disabledMessage='OmniRoute management observability is disabled. Set OMNIROUTE_MANAGEMENT_API=true to opt in.';
+const routeResetArgs='<provider> [--connection <id>] [--model <id>]';
 const idPattern=/^[A-Za-z0-9._:-]{1,128}$/;
 const comboHealthRanges=['1h','24h','7d','30d'] as const;
 type ComboHealthRange=typeof comboHealthRanges[number];
@@ -52,7 +53,7 @@ function managementError(error:unknown,feature:string):unknown {
 
 function checkOptIn(op:Operation):boolean {
   if(op.config.managementApi===true)return true;
-  op.notify(disabledMessage,'warning');
+  op.notify(managementDisabledMessage,'warning');
   return false;
 }
 
@@ -238,6 +239,44 @@ export async function runRouteExplain(op:Operation,args:string):Promise<void> {
     notes:['Management-key observability read from GET /api/usage/route-explain/{id}.'],
     empty:'No route explanation returned for this request ID.',
   });
+}
+
+async function runRouteReset(op:Operation,args:string):Promise<void> {
+  if(!checkOptIn(op))return;
+  if(!canConfirmRemoteMutation(op)){
+    op.notify('Resetting gateway resilience state requires an idle main OMP terminal outside plan mode. No request sent.','warning');
+    return;
+  }
+  if(!op.scopedResilienceReset){
+    op.notify('Scoped reset needs OmniRoute 3.8.58 or newer, as reported by the current catalog. Older builds ignore the scope and reset every circuit breaker and model lock.','warning');
+    return;
+  }
+  const words=commandWords(args);
+  const usage=`Usage: /omniroute route reset ${routeResetArgs}`;
+  if(!words?.length || words[0].startsWith('--') || containsCredentialText(args,op.hasSecret) || words.some(word=>containsCredentialText(word,op.hasSecret))){
+    op.notify(usage,'warning');return;
+  }
+  const scope:ResilienceResetScope={provider:words[0]};
+  for(let i=1;i<words.length;i+=2){
+    const flag:string=words[i],value=words[i+1];
+    const field=flag==='--connection'?'connectionId':flag==='--model'?'model':undefined;
+    if(!field || scope[field]!==undefined || !value || value.startsWith('--')){
+      op.notify(usage,'warning');return;
+    }
+    scope[field]=value;
+  }
+  const body=parseResilienceResetScope(scope);
+  if(!body){op.notify(usage,'warning');return;}
+  const target=`provider ${JSON.stringify(body.provider)}${body.connectionId===undefined?'':`, connection ${JSON.stringify(body.connectionId)}`}${body.model===undefined?'':`, model ${JSON.stringify(body.model)}`}`;
+  const impact=body.model===undefined?'Clear circuit-breaker and model lockout state':'Clear model lockout state without changing circuit-breaker state';
+  const approved=await op.confirm('Reset OmniRoute resilience state?',`${impact} on the gateway for ${target}.`,1);
+  if(!approved || !op.current())return;
+  let payload:unknown;
+  try{payload=await op.request(resilienceResetPath,{method:'POST',body},()=>canConfirmRemoteMutation(op) && op.scopedResilienceReset===true);}
+  catch(error){throw managementError(error,'resilience reset');}
+  if(!op.current())return;
+  const root=asRecord(payload),rows=root?kvRows(op,root):[];
+  await op.report({title:'omniroute · resilience reset',headers:['Field','Value'],rows:rows.length?rows:[{cells:['Result','Completed']}]});
 }
 
 export async function runCacheHealth(op:Operation,args:string):Promise<void> {
@@ -458,6 +497,7 @@ export async function runSearchAnalytics(op:Operation,args:string):Promise<void>
 export const managementCommands:OperationCommand[]=[
   {name:'usage run',description:'Inspect per-run gateway usage attribution [run-id] (opt-in management API)',run:runUsageByRun},
   {name:'route explain',description:'Inspect gateway route explanation [request-id] (opt-in management API)',run:runRouteExplain},
+  {name:'route reset',description:`Reset gateway resilience state ${routeResetArgs} (opt-in management API)`,run:runRouteReset},
   {name:'usage cache-health',description:'Inspect gateway cache health metrics (opt-in management API)',noArguments:true,run:runCacheHealth},
   {name:'usage combo-health',description:'Inspect gateway combo health metrics [--range 1h|24h|7d|30d] [--combo <id>] (opt-in management API)',
     complete:prefix=>{

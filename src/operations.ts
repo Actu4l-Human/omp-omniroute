@@ -12,7 +12,7 @@ import {scopedSpend} from './session-query.ts';
 import type {UsageInsights} from './usage-insights.ts';
 import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {stableOperatorKey} from './registry-guard.ts';
-import {asRecord,GatewayError,isRecoveryTicket,requestOperation,SpecialtyPermissionError,type OperationOptions} from './gateway.ts';
+import {asRecord,GatewayError,isRecoveryTicket,requestOperation,resilienceResetPath,SpecialtyPermissionError,type OperationOptions} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {reserveOperationOutput,readOperationFile,saveOperationFile} from './operation-files.ts';
 import {pickOperationLabel} from './operation-picker.ts';
@@ -74,6 +74,7 @@ export interface Operation {
   readonly store?:LocalStore;
   readonly sessionTag?:string;
   readonly requests:readonly RequestRecord[];
+  readonly scopedResilienceReset?:boolean;
   current():boolean;
   revalidate?(options?:{force?:boolean;signal?:AbortSignal}):Promise<void>;
   catalogCurrent():boolean;
@@ -420,7 +421,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       const shortlist=options.method==='POST' && path==='models/query';
       const ticket=isRecoveryTicket(path),recovery=options.recovery!==undefined;
       const readOnly=(options.method??'GET')==='GET';
-      const charged=path.startsWith('me/quota/') && options.method!=='PATCH' || !shortlist && options.method==='POST' && !path.endsWith('/cancel') &&
+      const charged=path.startsWith('me/quota/') && options.method!=='PATCH' || !shortlist && options.method==='POST' && path!==resilienceResetPath && !path.endsWith('/cancel') &&
         (path!=='session-leases' || asRecord(options.body)?.action==='acquire');
       const guarded=charged||options.method==='POST'&&!shortlist||options.method==='PATCH'||options.method==='DELETE'||path.endsWith('/content')||path==='images/upscale';
       const monitorPath=followUp
@@ -611,6 +612,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
       },
       sessionTag:wire?sessionTag(wire):undefined,
       get requests(){return config.inspectRequests && current()?inspection.select('current')??[]:[];},
+      get scopedResilienceReset(){return catalog.scopedResilienceReset===true && state.config===config && op.catalogCurrent();},
       catalogCurrent:()=>visible && current() && catalogAccepted(state,catalog,registry),
       hash:value=>credentialDigest(key,config.baseUrl,value),
       lease:(owner,body)=>request('session-leases',{method:'POST',body},undefined,owner),

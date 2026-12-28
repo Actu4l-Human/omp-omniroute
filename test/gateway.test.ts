@@ -1185,3 +1185,33 @@ test('HTTP 403 blocked_by_key_policy, HTTP 503 no_eligible_targets, and HTTP 400
   });
  }
 });
+
+test('resilience reset is POST-only, opted in and always scoped to a provider',async()=>{
+ const path='api/resilience/reset';
+ const optedIn=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1',OMNIROUTE_MANAGEMENT_API:'true'});
+ const calls:unknown[]=[];
+ const send:typeof fetch=async(url,init)=>{
+  calls.push([String(url),init?.method,JSON.parse(String(init?.body))]);
+  return Response.json({ok:true,resetCount:0,message:'Reset 0 circuit breaker(s) and model lockouts'});
+ };
+ const post=(body:unknown)=>requestOperation(optedIn,'fixture-key',send,path,{method:'POST',body});
+ await assert.rejects(requestOperation(config,'fixture-key',send,path,{method:'POST',body:{provider:'codex'}}),
+  {code:'config',message:/management API is disabled/});
+ for(const body of [undefined,null,[],{}, {model:'model-a'},{provider:' '},{provider:7},{provider:'codex',extra:'x'},
+  {provider:'codex',connectionId:null},{provider:'codex',model:false},{provider:'codex',model:undefined},
+  {provider:'x'.repeat(1024)},{provider:'codex',connectionId:'x'.repeat(1024)},{provider:'codex',model:'x'.repeat(1024)},
+  Object.create({provider:'codex'}),{provider:'codex',toJSON:()=>({})}]){
+  await assert.rejects(post(body),{code:'config'});
+ }
+ for(const method of ['GET','DELETE','PATCH'] as const){
+  await assert.rejects(requestOperation(optedIn,'fixture-key',send,path,method==='PATCH'?{method,body:{provider:'codex'}}:{method}),{code:'config'});
+ }
+ await assert.rejects(requestOperation(optedIn,'fixture-key',send,path,{method:'POST',body:{provider:'codex'},query:{provider:'other'}}),{code:'config'});
+ assert.deepEqual(calls,[]);
+ await post({provider:'codex'});
+ await post({provider:'codex',connectionId:'conn_1',model:'vendor/model:small'});
+ assert.deepEqual(calls,[
+  ['https://example.test/prefix/api/resilience/reset','POST',{provider:'codex'}],
+  ['https://example.test/prefix/api/resilience/reset','POST',{provider:'codex',connectionId:'conn_1',model:'vendor/model:small'}],
+ ]);
+});

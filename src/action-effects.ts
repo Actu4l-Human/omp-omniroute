@@ -3,7 +3,7 @@ export type ActionEffect='Local'|'Read'|'May bill'|'Review'|'Session'|'Native';
 // Presentation only. Review at the actual action boundary is independent of these labels.
 const effects:Readonly<Record<string,ActionEffect>>={
   'usage spend':'Read','usage sessions':'Read','usage pools':'Review','usage reconcile':'Read','route':'Read',
-  'route combos':'Read','route lease':'Review','model query':'Read','status refresh':'Read','status changes':'Local',
+  'route combos':'Read','route lease':'Review','route reset':'Review','model query':'Read','status refresh':'Read','status changes':'Local',
   'setup controls':'Review','setup icon':'Review','setup widget':'Session','context local':'Local','context count':'Local',
   'context compact':'Review','route roles':'Local','route subagents':'Local','usage guard':'Local',
   'requests':'Local','requests latest':'Local','requests cache':'Local','requests timeline':'Local',
