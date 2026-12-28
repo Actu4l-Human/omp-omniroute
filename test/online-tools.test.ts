@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 import {GatewayError} from '../src/gateway.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import type {Model} from '@oh-my-pi/pi-ai';
 import {onlineActions,onlineCommands} from '../src/online-tools.ts';
 import {inspectionActions} from '../src/preflight.ts';
+import {reserveOperationOutput,saveOperationFile} from '../src/operation-files.ts';
 import type {Operation,OperationReport} from '../src/operations.ts';
 import {containsCredentialText} from '../src/redaction.ts';
 
@@ -154,20 +158,47 @@ test('fetch discloses automatic routing or the selected provider and requests on
   }
 });
 
-test('HTML fetch warns about untrusted HTML and removes display controls from exports and previews',async()=>{
+test('HTML fetch rejects .html before dispatch and publishes untrusted source as .txt',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'omniroute-html-fetch-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
   const html='<article>Article text\r\nLine</article>';
-  for(const name of ['page.html','page.txt']){
-    const f=fixture({provider:'firecrawl',content:html+'\u0007\u202e',links:[],metadata:{title:'unused-title'}});
-    await f.run('online fetch',`https://example.com/ --format html --out ${name}`);
-    assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true}}]);
-    assert.match(f.approvals[0],/html/i);
-    assert.match(f.approvals[0],/untrusted|unsafe|active/i);
-    assert.ok(f.approvals[0].includes(name));
-    assert.equal(f.files.get(name),'<article>Article text\nLine</article>');
-    const report=JSON.stringify(f.reports);
-    assert.match(report,/Article text/);
-    assert.doesNotMatch(report,/\\u0007|\u202e|unused-title/);
-    assert.match(f.reports[0].notes!.join(' '),/untrusted HTML|active content|do not .*render/i);
+  const f=fixture({provider:'firecrawl',content:html+'\u0007\u202e',links:[],metadata:{title:'unused-title'}});
+  f.op.checkOutput=async name=>{
+    const reservation=await reserveOperationOutput(directory,name);
+    t.after(reservation.release);
+    f.op.save=(name,data)=>saveOperationFile(directory,name,data,f.op.current,reservation);
+  };
+  await assert.rejects(f.run('online fetch','https://example.com/ --format html --out page.html'),
+    {message:'Use a credential-free output filename with the expected extension.'});
+  assert.deepEqual(f.approvals,[]);
+  assert.deepEqual(f.requests,[]);
+  await f.run('online fetch','https://example.com/ --format html --out page.txt');
+  assert.deepEqual(f.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true}}]);
+  assert.match(f.approvals[0],/html/i);
+  assert.match(f.approvals[0],/untrusted|unsafe|active/i);
+  assert.ok(f.approvals[0].includes('page.txt'));
+  assert.equal(await readFile(join(directory,'page.txt'),'utf8'),'<article>Article text\nLine</article>');
+  const report=JSON.stringify(f.reports);
+  assert.match(report,/Article text/);
+  assert.doesNotMatch(report,/\\u0007|\u202e|unused-title/);
+  assert.match(f.reports[0].notes!.join(' '),/untrusted HTML|active content|do not .*render/i);
+});
+
+test('other fetch output extensions reach approval with the real publisher policy',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'omniroute-fetch-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  for(const [format,name] of [
+    ['markdown','page.md'],['markdown','page.txt'],['links','links.txt'],
+    ['screenshot','shot.png'],['screenshot','shot.jpg'],['screenshot','shot.jpeg'],['screenshot','shot.webp'],
+  ]){
+    const f=fixture({},{approve:false});
+    f.op.checkOutput=async name=>{
+      const reservation=await reserveOperationOutput(directory,name);
+      reservation.release();
+    };
+    await f.run('online fetch',`https://example.com/ --format ${format} --out ${name}`);
+    assert.ok(f.approvals[0]?.includes(name),`${format} ${name}`);
+    assert.deepEqual(f.requests,[]);
   }
 });
 
@@ -220,10 +251,10 @@ test('invalid fetch options are refused before approval or dispatch',async()=>{
 
 test('fetch withholds malformed responses and credential-bearing HTML from preview and export',async()=>{
   for(const [flags,payload,reason] of [
-    ['--format html --out page.html',{provider:'firecrawl',content:42,links:[],metadata:{}},/invalid|content/i],
-    ['--format html --out page.html',{provider:'firecrawl',format:'markdown',content:'# Article',links:[],metadata:{}},/format|html|invalid/i],
-    ['--format html --out page.html',{provider:'deepseek-search',content:'# Article',links:[],metadata:{}},/format|html|invalid/i],
-    ['--format html --out page.html',{provider:'firecrawl',content:'<p>fixture%252Dcredential</p>',links:[],metadata:{}},/credential/i],
+    ['--format html --out page.txt',{provider:'firecrawl',content:42,links:[],metadata:{}},/invalid|content/i],
+    ['--format html --out page.txt',{provider:'firecrawl',format:'markdown',content:'# Article',links:[],metadata:{}},/format|html|invalid/i],
+    ['--format html --out page.txt',{provider:'deepseek-search',content:'# Article',links:[],metadata:{}},/format|html|invalid/i],
+    ['--format html --out page.txt',{provider:'firecrawl',content:'<p>fixture%252Dcredential</p>',links:[],metadata:{}},/credential/i],
     ['--format links --out links.txt',{provider:'firecrawl',content:'',links:'https://example.com/one',metadata:{}},/invalid|links/i],
     ['--format links --out links.txt',{error:{message:'private-error'},links:['https://example.com/one']},/invalid|response/i],
   ] as const){
@@ -242,7 +273,7 @@ test('fetch withholds malformed responses and credential-bearing HTML from previ
 
 test('denied fetch neither requests nor publishes the reviewed export',async()=>{
   const f=fixture({provider:'firecrawl',content:'<p>Article</p>',links:[],metadata:{}},{approve:false});
-  await f.run('online fetch','https://example.com/ --provider firecrawl --format html --out page.html');
+  await f.run('online fetch','https://example.com/ --provider firecrawl --format html --out page.txt');
   assert.equal(f.approvals.length,1);
   assert.deepEqual(f.requests,[]);
   assert.deepEqual(f.reports,[]);
@@ -252,8 +283,8 @@ test('denied fetch neither requests nor publishes the reviewed export',async()=>
 test('gateway-clipped HTML is identified as incomplete and its preview stays bounded',async()=>{
   const content='<article>Article '+'x'.repeat(5000)+' hidden-tail</article>';
   const f=fixture({provider:'firecrawl',content,links:[],metadata:{truncated:true,title:'unused-title'}});
-  await f.run('online fetch','https://example.com/ --format html --out page.html');
-  assert.equal(f.files.get('page.html'),content);
+  await f.run('online fetch','https://example.com/ --format html --out page.txt');
+  assert.equal(f.files.get('page.txt'),content);
   assert.match(f.reports[0].notes!.join(' '),/gateway truncated.*incomplete/i);
   assert.doesNotMatch(JSON.stringify(f.reports),/hidden-tail|unused-title/);
 });
