@@ -27,7 +27,7 @@ import {catalogAccepted} from './catalog-acceptance.ts';
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
 const usage='Usage: /omniroute media edit <provider/image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
-const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 14 for antigravity/ag/agy, max 10 for fal/fal-ai flux-2-flex|max|pro, max 4 for adobe-firefly/firefly, max 2 for agnes/agnes-image-2.5-flash, max 1 for openrouter, leonardo, syntx/stx, muse-code, custom providers, and direct lunaroute/lr); a PNG mask (4 MiB) needs alpha, must match the first PNG, and is unsupported on codex/gpt-6.1-sol, antigravity/ag/agy, and agnes/*. Limits: 32 MiB total input (20 MiB reference images for codex/* and cx/*), 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/* and cx/* require PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
+const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 14 for antigravity/ag/agy, max 10 for fal/fal-ai flux-2-flex|max|pro, max 4 for adobe-firefly/firefly, max 2 for agnes/agnes-image-2.5-flash, max 1 for openrouter, leonardo, syntx/stx, muse-code, custom providers, and direct lunaroute/lr). Use --mask only with built-in OpenAI GPT Image models. The PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input (20 MiB reference images for codex/* and cx/*), 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/* and cx/* require PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
 const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
 class EditRefusal extends Error {}
 type Format='png'|'jpeg'|'webp';
@@ -87,7 +87,6 @@ function structuredEdit(input:Record<string,unknown>){
 }
 
 const isCodexImage=(id:string)=>/^(?:codex|cx)\//i.test(id);
-const isCodexSolImage=(id:string)=>/^(?:codex|cx)\/gpt-6\.1-sol$/i.test(id);
 const isAntigravityImage=(id:string)=>/^(?:antigravity|ag|agy)\//i.test(id);
 const isLegacyFalFlux2EditImage=(id:string)=>/^(?:fal|fal-ai)\/(?:fal-ai\/)?flux-2-(?:flex|max|pro)$/i.test(id);
 const isAdobeFireflyImage=(id:string)=>/^(?:adobe-firefly|firefly)\//i.test(id);
@@ -113,14 +112,8 @@ function providerEditConstraintError(command:Command):string|undefined {
   if(isCodexImage(command.id) && (command.format!=='png' || command.options.output_compression!==undefined)){
     return 'Codex (codex/*, cx/*) image edit models only support PNG output (output_format: png; output_compression is unsupported).';
   }
-  if(command.mask && isCodexSolImage(command.id)){
-    return 'codex/gpt-6.1-sol (cx/gpt-6.1-sol) image edits do not support --mask.';
-  }
-  if(command.mask && isAntigravityImage(command.id)){
-    return 'Antigravity (antigravity/*, ag/*, agy/*) image edits do not support --mask.';
-  }
-  if(command.mask && isAgnesImage(command.id)){
-    return 'Agnes (agnes/*) image edits do not support --mask.';
+  if(command.mask && !imageEditModels.includes(command.id)){
+    return 'Use --mask only with built-in OpenAI GPT Image models. Other routes can ignore or reject the mask.';
   }
   const maxRefs=maxReferenceImages(command.id);
   if(command.paths.length>maxRefs){

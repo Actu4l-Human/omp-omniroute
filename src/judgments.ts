@@ -90,6 +90,19 @@ function isOllamaSystemOne(id:string,row:Record<string,unknown>):boolean {
   return (row.owned_by==='ollama' || row.owned_by==='ollama-cloud') && isOllamaCloudModel(id);
 }
 
+// OMP's runtime batch rules apply to the entire provider, not individual judges.
+function systemOneHint(id:string,row:Record<string,unknown>):string {
+  if(row.custom===true || row.owned_by!==undefined && row.owned_by!==id.split('/',1)[0])return '';
+  switch(id){
+    case 'aisenseapi/clef':
+    case 'aisenseapi/nimble':return ' [max 4 questions, 8 KiB]';
+    case 'aisenseapi/tev1':return ' [max 4 questions, 3 KiB]';
+    case 'eu-jev/eu-jeff-latest':
+    case 'eu-jev/eu-jeff-1.0.0':return ' [retries may be billed]';
+    default:return '';
+  }
+}
+
 function isJudgeRow(row:Record<string,unknown>):boolean {
   if(row.api_format!=='systemone' && row.api_format!=='decisions')return false;
   return row.type===undefined || row.type==='decisions' ||
@@ -195,7 +208,8 @@ export async function registerJudgments(pi:ExtensionAPI,config:Config,fetchImpl:
             caps?.vision!==false && (row.input_modalities===undefined ||
               Array.isArray(row.input_modalities) && row.input_modalities.includes('image'));
           const {cost,tag}=judgePricing(row);
-          models.push({id,name:`${safeLabel(row.name,id)}${stateHint}${tag}`,
+          const hint=format==='systemone'?systemOneHint(id,row):'';
+          models.push({id,name:`${safeLabel(row.name,id)}${hint}${stateHint}${tag}`,
             api:drex?'nace-systemone':ollama?'ollama-systemone':openrouterSystemOne?'stencil-systemone':api,
             kind:'judge',
             input:images||ollamaImages||lunarouteImages||geminiImages?['text','image']:['text'],

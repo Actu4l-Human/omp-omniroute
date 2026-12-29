@@ -596,8 +596,9 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
         return new GatewayError(`OmniRoute chat admission is temporarily busy (chat_admission_busy, HTTP 503).${retryHint}`,'http',503,undefined,'chat_admission_busy',wait,reason);
       }
       if(status===503 && code==='no_eligible_targets'){
-        const retryHint=wait!==undefined?` Retry after ${wait}s.`:'';
-        return new GatewayError(`OmniRoute auto router found no eligible targets for this request (no_eligible_targets, HTTP 503).${retryHint}`,'http',503,undefined,'no_eligible_targets',wait,reason);
+        const veto=response.headers.get('x-should-retry')==='false';
+        const retryHint=veto?' Do not retry this request.':wait!==undefined?` Retry after ${wait}s.`:'';
+        return new GatewayError(`OmniRoute auto router found no eligible targets for this request (no_eligible_targets, HTTP 503).${retryHint}`,'http',503,undefined,'no_eligible_targets',veto?undefined:wait,reason);
       }
       if((status===400 || status===404) && code==='client_version_unsupported'){
         return new GatewayError(`OmniRoute upstream rejected the configured Codex client version for this model (client_version_unsupported, HTTP ${status}). Update OmniRoute or choose another model.`,'http',status,undefined,'client_version_unsupported',undefined,reason);

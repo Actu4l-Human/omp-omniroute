@@ -1186,6 +1186,24 @@ test('HTTP 403 blocked_by_key_policy, HTTP 503 no_eligible_targets, and HTTP 400
  }
 });
 
+test('an empty auto pool never recommends replay against a gateway veto or malformed delay',async()=>{
+ for(const headers of [{'retry-after':'61','x-should-retry':'false'},{'x-should-retry':'false'},{'retry-after':'-1'},{}]){
+  let requests=0;
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>{
+   requests++;
+   return Response.json({error:{code:'no_eligible_targets',message:'PRIVATE pool'}},{status:503,headers});
+  },'chat/completions',{method:'POST',body:{model:'auto',messages:[{role:'user',content:'hi'}]}}),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e.serviceCode,'no_eligible_targets');
+   assert.equal(e.retryAfterSeconds,undefined);
+   assert.doesNotMatch(e.message,/Retry after|PRIVATE/i);
+   if(headers['x-should-retry'])assert.match(e.message,/do not retry/i);
+   return true;
+  });
+  assert.equal(requests,1);
+ }
+});
+
 test('resilience reset is POST-only, opted in and always scoped to a provider',async()=>{
  const path='api/resilience/reset';
  const optedIn=readConfig({OMNIROUTE_BASE_URL:'https://example.test/prefix/v1',OMNIROUTE_MANAGEMENT_API:'true'});

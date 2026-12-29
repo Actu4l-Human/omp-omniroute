@@ -287,6 +287,7 @@ test('only unambiguous image-generation endpoints imply images; prompt-based edi
     {id:'dual',supported_endpoints:['responses','images-generations']},
     {id:'explicit',type:'chat',supported_endpoints:['images-generations']},
     {id:'topaz/topaz-enhance',type:'image',input_modalities:['image']},
+    {id:'openrouter/recraft/remove-background',owned_by:'openrouter',type:'image',input_modalities:['image'],output_modalities:['image']},
     {id:'openrouter/krea/k3-edit',type:'image',input_modalities:['image','text']},
   ]},config());
   assert.deepEqual(result.models.map(m=>[m.id,m.api,m.input]),[
@@ -294,7 +295,9 @@ test('only unambiguous image-generation endpoints imply images; prompt-based edi
     ['dual','openai-responses',['text']],['explicit','openai-completions',['text']],
     ['openrouter/krea/k3-edit','openai-images',['text','image']],
   ]);
-  assert.deepEqual([...result.rejections],[['topaz/topaz-enhance',['unsupported-input']]]);
+  assert.deepEqual([...result.rejections],[
+    ['topaz/topaz-enhance',['unsupported-input']],['openrouter/recraft/remove-background',['unsupported-input']],
+  ]);
 });
 test('legacy specialty-only endpoints use native transports without guessing from the ID or widening ambiguous routes',()=>{
   const input=[
@@ -506,17 +509,28 @@ test('literal upstream tier IDs and unrelated suffixes retain explicit capabilit
     chat({id:'cu/claude-opus-5-thinking-high',owned_by:'cursor'}),
     chat({id:'cursor-api/claude-opus-5-5-low'}),
     chat({id:'dva/claude-opus-5-low',owned_by:'devin-cli-agentic'}),
+    chat({id:'ag/claude-opus-5-5-low',owned_by:'antigravity'}),
     chat({id:'agy/claude-sonnet-5-5-medium',owned_by:'antigravity'}),
-    chat({id:'agy/claude-opus-5-6-high',owned_by:'antigravity'}),
-    chat({id:'ag/claude-opus-5-5-xhigh',owned_by:'antigravity'}),
-    chat({id:'antigravity/claude-sonnet-5-6-xhigh',owned_by:'antigravity'}),
-    chat({id:'agy/claude-haiku-5-5-xhigh',owned_by:'agy'}),
+    chat({id:'antigravity/claude-opus-5-6-high',owned_by:'antigravity'}),
     chat({id:'other/claude-opus-5-5-high',owned_by:'devin-desktop'}),
     chat({id:'vendor/chat-high'}),chat({id:'vendor/claude-lookalike-high'}),
   ]};
   const {models}=mapCatalog(rows,config());
   assert.deepEqual(models.map(m=>m.id),rows.data.map(r=>r.id));
   for(const model of models)assert.deepEqual(model.thinking?.efforts,['low','medium','high']);
+});
+test('Antigravity Claude xhigh keeps the selector without offering a competing effort dial',()=>{
+  const rows=[
+    chat({id:'ag/claude-opus-5-5-xhigh',owned_by:'antigravity'}),
+    chat({id:'antigravity/claude-sonnet-5-6-xhigh',owned_by:'antigravity'}),
+    chat({id:'agy/claude-haiku-5-5-xhigh',owned_by:'agy'}),
+  ];
+  const {models}=mapCatalog({data:rows},config());
+  assert.deepEqual(models.map(model=>model.id),rows.map(row=>row.id));
+  for(const model of models){
+    assert.equal(model.thinking,undefined,model.id);
+    assert.equal(openAICompat(model).omitReasoningEffort,true,model.id);
+  }
 });
 test('no-think aliases and native Claude rows without selectable tiers cannot trigger OMP inference',()=>{
   const {models}=mapCatalog({data:[
@@ -755,6 +769,29 @@ test('voice adapters advertise only codecs supported by both the gateway and OMP
   assert.deepEqual(narrowed.models.map(m=>m.speechFormats),[['wav'],['pcm'],undefined]);
 });
 
+test('only the four built-in TTS.ai selectors constrain native codecs and honor narrower declarations',()=>{
+  const speech={type:'audio',subtype:'speech',owned_by:'tts-ai'};
+  const data=['kokoro','piper','vits','melotts'].map(root=>({...speech,id:`tts-ai/${root}`,root}));
+  assert.deepEqual(mapCatalog({data},config()).models.map(m=>[m.id,m.speechFormats]),[
+    ['tts-ai/kokoro',['mp3','wav','flac']],['tts-ai/piper',['mp3','wav','flac']],
+    ['tts-ai/vits',['mp3','wav','flac']],['tts-ai/melotts',['mp3','wav','flac']],
+  ]);
+  const narrowed=mapCatalog({data:[
+    {...data[0],speech_formats:['ogg','wav','pcm']},data[1],
+    {...data[2],speech_formats:['flac']},data[3],
+  ]},config(),{
+    'tts-ai/piper':{speech_formats:['aac','mp3']},
+    'tts-ai/vits':{speech_formats:['mp3','flac']},
+    'tts-ai/melotts':{speech_formats:['opus','pcm']},
+  });
+  assert.deepEqual(narrowed.models.map(m=>m.speechFormats),[['wav'],['mp3'],['flac'],['mp3','wav','flac']]);
+  const other=mapCatalog({data:[
+    {...data[0],custom:true,speech_formats:['opus']},{...data[1],owned_by:'other',speech_formats:['pcm']},
+    {...speech,id:'tts-ai/kokoro-preview'},{...speech,id:'other/vits',owned_by:'other'},
+    {...data[2],dynamic:true,speech_formats:['wav']},
+  ]},config(),{'tts-ai/vits':{speech_formats:['aac']}});
+  assert.deepEqual(other.models.map(m=>m.speechFormats),[['opus'],['pcm'],undefined,undefined,['aac']]);
+});
 test('speech formats are model-specific and Phonon cannot return FLAC',()=>{
   const speech={type:'audio',subtype:'speech'} as const;
   const rows={data:[
@@ -784,6 +821,18 @@ test('preserves explicit empty effort tiers and false capabilities', () => {
   assert.equal(result.models[0].supportsTools,false);
   assert.deepEqual(result.models[0].input,['text']);
 });
+test('direct iAsk Question and Coze bots cannot offer caller-side tools but remain text chats when tools are optional',()=>{
+  const question={id:'iask/question',owned_by:'iask',root:'question',type:'chat',input_modalities:['text'],capabilities:{tool_calling:true}};
+  const bot={id:'coze-cn/123456789',owned_by:'coze-cn',root:'123456789',type:'chat',input_modalities:['text'],custom:true,dynamic:true};
+  const data=[question,bot,{...bot,id:'coze-cn/987654321',root:'987654321',custom:false,capabilities:{tool_calling:true}}];
+  const required=mapCatalog({data},config(),{[question.id]:{capabilities:{tool_calling:true}}});
+  assert.deepEqual(required.models,[]);
+  assert.deepEqual([...required.rejections],data.map(({id})=>[id,['tools-required']]));
+  const optional=mapCatalog({data},{...config(),requireTools:false});
+  assert.deepEqual(optional.models.map(m=>[m.id,m.api,m.input,m.supportsTools,optional.metadata.get(m.id)?.tools]),
+    data.map(({id})=>[id,'openai-completions',['text'],false,false]));
+  assert.deepEqual(optional.metadata.get(question.id)?.raw,question);
+});
 test('Mistral Vibe capability denials apply to ACP catalog rows, not similarly named HTTP rows',()=>{
   const root='mistral-large-4';
   const alias=`mvibe/${root}`, canonical=`mistral-vibe/${root}`, httpId=`mistral/${root}`;
@@ -806,6 +855,20 @@ test('Mistral Vibe capability denials apply to ACP catalog rows, not similarly n
   assert.deepEqual(vibeHttp.models.map(({id,input,supportsTools})=>[id,input,supportsTools]),[
     [alias,['text','image'],true],[canonical,['text','image'],true],
   ]);
+});
+test('other chat routes keep advertised or unknown tools despite similar iAsk and Coze names',()=>{
+  for(const row of [
+    {id:'iask/other',owned_by:'iask'}, {id:'iask/question',owned_by:'other'},
+    {id:'iask/question',owned_by:'iask',root:'other'}, {id:'iask/question',owned_by:'iask',custom:true},
+    {id:'iask/question',owned_by:'iask',parent:'other/question'}, {id:'relay/iask/question',owned_by:'relay'},
+    {id:'coze-cn/123',owned_by:'combo'}, {id:'coze-cn/123',owned_by:'coze-cn',root:'456'},
+    {id:'coze-cn/relay/123',owned_by:'coze-cn'}, {id:'mirror/coze-cn/123',owned_by:'coze-cn'},
+  ]){
+    const result=mapCatalog({data:[chat(row)]},config());
+    assert.equal(result.models[0]?.supportsTools,true,row.id);
+  }
+  const unknown=mapCatalog({data:[{id:'iask/question'},{id:'coze-cn/123'}]},config());
+  assert.deepEqual(unknown.models.map(m=>[m.id,m.supportsTools]),[['iask/question',undefined],['coze-cn/123',undefined]]);
 });
 test('converts per-token strings only when numeric per-million fields are absent', () => {
   const {models} = mapCatalog({data:[chat({pricing:{input:0,output:4,prompt:'0.000002',completion:'0.000099',input_cache_read:'0.0000005',input_cache_write:'0.000003'}})]},config());
@@ -1321,10 +1384,24 @@ test('supports snapcompactShape, premiumMultiplier, encryptedReasoningTrace, sig
   assert.equal(defaults.models[1].preferWebsockets,false);
 });
 
+test('GLM and Z.AI share tokenizer assignments but not owner, transport or effort evidence',()=>{
+  const root='glm-5.4';
+  for(const [owner,other] of [['zai','glm'],['glm','zai']]){
+    const base=chat({id:`${owner}/${root}`,owned_by:owner,root,type:'chat',api_format:'responses',
+      capabilities:{reasoning:true,effort_tiers:['low','high','max'],tool_calling:true}});
+    const child=chat({id:`${other}/${root}`,owned_by:other,root,parent:base.id,capabilities:{reasoning:true,tool_calling:true}});
+    const {models}=mapCatalog({data:[base,child]},config(),{},modelEvidence);
+    assert.deepEqual(models.map(m=>[m.id,m.api,m.tokenizer,m.thinking?.efforts]),[
+      [base.id,'openai-responses','glm5',['low','high','max']],[child.id,'openai-completions',undefined,undefined],
+    ]);
+    const mismatch=mapCatalog({data:[{...base,owned_by:other}]},config(),{},modelEvidence);
+    assert.equal(mismatch.models[0].tokenizer,undefined);
+  }
+});
 test('reviewed tokenizers include zai/glm, anthropic 4-5, codex 5.6-terra, gemini 3.7/3.8 & gemma-4, highspeed, qwen-cloud cross-hosted, openai and gh',()=>{
   const rows=[
     chat({id:'zai/glm-5.3-flash',owned_by:'zai',root:'glm-5.3-flash'}),
-    chat({id:'zai/glm-5.4',owned_by:'glm',root:'glm-5.4'}),
+    chat({id:'zai/glm-5.4',owned_by:'zai',root:'glm-5.4'}),
     chat({id:'glm/glm-5.3-flashx',owned_by:'glm',root:'glm-5.3-flashx'}),
     chat({id:'anthropic/claude-opus-4-5-20251101',owned_by:'anthropic',root:'claude-opus-4-5-20251101'}),
     chat({id:'codex/gpt-5.6-terra',owned_by:'codex',root:'gpt-5.6-terra',parent:'cx/gpt-5.6-terra'}),
@@ -1882,7 +1959,7 @@ test('untyped llama-guard safety classifiers are skipped as unsupported-type eve
   }
 });
 
-test('custom hcnsec speech rows enforce MP3-only codecs and all 9 short provider aliases match exactDirectRow tokenizers',()=>{
+test('custom hcnsec speech rows enforce MP3-only codecs and short provider aliases retain their tokenizers',()=>{
   const customHcnsec={
     id:'hcnsec/custom-stepaudio',owned_by:'hcnsec',custom:true,type:'audio',subtype:'speech',
     api_format:'audio-speech',supported_endpoints:['audio-speech'],speech_formats:['mp3','wav'],

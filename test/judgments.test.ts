@@ -98,6 +98,20 @@ test('maps Drex 2.0/1.1, Ollama Cloud, multimodal System One vision, and explici
   assert.match(byId.get('combo/judge-router')!.name,/\[price variable\]/);
 });
 
+test('System One warnings follow exact built-in selectors, not a shared wire or a lookalike',async()=>{
+  const ids=['aisenseapi/clef','aisenseapi/nimble','aisenseapi/tev1','eu-jev/eu-jeff-latest','eu-jev/eu-jeff-1.0.0'];
+  const {systemone:rows}=await discover(ids.map(id=>({...systemone(id),owned_by:id.split('/')[0]})));
+  assert.deepEqual(rows.map(row=>row.id),ids);
+  for(const row of rows){
+    assert.equal(row.api,'typesafe');
+    if(row.id.startsWith('eu-jev/'))assert.match(row.name,/retries may be billed/);
+    else assert.match(row.name,row.id.endsWith('/tev1')?/4 questions.*3 KiB/:/4 questions.*8 KiB/);
+  }
+  const controls=await discover([{...systemone(ids[0]),custom:true},{...systemone(ids[3]),owned_by:'other'},
+    systemone('aisenseapi/clef-preview'),systemone('eu-jev/private'),decisions(ids[2])]);
+  for(const row of [...controls.systemone,...controls.decisions])assert.doesNotMatch(row.name,/retries may be billed|4 questions/);
+});
+
 test('judge names carry one short state marker instead of the full request-format rule',async()=>{
   const found=await discover([systemone('typesafe/jev-latest'),decisions(luna)]);
   assert.equal(found.systemone[0]!.name,'typesafe/jev-latest [state: string or object] [price unknown]');

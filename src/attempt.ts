@@ -11,7 +11,7 @@ interface OpenAIUsageEvidence {
   orchestrationInput?:number; orchestrationRead?:number; orchestrationOutput?:number;
   native30m?:number; native12h?:number;
   five?:number; hour?:number;
-  exclusive?:boolean; translated?:boolean; needsInspection?:boolean;
+  exclusive?:boolean; translated?:boolean; needsInspection?:boolean; terminalTranslation?:boolean;
 }
 
 function updateTtl(state:OpenAIUsageEvidence,tiers:unknown,status:unknown) {
@@ -117,11 +117,14 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     }
     if(writes!==undefined){
       state.writes=writes;
-      state.translated=creation!==undefined&&creation!==(native??0);
+      state.translated=creation!==undefined&&creation!==(chat?native??0:native);
     }
     const included=details?.cache_creation_in_prompt;
     if(typeof included==='boolean')state.exclusive=!included;
     else if(prompt!==undefined&&native!==undefined&&creation===undefined)state.exclusive=false;
+    // A sparse receipt can supplement inspection, but provisional prompt counts are not a final bill.
+    if(!chat)state.terminalTranslation=prompt!==undefined&&creation!==undefined&&(state.translated||state.exclusive)&&
+      (event==='response.completed'||event==='response.done'||event==='response.incomplete'||event==='response.failed');
     if(state.writes===0){
       state.five=state.hour=undefined;
     }else if(tiers!==undefined||state.five!==undefined||state.hour!==undefined){
@@ -169,7 +172,14 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     const cleared=interrupted&&result.usage.totalTokens===0;
     // Native Messages can include more than the last snapshot. Only fall back
     // to that snapshot if cancellation or an error cleared the native usage.
-    const inspected=(model.api==='anthropic-messages'?(cleared?observed:undefined):inspectOpenAI(cleared))??result;
+    let inspected=(model.api==='anthropic-messages'?(cleared?observed:undefined):inspectOpenAI(cleared))??result;
+    if(!cleared&&evidence?.terminalTranslation&&inspected!==result){
+      // Reuse OMP's normalized buckets. TTL pricing stays inspection-only; preserve native annotations.
+      const {cost:_cost,cttl,...counters}=inspected.usage;
+      Object.assign(result.usage,counters);
+      calculateCost(model,result.usage,result.timestamp);
+      if(!cttl)inspected=result;
+    }
     const {usage}=inspected;
     const estimate=cleared&&!sawCounters?null:estimateUsage&&inspected!==result
       ?calculateCost(model,usage,inspected.timestamp).total:usage.cost.total;

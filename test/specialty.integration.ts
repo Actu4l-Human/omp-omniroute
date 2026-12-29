@@ -52,6 +52,7 @@ const goFlash='opencode-go/deepseek-flash';
 const goFlash41='opencode-go/deepseek-v4.1-flash';
 const fixedClaude='tabitoken/claude-opus-5-thinking-high';
 const literalClaude='cu/claude-opus-5-thinking-high';
+const antigravityHigh='agy/claude-opus-5-5-high',antigravityXhigh='agy/claude-opus-5-5-xhigh';
 const addedProviders=[
   ['pipellm','gpt-55'],['matrixorigin','qwen3-32b'],['jiekou','claude-opus-45'],
   ['tokenfactory','deepseek-v3.2'],['tokenplus','qwen3-coder'],['tokenflux','deepseek-v3.2'],
@@ -84,6 +85,8 @@ const data=[
   {id:customMiniMax,owned_by:'minimax',type:'audio',subtype:'speech',custom:true,
     root:'speech-studio',api_format:'audio-speech',supported_endpoints:['audio-speech']},
   {id:hyperbolicSpeech,owned_by:'hyperbolic',type:'audio',subtype:'speech'},
+  {id:'tts-ai/kokoro',owned_by:'tts-ai',type:'audio',subtype:'speech',speech_formats:['mp3','opus']},
+  {id:'tts-ai/piper',owned_by:'tts-ai',type:'audio',subtype:'speech'},
   {id:audioTwin,type:'audio',subtype:'transcription'},{id:audioTwin,type:'audio',subtype:'speech'},
   ...['transcription','speech'].map(subtype=>({
     id:transcriptionOnly,object:'model',created:1,owned_by:'asr-node',permission:[],root:'whisper',parent:null,
@@ -99,7 +102,8 @@ const data=[
   ...[{id:'cache-absent',rates:{}},{id:'cache-zero',rates:{cached:0}}].map(({id,rates})=>({
     id,type:'chat',context_length:400_000,pricing:{input:2,output:8,...rates,long_context:{threshold:200_000,input:4}},
   })),
-  ...[{id:fixedClaude,owned_by:'tabitoken'},{id:literalClaude,owned_by:'cursor'}].map(row=>({
+  ...[{id:fixedClaude,owned_by:'tabitoken'},{id:literalClaude,owned_by:'cursor'},
+    {id:antigravityHigh,owned_by:'antigravity'},{id:antigravityXhigh,owned_by:'antigravity'}].map(row=>({
     ...row,type:'chat',capabilities:{reasoning:true,tool_calling:true,effort_tiers:['low','medium','high']},
   })),
   ...addedProviders.map(([owner,root])=>({id:`${owner}/${root}`,root,owned_by:owner,type:'chat',supported_endpoints:['chat'],
@@ -110,6 +114,7 @@ const data=[
     input_modalities:['text','image'],capabilities:{vision:true}},
   ...[retryModel,soloModel,fallbackModel].map(id=>({id,type:'chat',context_length:16000,max_output_tokens:2048})),
   {id:'topaz/topaz-enhance',owned_by:'topaz',type:'image',input_modalities:['image'],output_modalities:['image']},
+  {id:'openrouter/recraft/remove-background',owned_by:'openrouter',type:'image',input_modalities:['image'],output_modalities:['image']},
   {id:'untyped-image',supported_endpoints:['images-generations']},
   {id:'restricted-tts',type:'audio',subtype:'speech'},
   ...Object.keys(forcedRoutes).map(id=>({id})),
@@ -173,6 +178,7 @@ beforeAll(async()=>{
       }
       if(path==='/v1/audio/speech'){
         assert.equal(payload.input,'hello');
+        if(payload.model==='tts-ai/piper')assert.equal(payload.voice,'fixture-voice');
         requests.push({path,model:payload.model,format:payload.response_format});
         // Polly maps WAV to headerless PCM; Jade always returns MPEG. Gemini wraps all non-PCM output as WAV.
         const gemini=payload.model===geminiSpeech || payload.model===vertexSpeech || payload.model===customGoogle || payload.model===customVertex;
@@ -247,13 +253,14 @@ function expectRequest(model:string,path:string,format?:string){
 
 for(const [id,requested,wireEffort] of [
   [fixedClaude,'low',undefined],[literalClaude,'low','low'],
+  [antigravityHigh,'low','low'],[antigravityXhigh,'low',undefined],
   [`${deepseek}-none`,'high',undefined],[`${deepseek}-max`,'off',undefined],
   [deepseek,'high','high'],[deepseek,'off','none'],
   [deepseek41,'high','high'],[deepseek41,'off','none'],
   [`${deepseek41}-none`,'high',undefined],
   [`${goFlash}-high`,'low',undefined],[`${goFlash41}-max`,'low',undefined],
 ] as const){
-  test(`${id} with thinking ${requested} ${wireEffort?`sends effort ${wireEffort}`:'leaves effort to the gateway alias'}`,async()=>{
+  test(`${id} with thinking ${requested} ${wireEffort?`sends effort ${wireEffort}`:'omits explicit effort on the gateway request'}`,async()=>{
     const target=model(id);
     const start=chatRequests.length;
     const result=await completeSimple(target,{messages:[{role:'user',content:'hello',timestamp:1}]},{
@@ -413,8 +420,9 @@ for(const id of ['fixture-embedding','type-embedding','api-embedding','endpoint-
     expect(result.usage.input).toBe(4);expect(result.usage.totalTokens).toBe(4);
   });
 }
-test('the text-to-image registry excludes image-only Topaz enhancement',()=>{
+test('the text-to-image registry excludes image-only enhancement and background removal',()=>{
   expect(registry.find('omniroute','topaz/topaz-enhance')).toBeUndefined();
+  expect(registry.find('omniroute','openrouter/recraft/remove-background')).toBeUndefined();
   expect(model('untyped-image').kind).toBe('image');
 });
 for(const id of ['fixture-image','untyped-image','type-image','api-image']){
@@ -597,6 +605,14 @@ for(const id of ['fixture-tts','type-tts','api-tts','endpoint-tts']){
     expect(result.audio).toEqual(mp3Audio);expect(result.mimeType).toBe('audio/mpeg');
   });
 }
+test('TTS.ai Piper registers only native codecs and keeps the selected voice and gateway ID on the speech wire',async()=>{
+  const target=model('tts-ai/piper');
+  expect(target.speechFormats).toEqual(['mp3','wav','flac']);
+  for(const format of ['pcm','aac','opus'] as const)expect(speechModelSupportsFormat(target,format)).toBe(false);
+  const result=await synthesizeSpeech(target,{text:'hello',format:'mp3',voice:'fixture-voice'},options(target));
+  expectRequest(target.id,'/v1/audio/speech','mp3');
+  expect(result.audio).toEqual(mp3Audio);
+});
 for(const [id,formats,requested,codec,prefix=''] of [
   [pollySpeech,['mp3'],'wav','mp3','[R22] '],
   [jadeSpeech,['mp3'],'wav','mp3','[R22] '],
@@ -610,6 +626,7 @@ for(const [id,formats,requested,codec,prefix=''] of [
   [minimaxSpeech,['mp3'],'wav','mp3'],
   [customMiniMax,['mp3'],'wav','mp3'],
   [hyperbolicSpeech,['mp3'],'wav','mp3'],
+  ['tts-ai/kokoro',['mp3'],'wav','mp3'],
   ['restricted-tts',['wav'],'mp3','wav'],
 ] as const){
   test(`${prefix}OMP rebuilds ${id} speech formats and writes ${codec} instead of unsupported ${requested}`,async()=>{

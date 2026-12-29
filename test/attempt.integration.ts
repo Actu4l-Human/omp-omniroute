@@ -271,6 +271,53 @@ test('Chat in-band error uses the last explicit zeroes without losing prior inpu
   expect(record.estimatedUsd).toBeCloseTo(0.005,12);
 });
 
+for(const [included,native] of [[true,false],[false,false],[true,true],[false,true]] as const){
+  test(`Responses charges translated writes once in the assistant and inspection (included=${included}, native=${native})`,async()=>{
+    const input=included?6200:5000;
+    const {result,record,posts}=await exchange(responses,completed('translated',{
+      input_tokens:input,output_tokens:100,total_tokens:input+100,
+      input_tokens_details:{cached_tokens:300,cache_creation_tokens:1200,cache_creation_in_prompt:included,
+        ...(native?{cache_write_tokens:1200}:{})},output_tokens_details:{reasoning_tokens:20},
+    }));
+    expect(posts).toEqual(['/v1/responses']);
+    expect(result).toMatchObject({stopReason:'stop',usage:{input:4700,output:100,cacheRead:300,cacheWrite:1200,
+      totalTokens:6300,reasoningTokens:20}});
+    expect(result.usage.cost.cacheWrite).toBeCloseTo(0.0036,12);
+    expect(result.usage.cost.total).toBeCloseTo(0.008575,12);
+    expect(record.tokens).toEqual({...observedTokens,reasoning:20});
+    expect(record.estimatedUsd).toBeCloseTo(0.008575,12);
+    expect(record.ompTotalUsd).toBe(result.usage.cost.total);
+  });
+}
+
+for(const duplicate of [{cache_write_tokens:1200},{cache_write_tokens_details:{ttl_30m_tokens:1200}}]){
+  test(`Responses honors translated zero and zero charge over ${Object.keys(duplicate)[0]}`,async()=>{
+    const {result,record}=await exchange(responses,completed('zero',{
+      input_tokens:5000,output_tokens:100,total_tokens:5100,input_tokens_details:{cached_tokens:300,
+        cache_creation_tokens:0,...duplicate},cost_in_usd_ticks:0,cost:0.03,
+    },progress));
+    expect(result).toMatchObject({stopReason:'stop',usage:{input:4700,output:100,cacheRead:300,cacheWrite:0,totalTokens:5100,cost:{total:0}}});
+    expect(record.tokens).toEqual({input:4700,output:100,cacheRead:300,cacheWrite:0,total:5100});
+    expect(record.cost).toEqual({source:'reported',usd:0});
+    expect(record.estimatedUsd).toBeCloseTo(0.004975,12);
+  });
+}
+
+test('Responses corrects delivered cache buckets even with inspection and reported billing disabled',async()=>{
+  const records:RequestRecord[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...config,reportedCost:false,inspectRequests:false}),
+    onRequest:r=>records.push(r)},builtins);
+  const events=adapter(responses,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(2500),
+    fetch:async()=>completed('unobserved',{input_tokens:6200,output_tokens:100,total_tokens:6300,cost:0,
+      input_tokens_details:{cached_tokens:300,cache_creation_tokens:1200}}),
+  });
+  const terminal=[];
+  for await(const event of events)if(event.type==='done')terminal.push({...event.message.usage});
+  expect(terminal).toEqual([expect.objectContaining({input:4700,cacheWrite:1200,cacheRead:300,totalTokens:6300})]);
+  expect((await events.result()).usage.cost.total).toBeCloseTo(0.008575,12);
+  expect(records).toEqual([]);
+});
+
 test('Responses completes with a sparse cache receipt and ignores provisional cost',async()=>{
   const keepalive={type:'response.in_progress',response:{...progress.response,id:'resp_keepalive_omniroute_fixture',usage:{
     input_tokens:50000,output_tokens:1000,total_tokens:51000,cost:0.5,

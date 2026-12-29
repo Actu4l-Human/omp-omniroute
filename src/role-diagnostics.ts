@@ -428,7 +428,7 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    // different ID over a registered model, which may also be user-defined.
    const candidate=primary && !registered?hint?.suggestedId:undefined;
    const suggestedId=safeId(candidate) && (!live || liveProjection?.metadata.has(candidate))?candidate:undefined;
-   if(hint?.reason && (primary || hint.reason==='retired-claude-web') &&
+   if(hint?.reason && (primary || hint.reason==='retired-claude-web' || hint.reason==='retired-playht') &&
      (hint.reason!=='legacy-stacked-alias' || suggestedId))issues.push(hint.reason);
    const rejections=primary||companion?(liveProjection?.rejections.get(id)??(!live?local?.rejections.get(id):undefined)):undefined;
    if(rejections?.length && !mappedKind && (!registered || live?.ids.has(id)))issues.push('discovery-rejected');

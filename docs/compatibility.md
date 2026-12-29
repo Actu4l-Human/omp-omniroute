@@ -2,7 +2,15 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19816) is **19.8.16**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `c3e2a2acdd15`)](#omniroute-3857-development-review-c3e2a2acdd15), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19816) is **19.8.16**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `e524850681bc`)](#omniroute-3857-development-review-e524850681bc), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+
+## OmniRoute 3.8.57 development review (e524850681bc)
+
+The [reviewed snapshot](https://github.com/cheaper-inference/OmniRoute/tree/e524850681bc6fa469031a3a415fca703c851cb2) advances from [c3e2a2acdd15](https://github.com/cheaper-inference/OmniRoute/compare/c3e2a2acdd15474cc62f8e22740ab624d6d18ce7...e524850681bc6fa469031a3a415fca703c851cb2). The [registry](https://github.com/cheaper-inference/OmniRoute/blob/e524850681bc6fa469031a3a415fca703c851cb2/open-sse/config/providers/index.ts#L883-L888) adds AI SENSE, EU-Jev, Coze CN, FastGPT Cloud, AkashML and iAsk. The [retirement list](https://github.com/cheaper-inference/OmniRoute/blob/e524850681bc6fa469031a3a415fca703c851cb2/src/shared/constants/providerRetirement.ts#L20-L29) drives guidance, not automatic selector changes.
+
+- [Image edits](https://github.com/cheaper-inference/OmniRoute/blob/e524850681bc6fa469031a3a415fca703c851cb2/src/app/api/v1/images/edits/route.ts#L756-L770): accepting a mask in the gateway request does not mean the provider receives it. Use built-in OpenAI GPT Image for masked edits.
+- [AI SENSE limits](https://github.com/cheaper-inference/OmniRoute/blob/e524850681bc6fa469031a3a415fca703c851cb2/open-sse/handlers/systemOneAisense.ts#L5-L34) and [EU-Jev replay protection](https://github.com/cheaper-inference/OmniRoute/blob/e524850681bc6fa469031a3a415fca703c851cb2/open-sse/handlers/systemOne.ts#L394-L411) apply at the gateway. OMP's [native judge](https://github.com/can1357/oh-my-pi/blob/83588ff44170f7d425c20e3d09a708fb8ee18a76/packages/ai/src/judgment/native.ts#L653-L683) can retry independently. The extension warns on the affected selectors without imposing those limits on other judges.
+- [TTS.ai](https://github.com/cheaper-inference/OmniRoute/blob/e524850681bc6fa469031a3a415fca703c851cb2/open-sse/executors/ttsAiTts.ts#L90-L131) and [Cheaper Inference video](https://github.com/cheaper-inference/OmniRoute/blob/e524850681bc6fa469031a3a415fca703c851cb2/open-sse/handlers/videoGeneration/cheaperinferenceVideo.ts#L296-L326) can finish after the client stops waiting. A timeout or an external-only download URL does not rule out a charge.
 
 ## OMP 19.8.16
 

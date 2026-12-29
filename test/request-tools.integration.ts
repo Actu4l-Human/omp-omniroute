@@ -335,7 +335,7 @@ test('cache entry opens current-session evidence and keyboard navigation reaches
     term.press('end');
     const cache=screen();
     expect(cache).toMatch(/Compression requested\s+safe/);
-    expect(cache).toMatch(/Compression applied \(gateway report\)\s+stacked · active-profile/);
+    expect(cache).toMatch(/Compression reported\s+stacked · active-profile/);
     expect(cache).toMatch(/Compression token change\s+700 → 500 \(-200\)/);
     expect(cache).not.toMatch(/other-model|private-/);
     term.press('r');
@@ -356,7 +356,7 @@ test('cache inspection separates gateway trimming, tiered estimates and the actu
   current.record(o.finish({stopReason:'stop'},20));
   await display(current,(term,screen)=>{
     expect(screen()).toMatch(/Prompt compacted.*trimmed or omitted/i);
-    expect(screen()).toMatch(/Compression applied.*off/);
+    expect(screen()).toMatch(/Compression reported.*off/);
     term.press('s');
     expect(screen()).toMatch(/Compacted prompts\s+1/);
   },'cache');
@@ -393,7 +393,7 @@ test('cache panel distinguishes an absent request witness, inheritance, and unre
       size.set({columns:156,rows:34});term.resize(156,34);
       const cache=screen();
       expect(cache).toMatch(new RegExp(`Compression requested\\s+${requested}`));
-      expect(cache).toMatch(new RegExp(`Compression applied \\(gateway report\\)\\s+${applied}`));
+      expect(cache).toMatch(new RegExp(`Compression reported\\s+${applied}`));
       expect(cache).not.toContain('private-gateway-profile');
     },'cache');
   }
@@ -718,7 +718,7 @@ test('dropped upstream headers and echoed compression modes surface in explainRe
     term.press('r');
     expect(screen()).toMatch(/Dropped upstream headers[^\n]*Gateway omitted 3 upstream response headers/);
     term.press('c');
-    expect(screen()).toMatch(/Compression applied \(gateway report\)\s+engine:rtk · request-header/);
+    expect(screen()).toMatch(/Compression reported\s+engine:rtk · request-header/);
     term.press('s');
     expect(screen()).toMatch(/Dropped upstream headers\s+3 · 1 responses/);
   });

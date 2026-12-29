@@ -4,6 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AuthStorage,streamSimple,type AssistantMessage,type Context,type Model,type StreamOptions} from '@oh-my-pi/pi-ai';
+import {ProviderHttpError} from '@oh-my-pi/pi-ai/error';
 import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
@@ -245,14 +246,36 @@ test('requested reasoning reflects a Responses effort fallback even when OMP doe
   expect(records).toMatchObject([{requestedReasoning:{effort:'medium'},failedAttempts:1}]);
 },5000);
 
-test('[R14] inclusive Responses keeps reads, writes and uncached input distinct without changing the native bill',async()=>{
+test('direct Mistral Nano and Flash send only top_p while custom and unrelated routes retain temperature',async()=>{
+  const adapter=createOmniRouteStream({getSettings:()=>config},builtins);
+  for(const [id,custom,restricted] of [
+    ['mistral/mistral-5-nano',false,true],['mistral/mistral-5-0-flash',false,true],
+    ['mistral/mistral-5-nano',true,false],['mistral/mistral-large-4',false,false],
+  ] as const){
+    const target=model({id,owned_by:'mistral',custom});
+    const sent:Record<string,unknown>[]=[];
+    const result=await adapter(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),topP:0.8,temperature:0.4,
+      fetch:async(_input,init)=>{
+        sent.push(JSON.parse(String(init?.body)));
+        return chatReply(target,'sample','ok',{prompt_tokens:5,completion_tokens:1});
+      },
+    }).result();
+    expect(result.stopReason).toBe('stop');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({model:id,top_p:0.8});
+    expect(sent[0]!.temperature).toBe(restricted?undefined:0.4);
+  }
+});
+
+test('[R14] inclusive Responses separates writes from uncached input in inspection and the native bill',async()=>{
   const {result,record}=await exchange(pricedResponses,true,[completedResponses(inclusiveUsage)]);
   expect(result.stopReason).toBe('stop');
   expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
   expect(record.estimatedUsd).toBeCloseTo(0.00613,12);
   expect(record.cost.source).toBe('estimated');
   expect(record.cost.usd).toBeCloseTo(0.00613,12);
-  expect(result.usage.cost.total).toBeCloseTo(0.00213,12);
+  expect(result.usage).toMatchObject({input:100,output:10,cacheRead:40,cacheWrite:2000,totalTokens:2150});
+  expect(result.usage.cost.total).toBeCloseTo(0.00613,12);
   expect(record.ompTotalUsd).toBe(result.usage.cost.total);
 },5000);
 
@@ -375,7 +398,7 @@ for(const target of [pricedChat,pricedResponses]){
   }
 
   for(const native of [false,true]){
-    test(`[PR19] ${target.api} estimates ${native?'nested mixed TTL with matching native writes':'top-level mixed TTL'} without changing delivered usage`,async()=>{
+    test(`[PR19] ${target.api} estimates ${native?'nested mixed TTL with matching native writes':'top-level mixed TTL'} separately from the delivered flat rate`,async()=>{
       const {result,record}=await exchange(target,true,[completed(mixedUsage(10,native))]);
       expect(result.stopReason).toBe('stop');
       expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
@@ -384,8 +407,9 @@ for(const target of [pricedChat,pricedResponses]){
       expect(record.estimatedUsd).toBeCloseTo(0.00453,12);
       expect(record.cost.source).toBe('estimated');
       expect(record.cost.usd).toBeCloseTo(0.00453,12);
-      expect(result.usage).toMatchObject({input:native?100:2100,output:10,cacheRead:40,cacheWrite:native?2000:0,totalTokens:2150});
-      expect(result.usage.cost.total).toBeCloseTo(native?0.00613:0.00213,12);
+      const split=native||!isChat;
+      expect(result.usage).toMatchObject({input:split?100:2100,output:10,cacheRead:40,cacheWrite:split?2000:0,totalTokens:2150});
+      expect(result.usage.cost.total).toBeCloseTo(split?0.00613:0.00213,12);
       expect(record.ompTotalUsd).toBe(result.usage.cost.total);
     },5000);
   }
@@ -528,6 +552,49 @@ test('image extraBody cannot change the checked model before generation or editi
   }
   expect(lookups).toBe(0);
   expect(posts).toBe(0);
+});
+
+test('native image extraBody cannot inject a mask outside the approved edit flow',async()=>{
+  const image=buildModel({...pricedChat,api:'openai-images',kind:'image'});
+  const target={...image,requestModelId:'openrouter/krea/k3-edit',compat:{...image.compat,extraBody:{mask:'data:image/png;base64,AA=='}}};
+  let lookups=0,posts=0;
+  await expect(generateOmniRouteImage({baseUrl:image.baseUrl,live:()=>true},target,
+    {prompt:'fixture',inputImages:[{data:'AA==',mimeType:'image/png'}]},
+    {apiKey:()=>{lookups++;return 'fixture-key';},fetch:async()=>{posts++;return new Response(null,{status:400});}}))
+    .rejects.toThrow(/mask/i);
+  expect(lookups).toBe(0);
+  expect(posts).toBe(0);
+});
+
+test('a native edit 404 falls back only for generation-capable wire IDs',async()=>{
+  const image=buildModel({...pricedChat,api:'openai-images',kind:'image'});
+  const editOnly='openrouter/krea/k3-edit',ordinary='openrouter/krea/k3-edit-preview';
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const request={prompt:'fixture',inputImages:[{data:png,mimeType:'image/png'}]};
+  for(const [id,requestModelId,throws] of [[editOnly,undefined,false],[ordinary,editOnly,false],
+    [ordinary,'openrouter/recraft/remove-background',true],[editOnly,ordinary,false]] as const){
+    const calls:[string,string][]=[];
+    let lookups=0;
+    const target={...image,id,requestModelId};
+    const result=generateOmniRouteImage({baseUrl:image.baseUrl,live:()=>true},target,request,{
+      apiKey:()=>{lookups++;return 'fixture-key';},signal:AbortSignal.timeout(2000),fetch:async(input,init)=>{
+        calls.push([String(input),JSON.parse(String(init?.body)).model]);
+        if(calls.length===1){
+          if(throws)throw new ProviderHttpError('private upstream rejection',404);
+          return new Response('private upstream rejection',{status:404});
+        }
+        return Response.json({data:[{b64_json:png}]});
+      },
+    });
+    if(requestModelId===ordinary){
+      expect((await result).images[0]?.data).toBe(png);
+      expect(calls).toEqual([[`${image.baseUrl}/images/edits`,ordinary],[`${image.baseUrl}/images/generations`,ordinary]]);
+    }else{
+      await expect(result).rejects.toThrow(throws?/cannot fall back/i:/HTTP 404/);
+      if(!throws)expect(lookups).toBe(1);
+      expect(calls).toEqual([[`${image.baseUrl}/images/edits`,requestModelId??id]]);
+    }
+  }
 });
 
 test('image header pricing allocates a charge even when the native body is total-only',async()=>{

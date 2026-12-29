@@ -199,6 +199,34 @@ test('role diagnostics only suggest fresh exact gateway IDs and never change rol
   expect(settings.getModelRole('plan')).toBe('omniroute/cc/cc/claude-opus-4-8:high');
 });
 
+test('role retirement warnings require catalog absence and never reassign a saved route',async()=>{
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});
+  const settings=Settings.isolated({modelRoles:{task:'omniroute/glb-gmi/chat',speech:'omniroute-speech/playht/voice',
+    plan:'omniroute/lambda/vendor/chat',commit:'omniroute/clarifai/chat',slow:'lambda/unrelated'}});
+  const cached=buildModel({id:'glb-gmi/chat',provider:'omniroute',name:'Cached model',api:'openai-completions',
+    baseUrl:config.baseUrl,reasoning:false,input:['text'],contextWindow:8192,maxTokens:2048,
+    cost:{input:0,output:0,cacheRead:0,cacheWrite:0}});
+  const ctx={cwd:settings.getCwd(),models:{current:()=>cached},modelRegistry:{getAvailable:()=>[cached],
+    getProviderModels:(provider:string)=>provider==='omniroute'?[cached]:[]}} as unknown as ExtensionCommandContext;
+  const ids=new Set(['gitlawb/chat','glb/chat','gmi-serving/chat','gitlawb-gmi/other','lambda-ai/vendor/chat','clarifai/chat']);
+  const payload={data:[...ids].map(id=>({id}))};
+  const describe=(absenceUsable:boolean)=>withActiveSettings(settings,()=>roleDiagnostics.describeRoles({ctx},config,[],{payload,ids,absenceUsable}));
+  const complete=await describe(true);
+  const rows=Object.fromEntries(complete.assignments.map(row=>[row.role,row.selectors[0]]));
+  expect(rows.task.issues).toContain('retired-gitlawb-gmi');
+  expect(rows.task.issues).toContain('cached-not-listed');
+  expect(rows.task.suggestedId).toBeUndefined();
+  expect(complete.current?.issues).toContain('retired-gitlawb-gmi');
+  expect(rows.speech.issues).toContain('retired-playht');
+  expect(rows.plan.issues).not.toContain('retired-lambda-ai');
+  expect(rows.commit.issues).not.toContain('retired-clarifai');
+  expect(JSON.stringify(complete)).not.toContain('lambda/unrelated');
+  const partial=await describe(false);
+  expect(partial.current?.issues).toContain('catalog-absence-unconfirmed');
+  expect(JSON.stringify(partial)).not.toMatch(/retired-gitlawb-gmi|retired-playht/);
+  expect(settings.getModelRole('task')).toBe('omniroute/glb-gmi/chat');
+});
+
 test('affected roles uses scoped exact current references and expands saved role aliases without model or credential lookups',async()=>{
   const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});
   const row={id:'team/chat',context_length:8192},literal={id:'team/chat:fast'};

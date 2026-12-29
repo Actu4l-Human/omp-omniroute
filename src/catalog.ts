@@ -85,7 +85,7 @@ export type CatalogSkipReason = 'invalid' | 'duplicate' | 'include' | 'exclude' 
 export const skipDescriptions:Record<CatalogSkipReason,string>={
   invalid:'Invalid catalog row or model ID',duplicate:'Duplicate model ID',
   include:'Does not match OMNIROUTE_INCLUDE',exclude:'Matches OMNIROUTE_EXCLUDE',
-  'unsupported-type':'Model type has no supported OMP transport','tools-required':'Tool calling is explicitly disabled while OMNIROUTE_REQUIRE_TOOLS is true',
+  'unsupported-type':'Model type has no supported OMP transport','tools-required':'Tool calling is unavailable while OMNIROUTE_REQUIRE_TOOLS is true',
   'unsupported-input':'Text input is required for this route; image input alone is not enough',
 };
 export interface Catalog {
@@ -263,16 +263,17 @@ function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]
   if(owner==='google'||owner==='vertex')return ['wav','pcm'];
 }
 function speechFormats(id:string,row:Record<string,unknown>,override:ModelOverride|undefined):SpeechFormat[]|undefined {
-  const fixed=fixedSpeechFormats(id,row);
-  if(override?.speech_formats){
-    if(!fixed)return override.speech_formats;
-    const narrowed=override.speech_formats.filter(format=>fixed.includes(format));
-    return narrowed.length?narrowed:fixed;
-  }
+  const ttsAi=/^tts-ai\/(?:kokoro|piper|vits|melotts)$/.test(id) && row.custom!==true && row.dynamic!==true && row.parent==null &&
+    (row.owned_by===undefined || row.owned_by==='tts-ai') && (row.root===undefined || row.root===id.slice('tts-ai/'.length));
+  const fixed:SpeechFormat[]|undefined=ttsAi?['mp3','wav','flac']:fixedSpeechFormats(id,row);
+  if(!fixed && override?.speech_formats)return override.speech_formats;
   const formats=row.speech_formats;
-  if(!Array.isArray(formats))return fixed;
-  const supported=(fixed??SPEECH_FORMATS).filter(format=>formats.includes(format));
-  return supported.length?supported:fixed;
+  const supported=Array.isArray(formats) && (ttsAi || !override?.speech_formats)
+    ? (fixed??SPEECH_FORMATS).filter(format=>formats.includes(format)) : undefined;
+  const available=supported?.length?supported:fixed;
+  if(!available || !override?.speech_formats)return available;
+  const narrowed=override.speech_formats.filter(format=>available.includes(format));
+  return narrowed.length?narrowed:available;
 }
 const literalTierProviders: Record<string,true> = {
   cursor:true, cu:true, 'cursor-api':true, cua:true,
@@ -292,9 +293,9 @@ function fixedClaudeEffort(id:string,owner:string,directClaude:boolean):boolean 
   if(Object.hasOwn(literalTierProviders,owner)||Object.hasOwn(literalTierProviders,prefix))return false;
   if(directClaude)return true;
   const bare=id.slice(id.lastIndexOf('/')+1);
-  // Antigravity's Claude 5.x low/medium/high/xhigh tiers are literal upstream IDs, not aliases.
+  // Only these Antigravity Claude tiers bypass the gateway's generic suffix translation.
   if((Object.hasOwn(antigravityProviders,owner)||Object.hasOwn(antigravityProviders,prefix))&&
-    /^claude-(?:opus|sonnet|haiku)-(?:[5-9]|\d{2,})-\d+-(?:xhigh|high|medium|low)$/i.test(bare))return false;
+    /^claude-(?:opus|sonnet|haiku)-(?:[5-9]|\d{2,})-\d+-(?:high|medium|low)$/i.test(bare))return false;
   const base=bare.slice(0,bare.lastIndexOf('-'));
   // modelSpecs matches canonical IDs by prefix (e.g. opus-5-thinking), but not dotted or Bedrock aliases.
   if(/^claude-(?:opus-4-[5-8]|opus-5|sonnet-4-[56]|sonnet-5|haiku-4-5-20251001|haiku-5-5|fable-5)/i.test(base))return true;
@@ -383,6 +384,14 @@ export function isRouterCatalogEntry(id:string):boolean {
 function isRouterModel(id:string,row:Record<string,unknown>):boolean {
   return row.owned_by==='combo' || id.startsWith('auto/') || id.startsWith('combo/') ||
     id==='openrouter/openrouter/auto' || id.startsWith('openrouter/openrouter/auto-') || Object.hasOwn(ROUTER_MODELS,id);
+}
+function lacksCallerTools(id:string,row:Record<string,unknown>):boolean {
+  if(row.parent!=null)return false;
+  if(row.owned_by==='iask')return id==='iask/question' && row.custom!==true && row.dynamic!==true &&
+    (row.root===undefined || row.root==='question');
+  // Coze has no static roster. The model segment is the configured bot ID.
+  return row.owned_by==='coze-cn' && /^coze-cn\/[^/\s]+$/.test(id) &&
+    (row.root===undefined || row.root===id.slice('coze-cn/'.length));
 }
 function isSubqChatModel(id:string,owner:string,original:Record<string,unknown>):boolean {
   if(original.custom===true)return false;
@@ -581,7 +590,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     if (!kind) { reject('unsupported-type', id); continue; }
     const specialty = kind === 'tts' || kind === 'stt' || kind === 'rerank';
     const caps = record(row.capabilities) ?? {};
-    const tools = typeof caps.tool_calling === 'boolean' ? caps.tool_calling : null;
+    const tools = kind==='chat' && lacksCallerTools(id,original) ? false : typeof caps.tool_calling === 'boolean' ? caps.tool_calling : null;
     if (kind === 'chat' && config.requireTools && tools === false) { reject('tools-required', id); continue; }
     const owner = typeof row.owned_by === 'string' ? row.owned_by.trim().toLowerCase() : '';
     const directClaude=kind==='chat' && ((row.owned_by==='claude' && /^(?:cc|claude)\/claude-[^/]+$/.test(id)) ||
@@ -658,7 +667,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const cleanedName = typeof row.name === 'string' ? stripDisplayControls(row.name.slice(0,240)) : '';
     const rawName = cleanedName.trim() ? cleanedName : id;
     const name = pricingStatus === 'estimated' ? rawName : `${rawName} [price ${pricingStatus}]${creditMetered ? ' [credit-metered]' : ''}`;
-    const formats=kind==='tts'?speechFormats(id,row,applied):undefined;
+    const formats=kind==='tts'?speechFormats(id,original,applied):undefined;
     const fixedIdentity=freshMetadata && kind==='chat' && !ambiguousIds?.has(id) && !variable && isFixedChatRow(id,original);
     const fixedChat=fixedIdentity && pricingStatus==='estimated';
     const tokenizer=fixedIdentity && (pricingStatus==='estimated' || pricingStatus==='unknown')

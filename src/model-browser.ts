@@ -587,13 +587,19 @@ export function modelBrowser(options:BrowserOptions) {
     node('row',{gap:'xs',children:[button('prev-filter','↑ Field'),button('next-filter','↓ Field'),button('clear','Reset')]}),
     node('row',{gap:'xs',children:[button('previous-value','← Value'),button('next-value','→ Value'),button('filters','Done')]})];
   }
+  // OMP focuses the sheet's first child, then Tern may focus the field itself.
+  // Keep both on the modal's key path across edits, Tab/Escape and view changes.
+  const hideSearch=()=>{revision();return view!=='list' || !current();};
+  const hideInput=()=>hideSearch() || !editing;
+  const search=node('col',{gap:'none',hidden:hideSearch,children:[
+    node('input',{key:'query',hidden:hideInput,readonly:hideInput,text:()=>hideInput()?'':query,cursor:()=>hideInput()?0:cursor,
+      prompt:'Search: ',placeholder:searchHint,sendable:false,aria:'Search models',onEdit:inputEdit}),
+    ()=>!hideSearch() && !editing && node('row',{gap:'sm',children:[button('search','/ Search'),text(query?safe(query):searchHint,'muted',1)]}),
+  ]});
   function listView(limit:number,narrow:boolean):JSXNode {
     const start=Math.floor(listIndex/limit)*limit,total=shown.length;
     const active=values.filter(Boolean).length;
-    return [editing?node('input',{key:'query',text:query,cursor,prompt:'Search: ',placeholder:searchHint,sendable:false,
-      // Search keys are handled by the overlay so closing the input never orphans focus.
-      aria:'Search models',onFocus:()=>{},onEdit:inputEdit}):
-      node('row',{gap:'sm',children:[button('search','/ Search'),text(query?safe(query):searchHint,'muted',1)]}),
+    return [
       node('row',{gap:'sm',children:[text(`${onlyFavourites?'Favourites':active?`Models · ${active} filters`:'Models'}`,'strong',1),
         text(total?`${start+1}–${Math.min(total,start+limit)} of ${total}`:'0 results')]}),
       !total && text(!choices.length?'No models yet. Use /omniroute status refresh.':onlyFavourites?'No favourites match. B shows all models.':'No matches. Change the search or filters.'),
@@ -677,5 +683,5 @@ export function modelBrowser(options:BrowserOptions) {
         else if(act===`effort-${confirm.revision}`)action('e');
         else if(act===`tier-${confirm.revision}`)action('t');
       }else if(act!=='row')action(act);
-    },children:render});
+    },children:[search,render]});
 }

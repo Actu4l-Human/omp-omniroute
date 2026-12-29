@@ -25,7 +25,7 @@ const openAICompaction=new Set([...openAIResponses,'gpt-5.5']);
 // classifier to a gateway suffix, mirror, decorated ID, or operator alias.
 const reviewed=new Map<string,ModelTokenizer>();
 const anthropicMessages=new Set<string>();
-export const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',github:'gh',glm:'zai',
+export const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',github:'gh',
   'qwen-cloud':'qwc','qwen-cloud-token-plan':'qct','xiaomi-mimo':'mimo','xiaomi-mimo-token-plan':'mimotp'};
 const aliasOwners=new Map(Object.entries(providerAliases).map(([owner,alias])=>[alias,owner]));
 export function canonicalProviderOwner(value:unknown):string {
@@ -81,9 +81,11 @@ add('github','gemini4',['gemini-4-argon','gemini-4-hydrogen','gemini-4-carbon','
 add('github','kimi-k2',['kimi-k3','kimi-k3.1-pro']);
 add('deepseek','deepseek-v3',['deepseek-v4-pro','deepseek-v4-flash','deepseek-v4.1-flash','deepseek-flash']);
 add('kimi','kimi-k2',['kimi-k2.6','kimi-k2.7-code','kimi-k2.7-code-highspeed','kimi-k3','kimi-k3.1-pro','kimi-k3.1-pro-highspeed','kimi-k3.2-flash']);
-add('glm','glm5',['glm-4-32b-0414-128k','glm-4.5','glm-4.5-air','glm-4.5-airx','glm-4.5-flash','glm-4.5v',
+const glmModels=['glm-4-32b-0414-128k','glm-4.5','glm-4.5-air','glm-4.5-airx','glm-4.5-flash','glm-4.5v',
   'glm-4.6','glm-4.6v','glm-4.6v-flash','glm-4.7','glm-4.7-flash','glm-4.7-flashx',
-  'glm-5','glm-5-turbo','glm-5v-turbo','glm-5.1','glm-5.2','glm-5.3','glm-5.3-flash','glm-5.3-flashx','glm-5.3-flashx-legal','glm-5.4']);
+  'glm-5','glm-5-turbo','glm-5v-turbo','glm-5.1','glm-5.2','glm-5.3','glm-5.3-flash','glm-5.3-flashx','glm-5.3-flashx-legal','glm-5.4'];
+add('glm','glm5',glmModels);
+add('zai','glm5',glmModels);
 add('minimax','minimax',['MiniMax-M2.5','MiniMax-M2.5-highspeed','MiniMax-M2.7','MiniMax-M2.7-highspeed','MiniMax-M3','MiniMax-M3.1-Flash']);
 add('qwen-cloud','qwen3',['qwen3.8-max','qwen3.7-max-2026-06-08','qwen3.7-plus','qwen3.6-plus','qwen3.6-27b',
   'qwen3.6-35b-a3b','qwen3.5-plus-2026-04-20','qwen3.5-122b-a10b','qwen3.5-397b-a17b']);

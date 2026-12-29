@@ -32,6 +32,12 @@ const migrationLabels:Record<MigrationReason,string>={
   'retired-microsoft-designer-web':'Microsoft Designer Web route retired',
   'retired-megabrain':'MegaBrain route retired',
   'retired-renderhour':'RenderHour route retired',
+  'retired-clarifai':'Clarifai route retired',
+  'retired-lambda-ai':'Lambda AI route retired',
+  'retired-galadriel':'Galadriel route retired',
+  'retired-crof':'Crof route retired',
+  'retired-playht':'PlayHT route retired',
+  'retired-gitlawb-gmi':'GitLawb GMI route retired',
 };
 
 const checkNames:Record<string,string>={

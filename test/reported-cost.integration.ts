@@ -295,10 +295,55 @@ const policyRefusalEnvelope={
   upstream_details:{message:'private-upstream-fixture'},
 };
 const policyRefusalBody=JSON.stringify(policyRefusalEnvelope);
+const keyPolicyRefusal={error:{type:'permission_error',code:'blocked_by_key_policy',message:'private-refusal-fixture'}};
 const newApiRefusal={error:{...policyRefusalEnvelope.error,type:'server_error',code:'sensitive_words_detected'}};
 const policyRefusalBase='https://router.example/tenant/v1';
 const policyRefusalUrl=`${policyRefusalBase}/chat/completions?fixture=1`;
 const jsonType='application/json';
+
+for(const [status,code] of [[401,'invalid_api_key'],[403,'permission_denied']] as const){
+  test(`native ${status} ${code} still rotates to a working credential`,async()=>{
+    const previous=getProviderHooks('omniroute');
+    setProviderHooks('omniroute',{stream:streamNative});
+    try{
+      const sent:(string|null)[]=[];
+      const events=streamSimple(model,context,{
+        apiKey:({error})=>error===undefined?'fixture-first':'fixture-sibling',signal:AbortSignal.timeout(2500),
+        fetch:async(input,init)=>{
+          sent.push(new Request(input,init).headers.get('authorization'));
+          return sent.length===1?Response.json({error:{type:status===401?'authentication_error':'permission_error',code,
+            message:'Credential rejected'}},{status}):billingReply('replacement','ok',{prompt_tokens:1,completion_tokens:1});
+        },
+      });
+      expect(await events.result()).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
+      expect(sent).toEqual(['Bearer fixture-first','Bearer fixture-sibling']);
+    }finally{setProviderHooks('omniroute',previous);}
+  });
+}
+
+test('only a leading native SSE comment without route headers signals deferred headers',async()=>{
+  const records:RequestRecord[]=[];
+  const adapter=createOmniRouteStream({getSettings:()=>({...noControls,inspectRequests:true,reportedCost:false}),
+    onRequest:record=>records.push(record)},builtins);
+  const comment=': PRIVATE keepalive\n\n';
+  const content=frame({id:'first',choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:null}]});
+  const end=frame({id:'first',choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:3,completion_tokens:1}})+'data: [DONE]\n\n';
+  for(const [prefix,routed,deferred] of [
+    [comment+content,false,true],[comment+content,true,undefined],[content+comment,false,undefined],['\n\n'+content,false,undefined],
+  ] as const){
+    const comments:string[]=[];
+    const result=await adapter(model,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(2500),
+      onSseEvent:event=>{if(event.comment!==undefined)comments.push(event.comment);},
+      fetch:async()=>new Response(prefix+end,{headers:{'content-type':'text/event-stream','x-omniroute-version':'3.8.57',
+        ...(routed?{'x-omniroute-provider':'fixture'}:{})}}),
+    }).result();
+    expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}],usage:{totalTokens:4}});
+    expect(comments).toEqual(prefix.includes(comment)?['PRIVATE keepalive']:[]);
+    expect(records.at(-1)).toMatchObject({status:200,outcome:'stop',tokens:{total:4}});
+    expect(records.at(-1)?.headersDeferredByKeepalive).toBe(deferred);
+  }
+  expect(JSON.stringify(records)).not.toContain('PRIVATE');
+});
 
 test('Chat refusal rewrite preserves every unrelated SSE byte across bounded, multiline and split frames',async()=>{
   const kept=': comment\r\n\r\n'+
@@ -415,6 +460,12 @@ test('redirect guard leaves unqualified request-scoped OmniRoute refusal respons
   const cases=[
     {label:'another code',body:JSON.stringify({error:{type:'invalid_request_error',code:'permission_denied'}})},
     {label:'another type',body:JSON.stringify({error:{type:'permission_error',code:'cyber_policy'}})},
+    {label:'key policy wrong type',body:JSON.stringify({error:{...keyPolicyRefusal.error,type:'authentication_error'}})},
+    {label:'key policy only in prose',body:JSON.stringify({error:{type:'permission_error',message:'blocked_by_key_policy'}})},
+    {label:'key policy wrong envelope',body:JSON.stringify({upstream_details:keyPolicyRefusal})},
+    {label:'key policy wrong status',status:401,body:JSON.stringify(keyPolicyRefusal)},
+    {label:'key policy different mount',url:'https://router.example/v1/responses',body:JSON.stringify(keyPolicyRefusal)},
+    {label:'key policy oversized stream',body:JSON.stringify({...keyPolicyRefusal,padding:' '.repeat(8192)})},
     {label:'unrelated server error',status:500,body:JSON.stringify({error:{code:'internal_server_error',message:'sensitive_words_detected'}})},
     {label:'similar code',status:500,body:JSON.stringify({error:{type:'server_error',code:'sensitive_words_detected_other'}})},
     {label:'wrong status',status:503,body:JSON.stringify(newApiRefusal)},
@@ -1787,6 +1838,7 @@ for(const [api,row,path] of [
 
 for(const [label,refusal] of [
   ['HTTP 403',{status:403,body:policyRefusalEnvelope}],
+  ['HTTP 403 key policy',{status:403,body:keyPolicyRefusal}],
   ['HTTP 500',{status:500,body:newApiRefusal}],
   ['in-band after HTTP 200',{status:200,body:newApiRefusal,sse:true}],
 ] as const)
@@ -1813,6 +1865,13 @@ for(const [label,refusal] of [
         const latest=await binding.command('requests latest');
         expect(JSON.parse(latest)).toMatchObject({outcome:'error',status:200,failedAttempts:1,inStreamFailure:true,streamErrorCode:'sensitive_words_detected'});
         expect(latest).not.toMatch(/private-refusal-fixture|private-upstream-fixture/);
+      }else if(refusal.body===keyPolicyRefusal){
+        expect(result).toMatchObject({stopReason:'error',errorStatus:422});
+        expect(result?.errorMessage).toContain('blocked_by_key_policy');
+        expect(result?.errorMessage).not.toContain('safety policy');
+        const latest=await binding.command('requests latest');
+        expect(JSON.parse(latest)).toMatchObject({outcome:'error',status:403,failedAttempts:1,observedResponses:0});
+        expect(JSON.stringify([result,latest])).not.toContain('private-refusal-fixture');
       }else expectPolicyRefusal(result);
       checkPost('chat/completions');
       await checkCredentials(session.sessionId);

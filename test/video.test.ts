@@ -8,14 +8,18 @@ import {homedir,tmpdir} from 'node:os';
 import {dirname,join,sep} from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {ExtensionAPI,ExtensionCommandContext,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {Activity} from '../src/activity.ts';
 import {MonitorManager} from '../src/background.ts';
 import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
 import {RequestHistory} from '../src/history.ts';
+import {observeMedia} from '../src/media-receipts.ts';
 import {runOperation,type Operation,type OperationReport} from '../src/operations.ts';
+import {createReceipts} from '../src/receipts.ts';
 import type {Registration} from '../src/registration.ts';
 import {registerVideo} from '../src/video.ts';
 import {credentialDigest} from '../src/redaction.ts';
 import {projectResultCard,type ResultCardDetails,type ResultCardEmitter} from '../src/result-cards.ts';
+import {UsageInsights} from '../src/usage-insights.ts';
 import {preflightVideoOutput} from '../src/video-output.ts';
 import {mp4 as video,webm} from './video-fixtures.ts';
 
@@ -40,7 +44,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   options:{wireSessionId?:(ctx:ExtensionContext)=>string|undefined;timeoutMs?:number;catalog?:()=>Catalog;
     owns?:(ctx:ExtensionContext)=>boolean;ownsCatalog?:(key:string)=>boolean;guard?:(ctx:ExtensionContext,key:string)=>string|undefined;
     monitors?:boolean;foreground?:null|((ctx:ExtensionContext,work:(op:Operation)=>Promise<void>)=>Promise<void>);
-    cards?:'off'|'on';noLog?:boolean;beforeCard?:()=>void;background?:boolean}={}) {
+    cards?:'off'|'on';noLog?:boolean;beforeCard?:()=>void;background?:boolean;receipts?:boolean}={}) {
   const cwd=mkdtempSync(join(tmpdir(),'omp-video-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
   type Command=Parameters<ExtensionAPI['registerCommand']>[1];
@@ -72,6 +76,14 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
   const provider={inspection,ownsSource:options.owns??(()=>true),
     ownsCatalog:options.ownsCatalog??(()=>false),wireSessionId:options.wireSessionId??((context:ExtensionContext)=>context.sessionManager.getSessionId()),
     state:{config:settings,catalog:mapCatalog({data:[]},settings)}} as unknown as Registration;
+  const accounting=options.receipts?{provider,fetchImpl,activity:new Activity(provider,new UsageInsights(settings)),receipts:createReceipts(pi)}:undefined;
+  async function receiptReport(){
+    assert.ok(accounting);
+    const {receipts,activity}=accounting;
+    await runOperation({...accounting,ctx:{...ctx,hasUI:false}},op=>receipts.command.run(op,''));
+    const {rows}=JSON.parse(notices.at(-1)!.message) as OperationReport;
+    return {rows,reported:activity.totals(activity.scope(key))?.reportedUsd};
+  }
   const monitors=options.monitors?new MonitorManager(provider):undefined;
   if(monitors)t.after(()=>monitors.invalidate());
   const foreground=options.foreground===null?undefined:options.foreground??((ctx,work)=>runOperation({ctx,provider,fetchImpl,monitors},work));
@@ -87,7 +99,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     options.catalog,context=>provider.ownsSource(context)?context.modelRegistry.getProviderWebSearch('omniroute'):undefined,
     options.ownsCatalog,options.guard,foreground,
     options.background?(ctx,work)=>runOperation({ctx,provider,fetchImpl,resultCards},work,{background:true}):undefined,
-    undefined,resultCards,()=>provider.state.config);
+    accounting && observeMedia(accounting),resultCards,()=>provider.state.config);
   const command=commands.get('media video')!;
   const run=(args:string,hasUI=true)=>command.handler(args,{...ctx,hasUI});
   async function transitionBlocked(event:typeof transitions[number]){
@@ -118,7 +130,7 @@ function harness(t:TestContext,serve:(init?:RequestInit)=>Response|Promise<Respo
     assert.ok(!notice.message.includes(job));
   }
   return {ctx,run,complete:(prefix:string)=>command.getArgumentCompletions?.(prefix),requests,marks,notices,progress,cards,settings,provider,cwd,action,inspection,
-    transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,
+    transitionBlocked,assertTransitionsBlocked,assertUncertainSubmission,assertIndeterminateGeneration,receiptReport,
     shutdown:()=>handlers.get('session_shutdown')?.({},ctx),files:()=>readdirSync(cwd),clip:(name='clip.mp4')=>readFileSync(join(cwd,name))};
 }
 
@@ -662,6 +674,124 @@ test('[R31] generation warns before approval that external URLs may leave a paid
   assert.deepEqual(h.requests,[]);
 });
 
+test('approval explains the longer synchronous wait and URL delivery only on the matching video routes',async t=>{
+  const h=harness(t,()=>assert.fail('declined'));
+  let approval='';
+  h.ctx.ui.confirm=async(_title,message)=>{approval=message;return false;};
+  for(const model of ['cheaperinference/wan-v2.7-t2v','cinf/wan-v2.7-t2v']){
+    await h.run(`generate ${model} clip.mp4 ${prompt}`);
+    assertDeliveryLimits(approval);
+    assert.match(approval,/at least 800 s/i);
+    assert.match(approval,/Duration: 5 s/i);
+    assert.match(approval,/still (?:run|finish)|continue/i);
+    assert.match(approval,/prefer.*URL/i);
+    assert.doesNotMatch(approval,/private-prompt|fixture-effective/);
+    approval='';
+  }
+  await h.run(`generate minimax-cn/MiniMax-Hailuo-02 clip.mp4 ${prompt}`);
+  assert.match(approval,/returns? an? (?:MP4 )?(?:download )?URL/i);
+  assert.match(approval,/external.*(?:cannot|not).*download/i);
+  assert.doesNotMatch(approval,/800 s/i);
+  for(const model of ['wan-v2.7-t2v','other/cinf/wan-v2.7-t2v','cinf-custom/wan-v2.7-t2v','minimax-cn2/T2V-01']){
+    approval='';
+    await h.run(`generate ${model} clip.mp4 ${prompt}`);
+    assertDeliveryLimits(approval);
+    assert.doesNotMatch(approval,/800 s|prefer.*URL|returns? an? (?:MP4 )?(?:download )?URL/i);
+  }
+  assert.deepEqual(h.requests,[]);
+});
+
+test('a synchronous route does not imply support for video options without catalog evidence',async t=>{
+  const model='cinf/wan-v2.7-t2v';
+  let catalog=mapCatalog({data:[{id:model,type:'video'}]},config);
+  const h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog});
+  let approval='';
+  h.ctx.ui.confirm=async(_title,message)=>{approval=message;return true;};
+  const args=`generate ${model} clip.mp4 --duration 8 -- ${prompt}`;
+  await h.run(args);
+  assert.equal(approval,'');
+  assert.deepEqual(h.requests,[]);
+  catalog=mapCatalog({data:[{id:model,type:'video',media_capabilities:{supported_durations:[8]}}]},config);
+  await h.run(args);
+  assert.match(approval,/Duration: 8 s/i);
+  assert.deepEqual(h.requests.map(r=>r.body),[{model,prompt,response_format:'b64_json',duration:8}]);
+});
+
+test('video generation retains only a numeric cost hint on a delivered clip, never a second charge',async t=>{
+  for(const [amount,usage,reported,hint] of [
+    ['0.25',undefined,undefined,/cost hint.*\$0\.25.*not a confirmed charge/i],
+    ['0',undefined,undefined,/cost hint.*zero can mean unpriced/i],
+    ['0.25 USD',undefined,undefined,undefined],
+    ['0.25',{cost:0},0,undefined],
+    ['0.25',{cost:.4,cost_in_usd_ticks:1250000000},.125,undefined],
+  ] as const){
+    const h=harness(t,()=>Response.json({data:[item],usage},{headers:{'X-OmniRoute-Response-Cost':amount,'X-Private':'private-header'}}),
+      undefined,{receipts:true});
+    await h.run(`generate cheaperinference/wan-v2.7-t2v clip.mp4 ${prompt}`);
+    assert.deepEqual(h.clip(),video);
+    const report=await h.receiptReport();
+    assert.equal(report.reported,reported);
+    assert.deepEqual(report.rows.map(row=>row.cells),[['Video','Completed',reported===undefined?'Unknown':`Reported $${reported}`]]);
+    const details=report.rows[0].details!.join(' ');
+    assert.match(details,/Local artifact: video\/mp4/);
+    if(hint)assert.match(details,hint);else assert.doesNotMatch(details,/cost hint/i);
+    assert.doesNotMatch(JSON.stringify(report),/private-header|private-prompt|fixture-effective/);
+  }
+});
+
+test('a video cost header with unknown pricing does not imply a free clip',async t=>{
+  const h=harness(t,()=>Response.json({data:[item]},{headers:{'X-OmniRoute-Response-Cost':'0','X-OmniRoute-Cost-Status':'unknown'}}),
+    undefined,{receipts:true});
+  await h.run(generate);
+  const {rows,reported}=await h.receiptReport();
+  assert.equal(reported,undefined);
+  assert.deepEqual(rows[0].cells,['Video','Completed','Unknown']);
+  assert.doesNotMatch(JSON.stringify(rows),/cost hint|\$0/);
+});
+
+test('a provider URL leaves a reply receipt without an artifact, download, poll or resubmission',async t=>{
+  const url='https://cdn.invalid/private-result.mp4?token=signed-secret';
+  for(const [model,cost] of [['cinf/wan-v2.7-t2v',undefined],['minimax-cn/T2V-01',.25]] as const){
+    const h=harness(t,()=>Response.json({data:[{url,format:'mp4'}],usage:{cost}},{headers:{'X-OmniRoute-Response-Cost':'0.75'}}),
+      undefined,{receipts:true,cards:'on'});
+    await h.run(`generate ${model} clip.mp4 ${prompt}`);
+    h.assertIndeterminateGeneration();
+    assert.deepEqual(h.cards,[]);
+    const report=await h.receiptReport();
+    assert.equal(report.reported,cost);
+    assert.deepEqual(report.rows.map(row=>row.cells),[['Video','Reply received',cost===undefined?'Unknown':'Reported $0.25']]);
+    if(cost===undefined)assert.match(report.rows[0].details!.join(' '),/cost hint.*\$0\.75.*not a confirmed charge/i);
+    assert.doesNotMatch(JSON.stringify(h.notices),/Local artifact|signed-secret|private-result|private-prompt|fixture-effective/);
+    assert.equal(h.requests.length,1);
+  }
+});
+
+test('a same-origin video download cannot replace the generation cost and a Fal poll does not bill it again',async t=>{
+  const headers={'X-OmniRoute-Response-Cost':'0.75'};
+  const replies=[Response.json({data:[{url:media,format:'mp4'}]},{headers:{'X-OmniRoute-Response-Cost':'0.12'}}),
+    new Response(video,{headers:{...headers,'Content-Type':'video/mp4'}}),
+    Response.json({id:job,status:'COMPLETED',usage:{cost:.75},output:{video:item}},{headers})];
+  const h=harness(t,()=>replies.shift()!,undefined,{receipts:true});
+  await h.run(`generate minimax-cn/T2V-01 clip.mp4 ${prompt}`);
+  await h.run(`poll ${job} later.mp4`);
+  assert.deepEqual(h.requests.map(r=>r.method),['POST','GET','GET']);
+  assert.deepEqual(h.clip(),video);
+  assert.deepEqual(h.clip('later.mp4'),video);
+  const {rows,reported}=await h.receiptReport();
+  assert.equal(reported,undefined);
+  assert.deepEqual(rows.map(row=>row.cells[2]),['Unknown','Unknown']);
+  assert.match(rows[1].details!.join(' '),/cost hint.*\$0\.12/i);
+  assert.doesNotMatch(JSON.stringify(rows),/0\.75/);
+});
+
+test('no-log suppresses video delivery receipts but preserves reported usage on save failure',async t=>{
+  const h=harness(t,()=>Response.json({data:[{url:'https://cdn.invalid/private.mp4'}],usage:{cost:.5}},
+    {headers:{'X-OmniRoute-Response-Cost':'0.1'}}),undefined,{receipts:true,noLog:true});
+  await h.run(generate);
+  h.assertIndeterminateGeneration();
+  assert.deepEqual(await h.receiptReport(),{rows:[],reported:.5});
+});
+
 for(const [provider,requestId] of [['xai',undefined],['uc','render_42-A']] as const){
   test(`[R31] ${provider} external URL success gives recovery advice without a download, poll or second charge`,async t=>{
     const url=`https://127.0.0.1:3840/private-result.mp4?signature=signed-secret&token=${key}`;
@@ -1004,6 +1134,20 @@ test('[S-7] a stalled generation body is cancelled at the deadline without sugge
   h.assertIndeterminateGeneration();
   assert.match(h.notices.at(-1)!.message,/timed out/i);
   assert.ok(cancelled);
+});
+
+test('the local wait can expire before the synchronous provider completes, without starting another job',{timeout:3000},async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const dispatched=Promise.withResolvers<void>();
+  const h=harness(t,()=>{dispatched.resolve();return new Response(new ReadableStream());},undefined,{receipts:true});
+  const running=h.run(`generate cinf/wan-v2.7-t2v clip.mp4 ${prompt}`);
+  await dispatched.promise;
+  await nextTurn();
+  t.mock.timers.tick(600_000);
+  await running;
+  h.assertIndeterminateGeneration();
+  assert.match(h.notices[0].message,/timed out.*(?:still be running|still finish|continue)/i);
+  assert.deepEqual(await h.receiptReport(),{rows:[],reported:undefined});
 });
 
 test('[S-7] a preflight collision and a denied generation are not indeterminate charges',async t=>{

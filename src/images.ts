@@ -30,8 +30,10 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
   const extraBody=(model as Model<'openai-images'>).compat?.extraBody;
   if(extraBody && Object.hasOwn(extraBody,'model') && extraBody.model!==id)
     throw new ImagePolicyError('OmniRoute does not allow a conflicting image model override in extraBody.');
-  const editing=!!request.inputImages?.length;
-  if(!editing && requiresImageEdit(id))throw new ImagePolicyError('This OpenRouter model requires a reference image. Use an image edit instead.');
+  if(extraBody && Object.hasOwn(extraBody,'mask'))
+    throw new ImagePolicyError('OmniRoute does not allow a mask in extraBody. Use /omniroute media edit with a built-in OpenAI GPT Image model.');
+  const editing=!!request.inputImages?.length,editOnly=requiresImageEdit(id);
+  if(!editing && editOnly)throw new ImagePolicyError('This OpenRouter model requires a reference image. Use an image edit instead.');
   // OMP defaults missing input metadata to text. Only the selected owner's explicit declaration rules out edits.
   function checkEdit(){
     if(editing && gateway.imageTextOnly?.(id))throw new ImagePolicyError('This OpenRouter model accepts text only. Choose a model that accepts reference images.');
@@ -45,6 +47,8 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     if(init?.method!=='POST' || (url!==`${baseUrl}/images/generations` && url!==`${baseUrl}/images/edits`)){
       throw new ImagePolicyError('OmniRoute requires inline b64_json images. Result downloads are not allowed.');
     }
+    // The SDK can also catch a 404 thrown by a resolver or injected fetch before we see a response.
+    if(editOnly && url===`${baseUrl}/images/generations`)throw new ImagePolicyError('An edit-only model cannot fall back to generation.');
     const auth=new Headers(init.headers).get('authorization');
     if(!auth?.startsWith('Bearer ') || !validCredential(auth.slice(7)) || auth.includes(',')){
       throw new ImagePolicyError('OmniRoute image credentials unavailable.');
@@ -60,8 +64,10 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
       cancel();throw new ImagePolicyError('OmniRoute image redirect refused.');
     }
     if(!response.ok){
-      // Preserve native credential refresh and the edit client's 404 fallback, not upstream error text.
-      cancel();throw new ImageGatewayError(response.status);
+      cancel();
+      // OMP retries ProviderHttpError(404) on /images/generations, which cannot serve edit-only IDs.
+      if(editOnly && response.status===404)throw new ImagePolicyError('OmniRoute image edit failed (HTTP 404). This model cannot fall back to generation.');
+      throw new ImageGatewayError(response.status);
     }
     if(Number(response.headers.get('content-length'))>MAX_MEDIA_BYTES){
       cancel();throw new ImagePolicyError('OmniRoute image response exceeds the size limit.');
