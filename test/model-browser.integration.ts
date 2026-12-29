@@ -1,13 +1,28 @@
 import {expect,test} from 'bun:test';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {setImmediate} from 'node:timers/promises';
-import {signal,type UiNode} from '@oh-my-pi/pi-tui';
+import {AuthStorage} from '@oh-my-pi/pi-ai';
+import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
+import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {ExtensionUiController} from '@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller';
+import {isFreeModel,pickerPrice} from '@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser';
+import {Overlays} from '@oh-my-pi/pi-coding-agent/ui/shell/overlays';
+import {signal,UiNode} from '@oh-my-pi/pi-tui';
+import {startProcessDriver} from '@oh-my-pi/pi-tui/testing/process-driver';
+import {encodeTspJson} from '@oh-my-pi/pi-tui/native/apc';
+import {NativeBackend} from '@oh-my-pi/pi-tui/native/backend';
+import {assumedHello,TspConnection} from '@oh-my-pi/pi-tui/native/connection';
 import {createTestTerminal,type TestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
 import {Reconciler} from '@oh-my-pi/pi-tui/native/reconcile';
 import {bubbleEvent,keypathOf,pathTo} from '@oh-my-pi/pi-tui/dispatch';
 import type {Effort,Model,ServiceTier} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {mapCatalog,readConfig} from '../src/catalog.ts';
+import {mapCatalog,readConfig,type Catalog} from '../src/catalog.ts';
 import {openModelBrowser} from '../src/model-inspector.ts';
+import {pickOperationLabel} from '../src/operation-picker.ts';
 import type {ModelTierInspection} from '../src/model-diagnostics.ts';
 import type {LocalStore} from '../src/local-store.ts';
 
@@ -27,6 +42,7 @@ const session='test-session';
 type Thinking=Effort|'off'|undefined;
 type Leaf={type:string;id:string;parentId:string|null;model?:string;thinkingLevel?:Thinking};
 interface Harness {
+  catalog:Catalog;
   term:TestTerminal; screen:()=>string; resize:(columns:number,rows:number)=>void; root:UiNode;
   state:{live:boolean;credential:boolean;idle:boolean;session:string;models:Model[];accept:boolean;selected:Model|undefined;
     effort:Thinking;openai:ServiceTier|undefined;anthropic?:ServiceTier;rejectEffort:boolean;leaf:Leaf;beforeSelect?:()=>Promise<void>;
@@ -68,7 +84,7 @@ async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],healt
         try{
           term.focus(root);
           await setImmediate();
-          await exercise({term,root,state,switched,healthIds,changes,screen:()=>{term.render();return term.screen().join('\n');},
+          await exercise({term,root,catalog,state,switched,healthIds,changes,screen:()=>{term.render();return term.screen().join('\n');},
             resize:(columns,rows)=>{size.set({columns,rows});term.resize(columns,rows);}});
           for(let i=0;i<3;i++)term.press('escape');
           await promise;
@@ -684,55 +700,126 @@ test('details display sideTurnCache and omitMaxOutputTokens from host model diag
   });
 });
 
-test('Tern filter input works via overlay onKey, Tab toggle, and clicked onEdit when ctx.ui.custom marks root ownsKeys=true',async()=>{
-  await display(async({term,root,screen})=>{
-    const supportsOwnsKeys='ownsKeys' in root;
-    (root as UiNode & {ownsKeys?:boolean}).ownsKeys=true;
-    const wire=new Reconciler(term.surface,'models',{cols:()=>108,rows:()=>32,hasFeature:()=>false},()=>{});
+test('mixed registry prices stay distinct in the OmniRoute browser even when native badges treat placeholders as free',async()=>{
+  await display(async({term,screen,state,catalog})=>{
+    const root=await mkdtemp(join(tmpdir(),'omniroute-mixed-prices-')),auth=await AuthStorage.create(':memory:');
+    const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings:Settings.isolated(),
+      fetch:async()=>{throw new Error('Unexpected registry network');}});
     try{
-      const walk=(node:UiNode):UiNode[]=>[node,...node.children().flatMap(walk)];
-      wire.reconcile();
-      term.press('/');
-      const opened=wire.reconcile();
-      const input=walk(root).find(node=>node.kind==='input' && node.key()==='query');
-      expect(input).toBeDefined();
-      const inputId=wire.idOf(input!)!;
-      expect(inputId).toBeDefined();
-      if(supportsOwnsKeys){
-        // OMP 19.8.14 sets ownsKeys=true on ctx.ui.custom roots so Tern does not steal keys from overlay.onKey.
-        expect(opened.ops).not.toContainEqual(['focus',inputId]);
-      }else{
-        expect(opened.ops).toContainEqual(['focus',inputId]);
+      registry.registerProvider('omniroute',{baseUrl:config.baseUrl,apiKey:'fixture-pricing-key',api:'openai-completions',fetchDynamicModels:async()=>catalog.models},root);
+      await registry.refreshRuntimeProviders('online');
+      state.models=[atlas,'lab/zero','lab/routed','gh/gpt-6.2'].map(id=>registry.find('omniroute',id)!);
+      for(const [id,price,detail] of [[atlas,'$2·8','Estimated $2 in / $8 out'],['lab/zero','free','Estimated $0 in / $0 out'],
+        ['lab/routed','varies','Variable · depends on routed model'],['gh/gpt-6.2','unknown','Unknown']] as const){
+        const model=registry.find('omniroute',id)!;
+        const badge=pickerPrice(model);
+        if((price==='unknown' || price==='varies') && (badge==='free' || isFreeModel(model))){
+          // Older registries lose per-row status. The visible name must still correct the native badge.
+          expect(model.name).toContain(price==='unknown'?'[price unknown]':'[price variable]');
+        }else{
+          expect(badge).toBe(price);
+          expect(isFreeModel(model)).toBe(price==='free');
+        }
+        query(term,id);term.press('enter');
+        const facts=screen();
+        expect(facts).toContain(`omniroute/${id}`);
+        expect(facts).toContain(`Pricing: ${detail}`);
+        term.press('escape');
       }
-      term.type('Atlas');
-      expect(screen()).toContain('Atlas');
-      expect(screen()).not.toContain('Luna');
-      // Simulate clicking the <input key="query"> in Tern: focusing the current field emits focus and routes edits through onEdit.
-      const activeInput=walk(root).find(node=>node.kind==='input' && node.key()==='query')!;
-      expect(activeInput).toBeDefined();
-      term.focus(activeInput);
-      const focused=wire.reconcile();
-      if(supportsOwnsKeys)expect(focused.ops).toContainEqual(['focus',inputId]);
-      bubbleEvent(pathTo(term.surface.layer(),activeInput),{type:'edit',key:inputId,from:0,to:5,len:5,text:'Luna',cursor:4});
-      expect(screen()).toContain('Luna');
-      expect(screen()).not.toContain('Atlas');
-      // Redaction still runs on direct Tern onEdit pastes.
-      const updatedInput=walk(root).find(node=>node.kind==='input' && node.key()==='query')!;
-      bubbleEvent(pathTo(term.surface.layer(),updatedInput),{type:'edit',key:inputId,from:0,to:4,len:4,text:'https://private.invalid/v1',cursor:26});
-      expect(screen()).not.toContain('private.invalid');
-      // Escape closes editing and restores key handling to the overlay root cleanly.
-      term.focus(root);
-      term.press('escape');
-      expect(walk(root).some(node=>node.kind==='input')).toBe(false);
-      // Tab opens and closes search cleanly under ownsKeys=true.
-      term.press('tab');
-      expect(walk(root).some(node=>node.kind==='input' && node.key()==='query')).toBe(true);
-      term.press('ctrl+u');
-      term.type('Relay');
-      expect(screen()).toContain('Relay');
-      expect(screen()).not.toContain('Atlas');
-      term.press('tab');
-      expect(walk(root).some(node=>node.kind==='input')).toBe(false);
-    }finally{wire.dispose();}
-  });
+    }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+  },{extra:[{id:'lab/zero',pricing:{input:0,output:0}},{id:'lab/routed',pricing:{variable:true}}]});
+});
+
+async function nativeDialogs(){
+  const size=()=>({columns:108,rows:32}),composer=new UiNode('input',{text:'draft',cursor:5});
+  const overlays=new Overlays({focused:()=>term.surface.focused(),focus:node=>term.surface.focus(node),fallback:()=>composer});
+  const term:TestTerminal=createTestTerminal(()=>({dock:composer,layer:overlays.nodes}),size());
+  term.focus(composer);
+  const requests:unknown[]=[];
+  let ui:ExtensionContext['ui'];
+  const controller=new ExtensionUiController({
+    shell:{size,native:()=>true,overlays,focused:term.surface.focused},
+    session:{onBeforeSessionSwitchHooks:()=>()=>{}},syncComposerShape:()=>{},syncExtensionLinks:()=>{},closeLinkBrowser:()=>{},
+    setToolUIContext:(context:ExtensionContext['ui'])=>{ui=context;},showEditorAreaDialog:overlays.show.bind(overlays),
+    collabHost:{requestGuestUi:async(request:unknown)=>{requests.push(request);return {kind:'answered',value:'Public B'};}},
+  } as unknown as ConstructorParameters<typeof ExtensionUiController>[0]);
+  await controller.initHooksAndCustomTools();
+  const mounted=Promise.withResolvers<void>(),custom=ui!.custom;
+  ui!.custom=(factory,opts)=>custom(factory,{...opts,onHandle:()=>mounted.resolve()});
+  return {term,overlays,composer,ui:ui!,requests,mounted:mounted.promise};
+}
+
+for(const search of [true,false])test(`private choices stay local ${search?'with':'without'} native search on a collab host`,async()=>{
+  const {term,overlays,ui,requests,mounted}=await nativeDialogs();
+  const signal=AbortSignal.timeout(2500),op={signal,current:()=>!signal.aborted,notify:()=>{},ctx:{ui} as ExtensionContext};
+  try{
+    if(!search)Reflect.deleteProperty(ui,'searchSelect');
+    expect(await pickOperationLabel(op,'Public',['Public A','Public B'])).toBe('Public B');
+    expect(requests).toMatchObject([{kind:'select',title:'Public',options:['Public A','Public B']}]);
+    requests.length=0;
+    const picked=pickOperationLabel(op,'Private account',['Local Alpha','Local Beta'],'private');
+    if(!search)await Promise.race([mounted,picked]);
+    await setImmediate();term.render();
+    expect(term.screen().join('\n')).toContain('Local Beta');
+    if(search){term.type('Beta');await setImmediate();term.render();expect(term.screen().join('\n')).not.toContain('Local Alpha');}
+    else term.press('down');
+    term.press('enter');
+    expect(await picked).toBe('Local Beta');
+    expect(requests).toEqual([]);
+  }finally{overlays.closeAll();term.dispose();}
+});
+
+test('Tern pointer focus, edits and keyboard search stay inside the modal until the browser closes',async()=>{
+  const {term,overlays,composer,ui,mounted}=await nativeDialogs();
+  const {driver,feed}=await startProcessDriver();
+  const connection=new TspConnection(driver,{...assumedHello(driver),credits:32});
+  const focusIds:(string|null)[]=[];
+  const wire=new NativeBackend({surface:term.surface,onFrame:frame=>{
+    for(const op of frame.ops)if(op[0]==='focus')focusIds.push(op[1]);
+  }});
+  const abort=new AbortController();
+  const ctx={mode:'tui',hasUI:true,ui,models:{current:()=>undefined,list:()=>[]}} as unknown as ExtensionContext;
+  const browser=openModelBrowser(ctx,{} as ExtensionAPI,mapCatalog({data:rows},config),undefined,()=>true,async()=>{},undefined,abort.signal);
+  const screen=()=>{term.render();return term.screen().join('\n');};
+  const press=(id:string,text?:string)=>{wire.dispatch({type:'key',key:{id,kind:'press',raw:text??'',text}});wire.flush();};
+  const event=(id:string,fields:Record<string,unknown>)=>{feed(encodeTspJson('e',{sf:wire.id,id,...fields}));wire.flush();};
+  try{
+    await Promise.race([mounted,browser]);
+    const root=overlays.top()!.node;
+    const walk=(node:UiNode):UiNode[]=>[node,...node.children().flatMap(walk)];
+    wire.start(connection);
+    press('/','/');
+    const input=walk(root).find(node=>node.kind==='input' && node.key()==='query')!;
+    const id=wire.idOf(input)!,outside=wire.idOf(composer)!;
+    expect(id).toBeDefined();expect(outside).toBeDefined();
+    if('ownsKeys' in root)expect(focusIds).not.toContain(id);
+    else expect(focusIds).toContain(id);
+    for(const ch of 'Atlas')press(ch.toLowerCase(),ch);
+    expect(screen()).toContain('Atlas');expect(screen()).not.toContain('Luna');
+    event(id,{ev:'focus'});
+    expect(term.surface.focused()).toBe(input);
+    expect(focusIds.at(-1)).toBe(id);
+    event(id,{ev:'edit',from:0,to:5,len:5,text:'Lna',cursor:1});
+    press('u','u');
+    expect(input.props()).toMatchObject({text:'Luna',cursor:2});
+    expect(screen()).toContain('Luna');expect(screen()).not.toContain('Atlas');
+    press('left');expect(input.props().cursor).toBe(1);
+    event(outside,{ev:'focus'});
+    expect(term.surface.focused()).toBe(input);
+    event(id,{ev:'edit',from:0,to:4,len:4,text:'https://private.invalid/v1',cursor:26});
+    expect(screen()).not.toContain('private.invalid');
+    press('escape');expect(screen()).not.toContain('Search:');
+    event(outside,{ev:'focus'});
+    press('tab');expect(screen()).toContain('Search:');press('ctrl+u');
+    for(const ch of 'Relay')press(ch.toLowerCase(),ch);
+    expect(screen()).toContain('Relay');expect(screen()).not.toContain('Atlas');
+    press('tab');expect(screen()).not.toContain('Search:');
+    press('escape');
+    expect(overlays.open()).toBe(false);
+    expect(await browser).toBe(true);
+    expect(term.surface.focused()).toBe(composer);
+    expect(composer.props().text).toBe('draft');
+  }finally{
+    abort.abort();wire.dispose();connection.close();await driver.stop();overlays.closeAll();term.dispose();
+  }
 });

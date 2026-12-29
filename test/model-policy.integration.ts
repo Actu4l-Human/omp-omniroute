@@ -13,6 +13,7 @@ import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refre
 import {shouldUseCompactionV2Streaming} from '@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming';
 import {shouldUseOpenAiRemoteCompaction} from '@oh-my-pi/pi-agent-core/compaction/openai';
 import {shouldUseAnthropicNativeCompaction} from '@oh-my-pi/pi-agent-core/compaction/anthropic';
+import {supportsAnthropicCompaction} from '@oh-my-pi/pi-ai/providers/anthropic-compaction';
 import {readConfig,mapCatalog} from '../src/catalog.ts';
 import {audioCommands} from '../src/audio-tools.ts';
 import type {Operation} from '../src/operations.ts';
@@ -235,9 +236,10 @@ test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, prem
     pricing:{input:2,output:8}};
   const sonnet={id:'cc/claude-sonnet-5-6',owned_by:'claude',root:'claude-sonnet-5-6',api_format:'messages',supported_endpoints:['messages'],
     pricing:{input:3,output:15}};
+  const undeclared={...sonnet,id:'cc/claude-sonnet-5-5',root:'claude-sonnet-5-5'};
   const copilot={id:'gh/gpt-6-luna',owned_by:'github',root:'gpt-6-luna',premium_multiplier:0.33,pricing:{input:1,output:2}};
   const router={id:'openrouter/typesafe/jev-router',owned_by:'openrouter'};
-  const mapped=mapCatalog({data:[astra,sonnet,copilot,router]},{...config,codexWebsockets:true},{
+  const mapped=mapCatalog({data:[astra,sonnet,undeclared,copilot,router]},{...config,codexWebsockets:true},{
     [sonnet.id]:{server_compaction:true,snapcompact_shape:{variant:'8x8u-bw',frameSize:768}},
   },{fresh:true,trustedOverrides:true});
   try{
@@ -250,6 +252,11 @@ test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, prem
     expect(sonnetModel.snapcompactShape).toEqual({variant:'8x8u-bw',frameSize:768});
     expect(sonnetModel.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
     expect(shouldUseAnthropicNativeCompaction(sonnetModel)).toBe(true);
+    expect(supportsAnthropicCompaction(sonnetModel,'https://rerouted.invalid/v1')).toBe(false);
+    const unapproved=registry.find('omniroute',undeclared.id)!;
+    expect(unapproved.api).toBe('anthropic-messages');
+    expect(unapproved.remoteCompaction).toBeUndefined();
+    expect(shouldUseAnthropicNativeCompaction(unapproved)).toBe(false);
     const copilotModel=registry.find('omniroute',copilot.id)!;
     expect(copilotModel.premiumMultiplier).toBe(0.33);
     const routerModel=registry.find('omniroute',router.id)!;
