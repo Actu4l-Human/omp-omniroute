@@ -1,6 +1,6 @@
 import { PROVIDER, type Catalog, type ModelMetadata, type OmniRouteModel } from './catalog.ts';
-export type ChangeCategory='rates'|'capabilities'|'limits'|'transport';
-export interface CatalogModelName {id:string;name:string;kind?:'stt'|'tts';selector?:string}
+type ChangeCategory='rates'|'capabilities'|'limits'|'transport';
+interface CatalogModelName {id:string;name:string;kind?:'stt'|'tts';selector?:string}
 export interface CatalogDiff {
   added:CatalogModelName[];
   removed:CatalogModelName[];

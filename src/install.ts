@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {launchControls} from './native-options.ts';
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,readConfig,readFeatureOptions,skipDescriptions,type Config,type ModelMetadata} from './catalog.ts';
+import {CATALOG_CONFIG_SETTINGS,PROVIDER,readConfig,readFeatureOptions,skipDescriptions,type Config,type ModelMetadata} from './catalog.ts';
 import {commandFeatures,type CommandFeatures} from './command-menu.ts';
 import {createCommandRouter,type CommandRouter} from './command-router.ts';
 import {registerDiagnosticCommands} from './commands.ts';
@@ -89,9 +89,7 @@ async function readLaunchConfig():Promise<ConfigReader> {
   }
   // A new profile may not have a URL until /login. Capture only the trusted
   // controls now; never consult fresh project variables during sign-in.
-  const flags=Object.fromEntries([...launchControls,'OMNIROUTE_REFRESH_MS','OMNIROUTE_TIMEOUT_MS','OMNIROUTE_INCLUDE',
-    'OMNIROUTE_EXCLUDE','OMNIROUTE_HIDE_ROUTERS','OMNIROUTE_REQUIRE_TOOLS','OMNIROUTE_REPORTED_COST','OMNIROUTE_CATALOG_ALERTS',
-    'OMNIROUTE_VARIABLE_PRICE','OMNIROUTE_IMAGE_COUNT_BUDGET']
+  const flags=Object.fromEntries([...launchControls,...CATALOG_CONFIG_SETTINGS]
     .filter(name=>name.startsWith('OMNIROUTE_') && name!=='OMNIROUTE_MNEMOPI_API_KEY').map(name=>[name,filtered[name]]));
   const reader:ConfigReader=(env,profileUrl)=>{
     if(env!==process.env || env.OMNIROUTE_BASE_URL!==url || env.OMNIROUTE_API_KEY!==key)

@@ -120,7 +120,7 @@ function displayJobId(id:string|undefined){
   return id && /^[a-z0-9]{1,14}(?:-[a-z0-9]{1,14})?(?:-\d{1,16})?$/.test(id)?id:undefined;
 }
 
-export interface MonitorScope {
+interface MonitorScope {
   readonly ctx:ExtensionContext;
   readonly ownerId?:string;
   readonly signal:AbortSignal;

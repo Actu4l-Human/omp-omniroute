@@ -117,7 +117,7 @@ export const capabilityClassLabels:Readonly<Record<CapabilityClass,string>>={'na
   'gateway-advertised':'Gateway advertised only','host-gated':'Host supported if verified','override-required':'Override required',
   unsupported:'Unsupported','not-reported':'Not reported'};
 export interface CapabilityVerdict {class:CapabilityClass;evidence?:string}
-export interface CapabilitySupport {
+interface CapabilitySupport {
   tools:CapabilityVerdict;structuredOutput:CapabilityVerdict;vision:CapabilityVerdict;reasoning:CapabilityVerdict;
   audioInput?:CapabilityVerdict;videoInput?:CapabilityVerdict;videoRead?:CapabilityVerdict;
 }

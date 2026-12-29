@@ -150,7 +150,7 @@ export async function runRemoteCompaction(input:RemoteCompactionInput):Promise<{
       active();
     }
     const wireModel:Model<'openai-responses'>={...model,headers:undefined,resolveHeaders:undefined,
-      requestModelId:undefined,remoteCompaction:mode==='v1'?{enabled:true,v2StreamingEnabled:false}:{v2StreamingEnabled:true}};
+      requestModelId:undefined,preferWebsockets:false,remoteCompaction:mode==='v1'?{enabled:true,v2StreamingEnabled:false}:{v2StreamingEnabled:true}};
     if(mode==='v1'?!sdk.shouldUseOpenAiRemoteCompaction(wireModel):
       !sdk.shouldUseCompactionV2Streaming(wireModel)||sdk.shouldUseOpenAiRemoteCompaction(wireModel))throw failure();
     const endpoint=`${baseUrl}/responses${mode==='v1'?'/compact':''}`;

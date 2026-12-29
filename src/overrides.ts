@@ -8,7 +8,7 @@ import {isPublicModelRow,modelMigration,uniqueCatalogRows,type MigrationHint} fr
 export const SPEECH_FORMATS = ['mp3','wav','pcm','opus','aac','flac'] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
 export const SIDE_TURN_CACHE_MODES = ['always','turn-end','never'] as const;
-export type SideTurnCacheMode = (typeof SIDE_TURN_CACHE_MODES)[number];
+type SideTurnCacheMode = (typeof SIDE_TURN_CACHE_MODES)[number];
 const apis = {
   'openai-completions': {type:'chat'},
   'openai-responses': {type:'chat'},
@@ -21,7 +21,7 @@ const apis = {
 } as const;
 
 export const SNAPCOMPACT_VARIANT=/^(?:\d+(?:x|on)\d+|cjk\d+|doc-\d+on\d+)[a-z]?-(?:bw|sent|dim|sent-dim)$/;
-export interface SnapcompactShapeOverride {variant:string;frameSize?:number;frame_size?:number}
+interface SnapcompactShapeOverride {variant:string;frameSize?:number;frame_size?:number}
 
 export interface ModelOverride {
   name?: string;

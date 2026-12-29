@@ -412,7 +412,8 @@ export function webSearchConfig(config:Config,fetchImpl:typeof fetch,envKey?:str
         if(!process.versions.bun)throw error;
         const {SearchProviderError}=await import('@oh-my-pi/pi-coding-agent/web/search/types');
         signal?.throwIfAborted();
-        throw new SearchProviderError(searchProvider,error.message,error.status);
+        const status=error.status===403 && error.serviceCode==='upstream_error'?undefined:error.status;
+        throw new SearchProviderError(searchProvider,error.message,status);
       }
     },
   };

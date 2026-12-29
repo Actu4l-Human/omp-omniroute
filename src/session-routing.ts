@@ -7,7 +7,7 @@ import {providerDisabled,RegistryGuard} from './registry-guard.ts';
 
 export type NativeHook=NonNullable<ProviderConfig['stream']>;
 export type ImageHook=NonNullable<ProviderConfig['generateImage']>;
-export type ChatStream=NativeHook;
+type ChatStream=NativeHook;
 export type RouteOptions=Pick<StreamOptions,'sessionId'|'parentSessionId'|'promptCacheKey'|'providerSessionState'|'parentProviderSessionState'|'stallSignal'|'initiatorOverride'>;
 type StateMap=NonNullable<StreamOptions['providerSessionState']>;
 export interface Session {
@@ -120,7 +120,7 @@ export function restoreReloadWireSession(manager:object|undefined,session:Sessio
   }
 }
 
-export function nativeRow(model:Model|undefined):boolean {
+function nativeRow(model:Model|undefined):boolean {
   return model?.provider===PROVIDER && (model.kind??'chat')==='chat';
 }
 

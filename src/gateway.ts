@@ -20,7 +20,7 @@ const operationErrors:Record<string,true>={
   PROVIDER_RETIRED:true,resource_pressure:true,
   PAYLOAD_TOO_LARGE:true,body_exceeds_budget:true,chat_history_too_large:true,
   unsupported_media_type:true,unsupported_content_encoding:true,invalid_content_encoding:true,chat_admission_busy:true,
-  blocked_by_key_policy:true,no_eligible_targets:true,client_version_unsupported:true,
+  blocked_by_key_policy:true,no_eligible_targets:true,client_version_unsupported:true,upstream_error:true,
   LEASE_SCOPE_REQUIRED:true,LEASE_KEY_CONFIGURATION_INVALID:true,LEASE_CAPACITY_UNAVAILABLE:true,LEASE_FENCE_STALE:true,
   LEASE_CONNECTION_MISMATCH:true,LEASE_NO_ELIGIBLE_CONNECTION:true,LEASE_ELIGIBILITY_UNAVAILABLE:true,LEASE_MODEL_INVALID:true,
 };
@@ -84,6 +84,7 @@ export function classifyGatewayError(error: unknown): GatewayFailure | undefined
     error.status===410 && error.serviceCode==='model_shutdown' ||
     error.status===404 && error.serviceCode==='model_not_found'
   )) return 'model-unavailable';
+  if(error.code==='http' && error.status===403 && error.serviceCode==='upstream_error') return 'invalid';
   if(error.code==='http' && (error.status===401 || error.status===403)) return 'unauthorized';
   if(error.code==='timeout' || error.code==='network') return 'unreachable';
   if(error.code==='http' && error.status!==undefined && (error.status===408 || error.status===429 || error.status>=500)) return 'unreachable';
@@ -544,8 +545,12 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       const rejection=chatCompletions?modelRejection(status,payload):undefined;
       if(rejection)return new GatewayError(chatModelRejectionMessage(rejection),'http',status,undefined,rejection);
       const code=err?.code??(status===410 || ((status===413 || status===415) && !err)?envelope?.code:undefined);
+      const type=err?.type;
       const rawReason=err?.reason??envelope?.reason;
       const reason=typeof rawReason==='string' && Object.hasOwn(errorReasons,rawReason)?rawReason:undefined;
+      if(status===403 && (code==='upstream_error' || type==='web_fetch_error')){
+        return new GatewayError('Upstream provider refused this request (HTTP 403). This may reflect an upstream location, URL, content, or account restriction rather than OmniRoute API key permissions.','http',403,undefined,'upstream_error');
+      }
       if(status===403 && permissionScope){
         const serviceCode=code==='permission_denied' || code==='blocked_by_key_policy'?code:undefined;
         return new SpecialtyPermissionError(403,permissionScope,serviceCode,reason);

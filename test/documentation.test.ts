@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {parseEnv} from 'node:util';
-import {readConfig} from '../src/catalog.ts';
+import {CATALOG_CONFIG_SETTINGS,readConfig} from '../src/catalog.ts';
+import {OMNIROUTE_TOOL_NAMES} from '../src/doctor.ts';
 import {launchControls} from '../src/native-options.ts';
 import {inspectionActions} from '../src/preflight.ts';
 import {onlineActions} from '../src/online-tools.ts';
@@ -62,9 +63,24 @@ test('the project dotenv warning identifies every protected setting',()=>{
   assert.deepEqual(new Set(names),new Set(['OMNIROUTE_BASE_URL','OMNIROUTE_API_KEY',...launchControls]));
 });
 
-test('the configuration guide covers the native tool inventory',()=>{
+test('the configuration guide and doctor tool set match the native tool descriptors',()=>{
   const actions=[...inspectionActions,...audioActions,...documentActions,...onlineActions,...retrievalActions,
     imageEditDescriptor,videoDescriptor];
+  const expected=new Set(actions.map(action=>action.name));
   const names=guide.match(/\bomniroute_[a-z0-9_]+\b/g);
-  assert.deepEqual(new Set(names),new Set(actions.map(action=>action.name)));
+  assert.deepEqual(new Set(names),expected);
+  assert.deepEqual(new Set(OMNIROUTE_TOOL_NAMES),expected);
+  assert.equal(OMNIROUTE_TOOL_NAMES.length,expected.size);
+});
+
+test('install launch capture covers every OMNIROUTE setting read by readConfig',()=>{
+  const accessed=new Set<string>();
+  readConfig(new Proxy({OMNIROUTE_BASE_URL:'https://example.test/v1'},{get(target,key){
+    if(typeof key==='string' && key.startsWith('OMNIROUTE_') && key!=='OMNIROUTE_BASE_URL' && key!=='OMNIROUTE_API_KEY')accessed.add(key);
+    return Reflect.get(target,key);
+  }}));
+  const captured=new Set<string>([...launchControls,...CATALOG_CONFIG_SETTINGS]);
+  for(const name of accessed){
+    assert.ok(captured.has(name),`${name} is read by readConfig but missing from launchControls and CATALOG_CONFIG_SETTINGS`);
+  }
 });

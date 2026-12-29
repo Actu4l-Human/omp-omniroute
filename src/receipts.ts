@@ -55,7 +55,7 @@ export interface ReceiptInput {
   };
   artifact?:ReceiptArtifact;
 }
-export interface ReceiptScope {
+interface ReceiptScope {
   lifetime:AbortSignal;
   authority:string;
   revision?:number;

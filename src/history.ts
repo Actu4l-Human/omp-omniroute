@@ -155,7 +155,7 @@ function metadata(record:RequestRecord,agent:AgentKind,tag:string):HistoryEntry 
     gatewayLatencyMs,compression,cacheStatus,cacheSimilarity,cacheSavedTokens,cacheSyntheticLatency};
 }
 
-export interface HistorySnapshot {
+interface HistorySnapshot {
   entries:{owner:string;request:HistoryEntry}[];
   latest?:[string,RequestRecord][];
 }

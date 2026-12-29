@@ -8,7 +8,7 @@ import type {GatewayProfile} from './profiles.ts';
 import {containsCredential,validCredential} from './redaction.ts';
 import {mapSessions} from './sessions.ts';
 
-export type OmniRouteLogin=NonNullable<ProviderConfig['oauth']>;
+type OmniRouteLogin=NonNullable<ProviderConfig['oauth']>;
 export interface ProfileLogin {
   oauth:OmniRouteLogin;
   preferEnvironment:boolean;

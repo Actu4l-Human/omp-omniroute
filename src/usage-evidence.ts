@@ -4,7 +4,7 @@ import {asRecord} from './gateway.ts';
 import {containsCredential} from './redaction.ts';
 import type {SpendReport} from './spend.ts';
 
-export type DailySource='personal-stored'|'self-status'|'billed-utc';
+type DailySource='personal-stored'|'self-status'|'billed-utc';
 export interface KeySignals {
   at:number;
   dailyUsd?:number;

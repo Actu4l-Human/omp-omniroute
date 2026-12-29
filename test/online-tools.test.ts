@@ -755,3 +755,22 @@ test('shared credential detector catches URL-encoded and multi-vendor secrets wi
   }
   assert.equal(containsCredentialText('Configure ACL token rotation policies in production'),false);
 });
+
+test('epochal-search fetch enforces Markdown-only before confirmation while allowing default markdown and combo html',async()=>{
+  for(const format of ['html','links','screenshot'] as const){
+    const cli=fixture({provider:'epochal-search',format,content:''});
+    await assert.rejects(cli.run('online fetch',`https://example.com/ --provider epochal-search --format ${format}`),/Epochal Fetch only supports Markdown/i);
+    assert.deepEqual(cli.approvals,[]);assert.deepEqual(cli.requests,[]);
+
+    const tool=fixture({provider:'epochal-search',format,content:''},{tool:true});
+    await assert.rejects(tool.call('fetch',{url:'https://example.com/',provider:'epochal-search',format}),/Epochal Fetch only supports Markdown/i);
+    assert.deepEqual(tool.approvals,[]);assert.deepEqual(tool.requests,[]);
+  }
+  const md=fixture({provider:'epochal-search',format:'markdown',content:'# Epochal page',metadata:{truncated:false}});
+  await md.run('online fetch','https://example.com/ --provider epochal-search');
+  assert.deepEqual(md.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'markdown',depth:0,include_metadata:true,provider:'epochal-search'}}]);
+
+  const combo=fixture({provider:'firecrawl',format:'html',content:'<h1>ok</h1>'});
+  await combo.run('online fetch','https://example.com/ --model fetch-combo --format html');
+  assert.deepEqual(combo.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true,model:'fetch-combo'}}]);
+});

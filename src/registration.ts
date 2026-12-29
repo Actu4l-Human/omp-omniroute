@@ -867,6 +867,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         'decoded-audio-bytes-per-second':48_000,
       };
     }
+    const websocketOptIn=config.codexWebsockets===true || (typeof config.overridesFile==='string' && isAbsolute(config.overridesFile));
+    if(websocketOptIn && (typeof pi.supportsCatalogRule!=='function' || pi.supportsCatalogRule('supports-websockets')===true)) {
+      // Baseline 19.8.10+ catalog axis. Per-row opt-in remains governed by each Responses model's `preferWebsockets` boolean.
+      registration.rules={...registration.rules,'supports-websockets':true};
+    }
     const optionalRules=filterOptionalCatalogRules(pi,OPTIONAL_CATALOG_RULES,registration.rules);
     if(optionalRules)registration.optionalRules=optionalRules;
     const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');

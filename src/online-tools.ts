@@ -157,10 +157,15 @@ const screenshotPrefix=/^data:image\/(png|jpe?g|webp);base64,/i;
 function supportsFetchFormat(provider:string|undefined,format:FetchFormat):boolean {
   if(format==='markdown')return true;
   switch(provider){
-    case 'deepseek-search':case 'context7':case 'parallel-search':case 'keenable-search':case 'aimlapi':case 'anysearch-search':return false;
+    case 'deepseek-search':case 'epochal-search':case 'context7':case 'parallel-search':case 'keenable-search':case 'aimlapi':case 'anysearch-search':return false;
     case 'tinyfish':return format==='html';
     default:return true;
   }
+}
+function unsupportedFetchFormatMessage(provider:string|undefined):string {
+  if(provider==='deepseek-search')return 'DeepSeek Fetch only supports Markdown format.';
+  if(provider==='epochal-search')return 'Epochal Fetch only supports Markdown format.';
+  return 'The selected web-fetch provider does not support the requested format.';
 }
 
 function selectorOption(op:Operation,value:string|undefined):string|undefined {
@@ -216,8 +221,7 @@ async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
     if(provider!==undefined && model!==undefined)throw invalidInput('Specify either --provider or --model (combo), not both.');
     const format=values.get('--format')??'markdown';
     if(format!=='markdown'&&format!=='html'&&format!=='links'&&format!=='screenshot')throw invalidInput(usage);
-    if(model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(provider==='deepseek-search'?'DeepSeek Fetch only supports Markdown format.':
-      'The selected web-fetch provider does not support the requested format.');
+    if(model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(unsupportedFetchFormatMessage(provider));
     const depth=optionRange(values.get('--depth'),'Fetch depth',0,0,2) as FetchDepth;
     const waitForSelector=selectorOption(op,values.get('--wait-for-selector'));
     fetchOptions={provider,model,format,depth,waitForSelector};
@@ -233,8 +237,7 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
   requireOnline(op);
   if(provider!==undefined && model!==undefined)throw invalidInput('Specify either provider or model (combo), not both.');
   if(!Number.isSafeInteger(depth)||depth<0||depth>2)throw invalidInput('Fetch depth must be 0, 1, or 2.');
-  if(!map && model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(provider==='deepseek-search'?'DeepSeek Fetch only supports Markdown format.':
-    'The selected web-fetch provider does not support the requested format.');
+  if(!map && model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(unsupportedFetchFormatMessage(provider));
   const url=publicUrl(op,target);
   if(!url)throw invalidInput('Use a public HTTP(S) domain URL without credentials or a nonstandard port.');
   if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);

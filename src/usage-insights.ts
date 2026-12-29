@@ -8,7 +8,7 @@ import type {LocalStore} from './local-store.ts';
 import {containsCredential} from './redaction.ts';
 import {accountProvider,aliasAccountId,matchesPrivateAccountId,spendPressure,upstreamSampleTimes,usageFreshness} from './usage.ts';
 
-export interface QuotaPoint {readonly at:number;readonly fraction:number;readonly cached?:true}
+interface QuotaPoint {readonly at:number;readonly fraction:number;readonly cached?:true}
 export type QuotaHistory=ReadonlyMap<string,readonly QuotaPoint[]>;
 // A poll of a personal counter does not identify a new upstream sample. Keep
 // this distinction when merging pending observations with another run's file.

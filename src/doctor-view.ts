@@ -3,13 +3,13 @@ import {redactCredentials,stripDisplayControls} from './redaction.ts';
 import {roleDetails} from './roles.ts';
 import {moonshotSuccessor,type MigrationReason} from './selector-migrations.ts';
 
-export interface DoctorItem {
+interface DoctorItem {
   label:string;
   value:string;
   state:DoctorCheck['status']|'info';
   details:string[];
 }
-export interface DoctorPage {id:'checks'|'catalog'|'tools'|'roles';rows:DoctorItem[]}
+interface DoctorPage {id:'checks'|'catalog'|'tools'|'roles';rows:DoctorItem[]}
 export interface DoctorView {
   bearer:DoctorReport['gateway']['bearer'];
   models?:number;

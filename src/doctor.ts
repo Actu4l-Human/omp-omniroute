@@ -208,7 +208,7 @@ export const OMNIROUTE_TOOL_NAMES=[
 ] as const;
 export const OMNIROUTE_TOOL_NAME_SET:ReadonlySet<string>=new Set(OMNIROUTE_TOOL_NAMES);
 
-export interface LivenessReport {
+interface LivenessReport {
   ok:boolean;
   status?:number;
   version?:string;

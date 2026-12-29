@@ -10,7 +10,7 @@ import {auxiliaryOwner,isMagicEditSessionId} from './session-routing.ts';
 import {asRecord,chatModelRejectionMessage,chatModelRejectionStatus,readChatModelRejection} from './gateway.ts';
 import {buildRequestHeaders,confirmedCacheHit,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
-export interface AdapterSettings extends RequestControls {
+interface AdapterSettings extends RequestControls {
   reportedCost:boolean;
   inspectRequests:boolean;
   compression?:CompressionRequest;
@@ -18,7 +18,7 @@ export interface AdapterSettings extends RequestControls {
   backgroundPriority?:boolean;
   codexWebsockets?:boolean;
 }
-export interface AdapterDependencies {
+interface AdapterDependencies {
   getSettings():AdapterSettings;
   getPricingStatus?(modelId:string):string|undefined;
   getSessionId?():string|undefined;
@@ -369,11 +369,30 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     const mediaFence=checkMedia?new AbortController():undefined;
     if(mediaFence)nativeOptions.signal=options.signal?AbortSignal.any([options.signal,mediaFence.signal]):mediaFence.signal;
     let media:{id:unknown;video:boolean;audio?:boolean;unsupported?:boolean}|undefined;
+    function denyMedia(validRoute:boolean,req:{video:boolean;audio?:boolean;unsupported?:boolean}):never {
+      const reason=new Error(!validRoute
+        ?`OmniRoute ${model.api==='openai-completions'?'Chat Completions':'Responses'} media request was denied because the route, model ID, or Bearer credential did not match this registration.`
+        :model.api==='openai-completions'
+        ?(req.audio || req.unsupported
+          ?'OmniRoute Chat Completions routes do not support inline audio or file attachments. Use a fresh verified Responses model (OMNIROUTE_MULTIMODAL=true and verified_audio_input) for audio.'
+          :'OmniRoute video input requires OMNIROUTE_MULTIMODAL=true and a fresh verified Chat Completions model (verified_video_input) for this credential. Refresh the catalog before sending video.')
+        :'OmniRoute media input requires a fresh verified Responses model for this credential. Refresh the catalog before sending attachments.');
+      mediaFence!.abort(reason);
+      throw reason;
+    }
     if(checkMedia || observer){
       nativeOptions.onPayload=async(payload,wireModel,signal)=>{
         const replacement=await options.onPayload?.(payload,wireModel,signal);
         const prepared=replacement===undefined?payload:replacement;
-        if(checkMedia)media=mediaRequirements(prepared,model.api);
+        if(checkMedia){
+          media=mediaRequirements(prepared,model.api);
+          // Responses WebSockets bypass options.fetch; enforce media authorization before opening or writing a frame.
+          if(media && model.api==='openai-responses' && (nativeOptions as OpenAIResponsesOptions).preferWebsockets===true){
+            const key=typeof options.apiKey==='string' && /^[^\s,]+$/.test(options.apiKey)?options.apiKey:undefined;
+            const validRoute=!!base && media.id===model.id && !!key;
+            if(!validRoute || !checkMedia(model,key,media.video,media.audio,media.unsupported))denyMedia(validRoute,media);
+          }
+        }
         if(settings.inspectRequests){
           try{observer?.prepare(prepared);}catch{/* Inspection must not break inference. */}
         }
@@ -389,17 +408,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         const expectedPath=model.api==='openai-completions'?'/chat/completions':'/responses';
         const validRoute=!!base && url?.origin===base.origin && url.pathname===`${base.pathname.replace(/\/+$/,'')}${expectedPath}` &&
           media.id===model.id && !!key && !actual.has('x-api-key');
-        if(!validRoute || !checkMedia(model,key,media.video,media.audio,media.unsupported)){
-          const reason=new Error(!validRoute
-            ?`OmniRoute ${model.api==='openai-completions'?'Chat Completions':'Responses'} media request was denied because the route, model ID, or Bearer credential did not match this registration.`
-            :model.api==='openai-completions'
-            ?(media.audio || media.unsupported
-              ?'OmniRoute Chat Completions routes do not support inline audio or file attachments. Use a fresh verified Responses model (OMNIROUTE_MULTIMODAL=true and verified_audio_input) for audio.'
-              :'OmniRoute video input requires OMNIROUTE_MULTIMODAL=true and a fresh verified Chat Completions model (verified_video_input) for this credential. Refresh the catalog before sending video.')
-            :'OmniRoute media input requires a fresh verified Responses model for this credential. Refresh the catalog before sending attachments.');
-          mediaFence!.abort(reason);
-          throw reason;
-        }
+        if(!validRoute || !checkMedia(model,key,media.video,media.audio,media.unsupported))denyMedia(validRoute,media);
       },
       dispatch(input,init){
         upstreamModel=upstreamProvider=undefined;

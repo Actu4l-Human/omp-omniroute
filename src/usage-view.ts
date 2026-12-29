@@ -36,7 +36,7 @@ export function reportSource(tab:UsageTab,range:SpendRange='30d',current=false):
 }
 
 type Tone='warning'|'error'|'success'|'muted'|'accent';
-export interface DisplayRow {
+interface DisplayRow {
   cells:string[];
   details:string[];
   tone?:Tone;
