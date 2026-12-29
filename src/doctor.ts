@@ -1,4 +1,5 @@
 import type {ExtensionAPI} from '@oh-my-pi/pi-coding-agent';
+import type {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {mapCatalog,PROVIDER,usesChatControls,type Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
 import {getCatalogPages} from './catalog-pages.ts';
@@ -208,7 +209,7 @@ export const OMNIROUTE_TOOL_NAMES=[
 ] as const;
 export const OMNIROUTE_TOOL_NAME_SET:ReadonlySet<string>=new Set(OMNIROUTE_TOOL_NAMES);
 
-export interface LivenessReport {
+interface LivenessReport {
   ok:boolean;
   status?:number;
   version?:string;
@@ -250,9 +251,13 @@ export async function runLivenessProbe(config:Config,key:string|undefined,fetchI
   }
 }
 
+type ToolSettingGate={get(settings:Settings):boolean};
+type ToolSettingsModule=Partial<Record<'cfgSpeechgenEnabled'|'cfgGenerateImageEnabled'|'cfgMediaEnabled',ToolSettingGate>>;
+
 async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:DoctorReport,catalog?:RoleCatalog){
  const {settings}=await roleSettings(ctx);
- const gates=settings && process.versions.bun?await import('@oh-my-pi/pi-coding-agent/tools/settings').catch(()=>undefined):undefined;
+ const gates:ToolSettingsModule|undefined=settings && process.versions.bun
+   ?await import('@oh-my-pi/pi-coding-agent/tools/settings').catch(()=>undefined) as ToolSettingsModule|undefined:undefined;
  const registered=tools?.getAllTools?.().map(tool=>tool.name),active=tools?.getActiveTools?.();
  const models=catalog && mapCatalog(catalog.payload,config,catalog.overrides).models;
  const current=ctx.models.current();
@@ -269,10 +274,14 @@ async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:Doctor
        registered && !registered.includes(name)?'Not registered for this host/session.':
        active && !active.includes(name)?'Not active in this session; check the selected tool set.':undefined};
  };
+ const speechGate=gates?.cfgSpeechgenEnabled??gates?.cfgMediaEnabled;
+ const speechSetting=gates?.cfgSpeechgenEnabled?'speechgen.enabled':gates?.cfgMediaEnabled?'media.enabled':'speechgen.enabled';
+ const imageGate=gates?.cfgGenerateImageEnabled??gates?.cfgMediaEnabled;
+ const imageSetting=gates?.cfgGenerateImageEnabled?'generate_image.enabled':gates?.cfgMediaEnabled?'media.enabled':'generate_image.enabled';
  return {credentials:report.gateway.bearer,usageScope:config.usageScope,
    tools:{
-     tts:feature('tts','speechgen.enabled',settings && gates?.cfgSpeechgenEnabled?.get(settings),'tts','speech'),
-     generate_image:feature('generate_image','generate_image.enabled',settings && gates?.cfgGenerateImageEnabled?.get(settings),'image','image'),
+     tts:feature('tts',speechSetting,settings && speechGate?.get(settings),'tts','speech'),
+     generate_image:feature('generate_image',imageSetting,settings && imageGate?.get(settings),'image','image'),
      video_read:{registered:registered?.includes('video_read'),active:active?.includes('video_read'),supported:video},
    },
    agentTools:{mode:config.nativeTools,registered:registered?.filter(name=>OMNIROUTE_TOOL_NAME_SET.has(name)),active:active?.filter(name=>OMNIROUTE_TOOL_NAME_SET.has(name))},

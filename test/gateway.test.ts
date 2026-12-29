@@ -1233,3 +1233,36 @@ test('resilience reset is POST-only, opted in and always scoped to a provider',a
   ['https://example.test/prefix/api/resilience/reset','POST',{provider:'codex',connectionId:'conn_1',model:'vendor/model:small'}],
  ]);
 });
+
+test('upstream 403 refusals on search and web/fetch stay distinct from OmniRoute key-permission errors',async()=>{
+ for(const [path,body,envelope] of [
+  ['search',{query:'test',max_results:5},{error:{code:'upstream_error',message:'PRIVATE url_not_allowed'}}],
+  ['web/fetch',{url:'https://example.com/',format:'markdown'},{error:{type:'web_fetch_error',message:'PRIVATE url_not_allowed'}}],
+ ] as const){
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(envelope,{status:403}),path,{method:'POST',body}),e=>{
+   assert.ok(e instanceof GatewayError);
+   assert.equal(e instanceof SpecialtyPermissionError,false);
+   assert.equal(e.status,403);
+   assert.equal(e.serviceCode,'upstream_error');
+   assert.equal(classifyGatewayError(e),'invalid');
+   assert.match(e.message,/Upstream provider refused this request \(HTTP 403\)/i);
+   assert.doesNotMatch(e.message,/key allows the model or combo|PRIVATE/i);
+   return true;
+  });
+ }
+ for(const [code,pattern] of [
+  ['permission_denied',/OmniRoute denied this operation \(HTTP 403\).*model or combo/i],
+  ['blocked_by_key_policy',/blocked_by_key_policy, HTTP 403/i],
+ ] as const){
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+   {error:{code,message:'PRIVATE policy detail'}},{status:403}),'search',{method:'POST',body:{query:'test',max_results:5}}),e=>{
+   assert.ok(e instanceof SpecialtyPermissionError);
+   assert.equal(e.status,403);
+   assert.equal(e.serviceCode,code);
+   assert.equal(classifyGatewayError(e),'unauthorized');
+   assert.match(e.message,pattern);
+   assert.doesNotMatch(e.message,/PRIVATE/);
+   return true;
+  });
+ }
+});

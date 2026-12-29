@@ -8,7 +8,7 @@ const maxLinkLength=300;
 const unsafeLinkChars=/[\s\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069?#\\]/;
 const safeModelLinkId=/^[a-z0-9][a-z0-9_.@:+/-]{0,255}$/i;
 
-export type OmniRouteLinkTarget=
+type OmniRouteLinkTarget=
   | {kind:'model';modelId:string}
   | {kind:'requests';view:'all'|'latest'|'cache'}
   | {kind:'receipts'}

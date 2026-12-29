@@ -65,6 +65,8 @@ beforeAll(()=>{
      if(body.query==='unavailable')return Response.json({error:{message:'private-upstream-error'}},{status:503});
      if(body.query==='search grant required')return Response.json({error:{type:'permission_error',code:'permission_denied',
        message:'Model "search" is not allowed for this API key'},upstream_details:{private:'private-model'}},{status:403});
+     if(body.query==='upstream geo refusal')return Response.json({error:{type:'upstream_error',code:'upstream_error',
+       message:'url_not_allowed: private-geo-detail'}},{status:403});
      if(body.query==='budget denied')return Response.json({error:{code:'budget_pool_exceeded',message:'private-budget'}},{status:400});
      if(body.query==='legacy budget denied')return Response.json({error:{code:'budget_exceeded',message:'private-budget'}},{status:429});
      if(body.query==='unknown policy')return Response.json({error:{code:'private-code',message:'budget_pool_exceeded'}},{status:400});
@@ -808,4 +810,14 @@ test('a cancelled search or invalid query never submits a gateway request',async
   const {details}=await runSearchQuery({query:'a'.repeat(501)},context());
   expect(details.error).toContain('500');
   expect(requests.length).toBe(before);
+});
+
+test('upstream 403 search refusals preserve their upstream message instead of reporting an OmniRoute API key error',async()=>{
+  const refused=await runSearchQuery({query:'upstream geo refusal'},context());
+  expect(refused.details.error).toMatch(/Upstream provider refused this request \(HTTP 403\)/i);
+  expect(refused.details.error).not.toMatch(/authorization failed|Check API key|private-geo-detail/i);
+
+  const denied=await runSearchQuery({query:'search grant required'},context());
+  expect(denied.details.error).toMatch(/authorization failed \(403\)/i);
+  expect(denied.details.error).not.toMatch(/private-model/i);
 });

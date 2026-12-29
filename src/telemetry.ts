@@ -48,7 +48,7 @@ const STREAM_ERROR_CODES=['bad_request','invalid_api_key','payment_required','pe
   'billing_api_budget_exhausted','blocked_by_key_policy','no_eligible_targets','client_version_unsupported'] as const;
 // OmniRoute preserves the wire spelling of these case-insensitive provider identifiers.
 const CASE_INSENSITIVE_STREAM_ERROR_CODES=['responsibleaipolicyviolation','datainspectionfailed'] as const;
-export type StreamErrorCode=typeof STREAM_ERROR_CODES[number]|typeof CASE_INSENSITIVE_STREAM_ERROR_CODES[number];
+type StreamErrorCode=typeof STREAM_ERROR_CODES[number]|typeof CASE_INSENSITIVE_STREAM_ERROR_CODES[number];
 export type ChatModelRejectionCode='model_not_supported'|'model_shutdown'|'model_not_found';
 // Codex's default family and the additional family confirmed by the gateway's
 // forwarding contract. An active family does not relabel another family's counters.
@@ -65,9 +65,9 @@ const UNIFIED_LIMIT=/^anthropic-ratelimit-unified-(?:(?:(?:(?:grace-)?(?:5h|7d)|
 /** Protocol literals kept distinct: a Claude speed is never reported as an OpenAI tier. */
 export type Tier=typeof OPENAI_TIERS[number]|typeof CLAUDE_SPEEDS[number];
 /** `not-requested`: the payload omitted the field. `other`: a value outside the field's allowlist was sent and is not retained. */
-export type RequestedTier=Tier|'not-requested'|'other';
+type RequestedTier=Tier|'not-requested'|'other';
 /** `unknown`: no protocol-defined field reported a recognizable tier. */
-export type ServedTier=Tier|'unknown';
+type ServedTier=Tier|'unknown';
 export interface RequestControls { stickySessions:boolean; bypassCache:boolean; bypassMemory:boolean; noLog:boolean; }
 export interface GatewayHints {
   gatewayCostHeaderUsd?:number;

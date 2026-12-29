@@ -113,7 +113,7 @@ export interface OperationHost {
 type Host=OperationHost & {ctx:ExtensionContext};
 type Invocation={tool?:NativeCall;signal?:AbortSignal;background?:boolean;followUp?:boolean};
 
-export type ForegroundOperation='Video generation'|'Document OCR'|'Image upscale'|'Music generation'|'Image edit'|'Remote compaction';
+type ForegroundOperation='Video generation'|'Document OCR'|'Image upscale'|'Music generation'|'Image edit'|'Remote compaction';
 interface WorkingLabel {text:string;session:string|undefined;branch:ReturnType<typeof branchRevision>}
 const workingLabels=new WeakMap<ExtensionContext['ui'],WorkingLabel[]>();
 

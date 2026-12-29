@@ -26,7 +26,7 @@ export function sameModel(a:Model|undefined,b:Model|undefined):boolean {
 const copilotRoute=/^(?:claude\/)?(?:gh|github|ghe-copilot)\//;
 
 /** Reviewed gateway forwarding for the catalog row alone, independent of the OMP mapping or any observed reply. */
-export type TierRouteEvidence='codex'|'copilot-withheld'|'unverified';
+type TierRouteEvidence='codex'|'copilot-withheld'|'unverified';
 export function tierRouteEvidence(choice:ModelChoice):TierRouteEvidence {
   if(copilotRoute.test(choice.id))return 'copilot-withheld';
   const raw=choice.details?.raw,owner=raw?.owned_by;
@@ -54,7 +54,7 @@ export function declaredServiceTiers(raw?:Record<string,unknown>):Set<string>|un
 }
 
 /** What OMP's own /fast and /slow realize on the exact registered mapping, bounded by declared gateway `service_tiers` when present. */
-export type NativeTierToggle=
+type NativeTierToggle=
   |{state:'unconfirmed';reason:'no-mapping'|'wire-id'|'host-policy'}
   |{state:'unsupported';family?:ServiceTierFamily}
   |{state:'supported';family:ServiceTierFamily;priority:boolean;flex:boolean};

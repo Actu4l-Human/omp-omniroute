@@ -3,7 +3,7 @@ import {button,detailPager,node,text} from './dashboard-ui.ts';
 import {stripDisplayControls} from './redaction.ts';
 import type {TranscriptPage} from './sessions.ts';
 
-export interface TranscriptPanelOptions {
+interface TranscriptPanelOptions {
   title:string;order:'asc'|'desc';cursor?:number;
   size:()=>{columns:number;rows:number};
   load:(cursor:number|undefined,signal:AbortSignal)=>Promise<TranscriptPage>;

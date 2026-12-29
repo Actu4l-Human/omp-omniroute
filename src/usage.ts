@@ -527,7 +527,7 @@ function readingStates(counts:Counts,accounts=false,examples?:Partial<Record<'ex
  return parts;
 }
 
-export type FooterClass='5h'|'daily'|'7d';
+type FooterClass='5h'|'daily'|'7d';
 
 /** Match the OMP footer's classes, without assigning a duration to unclassified limits. */
 export function quotaFooterClass(row:UsageLimit):FooterClass|undefined{

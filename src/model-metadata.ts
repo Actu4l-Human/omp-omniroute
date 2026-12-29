@@ -25,7 +25,7 @@ const openAICompaction=new Set([...openAIResponses,'gpt-5.5']);
 // classifier to a gateway suffix, mirror, decorated ID, or operator alias.
 const reviewed=new Map<string,ModelTokenizer>();
 const anthropicMessages=new Set<string>();
-export const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',github:'gh',
+const providerAliases:Readonly<Record<string,string>>={claude:'cc',codex:'cx',deepseek:'ds',github:'gh',
   'qwen-cloud':'qwc','qwen-cloud-token-plan':'qct','xiaomi-mimo':'mimo','xiaomi-mimo-token-plan':'mimotp'};
 const aliasOwners=new Map(Object.entries(providerAliases).map(([owner,alias])=>[alias,owner]));
 export function canonicalProviderOwner(value:unknown):string {

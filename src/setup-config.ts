@@ -23,7 +23,7 @@ const unsafeFile=()=>new SetupRefusal('Use a regular, owner-controlled model con
 const changed=()=>new SetupRefusal('Model configuration changed during setup. Nothing was replaced by setup; run the check again.');
 const unsafeFormat=()=>new SetupRefusal('This YAML layout cannot be edited safely. Review and remove the competing provider fields manually.');
 
-export interface ConfigLocation {name:ConfigName;path:string;stat:BigIntStats}
+interface ConfigLocation {name:ConfigName;path:string;stat:BigIntStats}
 export interface SetupFile {location:ConfigLocation;text:string;stable:()=>boolean}
 
 export function profileConfigName(agentDir:string,path:string):ConfigName|undefined {

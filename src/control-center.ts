@@ -10,7 +10,7 @@ interface GatewayItem {group:string;name:ActionPath;label:string;detail:string;s
 interface NativeItem {group:string;label:string;detail:string;scope:'Native';destination:string}
 export type CenterItem=GatewayItem|NativeItem;
 export type CenterResult=CenterItem|'search'|{draft:GatewayItem}|undefined;
-export interface LocalAttention {
+interface LocalAttention {
   setupConflict?:boolean;catalogChanged?:boolean;roleNeedsReview?:boolean;uncertainWork?:boolean;budgetNeedsReview?:boolean;
 }
 export function invocation(item:CenterItem){return item.scope==='Native'?item.destination:`/omniroute ${item.name}${item.args?' '+item.args:''}`;}

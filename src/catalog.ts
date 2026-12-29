@@ -130,6 +130,13 @@ export function readFeatureOptions(env:Record<string,string|undefined>):FeatureO
     batches:enabled('OMNIROUTE_BATCHES'),leases:enabled('OMNIROUTE_LEASES'),managementApi:enabled('OMNIROUTE_MANAGEMENT_API'),
   };
 }
+/** Non-protected catalog settings read by `readConfig` alongside `launchControls`. */
+export const CATALOG_CONFIG_SETTINGS = [
+  'OMNIROUTE_REFRESH_MS', 'OMNIROUTE_TIMEOUT_MS', 'OMNIROUTE_INCLUDE', 'OMNIROUTE_EXCLUDE',
+  'OMNIROUTE_HIDE_ROUTERS', 'OMNIROUTE_REQUIRE_TOOLS', 'OMNIROUTE_REPORTED_COST',
+  'OMNIROUTE_CATALOG_ALERTS', 'OMNIROUTE_VARIABLE_PRICE', 'OMNIROUTE_IMAGE_COUNT_BUDGET',
+] as const;
+
 export function readConfig(env: Record<string, string | undefined>): Config {
   if (!env.OMNIROUTE_BASE_URL) throw new Error('Set OMNIROUTE_BASE_URL to your OmniRoute public API root');
   let url: URL;
@@ -376,7 +383,7 @@ const ROUTER_MODELS:Readonly<Record<string,true>>={
 const ROUTER_SEGMENTS=new Set([
   'auto','auto-cost','auto-balance','auto-intelligence','kilo-auto','free','pareto-code','bodybuilder',
 ]);
-export function isRouterCatalogEntry(id:string):boolean {
+function isRouterCatalogEntry(id:string):boolean {
   if(id==='auto' || id.startsWith('auto/') || id.startsWith('openrouter/openrouter/auto-') || Object.hasOwn(ROUTER_MODELS,id))return true;
   const segments=id.split('/').slice(1);
   return segments.some(segment=>ROUTER_SEGMENTS.has(segment) || segment.startsWith('auto:'));

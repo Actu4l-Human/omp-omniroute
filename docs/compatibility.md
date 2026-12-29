@@ -2,7 +2,15 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19816) is **19.8.16**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `e524850681bc`)](#omniroute-3857-development-review-e524850681bc), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19816) is **19.8.16**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `568372b2eeb6`)](#omniroute-3857-development-review-568372b2eeb6), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+
+## OmniRoute 3.8.57 development review (568372b2eeb6)
+
+The [reviewed snapshot](https://github.com/cheaper-inference/OmniRoute/tree/568372b2eeb634fa7989e3bc15845bc8086433c4) advances from [e524850681bc](https://github.com/cheaper-inference/OmniRoute/compare/e524850681bc6fa469031a3a415fca703c851cb2...568372b2eeb634fa7989e3bc15845bc8086433c4) across 46 commits without breaking chat, SSE, usage, model-availability, effort or image contracts.
+
+- [Epochal Search and Fetch](https://github.com/cheaper-inference/OmniRoute/pull/24606): `epochal-search` is treated as Markdown-only on web fetch before consent or POST, and upstream HTTP 403 envelopes (`code: "upstream_error"` or `type: "web_fetch_error"`, such as Epochal's non-US `url_not_allowed` refusal) are reported as upstream provider refusals rather than OmniRoute key or combo permission errors.
+- [Normalized Responses usage counters](https://github.com/cheaper-inference/OmniRoute/pull/20189) and [CRLF stream recovery](https://github.com/cheaper-inference/OmniRoute/pull/20280) match existing extension parsing.
+- **Codex Responses WebSockets:** When `OMNIROUTE_CODEX_WEBSOCKETS=true` or a trusted absolute `OMNIROUTE_OVERRIDES_FILE` is configured, provider registration declares OMP's baseline `supports-websockets` catalog rule so eligible `preferWebsockets: true` rows actually activate OMP's WebSocket transport. Manual remote compaction explicitly pins `preferWebsockets: false` to stay on HTTP `safeFetch`, and Responses WebSocket turns enforce media payload authorization before opening or writing frames.
 
 ## OmniRoute 3.8.57 development review (e524850681bc)
 

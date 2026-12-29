@@ -1,6 +1,13 @@
 import {expect,test} from 'bun:test';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import type {CompactionPreparation,SessionEntry} from '@oh-my-pi/pi-agent-core/compaction';
-import {type Context,type Model} from '@oh-my-pi/pi-ai';
+import {AuthStorage,type Context,type Model} from '@oh-my-pi/pi-ai';
+import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
+import {resolveResponsesWebSocketPreference} from '@oh-my-pi/pi-catalog/compat/responses-websocket';
+import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import * as native from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
@@ -283,4 +290,28 @@ test('owner retirement while the gateway responds discards native replay state',
     await expect(runRemoteCompaction(fixture(baseUrl,'v1',{current:()=>current}))).rejects.toThrow();
     expect(calls.map(call=>call.path)).toEqual([`${path}/compact`]);
   });
+});
+
+test('V2 compaction stays on HTTP safeFetch even when supports-websockets and preferWebsockets are enabled',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-compact-ws-')),auth=await AuthStorage.create(':memory:');
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings:Settings.isolated(),
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  try{
+    await loopback(()=>compactResponse('v2'),async(baseUrl,calls)=>{
+      registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-responses',rules:{'supports-websockets':true},
+        models:[{id,name:id,api:'openai-responses',input:['text'],reasoning:false,cost:{input:1,output:2,cacheRead:.1,cacheWrite:0},
+          contextWindow:128000,maxTokens:8192,preferWebsockets:true}]},root);
+      await registry.refreshRuntimeProviders('online');
+      const registered=registry.find('omniroute',id) as Model<'openai-responses'>;
+      expect(resolveResponsesWebSocketPreference(registered)).toBe(true);
+      let fetchCalls=0;
+      const base=fixture(baseUrl,'v2',{model:registered});
+      const result=await runRemoteCompaction({...base,fetch:async(url,init)=>{fetchCalls++;return base.fetch(url,init);}});
+      expect(result.compaction.firstKeptEntryId).toBe('user-kept');
+      expect(fetchCalls).toBe(1);
+      expect(calls.map(call=>call.path)).toEqual([path]);
+      expect(calls[0]!.headers.get('x-omniroute-no-log')).toBe('true');
+      expect(calls[0]!.headers.get('x-omniroute-no-memory')).toBe('true');
+    });
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });

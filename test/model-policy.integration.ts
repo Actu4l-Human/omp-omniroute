@@ -1,20 +1,23 @@
 import {test,expect} from 'bun:test';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthStorage,resolveModelServiceTier,streamSimple,synthesizeSpeech} from '@oh-my-pi/pi-ai';
+import {AuthStorage,createAssistantMessageEventStream,resolveModelServiceTier,streamSimple,synthesizeSpeech} from '@oh-my-pi/pi-ai';
 import '@oh-my-pi/pi-ai/providers/register-builtins';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
-import {VERSION as sdkVersion,type ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import {VERSION as sdkVersion,type ExtensionAPI,type ExtensionContext,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refresh';
+import {resolveResponsesWebSocketPreference} from '@oh-my-pi/pi-catalog/compat/responses-websocket';
 import {shouldUseCompactionV2Streaming} from '@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming';
 import {shouldUseOpenAiRemoteCompaction} from '@oh-my-pi/pi-agent-core/compaction/openai';
 import {shouldUseAnthropicNativeCompaction} from '@oh-my-pi/pi-agent-core/compaction/anthropic';
 import {supportsAnthropicCompaction} from '@oh-my-pi/pi-ai/providers/anthropic-compaction';
 import {readConfig,mapCatalog} from '../src/catalog.ts';
+import {registerOmniRouteProvider} from '../src/registration.ts';
+import {createOmniRouteStream} from '../src/reported-cost.ts';
 import {audioCommands} from '../src/audio-tools.ts';
 import type {Operation} from '../src/operations.ts';
 import {credentialDigest} from '../src/redaction.ts';
@@ -252,6 +255,7 @@ test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, prem
     expect(sonnetModel.snapcompactShape).toEqual({variant:'8x8u-bw',frameSize:768});
     expect(sonnetModel.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
     expect(shouldUseAnthropicNativeCompaction(sonnetModel)).toBe(true);
+    expect(shouldUseAnthropicNativeCompaction({...sonnetModel,remoteCompaction:{enabled:true}})).toBe(false);
     expect(supportsAnthropicCompaction(sonnetModel,'https://rerouted.invalid/v1')).toBe(false);
     const unapproved=registry.find('omniroute',undeclared.id)!;
     expect(unapproved.api).toBe('anthropic-messages');
@@ -337,4 +341,78 @@ test('real ModelRegistry preserves Claude Mythos 5.1/5.2 reviewed tokenizer, sig
     expect(shouldUseAnthropicNativeCompaction(m52)).toBe(true);
     expect(registry.find('omniroute',chatLatest.id)?.tokenizer).toBe('o200k');
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+});
+
+test('registerOmniRouteProvider declares supports-websockets only when opted in and guards WebSocket media payloads',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-ws-policy-'));
+  const overridesPath=join(root,'overrides.json');
+  await writeFile(overridesPath,JSON.stringify({'openai/gpt-5.5':{prefer_websockets:true}}));
+  const payload={data:[
+    {id:'cx/gpt-6.3-astra',owned_by:'codex',root:'gpt-6.3-astra',api_format:'responses',supported_endpoints:['responses'],pricing:{input:2,output:8}},
+    {id:'openai/gpt-5.5',owned_by:'openai',root:'gpt-5.5',api_format:'responses',supported_endpoints:['responses'],pricing:{input:1,output:4}},
+  ]};
+  const fetchImpl:typeof fetch=async()=>Response.json(payload);
+  async function runCase(env:Record<string,string|undefined>,suffix:string){
+    const dir=join(root,suffix),auth=await AuthStorage.create(':memory:');
+    auth.keys.setRuntime('omniroute',key);
+    const registry=new ModelRegistry(auth,join(dir,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(dir,'models.db'),settings:Settings.isolated(),
+      fetch:async()=>{throw new Error('Unexpected registry network');}});
+    const registered:ProviderConfig[]=[];
+    const pi={registerProvider(name:string,cfg:ProviderConfig){if(name==='omniroute')registered.push(cfg);registry.registerProvider(name,cfg,dir);},
+      supportsCatalogRule:(rule:string)=>rule==='supports-websockets'} as unknown as ExtensionAPI;
+    const registration=await registerOmniRouteProvider(pi,readConfig(env),fetchImpl,env);
+    try{
+      await registry.refreshRuntimeProviders('online');
+      return {
+        rules:registered.find(cfg=>cfg.fetchDynamicModels)?.rules,
+        astra:resolveResponsesWebSocketPreference(registry.find('omniroute','cx/gpt-6.3-astra')!),
+        gpt:resolveResponsesWebSocketPreference(registry.find('omniroute','openai/gpt-5.5')!),
+        astraModel:registry.find('omniroute','cx/gpt-6.3-astra')!,
+      };
+    }finally{
+      await registration.detach(registry);
+      registry.clearSourceRegistrations(dir);auth.close();closeModelCache();
+    }
+  }
+  try{
+    const baseEnv={OMNIROUTE_BASE_URL:baseUrl};
+    const off=await runCase(baseEnv,'off');
+    expect(off.rules?.['supports-websockets']).toBeUndefined();
+    expect(off.astra).toBe(false);
+    expect(off.gpt).toBe(false);
+
+    const envOn=await runCase({...baseEnv,OMNIROUTE_CODEX_WEBSOCKETS:'true'},'env-on');
+    expect(envOn.rules?.['supports-websockets']).toBe(true);
+    expect(envOn.astra).toBe(true);
+    expect(envOn.gpt).toBe(false);
+
+    const overrideOn=await runCase({...baseEnv,OMNIROUTE_OVERRIDES_FILE:overridesPath},'override-on');
+    expect(overrideOn.rules?.['supports-websockets']).toBe(true);
+    expect(overrideOn.astra).toBe(false);
+    expect(overrideOn.gpt).toBe(true);
+
+    // Media guard blocks unverified Responses audio payloads before a WebSocket frame can open or send.
+    let sentFrames=0;
+    const hook=createOmniRouteStream({
+      getSettings:()=>({inspectRequests:false,reportedCost:false,stickySessions:false,bypassCache:false,bypassMemory:false,noLog:false}),
+      allowsMedia:()=>false,
+    },{
+      streamOpenAIResponses:((model, _ctx, opts)=>{
+        const out=createAssistantMessageEventStream();
+        void (async()=>{
+          try{
+            await opts?.onPayload?.({model:model.id,input:[{role:'user',content:[{type:'input_audio',data:'AAAA',format:'wav'}]}]},model,opts.signal);
+            sentFrames++;
+            out.end({role:'assistant',content:[],api:'openai-responses',provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:'stop',timestamp:Date.now()});
+          }catch(error){out.fail(error);}
+        })();
+        return out;
+      }),
+      streamAnthropic:()=>{throw new Error('unexpected');},
+      streamOpenAICompletions:()=>{throw new Error('unexpected');},
+    });
+    const stream=hook(envOn.astraModel,{messages:[]},{apiKey:key});
+    await expect(stream.result()).rejects.toThrow(/media input requires a fresh verified Responses model/i);
+    expect(sentFrames).toBe(0);
+  }finally{await rm(root,{recursive:true,force:true});}
 });
