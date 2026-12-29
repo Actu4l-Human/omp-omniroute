@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.8.2](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.1...v7.8.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **omniroute:** prevent unsupported image edits and correct gateway retry and usage handling ([#102](https://github.com/Actu4l-Human/omp-omniroute/issues/102)) ([72c3787](https://github.com/Actu4l-Human/omp-omniroute/commit/72c37873ba6355cf22d2e478321c2db58debd627))
+
 ## [7.8.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.0...v7.8.1) (2026-12-29)
 
 
