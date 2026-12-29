@@ -53,7 +53,9 @@ test('the interactive diagnostic sheet and JSON share exactly one completed set 
 });
 
 test('doctor reads the host-scoped preset, session edits and runtime precedence, not the registry settings',async()=>{
-  const settings=Settings.isolated({'generate_image.enabled':true,'speechgen.enabled':false,
+  const toolSettings=await import('@oh-my-pi/pi-coding-agent/tools/settings') as Record<string,unknown>;
+  const legacyMediaGates='cfgGenerateImageEnabled' in toolSettings && 'cfgSpeechgenEnabled' in toolSettings;
+  const settings=Settings.isolated({...(legacyMediaGates?{'generate_image.enabled':true,'speechgen.enabled':false}:{'media.enabled':false}),
     modelPresets:{work:{modelRoles:{slow:'omniroute/preset',task:'omniroute/preset',commit:'omniroute/preset',advisor:'omniroute/preset'}}}});
   settings.setModelRole('slow','omniroute/configured');
   settings.setModelRole('tiny','omniroute/configured');
@@ -84,7 +86,7 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   await withActiveSettings(settings,()=>command!('',ctx));
   expect(report?.roles?.preset).toMatchObject({name:'work',state:'selected',defaultThinkingLevel:'low'});
   expect(report?.native?.tools.tts).toMatchObject({enabled:false,registered:false,active:false});
-  expect(report?.native?.tools.generate_image).toMatchObject({enabled:true,registered:true,active:false});
+  expect(report?.native?.tools.generate_image).toMatchObject({enabled:legacyMediaGates,registered:true,active:false});
   expect(report?.native?.agentTools.active).toEqual(['omniroute_models','omniroute_health','omniroute_embed']);
   expect(report?.native?.credentials).toBe('unconfirmed');
   expect(report?.native?.attachments.audio).toBe(false);
@@ -106,7 +108,7 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(JSON.stringify(report)).not.toMatch(/wrong-scope|foreign|private|not-for-reporting/);
   const pages=doctorView(report!,['fixture-key']).pages;
   const tools=JSON.stringify(pages.find(page=>page.id==='tools'));
-  expect(tools).toContain('omniroute_health');expect(tools).toContain('speechgen.enabled');
+  expect(tools).toContain('omniroute_health');expect(tools).toContain(legacyMediaGates?'speechgen.enabled':'media.enabled');
   expect(tools).not.toMatch(/private|not-for-reporting/);
   const roles=JSON.stringify(pages.find(page=>page.id==='roles'));
   expect(roles).toContain('advisor');expect(roles).toContain('omniroute/runtime');
