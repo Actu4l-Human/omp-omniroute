@@ -15,6 +15,8 @@ const MARKER_PATTERN = /<!--\s*omp-release:v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]
 // Package scopes such as @oh-my-pi/pi-ai and addresses such as pkg@1.2.3 are not mentions.
 const CODE_URL_OR_MENTION_PATTERN =
   /^(`{3,}|~{3,})[^`\n]*\n[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))|(?<![`\\])(`+)(?!`)[^\n]*?(?<!`)\2(?!`)|https?:\/\/[^\s<>()[\]]+|(?<![A-Za-z0-9])\\?@([A-Za-z0-9][\w-]*)(?![\w-]|\/\w)/gm;
+// GitHub adds a backlink to every issue or pull request that a github.com URL names.
+const BACKLINK_URL_PATTERN = /https?:\/\/(?:www\.)?github\.com(?=\/[\w.-]+\/[\w.-]+\/(?:issues|pull|discussions)\/\d)/gi;
 const UPSTREAM_RELEASE_URL_PREFIX = `https://github.com/${UPSTREAM_REPO}/releases/`;
 
 const LABEL_CONFIG = {
@@ -166,6 +168,11 @@ export function dropMentions(text: string): string {
   return text.replace(CODE_URL_OR_MENTION_PATTERN, (match, _fence, _ticks, name?: string) => name ?? match);
 }
 
+/** Points issue and pull request links at redirect.github.com, which opens the same page without a backlink. */
+export function dropBacklinks(text: string): string {
+  return text.replace(BACKLINK_URL_PATTERN, 'https://redirect.github.com');
+}
+
 function sliceSafeUtf16(text: string, maxLength: number): string {
   if (maxLength <= 0) return '';
   if (text.length <= maxLength) return text;
@@ -239,7 +246,7 @@ export function formatReleaseIssueBody(params: {
   ].join('\n');
 
   const normalizedNotes = release.body ? release.body.replace(/\r\n?/g, '\n').trim() : '';
-  const notes = dropMentions(normalizedNotes) || '_No release notes were provided for this release._';
+  const notes = dropMentions(dropBacklinks(normalizedNotes)) || '_No release notes were provided for this release._';
 
   const fullBody = `${prefix}${notes}`;
   if (fullBody.length <= MAX_ISSUE_BODY_LENGTH) return fullBody;
