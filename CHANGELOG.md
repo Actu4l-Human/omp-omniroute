@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.8.3](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.2...v7.8.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **omniroute:** enable Codex WebSockets rule, guard V2 compaction, and align Epochal fetch and 403 handling ([#104](https://github.com/Actu4l-Human/omp-omniroute/issues/104)) ([727fde4](https://github.com/Actu4l-Human/omp-omniroute/commit/727fde4bd13266498dc38ec48d53f7a2268bc192))
+
 ## [7.8.2](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.1...v7.8.2) (2026-12-29)
 
 
