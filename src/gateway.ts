@@ -484,7 +484,7 @@ function modelRejection(status:number,payload:unknown):ChatModelRejectionCode|un
 }
 
 /** Inspect only the clone; the SDK still owns the real body and its cancellation. */
-export async function readChatModelRejection(response:Response,signal?:AbortSignal):Promise<ChatModelRejectionCode|undefined> {
+export async function readChatRejection(response:Response,signal?:AbortSignal):Promise<ChatModelRejectionCode|'context_length_exceeded'|undefined> {
   if((response.status!==400 && response.status!==404 && response.status!==410) || signal?.aborted || !hasJsonErrorBody(response) || response.bodyUsed ||
     !response.body || response.body.locked || Number(response.headers.get('content-length'))>MAX_ERROR_BYTES)return;
   const deadline=new AbortController();
@@ -497,7 +497,12 @@ export async function readChatModelRejection(response:Response,signal?:AbortSign
   observed.addEventListener('abort',abort,{once:true});
   try{
     const result=await Promise.race([interrupted.promise,readResponse(response.clone(),MAX_ERROR_BYTES,observed,expiresAt,true)]);
-    if(result && !observed.aborted)return modelRejection(response.status,result.payload);
+    if(result && !observed.aborted){
+      const error=asRecord(asRecord(result.payload)?.error);
+      if(response.status===400 && (error?.code==='context_length_exceeded' ||
+        (error?.code==null && error?.type==='context_length_exceeded')))return 'context_length_exceeded';
+      return modelRejection(response.status,result.payload);
+    }
   }catch{/* An unreadable or incomplete body is not evidence. */}
   finally{
     clearTimeout(timer);

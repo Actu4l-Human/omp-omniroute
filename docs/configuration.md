@@ -470,6 +470,12 @@ Opening a usage report, running doctor or using a menu does not pin a stored log
 
 `OMNIROUTE_SESSION_RECOVERY=true` records bounded, signed observations in OMP's session history, outside the prompt. `/omniroute requests recovery` shows last-known status, opaque tags, layout and budget evidence for this branch, gateway and credential. Keep the actual remote IDs elsewhere. A tag cannot fetch a result. Reopening never grants tool permissions, resumes polling, renews a lease, changes the launch routing policy or resubmits a job. `/clear` retires live operations without refunding observed spend. Inspection off or local no-log suppresses checkpoint capture. Existing checkpoints follow OMP's session retention.
 
+### Gateway context overflow
+
+When OmniRoute rejects a chat POST with HTTP 400 and JSON `error.code = context_length_exceeded` (or that error type when the code is absent), the extension marks the failed turn with OMP's `errorRequiresCompaction` flag. This works with request inspection off. OMP can compact and retry the same model even when its local estimate says the prompt fits. The extension does not edit history, change context limits or send a second request itself.
+
+Keep automatic compaction and continuation enabled and configure a usable overflow method. OMP 19.8.15 bounds recovery to two attempts and may stop if it cannot shorten history. Use `/compact` or reduce the latest input in that case. A message mentioning the error code alone, a byte-limit 413 or a quota 429 does not activate this extension rule.
+
 ### Manual remote compaction
 
 `/omniroute context compact` uses OMP's native Responses history rewrite, not the separate `compaction_model` summarizer. Enable `OMNIROUTE_REMOTE_COMPACTION=true` and add `remote_compaction` to an [absolute, trusted exact-ID override](#exact-id-overrides) only after verifying the protocol end to end. For example, `{"openai/gpt-5.5":{"remote_compaction":"v1"}}` requires that exact, uniquely discovered direct Responses route with matching endpoint metadata and fixed pricing. A combo, stale catalog, active lease feature, privacy bypass, no-log or explicit compression setting prevents the operation.

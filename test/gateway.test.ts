@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fetchCatalog, mapCatalog, readConfig } from '../src/catalog.ts';
 import { getCatalogPages } from '../src/catalog-pages.ts';
-import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, SpecialtyPermissionError, readChatModelRejection, requestGateway, requestOperation,
+import { getGatewayJson, gatewayUrl, classifyGatewayError, GatewayError, SpecialtyPermissionError, readChatRejection, requestGateway, requestOperation,
   MODEL_UNAVAILABLE_MESSAGE, MODEL_SHUTDOWN_MESSAGE, MODEL_NOT_FOUND_MESSAGE, chatModelRejectionMessage, chatModelRejectionStatus,
   MAX_MEDIA_BYTES, probeModels, probeCodexWebsocket } from '../src/gateway.ts';
 import { DRILLDOWN_HANDLE_PATTERN } from '../src/telemetry.ts';
@@ -666,6 +666,13 @@ test('the chat probe requires exact, bounded JSON evidence and leaves the origin
  invalidUtf8[invalidUtf8.indexOf(80)]=0xff; // Invalid UTF-8 inside the ignored message field.
  const cases:{body:string|typeof invalidUtf8|null;status?:number;headers?:HeadersInit;want?:string}[]=[
    {body:json,headers:{'content-type':'Application/JSON; charset=utf-8'},want:'model_not_supported'},
+   {body:'{"error":{"code":"context_length_exceeded"}}',want:'context_length_exceeded'},
+   {body:'{"error":{"type":"context_length_exceeded"}}',want:'context_length_exceeded'},
+   {body:'{"error":{"code":"invalid_image","type":"context_length_exceeded"}}'},
+   {body:'{"error":{"message":"context_length_exceeded"}}'},
+   {body:'{"error":{"code":"context_length_exceeded"}}',status:413},
+   {body:'{"error":{"code":"rate_limit_exceeded"}}',status:429},
+   {body:'{"error":{"code":"context_length_exceeded"}}',status:403},
    // Messages now adds an Anthropic discriminator without changing the nested code.
    {body:JSON.stringify({type:'error',...modelRejectionBody}),want:'model_not_supported'},
    {body:JSON.stringify({type:'error',...modelRejectionBody}),status:406},
@@ -683,7 +690,7 @@ test('the chat probe requires exact, bounded JSON evidence and leaves the origin
  ];
  for(const {body,status=400,headers={'content-type':'application/json'},want} of cases){
    const response=new Response(body,{status,headers});
-   assert.equal(await readChatModelRejection(response),want);
+   assert.equal(await readChatRejection(response),want);
    assert.equal(response.bodyUsed,false);
    assert.equal(await response.text(),typeof body==='string'?body:body?new TextDecoder().decode(body):'');
  }
@@ -702,7 +709,7 @@ test('the chat probe stops on its own deadline or caller abort without waiting o
    const caller=new AbortController();
    let evidence:unknown;
    try{
-     const pending=readChatModelRejection(response,caller.signal);
+     const pending=readChatRejection(response,caller.signal);
      await nextTurn();
      if(abort)caller.abort();
      else t.mock.timers.tick(250);
@@ -1012,7 +1019,7 @@ test('HTTP 410 model_shutdown and HTTP 404 model_not_found classify as model-una
  }
 });
 
-test('readChatModelRejection detects HTTP 410 model_shutdown and HTTP 404 model_not_found without consuming the body',async()=>{
+test('readChatRejection detects HTTP 410 model_shutdown and HTTP 404 model_not_found without consuming the body',async()=>{
  const cases:{body:string;status:number;want?:string}[]=[
   {status:410,body:JSON.stringify({error:{type:'invalid_request_error',code:'model_shutdown',message:'PRIVATE'}}),want:'model_shutdown'},
   {status:410,body:JSON.stringify({type:'error',error:{type:'invalid_request_error',code:'model_shutdown',message:'PRIVATE'}}),want:'model_shutdown'},
@@ -1030,7 +1037,7 @@ test('readChatModelRejection detects HTTP 410 model_shutdown and HTTP 404 model_
  ];
  for(const {body,status,want} of cases){
   const response=new Response(body,{status,headers:{'content-type':'application/json'}});
-  assert.equal(await readChatModelRejection(response),want,`${status} ${body}`);
+  assert.equal(await readChatRejection(response),want,`${status} ${body}`);
   assert.equal(response.bodyUsed,false);
   assert.equal(await response.text(),body);
  }

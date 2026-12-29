@@ -7,7 +7,7 @@ import {attemptAccounting,type AttemptDispatch} from './attempt.ts';
 import type {CompressionRequest} from './compression.ts';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {auxiliaryOwner,isMagicEditSessionId} from './session-routing.ts';
-import {asRecord,chatModelRejectionMessage,chatModelRejectionStatus,readChatModelRejection} from './gateway.ts';
+import {asRecord,chatModelRejectionMessage,chatModelRejectionStatus,readChatRejection} from './gateway.ts';
 import {buildRequestHeaders,confirmedCacheHit,createRequestObserver,routeLabel,sessionTag,type RequestControls,type RequestRecord} from './telemetry.ts';
 
 export interface AdapterSettings extends RequestControls {
@@ -376,6 +376,9 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         return replacement;
       };
     }
+    // OMP can otherwise prefer fallback when its own estimate still fits.
+    // Keep this evidence attempt-local and independent of telemetry.
+    let requiresCompaction=false;
     const guarded=rejectRedirects(options.fetch??fetch,attempts,{
       authorize(input,init){
         if(!media || !checkMedia)return;
@@ -398,6 +401,7 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         }
       },
       dispatch(input,init){
+        requiresCompaction=false;
         upstreamModel=upstreamProvider=undefined;
         if(settings.inspectRequests){
           const actual=new Headers(init?.headers??(input instanceof Request?input.headers:undefined));
@@ -420,10 +424,12 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         if(!base||requestUrl?.origin!==base.origin||response.redirected||(response.url&&responseUrl?.origin!==base.origin))return;
         if(!response.ok){
           observer?.failedRouting(response.headers);
-          if(settings.inspectRequests&&observer&&(response.status===400||response.status===404||response.status===410)&&(!responseUrl||responseUrl.pathname===requestUrl.pathname)){
+          if((response.status===400||settings.inspectRequests&&(response.status===404||response.status===410))&&
+            (!responseUrl||responseUrl.pathname===requestUrl.pathname)){
             if(chatPath(base,requestUrl.pathname)){
-              return readChatModelRejection(response,init?.signal??(input instanceof Request?input.signal:undefined)).then(code=>{
-                if(code)observer.noteModelUnavailable(code);
+              return readChatRejection(response,init?.signal??(input instanceof Request?input.signal:undefined)).then(code=>{
+                if(code==='context_length_exceeded')requiresCompaction=true;
+                else if(code&&settings.inspectRequests)observer?.noteModelUnavailable(code);
               });
             }
           }
@@ -456,6 +462,9 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
       if(mediaFence?.signal.aborted && !options.signal?.aborted){
         const reason=mediaFence.signal.reason.message;
         return {...message,stopReason:'error',errorMessage:reason,errorClassificationMessage:reason,errorStatus:undefined,errorId:undefined};
+      }
+      if(requiresCompaction&&message.stopReason==='error'&&message.errorStatus===400&&!options.signal?.aborted){
+        return {...message,errorRequiresCompaction:true};
       }
       const rejection=message.stopReason==='error'?observer?.modelRejectionCode:undefined;
       if(rejection){

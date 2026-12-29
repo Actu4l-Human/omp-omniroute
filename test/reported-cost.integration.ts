@@ -5099,3 +5099,77 @@ test('OMP 19.8.15 extension hot-reload preserves post-/fresh wire routing for /t
     }
   });
 },20000);
+
+const astraId='codex/gpt-6.3-astra';
+const overflowCases=[[364761,272000],[473482,272000],[1062743,872000]] as const;
+function overflowBody(input:number,limit:number){
+  return {error:{type:'invalid_request_error',code:'context_length_exceeded',
+    message:`Input exceeds maximum input tokens for ${astraId}: estimated ${input} input tokens, max input ${limit}. Reduce the prompt or route to a model with a larger input limit.`}};
+}
+for(const [input,limit] of overflowCases){
+  test(`explicit OmniRoute overflow ${input}/${limit} reaches OMP even with local headroom`,async()=>{
+    const target={...model,id:astraId,api:'openai-responses' as const,contextWindow:limit};
+    const events=streamNative(target,context,{apiKey:'fixture',fetch:async()=>Response.json(overflowBody(input,limit),{status:400})});
+    const terminal=[];
+    for await(const event of events)if(event.type==='error')terminal.push(event.error);
+    const result=await events.result();
+    expect(terminal).toEqual([result]);
+    expect(result).toMatchObject({stopReason:'error',errorRequiresCompaction:true});
+  });
+}
+
+for(const [input,limit] of overflowCases)
+test(`explicit OmniRoute overflow ${input}/${limit} compacts and replays Astra before fallback`,async()=>{
+  const order:string[]=[],sizes:number[]=[];
+  let replayed=false;
+  const backup='zai/glm-5.4';
+  const rows=[astraId,backup].map(id=>({...refusalResponsesRow,id,owned_by:id.split('/')[0],context_length:limit,max_output_tokens:128000}));
+  const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+    if(request.method==='GET')return Response.json({data:rows});
+    const body=await request.json() as {model:string;input:unknown};
+    order.push(body.model);
+    const wire=JSON.stringify(body.input??[]);
+    sizes.push(wire.length);
+    replayed=wire.includes('Continue here.');
+    if(sizes.length===1)return Response.json(overflowBody(input,limit),{status:400});
+    return new Response(responsesReply(body.model),{headers:{'content-type':'text/event-stream'}});
+  }});
+  const baseUrl=`http://127.0.0.1:${server.port}/v1`;
+  try{
+    await withNativeRegistry(async(registry,bind,root)=>{
+      await bind('overflow-session',{OMNIROUTE_BASE_URL:baseUrl},fetch);
+      const target=registry.find('omniroute',astraId)!;
+      expect(target.api).toBe('openai-responses');
+      expect(registry.find('omniroute',backup)).toBeDefined();
+      const settings=Settings.isolated({'advisor.enabled':false,'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off',
+        'compaction.enabled':true,'compaction.methodOrder':['soft'],'compaction.keepRecentTokens':256,
+        modelRoles:{default:'omniroute/'+astraId},'retry.enabled':true,'retry.modelFallback':true,'retry.fallbackChains':{default:['omniroute/'+backup]}});
+      const sessionManager=SessionManager.inMemory(root);
+      for(let i=0;i<6;i++){
+        sessionManager.appendMessage({role:'user',content:'fixture history '.repeat(1024),timestamp:Date.now()});
+        sessionManager.appendMessage({role:'assistant',provider:'omniroute',model:astraId,api:target.api,content:[{type:'text',text:'previous answer'}],
+          stopReason:'stop',timestamp:Date.now(),usage:{input:100,output:4,totalTokens:104,cacheRead:0,cacheWrite:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}});
+      }
+      const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:root,agentDir:root,model:target,modelRegistry:registry,
+        settings,sessionManager,bindProcessState:false,restrictToolNames:true,toolNames:[],enableMCP:false,enableLsp:false,enableIrc:false,
+        skipPythonPreflight:true,skills:[],promptTemplates:[],noContextFiles:true,systemPrompt:'Fixture assistant.',deadline:Date.now()+8000});
+      try{
+        session.subscribe(event=>{
+          if(event.type==='auto_compaction_start')order.push(event.reason);
+          if(event.type==='auto_compaction_end')order.push(event.willRetry?'retry':'stopped');
+        });
+        await session.prompt('Continue here.');
+        await session.waitForIdle();
+        // Soft compaction can make several summary calls before the user turn resumes.
+        expect(order.slice(0,2)).toEqual([astraId,'overflow']);
+        expect(order.slice(2,-2).every(id=>id===astraId)).toBe(true);
+        expect(order.slice(-2)).toEqual(['retry',astraId]);
+        expect(replayed).toBe(true);
+        expect(sizes.at(-1)).toBeLessThan(sizes[0]);
+        expect(session.getLastAssistantMessage()?.stopReason).toBe('stop');
+      }finally{
+        try{await startBackgroundModelDiscovery?.();}finally{await session.dispose();}
+      }
+    });
+  }finally{server.stop(true);}
+},15000);
