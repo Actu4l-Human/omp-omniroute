@@ -5118,8 +5118,11 @@ for(const [input,limit] of overflowCases){
   });
 }
 
+// OMP 19.8.12 added the provider flag override for a locally fitting prompt.
+const supportsForcedCompaction=Bun.semver.satisfies(VERSION,'>=19.8.12');
+const overflowBehavior=supportsForcedCompaction?'compacts and replays Astra before fallback':'preserves legacy host fallback';
 for(const [input,limit] of overflowCases)
-test(`explicit OmniRoute overflow ${input}/${limit} compacts and replays Astra before fallback`,async()=>{
+test(`explicit OmniRoute overflow ${input}/${limit} ${overflowBehavior}`,async()=>{
   const order:string[]=[],sizes:number[]=[];
   let replayed=false;
   const backup='zai/glm-5.4';
@@ -5160,13 +5163,17 @@ test(`explicit OmniRoute overflow ${input}/${limit} compacts and replays Astra b
         });
         await session.prompt('Continue here.');
         await session.waitForIdle();
+        expect(replayed).toBe(true);
+        expect(session.getLastAssistantMessage()?.stopReason).toBe('stop');
+        if(!supportsForcedCompaction){
+          expect(order).toEqual([astraId,backup]);
+          return;
+        }
         // Soft compaction can make several summary calls before the user turn resumes.
         expect(order.slice(0,2)).toEqual([astraId,'overflow']);
         expect(order.slice(2,-2).every(id=>id===astraId)).toBe(true);
         expect(order.slice(-2)).toEqual(['retry',astraId]);
-        expect(replayed).toBe(true);
         expect(sizes.at(-1)).toBeLessThan(sizes[0]);
-        expect(session.getLastAssistantMessage()?.stopReason).toBe('stop');
       }finally{
         try{await startBackgroundModelDiscovery?.();}finally{await session.dispose();}
       }

@@ -472,7 +472,7 @@ Opening a usage report, running doctor or using a menu does not pin a stored log
 
 ### Gateway context overflow
 
-When OmniRoute rejects a chat POST with HTTP 400 and JSON `error.code = context_length_exceeded` (or that error type when the code is absent), the extension marks the failed turn with OMP's `errorRequiresCompaction` flag. This works with request inspection off. OMP can compact and retry the same model even when its local estimate says the prompt fits. The extension does not edit history, change context limits or send a second request itself.
+When OmniRoute rejects a chat POST with HTTP 400 and JSON `error.code = context_length_exceeded` (or that error type when the code is absent), the extension marks the failed turn with OMP's `errorRequiresCompaction` flag. This works with request inspection off. OMP 19.8.12 and later can compact and retry the same model even when the local estimate says the prompt fits. OMP 19.8.10 and 19.8.11 ignore this flag and may switch to a fallback model in that situation. The extension does not edit history, change context limits or send a second request itself.
 
 Keep automatic compaction and continuation enabled and configure a usable overflow method. OMP 19.8.15 bounds recovery to two attempts and may stop if it cannot shorten history. Use `/compact` or reduce the latest input in that case. A message mentioning the error code alone, a byte-limit 413 or a quota 429 does not activate this extension rule.
 
