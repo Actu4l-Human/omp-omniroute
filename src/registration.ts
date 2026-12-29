@@ -13,6 +13,7 @@ import {hasVerifiedVideoRead} from './model-diagnostics.ts';
 import type {Activity,ActivityReloadSnapshot} from './activity.ts';
 import type {LocalStore} from './local-store.ts';
 import {applyModelPolicy} from './model-policy.ts';
+import {isTextOnlyOpenRouterImage} from './media-descriptors.ts';
 import {applyVoiceDefaults} from './voices.ts';
 import type {DoctorCheck} from './doctor.ts';
 import {classifyGatewayError,GatewayError,type GatewayFailure} from './gateway.ts';
@@ -402,7 +403,9 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const id=transcript??randomUUID();
     const inheritedKey=ctx?.sessionManager?.getHeader?.()?.providerPromptCacheKey;
     const agent=ctx?.agent?.kind??'main';
-    return {id,inheritedKey,synthetic:!transcript,agent,selected:ctx?.models.current,inspection:state.history.bind(id,agent)};
+    const owner=state;
+    return {id,inheritedKey,synthetic:!transcript,agent,selected:ctx?.models.current,inspection:owner.history.bind(id,agent),
+      imageTextOnly:modelId=>isTextOnlyOpenRouterImage(modelId,owner.catalog.metadata.get(modelId)?.raw.input_modalities)};
   }
   let session=newSession();
   let foregroundRevision=0;

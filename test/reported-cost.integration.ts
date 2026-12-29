@@ -1434,6 +1434,59 @@ async function checkImageDispatch(target:Model,baseUrl:string){
   expect(calls).toEqual([post,post]);
 }
 
+test('native OpenRouter edit-only models require references before credentials or dispatch',async()=>{
+  const ids=['openrouter/krea/k3-edit','openrouter/recraft/remove-background','openrouter/recraft/recraft-v4-styles',
+    'openrouter/recraft/recraft-v4-styles-pro','openrouter/recraft/recraft-v4-styles-vector','openrouter/recraft/recraft-v4-styles-pro-vector'];
+  const ordinary='openrouter/recraft/recraft-v4-styles-preview';
+  const data=ids.map(id=>({id,type:'image',owned_by:'openrouter',input_modalities:['text','image']}));
+  data.push({id:ordinary,type:'image',owned_by:'openrouter',input_modalities:['text']});
+  await withNativeRegistry(async(registry,bind)=>{
+    await bind(undefined,{},async()=>Response.json({data}));
+    await registry.refreshRuntimeProviders('online');
+    let lookups=0;
+    const calls:{url:string;body:unknown}[]=[];
+    const send=(id:string,inputImages?:{data:string;mimeType:string}[])=>generateImage(registry.find('omniroute',id)!,{...imageRequest,inputImages},{
+      apiKey:()=>{lookups++;return 'fixture-image-key';},signal:AbortSignal.timeout(2000),
+      fetch:async(input,init)=>{
+        calls.push({url:String(input),body:JSON.parse(String(init?.body))});
+        return Response.json({data:[{b64_json:imageResult}]});
+      },
+    });
+    const reference=[{data:imageResult,mimeType:'image/png'}];
+    for(const id of ids)await expect(send(id,[])).rejects.toThrow(/reference image/i);
+    await expect(send(ordinary,reference)).rejects.toThrow(/text.only/i);
+    expect(lookups).toBe(0);
+    expect(calls).toEqual([]);
+    for(const id of ids){
+      await send(id,reference);
+      expect(calls.at(-1)).toMatchObject({url:expect.stringMatching(/\/images\/edits$/),
+        body:{model:id,images:[{image_url:`data:image/png;base64,${imageResult}`}]}});
+    }
+    await send(ordinary);
+    expect(calls.at(-1)).toMatchObject({url:expect.stringMatching(/\/images\/generations$/),body:{model:ordinary}});
+  });
+},10000);
+
+test('native image edits use the selected registry’s declared inputs, not another registry or the default text input',async()=>{
+  const row={id:'openrouter/vendor/render',type:'image',owned_by:'openrouter'};
+  await withNativeRegistry(async(first,bindFirst)=>{
+    await bindFirst('text-only',{},async()=>Response.json({data:[{...row,input_modalities:['text']}]}));
+    const restricted=first.find('omniroute',row.id)!;
+    await withNativeRegistry(async(second,bindSecond)=>{
+      await bindSecond('unknown-input',{},async()=>Response.json({data:[row]}));
+      const calls:string[]=[];
+      const edit=(target:Model)=>generateImage(target,{...imageRequest,inputImages:[{data:imageResult,mimeType:'image/png'}]},
+        {apiKey:'fixture-image-key',signal:AbortSignal.timeout(2000),fetch:async input=>{
+          calls.push(String(input));return Response.json({data:[{b64_json:imageResult}]});
+        }});
+      await expect(edit(restricted)).rejects.toThrow(/text.only/i);
+      expect(calls).toEqual([]);
+      await edit(second.find('omniroute',row.id)!);
+      expect(calls).toEqual([`${restricted.baseUrl}/images/edits`]);
+    });
+  });
+},10000);
+
 test('image hooks bind each registry to its own gateway and survive removal of the newer source',async()=>{
   await withNativeRegistry(async(first,bindFirst)=>{
     const a='http://127.0.0.1:20128/a/v1',b='http://127.0.0.1:20128/b/v1';

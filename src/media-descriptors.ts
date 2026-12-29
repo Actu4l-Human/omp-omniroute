@@ -5,6 +5,23 @@ export const imageEditModels:readonly string[]=[
   'openai/gpt-image-2','openai/gpt-image-1.5','openai/gpt-image-1-mini',
   'openai/gpt-image-2.6-flare','openai/gpt-image-2.6-sunburst',
 ];
+const editOnlyImageModels:Readonly<Record<string,true>>={
+  'openrouter/krea/k3-edit':true,
+  'openrouter/recraft/remove-background':true,
+  'openrouter/recraft/recraft-v4-styles':true,
+  'openrouter/recraft/recraft-v4-styles-pro':true,
+  'openrouter/recraft/recraft-v4-styles-vector':true,
+  'openrouter/recraft/recraft-v4-styles-pro-vector':true,
+};
+
+export function requiresImageEdit(id:string):boolean {
+  return Object.hasOwn(editOnlyImageModels,id);
+}
+
+export function isTextOnlyOpenRouterImage(id:string,modalities:unknown):boolean {
+  return /^openrouter\//i.test(id) && Array.isArray(modalities) && modalities.includes('text') && !modalities.includes('image');
+}
+
 export const imageEditProviderOwners:Readonly<Record<string,readonly string[]>>={
   openai:['openai'],
   codex:['codex'],cx:['codex'],
@@ -31,7 +48,7 @@ export function isSupportedImageEditModelId(id:string):boolean {
 }
 
 export function isSupportedImageEditCatalogRow(id:string,raw:Record<string,unknown>):boolean {
-  if(!editModelSyntax.test(id))return false;
+  if(!editModelSyntax.test(id) || isTextOnlyOpenRouterImage(id,raw.input_modalities))return false;
   const prefix=id.slice(0,id.indexOf('/')).toLowerCase();
   const owner=typeof raw.owned_by==='string'?raw.owned_by.trim().toLowerCase():undefined;
   const endpoints=Array.isArray(raw.supported_endpoints)?raw.supported_endpoints:undefined;

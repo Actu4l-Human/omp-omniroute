@@ -3,6 +3,7 @@ import {isModelId} from './catalog-row.ts';
 import {awaitRemoteCancellation,canWatch,holdRemoteCancellation,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchRemote} from './background.ts';
 import {readReportedCost} from './cost.ts';
 import {asRecord,GatewayError,MAX_MEDIA_BYTES} from './gateway.ts';
+import {requiresImageEdit} from './media-descriptors.ts';
 import {canConfirmRemoteMutation,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 import {unsafeDisplayText} from './redaction.ts';
 import type {ResultCardDetails} from './result-cards.ts';
@@ -95,6 +96,8 @@ function preflight(op:Operation,bytes:Buffer,requested?:Endpoint){
     const body=asRecord(record.body);
     if(!body || !allowedModel(op,endpoint,body.model))
       refuse(`Expected a request body with an exact discovered model ID for the endpoint (line ${line}).`);
+    if(endpoint==='/v1/images/generations' && requiresImageEdit(body.model))
+      refuse(`This model requires an image edit with a reference image, not batch generation (line ${line}).`);
     if(model!==undefined && body.model!==model)refuse(`Use the same model on every batch line (line ${line}).`);
     model=body.model;
   }
