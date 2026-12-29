@@ -246,14 +246,36 @@ test('requested reasoning reflects a Responses effort fallback even when OMP doe
   expect(records).toMatchObject([{requestedReasoning:{effort:'medium'},failedAttempts:1}]);
 },5000);
 
-test('[R14] inclusive Responses keeps reads, writes and uncached input distinct without changing the native bill',async()=>{
+test('direct Mistral Nano and Flash send only top_p while custom and unrelated routes retain temperature',async()=>{
+  const adapter=createOmniRouteStream({getSettings:()=>config},builtins);
+  for(const [id,custom,restricted] of [
+    ['mistral/mistral-5-nano',false,true],['mistral/mistral-5-0-flash',false,true],
+    ['mistral/mistral-5-nano',true,false],['mistral/mistral-large-4',false,false],
+  ] as const){
+    const target=model({id,owned_by:'mistral',custom});
+    const sent:Record<string,unknown>[]=[];
+    const result=await adapter(target,context,{apiKey:'fixture-key',signal:AbortSignal.timeout(3500),topP:0.8,temperature:0.4,
+      fetch:async(_input,init)=>{
+        sent.push(JSON.parse(String(init?.body)));
+        return chatReply(target,'sample','ok',{prompt_tokens:5,completion_tokens:1});
+      },
+    }).result();
+    expect(result.stopReason).toBe('stop');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({model:id,top_p:0.8});
+    expect(sent[0]!.temperature).toBe(restricted?undefined:0.4);
+  }
+});
+
+test('[R14] inclusive Responses separates writes from uncached input in inspection and the native bill',async()=>{
   const {result,record}=await exchange(pricedResponses,true,[completedResponses(inclusiveUsage)]);
   expect(result.stopReason).toBe('stop');
   expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
   expect(record.estimatedUsd).toBeCloseTo(0.00613,12);
   expect(record.cost.source).toBe('estimated');
   expect(record.cost.usd).toBeCloseTo(0.00613,12);
-  expect(result.usage.cost.total).toBeCloseTo(0.00213,12);
+  expect(result.usage).toMatchObject({input:100,output:10,cacheRead:40,cacheWrite:2000,totalTokens:2150});
+  expect(result.usage.cost.total).toBeCloseTo(0.00613,12);
   expect(record.ompTotalUsd).toBe(result.usage.cost.total);
 },5000);
 
@@ -376,7 +398,7 @@ for(const target of [pricedChat,pricedResponses]){
   }
 
   for(const native of [false,true]){
-    test(`[PR19] ${target.api} estimates ${native?'nested mixed TTL with matching native writes':'top-level mixed TTL'} without changing delivered usage`,async()=>{
+    test(`[PR19] ${target.api} estimates ${native?'nested mixed TTL with matching native writes':'top-level mixed TTL'} separately from the delivered flat rate`,async()=>{
       const {result,record}=await exchange(target,true,[completed(mixedUsage(10,native))]);
       expect(result.stopReason).toBe('stop');
       expect(record.tokens).toEqual({input:100,output:10,cacheRead:40,cacheWrite:2000,total:2150});
@@ -385,8 +407,9 @@ for(const target of [pricedChat,pricedResponses]){
       expect(record.estimatedUsd).toBeCloseTo(0.00453,12);
       expect(record.cost.source).toBe('estimated');
       expect(record.cost.usd).toBeCloseTo(0.00453,12);
-      expect(result.usage).toMatchObject({input:native?100:2100,output:10,cacheRead:40,cacheWrite:native?2000:0,totalTokens:2150});
-      expect(result.usage.cost.total).toBeCloseTo(native?0.00613:0.00213,12);
+      const split=native||!isChat;
+      expect(result.usage).toMatchObject({input:split?100:2100,output:10,cacheRead:40,cacheWrite:split?2000:0,totalTokens:2150});
+      expect(result.usage.cost.total).toBeCloseTo(split?0.00613:0.00213,12);
       expect(record.ompTotalUsd).toBe(result.usage.cost.total);
     },5000);
   }

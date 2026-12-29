@@ -175,7 +175,7 @@ async function openRegistry(registry:ModelRegistry,exclude='*/excluded',source=r
     registerProvider(name:string,config:ProviderConfig){pending.push({name,config});}};
   await installOmniRoute(pi as unknown as ExtensionAPI,{
     OMNIROUTE_BASE_URL:origin+prefix,OMNIROUTE_API_KEY:'fixture-env',OMNIROUTE_JUDGMENTS:'true',
-    OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*,liquid/*,ollama-local/*,gemini/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
+    OMNIROUTE_INCLUDE:'typesafe/*,openai/*,nace/*,openrouter/*,liquid/*,ollama-local/*,gemini/*,aisenseapi/*,eu-jev/*',OMNIROUTE_EXCLUDE:exclude,OMNIROUTE_TIMEOUT_MS:'2000',
   },loopbackFetch as typeof fetch);
   // OMP clears the path's shared aliases after the factory returns, before draining its queue.
   registry.syncExtensionSources([source]);
@@ -262,6 +262,23 @@ for(const [provider,id,api,route,probability] of [
       {model:luna,input:'{"tests":"passing"}',questions:[{name:'ready',type:'predicate',instructions:'Ready?'}]}}]);
   });
 }
+
+test('selector warnings survive registration without capping other System One judges or rewriting wire IDs',async()=>{
+  const ai='aisenseapi/tev1',eu='eu-jev/eu-jeff-latest';
+  judgeFetch=async()=>Response.json({data:[first,second,{...first,id:ai,owned_by:'aisenseapi'},{...first,id:eu,owned_by:'eu-jev'}]});
+  try{
+    await registry.refreshRuntimeProviders('online');
+    expect(registry.find(systemone,ai)?.name).toContain('4 questions');
+    expect(registry.find(systemone,eu)?.name).toContain('retries may be billed');
+    for(const model of [ai,eu,jev]){
+      const count=model===ai?4:5;
+      const questions=Object.fromEntries(Array.from({length:count},(_,i)=>[`q${i}`,ready.ready]));
+      const {answers}=await nativeJudge(systemone,model).judge({state:'fixture',questions},{signal:AbortSignal.timeout(3000)});
+      expect(Object.keys(answers)).toHaveLength(count);
+      expect(posts.splice(0)).toEqual([{path:`${prefix}/systemone`,body:{model,state:'fixture',questions}}]);
+    }
+  }finally{judgeFetch=undefined;}
+});
 
 test('native System One preserves array items explicitly wrapped in a state record',async()=>{
   const judge=nativeJudge(systemone,jev);

@@ -196,7 +196,7 @@ function cacheDetails(row:RequestRecord):Details {
   if(requestedCompression!==undefined||compression){
     const requested=requestedCompression==='inherit'?'inherit · no override':requestedCompression==='other'?'Unrecognized header':requestedCompression??'Not observed';
     items.push(['Compression requested',requested],
-      ['Compression applied (gateway report)',compression?`${compression.mode} · ${compression.source}`:'Not reported']);
+      ['Compression reported',compression?`${compression.mode} · ${compression.source}`:'Not reported']);
     if(compression){
       const {beforeTokens,afterTokens}=compression;
       if(beforeTokens!==undefined&&afterTokens!==undefined)items.push(['Compression token change',`${measurement(beforeTokens)} → ${measurement(afterTokens)} (${measurement(afterTokens-beforeTokens)})`]);

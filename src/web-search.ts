@@ -138,8 +138,10 @@ export class SearchMetrics {
     const usage=asRecord(data.usage),queries=usage?.queries_used,tokens=usage?.llm_tokens,cost=usage?.search_cost_usd;
     if(count(queries))totals.queries=add(totals.queries??0,queries);
     if(count(tokens))totals.tokens=add(totals.tokens??0,tokens);
-    if(typeof cost==='number' && Number.isFinite(cost) && cost>=0 && cost<=Number.MAX_SAFE_INTEGER){
-      const origin=usage?.cost_source==='provider_reported'?'reported':'listPrice';
+    const origin=usage?.cost_source==='provider_reported'?'reported':'listPrice';
+    // Mojeek's GBP tariff has no USD conversion in the gateway registry.
+    const unpriced=data.provider==='mojeek-search' && origin==='listPrice' && cost===0;
+    if(!unpriced && typeof cost==='number' && Number.isFinite(cost) && cost>=0 && cost<=Number.MAX_SAFE_INTEGER){
       totals[origin]=add(totals[origin]??0,cost);
     }else totals.missingCost=add(totals.missingCost,1);
   }

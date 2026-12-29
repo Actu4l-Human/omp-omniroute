@@ -65,6 +65,15 @@ test('one-shot search distinguishes empty, malformed and stale responses without
   const stale=queryFixture({results:[]});stale.op.request=async()=>{stale.expire();return {results:[]};};
   await stale.run('query -- outdated');assert.deepEqual(stale.reports,[]);assert.equal(stale.metrics.stats('local'),undefined);
 });
+test('Mojeek’s unconverted tariff is missing, not a free search or a provider-reported zero',async()=>{
+  const f=queryFixture({provider:'mojeek-search',results:[],usage:{queries_used:1,search_cost_usd:0}});
+  await f.run('query --provider mojeek-search -- example');
+  assert.deepEqual(f.metrics.stats('local'),['1','0','1','—','—','—','1']);
+  f.metrics.record('local',{provider:'mojeek-search',usage:{search_cost_usd:0,cost_source:'provider_reported'}});
+  f.metrics.record('local',{provider:'mojeek-search',usage:{search_cost_usd:0.004}});
+  f.metrics.record('local',{provider:'mojeek-search',cached:true,usage:{search_cost_usd:0}});
+  assert.deepEqual(f.metrics.stats('local'),['4','1','1','—','$0','$0.004','1']);
+});
 test('search stats separate non-replayed provider charges, list-price estimates and missing costs',async()=>{
   const f=queryFixture({results:[],usage:{queries_used:1,search_cost_usd:0,cost_source:'provider_reported'}});
   await f.run('query -- no matches with metering');
