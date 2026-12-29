@@ -452,7 +452,6 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
     const resolveServed=modules?.[7]?.resolveServedEffortForModel;
     const served=registered && typeof resolveServed==='function'?resolveServed(registered,effort):
      row.reasoning && row.thinking?.efforts?.includes(effort)?effort:undefined;
-    // An alias needs evidence for its destination tier, not just the configured spelling.
     if(details?.fixedEffort || !served || (gateway?!gateway.thinking?.efforts?.includes(served):served!==effort))issues.push('effort-unsupported');
    }else if(effort==='off' && details && (details.alwaysReasons || details.fixedEffort && details.fixedEffort!=='none'))issues.push('effort-unsupported');
    if(speed){

@@ -269,7 +269,7 @@ test('route reset refuses without opt-in, outside a terminal, or when declined',
   const run=routeReset();
   const off=mockOp();
   await run(off.op,'codex');
-  assert.match(off.notices[0]?.[0]??'',/management observability is disabled/);
+  assert.match(off.notices[0]?.[0]??'',/management API is disabled/);
   assert.deepEqual(off.confirmations,[]);
   assert.deepEqual(off.calls,[]);
 

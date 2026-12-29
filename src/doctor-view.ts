@@ -30,6 +30,8 @@ const migrationLabels:Record<MigrationReason,string>={
   'retired-logfare':'Logfare route retired',
   'retired-cgpt-web':'ChatGPT Web route retired',
   'retired-microsoft-designer-web':'Microsoft Designer Web route retired',
+  'retired-megabrain':'MegaBrain route retired',
+  'retired-renderhour':'RenderHour route retired',
 };
 
 const checkNames:Record<string,string>={

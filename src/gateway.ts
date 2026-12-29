@@ -226,7 +226,7 @@ const deletePath=/^(?:batches\/(?:batch_[a-f0-9]{24}|delete-completed)|files\/fi
 const patchPath=/^(?:me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|providers\/fishaudio\/voices\/[A-Za-z0-9_-]{1,128})$/;
 const managementGetPath=/^(?:api\/usage\/(?:by-run|route-explain\/[A-Za-z0-9._:-]{1,128}|cache-health|combo-health)|api\/cache\/stats|search\/analytics)$/;
 const managementDeletePath=/^api\/cache\/stats$/;
-export const managementDisabledMessage='OmniRoute management observability is disabled. Set OMNIROUTE_MANAGEMENT_API=true to opt in.';
+export const managementDisabledMessage='OmniRoute management API is disabled. Set OMNIROUTE_MANAGEMENT_API=true to enable diagnostics and scoped resilience resets.';
 export const resilienceResetPath='api/resilience/reset';
 const specialtyModelPaths:Record<string,true>={search:true,'web/fetch':true,'web/map':true,moderations:true,classify:true,
   segment:true,ocr:true,'images/upscale':true,'audio/translations':true,music:true,'music/generations':true,'music/plan':true,

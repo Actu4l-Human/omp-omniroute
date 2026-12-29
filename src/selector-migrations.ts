@@ -4,7 +4,8 @@ import {asRecord} from './gateway.ts';
 export type MigrationReason='legacy-stacked-alias'|'retired-claude-web'|
  'retired-copilot-mai-code-1.1-flash'|'retired-tencent-aistudio-web'|
  'retired-tinycms-web'|'retired-felo-web'|'retired-gemini-cli'|
- 'retired-qwen-web'|'retired-logfare'|'retired-cgpt-web'|'retired-microsoft-designer-web';
+ 'retired-qwen-web'|'retired-logfare'|'retired-cgpt-web'|'retired-microsoft-designer-web'|
+ 'retired-megabrain'|'retired-renderhour';
 export interface MigrationHint {reason?:MigrationReason;suggestedId?:string}
 
 type CatalogRow=Record<string,unknown>;
@@ -23,6 +24,8 @@ const retiredProviderAliases:Readonly<Record<RetiredProviderReason,readonly stri
  'retired-logfare':['logfare'],
  'retired-cgpt-web':['cgpt-web'],
  'retired-microsoft-designer-web':['msdesigner','microsoft-designer-web'],
+ 'retired-megabrain':['mb','megabrain'],
+ 'retired-renderhour':['renderhour'],
 };
 const retiredPrefixReason=new Map<string,RetiredProviderReason>(
  Object.entries(retiredProviderAliases).flatMap(([reason,prefixes])=>prefixes.map(prefix=>[prefix,reason as RetiredProviderReason] as const)),

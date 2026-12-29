@@ -5,7 +5,7 @@ import {getCatalogPages} from './catalog-pages.ts';
 import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,gatewayUrl,probeCodexWebsocket,probeModels} from './gateway.ts';
 import {loadOverrides,auditOverrides,type ModelOverrides,type OverrideDiagnostics} from './overrides.ts';
-import {redactCredentials,validCredential} from './redaction.ts';
+import {redactCredentials,stripDisplayControls,validCredential} from './redaction.ts';
 import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
@@ -299,9 +299,8 @@ function scrubDoctorReport(report:DoctorReport,endpoint:URL|null,secrets:readonl
   if(port)fragments.push(`(?<!\\d)${port}(?!\\d)`);
   pattern=new RegExp(fragments.join('|'),'gi');
  }
- // Check IDs, enums and allowlisted tool names are structural. A model ID or role with the same spelling is private.
  function scrub(value:string){
-  const text=redactCredentials(value,secrets);
+  const text=redactCredentials(stripDisplayControls(value),secrets);
   return pattern?text.replace(pattern,'[hidden]'):text;
  }
  function scrubModel(model:{id:string;suggestedId?:string;vision?:string}){

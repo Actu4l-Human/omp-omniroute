@@ -27,6 +27,9 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
   const count=request.count??1;
   if(!Number.isInteger(count) || count<1 || count>10)throw new ImagePolicyError('OmniRoute image count must be an integer from 1 to 10.');
   const id=model.requestModelId??model.id;
+  const extraBody=(model as Model<'openai-images'>).compat?.extraBody;
+  if(extraBody && Object.hasOwn(extraBody,'model') && extraBody.model!==id)
+    throw new ImagePolicyError('OmniRoute does not allow a conflicting image model override in extraBody.');
   const editing=!!request.inputImages?.length;
   if(!editing && requiresImageEdit(id))throw new ImagePolicyError('This OpenRouter model requires a reference image. Use an image edit instead.');
   // OMP defaults missing input metadata to text. Only the selected owner's explicit declaration rules out edits.

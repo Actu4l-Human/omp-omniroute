@@ -12,6 +12,7 @@ import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refresh';
 import {shouldUseCompactionV2Streaming} from '@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming';
 import {shouldUseOpenAiRemoteCompaction} from '@oh-my-pi/pi-agent-core/compaction/openai';
+import {shouldUseAnthropicNativeCompaction} from '@oh-my-pi/pi-agent-core/compaction/anthropic';
 import {readConfig,mapCatalog} from '../src/catalog.ts';
 import {audioCommands} from '../src/audio-tools.ts';
 import type {Operation} from '../src/operations.ts';
@@ -248,6 +249,7 @@ test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, prem
     const sonnetModel=registry.find('omniroute',sonnet.id)!;
     expect(sonnetModel.snapcompactShape).toEqual({variant:'8x8u-bw',frameSize:768});
     expect(sonnetModel.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
+    expect(shouldUseAnthropicNativeCompaction(sonnetModel)).toBe(true);
     const copilotModel=registry.find('omniroute',copilot.id)!;
     expect(copilotModel.premiumMultiplier).toBe(0.33);
     const routerModel=registry.find('omniroute',router.id)!;
@@ -324,6 +326,8 @@ test('real ModelRegistry preserves Claude Mythos 5.1/5.2 reviewed tokenizer, sig
     expect(m52.tokenizer).toBe('claude-v5-sonnet');
     expect(m52.reasoning).toBe(false);
     expect(m52.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
+    expect(shouldUseAnthropicNativeCompaction(m51)).toBe(true);
+    expect(shouldUseAnthropicNativeCompaction(m52)).toBe(true);
     expect(registry.find('omniroute',chatLatest.id)?.tokenizer).toBe('o200k');
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });

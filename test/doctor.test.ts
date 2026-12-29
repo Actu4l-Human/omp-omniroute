@@ -398,9 +398,9 @@ test('doctor shows validated endpoint and transport before other checks',async()
 function doctorCommand(settings:Config,key:string,fetchImpl:typeof fetch,modelId?:string){
  const commands:Parameters<ExtensionAPI['registerCommand']>[1][]=[];
  const pi={registerCommand:(_name,command)=>{commands.push(command);}} satisfies Pick<ExtensionAPI,'registerCommand'>;
- const ctx={mode:'print',hasUI:false,models:{current:()=>modelId?{provider:'omniroute',id:modelId}:undefined},
-  modelRegistry:{getApiKeyForProvider:async()=>key}} as ExtensionContext;
  let notice='';
+ const ctx={mode:'print',hasUI:false,ui:{notify:(text:string)=>{notice=text;}},models:{current:()=>modelId?{provider:'omniroute',id:modelId}:undefined},
+  modelRegistry:{getApiKeyForProvider:async()=>key}} as ExtensionContext;
  registerDiagnosticCommands(createCommandRouter(pi as ExtensionAPI),settings,fetchImpl,{OMNIROUTE_API_KEY:key},(_ctx,data)=>{
   notice=typeof data==='string'?data:JSON.stringify(data);
  },()=>{});

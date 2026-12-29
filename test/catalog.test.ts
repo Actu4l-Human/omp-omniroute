@@ -736,6 +736,25 @@ test('Hyperbolic Melo and registered MiniMax speech stay MP3-only despite incomp
   assert.deepEqual(reviewed.models.find(m=>m.id===hyperbolic)?.speechFormats,['mp3']);
   assert.deepEqual(reviewed.models.find(m=>m.id===minimax)?.speechFormats,['mp3']);
 });
+test('voice adapters advertise only codecs supported by both the gateway and OMP',()=>{
+  const cases=[
+    ['speechify/simba-3.0',['mp3','wav','aac','pcm']],
+    ['lemonfox/lemonfox-tts',['mp3','opus','aac','flac','pcm','wav']],
+    ['unreal-speech/unreal-speech-v8',['mp3','pcm']],
+    ['rime/coda',['mp3','wav','opus','pcm']],
+    ['typecast/ssfm-v31',['mp3','wav']],
+    ['camb-ai/mars-8.1-pro',['mp3','wav','flac','aac','pcm']],
+    ['smallest-ai/lightning_v3.1_pro',['mp3','wav','pcm']],
+    ['google-cloud-tts/cloud-text-to-speech',['mp3','opus','wav','pcm']],
+  ] as const;
+  const data=cases.map(([id])=>({id,owned_by:id.split('/')[0],type:'audio',subtype:'speech'}));
+  const {models}=mapCatalog({data},config());
+  assert.deepEqual(models.map(m=>[m.id,m.speechFormats]),cases);
+  const narrowed=mapCatalog({data:[{...data[0],speech_formats:['wav','flac']},data[2],
+    {...data[4],id:'other/ssfm-v31'}]},config(),{[data[2].id]:{speech_formats:['wav','pcm']}});
+  assert.deepEqual(narrowed.models.map(m=>m.speechFormats),[['wav'],['pcm'],undefined]);
+});
+
 test('speech formats are model-specific and Phonon cannot return FLAC',()=>{
   const speech={type:'audio',subtype:'speech'} as const;
   const rows={data:[
@@ -1284,6 +1303,11 @@ test('supports snapcompactShape, premiumMultiplier, encryptedReasoningTrace, sig
   const {models}=mapCatalog({data:[claude,haikuOld,zai,subq,copilot,codex,otherResp]},wsConfig,overrides,modelEvidence);
   const byId=new Map(models.map(m=>[m.id,m]));
   assert.deepEqual(byId.get(claude.id)?.compat,{signingEndpoint:true,supportsServerCompaction:true});
+  assert.deepEqual(byId.get(claude.id)?.remoteCompaction,{api:'anthropic-messages',enabled:true});
+  for(const row of [haikuOld,zai,codex])assert.equal(byId.get(row.id)?.remoteCompaction,undefined);
+  for(const evidence of [{fresh:false,trustedOverrides:true},{fresh:true,trustedOverrides:false}]){
+    assert.equal(mapCatalog({data:[claude]},wsConfig,overrides,evidence).models[0].remoteCompaction,undefined);
+  }
   assert.deepEqual(byId.get(claude.id)?.snapcompactShape,{variant:'8x8u-bw',frameSize:768});
   assert.deepEqual(byId.get(haikuOld.id)?.compat,{signingEndpoint:true});
   assert.equal(byId.get(zai.id)?.compat,undefined);

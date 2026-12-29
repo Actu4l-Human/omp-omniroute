@@ -141,7 +141,6 @@ test('role diagnostics accept only host-served effort aliases backed by the gate
     const report=await roleDiagnostics.describeRoles({ctx},config,[],source,view);
     expect(report.assignments[0].selectors.map(({effort,issues})=>({effort,issues}))).toEqual(expected);
   }
-  // A registry alias cannot substitute the requested tier for a missing destination tier.
   for(const source of [undefined,live('medium')]){
     const report=await roleDiagnostics.describeRoles({ctx},config,[],source,
       source?view:{...view,catalog:mapCatalog(payload('medium'),config)});

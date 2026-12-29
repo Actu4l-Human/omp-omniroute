@@ -554,7 +554,9 @@ export function registerDiagnosticCommands(
         }
         if(!current())return;
         const type=report.checks.some(c=>c.status==='error')?'error':report.checks.some(c=>c.status==='warning')?'warning':'info';
-        show(ctx,report,type,key);
+        // The shared report is redacted by field. Redacting serialized JSON also rewrites keys and status enums.
+        if(report.share)ctx.ui.notify(JSON.stringify(report,null,2),type);
+        else show(ctx,report,type,key);
       } finally {
         if(activeDoctor===attempt)activeDoctor=undefined;
       }

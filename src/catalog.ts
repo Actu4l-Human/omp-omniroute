@@ -246,7 +246,18 @@ function fixedSpeechFormats(id:string,row:Record<string,unknown>):SpeechFormat[]
   if(Object.hasOwn(mp3OnlySpeech,id))return ['mp3'];
   // Registered models use the same fixed-codec handlers as the built-in speech routes.
   const owner=row.owned_by;
-  if(row.custom!==true || typeof owner!=='string' || !id.startsWith(`${owner}/`) || id.length<=owner.length+1)return;
+  if(typeof owner!=='string' || !id.startsWith(`${owner}/`) || id.length<=owner.length+1)return;
+  switch(owner){
+    case 'speechify':return ['mp3','wav','aac','pcm'];
+    case 'lemonfox':return ['mp3','opus','aac','flac','pcm','wav'];
+    case 'unreal-speech':return ['mp3','pcm'];
+    case 'rime':return ['mp3','wav','opus','pcm'];
+    case 'typecast':return ['mp3','wav'];
+    case 'camb-ai':return ['mp3','wav','flac','aac','pcm'];
+    case 'smallest-ai':return ['mp3','wav','pcm'];
+    case 'google-cloud-tts':return ['mp3','opus','wav','pcm'];
+  }
+  if(row.custom!==true)return;
   if(owner==='minimax'||owner==='minimax-cn'||owner==='hyperbolic'||owner==='hcnsec')return ['mp3'];
   if(owner==='nvidia')return ['wav'];
   if(owner==='google'||owner==='vertex')return ['wav','pcm'];
@@ -690,6 +701,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       ...(formats ? {speechFormats:formats} : {}),
       ...(tokenizer!==undefined?{tokenizer}:{}),
       ...(promptCache!==undefined?{promptCache}:{}),
+      ...(serverCompaction?{remoteCompaction:{api:'anthropic-messages' as const,enabled:true}}:{}),
       ...(snapcompactShape?{snapcompactShape}:{}),
       ...(premiumMultiplier!==undefined?{premiumMultiplier}:{}),
       ...(sideTurnCache!==undefined?{sideTurnCache}:{}),

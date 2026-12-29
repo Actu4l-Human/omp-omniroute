@@ -2,7 +2,17 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19815) is **19.8.15**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `2c787b9315`)](#omniroute-3857-development-review-2c787b9315), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19816) is **19.8.16**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `c3e2a2acdd15`)](#omniroute-3857-development-review-c3e2a2acdd15), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+
+## OMP 19.8.16
+
+The [19.8.16 release](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.16) and published [pi-ai](https://registry.npmjs.org/@oh-my-pi/pi-ai/19.8.16) and [pi-coding-agent](https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/19.8.16) packages retain the existing host floor and Bun pin. Role diagnostics can use OMP's [served effort aliases](https://github.com/can1357/oh-my-pi/blob/83588ff44170f7d425c20e3d09a708fb8ee18a76/packages/catalog/src/model-thinking.ts#L100-L120). Trusted `server_compaction` overrides declare both the model capability and the [Anthropic Messages endpoint](https://github.com/can1357/oh-my-pi/blob/83588ff44170f7d425c20e3d09a708fb8ee18a76/packages/ai/src/providers/anthropic-compaction.ts#L42-L80). Responses compaction remains manual.
+
+The [SDK comparison](https://github.com/can1357/oh-my-pi/compare/v19.8.15...v19.8.16) adds no stream identity requiring another sticky-session mapping. The provider stream hook, prompt-refusal handling, manual Responses compaction, hosted-search retry guard, per-model price labels, private/icon picker paths and usage reset restrictions still apply. The new final tool veto does not replace user consent. The gateway does not advertise argument grammar enforcement across all chat routes.
+
+## OmniRoute 3.8.57 development review (c3e2a2acdd15)
+
+The [reviewed snapshot](https://github.com/cheaper-inference/OmniRoute/tree/c3e2a2acdd15474cc62f8e22740ab624d6d18ce7) adds [OpenRouter image restrictions](https://github.com/cheaper-inference/OmniRoute/pull/24350) and [voice adapters](https://github.com/cheaper-inference/OmniRoute/pull/24580). The extension checks edit-only selectors and speech codecs before dispatch. [MegaBrain](https://github.com/cheaper-inference/OmniRoute/pull/24301) and [RenderHour](https://github.com/cheaper-inference/OmniRoute/pull/24313) have retired. A missing selector gets a hint, not a replacement. Scoped resets still require 3.8.58 or newer because earlier 3.8.57 builds ignored the requested scope.
 
 ## OMP 19.8.15
 
