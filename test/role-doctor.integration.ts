@@ -1,6 +1,7 @@
 import {test,expect} from 'bun:test';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
+import * as thinking from '@oh-my-pi/pi-catalog/model-thinking';
 import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {diffCatalog} from '../src/changes.ts';
@@ -118,6 +119,37 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(report?.roles?.assignments.find(entry=>entry.role==='tiny')).toMatchObject({
     presetOverride:'cleared',selectors:[{id:'runtime'}],resolved:{id:'runtime'},
   });
+});
+
+test('role diagnostics accept only host-served effort aliases backed by the gateway tier',async()=>{
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://localhost/v1'});
+  const id='fixture/chat',selector=`omniroute/${id}`;
+  const settings=Settings.isolated({modelRoles:{task:`${selector}:medium,${selector}:max,${selector}:high`}});
+  const payload=(tier:string)=>({data:[{id,capabilities:{tool_calling:true,effort_tiers:[tier]}}]});
+  const catalog=mapCatalog(payload('high'),config);
+  const model=buildModel({...catalog.models[0],provider:'omniroute',api:'openai-completions',baseUrl:config.baseUrl,
+    thinking:{mode:'effort',efforts:['high'],effortMap:{medium:'high'}}});
+  const ctx={cwd:settings.getCwd(),models:{current:()=>undefined},modelRegistry:{getAvailable:()=>[model],
+    getProviderModels:(provider:string)=>provider==='omniroute'?[model]:[]}} as unknown as ExtensionCommandContext;
+  const host=await withActiveSettings(settings,()=>roleDiagnostics.roleSettings(ctx));
+  const view={host,catalog,catalogCurrent:true,hasSecret:()=>false,onlyRole:'task'};
+  const live=(tier:string)=>({payload:payload(tier),ids:new Set([id]),absenceUsable:true});
+  const unsupported=['effort-unsupported'];
+  const expected=[{effort:'medium',issues:typeof thinking.resolveServedEffortForModel==='function'?[]:unsupported},
+    {effort:'max',issues:unsupported},{effort:'high',issues:[]}];
+  for(const source of [undefined,live('high')]){
+    const report=await roleDiagnostics.describeRoles({ctx},config,[],source,view);
+    expect(report.assignments[0].selectors.map(({effort,issues})=>({effort,issues}))).toEqual(expected);
+  }
+  // A registry alias cannot substitute the requested tier for a missing destination tier.
+  for(const source of [undefined,live('medium')]){
+    const report=await roleDiagnostics.describeRoles({ctx},config,[],source,
+      source?view:{...view,catalog:mapCatalog(payload('medium'),config)});
+    expect(report.assignments[0].selectors[0].issues).toContain('effort-unsupported');
+  }
+  const fallback=await roleDiagnostics.describeRoles({ctx},config,[],undefined,{...view,host:{settings,source:'registry'}});
+  expect(fallback.assignments[0].selectors[0].issues).toContain('effort-unsupported');
+  expect(fallback.assignments[0].selectors[2].issues).not.toContain('effort-unsupported');
 });
 
 test('role diagnostics only suggest fresh exact gateway IDs and never change role settings',async()=>{
