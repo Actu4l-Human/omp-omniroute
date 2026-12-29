@@ -11,6 +11,10 @@ const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const TAG_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const TITLE_PATTERN = /^OMP v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*) released$/;
 const MARKER_PATTERN = /<!--\s*omp-release:v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\s*-->/g;
+// Alternatives in order: fenced code, inline code and URLs (kept as is), then a user mention.
+// Package scopes such as @oh-my-pi/pi-ai and addresses such as pkg@1.2.3 are not mentions.
+const CODE_URL_OR_MENTION_PATTERN =
+  /^(`{3,}|~{3,})[^`\n]*\n[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))|(?<![`\\])(`+)(?!`)[^\n]*?(?<!`)\2(?!`)|https?:\/\/[^\s<>()[\]]+|(?<![A-Za-z0-9])\\?@([A-Za-z0-9][\w-]*)(?![\w-]|\/\w)/gm;
 const UPSTREAM_RELEASE_URL_PREFIX = `https://github.com/${UPSTREAM_REPO}/releases/`;
 
 const LABEL_CONFIG = {
@@ -157,6 +161,11 @@ function parseStableRelease(raw: UpstreamRelease): ParsedRelease | undefined {
   return {version, tag, htmlUrl, publishedAt, body};
 }
 
+/** Keeps contributor names but drops the `@`, so copied upstream notes do not notify anyone. */
+export function dropMentions(text: string): string {
+  return text.replace(CODE_URL_OR_MENTION_PATTERN, (match, _fence, _ticks, name?: string) => name ?? match);
+}
+
 function sliceSafeUtf16(text: string, maxLength: number): string {
   if (maxLength <= 0) return '';
   if (text.length <= maxLength) return text;
@@ -230,7 +239,7 @@ export function formatReleaseIssueBody(params: {
   ].join('\n');
 
   const normalizedNotes = release.body ? release.body.replace(/\r\n?/g, '\n').trim() : '';
-  const notes = normalizedNotes || '_No release notes were provided for this release._';
+  const notes = dropMentions(normalizedNotes) || '_No release notes were provided for this release._';
 
   const fullBody = `${prefix}${notes}`;
   if (fullBody.length <= MAX_ISSUE_BODY_LENGTH) return fullBody;
@@ -252,7 +261,8 @@ export function formatReleaseIssueBody(params: {
     }
   }
 
-  return `${prefix}${snippet}${notice}`;
+  // Truncation can cut a code span open and expose its contents as text.
+  return `${prefix}${dropMentions(snippet)}${notice}`;
 }
 
 export async function watchOmpReleases(options: WatchOptions): Promise<WatchResult> {

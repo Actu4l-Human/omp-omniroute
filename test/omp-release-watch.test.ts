@@ -7,6 +7,7 @@ import {
   RELEASE_LABEL,
   UPSTREAM_REPO,
   compareSemver,
+  dropMentions,
   extractVersionsFromIssue,
   formatReleaseIssueBody,
   issueMarker,
@@ -367,6 +368,38 @@ test('handles null, empty, and whitespace-only release notes gracefully and sani
     assert.match(rendered, /_No release notes were provided for this release\._/);
     assert.ok(rendered.length <= MAX_ISSUE_BODY_LENGTH);
   }
+});
+
+test('drops contributor mentions from upstream notes but keeps names, code, URLs, and package names', () => {
+  for (const [input, expected] of [
+    ['* fix: a thing by @will-bogusz in https://github.com/can1357/oh-my-pi/pull/1', '* fix: a thing by will-bogusz in https://github.com/can1357/oh-my-pi/pull/1'],
+    ['by [@eggpeat](https://github.com/eggpeat)).', 'by [eggpeat](https://github.com/eggpeat)).'],
+    ['@first, (@second) **@third** _@fourth_ @fifth.', 'first, (second) **third** _fourth_ fifth.'],
+    ['Thanks \\@escaped and @one/@two', 'Thanks escaped and one/two'],
+    ['`@smol` and ``a ` @b`` by @author', '`@smol` and ``a ` @b`` by author'],
+    ['\\`@notcode\\`', '\\`notcode\\`'],
+    ['```ts\n@decorator\n```\nby @author', '```ts\n@decorator\n```\nby author'],
+    ['## @oh-my-pi/pi-ai', '## @oh-my-pi/pi-ai'],
+    ['pi-ai@19.8.16 me@example.com https://example.com/@user', 'pi-ai@19.8.16 me@example.com https://example.com/@user'],
+  ]) {
+    assert.equal(dropMentions(input), expected);
+  }
+
+  const render = (body: string) =>
+    formatReleaseIssueBody({
+      release: {
+        version: '19.9.0',
+        tag: 'v19.9.0',
+        htmlUrl: `https://github.com/${UPSTREAM_REPO}/releases/tag/v19.9.0`,
+        publishedAt: '2026-04-20T12:00:00Z',
+        body,
+      },
+      previousVersion: '19.8.12',
+      compatibility: {host: '>=19.8.10', tested: ['19.8.12'], piAi: '19.8.12', piCodingAgent: '19.8.12'},
+    });
+  assert.match(render('* fix by @author in x'), /\* fix by author in x$/);
+  // A code span cut open by truncation must not leave a live mention behind.
+  assert.doesNotMatch(render(`\`${'@user '.repeat(20000)}\``), /@user/);
 });
 
 test('truncates oversized release notes safely below 65,536 characters, preserving UTF-16 pairs and closing code fences', () => {
