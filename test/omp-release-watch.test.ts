@@ -7,6 +7,7 @@ import {
   RELEASE_LABEL,
   UPSTREAM_REPO,
   compareSemver,
+  dropBacklinks,
   dropMentions,
   extractVersionsFromIssue,
   formatReleaseIssueBody,
@@ -400,6 +401,31 @@ test('drops contributor mentions from upstream notes but keeps names, code, URLs
   assert.match(render('* fix by @author in x'), /\* fix by author in x$/);
   // A code span cut open by truncation must not leave a live mention behind.
   assert.doesNotMatch(render(`\`${'@user '.repeat(20000)}\``), /@user/);
+});
+
+test('sends upstream issue and pull request links through redirect.github.com so they leave no backlink', () => {
+  for (const [input, expected] of [
+    ['by a in https://github.com/can1357/oh-my-pi/pull/1', 'by a in https://redirect.github.com/can1357/oh-my-pi/pull/1'],
+    ['([#2](https://github.com/can1357/oh-my-pi/issues/2))', '([#2](https://redirect.github.com/can1357/oh-my-pi/issues/2))'],
+    ['http://www.github.com/a/b/discussions/3#c', 'https://redirect.github.com/a/b/discussions/3#c'],
+    ['https://redirect.github.com/a/b/pull/4', 'https://redirect.github.com/a/b/pull/4'],
+    ['https://github.com/a/b/compare/v1...v2 https://github.com/a', 'https://github.com/a/b/compare/v1...v2 https://github.com/a'],
+  ]) {
+    assert.equal(dropBacklinks(input), expected);
+  }
+
+  const body = formatReleaseIssueBody({
+    release: {
+      version: '19.9.0',
+      tag: 'v19.9.0',
+      htmlUrl: `https://github.com/${UPSTREAM_REPO}/releases/tag/v19.9.0`,
+      publishedAt: '2026-04-20T12:00:00Z',
+      body: `* fix by @author in https://github.com/${UPSTREAM_REPO}/pull/5`,
+    },
+    previousVersion: '19.8.12',
+    compatibility: {host: '>=19.8.10', tested: ['19.8.12'], piAi: '19.8.12', piCodingAgent: '19.8.12'},
+  });
+  assert.ok(body.endsWith(`* fix by author in https://redirect.github.com/${UPSTREAM_REPO}/pull/5`));
 });
 
 test('truncates oversized release notes safely below 65,536 characters, preserving UTF-16 pairs and closing code fences', () => {
