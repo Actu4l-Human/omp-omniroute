@@ -33,7 +33,7 @@ const handled={
   jobs:true,'context local':true,'context count':true,'online moderate':true,
 } as const;
 const voices=['elevenlabs','fishaudio','pick','default','favourite','favourites','defaults','clear','remove'];
-const videoActions=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','--background'];
+export const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','drilldown','--background'] as const;
 const jobActions=['start','agent','reattach','watch','status','cancel','steer','result','recover','recoveries','recovery'];
 const terminalEscape=/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 // Deliberately narrower than the raw catalog. Suggestions are literal command tokens,
@@ -119,7 +119,7 @@ function options(words:readonly string[],partial:string,choices:Readonly<Record<
 
 function video(words:string[],partial:string,snapshot?:ComposerSnapshot):Options {
   const offset=words[0]==='--background'?1:0;
-  if(words.length===offset)return {choices:offset?['generate']:videoActions};
+  if(words.length===offset)return {choices:offset?['generate']:videoVerbs};
   const [verb,model,output]=words.slice(offset,offset+3);
   if(verb!=='generate')return {choices:!offset && (verb==='queue' || verb==='recover') && words.length===2 ||
     !offset && verb==='queue-recoverable' && words.length===3?['--input']:[]};

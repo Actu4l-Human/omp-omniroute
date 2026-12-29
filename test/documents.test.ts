@@ -272,6 +272,7 @@ test('unsafe paths, inappropriate models or formats and unhandled provider optio
     [ocr,'mistral/mistral-ocr-2512 source.pdf ../out.md'],
     [ocr,'mistral/mistral-ocr-2512 source.pdf out.html'],
     [ocr,'mistral/mistral-ocr-2512 source.pdf out.md --pages 1,1'],
+    [ocr,'mistral/mistral-ocr-2512 source.pdf out.md --combo my-ocr-combo'],
     [ocr,'vertex-deepseek-ocr/deployed-ocr source.pdf result.md'],
     [ocr,'vertex-deepseek-ocr/deepseek-ocr-maas source.png result.md'],
     [ocr,'azure-document-intelligence/prebuilt-read source.pdf result.md --pages 0'],
