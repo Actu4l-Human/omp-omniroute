@@ -5,7 +5,7 @@ import {getCatalogPages} from './catalog-pages.ts';
 import {nonnegative} from './cost.ts';
 import {getGatewayJson,GatewayError,asRecord,gatewayUrl,probeCodexWebsocket,probeModels} from './gateway.ts';
 import {loadOverrides,auditOverrides,type ModelOverrides,type OverrideDiagnostics} from './overrides.ts';
-import {redactCredentials,validCredential} from './redaction.ts';
+import {redactCredentials,stripDisplayControls,validCredential} from './redaction.ts';
 import {mapSessions} from './sessions.ts';
 import {mapSpend} from './spend.ts';
 import {redactText} from './telemetry.ts';
@@ -299,17 +299,37 @@ function scrubDoctorReport(report:DoctorReport,endpoint:URL|null,secrets:readonl
   if(port)fragments.push(`(?<!\\d)${port}(?!\\d)`);
   pattern=new RegExp(fragments.join('|'),'gi');
  }
- // Walk the completed evidence, including nested role and tool diagnostics, before either renderer receives it.
- function scrub(node:object){
-  for(const field of Object.keys(node)){
-   const value:unknown=Reflect.get(node,field);
-   if(typeof value==='string'){
-    const clean=redactCredentials(pattern?value.replace(pattern,'[hidden]'):value,secrets);
-    if(clean!==value)Reflect.set(node,field,clean);
-   }else if(value && typeof value==='object')scrub(value);
+ function scrub(value:string){
+  const text=redactCredentials(stripDisplayControls(value),secrets);
+  return pattern?text.replace(pattern,'[hidden]'):text;
+ }
+ function scrubModel(model:{id:string;suggestedId?:string;vision?:string}){
+  model.id=scrub(model.id);
+  if(model.suggestedId)model.suggestedId=scrub(model.suggestedId);
+  if(model.vision)model.vision=scrub(model.vision);
+ }
+ const {gateway,roles,native}=report;
+ for(const check of report.checks)check.message=scrub(check.message);
+ if(report.version)report.version=scrub(report.version);
+ if(gateway.deploymentVersion)gateway.deploymentVersion=scrub(gateway.deploymentVersion);
+ if(gateway.catalog?.schema)gateway.catalog.schema=scrub(gateway.catalog.schema);
+ if(report.overrides)for(const row of report.overrides.unmatched)scrubModel(row);
+ if(roles){
+  if(roles.current)scrubModel(roles.current);
+  if(roles.preset?.name)roles.preset.name=scrub(roles.preset.name);
+  for(const assignment of roles.assignments){
+   assignment.role=scrub(assignment.role);
+   if(assignment.resolved)scrubModel(assignment.resolved);
+   if(assignment.resolvedVision)assignment.resolvedVision=scrub(assignment.resolvedVision);
+   for(const selector of assignment.selectors)scrubModel(selector);
+   if(assignment.presetSelectors)for(const selector of assignment.presetSelectors)scrubModel(selector);
   }
  }
- scrub(report);
+ if(native){
+  for(const item of [native.tools.tts,native.tools.generate_image,native.attachments]){
+   if(item.guidance)item.guidance=scrub(item.guidance);
+  }
+ }
 }
 
 export async function runDoctor(config:Config,key:string|undefined,fetchImpl:typeof fetch=fetch,ready=true,envKey?:string,roleContext?:Runtime,mode?:'share'):Promise<DoctorReport>{

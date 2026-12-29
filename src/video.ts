@@ -6,6 +6,7 @@ import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {holdRemoteCancellation,reconcileRemoteCancellation,remoteMonitorTarget,statusTimeoutMs,watchFal} from './background.ts';
 import {commandWords} from './command-args.ts';
 import type {ActionHost} from './command-router.ts';
+import {videoVerbs} from './composer.ts';
 import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
 import {asRecord,FalSubmissionError,GatewayError,isFalJobId,localFalId,MAX_DRILLDOWN_JSON_BYTES,requestGateway,specialtyPermissionMessage} from './gateway.ts';
@@ -34,7 +35,6 @@ const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
 const pending=['SUBMITTING','SUBMITTED','IN_QUEUE','IN_PROGRESS','PENDING','QUEUED','PROCESSING','RUNNING','CANCELLATION_REQUESTED'];
 const failed=['FAILED','ERROR','CANCELLED','CANCELED','CLOSED'];
-const videoVerbs=['models','form','generate','queue','queue-recoverable','recover','poll','watch','endpoints','endpoint','cancel','drilldown','--background'];
 const falDiscoveryUsage={
   endpoints:'endpoints [--category <c>] [--limit <n>] [--cursor <c>] [query...]',
   endpoint:'endpoint <endpoint_id>',

@@ -398,9 +398,9 @@ test('doctor shows validated endpoint and transport before other checks',async()
 function doctorCommand(settings:Config,key:string,fetchImpl:typeof fetch,modelId?:string){
  const commands:Parameters<ExtensionAPI['registerCommand']>[1][]=[];
  const pi={registerCommand:(_name,command)=>{commands.push(command);}} satisfies Pick<ExtensionAPI,'registerCommand'>;
- const ctx={mode:'print',hasUI:false,models:{current:()=>modelId?{provider:'omniroute',id:modelId}:undefined},
-  modelRegistry:{getApiKeyForProvider:async()=>key}} as ExtensionContext;
  let notice='';
+ const ctx={mode:'print',hasUI:false,ui:{notify:(text:string)=>{notice=text;}},models:{current:()=>modelId?{provider:'omniroute',id:modelId}:undefined},
+  modelRegistry:{getApiKeyForProvider:async()=>key}} as ExtensionContext;
  registerDiagnosticCommands(createCommandRouter(pi as ExtensionAPI),settings,fetchImpl,{OMNIROUTE_API_KEY:key},(_ctx,data)=>{
   notice=typeof data==='string'?data:JSON.stringify(data);
  },()=>{});
@@ -433,6 +433,38 @@ test('doctor share hides endpoint components throughout JSON without dropping di
  assert.deepEqual(shared.gateway,normal.gateway);
  assert.deepEqual(shared.checks.map(({id,status})=>[id,status]),normal.checks.map(({id,status})=>[id,status]));
  assert.match(JSON.stringify(doctorView(shared,[key])),/endpoint: hidden \(HTTPS\)/);
+});
+
+test('doctor share preserves diagnostic IDs and enums when they match the hostname or bearer',async()=>{
+ for(const hostname of ['ok','models','unavailable','not-tested','unconfirmed']){
+  const gateway=`https://${hostname}`;
+  const command=doctorCommand({...config,baseUrl:`${gateway}/v1`},'observed',async input=>fixture(String(input).slice(gateway.length)),hostname);
+  const shared:DoctorReport=JSON.parse(await command.run('share'));
+  assert.equal(shared.checks.find(check=>check.id==='models')?.status,'ok');
+  assert.equal(shared.checks.find(check=>check.id==='self-status')?.status,'unavailable');
+  assert.equal(shared.gateway.permissions.models,'observed');
+  assert.equal(shared.gateway.inference,'not-tested');
+  assert.equal(shared.gateway.catalog?.freshness,'unconfirmed');
+  assert.equal(shared.roles?.current?.id,'[hidden]');
+  assert.equal(doctorView(shared,[]).pages[0].rows.find(row=>row.label==='Model discovery')?.state,'ok');
+ }
+});
+
+test('doctor share scrubs role and preset values and overlapping credentials in tool guidance, not fixed tool IDs',async()=>{
+ const gateway='https://image';
+ const settings={getModelRoles:()=>({image:'omniroute/image'}),sessionModelPreset:{preset:'image',roles:{image:'omniroute/previous/image'}}};
+ const ctx={models:{current:()=>undefined},modelRegistry:{mirrorInputs:()=>({settings})}} as ExtensionContext;
+ const tools={getAllTools:()=>[],getActiveTools:()=>['omniroute_image_edit','private-tool']};
+ const shared=await runDoctor({...config,baseUrl:`${gateway}/v1`},'matching',async input=>fixture(String(input).slice(gateway.length)),
+  true,'matching model',{ctx,tools},'share');
+ assert.equal(shared.roles?.preset?.name,'[hidden]');
+ assert.partialDeepStrictEqual(shared.roles?.assignments[0],{role:'[hidden]',selectors:[{id:'[hidden]',issues:['not-in-catalog']}],
+  presetOverride:'shadowed',presetSelectors:[{id:'previous/[hidden]'}]});
+ assert.equal(shared.native?.tools.generate_image.role,'image');
+ assert.equal(shared.native?.tools.generate_image.setting,'generate_image.enabled');
+ assert.deepEqual(shared.native?.agentTools.active,['omniroute_image_edit']);
+ assert.match(shared.native?.tools.generate_image.guidance??'',/\[redacted\] in this catalog/);
+ assert.doesNotMatch(JSON.stringify(shared),/matching|private-tool|https:\/\/image/);
 });
 
 test('doctor share keeps the public /v1 path and words that contain the hostname',async()=>{

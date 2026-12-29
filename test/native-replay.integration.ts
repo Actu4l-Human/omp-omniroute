@@ -515,6 +515,21 @@ for(const inspectRequests of [false,true])for(const reportedCost of [false,true]
   });
 }
 
+test('image extraBody cannot change the checked model before generation or editing',async()=>{
+  const image=buildModel({...pricedChat,api:'openai-images',kind:'image'});
+  let lookups=0,posts=0;
+  for(const editing of [false,true]){
+    const model=editing?'openrouter/recraft/recraft-v2':'openrouter/krea/k3-edit';
+    const target={...image,compat:{...image.compat,extraBody:{model}}};
+    const inputImages=editing?[{data:'AA==',mimeType:'image/png'}]:[];
+    await expect(generateOmniRouteImage({baseUrl:image.baseUrl,live:()=>true},target,{prompt:'fixture',inputImages},
+      {apiKey:()=>{lookups++;return 'fixture-key';},fetch:async()=>{posts++;return new Response(null,{status:400});}}))
+      .rejects.toThrow(/model override/i);
+  }
+  expect(lookups).toBe(0);
+  expect(posts).toBe(0);
+});
+
 test('image header pricing allocates a charge even when the native body is total-only',async()=>{
   const image=buildModel({...pricedChat,api:'openai-images',kind:'image'});
   const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';

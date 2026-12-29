@@ -951,6 +951,28 @@ test('batch preflight rejects unsupported routes, mismatched models, duplicate I
   }
 });
 
+test('image batches refuse edit-only OpenRouter selectors before approval and upload, not similar generation IDs',async()=>{
+  const url='/v1/images/generations';
+  const submit=async(id:string)=>{
+    const content=row({url,body:{model:id,prompt:'a square'}});
+    const f=fixtures({content,request:async path=>path==='files'?{...upload,bytes:Buffer.byteLength(content)}:state({endpoint:url})});
+    Object.assign(f.op,{catalog:mapCatalog({data:[{id,type:'image',owned_by:'openrouter',input_modalities:['text']}]},config)});
+    await f.run('submit test.jsonl');
+    return f;
+  };
+  for(const id of ['openrouter/krea/k3-edit','openrouter/recraft/remove-background','openrouter/recraft/recraft-v4-styles',
+    'openrouter/recraft/recraft-v4-styles-pro','openrouter/recraft/recraft-v4-styles-vector','openrouter/recraft/recraft-v4-styles-pro-vector']){
+    const f=await submit(id);
+    assert.deepEqual(f.approvals,[],id);
+    assert.deepEqual(f.calls,[],id);
+    assert.match(f.notices.at(-1)!,/reference image.*line 1/i);
+  }
+  const allowed=await submit('openrouter/recraft/recraft-v4-styles-preview');
+  assert.deepEqual(requestMethods(allowed),[['files','POST'],['batches','POST']]);
+  assert.deepEqual(allowed.calls[1][1]?.body,{input_file_id:file,endpoint:url,completion_window:'24h'});
+  assert.deepEqual(allowed.receipts(),[savedReceipt(allowed.op,batch,file,url)]);
+});
+
 test('batch upload and creation share an explicit two-request approval and a private receipt',async()=>{
   const f=fixtures();
   await f.run('submit "subdir/approved input.jsonl" --endpoint /v1/chat/completions --window 24h --output-expires-after 7200');

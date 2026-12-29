@@ -613,6 +613,25 @@ test('foreground image edit reads live provider.state.config.noLog instead of la
   assert.equal(h.cards[0].path,'./result.png');
 });
 
+test('text-only OpenRouter edits refuse a missing reference before local access or upload approval',async t=>{
+  const h=harness(t),id='openrouter/vendor/render';
+  h.settings.row.id=id;
+  h.settings.catalogOwner='openrouter';
+  h.settings.catalogRaw={input_modalities:['text'],supported_endpoints:['image-edits']};
+  await h.run(`${id} result.png --image missing.png -- ${prompt}`);
+  assert.match(h.notices.at(-1)!,/text.only.*No request sent/i);
+  const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,current:()=>true,
+    notify:(msg:string)=>h.notices.push(msg),confirm:h.ctx.ui.confirm} as unknown as Operation;
+  await h.action.run(op,{...editInput,model:id});
+  assert.equal(h.notices.length,2);
+  assert.match(h.notices.at(-1)!,/text.only.*No request sent/i);
+  assert.deepEqual(h.marks,[]);
+  assert.deepEqual(h.calls,[]);
+  h.settings.catalogRaw={input_modalities:['text','image']};
+  await h.run(`${id} result.png --image input.png -- ${prompt}`);
+  assert.deepEqual(h.calls.map(call=>call.url),[`${root}/v1/images/edits`]);
+});
+
 test('multi-provider image edit supports OpenRouter, Codex, Antigravity, Fal, Leonardo, Adobe Firefly, Syntx, Muse Code and excludes built-in gemini/* unless supported_endpoints declares edits',async t=>{
   for(const [editId,owner] of [
     ['openrouter/krea/k3-edit','openrouter'],

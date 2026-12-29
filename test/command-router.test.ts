@@ -178,12 +178,14 @@ test('Fal discovery completion suggests only the verbs, and only when video is e
     assert.equal(h.credentials,0);
   }
 });
-test('Fal cancellation completes with video enabled independently of background jobs',async()=>{
+test('Fal cancellation and video drilldown complete with video enabled independently of background jobs',async()=>{
   for(const composer of ['false','true'])for(const video of ['false','true']){
     const h=await session({...environment,OMNIROUTE_COMPOSER:composer,OMNIROUTE_VIDEO:video,OMNIROUTE_BACKGROUND_JOBS:'false'});
     const values=(prefix:string)=>h.complete(prefix).map(item=>item.value.trim());
     assert.deepEqual(values('media video can'),video==='true'?['media video cancel']:[]);
     assert.deepEqual(values('media video cancel 5da'),[]);
+    assert.deepEqual(values('media video dri'),video==='true'?['media video drilldown']:[]);
+    assert.deepEqual(values('media video drilldown '),[]);
     assert.deepEqual(h.requests,[]);
     assert.equal(h.credentials,0);
   }
@@ -220,7 +222,7 @@ test('management-key commands mount only when OMNIROUTE_MANAGEMENT_API=true',asy
   assert.equal(off.complete('route explain').length,0);
   assert.equal(off.complete('route reset').length,0);
   assert.equal(off.complete('online analytics').length,0);
-  assert.match(await off.run('route reset codex'),/management observability is disabled/);
+  assert.match(await off.run('route reset codex'),/management API is disabled/);
   assert.deepEqual(off.requests,[]);
 
   const on=await session({...environment,OMNIROUTE_MANAGEMENT_API:'true'});

@@ -5,6 +5,7 @@ import {PROVIDER} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
 import {MAX_MEDIA_BYTES,specialtyPermissionMessage} from './gateway.ts';
 import {mediaBill} from './media-billing.ts';
+import {requiresImageEdit} from './media-descriptors.ts';
 import {validCredential} from './redaction.ts';
 import type {ImageGateway} from './session-routing.ts';
 
@@ -25,6 +26,17 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
   signal?.throwIfAborted();
   const count=request.count??1;
   if(!Number.isInteger(count) || count<1 || count>10)throw new ImagePolicyError('OmniRoute image count must be an integer from 1 to 10.');
+  const id=model.requestModelId??model.id;
+  const extraBody=(model as Model<'openai-images'>).compat?.extraBody;
+  if(extraBody && Object.hasOwn(extraBody,'model') && extraBody.model!==id)
+    throw new ImagePolicyError('OmniRoute does not allow a conflicting image model override in extraBody.');
+  const editing=!!request.inputImages?.length;
+  if(!editing && requiresImageEdit(id))throw new ImagePolicyError('This OpenRouter model requires a reference image. Use an image edit instead.');
+  // OMP defaults missing input metadata to text. Only the selected owner's explicit declaration rules out edits.
+  function checkEdit(){
+    if(editing && gateway.imageTextOnly?.(id))throw new ImagePolicyError('This OpenRouter model accepts text only. Choose a model that accepts reference images.');
+  }
+  checkEdit();
   const send=options.fetch??fetch;
   let bill:number|null|undefined;
   const guarded:FetchImpl=async(input,init)=>{
@@ -39,6 +51,7 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     }
     // Auth can outlive the source, including during a refresh or edit fallback.
     if(!gateway.live())throw new ImagePolicyError('OmniRoute image source is no longer active.');
+    checkEdit();
     const response=await send(url,{...init,redirect:'error',credentials:'omit'});
     const cancel=()=>{void response.body?.cancel().catch(()=>{});};
     if(signal?.aborted){cancel();signal.throwIfAborted();}

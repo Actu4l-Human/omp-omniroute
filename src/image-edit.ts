@@ -9,7 +9,7 @@ import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type MediaBackground,type MediaGuard} from './media-form.ts';
-import {imageChoices,imageEditDescriptor,imageEditModels,imageEditProviderOwners,isSupportedImageEditCatalogRow,isSupportedImageEditModelId} from './media-descriptors.ts';
+import {imageChoices,imageEditDescriptor,imageEditModels,imageEditProviderOwners,isSupportedImageEditCatalogRow,isSupportedImageEditModelId,isTextOnlyOpenRouterImage} from './media-descriptors.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaObserver} from './media-receipts.ts';
 import {perform,withWorkingMessage,type Operation} from './operations.ts';
@@ -469,8 +469,12 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         };
         const row=matchingRow(true);
         const stale='The live OmniRoute model, session, working directory or authorization changed. Check /omniroute status refresh and use an exact gateway image edit model ID.';
-        if(!row)throw new EditRefusal(stale);
-        expectedOwner=provider.state.catalog.metadata.get(id)?.raw.owned_by;
+        const raw=provider.state.catalog.metadata.get(id)?.raw;
+        if(!row){
+          if(isTextOnlyOpenRouterImage(id,raw?.input_modalities))throw new EditRefusal('This OpenRouter model accepts text only. Choose a model that accepts reference images.');
+          throw new EditRefusal(stale);
+        }
+        expectedOwner=raw?.owned_by;
         ownerCaptured=true;
         const current=()=>{if(matchingRow(true)!==row)throw new EditRefusal(stale);};
         // After POST, local publication still requires the same authority, not the same catalog snapshot.

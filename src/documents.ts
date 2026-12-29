@@ -35,14 +35,14 @@ const ocrProviders:readonly {id:string;models:readonly string[];formats:readonly
 
 interface Files {model:string;input:string;output:string;}
 interface Selection extends Files {options:Map<string,string>;prompt?:string;}
-interface OcrInput extends Files {pages?:readonly number[];combo?:string;}
+interface OcrInput extends Files {pages?:readonly number[];}
 interface UpscaleInput extends Files {factor?:number;creativity?:number;format?:string;prompt?:string;}
 interface UpscaleModel {id:string;factors:number[];prompt:boolean;creative:boolean;required:boolean;nativeFormat:boolean;}
 
-function parseComboTarget(op:Operation,model:string,combo?:string):string|undefined {
-  const target=combo??model;
-  const name=target.startsWith('combo/')?target.slice(6):combo;
-  if(name!==undefined && validMediaComboName(op,name))return name;
+function parseComboTarget(op:Operation,model:string):string|undefined {
+  if(!model.startsWith('combo/'))return;
+  const name=model.slice(6);
+  if(validMediaComboName(op,name))return name;
 }
 
 function allowedModel(op:Operation,id:string):boolean {
@@ -222,14 +222,11 @@ async function ocr(op:Operation,raw:string):Promise<void> {
   if(files)await runOcr(op,files);
 }
 
-async function runOcr(op:Operation,{model,input,output,pages:requested,combo}:OcrInput):Promise<void> {
+async function runOcr(op:Operation,{model,input,output,pages:requested}:OcrInput):Promise<void> {
   if(!safePath(op,input,false) || !safePath(op,output,true) || !/\.(?:md|txt)$/i.test(output)){
     op.notify(ocrUsage,'warning');return;
   }
-  const comboTarget=parseComboTarget(op,model,combo);
-  if(combo!==undefined && model && model!==combo && model!==`combo/${combo}`){
-    op.notify('Specify either an OCR model or a combo, not both.','warning');return;
-  }
+  const comboTarget=parseComboTarget(op,model);
   if(!comboTarget && !allowedModel(op,model)){
     op.notify(ocrUsage,'warning');return;
   }

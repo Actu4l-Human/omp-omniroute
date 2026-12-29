@@ -3,25 +3,25 @@ import type {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import type {ModelPreset} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import type {ConfiguredThinkingLevel} from '@oh-my-pi/pi-coding-agent/utils/render-utils';
 import type * as retrySdk from '@oh-my-pi/pi-coding-agent/session/retry-fallback-chains';
-import type * as thinkingSdk from '@oh-my-pi/pi-catalog/model-thinking';
 import type * as auxiliarySdk from '@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy';
 import {PROVIDER,type Catalog} from './catalog.ts';
 import {preservesWireId} from './model-diagnostics.ts';
 import type {CatalogView,OperationReport} from './operations.ts';
 import {branchRevision} from './recovery.ts';
+import {judgmentProviders} from './registry-guard.ts';
 import {advertisedVision,configuredPatterns,displayModelId,roleSettings,safeRoleId,type RoleSettings} from './role-diagnostics.ts';
 import {subagentEffortCaveat} from './subagent-routing.ts';
 import {visionEvidence,wireVision} from './vision-wire.ts';
 
 const scopeCaveat='Configured resolution; session --models restrictions are not visible here.';
 const clearLabel='Clear the session preset';
-const localProviders=new Set([PROVIDER,`${PROVIDER}-speech`,`${PROVIDER}-systemone`,`${PROVIDER}-decisions`]);
+const localProviders=new Set([PROVIDER,`${PROVIDER}-speech`,...judgmentProviders]);
 const stale='The preset preview is stale. Reopen it; nothing was changed.';
 export const previewUsage='/omniroute route roles preview <preset|clear> (use preview preset <name> to name a preset called clear)';
 
 // Scoped projections run on the Bun host. A compiled host without these public
 // SDK subpaths cannot preview native fallback ordering or effective effort.
-type PreviewModules=[typeof retrySdk,typeof thinkingSdk,typeof auxiliarySdk];
+type PreviewModules=[typeof retrySdk,typeof auxiliarySdk];
 let sdk:Promise<PreviewModules|undefined>|undefined;
 
 interface Candidate {key:string;text:string;status?:string}
@@ -35,13 +35,15 @@ function projection(op:CatalogView,catalog:Catalog,host:Required<Pick<RoleSettin
  sdkModules:PreviewModules,view:Settings,preset?:PresetChoice){
  const {ctx,config}=op,{settings,modules}=host,registry=ctx.modelRegistry;
  const [,resolver,rolesSdk,modelSettings,sessionSettings]=modules;
- const [retry,thinking,auxiliary]=sdkModules;
+ const thinking=modules[7];
+ const [retry,auxiliary]=sdkModules;
  if(!resolver?.resolveModelRoleValue || !resolver.resolveConfiguredModelPatterns || !resolver.filterAvailableModelsByEnabledPatterns ||
   !rolesSdk?.getRoleInfo || !rolesSdk.getKnownRoleIds || !modelSettings?.cfgEnabledModels || !sessionSettings?.cfgDefaultThinkingLevel ||
   !retry.getRetryFallbackChains || !retry.resolveRetryFallbackChainKey || !retry.findRetryFallbackCandidates || !resolver.resolveRoutedModelSelector ||
-  !thinking.clampThinkingLevelForModel || !auxiliary.cfgOffline)return;
+  !thinking?.clampThinkingLevelForModel || !auxiliary.cfgOffline)return;
  const {resolveModelRoleValue,filterAvailableModelsByEnabledPatterns,resolveRoutedModelSelector,formatModelStringWithRouting}=resolver;
  const {getRoleInfo,MODEL_ROLE_IDS}=rolesSdk;
+ const {clampThinkingLevelForModel}=thinking;
  // The effective setting is already normalized by Settings, including preset aliases.
  const defaultLevel=sessionSettings.cfgDefaultThinkingLevel.get(view);
  const disabled=modelSettings.cfgDisabledProviders.get(settings);
@@ -59,7 +61,7 @@ function projection(op:CatalogView,catalog:Catalog,host:Required<Pick<RoleSettin
 
  function localIssue(model:Model):string|undefined{
   if(!localProviders.has(model.provider))return;
-  const expected=model.provider===`${PROVIDER}-systemone`?config.baseUrl.replace(/\/v1$/,''):config.baseUrl;
+  const expected=model.provider===judgmentProviders[0]?config.baseUrl.replace(/\/v1$/,''):config.baseUrl;
   if(!preservesWireId(model) || model.baseUrl.replace(/\/$/,'')!==expected)return 'wire identity not verified';
   if(model.provider===PROVIDER && catalog.metadata.get(model.id)?.kind!==(model.kind??'chat') ||
    model.provider===`${PROVIDER}-speech` && !catalog.speechTwins?.has(model.id))return 'not in the accepted catalog';
@@ -132,7 +134,7 @@ function projection(op:CatalogView,catalog:Catalog,host:Required<Pick<RoleSettin
   }
   // OMP's automatic mode clamps only the opt-in persistent selector. Other defaults remain configured levels.
   const level=resolved.explicitThinkingLevel?resolved.thinkingLevel:role!=='default'?undefined:
-   defaultLevel==='persistent'?thinking.clampThinkingLevelForModel(model,defaultLevel):defaultLevel;
+   defaultLevel==='persistent'?clampThinkingLevelForModel(model,defaultLevel):defaultLevel;
   const selector=formatModelStringWithRouting(model);
   let notice=issue(model,selector,role);
   if(notice && !localProviders.has(model.provider))notice='not available in OMP';
@@ -189,7 +191,6 @@ export async function previewRoles(op:CatalogView,argument:string):Promise<void>
  const chosen=name && checked?.kind==='found'?{name,preset:checked.preset,source:settings.getOwnedModelPreset(name)?.source}:undefined;
  const sdkModules=await (sdk??=Promise.all([
   import('@oh-my-pi/pi-coding-agent/session/retry-fallback-chains'),
-  import('@oh-my-pi/pi-catalog/model-thinking'),
   import('@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy'),
  ]).catch(()=>undefined));
  const live=await roleSettings(ctx,op.profileDir);

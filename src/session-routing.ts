@@ -25,6 +25,7 @@ export interface Session {
   synthetic:boolean;
   agent:ExtensionContext['agent']['kind'];
   selected?:()=>Model|undefined;
+  imageTextOnly?:(id:string)=>boolean;
   inspection:RequestInspection;
   stream?:ChatStream;
 }
@@ -246,6 +247,7 @@ export class SessionRoutes {
 
 export interface ImageGateway {
   readonly baseUrl:string;
+  readonly imageTextOnly?:Session['imageTextOnly'];
   live():boolean;
 }
 
@@ -254,7 +256,8 @@ function attachedImageGateway(routes:SessionRoutes):ImageGateway {
   // even if another registration immediately restores the same endpoint.
   const registry=routes.registry;
   const source=registry?.getProviderWebSearch?.(PROVIDER);
-  return {baseUrl:routes.baseUrl,live:()=>!!registry && routes.registry===registry && routes.guard.registered &&
+  return {baseUrl:routes.baseUrl,imageTextOnly:routes.sessions.values().next().value?.imageTextOnly,
+    live:()=>!!registry && routes.registry===registry && routes.guard.registered &&
     registry.getProviderWebSearch?.(PROVIDER)===source && !providerDisabled(registry,PROVIDER)};
 }
 
@@ -267,7 +270,7 @@ export function imageGateway(model:Model,owner:SessionRoutes,source?:CliOwner):I
     if(cli===undefined && mirror)return attachedImageGateway(owner);
     // A standalone CLI can expose a different cache view from the extension SDK.
     const selected=cli===undefined && source?.live()?source:cli;
-    if(selected)return {baseUrl:selected.baseUrl,live:()=>selected.active && selected.live()};
+    if(selected)return {baseUrl:selected.baseUrl,imageTextOnly:selected.session.imageTextOnly,live:()=>selected.active && selected.live()};
   }
   throw new Error('OmniRoute cannot verify the image source; refusing dispatch.');
 }

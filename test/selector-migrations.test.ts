@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {modelMigration,retiredSelectorReason,uniqueCatalogRows,type MigrationReason} from '../src/selector-migrations.ts';
 
-test('classifies all retired OmniRoute 3.8.56 providers and aliases cleanly',()=>{
+test('classifies retired OmniRoute providers and aliases',()=>{
   const cases:[string,MigrationReason][]=[
     ['cw/claude-opus-5','retired-claude-web'],
     ['claude-web/claude-opus-5','retired-claude-web'],
@@ -21,6 +21,9 @@ test('classifies all retired OmniRoute 3.8.56 providers and aliases cleanly',()=
     ['cgpt-web/gpt-5','retired-cgpt-web'],
     ['msdesigner/dalle','retired-microsoft-designer-web'],
     ['microsoft-designer-web/dalle','retired-microsoft-designer-web'],
+    ['mb/model','retired-megabrain'],
+    ['megabrain/vendor/model','retired-megabrain'],
+    ['renderhour/model','retired-renderhour'],
   ];
   const empty=new Set<string>(),exact=uniqueCatalogRows([]);
   for(const [id,reason] of cases){
@@ -34,6 +37,7 @@ test('classifies all retired OmniRoute 3.8.56 providers and aliases cleanly',()=
 test('suppresses retired-provider hint when either canonical or alias route is still listed',()=>{
   const exact=uniqueCatalogRows([{id:'tinycms-web/model-a'}]);
   assert.equal(modelMigration('tcw/model-a',new Set(['tinycms-web/model-a']),exact),undefined);
+  assert.equal(modelMigration('mb/model',new Set(['megabrain/model']),uniqueCatalogRows([])),undefined);
   assert.equal(modelMigration('qwen-web/qwen3-max',new Set(['qw/qwen3-max']),uniqueCatalogRows([])),undefined);
   assert.equal(modelMigration('msdesigner/dalle',new Set(['microsoft-designer-web/dalle']),uniqueCatalogRows([])),undefined);
 });

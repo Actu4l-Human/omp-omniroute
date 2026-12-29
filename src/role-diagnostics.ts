@@ -1,4 +1,5 @@
-import type {Model} from '@oh-my-pi/pi-ai';
+import type {Effort as ModelEffort,Model} from '@oh-my-pi/pi-ai';
+import type * as thinkingSdk from '@oh-my-pi/pi-catalog/model-thinking';
 import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import type * as settingsSdk from '@oh-my-pi/pi-coding-agent/config/settings';
 import type * as resolverSdk from '@oh-my-pi/pi-coding-agent/config/model-resolver';
@@ -16,11 +17,12 @@ import {asRecord} from './gateway.ts';
 import type {ModelOverrides} from './overrides.ts';
 import {containsCredential} from './redaction.ts';
 import type {Registration} from './registration.ts';
+import {judgmentProviders} from './registry-guard.ts';
 import {preservesWireId} from './model-diagnostics.ts';
 import {modelMigration,moonshotSuccessor,retiredSelectorReason,uniqueCatalogRows,type MigrationHint,type MigrationReason} from './selector-migrations.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
-const providers=[PROVIDER,speechProvider,`${PROVIDER}-systemone`,`${PROVIDER}-decisions`];
+const providers=[PROVIDER,speechProvider,...judgmentProviders];
 const maxRoles=24,maxSelectors=8,maxRoleInputs=256,maxPatterns=64;
 const efforts=['inherit','off','auto','minimal','low','medium','high','xhigh','max','persistent'] as const;
 const speeds=['fast','ultrafast','slow','std'] as const;
@@ -83,7 +85,8 @@ export function displayModelId(value:unknown,secrets:Secrets):value is string {
 // not be those of the calling session (e.g. a child can inherit the registry).
 // Do not load Bun SDK code in Node adapters, or require private subpaths at startup.
 type HostModules=[typeof settingsSdk|undefined,typeof resolverSdk|undefined,typeof rolesSdk|undefined,
- typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined,typeof speedSdk|undefined,typeof presetsSdk|undefined];
+ typeof modelSettingsSdk|undefined,typeof sessionSettingsSdk|undefined,typeof speedSdk|undefined,typeof presetsSdk|undefined,
+ typeof thinkingSdk|undefined];
 export interface RoleSettings {settings?:settingsSdk.Settings;source:RoleDiagnostics['settings'];modules?:HostModules}
 let sdk:Promise<HostModules>|undefined;
 async function roleSdk(){
@@ -96,6 +99,7 @@ async function roleSdk(){
   import('@oh-my-pi/pi-coding-agent/session/settings').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/service-tier').catch(()=>undefined),
   import('@oh-my-pi/pi-coding-agent/config/model-presets').catch(()=>undefined),
+  import('@oh-my-pi/pi-catalog/model-thinking').catch(()=>undefined),
  ]);
 }
 
@@ -176,6 +180,9 @@ function splitEffort(value:string):Effort|undefined {
  if(direct || value.length<2)return direct;
  const hits=efforts.filter(effort=>effort!=='auto' && effort.startsWith(value));
  return hits.length===1?hits[0]:undefined;
+}
+function isModelEffort(value:Effort|undefined):value is ModelEffort {
+ return value!==undefined && value!=='off' && value!=='inherit' && value!=='auto';
 }
 const nonChatRoles=['speech','dictation','image','web','judge'];
 /** Read the gateway declaration separately from OMP's effective image policy. */
@@ -412,7 +419,8 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
    const kind=kindOf(registered?.kind??(registered?'chat':undefined))??mappedKind??localCatalogKind;
    const mapped=mappedKind?byKind?.get(mappedKind):undefined;
    const localRow=!live && localCatalogKind?local?.models.find(candidate=>candidate.id===id && candidate.kind===localCatalogKind):undefined;
-   const row=registered??mapped??localRow;
+   const gateway=mapped??localRow;
+   const row=registered??gateway;
    const issues:RoleIssue[]=[];
    if((primary || companion) && registered && !preservesWireId(registered))issues.push('wire-id-overridden');
    const hint=primary || companion?migration(id):undefined;
@@ -439,11 +447,13 @@ export async function describeRoles({ctx,provider}:RoleContext,config:Config,sec
     if(sends!==true)issues.push(sends===false?'vision-unsupported':'vision-unverified');
    }
    if(!nonChatRoles.includes(role) && (row?.supportsTools===false || mapped?.supportsTools===false || rejections?.includes('tools-required')))issues.push('tools-unsupported');
-   const concrete=effort && effort!=='off' && effort!=='inherit' && effort!=='auto';
    const details=companion?(liveProjection??local)?.speechTwins?.get(id):(liveProjection??local)?.metadata.get(id);
-   if((concrete && row && (details?.fixedEffort || !row.reasoning || !row.thinking?.efforts?.some(supported=>supported===effort) ||
-    (mapped && !mapped.thinking?.efforts?.some(supported=>supported===effort)))) ||
-    (effort==='off' && details && (details.alwaysReasons || details.fixedEffort && details.fixedEffort!=='none')))issues.push('effort-unsupported');
+   if(row && isModelEffort(effort)){
+    const resolveServed=modules?.[7]?.resolveServedEffortForModel;
+    const served=registered && typeof resolveServed==='function'?resolveServed(registered,effort):
+     row.reasoning && row.thinking?.efforts?.includes(effort)?effort:undefined;
+    if(details?.fixedEffort || !served || (gateway?!gateway.thinking?.efforts?.includes(served):served!==effort))issues.push('effort-unsupported');
+   }else if(effort==='off' && details && (details.alwaysReasons || details.fixedEffort && details.fixedEffort!=='none'))issues.push('effort-unsupported');
    if(speed){
     const supported=registered && modules?.[5]?.supportedModelSpeeds?.(registered);
     if(!supported && speed!=='std')issues.push('speed-unverified');

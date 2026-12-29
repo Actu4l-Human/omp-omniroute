@@ -371,6 +371,19 @@ function doctorResponse(path:string):Response {
     default:return new Response('',{status:404});
   }
 }
+test('installed doctor share preserves structural values that match credentials',async()=>{
+  const h=harness(async url=>doctorResponse(new URL(String(url)).pathname),undefined,{OMNIROUTE_API_KEY:'observed'});
+  await h.install();await h.handlers.get('session_start')!({},h.ctx);
+  try{
+    await h.commands.get('omniroute').handler('doctor share',h.ctx);
+    const message=h.notices.at(-1)!;
+    assert.doesNotMatch(message,/127\.0\.0\.1|20128/);
+    const report=JSON.parse(message);
+    assert.equal(report.gateway.permissions.models,'observed');
+    assert.equal(report.gateway.permissions.health,'observed');
+    assert.equal(report.share,true);
+  }finally{await h.handlers.get('session_shutdown')!({},h.ctx);}
+});
 test('status reports independent permission observations from the last doctor without probing or echoing its payload',async()=>{
   let calls=0;let refuseSessions=true;
   const h=harness(async url=>{

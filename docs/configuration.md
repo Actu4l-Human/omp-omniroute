@@ -374,7 +374,7 @@ Run `/omniroute route roles preview [clear|<name>|preset <name>]` to compare con
 
 For a missing `moonshot/<id>` API selector, look for the corresponding `kimi/<id>` suggestion from a successful, usable catalog. Recheck the model before changing a role or override. The extension does not rewrite your settings, and does not substitute Kimi Code or Kimi Web.
 
-**After a gateway upgrade**, refresh and check `/omniroute route roles validate` and `/omniroute doctor` before editing saved selectors or exact-ID overrides. The development Copilot catalog retires `gh/mai-code-1.1-flash` in favor of `gh/mai-code-2-flash` and adds `gh/gpt-6-luna`. A Copilot chat row is not the OpenAI Decisions route. Tencent AI Studio Web (`tasw/` and `tencent-aistudio-web/`) is retired with no automatic replacement.
+**After a gateway upgrade**, refresh and check `/omniroute route roles validate` and `/omniroute doctor` before editing saved selectors or exact-ID overrides. The development Copilot catalog retires `gh/mai-code-1.1-flash` in favor of `gh/mai-code-2-flash` and adds `gh/gpt-6-luna`. A Copilot chat row is not the OpenAI Decisions route. Tencent AI Studio Web (`tasw/` and `tencent-aistudio-web/`), MegaBrain (`mb/` and `megabrain/`) and RenderHour (`renderhour/`) are retired with no automatic replacement.
 
 Older custom entries can lose a repeated public prefix, for example `cc/cc/…` becoming `cc/…`. A merged custom row may no longer qualify for a verified tokenizer, cache setting or remote compaction. Check the exact visible row before migrating. Do not remove prefixes by pattern: names such as `nvidia/nvidia/…` and `fta/fta/…` can be legitimate. Suggestions are informational and never change a selection or restore a trust exception.
 
@@ -515,7 +515,7 @@ A provider scope such as `omniroute/*` includes nested IDs like `omniroute/cx/gp
 
 To inspect a role without changing it, use `/omniroute route subagents @task` or the read-only `omniroute_route` tool with `{"role":"task"}`. With no automatic pool for that role, the preview uses OMP’s local role resolver, including ordered fallbacks. Only a verified, available `omniroute` chat target from the current catalog is shown. A missing host resolver, another provider, an incompatible model or an unverified mapping does not expose the original setting. There is no model call, health check or role change.
 
-A role’s `:high` suffix is a configured preference, not proof of runtime effort. OMP normally caps a child at its parent’s current effort, including the resolved level under `auto`. An `off` parent disables child thinking. If the child's lowest effort is above a numeric ceiling from its parent, the child can use that lowest effort. A user-tagged `^model:level` keeps its explicit effort. Check OMP’s actual task result rather than inferring the dispatched effort from the preset preview.
+A role’s `:high` suffix is a configured preference, not proof of runtime effort. OMP normally caps automatic child effort at the parent’s current effort, including the resolved level under `auto`. An `off` parent disables automatic child thinking. A child can use its lowest effort if that exceeds the ceiling. OMP 19.8.16 also resolves model-specific aliases: DeepSeek V4 can serve `medium` as `high`. A user-tagged `^model:level` keeps its explicit effort. Manual changes in 19.8.16 can exceed the parent and task ceilings and survive task revival. Check the actual task result rather than inferring the dispatched effort from the preset preview.
 
 When a configured target disappears or would send a different wire ID, non-strict policies can still choose another eligible member of the permitted pool. `strict` refuses the assignment instead. This applies whether or not the unavailable target carried an effort suffix.
 
@@ -848,6 +848,8 @@ A rejected result can still incur a charge. Check with the operator before repea
 
 ### Advanced image editing
 
+OpenRouter requires a reference image for `openrouter/krea/k3-edit`, `openrouter/recraft/remove-background` and `openrouter/recraft/recraft-v4-styles` (including `-pro`, `-vector` and `-pro-vector`). Use image editing, not prompt-only generation or a generation batch. Models that explicitly list only text input can generate images but cannot edit them.
+
 Set `OMNIROUTE_IMAGE_EDIT=true` in trusted launch settings and restart from a clean shell. The separate `/omniroute media edit` command exposes gateway options that OMP's standard image request does not carry. Run it without arguments for help. Use the interactive TUI, a private writable directory, and a model listed by your gateway. Do not upload confidential images without authorization.
 
 ```text
@@ -1018,7 +1020,7 @@ Allowed fields and constraints:
 | `tokenizer` | An OMP family such as `o200k`, `cl100k`, `claude-v5`, `claude-v5-sonnet`, `qwen3`, `glm5`, `kimi-k2` or `deepseek-v3`. Use only a verified local encoding. |
 | `prompt_cache` | Object with optional `short` and `long` lifetimes in seconds, integers from 0 to 2,147,483. For example `{"short":300,"long":3600}` only on a route verified to support both. |
 | `remote_compaction` | `v1` or `v2`, explicit attestation for [manual remote compaction](#manual-remote-compaction), not an automatic endpoint switch |
-| `server_compaction` | Boolean (`anthropic-messages` chat models only, requires a trusted absolute path); attests Anthropic server compaction (`compat.supportsServerCompaction`) on fresh fixed-price direct Claude routes |
+| `server_compaction` | Boolean (`anthropic-messages` chat models only, requires a trusted absolute path); `true` opts fresh, fixed-price direct Claude routes into OMP's native on-demand compaction. Enable only if the configured gateway endpoint supports the Anthropic compaction beta. |
 | `snapcompact_shape` | Object `{"variant": "<shape>", "frameSize"?: <1-8192>}` (or `"frame_size"`, not both; chat models only, requires a trusted absolute path), for example `{"variant":"8x8u-bw","frameSize":768}` |
 | `premium_multiplier` | Finite number `> 0` and `<= 1000` (chat models only, requires a trusted absolute path); overrides the gateway's `premium_multiplier` / `pricing.premium_multiplier` onto `premiumMultiplier` |
 | `encrypted_reasoning_trace` | Boolean (non-`anthropic-messages` chat models only, requires a trusted absolute path); enables or disables `compat.encryptedReasoningTrace` (enabled by default on non-custom SubQ chat rows) |
