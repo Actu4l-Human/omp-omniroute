@@ -4,6 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {AuthStorage,streamSimple,type AssistantMessage,type Context,type Model,type StreamOptions} from '@oh-my-pi/pi-ai';
+import {ProviderHttpError} from '@oh-my-pi/pi-ai/error';
 import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
@@ -528,6 +529,49 @@ test('image extraBody cannot change the checked model before generation or editi
   }
   expect(lookups).toBe(0);
   expect(posts).toBe(0);
+});
+
+test('native image extraBody cannot inject a mask outside the approved edit flow',async()=>{
+  const image=buildModel({...pricedChat,api:'openai-images',kind:'image'});
+  const target={...image,requestModelId:'openrouter/krea/k3-edit',compat:{...image.compat,extraBody:{mask:'data:image/png;base64,AA=='}}};
+  let lookups=0,posts=0;
+  await expect(generateOmniRouteImage({baseUrl:image.baseUrl,live:()=>true},target,
+    {prompt:'fixture',inputImages:[{data:'AA==',mimeType:'image/png'}]},
+    {apiKey:()=>{lookups++;return 'fixture-key';},fetch:async()=>{posts++;return new Response(null,{status:400});}}))
+    .rejects.toThrow(/mask/i);
+  expect(lookups).toBe(0);
+  expect(posts).toBe(0);
+});
+
+test('a native edit 404 falls back only for generation-capable wire IDs',async()=>{
+  const image=buildModel({...pricedChat,api:'openai-images',kind:'image'});
+  const editOnly='openrouter/krea/k3-edit',ordinary='openrouter/krea/k3-edit-preview';
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const request={prompt:'fixture',inputImages:[{data:png,mimeType:'image/png'}]};
+  for(const [id,requestModelId,throws] of [[editOnly,undefined,false],[ordinary,editOnly,false],
+    [ordinary,'openrouter/recraft/remove-background',true],[editOnly,ordinary,false]] as const){
+    const calls:[string,string][]=[];
+    let lookups=0;
+    const target={...image,id,requestModelId};
+    const result=generateOmniRouteImage({baseUrl:image.baseUrl,live:()=>true},target,request,{
+      apiKey:()=>{lookups++;return 'fixture-key';},signal:AbortSignal.timeout(2000),fetch:async(input,init)=>{
+        calls.push([String(input),JSON.parse(String(init?.body)).model]);
+        if(calls.length===1){
+          if(throws)throw new ProviderHttpError('private upstream rejection',404);
+          return new Response('private upstream rejection',{status:404});
+        }
+        return Response.json({data:[{b64_json:png}]});
+      },
+    });
+    if(requestModelId===ordinary){
+      expect((await result).images[0]?.data).toBe(png);
+      expect(calls).toEqual([[`${image.baseUrl}/images/edits`,ordinary],[`${image.baseUrl}/images/generations`,ordinary]]);
+    }else{
+      await expect(result).rejects.toThrow(throws?/cannot fall back/i:/HTTP 404/);
+      if(!throws)expect(lookups).toBe(1);
+      expect(calls).toEqual([[`${image.baseUrl}/images/edits`,requestModelId??id]]);
+    }
+  }
 });
 
 test('image header pricing allocates a charge even when the native body is total-only',async()=>{

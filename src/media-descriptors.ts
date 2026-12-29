@@ -1,6 +1,6 @@
 import type {Descriptor} from './media-form.ts';
 
-// Built-in OpenAI GPT Image edit models plus gateway-supported multi-provider edit routes.
+// Only these built-in OpenAI edit routes are verified to forward masks.
 export const imageEditModels:readonly string[]=[
   'openai/gpt-image-2','openai/gpt-image-1.5','openai/gpt-image-1-mini',
   'openai/gpt-image-2.6-flare','openai/gpt-image-2.6-sunburst',
@@ -65,12 +65,12 @@ export function isSupportedImageEditCatalogRow(id:string,raw:Record<string,unkno
 
 export const imageChoices:Readonly<Record<string,readonly string[]>>={quality:['auto','low','medium','high'],background:['auto','opaque','transparent'],'input-fidelity':['low','high']};
 export const imageEditDescriptor:Descriptor={name:'omniroute_image_edit',label:'Image edit',access:'paid',background:true,
-  description:'Edit local images with a gateway-supported image edit model (OpenAI GPT Image, Codex, Antigravity, Agnes agnes/agnes-image-2.5-flash, OpenRouter e.g. openrouter/krea/k3-edit, LunaRoute, Fal, Leonardo, Adobe Firefly, Syntx, Muse Code, or custom OpenAI-compat nodes) and an optional PNG mask. Saves one new file; local read and upload require separate approval.',
+  description:'Edit local images with a gateway-supported image edit model (OpenAI GPT Image, Codex, Antigravity, Agnes agnes/agnes-image-2.5-flash, OpenRouter e.g. openrouter/krea/k3-edit, LunaRoute, Fal, Leonardo, Adobe Firefly, Syntx, Muse Code, or custom OpenAI-compat nodes). Only built-in OpenAI GPT Image models support PNG masks. Saves one new file; local read and upload require separate approval.',
   fields:{
     model:{type:'string',description:'Exact gateway image edit model ID (e.g. openai/gpt-image-2.6-sunburst, openrouter/krea/k3-edit)',max:300},
     output:{type:'string',description:'New PNG, JPEG or WebP filename',max:255},
     images:{type:'strings',description:'Reference images in order (1–16 workspace paths, one per line)',min:1,max:16},
-    mask:{type:'string',description:'Optional PNG alpha mask for the first reference',max:512,optional:true},
+    mask:{type:'string',description:'PNG alpha mask for the first reference, only for built-in OpenAI GPT Image models',max:512,optional:true},
     prompt:{type:'string',description:'Edit instructions',max:16384},
     format:{type:'string',enum:['png','jpeg','webp'],description:'Format matching the output filename',optional:true},
     compression:{type:'integer',description:'JPEG or WebP compression (0–100)',min:0,max:100,optional:true},

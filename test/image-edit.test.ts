@@ -363,6 +363,8 @@ test('help, non-TUI and declined consent never upload',async t=>{
   const h=harness(t,result,{cards:'on'});
   await h.run('--help');
   assert.match(h.notices.at(-1)!,/--image.*-- <prompt>/s);
+  assert.match(h.notices.at(-1)!,/--mask.*only.*built-in OpenAI/i);
+  assert.match(imageEditDescriptor.fields.mask.description,/only.*built-in OpenAI/i);
   for(const mode of ['rpc','acp','print'] as const){h.ctx.mode=mode;await h.run();}
   assert.deepEqual(h.marks,[]);
   h.ctx.mode='tui';
@@ -682,9 +684,53 @@ test('multi-provider image edit supports OpenRouter, Codex, Antigravity, Fal, Le
   assert.equal(isSupportedImageEditCatalogRow('muse-code/edit-1',{owned_by:'openai'}),false);
 });
 
-test('image edit preflight enforces PNG-only for all codex/* models, mask guards, and provider reference-image caps',async t=>{
+test('only verified built-in OpenAI edits can read or upload a mask',async t=>{
+  for(const [id,owner] of [
+    ['codex/gpt-image-1.5','codex'],['cx/gpt-image-1.5','codex'],
+    ['codex/gpt-6.1-sol','codex'],['cx/gpt-6.1-sol','codex'],
+    ['codex/gpt-6.1-sol-image','codex'],['cx/gpt-6.1-sol-image','codex'],
+    ['openrouter/krea/k3-edit','openrouter'],['openrouter/openai/gpt-image-2','openrouter'],
+    ['antigravity/gemini-2.5-flash-image','antigravity'],['ag/gemini-2.5-flash-image','antigravity'],
+    ['agy/gemini-2.5-flash-image','antigravity'],['agnes/agnes-image-2.5-flash','agnes'],
+    ['my-node/gpt-image-2','openai'],
+  ] as const){
+    const h=harness(t);
+    h.settings.row.id=id;
+    h.settings.catalogOwner=owner;
+    h.settings.catalogRaw={supported_endpoints:['image-edits'],custom:id.startsWith('my-node/')};
+    await h.run(`${id} result.png --image missing.png --mask missing-mask.png -- ${prompt}`);
+    assert.match(h.notices.at(-1)!,/--mask.*built-in OpenAI.*No request sent/i,id);
+    const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,current:()=>true,
+      notify:(msg:string)=>h.notices.push(msg),confirm:h.ctx.ui.confirm} as unknown as Operation;
+    h.put('mask.png');
+    await h.action.run(op,{...editInput,model:id,mask:'mask.png'});
+    assert.equal(h.notices.length,2,id);
+    assert.match(h.notices.at(-1)!,/--mask.*built-in OpenAI.*No request sent/i,id);
+    assert.deepEqual(h.marks,[],id);
+    assert.deepEqual(h.calls,[],id);
+  }
+});
+
+test('a built-in OpenAI mask requires a matching non-custom owner through upload',async t=>{
+  const h=harness(t);
+  h.put('mask.png');
+  const masked=command.replace('-- ','--mask mask.png -- ');
+  h.settings.catalogRaw={custom:true,supported_endpoints:['image-edits']};
+  await h.run(masked);
+  h.settings.catalogRaw={};h.settings.catalogOwner='codex';
+  await h.run(masked);
+  assert.deepEqual(h.marks,[]);
+  h.settings.catalogOwner='openai';
+  h.settings.confirm=async()=>{h.settings.catalogRaw={custom:true};return true;};
+  await h.run(masked);
+  assert.equal(h.confirms.length,1);
+  assert.deepEqual(h.calls,[]);
+});
+
+test('image edit preflight enforces PNG-only for all codex/* models and provider reference-image caps',async t=>{
   // All codex/* and cx/* image models (including gpt-image-*, gpt-6.1-sol, gpt-5.6-*) reject jpeg/webp and output_compression, accept png.
-  for(const codexId of ['codex/gpt-image-1.5','cx/gpt-image-1.5','codex/gpt-6.1-sol','cx/gpt-6.1-sol','codex/gpt-5.6-terra','cx/gpt-5.6-luna']){
+  for(const codexId of ['codex/gpt-image-1.5','cx/gpt-image-1.5','codex/gpt-6.1-sol','cx/gpt-6.1-sol',
+    'codex/gpt-6.1-sol-image','cx/gpt-6.1-sol-image','codex/gpt-5.6-terra','cx/gpt-5.6-luna']){
     const h=harness(t);
     h.settings.row.id=codexId;
     h.settings.catalogOwner='codex';
@@ -714,42 +760,6 @@ test('image edit preflight enforces PNG-only for all codex/* models, mask guards
     const body=h.calls[0].body as Record<string,unknown>;
     assert.equal(body.output_format,'png');
     assert.equal(Object.hasOwn(body,'output_compression'),false);
-  }
-
-  // Mask is rejected before consent on codex/gpt-6.1-sol, cx/gpt-6.1-sol, and antigravity/ag/agy models.
-  for(const [maskBlockedId,owner,pattern] of [
-    ['codex/gpt-6.1-sol','codex',/gpt-6\.1-sol.*--mask.*No request sent/i],
-    ['cx/gpt-6.1-sol','codex',/gpt-6\.1-sol.*--mask.*No request sent/i],
-    ['antigravity/gemini-2.5-flash-image','antigravity',/Antigravity.*--mask.*No request sent/i],
-    ['ag/gemini-2.5-flash-image','antigravity',/Antigravity.*--mask.*No request sent/i],
-    ['agy/gemini-2.5-flash-image','antigravity',/Antigravity.*--mask.*No request sent/i],
-  ] as const){
-    const h=harness(t);
-    h.settings.row.id=maskBlockedId;
-    h.settings.catalogOwner=owner;
-    h.put('mask.png');
-    await h.run(`${maskBlockedId} result.png --image input.png --mask mask.png -- ${prompt}`);
-    assert.deepEqual(h.marks,[],`expected mask rejection for ${maskBlockedId}`);
-    assert.deepEqual(h.calls,[]);
-    assert.match(h.notices.at(-1)!,pattern);
-
-    const opNotices:string[]=[];
-    const op={ctx:h.ctx,config:h.config,signal:new AbortController().signal,fromTool:true,
-      current:()=>true,notify:(msg:string)=>opNotices.push(msg),confirm:async()=>true} as unknown as Operation;
-    await h.action.run(op,{model:maskBlockedId,output:'result.png',images:['input.png'],mask:'mask.png',prompt});
-    assert.equal(h.calls.length,0);
-    assert.match(opNotices.at(-1)!,pattern);
-  }
-
-  // Mask still succeeds on codex/gpt-image-1.5.
-  {
-    const h=harness(t);
-    h.settings.row.id='codex/gpt-image-1.5';
-    h.settings.catalogOwner='codex';
-    h.put('mask.png');
-    await h.run(`codex/gpt-image-1.5 result.png --image input.png --mask mask.png -- ${prompt}`);
-    assert.equal(h.calls.length,1);
-    assert.ok((h.calls[0].body as Record<string,unknown>).mask);
   }
 
   // Provider-specific reference-image caps: antigravity/ag/agy <= 14, adobe-firefly/firefly <= 4,
@@ -896,13 +906,6 @@ test('Agnes native image edit admits agnes/agnes-image-2.5-flash with 1-2 refere
   h.settings.catalogOwner='agnes';
   h.put('ref-2.png');
   h.put('ref-3.png');
-  h.put('mask.png');
-
-  // Rejects --mask before consent or upload
-  await h.run(`agnes/agnes-image-2.5-flash result.png --image input.png --mask mask.png -- ${prompt}`);
-  assert.deepEqual(h.marks,[]);
-  assert.deepEqual(h.calls,[]);
-  assert.match(h.notices.at(-1)!,/Agnes.*do not support --mask/i);
 
   // Rejects 3 references (> 2) before consent or upload
   await h.run(`agnes/agnes-image-2.5-flash result.png --image input.png --image ref-2.png --image ref-3.png -- ${prompt}`);
