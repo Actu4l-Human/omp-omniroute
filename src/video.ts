@@ -30,6 +30,7 @@ const outputs=sharedOwners('video-output',()=>new Set<string>());
 
 const filenameHint='<filename.mp4|filename.webm>';
 const generationMinutes=10;
+const cheaperInferenceVideo=/^(?:cheaperinference|cinf)\//;
 const recoveryPrefixLength='recover vr:'.length+36+1; // UUID and separator before the original prompt
 const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
@@ -641,7 +642,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         if(typeof value==='string' && value)clock.privateValues.push(value);
       }
     }
-    if(command.action!=='poll' && !submission?.recovery)publication?.charge(payload);
+    if(command.action!=='poll' && !submission?.recovery)publication?.charge(payload,command.action==='generate'?headers:undefined);
     let item:VideoItem|undefined;
     if(command.action==='generate'){
       if(failed.includes(generationStatus))return ['Video generation failed or was cancelled.','error',undefined,
@@ -691,6 +692,7 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
     }
     if(!current())return command.action==='generate'?[failedDelivery('Video delivery was cancelled because the session or provider changed.'),'warning']:undefined;
     if(!item){
+      if(command.action==='generate')publication?.undelivered();
       const reason='omniroute returned no usable video.';
       return [command.action==='generate'?failedDelivery(reason,reference):`${reason} Check the Fal job with the gateway operator.`,'error'];
     }
@@ -723,6 +725,11 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
         return [`${message} The original Fal submission outcome is still unknown. You may have been charged. Do not resubmit; check with the gateway operator.${previous?` Original request reference: ${previous}.`:''}`,
           'warning',budgetDenied?'recovery-budget-denied':undefined];
       }
+    }
+    if(command.action==='generate' && dispatched && !refused){
+      if(saving)publication?.undelivered();
+      else if(cheaperInferenceVideo.test(command.id) && !(error instanceof GatewayError && error.status===499))
+        message+=' The generation outcome is unknown. The provider may still be running after the local wait ends.';
     }
     if((dispatched && !refused) || error instanceof UnsupportedVideoUrl)message=failedDelivery(message,reference);
     return [cleanupWarning?`${message} Temporary file cleanup was incomplete.`:message,'error'];
@@ -989,11 +996,16 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
           }
           const warning=recovery?'This is not a lookup. The gateway may submit a new job and charge again if the key is ignored or the reservation expired. ':
             submission?'Confirm the operator supports queue Idempotency-Key and the specified Fal connection. Recovery may charge again. ':'';
-          const target=command.action==='generate'?`Model: ${command.id}. Save in the current directory. `:
+          const longWait=command.action==='generate' && cheaperInferenceVideo.test(command.id);
+          const delivery=longWait?
+            `The built-in gateway route allows at least 800 s, but this client stops waiting after ${generationMinutes} min. Generation and billing can continue. The gateway prefers a URL over inline video. `:
+            command.action==='generate' && command.id.startsWith('minimax-cn/')?
+              'The built-in gateway route returns an MP4 download URL, not inline video. An external URL leaves you without a local file even if charged. ':'';
+          const target=command.action==='generate'?`Model: ${command.id}. ${delivery}Save in the current directory if delivery succeeds. `:
             `Fal endpoint: ${command.id}. ${command.connection?`Connection: ${command.connection}. `:''}`;
           const fields=command.action==='generate'?command.options??{}:command.input;
           const scope=inputFile?'One request sends the validated text and options from the selected local JSON file to the gateway and Fal.':'One request sends your prompt and selected options to the gateway and its provider.';
-          const details=redactCredentials(`${target}${videoChargeDetails(fields)} ${scope} Charges depend on the model and settings.`,secrets);
+          const details=redactCredentials(`${target}${videoChargeDetails(fields,longWait?5:undefined)} ${scope} Charges depend on the model and settings.`,secrets);
           const confirmationMs=60_000;expires=Date.now()+confirmationMs;
           const title=recovery?'Attempt potentially billable queue recovery?':'Submit a potentially billable video request?';
           const scopeDetail=op?.fromTool && inputFile?`\n${JSON.stringify(inputFile)}: ${serializedInput}`:'';

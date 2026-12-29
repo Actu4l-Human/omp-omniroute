@@ -189,8 +189,8 @@ export function videoOptionHint(caps:Capabilities):string {
   return options.join(' · ');
 }
 
-export function videoChargeDetails(options:VideoOptions|FalInput):string {
-  const {duration,aspect_ratio:aspect,resolution,seed,negative_prompt:negative}=options;
+export function videoChargeDetails(options:VideoOptions|FalInput,defaultDuration?:number):string {
+  const {duration=defaultDuration,aspect_ratio:aspect,resolution,seed,negative_prompt:negative}=options;
   const length=duration===undefined?'provider default':duration==='auto'?'automatic':`${String(duration).replace(/s$/,'')} s`;
   let text='size' in options && options.size?`Size: ${options.size}. `:'';
   text+=`Duration: ${length}.`;
