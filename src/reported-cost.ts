@@ -161,6 +161,7 @@ async function normalizeChatPolicyRefusal(response:Response,input:Parameters<Fet
   const caller=init?.signal??request?.signal;
   const deadline=AbortSignal.timeout(1000);
   const signal=caller?AbortSignal.any([caller,deadline]):deadline;
+  let message=refusalMessage;
   try{
     caller?.throwIfAborted();
     const body=await readBoundedBody(response.clone(),limit,{signal});
@@ -169,7 +170,9 @@ async function normalizeChatPolicyRefusal(response:Response,input:Parameters<Fet
     const payload=asRecord(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(body.bytes)));
     const error=asRecord(payload?.error);
     if(response.status===403){
-      if(error?.type!=='invalid_request_error'||error.code!=='cyber_policy')return response;
+      if(error?.type==='permission_error'&&error.code==='blocked_by_key_policy'){
+        message='OmniRoute key policy excluded all eligible connections (blocked_by_key_policy). Check the connection allowlist and quota scopes.';
+      }else if(error?.type!=='invalid_request_error'||error.code!=='cyber_policy')return response;
     }else if(error?.code!=='sensitive_words_detected'||(error.type!=='server_error'&&error.type!=='invalid_request_error'))return response;
   }catch{
     if(!caller?.aborted)return response;
@@ -177,7 +180,7 @@ async function normalizeChatPolicyRefusal(response:Response,input:Parameters<Fet
     throw caller.reason;
   }
   void response.body.cancel().catch(()=>{});
-  return new Response(refusalMessage,{
+  return new Response(message,{
     status:422,headers:{'content-type':'text/plain; charset=utf-8','x-should-retry':'false'},
   });
 }
@@ -334,7 +337,8 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         if(owner)nativeOptions.metadata={...options.metadata,user_id:JSON.stringify({session_id:sessionTag(owner)})};
       }
     }
-    const observe=settings.reportedCost||settings.inspectRequests;
+    // Responses needs the gateway's translated write counter even when both diagnostics and reported billing are off.
+    const observe=settings.reportedCost||settings.inspectRequests||model.api==='openai-responses';
     // Positive cache reads let Chat finish before its trailing charge frame.
     // Complete OMP's bounded drain before a discard can advance this observer.
     if(observe&&model.api==='openai-completions')nativeOptions.waitForTerminalDrain=true;
@@ -486,7 +490,11 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
           }}:{}),
           onResponse:async(response,wireModel,signal)=>{observer.response(response);await options?.onResponse?.(response,wireModel,signal);},
           onDiscardedAttempt:attempts.discarded,
-          onSseEvent:(event,wireModel)=>{observer.sse(event.data,event.event,attempts.usage);options?.onSseEvent?.(event,wireModel);},
+          onSseEvent:(event,wireModel)=>{
+            if(event.comment!==undefined)observer.sse('','comment');
+            else observer.sse(event.data,event.event,attempts.usage);
+            options.onSseEvent?.(event,wireModel);
+          },
         }:{...nativeOptions,fetch:wireFetch});
         for await(const event of inner) {
           if(settings.inspectRequests&&(event.type==='text_delta'||event.type==='thinking_delta'||event.type==='toolcall_delta'))observer?.delta(event.delta);
