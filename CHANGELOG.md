@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.8.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.0...v7.8.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **omniroute:** align media preflight and diagnostics with OMP 19.8.16 ([#98](https://github.com/Actu4l-Human/omp-omniroute/issues/98)) ([ca85b54](https://github.com/Actu4l-Human/omp-omniroute/commit/ca85b548f394c351730f02f6ec4fd9bb48191986))
+
 ## [7.8.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.7.4...v7.8.0) (2026-12-28)
 
 
