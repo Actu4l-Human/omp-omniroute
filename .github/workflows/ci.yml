@@ -42,7 +42,7 @@ concurrency:
 
 jobs:
   sdk-policy:
-    runs-on: ubuntu-latest
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 4
     permissions:
       contents: read
@@ -136,7 +136,7 @@ jobs:
   verify:
     needs: sdk-policy
     name: Verify (${{ matrix.os }}, Node ${{ matrix.node }}, sdk:${{ matrix.sdk }})
-    runs-on: ${{ matrix.os }}
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && contains(fromJSON('[\"ubuntu-latest\",\"ubuntu-22.04\",\"ubuntu-24.04\",\"ubuntu-26.04\",\"windows-latest\",\"windows-2022\",\"windows-2025\"]'), matrix.os) && format('local-{0}-{1}-{2}', matrix.os, github.run_id, github.run_attempt) || matrix.os }}"
     strategy:
       fail-fast: false
       matrix:
@@ -231,7 +231,7 @@ jobs:
     needs: sdk-policy
     if: needs.sdk-policy.outputs.mode == 'full'
     name: Verify (${{ matrix.os }}, Node ${{ matrix.node }}, sdk:${{ matrix.sdk }})
-    runs-on: ${{ matrix.os }}
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && contains(fromJSON('[\"ubuntu-latest\",\"ubuntu-22.04\",\"ubuntu-24.04\",\"ubuntu-26.04\",\"windows-latest\",\"windows-2022\",\"windows-2025\"]'), matrix.os) && format('local-{0}-{1}-{2}', matrix.os, github.run_id, github.run_attempt) || matrix.os }}"
     strategy:
       fail-fast: false
       matrix:
@@ -248,7 +248,7 @@ jobs:
     name: Host binary smoke (OMP release, linux-x64)
     needs: [sdk-policy, verify]
     if: needs.sdk-policy.outputs.mode == 'full'
-    runs-on: ubuntu-latest
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 15
     steps:
       - &checkout
@@ -333,7 +333,7 @@ jobs:
   integrity:
     name: Release integrity
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 5
     outputs:
       node: ${{ steps.dry-run.outputs.node }}
@@ -364,7 +364,7 @@ jobs:
     name: Minimum supported OMP host (linux-x64)
     needs: [sdk-policy, verify]
     if: needs.sdk-policy.outputs.mode == 'full'
-    runs-on: ubuntu-latest
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 20
     steps:
       - *checkout
@@ -415,7 +415,7 @@ jobs:
     name: Verification
     if: always()
     needs: [sdk-policy, verify, compatibility, host-binary, minimum-host, integrity]
-    runs-on: ubuntu-latest
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 2
     permissions: {}
     steps:
