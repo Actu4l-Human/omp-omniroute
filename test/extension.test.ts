@@ -807,6 +807,32 @@ test('refresh rebinds changed metadata only while idle after successful discover
   assert.equal(selections,1);assert.equal(ctx.model,selected);
   await handlers.get('session_shutdown')!({},ctx);
 });
+test('idle refresh applies lower gateway context caps but retains the accepted windows during an outage',async t=>{
+  let cap=872000,offline=false;
+  const h=harness(async()=>offline?new Response(null,{status:503}):Response.json({data:[{
+    id:'relay/context',context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:cap,
+  }]}));
+  await h.install();
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  h.ctx.model=h.registry[0];
+  assert.equal(h.ctx.model.maxContextWindow,872000);
+  cap=700000;await h.timers[0]();
+  const accepted=h.ctx.model;
+  assert.equal(accepted.contextWindow,272000);
+  assert.equal(accepted.maxContextWindow,700000);
+  assert.deepEqual(h.selections,[accepted]);
+
+  cap=256000;offline=true;await h.timers[0]();
+  assert.equal(h.ctx.model,accepted);
+  assert.equal(h.registry[0],accepted);
+  assert.deepEqual(h.selections,[accepted]);
+
+  offline=false;await h.timers[0]();
+  assert.equal(h.ctx.model.contextWindow,256000);
+  assert.equal(h.ctx.model.maxContextWindow,undefined);
+  assert.deepEqual(h.selections,[accepted,h.ctx.model]);
+});
 test('refresh ignores resolver identity without resolving credentials but retains header changes',async()=>{
   const h=harness(async()=>Response.json({data:[{id:'m'}]}));
   const handlers=new Map<string,Function>();let provider:any;let selections=0;let resolutions=0;
@@ -1113,6 +1139,65 @@ for(const latestRate of [3,5,1]) {
     assert.doesNotMatch(h.notices.at(-1)!,/pending|waiting for the session/i);
   });
 }
+for(const projection of [
+  {name:'the current standard window',window:272000,accept:true},
+  {name:'the verified extended window',window:700000,tiers:{standard:272000,extended:700000},accept:true},
+  {name:'a widened row without tier evidence',window:700000},
+  {name:'a different standard tier',window:700000,tiers:{standard:256000,extended:700000}},
+  {name:'an unrelated host window override',window:900000,tiers:{standard:272000,extended:900000}},
+  {name:'an unrelated price override despite matching tiers',window:700000,tiers:{standard:272000,extended:700000},price:1},
+  {name:'a stale maximum after the tiers collapse',window:256000,cap:256000,maximum:872000},
+] as const)test(`a queued refresh accepts only the current cache projection: ${projection.name}`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const id='relay/context';
+  let cap=872000,idle=true;
+  const h=harness(async()=>Response.json({data:[{
+    id,context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:cap,
+  }]}));
+  const registry=h.ctx.modelRegistry,refresh=registry.refreshDiscoverableProviders,find=registry.find;
+  registry.authStorage={credentials:{generation:1}};
+  registry.getProviderWebSearch=()=>h.provider?.webSearch;
+  let receipt:{provider:string;source:'provider'|'cache';status:'ok'|'cached';stale:boolean;models:string[];fetchedAt:number}|undefined;
+  registry.getProviderDiscoveryState=()=>receipt;
+  registry.refreshDiscoverableProviders=async(ids:string[],strategy:string)=>{
+    await refresh(ids,strategy);
+    receipt={provider:'omniroute',source:'provider',status:'ok',stale:false,models:[id],fetchedAt:Date.now()};
+  };
+  registry.find=(provider:string,id:string)=>{
+    const row=find(provider,id);
+    if(!row)return;
+    const {compat,...model}=row;
+    return {...model,compatConfig:compat,contextWindow:receipt?.source==='cache'?projection.window:model.maxContextWindow??model.contextWindow,
+      ...(receipt?.source==='cache' && 'maximum' in projection?{maxContextWindow:projection.maximum}:{}),
+      ...(receipt?.source==='cache' && 'price' in projection?{cost:{...model.cost,input:projection.price}}:{})};
+  };
+  if('tiers' in projection)registry.contextWindowTiers=()=>projection.tiers;
+  h.ctx.isIdle=()=>idle;
+  await h.install();
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  const selected=h.ctx.model=registry.find('omniroute',id);
+  assert.equal(selected.contextWindow,872000);
+
+  idle=false;cap='cap' in projection?projection.cap:700000;
+  await h.timers[0]();
+  assert.match(h.statuses.at(-1)!,/selected model pending/i);
+  assert.equal(h.ctx.model,selected);
+  const queued=[...h.timeouts.values()][0];
+  // Another manager installs a healthy cached projection of the same publication.
+  t.mock.timers.tick(1);
+  receipt={provider:'omniroute',source:'cache',status:'cached',stale:false,models:[id],fetchedAt:Date.now()};
+  idle=true;await queued();
+  if('accept' in projection){
+    assert.equal(h.ctx.model.contextWindow,projection.window);
+    assert.equal(h.ctx.model.maxContextWindow,700000);
+    assert.deepEqual(h.selections,[h.ctx.model]);
+  } else {
+    assert.equal(h.ctx.model,selected);
+    assert.deepEqual(h.selections,[]);
+  }
+  assert.doesNotMatch(h.statuses.at(-1)!,/pending/i);
+});
 test('[AUD-007] explicit refresh can replace a just-received last-good snapshot and rebind', {timeout:5000},async(t)=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
   let live=false;
