@@ -1,5 +1,16 @@
 # Changelog
 
+## [8.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.3...v8.0.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* Upgrade OMP to 19.9.0 or newer before loading this extension. Hosts on 19.8.10 through 19.8.16 can use extension 7.8.3.
+
+### Features
+
+* require OMP 19.9.0 and support Gemini Omni video controls ([#107](https://github.com/Actu4l-Human/omp-omniroute/issues/107)) ([1987b39](https://github.com/Actu4l-Human/omp-omniroute/commit/1987b395756a97b402592ecd26f0d4ec6b57eb68))
+
 ## [7.8.3](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.2...v7.8.3) (2026-12-29)
 
 
