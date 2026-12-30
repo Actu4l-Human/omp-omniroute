@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {measureContext,cacheLifetime,calibration} from '../src/context-metrics.ts';
+import {activeRates,measureContext,cacheLifetime,calibration} from '../src/context-metrics.ts';
 import type {ModelMetadata} from '../src/catalog.ts';
 import {createRequestObserver,type RequestRecord} from '../src/telemetry.ts';
 
@@ -107,6 +107,18 @@ test('prompt comparison requires reported cache fields even when OMP supplies ze
   };
   assert.equal(measure({input_tokens:1200,output_tokens:30,usage_evidence})?.reported,undefined);
   assert.deepEqual(measure({cache_read_input_tokens:0,cache_creation_input_tokens:0,usage_evidence}),{estimate:1000,reported:1200});
+});
+
+test('activeRates respects inclusive and exclusive thresholds and excludes unpriced or credit-metered rows',()=>{
+  const base={input:1,output:2,cacheRead:0.1,cacheWrite:1.25};
+  const tier={inputThreshold:80000,inputThresholdInclusive:false,input:4,output:8,cacheRead:0.4,cacheWrite:5};
+  const exclusive={pricingStatus:'estimated' as const,cost:{...base,longContext:tier}};
+  const inclusive={pricingStatus:'estimated' as const,cost:{...base,longContext:{...tier,inputThresholdInclusive:true}}};
+  assert.equal(activeRates(exclusive,80000),exclusive.cost);
+  assert.equal(activeRates(exclusive,80001),exclusive.cost.longContext);
+  assert.equal(activeRates(inclusive,80000),inclusive.cost.longContext);
+  assert.equal(activeRates({...exclusive,creditMetered:true},90000),undefined);
+  assert.equal(activeRates({...exclusive,pricingStatus:'unknown'},90000),undefined);
 });
 
 test('non-measurements are neutral but a measurement without comparable route or estimate breaks calibration',()=>{

@@ -144,26 +144,21 @@ export function modelRoleEvidence(model:Model,details:ModelMetadata):string {
 
 /** A host window is an effective policy value, not an upstream declaration or proof of usable input. */
 export function contextEvidence(details:ModelMetadata,model?:Model,activeWindow?:number|null,mappedMaximum?:number) {
-  const {limits,raw,appliedOverrides}=details;
+  const {limits,raw}=details;
   const declaredContext=positiveInt(raw?.context_length),declaredInput=positiveInt(raw?.max_input_tokens),
     declaredOutput=positiveInt(raw?.max_output_tokens);
   const mappedInput=limits?.maxInputTokens;
   const verifiedInputCap=declaredInput===undefined?mappedInput:mappedInput===undefined?declaredInput:Math.min(declaredInput,mappedInput);
   const window=positiveInt(activeWindow)??positiveInt(model?.contextWindow);
   const verifiedContext=!!(declaredContext || declaredInput || limits?.contextLength || limits?.maxInputTokens);
-  const explicitStandard=positiveInt(appliedOverrides?.context_length);
-  // An arbitrary host override is not fresh gateway evidence for a wider limit.
-  const verifiedMaximum=positiveInt(mappedMaximum);
-  // A separate input ceiling always wins. A declared standard window can be
-  // exceeded only by an independently mapped, verified maximum.
-  const advertisedMaximum=explicitStandard===undefined?declaredContext??limits?.contextLength:
-    Math.min(explicitStandard,declaredContext??Infinity);
-  const ceiling=verifiedMaximum===undefined?advertisedMaximum:Math.max(advertisedMaximum??0,verifiedMaximum);
+  const ceiling=positiveInt(mappedMaximum)??limits?.contextWindow??declaredContext;
   const usableInput=window!==undefined && verifiedContext?Math.min(window,verifiedInputCap??Infinity,ceiling??Infinity):undefined;
   const hostOutput=positiveInt(model?.maxTokens);
   const mappedOutput=limits?.maxTokens;
   const output=hostOutput??mappedOutput;
-  const outputCap=output===undefined?undefined:Math.min(output,declaredOutput??Infinity,limits?.maxOutputTokens??Infinity);
+  const outputWindow=usableInput??window;
+  const outputCap=output===undefined?undefined:Math.min(output,declaredOutput??Infinity,limits?.maxOutputTokens??Infinity,
+    outputWindow??Infinity);
   return {declaredContext,declaredInput,declaredOutput,verifiedInputCap,mappedWindow:limits?.contextWindow,mappedOutput,
     window,usableInput,outputCap,verifiedContext};
 }

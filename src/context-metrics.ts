@@ -18,6 +18,11 @@ const unverifiedPrompt:ContextMeasurement=Object.freeze({});
 export function isReplayedRequest(row:Pick<RequestRecord,'cacheHit'|'cacheStatus'|'cacheSyntheticLatency'|'idempotentReplay'>):boolean {
   return !!(row.cacheHit || row.cacheStatus==='hit' || row.cacheSyntheticLatency || row.idempotentReplay);
 }
+export function activeRates({pricingStatus,creditMetered,cost}:Pick<ModelMetadata,'pricingStatus'|'creditMetered'|'cost'>,inputTokens:number){
+  if(creditMetered || pricingStatus!=='estimated')return;
+  const tier=cost.longContext;
+  return tier && (inputTokens>tier.inputThreshold || tier.inputThresholdInclusive && inputTokens===tier.inputThreshold)?tier:cost;
+}
 export const tokenBuckets=['input','output','cacheRead','cacheWrite'] as const;
 export type TokenBucket=typeof tokenBuckets[number];
 
@@ -42,9 +47,9 @@ export function measureContext(row:RequestRecord,estimate:number|undefined,meta:
   const seconds=tierName==='long'?ttl?.long:tierName==='short'?ttl?.short:undefined;
   const end=Date.parse(row.finishedAt);
   if(seconds && Number.isFinite(end) && !row.accountFallbacks && !row.fallbackAttempts)result.expiresAt=end+1000*seconds;
-  if(meta.pricingStatus!=='estimated'||meta.creditMetered)return result;
-  const {cost,missingPriceFields}=meta,tier=cost.longContext;
-  const rates=tier && (reported>tier.inputThreshold||tier.inputThresholdInclusive&&reported===tier.inputThreshold)?tier:cost;
+  const rates=activeRates(meta,reported);
+  if(!rates)return result;
+  const {missingPriceFields}=meta;
   if(cacheRead && !missingPriceFields.includes('cacheRead'))result.readUsd=cacheRead*rates.cacheRead/1e6;
   if(cacheWrite && !missingPriceFields.includes('cacheWrite')){
     const flat=cacheWrite*rates.cacheWrite/1e6;

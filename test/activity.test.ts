@@ -10,16 +10,17 @@ import {createRequestObserver,sessionTag,type RequestRecord} from '../src/teleme
 import type {UsageInsights} from '../src/usage-insights.ts';
 
 const session='fixture-session',key='account-alpha-fixture',other='account-beta-fixture',baseUrl='https://localhost/v1';
-function fixture(){
+function fixture(data:readonly {id:string}[]=['slow','fast'].map(id=>({id,context_length:32000,pricing:{input:1,output:2},capabilities:{tool_calling:true}}))){
   const config=readConfig({OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_SESSION_SUMMARY:'true',OMNIROUTE_CACHE_WARMING:'economical',
     OMNIROUTE_SESSION_BUDGET_USD:'0.1',OMNIROUTE_DAILY_BUDGET_USD:'1',OMNIROUTE_BUDGET_GUARD:'block'});
-  const catalog=mapCatalog({data:['slow','fast'].map(id=>({id,context_length:32000,pricing:{input:1,output:2},capabilities:{tool_calling:true}}))},config);
+  const catalog=mapCatalog({data},config);
   const inspection=new RequestHistory().bind(session,'main'),notices:string[]=[];
-  let evidence:ReturnType<UsageInsights['signals']>;
-  const model={...catalog.models[0],provider:'omniroute',baseUrl},credentials={generation:1};
+  let evidence:ReturnType<UsageInsights['signals']>,usage:{tokens:number|null;contextWindow:number}|undefined;
+  const rows=catalog.models.map(row=>({...row,provider:'omniroute',baseUrl})),model={...rows[0]},credentials={generation:1};
   const authority={wire:session,owns:true},state={config,catalog,settingsUnreadable:false};
-  const ctx={sessionManager:{getSessionId:()=>session},model,models:{current:()=>model},hasUI:true,mode:'tui',agent:{kind:'main'},
-    modelRegistry:{authStorage:{credentials}},ui:{notify:(message:string)=>notices.push(message)}} as unknown as ExtensionContext;
+  const ctx={sessionManager:{getSessionId:()=>session},model,models:{current:()=>model,list:()=>rows},getContextUsage:()=>usage,
+    hasUI:true,mode:'tui',agent:{kind:'main'},modelRegistry:{authStorage:{credentials},isSelectorSuppressed:()=>false},
+    ui:{notify:(message:string)=>notices.push(message)}} as unknown as ExtensionContext;
   const provider={inspection,state,ownsSource:()=>authority.owns,ownsDiagnostics:()=>true,
     ownsCatalog:(value:string)=>value===key,wireSessionId:()=>authority.wire} as unknown as Registration;
   const activity=new Activity(provider,{signals:(value:string)=>value===key?evidence:undefined} as UsageInsights);
@@ -33,11 +34,36 @@ function fixture(){
       hasSecret:()=>false,current:()=>true,report:async(report:OperationReport)=>{value=report;},...extra} as Operation;
     await activityCommands.find(row=>row.name===name)!.run(op,'');assert.ok(value);return value;
   }
-  return {activity,ctx,notices,inspection,emit,report,config,model,state,authority,credentials,setEvidence:(value:typeof evidence)=>{evidence=value;}};
+  return {activity,ctx,notices,inspection,emit,report,config,model,rows,state,authority,credentials,
+    setContextUsage:(tokens:number|null,contextWindow:number)=>{usage={tokens,contextWindow};},setEvidence:(value:typeof evidence)=>{evidence=value;}};
 }
 const sample=(extra:Partial<RequestRecord>={}):RequestRecord=>({requestedModel:'slow',elapsedMs:1000,ttftMs:200,
   tokens:{output:80,cacheRead:120},cost:{source:'unknown'},outcome:'stop',observedResponses:1,
   startedAt:'2026-01-01T00:00:00.000Z',finishedAt:'2026-01-01T00:00:01.000Z',...extra});
+
+test('sustained same-route undercount warns against verified ceilings without changing compaction or using another key',async()=>{
+  const f=fixture();
+  f.setContextUsage(30000,32000);
+  for(let i=0;i<3;i++)f.activity.observe(f.inspection,sample({servedModel:'slow',measurement:{estimate:20000,reported:22000}}),key,session);
+  await f.emit('session_stop',{session_id:session,turn_id:'first'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,1);
+  assert.equal(f.model.contextWindow,32000);
+  // A widened models.yml window still warns against the verified 32k gateway ceiling.
+  f.model.contextWindow=64000;f.setContextUsage(30000,64000);
+  await f.emit('session_stop',{session_id:session,turn_id:'widened'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
+  // Post-compaction null counts and foreign gateway URLs do not trigger a warning.
+  f.setContextUsage(null,64000);
+  await f.emit('session_stop',{session_id:session,turn_id:'compacted'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
+  f.setContextUsage(30000,64000);f.model.baseUrl='https://other.invalid/v1';
+  await f.emit('session_stop',{session_id:session,turn_id:'foreign'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
+  f.model.baseUrl=baseUrl;
+  f.activity.observe(f.inspection,sample({servedModel:'slow',measurement:{estimate:20000,reported:22000}}),other,session);
+  await f.emit('session_stop',{session_id:session,turn_id:'second'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
+});
 
 test('model statistics use measured completions and compare only available, compatible alternatives',async()=>{
   const f=fixture(),i=f.inspection;
@@ -52,6 +78,40 @@ test('model statistics use measured completions and compare only available, comp
   assert.match(JSON.stringify((await f.report('requests performance')).notes),/fast.*lower median latency/);
   for(const context of [{catalogCurrent:()=>false},{spendSignals:{at:Date.now(),blockedModels:new Set(['fast'])}}]){
     assert.doesNotMatch(JSON.stringify((await f.report('requests performance',context)).notes),/lower median latency/);
+  }
+  f.rows[1].baseUrl='https://different-source.invalid';
+  assert.doesNotMatch(JSON.stringify((await f.report('requests performance')).notes),/lower median latency/);
+  f.rows.pop();
+  assert.doesNotMatch(JSON.stringify((await f.report('requests performance')).notes),/lower median latency/);
+});
+
+test('performance recommends verified alternatives that preserve the active window and fit current occupancy',async()=>{
+  const codex={id:'codex/gpt-6.3-astra',owned_by:'codex',api_format:'responses',context_window:272000,context_length:872000,
+    max_context_window:872000,max_input_tokens:872000,capabilities:{tool_calling:true}};
+  const claude={id:'cc/claude-sonnet-5-6',owned_by:'claude',context_length:500000,capabilities:{tool_calling:true}};
+  const shortClaude={...claude,context_length:320000},cappedCodex={...codex,max_input_tokens:350000},
+    unknownCodex={id:codex.id,api_format:'responses',capabilities:{tool_calling:true}};
+  for(const [source,alternative,activeWindow,projected,occupancy,expected] of [
+    [claude,codex,500000,872000,359809,true],
+    [claude,codex,500000,272000,359809,false],
+    [codex,claude,872000,500000,359809,false], // Fits today, but would downgrade the active window.
+    [codex,claude,272000,500000,359809,true],
+    [codex,shortClaude,272000,320000,359809,false], // Larger than the source window, but cannot fit the session.
+    [codex,shortClaude,272000,320000,300000,true],
+    [claude,cappedCodex,500000,872000,359809,false],
+    [claude,unknownCodex,500000,872000,359809,false],
+    [unknownCodex,claude,272000,500000,359809,false],
+  ] as const){
+    const f=fixture([source,alternative]);
+    f.setContextUsage(occupancy,activeWindow);
+    f.rows[1].contextWindow=projected;
+    for(let n=0;n<3;n++){
+      f.activity.observe(f.inspection,sample({requestedModel:source.id,elapsedMs:1800+n}),key,session);
+      f.activity.observe(f.inspection,sample({requestedModel:alternative.id,elapsedMs:400+n}),key,session);
+    }
+    const notes=(await f.report('requests performance')).notes!;
+    assert.equal(notes.some(note=>note.startsWith(`Consider ${alternative.id}: lower median latency.`)),expected,
+      `${source.id} (${activeWindow}) → ${alternative.id} (${projected}) at ${occupancy} tokens`);
   }
 });
 

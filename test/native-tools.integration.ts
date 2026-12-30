@@ -34,7 +34,7 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
   let command:Parameters<ExtensionAPI['registerCommand']>[1];
   let present:Parameters<ExtensionAPI['registerTranscriptPresenter']>[0]|undefined;
   let selected:typeof model|undefined;
-  const model={id:'example/chat',provider:'omniroute',kind:'chat',baseUrl:base};
+  const model={id:'example/chat',provider:'omniroute',kind:'chat',api:'openai-completions',baseUrl:base,contextWindow:256000,maxTokens:2048};
   let start:Function;
   const pi={zod,on(name:string,listener:(event:{agentId?:string})=>void){
       if(name==='agent_view_changed')focusChanges.push(listener);
@@ -55,8 +55,9 @@ async function fixture(flags:Record<string,string>,catalogExtras:Record<string,u
       sends.push(send);
     }};
   const ctx={mode:options.mode??'tui',hasUI:true,toolContext:{hasUI:true},cwd:options.cwd??process.cwd(),agent:{kind:'main'},isIdle:()=>false,
-    models:{current:()=>selected},sessionManager:{getSessionId:()=>session,getSessionFile:()=>options.file,ensureOnDisk:options.ensureOnDisk},
-    modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],find:()=>undefined,getApiKeyForProvider:async()=>active},
+    models:{current:()=>selected,list:()=>[model]},sessionManager:{getSessionId:()=>session,getSessionFile:()=>options.file,ensureOnDisk:options.ensureOnDisk},
+    modelRegistry:{getProviderWebSearch:()=>provider?.webSearch,getAvailable:()=>[model],find:()=>undefined,getApiKeyForProvider:async()=>active,
+      isSelectorSuppressed:()=>false},
     ui:{getLinkClicksAvailable:()=>false,notify:(message:string)=>notices.push(message),confirm:async(_title:string,message:string)=>{prompts.push(message);return true;},
       approve:async({full,session:grant,grants}:any)=>{
         prompts.push(full);if(grant||grants)throw new Error('no remembered grants');return 'once';}}} as unknown as ExtensionContext;
@@ -164,6 +165,19 @@ test('the native OMP tokenizer counts only supplied text, without a paid fallbac
   expect(h.notices.join(' ')).not.toMatch(/Hello world|private-fixture-session|fixture-dispatch-authority/);
   expect(h.calls).toEqual([]);expect(h.prompts).toEqual([]);expect(h.tools.size).toBe(0);
 });
+test('local token counting and the cached model tool use the same effective window without sending text',async()=>{
+  const h=await fixture({OMNIROUTE_AGENT_TOOLS:'read'});
+  Object.assign(h.ctx.models.current()!,{contextWindow:96000});
+  await h.dispatch('context count --reserve 10 -- Hello world!');
+  expect(JSON.parse(h.notices.at(-1)!).rows[0].cells).toEqual(['example/chat','OMP estimate','3','95997','95997']);
+  const result=await h.run('models',{query:'example/chat',contextMode:'effective',minContext:96000});
+  expect(result.isError).toBe(false);
+  expect(result.content[0].text).toContain('example/chat · chat · text, tools · 96000 ·');
+  expect((await h.run('models',{contextMode:'unrecognized'})).isError).toBe(true);
+  expect((await h.run('models',{source:'gateway',contextMode:'standard'})).isError).toBe(true);
+  expect(h.calls).toEqual([]);expect(h.prompts).toEqual([]);
+});
+
 test('local count preserves the same indentation and trailing whitespace as the input dialog',async()=>{
   const h=await fixture({});
   h.ctx.models.current()!.tokenizer='o200k';

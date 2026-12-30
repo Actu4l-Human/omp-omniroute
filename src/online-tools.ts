@@ -4,7 +4,8 @@ import {asRecord,GatewayError,SpecialtyPermissionError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import {comboOption,containsSecret,gatewayHost,invalidInput,providerOption,publicUrl,textArgs,textBytes} from './online-input.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
-import {countLocalText,preflightTarget,showPreflight} from './preflight.ts';
+import {countLocalText,preflightContext,preflightTarget,showPreflight} from './preflight.ts';
+import {contextFitter} from './model-windows.ts';
 import {credentialText,nonTextControls,stripDisplayControls} from './redaction.ts';
 
 const pageBytes=1024*1024;
@@ -100,27 +101,34 @@ const tokens:OperationCommand={
     const id=values.get('--model')??(active?.provider===PROVIDER?active.id:undefined)??
       (await op.input('omniroute chat model ID (from the model catalog)'))?.trim();
     if(!id)return;
-    const {exact:model,meta,selected,current}=preflightTarget(op,id);
+    const target=preflightTarget(op,id),{exact:model,mapped}=target;
     checkModel(op,model,mode!==undefined);
-    const entry=op.catalog.models.find(row=>row.id===model && row.kind==='chat');
-    const candidate=current?selected:op.ctx.modelRegistry.find(PROVIDER,model);
-    const live=candidate?.provider===PROVIDER && candidate.id===model && candidate.baseUrl===op.config.baseUrl?candidate:undefined;
-    const {limits}=meta;
-    const ceiling=limits?.contextWindow??positiveInt(live?.contextWindow)??positiveInt(entry?.contextWindow);
-    // If the catalog only knows the input limit, it does not know the total context window.
-    const context=limits?.contextLength??(limits?.maxInputTokens===undefined?ceiling:undefined);
-    const reserve=optionRange(values.get('--reserve'),'Output reserve',limits?.maxTokens??live?.maxTokens??entry?.maxTokens??0,0,Number.MAX_SAFE_INTEGER);
+    const fit=await contextFitter(op.ctx,op.profileDir);
+    if(!target.current())return;
+    const {host,limits,exactActive}=preflightContext(op,target,fit);
+    const tokenizer=host?.tokenizer??mapped?.tokenizer;
+    const current=()=>{
+      if(!target.current())return false;
+      if(exactActive)return true;
+      const next=preflightContext(op,target,fit);
+      return !!host===!!next.host && (next.host?.tokenizer??mapped?.tokenizer)===tokenizer &&
+        next.limits.window===limits.window && next.limits.usableInput===limits.usableInput && next.limits.outputCap===limits.outputCap;
+    };
+    const ceiling=limits.usableInput??(!host && limits.verifiedContext?limits.mappedWindow:undefined);
+    const total=positiveInt(target.meta.appliedOverrides?.context_length)??limits.declaredContext;
+    const reserve=optionRange(values.get('--reserve'),'Output reserve',limits.outputCap??0,0,Number.MAX_SAFE_INTEGER);
     const input=mode?await promptText(op,text):text || await op.input('Text to count locally in OMP (not sent to the gateway)');
     if(input===undefined || !op.current())return;
     validateText(op,input);
     const name=values.get('--out');
     await output(op,name,/\.json$/i);
-    if(!op.catalogCurrent())return;
+    if(!current())return;
     const notes=[`Output reserve: ${reserve} tokens. Negative headroom means the limit would be exceeded. Only the supplied text was counted.`];
+    if(limits.outputCap!==undefined && reserve>limits.outputCap)notes.push('Requested reserve exceeds the configured output cap.');
     let count:number,source:string;
     if(!mode){
-      const local=await countLocalText(input,live?.tokenizer??entry?.tokenizer);
-      if(!op.catalogCurrent())return;
+      const local=await countLocalText(input,tokenizer);
+      if(!current())return;
       count=local.tokens;source='OMP estimate';
       notes.push(`Local tokenizer: ${local.tokenizer??'OMP default (o200k)'}. No text sent. Provider tokenization and message overhead can differ.`);
       if(name && !await op.confirm('Save the local token estimate?',`Write only the count, model and limits to ${op.safe(name,220)}. No input text or gateway request.`))return;
@@ -128,19 +136,21 @@ const tokens:OperationCommand={
       const messages=mode==='messages';
       const description=messages?'The gateway may forward this text to the model provider, which may log or charge for it.':
         'The text leaves OMP for a gateway-local estimate; it is not sent to the model provider by this endpoint.';
-      if(!await op.confirm('Count input tokens?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text to the gateway (${gatewayHost(op)}) for ${op.safe(model,300)} (1 request). ${description} No session content or tools are included.${publication(op,name,'the token-count summary')}`)||!op.catalogCurrent())return;
-      const payload=asRecord(messages
-        ? await post(op,'messages/count_tokens',{model,messages:[{role:'user',content:input}]})
-        : await post(op,'responses/input_tokens',{model,input}));
-      if(!op.current())return;
+      if(!await op.confirm('Count input tokens?',`Send only ${Buffer.byteLength(input)} bytes of explicitly supplied text to the gateway (${gatewayHost(op)}) for ${op.safe(model,300)} (1 request). ${description} No session content or tools are included.${publication(op,name,'the token-count summary')}`)||!current())return;
+      const path=messages?'messages/count_tokens':'responses/input_tokens';
+      const body=messages?{model,messages:[{role:'user',content:input}]}:{model,input};
+      const payload=asRecord(await op.request(path,{method:'POST',body,maxBytes:128*1024},current));
+      if(!current())return;
       const value=payload?.input_tokens;
       if(typeof value!=='number'||!Number.isSafeInteger(value)||value<0||payload?.error)throw invalidResponse('The gateway returned an invalid token count.');
       count=value;
       source=!messages||payload?.source==='local'?'Gateway estimate':payload?.source==='provider'?'Provider count':'Gateway count';
     }
-    if(!limits?.contextLength && !limits?.maxInputTokens && ceiling!==undefined)notes.push('Headroom uses the configured model window; the upstream limit was not advertised.');
+    if(!current())return;
+    if(ceiling===undefined)notes.push('Input headroom is unknown without a verified window.');
+    else if(reserve && total===undefined)notes.push('The gateway did not report a total context length for the output reserve.');
     const headroom=ceiling===undefined?null:ceiling-count;
-    const afterReserve=context===undefined?null:Math.min(ceiling??context,context-reserve)-count;
+    const afterReserve=reserve===0?headroom:ceiling===undefined || total===undefined?null:Math.min(ceiling,total-reserve)-count;
     await show(op,{title:'omniroute token preflight',headers:['Model','Source','Input tokens','Input headroom','After output reserve'],
       rows:[{cells:[op.safe(model),source,String(count),String(headroom??'—'),String(afterReserve??'—')]}],notes},name,
     name===undefined?undefined:JSON.stringify({model,source,inputTokens:count,reserve,inputHeadroom:headroom,afterReserve},null,2)+'\n');
@@ -263,13 +273,18 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
   const truncated=!map&&asRecord(data.metadata)?.truncated===true;
   const truncationNotice='The gateway truncated the page content; it is incomplete.';
   if(screenshot){
-    const decoded=decodeScreenshot(data,screenshotFormat(name));
+    const expected=screenshotFormat(name);
+    const decoded=decodeScreenshot(data,expected);
     if(decoded){
       const notes=['Screenshot bytes are not displayed inline.'];
       if(truncated)notes.push(truncationNotice);
       await show(op,{title:'omniroute page screenshot',headers:['Format','Bytes'],rows:[{cells:[decoded.format,String(decoded.bytes.byteLength)]}],notes},
         name,name!==undefined?decoded.bytes:undefined);
       return;
+    }
+    if(expected){
+      const alternate=decodeScreenshot(data);
+      if(alternate)throw invalidResponse(`The gateway returned a ${alternate.format.toUpperCase()} screenshot, which does not match --out (${expected.toUpperCase()}). Choose a matching filename extension.`);
     }
     const remoteUrl=typeof data.screenshot_url==='string'?publicUrl(op,data.screenshot_url):undefined;
     if(remoteUrl){

@@ -81,7 +81,8 @@ function alternatives(op:CatalogView,host:RoleSettings,role:string,targets?:read
    !roleModelEligible(role,model,accepts,details)))continue;
   const efforts=model.reasoning&&!details.fixedEffort?concreteEfforts.filter(effort=>gatewayEfforts?.includes(effort) &&
    model.thinking?.efforts?.some(level=>level===effort)):[];
-  result.push({model,details,efforts,speeds:modules?.[5]?.supportedModelSpeeds?.(model)});
+  const fitted=settings && details.kind==='chat'?registry.fitContextWindow?.(model,settings)??model:model;
+  result.push({model:fitted,details,efforts,speeds:modules?.[5]?.supportedModelSpeeds?.(model)});
  }
  return result;
 }

@@ -142,7 +142,8 @@ async function gatewayResponse(request:Request){
     {id:'fixture-chat',type:'chat',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true},pricing:{input:1,output:2}},
     {id:'fixture-embedding',type:'embedding',context_length:8192},
     {id:'fixture-image',type:'image'},
-    {id:codexId,type:'chat',owned_by:'cx',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true}},
+    {id:codexId,type:'chat',owned_by:'cx',context_window:500000,max_context_window:872000,
+      context_length:872000,max_input_tokens:872000,max_output_tokens:1024,capabilities:{tool_calling:true}},
     {id:responsesId,type:'chat',owned_by:'cx',api_format:'responses',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true},pricing:{input:3,output:4}},
     {id:responsesAliasId,type:'chat',owned_by:'gh',supported_endpoints:['responses','ws:/responses'],context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true}},
     {id:claudeId,type:'chat',owned_by:'claude',context_length:8192,max_output_tokens:1024,capabilities:{tool_calling:true,reasoning:true,effort_tiers:['low','high']},pricing:{input:5,output:6}},
@@ -323,10 +324,31 @@ function checkChild(args:string[],stdout:string,stderr:string,code:number){
 async function checkMenu(args:string[],env:Record<string,string>,media:boolean){
   const before=calls.length;
   const options=['--mode','rpc','--model','omniroute/fixture-chat',...args];
+  if(!media){
+    // Load the staged helper in the child host, not through this runner's local SDK.
+    const probe=join(env.HOME,'window-scope-fixture.ts');
+    await writeFile(probe,`
+      import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
+      import {contextFitter} from './agent/extensions/omniroute/src/model-windows.ts';
+      export default function(pi){
+        pi.registerCommand('fixture-window-scope',{description:'Inspect the fixture child scope',async handler(_,ctx){
+          const settings=Settings.isolated({'compaction.modelThresholds':{'omniroute/${codexId}':600000},
+            'task.agentCompactionThresholdOverrides':{reviewer:180000}});
+          const model=ctx.modelRegistry.find('omniroute','${codexId}');
+          await withActiveSettings(settings,async()=>{
+            const scope={modelRegistry:ctx.modelRegistry,cwd:settings.getCwd()};
+            const fit=await contextFitter(scope,undefined,'task'),child=await contextFitter(scope,undefined,'reviewer');
+            ctx.ui.notify('Scoped windows: '+fit(model).contextWindow+' / '+child(model).contextWindow,'info');
+          });
+        }});
+      }`);
+    options.push('-e',probe);
+  }
   const prompts=[
     {id:'menu',message:'/omniroute help media',notice:/\/omniroute media|Unknown or unavailable action/},
     {id:'local-count',message:'/omniroute context count --model fixture-chat --reserve 0 -- Hello world!',notice:/OMP estimate/},
     {id:'mapping',message:'/omniroute model -- fixture-chat',notice:/"effectiveContext"/},
+    ...(!media?[{id:'windows',message:'/fixture-window-scope',notice:/Scoped windows: 872000 \/ 500000/}]:[]),
     {id:'preview',message:'/omniroute route roles preview clear',notice:/Configured resolution; session --models restrictions|preview.*unavailable/i},
     {id:'retired',message:'/omniroute-video generate private-fixture-marker',notice:/retired/},
   ];
@@ -617,6 +639,13 @@ async function exerciseCli(){
     assert.equal(state.slowModeSupported,true);
     assert.equal(state.planModeEnabled,false);
     assert.equal(state.extendedContextEnabled,false);
+    assert.equal(state.model?.contextWindow,500000);
+    for(const [mode,window] of [['on',872000],['off',500000]] as const){
+      await rpc.promptAndWait(`/extended-context ${mode}`,undefined,5000);
+      const fitted=await rpc.getState();
+      assert.equal(fitted.extendedContextEnabled,mode==='on');
+      assert.equal(fitted.model?.contextWindow,window);
+    }
     assert.equal(state.computerActive,false);
     assert.equal(state.dictationAvailable,false);
     assert.ok(!state.advisorEnabled || state.advisors.every(item=>!item.model || !('headers' in item.model)));

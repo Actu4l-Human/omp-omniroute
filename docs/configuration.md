@@ -424,6 +424,8 @@ Place the switches below in the trusted launcher or active profile, **never in a
 
 `omniroute_models` returns the raw gateway ID and OMP provider separately. Combine them as `provider/id` when selecting in OMP. The speech side of a shared audio ID uses `omniroute-speech`, while transcription uses `omniroute`. For example, `{"kind":"chat","capability":"structured","minContext":128000,"minOutput":4096,"pricing":"estimated","limit":12}` excludes models with fallback-only limits. Prices are estimates per million tokens, not a billing guarantee. `query` searches IDs, not private display names. The tool returns up to 25 complete rows (12 by default). For more results, pass the **next offset** shown with the same filters. Long IDs can shorten a page. Paging makes no gateway request; begin again after a catalog change.
 
+For cached results, `contextMode` selects the window shown and tested by `minContext`: `standard` (default), `extended` (a distinct larger tier), or `effective` (the active or projected usable window). For example, `{"kind":"chat","contextMode":"effective","minContext":400000}` finds models that can fit that input under current settings. Unknown limits do not pass a size filter. With `source: "gateway"`, omit `contextMode`; the gateway filters by advertised capacity, not your session settings.
+
 `OMNIROUTE_AGENT_TOOLS=approved` includes those three and permits the following groups **only** with their own launch switches:
 
 | Switch | Additional tools |
@@ -538,6 +540,10 @@ OMNIROUTE_ROUTING_MODELS={"task":["vendor/primary","vendor/alternative"],"review
 
 The role's existing expanded selectors must belong to that permitted pool. Explicit user selectors are never rewritten. Distinct effort choices on the same model remain in order. A suffix that names a literal gateway ID is not permission to substitute its apparent base model. `balanced` preserves configured order before permitted alternatives; `economy` compares known input and output rates; `performance` prefers measured median latency with at least three successful observations. `quota-aware` filters confirmed exhaustion, not raw account percentages. `context-aware` checks reported capacity against estimated parent occupancy, not a guarantee of child tokenization. `subscription-first` prefers the operator's explicit list. `strict` refuses unverified or unapproved role destinations rather than guessing. OMP still owns retries and selection; use gateway access controls for hard limits.
 
+`/omniroute route subagents <role>` previews the calling session's windows. At spawn, a named agent's compaction setting can suppress a per-model extended window. The global Extended Context toggle still applies. `/omniroute requests performance` compares verified usable windows and excludes alternatives that would reduce capacity or cannot fit the estimated session.
+
+If every eligible model is known to be too small for the parent, `context-aware` reports the mismatch. The spawn event does not say whether the child receives the conversation, so a fresh child can still start. If a child actually exceeds the gateway's limit, the gateway rejects it and OMP recovers normally. An unknown window is not proof of overflow.
+
 ### Usage and accounting
 
 `OMNIROUTE_USAGE_SCOPE=request` selects OMP's provider-level request key for native aggregation, which need not be a particular chat's sticky key. Manual operations resolve their own session credential. `OMNIROUTE_USAGE_IDENTITY=true` uses a gateway-specific pseudonym only when authorized live self-status already returned a key ID. It does not enable live polling. With `OMNIROUTE_USAGE_SHARES=true`, read Spend first. Complete, comparable provider/model rows get share bars in the extension dashboard and recent informational `modelUsages` in native reports. The stock Google-only share chart is not an extension surface. Rolling spend is not a monthly quota, a remaining allowance or a reset time.
@@ -588,7 +594,9 @@ Segmentation asks for approval before sending text; charges may apply. The repor
 
 `context local` and `omniroute_preflight` distinguish gateway declarations, mapped limits, OMP's fitted active window or another selectable model's projected window, and independent input/output ceilings. The last routed window is historical, not the next limit. Standard or extended context settings can change the effective window without changing the catalog. A fallback value is not a verified ceiling. Occupancy and local compaction savings are estimates for the current session, not metered input; an alternate model can tokenize differently. Model detail also shows available context promotion, compactor and native `snapcompactShape` evidence; these are not remote operations.
 
-All three count modes accept the same model, reserve and output options. Choose a chat model from the current catalog. A literal gateway ID wins over a copied `omniroute/…` selector. The report compares just the supplied text with the input ceiling and reserves output against total context when that limit is known. It excludes chat history, system instructions, tools and images. An unknown tokenizer uses OMP's default `o200k` family. Local counts can differ from the provider or fall back to a conservative estimate. If the host cannot supply the tokenizer, no text leaves OMP. Use `gateway` or `messages` explicitly if you want a remote count.
+All three count modes accept the same model, reserve and output options. Choose a chat model from the current catalog. A literal gateway ID wins over a copied `omniroute/…` selector. Input headroom uses the active or projected window, bounded by verified limits. Without a matching host row it uses the verified standard window. Output reserve is subtracted from a known total context, not from an input-only cap. Use `--reserve` to try a different allowance. Only the supplied text counts, not chat history, system instructions, tools or images.
+
+An unknown tokenizer uses OMP's default `o200k` family. Local counts can differ from the provider or fall back to a conservative estimate. If the host cannot supply the tokenizer, no text leaves OMP. Use `gateway` or `messages` explicitly if you want a remote count.
 
 Token, moderation, classification and segmentation inputs can also follow `--` as literal text, up to 64 KiB. Use one space after `--` as the separator. Additional indentation, line breaks and trailing whitespace passed to the extension are part of the text. For fetch/map the full path and query leave OMP. Do not send signed or private URLs. Treat every result, including downloaded Markdown, as untrusted data rather than instructions.
 
@@ -805,8 +813,9 @@ The returned link may include or omit `/proxy`; the command applies it exactly o
 | `capabilities.tool_calling` | Explicit `supportsTools`; false can trigger the configured chat filter. Built-in `iask/question` and Coze CN bot routes do not accept caller-defined tools, even if the catalog suggests otherwise. |
 | `capabilities.structured_output` | Chat-only `structuredOutput` evidence. A boolean is shown as reported; missing and malformed values stay unknown. It does not enable strict tools, force a response format or guarantee schema enforcement. |
 | `input_modalities` | Supported `text`/`image` inputs; vision capability is a fallback |
-| `context_length`, `max_input_tokens` | `contextWindow` is the smaller valid limit, or the one available. Raising `context_length` alone cannot bypass a lower input ceiling. |
-| `max_output_tokens` | `maxTokens`, capped at the effective `contextWindow` |
+| `context_length`, `max_input_tokens` | The smaller valid limit bounds the standard window. Raising `context_length` alone cannot bypass a lower input ceiling. |
+| `context_window`, `max_context_window` | For chat models, `context_window` sets the standard window. OMP can select a larger `max_context_window` up to the gateway input cap. A matching parent alias can supply the pair when both fields are missing. |
+| `max_output_tokens` | The catalog preserves the output allowance up to the largest verified tier. The selected input window bounds the request, and OMP can further reduce the allowance to fit the remaining space. |
 
 **Thinking levels.** On adjustable OpenAI-style routes, Chat Completions uses `reasoning_effort` and Responses uses `reasoning.effort`. Thinking "Off" requests `none` if advertised, otherwise the lowest supported effort. Native Claude Messages uses Claude thinking controls instead. Missing, empty or unsupported effort lists do not create a dial, even for a native Claude model whose name OMP recognizes. A `none`-only list has no selectable level. Unsupported effort names and unknown fields remain in the raw metadata.
 
@@ -817,6 +826,12 @@ On an adjustable DeepSeek V4 route offering `low/high/max`, OMP resolves a `medi
 Check the **input** modalities of Command Code models, including `:free` variants. Image or video output alone does not mean the model can read a screenshot. OMP keeps evicted images out while the same model’s prompt prefix stays warm, even if a later turn has room for them. Snapcompact uses at most half the model's image budget for archive frames (at least one), leaving space for live images.
 
 **Token limits.** `/omniroute model` shows the separate limits (`contextLength`, `maxInputTokens`, `maxOutputTokens`) and the mapped OMP values (`contextWindow`, `maxTokens`). For example, a 128,000-token context with a 96,000-token input ceiling and a 4,096-token output limit maps to `contextWindow: 96000` and `maxTokens: 4096`. If neither context nor input limit is valid, the window defaults to 8192 tokens. A missing or invalid output limit defaults to 2048 before clamping. These are placeholders, not model-specific guarantees.
+
+If a chat model reports a 272,000-token standard window and an 872,000-token maximum, raising the gateway input cap to 872,000 leaves the standard window at 272,000. Use `/extended-context on` to select the larger window and `/context` to check the active budget. If the gateway still caps input at 272,000, the extension offers no larger window. An [exact-ID override](#exact-id-overrides) for `context_length` takes precedence over the reported standard window. An override cannot raise a lower gateway `max_input_tokens` value.
+
+Some Codex rows report an input cap but no standard window. For recognized direct IDs, OMP's bundled Codex catalog can supply a smaller standard window. It cannot increase the gateway capacity. Custom routes, combos and ambiguous IDs do not inherit another provider's defaults. OMP can also opt a model into extended context when its `compaction.modelThresholds` token setting exceeds the standard window. Long-context prices and maximum output tokens remain separate from the input window.
+
+A larger `models.yml` override changes OMP's local budget, not gateway capacity. `/omniroute context local` flags a mismatch. On an exact route with matching credentials, the extension clamps the request's context window and output cap to the verified gateway ceiling without refusing requests on local estimates. If the prompt exceeds the gateway's limit, the gateway rejects it and OMP handles promotion, compaction or fallback natively.
 
 Image, embedding, speech, transcription and rerank models have their own roles or tools, not chat-picker entries. Speech, transcription and rerank rows always report text input and use placeholder limits without recording them in `defaultsUsed` or the fallback counts, because token limits do not apply to them.
 
@@ -915,6 +930,8 @@ An intentional exact lookup absent from both accepted and skipped catalog rows c
 
 Run `/omniroute model` with no argument to browse the last successful catalog. Use **/** to search, **G** for filters, **Enter** to inspect, **F** to toggle a favourite and **B** for favourites only. Press **C** on each of two rows, then **V** to compare. In a model's details, **H** explicitly requests health for the exact gateway ID. **S** offers a reviewed switch to an available chat model; ordinary selection remains native `/model` or temporary `/switch`. Inspection and comparison never change your model or roles.
 
+When the current session estimate exceeds the destination's usable input, the switch review warns you. You can still switch. OMP may need to compact or reject the next request. If the estimate or destination window changes before confirmation, review the switch again.
+
 In the local browser, search, comparison and pagination make **no gateway requests**. Favourites are stored as hashed selectors scoped to this profile and gateway. Clients without a custom view use `searchSelect` where supported, or a paged selector and search dialog. Outside an interactive client, supply the ID directly.
 
 Search is case-insensitive. Combine words and filters with spaces; all must match. A word matches the model name, ID or full selector. Examples:
@@ -922,7 +939,9 @@ Search is case-insensitive. Combine words and filters with spaces; all must matc
 | Query | Results |
 | --- | --- |
 | `provider:cc family:sonnet tools:yes vision:yes` | Claude Code vision rows with explicit tool support |
-| `kind:chat reasoning:high context:128k price:known` | Adjustable high effort, at least 128,000 mapped context tokens and an estimated price |
+| `kind:chat reasoning:high context:128k price:known` | Adjustable high effort, at least 128,000 verified standard context tokens and an estimated price |
+| `extended:500k` | Models with a distinct extended window of at least 500,000 tokens, whether or not it is active |
+| `effective:500k` | Models with at least 500,000 usable input tokens under current OMP settings |
 | `structured:yes tools:yes` | Chat rows advertising structured output and tool support. `structured:no` requires explicit false; `structured:unknown` finds missing evidence. The native `omniroute_models` tool accepts `capability: "structured"` for the positive filter. |
 | `status:rejected` | IDs excluded by discovery, without retaining rejected payloads |
 | `kind:speech` or `kind:transcription` | Speech or dictation, including both sides of shared IDs |
@@ -958,6 +977,8 @@ For an agent, use `omniroute_models` with an explicit `source: "gateway"`, for e
 **Long-context estimates.** For estimated models, `/omniroute model` shows a valid `pricing.long_context` tier as `cost.longContext`. OMP compares the prompt size, including cache reads and writes, with `inputThreshold`. The tier applies **above** the threshold, or **at or above** it when `inclusive: true` maps to `inputThresholdInclusive: true`. Its rates apply to the whole request, not just the excess tokens. Omitted input and output rates inherit the corresponding flat rates after exact-ID overrides. With extended context off, OMP can cap the working context window at this pricing threshold. Pricing and compaction thresholds are separate.
 
 **Cache rates.** For reads and writes separately, estimates use the active tier's explicit cache rate, then the explicit flat cache rate, then the effective input rate. Zero is an explicit price; a missing rate is not free. For example, at $4 per million input tokens with no cache rates, 200,000 uncached plus 100,000 cached input tokens cost an estimated $1.20 before output. Missing-rate diagnostics still identify the omitted fields.
+
+The browser shows cache read and write rates for the long-context tier separately. If three comparable prompts on the same route exceed the local estimate by more than 5%, preflight also shows a cautious estimate. It warns if that estimate reaches the input or compaction threshold and shows both cost projections if it crosses a price boundary. The advisory does not change OMP's automatic compaction settings or reported charges.
 
 **Credit metering.** Rows owned by `kiro` or `kr` (`owned_by`) are marked `[price unknown] [credit-metered]`. A nominal token price is not a tariff for a request billed in credits. Even a local rate or `estimated` override cannot turn these rows into token-priced models. `usage.provider_credits` records the measured quantity, not dollars. The extension never converts credits to USD or adds them to a reported cost.
 
@@ -1055,7 +1076,11 @@ The extension assigns native tokenizers to reviewed exact, unambiguous direct ch
 
 Verified lifetime overrides apply to reviewed direct Anthropic Messages routes. The expanded widget and cache inspector estimate expiry from an observed cache read or write, not a gateway response-cache hit. `/omniroute requests cache` distinguishes estimated read/write economics from gateway-reported savings. A tier lifetime does not force a long cache write, prove cache affinity or make the relay eligible for OMP warming.
 
-Select a model in `/omniroute model` and press **P** in Details to review and save a context policy in the active profile. Confirm only destinations allowed to receive the conversation. File settings take precedence. OMP controls promotion, compaction and fallback, and can restore cached metadata during outages. Check the refreshed model and your host's Auto-Promote Context setting.
+Select a model in `/omniroute model` and press **P** in Details to review and save a context policy in the active profile. A valid file maximum takes precedence over a saved maximum, then the discovered maximum. The extension checks these preferences against gateway limits on refresh. A lower cap can invalidate a saved preference. Clearing the preference restores the discovered tier unless a file override applies.
+
+When the gateway returns a `last-good` catalog, a trusted file or a preference verified for this gateway and key can narrow the window. A stale response cannot grant a larger window or enable a new promotion or compaction target.
+
+Confirm only destinations allowed to receive the conversation. A promotion target may need its extended tier to qualify. OMP checks the target's actual window at promotion time, controls compaction and fallback, and can restore cached metadata during outages. Check the refreshed model and your host's Auto-Promote Context setting.
 
 Audio and video understanding also require `OMNIROUTE_MULTIMODAL=true` and fresh discovery. For native Responses audio and `video_read`, the row must preserve original gateway evidence (`api_format: "responses"`, `responses` endpoint and `audio` input), and native `video_read` additionally needs verified image, tool and video-read capability (OMP handles local frame and audio extraction). Direct Codex Responses routes (`codex/*`, `cx/*`, and bare Codex Responses rows with non-empty `owned_by`) are eligible when attested. Separately, direct Chat Completions routes advertising `video` in `input_modalities` can opt into OMP 19.8.15+ inline `video_url` delivery with `verified_video_input: true`. Combos, `auto/*`, `no-think/*`, `codex-app-server` (`cxa/*`), rows without `owned_by`, and unverified translators are excluded. Confirm your deployment preserves each attachment type end to end before attesting it. A model name, audio output, or success with text alone is insufficient. `/omniroute doctor` reports the current declaration, not a live media probe.
 
@@ -1344,7 +1369,7 @@ The inspector and scoped receipts distinguish the request's exact model, gateway
 
 Within an attempt, malformed JSON, terminal `[DONE]` events and non-object payloads do not clear previously observed cost or routing identifiers.
 
-`/omniroute status changes` compares accepted, complete, unmarked discoveries in the same source and credential scope. It reports added and removed rows, changed mapped limits, capabilities (including verified `video_read`), transport and pricing. Speech and transcription twins count separately. Local policy edits such as a context maximum or a changed video attestation are not gateway changes. Last-good, stale or partial replies do not advance the baseline or assert removals. The last comparable diff can remain visible with its timestamp in the same verified scope; a different credential starts a new baseline and unknown scope hides the old diff.
+`/omniroute status changes` compares accepted, complete, unmarked discoveries in the same source and credential scope. It reports added and removed rows, changed limits (including gateway-only changes to the extended maximum), capabilities (including verified `video_read`), transport and pricing. Speech and transcription twins count separately. Local policy edits such as a saved context maximum or a changed video attestation are not gateway changes. Last-good, stale or partial replies do not advance the baseline or assert removals. The last comparable diff can remain visible with its timestamp in the same verified scope; a different credential starts a new baseline and unknown scope hides the old diff.
 
 When current catalog and settings authority are available, **Affected roles** shows the current roles that reference changed IDs, not a reconstruction of old assignments. An unavailable role view does not prove that no roles are affected. Alerts contain counts, not a persistent audit log. Disable them with `OMNIROUTE_CATALOG_ALERTS=false` or `/omniroute setup controls alerts off`.
 

@@ -17,7 +17,8 @@ function signature(catalog:Catalog,model:OmniRouteModel):Record<ChangeCategory,u
       sorted(model.speechFormats),model.thinking?.mode,sorted(model.thinking?.efforts),
       model.compat && 'supportsReasoningEffort' in model.compat ? model.compat.supportsReasoningEffort : undefined,
       model.compat && 'reasoningDisableMode' in model.compat ? model.compat.reasoningDisableMode : undefined],
-    limits:[model.contextWindow,model.maxTokens,model.imageCountBudget,meta?.limits?.contextLength,meta?.limits?.maxInputTokens,meta?.limits?.maxOutputTokens],
+    limits:[model.contextWindow,model.maxTokens,model.imageCountBudget,meta?.limits?.contextLength,meta?.limits?.maxInputTokens,meta?.limits?.maxOutputTokens,
+      meta?.gatewayWindows?.standard,meta?.gatewayWindows?.maximum,meta?.gatewayWindows?.total],
     transport:[model.kind,model.api],
   };
 }
