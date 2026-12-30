@@ -3,7 +3,8 @@ import {createHash} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {Agent} from '@oh-my-pi/pi-agent-core';
+import {Agent,Tokenizer,countContextOverrun} from '@oh-my-pi/pi-agent-core';
+import {createInitialAssistantMessage} from '@oh-my-pi/pi-ai/providers/assistant-stream';
 import {AuthStorage,isBillingCapUsageLimit,shouldSendServiceTier,streamSimple,type Context,type Effort,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
 import {status as errorStatus} from '@oh-my-pi/pi-ai/error';
 import {type} from '@oh-my-pi/omptype';
@@ -43,6 +44,59 @@ function chatReply(id:string,content:string,usage:Record<string,number>,model=pr
     frame({...chunk,choices:[{index:0,delta:{},finish_reason:'stop'}],usage})+'data: [DONE]\n\n';
   return new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-request-id':id}});
 }
+
+test('an oversized native override cannot send a clearly over-budget prompt, but a short prompt still works',async()=>{
+  const widened={...chat!,contextWindow:128000,maxTokens:32000};
+  const requests:Record<string,unknown>[]=[];
+  const stream=createOmniRouteStream({getSettings:()=>config,inputCeiling:()=>8192},builtins);
+  const options={apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async(input:RequestInfo|URL,init?:RequestInit)=>{
+    requests.push(await new Request(input,init).json() as Record<string,unknown>);
+    return chatReply('small','ok',{prompt_tokens:8,completion_tokens:1,total_tokens:9});
+  }};
+  const large=stream(widened,{messages:[{role:'user',content:' token'.repeat(10000),timestamp:1}]},options);
+  expect(await large.result()).toMatchObject({stopReason:'error',errorRequiresCompaction:true,errorMessage:expect.stringContaining('8192')});
+  expect(requests).toEqual([]);
+  const small=await stream(widened,context,options).result();
+  expect(small.stopReason).toBe('stop');
+  expect(requests).toHaveLength(1);
+  expect(requests[0].max_tokens??requests[0].max_completion_tokens).toBeLessThanOrEqual(8192);
+  expect(widened.contextWindow).toBe(128000);
+});
+
+test('local context guard counts visible tools and images without charging opaque reasoning or collapsed history as text',async()=>{
+  const model={...chat!,contextWindow:8192},tokenizer=new Tokenizer(model);
+  const tool={role:'toolResult',toolCallId:'call_one',toolName:'lookup',content:[{type:'text',text:' item'.repeat(10000)}],isError:false,timestamp:1} as const;
+  const assistant=createInitialAssistantMessage(model.api,model.provider,model.id);
+  assistant.content=[{type:'thinking',thinking:'',thinkingSignature:JSON.stringify({type:'reasoning',encrypted_content:'opaque'.repeat(12000)})}];
+  const picture={role:'user',timestamp:3,content:[{type:'image',data:pixelPng,mimeType:'image/png'}]} as const;
+  expect(tokenizer.countMessage({...picture,content:[...picture.content]})).toBeGreaterThan(0);
+  const adapter=createOmniRouteStream({getSettings:()=>config,inputCeiling:()=>8192},builtins);
+  const full:Context={messages:[{...tool,content:[...tool.content]},...context.messages]};
+  const compact:Context={messages:[assistant,{...tool,content:[...tool.content],collapsedAt:2},...context.messages]};
+  expect(countContextOverrun(compact,model,tokenizer)).toBeUndefined();
+  let attempts=0;
+  const options={apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async()=>{attempts++;return chatReply('ok','ok',{prompt_tokens:8,completion_tokens:1,total_tokens:9});}};
+  expect((await adapter(model,full,options).result()).errorRequiresCompaction).toBe(true);
+  expect((await adapter(model,{...context,tools:[{name:'lookup',description:' word'.repeat(10000),parameters:type({})}]},options).result()).errorRequiresCompaction).toBe(true);
+  expect(attempts).toBe(0);
+  expect((await adapter(model,compact,options).result()).stopReason).toBe('stop');
+  expect(attempts).toBe(1);
+});
+
+test('standard and extended requests bound the same declared output allowance to the selected window',async()=>{
+  const sent:number[]=[];
+  const stream=createOmniRouteStream({getSettings:()=>config},builtins);
+  for(const contextWindow of [8192,128000]){
+    const result=await stream({...chat!,contextWindow,maxTokens:32768},context,{apiKey:'fixture-key',maxTokens:32768,
+      signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+        const body=await new Request(input,init).json() as Record<string,number>;
+        sent.push(body.max_tokens??body.max_completion_tokens);
+        return chatReply('output','ok',{prompt_tokens:8,completion_tokens:1,total_tokens:9});
+      }}).result();
+    expect(result.stopReason).toBe('stop');
+  }
+  expect(sent).toEqual([8192,32768]);
+});
 
 test('only the credential on the authenticated POST scopes accounting; inspection-off omits it and the public record stays secret-free',async()=>{
   for(const inspectRequests of [true,false]){

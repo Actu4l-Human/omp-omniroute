@@ -41,6 +41,18 @@ const sample=(extra:Partial<RequestRecord>={}):RequestRecord=>({requestedModel:'
   tokens:{output:80,cacheRead:120},cost:{source:'unknown'},outcome:'stop',observedResponses:1,
   startedAt:'2026-01-01T00:00:00.000Z',finishedAt:'2026-01-01T00:00:01.000Z',...extra});
 
+test('sustained same-route undercount warns at turn end without changing compaction or using another key',async()=>{
+  const f=fixture();
+  f.setContextUsage(30000,32000);
+  for(let i=0;i<3;i++)f.activity.observe(f.inspection,sample({servedModel:'slow',measurement:{estimate:20000,reported:22000}}),key,session);
+  await f.emit('session_stop',{session_id:session,turn_id:'first'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,1);
+  assert.equal(f.model.contextWindow,32000);
+  f.activity.observe(f.inspection,sample({servedModel:'slow',measurement:{estimate:20000,reported:22000}}),other,session);
+  await f.emit('session_stop',{session_id:session,turn_id:'second'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,1);
+});
+
 test('model statistics use measured completions and compare only available, compatible alternatives',async()=>{
   const f=fixture(),i=f.inspection;
   for(let n=0;n<3;n++){

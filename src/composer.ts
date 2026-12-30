@@ -63,9 +63,11 @@ function* inspector(snapshot:ComposerSnapshot,prefix:string,mode:'normal'|'liter
     if(!label)continue;
     const value=mode==='normal' && label===model.id?modelArgument(label,isReserved):label;
     const meta=catalog.metadata.get(model.id),limits=meta?.limits;
-    const state=limits && (limits.contextLength || limits.maxInputTokens)?`${model.kind} · ${count.format(limits.contextWindow)} ctx`:model.kind;
+    const state=limits && (limits.contextLength || limits.maxInputTokens)?
+      `${model.kind} · ${count.format(limits.contextWindow)} ${model.maxContextWindow?'standard':'ctx'}`:model.kind;
     const details=[speech?'Speech companion':model.api];
     if(model.kind==='chat'){
+      if(model.maxContextWindow)details.push(`${count.format(model.maxContextWindow)} extended`);
       if(meta?.structuredOutput)details.push('structured output');
       if(model.reasoning && model.thinking?.efforts.length)details.push(`Reasoning efforts: ${model.thinking.efforts.join(', ')}`);
     }

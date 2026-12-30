@@ -1,5 +1,7 @@
 import {createAssistantMessageEventStream,resolveCacheRetention,type AssistantMessage,type AssistantMessageEventStream,type Model,type Api,type Context,type SimpleStreamOptions,type StreamOptions,type OpenAICompletionsOptions,type OpenAIResponsesOptions,type AnthropicOptions,type ProviderLatch} from '@oh-my-pi/pi-ai';
 import {hasResponsesVideoItems} from '@oh-my-pi/pi-ai/providers/openai-shared';
+import {createInitialAssistantMessage} from '@oh-my-pi/pi-ai/providers/assistant-stream';
+import {countContextOverrun,fitOutputTokensToContextWindow,Tokenizer} from '@oh-my-pi/pi-agent-core';
 import {guardRemoteCompactionReplay} from './compaction.ts';
 import * as defaultBuiltins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {usesChatControls} from './catalog.ts';
@@ -21,6 +23,8 @@ interface AdapterSettings extends RequestControls {
 interface AdapterDependencies {
   getSettings():AdapterSettings;
   getPricingStatus?(modelId:string):string|undefined;
+  /** Only for an overridden or child window requiring a per-request fit check. */
+  inputCeiling?(model:Model,key:string|undefined):number|undefined;
   getSessionId?():string|undefined;
   ownerTag?:string;
   isBackground?:boolean;
@@ -524,6 +528,30 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     return output;
   };
   return (model:Model<Api>,context:Context,options:StreamOptions={})=>{
+    const ceiling=deps.inputCeiling?.(model,options.apiKey);
+    if(ceiling && !options.signal?.aborted){
+      const window=Math.min(ceiling,model.contextWindow??ceiling);
+      const narrowed=model.contextWindow!==window;
+      if(narrowed)model={...model,contextWindow:window};
+      const tokenizer=new Tokenizer(model);
+      const overrun=countContextOverrun(context,model,tokenizer);
+      if(overrun!==undefined && overrun>window){
+        const blocked=createAssistantMessageEventStream();
+        const error=createInitialAssistantMessage(model.api,model.provider,model.id);
+        error.stopReason='error';
+        error.errorRequiresCompaction=true;
+        error.errorMessage=`OmniRoute: estimated prompt exceeds the verified ${window}-token input window. No request was sent. Compact or select a larger model.`;
+        blocked.push({type:'error',reason:'error',error});blocked.end();
+        return blocked;
+      }
+      if(narrowed){
+        const fitted=fitOutputTokensToContextWindow(model,context,options.maxTokens,tokenizer);
+        if(fitted.maxTokens!==undefined)options={...options,maxTokens:fitted.maxTokens};
+      }
+    }
+    if(model.contextWindow && model.maxTokens!==null && model.maxTokens>model.contextWindow)model={...model,maxTokens:model.contextWindow};
+    if(model.contextWindow && options.maxTokens!==undefined && options.maxTokens>model.contextWindow)
+      options={...options,maxTokens:model.contextWindow};
     if(model.api!=='anthropic-messages'&&typeof options.apiKey==='string'){
       model=withoutAuthorization(model);
       options=withoutAuthorization(options);

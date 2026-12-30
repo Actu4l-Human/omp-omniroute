@@ -211,6 +211,24 @@ test('identical last-good payload does not replace the selected model or authori
   assert.match(h.notices.at(-1)!,/No catalog changes observed/);
 });
 
+test('a marked fallback retains a restrictive maximum without enabling stale promotion or a larger tier',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-stale-window-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const overrides=join(root,'overrides.json'),id='relay/tiered';
+  await writeFile(overrides,JSON.stringify({[id]:{max_context_window:500000,context_promotion_target:'omniroute/relay/large'}}));
+  let stale=false,cap=872000;
+  const h=harness(async()=>Response.json({data:[{id,context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:cap},
+    {id:'relay/large',context_length:1000000}]},{headers:stale?{'X-OmniRoute-Catalog':'last-good'}:{}}),undefined,{OMNIROUTE_OVERRIDES_FILE:overrides});
+  await h.install();t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  assert.equal(h.registry[0].maxContextWindow,500000);
+  assert.equal(h.registry[0].contextPromotionTarget,'omniroute/relay/large');
+  stale=true;await h.timers[0]();
+  assert.equal(h.registry[0].maxContextWindow,500000);
+  assert.equal(h.registry[0].contextPromotionTarget,undefined);
+  cap=400000;await h.timers[0]();
+  assert.equal(h.registry[0].maxContextWindow,400000);
+});
 test('a fallback page retains the timestamped comparable diff and recovery compares to the unmarked roster',async t=>{
   let rows=['baseline'],fallback=false;
   const h=harness(async url=>{

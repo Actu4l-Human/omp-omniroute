@@ -83,6 +83,24 @@ test('changes to independent token ceilings are visible even when OMP limits sta
   const totalBound=(max_input_tokens:number)=>catalog([row('a',{context_length:4096,max_input_tokens})]);
   assert.deepEqual(diffCatalog(totalBound(8192),totalBound(16384))?.changed[0]?.categories,['limits']);
 });
+test('gateway tier changes include linked aliases, but local maximum preferences do not change discovery',()=>{
+  const source=row('cx/example',{owned_by:'codex',root:'example',context_window:8000,context_length:64000,max_input_tokens:64000});
+  const child=row('codex/example',{owned_by:'codex',root:'example',parent:source.id,context_length:64000,max_input_tokens:64000});
+  const snapshot=(maximum:number,local?:number)=>mapCatalog({data:[{...source,max_context_window:maximum},child]},config,
+    local?{[source.id]:{max_context_window:local}}:{},{fresh:true,trustedOverrides:true});
+  const a=snapshot(64000),b=snapshot(64000,16000);
+  assert.equal(diffCatalog(a,b),undefined);
+  assert.deepEqual(diffCatalog(b,snapshot(32000,16000))?.changed.map(({id,categories})=>[id,categories]),[
+    [source.id,['limits']],[child.id,['limits']],
+  ]);
+});
+test('a local standard override cannot conceal a reduced gateway total from tier change reports',()=>{
+  const snapshot=(total:number)=>mapCatalog({data:[row('tiered',{context_window:272000,max_context_window:872000,
+    context_length:total,max_input_tokens:872000})]},config,{tiered:{context_length:272000}});
+  const before=snapshot(872000),after=snapshot(500000);
+  assert.equal(after.models[0].maxContextWindow,500000);
+  assert.deepEqual(diffCatalog(before,after)?.changed,[{id:'tiered',name:'tiered',categories:['limits']}]);
+});
 test('[R28] only effective image-count budget changes appear as limits',()=>{
   const data=[row('vision',{capabilities:{vision:true}}),row('text')];
   const before=mapCatalog({data},{...config,imageCountBudget:20});

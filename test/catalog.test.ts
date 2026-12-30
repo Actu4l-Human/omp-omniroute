@@ -1062,12 +1062,13 @@ test('input and total ceilings bound context, preserving independent limits for 
   ]},config(),{override:{max_input_tokens:12000}});
   assert.deepEqual(result.models.map(m=>[m.id,m.contextWindow,m.maxTokens]),[
     ['bounded',10000,10000],['shorter-total',8000,4096],['input-only',24000,1],
-    ['override',12000,4096],['malformed',32000,4096],
+    ['override',9000,4096],['malformed',32000,4096],
   ]);
   assert.deepEqual(result.metadata.get('bounded')?.limits,{
     contextLength:32000,maxInputTokens:10000,maxOutputTokens:16000,contextWindow:10000,maxTokens:10000,
   });
-  assert.equal(result.metadata.get('override')?.limits?.maxInputTokens,12000);
+  assert.equal(result.metadata.get('override')?.appliedOverrides?.max_input_tokens,12000);
+  assert.equal(result.metadata.get('override')?.limits?.maxInputTokens,9000);
   assert.equal(result.metadata.get('override')?.raw.max_input_tokens,9000);
   assert.equal(result.metadata.get('malformed')?.limits?.maxInputTokens,undefined);
   assert.deepEqual(result.metadata.get('input-only')?.defaultsUsed,[]);
@@ -1253,14 +1254,107 @@ test('codex aliases inherit Responses transport along cycle-guarded parent chain
   ]);
 });
 
-test('emits native maxContextWindow from raw max_context_window when wider than contextWindow',()=>{
-  const astra=chat({id:'cx/gpt-6.3-astra',owned_by:'codex',root:'gpt-6.3-astra',api_format:'responses',supported_endpoints:['responses'],
-    context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:272000,max_output_tokens:128000});
-  const smaller=chat({id:'cx/small',context_length:64000,max_context_window:32000});
-  const {models}=mapCatalog({data:[astra,smaller]},config());
-  assert.equal(models[0].contextWindow,272000);
-  assert.equal(models[0].maxContextWindow,872000);
-  assert.equal(models[1].maxContextWindow,undefined);
+test('a larger gateway input ceiling preserves the standard chat window and bounds the extended one',()=>{
+  const tiers={context_window:272000,max_context_window:872000,context_length:872000,max_output_tokens:128000};
+  const {models,metadata}=mapCatalog({data:[
+    chat({...tiers,id:'codex/gpt-6.3-astra',max_input_tokens:872000}),
+    chat({...tiers,id:'partial',max_input_tokens:500000}),
+    chat({...tiers,id:'standard-only',max_input_tokens:272000}),
+    chat({...tiers,id:'restricted',max_input_tokens:64000}),
+    chat({...tiers,id:'short-total',context_length:64000}),
+    chat({id:'smaller',context_length:64000,max_context_window:32000}),
+    chat({id:'invalid',context_window:-1,max_context_window:2147483648}),
+    {id:'embedding',type:'embedding',...tiers,max_input_tokens:872000},
+  ]},config());
+  assert.deepEqual(models.map(m=>[m.id,m.contextWindow,m.maxContextWindow]),[
+    ['codex/gpt-6.3-astra',272000,872000],['partial',272000,500000],['standard-only',272000,undefined],
+    ['restricted',64000,undefined],['short-total',64000,undefined],['smaller',64000,undefined],
+    ['invalid',32000,undefined],['embedding',872000,undefined],
+  ]);
+  assert.equal(models[3].maxTokens,64000);
+  assert.deepEqual(metadata.get('codex/gpt-6.3-astra')?.limits,{
+    contextLength:872000,maxInputTokens:872000,maxOutputTokens:128000,contextWindow:272000,maxTokens:128000,
+  });
+});
+
+test('explicit window overrides take precedence over discovered tiers without lifting a gateway input cap',()=>{
+  const row=chat({context_window:8000,max_context_window:32000,max_input_tokens:24000});
+  const project=(override:object)=>mapCatalog({data:[row]},config(),{[row.id]:override},modelEvidence).models[0];
+  const pinned=project({context_length:12000,max_context_window:20000});
+  assert.equal(pinned.contextWindow,12000);
+  assert.equal(pinned.maxContextWindow,20000);
+  assert.equal(project({max_input_tokens:16000}).maxContextWindow,16000);
+  assert.equal(project({max_input_tokens:32000}).maxContextWindow,24000);
+});
+
+test('only a matching chat parent supplies missing window tiers, within the child limits',()=>{
+  const parent=chat({id:'cx/example',owned_by:'codex',root:'example',context_window:8000,max_context_window:32000});
+  const child=chat({id:'codex/example',owned_by:'codex',root:'example',parent:parent.id,max_input_tokens:16000});
+  const {models}=mapCatalog({data:[child,parent,{...child,id:'custom',custom:true},
+    {...child,id:'different',root:'other'},{...child,id:'foreign',owned_by:'other'},
+    {...child,id:'own',context_window:4000,max_context_window:12000},
+    {...child,id:'input-only',context_length:undefined},
+    {...child,id:'unknown',context_length:undefined,max_input_tokens:undefined},
+    {...child,id:'override'}]},config(),{override:{context_length:6000}});
+  assert.deepEqual(models.map(m=>[m.id,m.contextWindow,m.maxContextWindow]),[
+    ['codex/example',8000,16000],['cx/example',8000,32000],['custom',16000,undefined],
+    ['different',16000,undefined],['foreign',16000,undefined],['own',4000,12000],
+    ['input-only',8000,16000],['unknown',8192,undefined],['override',6000,16000],
+  ]);
+});
+
+test('a bare or effort alias can follow an explicit parent chain but cannot invent a tier from its name',()=>{
+  const root='gpt-6.3-astra';
+  const base={owned_by:'codex',root,context_length:872000,max_input_tokens:872000};
+  const parent={...base,id:`cx/${root}`,context_window:272000,max_context_window:872000};
+  const canonical={...base,id:`codex/${root}`,parent:parent.id};
+  const bare={...base,id:root,parent:canonical.id};
+  const variant={...base,id:`codex/${root}-high`,parent:canonical.id,max_input_tokens:500000};
+  const {models}=mapCatalog({data:[bare,canonical,parent,variant,{...variant,id:'codex/custom',custom:true},
+    {...variant,id:`codex/${root}-max`,parent:null},{...variant,id:'cx/unrelated',root:'other'}]},config());
+  assert.deepEqual(models.map(m=>[m.contextWindow,m.maxContextWindow]),[
+    [272000,872000],[272000,872000],[272000,872000],[272000,500000],
+    [500000,undefined],[500000,undefined],[500000,undefined],
+  ]);
+});
+
+test('a declared extended output allowance survives a small standard window and respects saved limits',()=>{
+  const row=chat({id:'relay/tiers',context_window:8192,context_length:128000,max_input_tokens:128000,
+    max_context_window:128000,max_output_tokens:32768});
+  const mapped=mapCatalog({data:[row]},config());
+  assert.equal(mapped.models[0].maxTokens,32768);
+  const limited=mapCatalog({data:[row]},config(),{[row.id]:{max_context_window:16000}},modelEvidence);
+  assert.equal(limited.models[0].maxTokens,16000);
+  assert.equal(limited.metadata.get(row.id)?.limits?.maxTokens,16000);
+});
+
+test('bundled Codex standards can split but never expand an exact gateway capacity',()=>{
+  const base={owned_by:'codex',api_format:'responses',context_length:872000,max_input_tokens:872000};
+  const mapped=mapCatalog({data:[
+    {...base,id:'codex/gpt-6.2-astra'}, {...base,id:'cx/gpt-6.2-sol',max_input_tokens:500000},
+    {...base,id:'cx/gpt-6.1-sol',max_input_tokens:640000}, {...base,id:'cx/gpt-6.1-terra',context_window:600000,max_context_window:700000},
+    {...base,id:'cx/gpt-6-astra',custom:true}, {...base,id:'codex/gpt-6.3-astra',root:'other'},
+    {...base,id:'codex/gpt-5.6-sol',owned_by:'combo'}, {...base,id:'cx/unknown'},
+    {...base,id:'cx/gpt-6.2-astra',context_length:undefined,max_input_tokens:undefined},
+  ]},config(),{}, {...modelEvidence,codexStandard:id=>id.endsWith('astra')?272000:500000});
+  assert.deepEqual(mapped.models.map(m=>[m.contextWindow,m.maxContextWindow]),[
+    [272000,872000],[500000,undefined],[500000,640000],[600000,700000],
+    [872000,undefined],[872000,undefined],[872000,undefined],[872000,undefined],[8192,undefined],
+  ]);
+  const exact={...base,id:'codex/gpt-6.2-astra'};
+  const cached=mapCatalog({lastGood:true,data:[exact]},config(),{},{...modelEvidence,fresh:false,codexStandard:()=>272000});
+  assert.equal(cached.models[0].contextWindow,272000);
+  assert.equal(cached.models[0].maxContextWindow,872000);
+  const duplicate=mapCatalog({data:[exact,exact]},config(),{},{...modelEvidence,codexStandard:()=>272000});
+  assert.equal(duplicate.models[0].contextWindow,872000);
+  assert.equal(duplicate.models[0].maxContextWindow,undefined);
+});
+
+test('a maximum alone cannot establish a default window, and a smaller input limit remains authoritative',()=>{
+  const {models}=mapCatalog({data:[{id:'unknown',max_context_window:500000},
+    {id:'capped',context_window:8000,context_length:16000,max_context_window:64000,max_input_tokens:12000}]},
+    config(),{capped:{context_length:50000,max_input_tokens:50000,max_context_window:51000}},modelEvidence);
+  assert.deepEqual(models.map(m=>[m.contextWindow,m.maxContextWindow]),[[8192,undefined],[12000,undefined]]);
 });
 
 test('untyped non-chat rows inherit canonical sibling type or skip cleanly instead of mapping as chat',()=>{

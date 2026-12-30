@@ -1,10 +1,13 @@
-import {PROVIDER,type ModelMetadata} from './catalog.ts';
+import type {Model} from '@oh-my-pi/pi-ai';
+import {PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import {modelTokenizers} from './model-metadata.ts';
 import {cacheLifetime} from './context-metrics.ts';
 import {explorerCommands} from './explorer.ts';
 import {GatewayError} from './gateway.ts';
 import {contextEvidence,exactHostModel,inspectedHostModel,lastRoutedWindow,localHostModels,modelCoolingDown,preservesWireId} from './model-diagnostics.ts';
 import {sameModel} from './model-switch.ts';
+import {contextFitter,type FitContextWindow} from './model-windows.ts';
+import {browseEffectiveInput,browseHostRows} from './model-inspector.ts';
 import {runGatewayModelTool} from './model-query.ts';
 import {modelQueryCapabilities,modelQueryKinds,modelQueryMaxLimit} from './model-query-input.ts';
 import {catalogCaveats,nativeTextLimit,type NativeAction} from './native-api.ts';
@@ -30,15 +33,40 @@ function rates({pricingStatus,creditMetered,cost}:ModelMetadata,inputTokens:numb
   return cost;
 }
 
-export function preflightTarget(op:Operation,model?:string){
+interface PreflightTarget {
+  exact:string;
+  meta:ModelMetadata;
+  selected:Model|undefined;
+  mapped:OmniRouteModel|undefined;
+  current:()=>boolean;
+}
+
+export function preflightTarget(op:Operation,model?:string):PreflightTarget{
   if(!op.catalogCurrent())throw new GatewayError('Refresh the live catalog before estimating costs.','config');
   const {ctx,catalog}=op,selected=ctx.models.current();
   const id=model?.trim() || (selected?.provider===PROVIDER?selected.id:undefined);
   const exact=id?.startsWith(`${PROVIDER}/`) && !catalog.metadata.has(id) && !catalog.rejections.has(id)?id.slice(PROVIDER.length+1):id;
   const meta=exact && catalog.metadata.get(exact);
   if(!exact || !modelId(op,exact) || !meta || meta.kind!=='chat')throw new GatewayError('Choose an exact visible omniroute chat model ID for preflight.','config');
-  const current=selected?.provider===PROVIDER && selected.id===exact;
-  return {exact,meta,selected,current};
+  const mapped=catalog.models.find(row=>row.id===exact && row.kind==='chat');
+  const {contextWindow,maxTokens,tokenizer}=selected??{};
+  const current=()=>{
+    if(!op.current() || !op.catalogCurrent() || op.catalog!==catalog)return false;
+    const live=ctx.models.current();
+    return sameModel(live,selected) && live?.contextWindow===contextWindow && live?.maxTokens===maxTokens && live?.tokenizer===tokenizer;
+  };
+  return {exact,meta,selected,mapped,current};
+}
+
+export function preflightContext(op:Operation,{exact,meta,selected,mapped}:PreflightTarget,fit:FitContextWindow,activeWindow?:number|null){
+  const sameSource=(row:Model)=>row.baseUrl===op.config.baseUrl && preservesWireId(row);
+  const active=inspectedHostModel(selected,exact,false,mapped?.api);
+  const exactActive=active && (active.kind??'chat')==='chat' && sameSource(active)?active:undefined;
+  const projected=!exactActive && mapped?exactHostModel(localHostModels(op.ctx,false),mapped,false,
+    row=>sameSource(row) && !modelCoolingDown(op.ctx,row)):undefined;
+  const host=exactActive??(projected && fit(projected));
+  const limits=contextEvidence(meta,host,exactActive?activeWindow:undefined,mapped?.maxContextWindow);
+  return {exactActive,host,limits};
 }
 
 /** A one-shot counter keeps OMP's short-fragment cache out of subsequent requests. */
@@ -58,31 +86,27 @@ export async function countLocalText(input:string,encoding:unknown){
 
 /** All numbers here come from OMP and the current key's catalog, not a tokenizer POST. */
 export async function showPreflight(op:Operation,model?:string,outputTokens?:number):Promise<void>{
-  const {ctx,catalog}=op,{exact,meta,selected}=preflightTarget(op,model);
-  const selectedNow=()=>ctx.models.current();
+  const {ctx}=op,target=preflightTarget(op,model),{exact,meta,selected}=target;
+  const fit=await contextFitter(ctx,op.profileDir);
+  if(!target.current())return;
   const usage=ctx.getContextUsage(),breakdown=await ctx.getContextBreakdown();
-  const live=selectedNow();
-  if(!op.current() || !op.catalogCurrent() || op.catalog!==catalog || !sameModel(live,selected) ||
-    live?.contextWindow!==selected?.contextWindow || live?.tokenizer!==selected?.tokenizer ||
-    breakdown?.model && !sameModel(breakdown.model,selected))return;
+  if(!target.current() || breakdown?.model && !sameModel(breakdown.model,selected))return;
   const tokens=breakdown?.usedTokens??usage?.tokens;
   if(!count(tokens))throw new GatewayError('The host has no current context estimate. No token-counting request sent.','config');
   const rows:OperationReport['rows']=[],notes:string[]=[];
   const add=(key:string,value:string|number)=>rows.push({cells:[key,String(value)]});
   add('Estimated context',tokens);
-  const mapped=catalog.models.find(row=>row.id===exact && row.kind==='chat');
-  const sameSource=(row:NonNullable<typeof selected>)=>row.baseUrl===op.config.baseUrl && preservesWireId(row);
-  const active=inspectedHostModel(live,exact,false,mapped?.api);
-  const exactActive=active && sameSource(active)?active:undefined;
-  const exactRow=exactActive??(mapped && exactHostModel(localHostModels(ctx,false),mapped,false,row=>sameSource(row) && !modelCoolingDown(ctx,row)));
+  const activeWindow=breakdown?.model && breakdown.contextWindow>0?breakdown.contextWindow:usage?.contextWindow;
+  const {exactActive,limits}=preflightContext(op,target,fit,activeWindow);
   if(exactActive?.tokenizer)add('OMP tokenizer',exactActive.tokenizer);
   const reading=op.activity?.calibration(exact,op.activityScope);
+  const cautious=exactActive && reading?.factor?Math.ceil(tokens*reading.factor):undefined;
   if(reading){
     const {latest,factor,affinityChanged}=reading;
     if(latest.estimate!==undefined)add('Last estimate → measured prompt',`${latest.estimate} → ${latest.reported} tokens`);
     if(affinityChanged)notes.push('Serving route changed. Earlier tokenizer estimates and prompt-cache affinity may no longer apply.');
-    if(factor && exactActive){
-      add('Cautious input estimate',Math.ceil(tokens*factor));
+    if(factor && cautious!==undefined){
+      add('Cautious input estimate',cautious);
       notes.push(`Three recent prompts exceeded their local estimates. Median difference: +${Math.round((factor-1)*100)}%. OMP’s limits are unchanged.`);
     }
     const ttl=cacheLifetime(latest);
@@ -99,12 +123,11 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
     for(const item of breakdown.categories)if(Object.hasOwn(categories,item.id)&&count(item.tokens))add(categories[item.id],item.tokens);
     if(count(breakdown.freeTokens))add('Active free tokens',breakdown.freeTokens);
     if(count(breakdown.thresholdTokens))add('Auto-compaction threshold',breakdown.thresholdTokens);
+    if(cautious!==undefined && count(breakdown.thresholdTokens) && tokens<breakdown.thresholdTokens && cautious>=breakdown.thresholdTokens)
+      notes.push('The cautious estimate reaches the auto-compaction threshold before the local count. Consider /compact before continuing.');
     if(count(breakdown.autoCompactBufferTokens))add('Compaction reserve',breakdown.autoCompactBufferTokens);
     if(count(breakdown.snapcompact?.savedTokens))add('Estimated local compaction savings',breakdown.snapcompact.savedTokens);
   }
-  const sameBreakdown=breakdown?.model && exactActive && sameModel(breakdown.model,exactActive);
-  const limits=contextEvidence(meta,exactRow,exactActive?(sameBreakdown && breakdown.contextWindow>0?breakdown.contextWindow:usage?.contextWindow):undefined,
-    mapped?.maxContextWindow);
   if(limits.declaredContext!==undefined)add('Gateway declared context length',limits.declaredContext);
   if(limits.declaredInput!==undefined)add('Gateway declared input cap',limits.declaredInput);
   if(limits.declaredOutput!==undefined)add('Gateway declared output cap',limits.declaredOutput);
@@ -113,6 +136,8 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
   if(limits.usableInput!==undefined){
     add('Usable input window',limits.usableInput);
     if(tokens>limits.usableInput)notes.push('Estimated context exceeds the usable input window.');
+    else if(cautious!==undefined && cautious>=limits.usableInput)notes.push('The cautious estimate reaches the usable input window. Compact or select a larger model.');
+    if(limits.window!==undefined && limits.window>limits.usableInput)notes.push('OMP’s configured window exceeds the verified input ceiling. Review your models.yml override.');
   }else notes.push('Effective input capacity is unknown. A mapped or host fallback is not a verified ceiling.');
   if(limits.outputCap!==undefined)add('Configured output cap',limits.outputCap);
   const last=lastRoutedWindow(op.requests,exact);
@@ -131,6 +156,15 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
     if(outputTokens!==undefined){
       add('Input + proposed output',amount((tokens*rate.input+outputTokens*rate.output)/1e6));
     }else add('Per 1,000 output tokens',amount(rate.output/1000));
+    if(cautious!==undefined){
+      const adjusted=rates(meta,cautious);
+      if(adjusted && adjusted!==rate){
+        notes.push('The cautious estimate crosses into long-context pricing for the entire request.');
+        add('Cautious input · uncached',amount(cautious*adjusted.input/1e6));
+        if(outputTokens!==undefined)add('Cautious input + proposed output',amount((cautious*adjusted.input+outputTokens*adjusted.output)/1e6));
+        else add('Cautious per 1,000 output tokens',amount(adjusted.output/1000));
+      }
+    }
     notes.push('Catalog estimate only. Excludes retries, cache effects and uncounted new input.');
   }else add('USD projection',meta.creditMetered?'Unknown · provider credits':meta.pricingStatus);
   await op.report({title:`omniroute · local preflight · ${exact}`,headers:['Measure','Value'],rows,notes});
@@ -143,7 +177,8 @@ export const inspectionActions:NativeAction[]=[{
     kind:{type:'string',enum:catalogToolKinds,description:`Cached kinds: ${cachedKinds.join(', ')}. Gateway kinds: ${modelQueryKinds.join(', ')}.`,optional:true},
     limit:{type:'integer',min:1,max:modelQueryMaxLimit,optional:true,description:'Cached: 1–25 (default 12). Gateway shortlist: 1–100 (default 20); shows at most 25 locally mapped IDs.'},
     offset:{type:'integer',min:0,max:10000,optional:true,description:'Cached only: skip matching rows (default 0). Use the next offset from the previous page.'},
-    minContext:{type:'integer',min:1,optional:true,description:'Require at least this many input tokens. Cached uses mapped evidence; gateway uses advertised context length.'},
+    contextMode:{type:'string',enum:['standard','extended','effective'],optional:true,description:'Cached only: mapped standard window (default), distinct extended tier, or usable input under current OMP settings.'},
+    minContext:{type:'integer',min:1,optional:true,description:'Require at least this many input tokens. Cached uses contextMode; gateway uses advertised context length.'},
     minOutput:{type:'integer',min:1,optional:true,description:'Cached only: require at least this many mapped output tokens, excluding fallback-only limits.'},
     maxOutput:{type:'integer',min:1,optional:true,description:'Gateway only: require an advertised maximum output capacity of at least this many tokens.'},
     pricing:{type:'string',enum:['estimated','unknown','variable'],optional:true,description:'Cached only: filter by pricing evidence. Estimated is not a final charge.'},
@@ -153,11 +188,15 @@ export const inspectionActions:NativeAction[]=[{
       description:`Gateway only: require every named capability: ${modelQueryCapabilities.join(', ')}.`}},
   async run(op,input){
     if(input.source==='gateway')return runGatewayModelTool(op,input);
-    const {query,kind,limit,offset,minContext,minOutput,pricing,capability}=input;
+    const {query,kind,limit,offset,minContext,minOutput,pricing,capability,contextMode='standard'}=input;
     if(Object.hasOwn(input,'capabilities') || Object.hasOwn(input,'maxOutput') || typeof limit==='number' && limit>25 ||
       kind!==undefined && !cachedKinds.some(candidate=>candidate===kind))
       throw new GatewayError('That filter is not available with the cached catalog source.','config');
-    const {catalog}=op,search=String(query??'').toLowerCase(),rows:OperationReport['rows']=[];
+    const {catalog,ctx}=op,search=String(query??'').toLowerCase(),rows:OperationReport['rows']=[];
+    const fit=contextMode==='effective'?await contextFitter(ctx,op.profileDir):undefined;
+    if(fit && (!op.current() || !op.catalogCurrent() || op.catalog!==catalog))return;
+    const lookup=fit?browseHostRows(specialty=>localHostModels(ctx,specialty),ctx.models.current(),row=>row.baseUrl===op.config.baseUrl):undefined;
+    const coolingDown=(row:Model)=>modelCoolingDown(ctx,row);
     const start=Number(offset??0),size=Number(limit??12);
     // Reserve room for the fixed title, headings and notes. Never cut a long
     // ID mid-row or skip matches that did not fit the tool's response budget.
@@ -168,7 +207,9 @@ export const inspectionActions:NativeAction[]=[{
       const meta=twin??catalog.metadata.get(model.id);
       if(!meta || meta.kind!==model.kind || pricing && meta.pricingStatus!==pricing)continue;
       const limits=meta.limits;
-      const window=limits?.contextLength || limits?.maxInputTokens?limits.contextWindow:undefined;
+      const window=fit?browseEffectiveInput({id:model.id,selector:`${twin?'omniroute-speech':PROVIDER}/${model.id}`,
+        speech:!!twin,model,details:meta},lookup,fit,coolingDown):
+        contextMode==='extended'?model.maxContextWindow:limits?.contextLength || limits?.maxInputTokens?limits.contextWindow:undefined;
       const output=limits?.maxOutputTokens?limits.maxTokens:undefined;
       if(typeof minContext==='number' && (!window || window<minContext) ||
         typeof minOutput==='number' && (!output || output<minOutput))continue;
@@ -188,7 +229,8 @@ export const inspectionActions:NativeAction[]=[{
     }
     const page=rows.length?` · ${start+1}–${start+rows.length}${more?` · Next offset: ${start+rows.length}`:''}`:'';
     await op.report({title:`omniroute · model catalog${page}`,
-      headers:['Gateway ID','Kind','Inputs and capabilities','Input window','USD/M input / output','Output cap','OMP provider'],rows,
+      headers:['Gateway ID','Kind','Inputs and capabilities',contextMode==='extended'?'Extended input window':
+        contextMode==='effective'?'Effective input window':'Standard input window','USD/M input / output','Output cap','OMP provider'],rows,
       empty:start?'No more matching public model IDs.':'No matching public model IDs.',
       notes:[...catalogCaveats]});
   },

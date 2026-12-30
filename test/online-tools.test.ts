@@ -16,13 +16,14 @@ const key='fixture-credential';
 function fixture(payload:unknown,options:{approve?:boolean;enabled?:boolean;occupied?:boolean;stale?:boolean;tool?:boolean}={}){
   const requests:{path:string;body:unknown}[]=[],approvals:string[]=[],reports:OperationReport[]=[],files=new Map<string,string>();
   let current=true;
-  const model={provider:'omniroute',id:'fixture-model',kind:'chat',contextWindow:80,maxTokens:20};
+  const model={provider:'omniroute',id:'fixture-model',kind:'chat',api:'openai-completions',baseUrl:'https://gateway.example/mounted/v1',contextWindow:80,maxTokens:20};
   const op={
     ctx:{model,models:{current:()=>model,list:()=>[]},getContextUsage:()=>({tokens:23,contextWindow:80}),getContextBreakdown:async()=>undefined,
       get sessionManager(){throw new Error('Session content must not be read');}},
     catalogCurrent:()=>true,
     requests:[],
-    catalog:{models:[model],metadata:new Map([[model.id,{kind:'chat',pricingStatus:'unknown',limits:{contextLength:100,maxInputTokens:80,contextWindow:80,maxTokens:20}}]]),
+    catalog:{models:[model],metadata:new Map([[model.id,{kind:'chat',pricingStatus:'unknown',raw:{context_length:100,max_input_tokens:80},
+      limits:{contextLength:100,maxInputTokens:80,contextWindow:80,maxTokens:20}}]]),
       rejections:new Map(),moderation:new Set(['mistral/mistral-moderation-latest'])},
     config:{baseUrl:'https://gateway.example/mounted/v1',onlineTools:options.enabled??true},
     fromTool:options.tool,
@@ -57,6 +58,39 @@ test('Responses estimates include true context headroom and send only explicitly
   assert.deepEqual(f.reports[0].rows[0].cells,['fixture-model','Gateway estimate','63','17','-3']);
   assert.deepEqual(JSON.parse(f.files.get('tokens.json')!),{model:'fixture-model',source:'Gateway estimate',inputTokens:63,
     reserve:40,inputHeadroom:17,afterReserve:-3});
+});
+
+test('counting uses the fitted input cap, never subtracts output from an input-only limit, and hides unknowns',async()=>{
+  const tiers={context_window:128000,max_context_window:256000,context_length:256000,max_input_tokens:256000,max_output_tokens:12000};
+  for(const [mode,window,fields,headroom,after] of [
+    ['gateway',64000,tiers,63977,63977],['messages',256000,tiers,255977,250977],
+    ['gateway',256000,{...tiers,max_input_tokens:60000},59977,59977],
+    ['gateway',20000,{context_window:100000},19977,null],['messages',20000,{max_input_tokens:80000},19977,null],
+    ['gateway',20000,{},null,null],
+  ] as const){
+    const h=fixture({input_tokens:23}),id='fixture-model';
+    const catalog=mapCatalog({data:[{id,...fields}]},readConfig({OMNIROUTE_BASE_URL:h.op.config.baseUrl}));
+    const selected={...catalog.models[0],provider:'omniroute',baseUrl:h.op.config.baseUrl,contextWindow:window,maxTokens:5000};
+    Object.assign(h.op,{catalog});
+    Object.assign(h.op.ctx.models,{current:()=>selected});
+    await h.run('context count',`${mode} --out count.json -- supplied text`);
+    const report=JSON.parse(h.files.get('count.json')!);
+    assert.equal(report.inputHeadroom,headroom);
+    assert.equal(report.afterReserve,after);
+    assert.doesNotMatch(h.files.get('count.json')!,/supplied text/);
+  }
+});
+
+test('a model switch during token-count approval cancels the upload',async()=>{
+  const h=fixture({input_tokens:23}),approve=h.op.confirm;
+  h.op.confirm=async(...args)=>{
+    const approved=await approve(...args);
+    Object.assign(h.op.ctx.models,{current:()=>undefined});
+    return approved;
+  };
+  await h.run('context count','gateway --reserve 0 -- supplied text');
+  assert.equal(h.approvals.length,1);
+  assert.deepEqual(h.requests,[]);assert.deepEqual(h.reports,[]);
 });
 
 test('remote counts preserve literal whitespace and review the exact bytes sent',async()=>{
@@ -584,6 +618,34 @@ test('local preflight distinguishes standard, extended, verified and observed wi
   }
 });
 
+test('cautious estimates warn at compaction, input and pricing boundaries without changing ordinary estimates',async()=>{
+  const h=capacityFixture(81000);
+  Object.assign(h.op,{activity:{calibration:()=>({latest:{estimate:75000,reported:81000},factor:1.08})}});
+  h.ctx.getContextBreakdown=async()=>({...h.breakdown(),usedTokens:75000});
+  await h.call('preflight',{outputTokens:1000});
+  const report=h.reports[0],facts=Object.fromEntries(report.rows.map(row=>row.cells));
+  assert.equal(facts['Cautious input estimate'],'81000');
+  assert.equal(facts['Input + proposed output'],'$0.077');
+  assert.equal(facts['Cautious input + proposed output'],'$0.332');
+  assert.match(report.notes!.join(' '),/long-context pricing/i);
+  assert.match(report.notes!.join(' '),/compaction threshold/i);
+  assert.match(report.notes!.join(' '),/usable input window/i);
+  await h.run('context local',h.other);
+  assert.doesNotMatch(JSON.stringify(h.reports[1]),/Cautious input/);
+});
+
+test('a projected destination tier change during review cancels the remote count before upload',async()=>{
+  const h=fixture({input_tokens:23});
+  const id='relay/other',config=readConfig({OMNIROUTE_BASE_URL:h.op.config.baseUrl});
+  const catalog=mapCatalog({data:[{id,context_window:8000,max_context_window:64000,context_length:64000}]},config);
+  const target={...catalog.models[0],provider:'omniroute',baseUrl:config.baseUrl};
+  Object.assign(h.op,{catalog,confirm:async()=>{target.contextWindow=64000;return true;}});
+  Object.assign(h.op.ctx,{modelRegistry:{isSelectorSuppressed:()=>false}});
+  Object.assign(h.op.ctx.models,{list:()=>[target]});
+  await h.run('context count',`gateway --model ${id} -- test`);
+  assert.deepEqual(h.requests,[]);assert.deepEqual(h.reports,[]);
+});
+
 test('preflight warns when the proposed output no longer fits the last real combo route, not a replay or the next route',async()=>{
   const h=capacityFixture(128000);
   const config=h.op.config;
@@ -602,6 +664,27 @@ test('preflight warns when the proposed output no longer fits the last real comb
     assert.equal(facts['USD projection'],'variable');
     assert.equal(report.notes!.some(note=>/output.*last routed window/i.test(note)),outputTokens>5000);
   }
+  assert.deepEqual(h.requests,[]);assert.deepEqual(h.approvals,[]);
+});
+
+test('cached model filters distinguish standard, extended and effective input from prices, output and routed history',async()=>{
+  const h=capacityFixture(32000),{config}=h.op;
+  const data=[{id:h.id,context_window:64000,max_context_window:128000,context_length:128000,max_input_tokens:128000,max_output_tokens:12000,
+    pricing:{input:1,output:2,long_context:{threshold:80000,inclusive:true,input:4,output:8}}},
+    {id:'auto/fixture',owned_by:'auto',context_window:64000,max_context_window:256000,context_length:256000,max_input_tokens:96000},
+    {id:'fixture/unknown'}];
+  Object.assign(h.op,{catalog:mapCatalog({data},config),requests:[{requestedModel:'auto/fixture',contextWindow:500000}]});
+  const cells=async(input:Record<string,unknown>)=>{
+    await h.call('models',{kind:'chat',...input});
+    return h.reports.at(-1)!.rows.map(({cells})=>[cells[0],cells[3]]);
+  };
+  assert.deepEqual(await cells({minContext:1}),[[h.id,'64000'],['auto/fixture','64000']]);
+  assert.deepEqual(await cells({contextMode:'extended',minContext:96000}),[[h.id,'128000'],['auto/fixture','96000']]);
+  assert.deepEqual(h.reports.at(-1)!.rows[0].cells.slice(4,6),['1 / 2 (tiered)','12000']);
+  assert.deepEqual(await cells({contextMode:'effective',minContext:32000}),[[h.id,'32000']]);
+  assert.deepEqual(await cells({contextMode:'effective',minContext:32001}),[]);
+  assert.deepEqual(await cells({query:'auto/',contextMode:'effective'}),[['auto/fixture','unknown']]);
+  await assert.rejects(h.call('models',{source:'gateway',contextMode:'standard'}),/not available.*gateway catalog/);
   assert.deepEqual(h.requests,[]);assert.deepEqual(h.approvals,[]);
 });
 

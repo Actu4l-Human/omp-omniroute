@@ -51,18 +51,21 @@ function saved(value:unknown){
   return entries;
 }
 function assignMaximum(catalog:Catalog,model:OmniRouteModel,limit:number){
-  const meta=catalog.metadata.get(model.id),ceiling=meta?.raw.max_input_tokens;
+  const meta=catalog.metadata.get(model.id),tiers=meta?.gatewayWindows;
   if(!meta?.limits || !Number.isSafeInteger(limit) || limit<=model.contextWindow || limit>2147483647 ||
     !meta.limits.contextLength && !meta.limits.maxInputTokens || meta.limits.maxInputTokens && limit>meta.limits.maxInputTokens ||
-    typeof ceiling==='number' && limit>ceiling)return false;
-  model.maxContextWindow=limit;return true;
+    tiers?.maximum && limit>tiers.maximum || tiers?.total && limit>tiers.total)return false;
+  model.maxContextWindow=limit;
+  model.maxTokens=Math.min(meta.limits.maxOutputTokens??2048,limit);
+  return true;
 }
 function eligible(source:OmniRouteModel,target:OmniRouteModel,field:Property,catalog:Catalog){
   if(source.kind!=='chat' || target.kind!=='chat' || source.id===target.id || !exact.test(target.id) || target.id.startsWith(prefix) ||
     target.supportsTools===false || catalog.metadata.has(prefix+target.id))return false;
   const limits=catalog.metadata.get(target.id)?.limits;
   if(!limits?.maxInputTokens && !limits?.contextLength)return false;
-  return field==='compactionModel' || target.contextWindow>(source.maxContextWindow??source.contextWindow) &&
+  // OMP checks the destination's fitted window against the session at promotion time.
+  return field==='compactionModel' || (target.maxContextWindow??target.contextWindow)>source.contextWindow &&
     source.input.every(kind=>target.input.includes(kind));
 }
 
@@ -71,19 +74,21 @@ function eligible(source:OmniRouteModel,target:OmniRouteModel,field:Property,cat
 export function projectModelPolicy(catalog:Catalog,choices:readonly Choice[]=[]){
   const indexed=new Map(catalog.models.filter(row=>row.kind==='chat').map(row=>[row.id,row]));
   const pending:Choice[]=[];
+  for(const choice of choices){
+    if(choice.field!=='maxContextWindow' || typeof choice.value!=='number')continue;
+    const source=indexed.get(choice.id);
+    if(source)assignMaximum(catalog,source,choice.value);
+  }
   for(const row of indexed.values()){
     const override=catalog.metadata.get(row.id)?.appliedOverrides;
+    if(override?.max_context_window!==undefined)assignMaximum(catalog,row,override.max_context_window);
+    const limits=catalog.metadata.get(row.id)?.limits;
+    if(limits)limits.maxTokens=row.maxTokens;
     if(!override)continue;
-    if(override.max_context_window!==undefined)assignMaximum(catalog,row,override.max_context_window);
     if(override.context_promotion_target)pending.push({id:row.id,field:'contextPromotionTarget',value:override.context_promotion_target});
     if(override.compaction_model)pending.push({id:row.id,field:'compactionModel',value:override.compaction_model});
   }
-  for(const item of choices){
-    const source=indexed.get(item.id);if(!source)continue;
-    if(item.field==='maxContextWindow'){
-      if(!source.maxContextWindow && typeof item.value==='number')assignMaximum(catalog,source,item.value);
-    }else pending.push(item);
-  }
+  for(const item of choices)if(item.field!=='maxContextWindow')pending.push(item);
   const edges=new Map<string,string[]>();
   for(const {id,field,value} of pending){
     if(field==='maxContextWindow' || typeof value!=='string' || !value.startsWith(prefix))continue;
@@ -106,12 +111,27 @@ export function projectModelPolicy(catalog:Catalog,choices:readonly Choice[]=[])
   }
 }
 
-export async function applyModelPolicy(catalog:Catalog,store:LocalStore,key:string,baseUrl:string){
+export async function applyModelPolicy(catalog:Catalog,store:LocalStore,key:string,baseUrl:string,restrictOnly=false){
   const entries=saved(await store.read('model-policy').catch(()=>undefined)).filter(entry=>
     credentialDigest(key,baseUrl,identity(entry))===entry.proof && !containsCredential(identity(entry),[key]));
   if(!entries.length)return;
-  // Re-evaluate file targets as well: a larger saved limit can invalidate a
-  // previous promotion, and a new compact target can introduce a cycle.
+  if(restrictOnly){
+    const limits=new Map<string,number>();
+    for(const entry of entries)if(entry.field==='maxContextWindow' && typeof entry.value==='number')limits.set(entry.id,entry.value);
+    for(const row of catalog.models){
+      const cap=limits.get(row.id);
+      if(row.kind!=='chat' || !cap || cap>=(row.maxContextWindow??row.contextWindow))continue;
+      const meta=catalog.metadata.get(row.id);
+      if(!meta?.limits || meta.appliedOverrides?.max_context_window!==undefined)continue;
+      if(cap>row.contextWindow)row.maxContextWindow=cap;
+      else {
+        row.contextWindow=meta.limits.contextWindow=cap;
+        delete row.maxContextWindow;
+      }
+      row.maxTokens=meta.limits.maxTokens=Math.min(row.maxTokens,cap);
+    }
+    return;
+  }
   for(const row of catalog.models){delete row.contextPromotionTarget;delete row.compactionModel;}
   projectModelPolicy(catalog,entries);
 }
@@ -128,7 +148,11 @@ export async function editModelPolicy(ctx:ExtensionContext,id:string,catalog:Cat
   const field=fields[actions.indexOf(action)];
   let value:string|number|undefined;
   if(field==='maxContextWindow'){
-    const answer=await ctx.ui.input('Verified maximum context (tokens)',String(source.contextWindow),{signal});
+    const file=catalog.metadata.get(id)?.appliedOverrides?.max_context_window;
+    if(file!==undefined && assignMaximum(catalog,{...source},file)){
+      ctx.ui.notify('The exact-ID file override sets this maximum. Change it there first.','warning');return;
+    }
+    const answer=await ctx.ui.input('Verified maximum context (tokens)',String(source.maxContextWindow??source.contextWindow),{signal});
     if(!answer || !live())return;
     if(!/^\d+$/.test(answer) || !assignMaximum(catalog,{...source},Number(answer))){ctx.ui.notify('Choose a verified larger window within the input limit.','warning');return;}
     value=Number(answer);

@@ -74,6 +74,30 @@ test('role preview displays projected usable input and distinguishes a role from
   }
 });
 
+test('a confirmed no-fit pool reports the parent mismatch without vetoing a fresh child or explicit selection',async()=>{
+  const patterns=[`omniroute/${longId}`,`omniroute/${backupId}`];
+  const h=longContextFixture(272000,longRow,600000);
+  const result=await h.run({patterns});
+  assert.match(result.note,/no.*fit.*parent/i);
+  assert.equal(result.block,undefined);
+  assert.deepEqual(result.model,patterns);
+  assert.equal(await h.run({patterns,modelRole:undefined}),undefined);
+  const unknown=longContextFixture(272000,{id:longId},600000);
+  assert.equal(await unknown.run({patterns}),undefined);
+});
+
+test('large rosters keep approved role order and reject a duplicate host row at the end',async()=>{
+  const h=fixture('context-aware','task',[longRow,backupRow],200000);
+  const selected=h.ctx.modelRegistry.getAvailable();
+  const rest=Array.from({length:4096},(_,i)=>({...selected[0],id:`other/${i}`}));
+  const rows=[...rest,...selected];
+  h.ctx.modelRegistry.getAvailable=()=>rows;
+  const patterns=[`omniroute/${longId}`,`omniroute/${backupId}`];
+  assert.deepEqual((await h.run({patterns})).model,patterns);
+  rows.push({...selected[0]});
+  assert.deepEqual((await h.run({patterns})).model,[patterns[1]]);
+});
+
 test('strict Vision routing does not treat advertised images on a legacy or unverified wire as eligible',async()=>{
   const h=fixture('strict','vision'),models=h.ctx.modelRegistry.getAvailable();
   Object.assign(models[0],{api:'omniroute-chat',input:['text','image']});

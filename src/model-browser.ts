@@ -188,7 +188,8 @@ function facts(choice:ModelChoice,registered:Model|undefined,selected:Model|unde
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);
     const tier=cost.longContext;
-    if(tier)rows.push(['Long context',`From ${tier.inputThresholdInclusive?'≥':'>'}${number.format(tier.inputThreshold)} input tokens: $${tier.input} in / $${tier.output} out per 1M`]);
+    if(tier)rows.push(['Long context',`From ${tier.inputThresholdInclusive?'≥':'>'}${number.format(tier.inputThreshold)} input tokens: $${tier.input} in / $${tier.output} out per 1M`],
+      ['Long-context cache',`$${tier.cacheRead} read / $${tier.cacheWrite} write per 1M`]);
   }
   rows.push(['Source',source],['OMP row',effective && !exact?'Wire ID overridden · not an exact choice':
     cooling?'Cooling down · not selectable here':registered?selected?'Active and available in OMP':'Available in OMP · session --models scope not verified':

@@ -533,6 +533,13 @@ export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:
     timeline.lastTurn=e.turn_id;activity.note(e.type,'Turn settled');
     if(!ctx.hasUI)return;
     const {samples,lastScope}=timeline,{sessionSummary,sessionBudgetUsd}=provider.state.config;
+    const model=ctx.models.current();
+    if(model && lastScope && !provider.state.lastGood && !provider.state.lastError){
+      const factor=activity.calibration(model.id,lastScope)?.factor;
+      const usage=factor && ctx.getContextUsage();
+      if(usage && factor && usage.contextWindow>0 && usage.tokens<usage.contextWindow && Math.ceil(usage.tokens*factor)>=usage.contextWindow)
+        ctx.ui.notify('omniroute: Recent prompt counts suggest the next turn may exceed the context window before automatic compaction. Use /compact or switch models.','warning');
+    }
     const totals=activity.totals(lastScope);
     if(sessionSummary)ctx.ui.notify(`omniroute · Session summary: ${samples.length} recent requests · ${samples.filter(s=>s.failed).length} failures. Last observed key: ${money(totals?.reportedUsd)} reported, ${money(totals?.estimatedUsd)} estimated separately.`,'info');
     if(sessionBudgetUsd && totals?.reportedUsd!==undefined && totals.reportedUsd>=sessionBudgetUsd)

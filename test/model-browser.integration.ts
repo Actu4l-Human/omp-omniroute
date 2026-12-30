@@ -57,8 +57,8 @@ interface Options {
 }
 async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],health,inspection,registry}:Options={}) {
   const catalog=mapCatalog({data:[...rows,...extra]},config);
-  const models=catalog.models.filter(model=>model.kind==='chat').map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,
-    identity:{class:model.id.startsWith('cc/')?'anthropic':'openai'}} as Model));
+  const models=catalog.models.filter(model=>model.kind==='chat').map(model=>registry?.find('omniroute',model.id)??
+    ({...model,provider:'omniroute',baseUrl:config.baseUrl,identity:{class:model.id.startsWith('cc/')?'anthropic':'openai'}} as Model));
   const start={id:'start',type:'message',parentId:null},entries=new Map<string,Leaf>([[start.id,start]]);
   const state:Harness['state']={live:true,credential:true,idle:true,session,models,accept:true,selected:models.find(model=>model.id===luna),
     effort:'low',openai:'default',rejectEffort:false,leaf:start};
@@ -114,9 +114,13 @@ async function contextDisplay(exercise:(h:Harness,settings:Settings)=>Promise<vo
   const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
     fetch:async()=>{throw new Error('Unexpected registry network');}});
   cfgExtendedContext.override(settings,false);
+  const data=[longModel,...extra];
   try{
-    await display(h=>exercise(h,settings),{registry,extra:[longModel,...extra]});
-  }finally{auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+    registry.registerProvider('omniroute',{baseUrl:config.baseUrl,apiKey:'fixture-browser-key',api:'openai-completions',
+      fetchDynamicModels:async()=>mapCatalog({data},config).models},root);
+    await registry.refreshRuntimeProviders('online');
+    await display(h=>exercise(h,settings),{registry,extra:data});
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 }
 
 function query(term:TestTerminal,value:string) {
@@ -257,6 +261,17 @@ test('context filters separate mapped tiers from verified active or projected in
     expect(screen()).toContain(longModel.name);
     expect(healthIds).toEqual([]);expect(switched).toEqual([]);
   },[capped]);
+});
+
+test('long-context cache rates remain distinct from ordinary cache prices',async()=>{
+  const id='relay/tiered-price';
+  await display(async({term,screen,resize})=>{
+    resize(180,40);query(term,id);term.press('enter');
+    const facts=allFacts(term,screen);
+    expect(facts).toContain('Cache estimate: $0.5 read / $2 write');
+    expect(facts).toContain('Long-context cache: $1 read / $4 write');
+  },{extra:[{id,pricing:{input:2,output:5,cached:0.5,cache_creation:2,
+    long_context:{threshold:80000,input:4,output:10,cached:1,cache_creation:4}}}]});
 });
 
 test('Gemini details add a conditional schema caution without changing the structured-output fact or making requests',async()=>{

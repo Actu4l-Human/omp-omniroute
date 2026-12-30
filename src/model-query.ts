@@ -3,6 +3,7 @@ import {catalogKind} from './catalog-row.ts';
 import {commandWords} from './command-args.ts';
 import {asRecord,GatewayError,type CatalogAvailability} from './gateway.ts';
 import {inspectLocalModel} from './model-inspector.ts';
+import {contextFitter} from './model-windows.ts';
 import {isQueryModelId,modelQueryDefaultLimit,validModelQuery} from './model-query-input.ts';
 import type {Operation,OperationReport} from './operations.ts';
 
@@ -68,8 +69,10 @@ function observedShortlistNote(availability:CatalogAvailability|undefined):strin
 async function drillIn(op:Operation,catalog:Catalog,selected:ShortlistRow):Promise<void>{
   const current=()=>!op.signal.aborted && op.current() && op.catalogCurrent() && op.catalog===catalog;
   if(!current() || !op.interactive || !selected.mappable)return;
+  const fitContextWindow=await contextFitter(op.ctx,op.profileDir);
+  if(!current())return;
   const requests=op.requests;
-  const entry=inspectLocalModel(op.ctx,catalog,selected,{baseUrl:op.config.baseUrl,current,availability:'current',
+  const entry=inspectLocalModel(op.ctx,catalog,selected,{baseUrl:op.config.baseUrl,current,availability:'current',fitContextWindow,
     latestInspection:()=>requests?.[0],getServiceTiers:op.getServiceTiers,requests});
   if(!entry?.details || !current())return;
   const {mapping,selector,details}=entry;
@@ -104,6 +107,7 @@ async function drillIn(op:Operation,catalog:Catalog,selected:ShortlistRow):Promi
       add('Gateway declared input cap',limits.declaredInput);
       add('Gateway declared output cap',limits.declaredOutput);
       add('Mapped input window',limits.verifiedContext?limits.mappedWindow:`${limits.mappedWindow} · fallback; not verified`);
+      add('Mapped extended window',mapping.maxContextWindow);
       add('Configured output cap',limits.outputCap);
       add(limits.source==='active'?'OMP active window':limits.source==='projection'?'OMP projected window':'OMP window',limits.window??'Unknown');
       add('Usable input window',limits.usableInput??'Unknown');
