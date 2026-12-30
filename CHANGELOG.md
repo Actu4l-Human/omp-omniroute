@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.0.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v8.0.0...v8.0.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* preserve verified context tiers across discovery, routing, and inspection ([#110](https://github.com/Actu4l-Human/omp-omniroute/issues/110)) ([df98f04](https://github.com/Actu4l-Human/omp-omniroute/commit/df98f04384577fbcc2ec319ab60345b3c674f89a))
+
 ## [8.0.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v7.8.3...v8.0.0) (2026-12-30)
 
 
