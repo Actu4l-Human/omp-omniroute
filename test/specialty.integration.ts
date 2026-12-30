@@ -11,6 +11,7 @@ import {createAgentSession,type AgentSession,type ExtensionAPI,type ProviderConf
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {mediaAvailability} from '@oh-my-pi/pi-coding-agent/tools/media/availability';
 import {runMediaSpeechAction} from '@oh-my-pi/pi-coding-agent/tools/media/speech';
@@ -65,6 +66,7 @@ const offAlias='no-think/cc/claude-opus-5-5',pinnedAlias='cc/claude-opus-5-5-hig
 const fixedRows=[offAlias,pinnedAlias].map(id=>({id,owned_by:'claude',type:'chat',
   capabilities:{reasoning:true,tool_calling:true,effort_tiers:['none','low','high']}}));
 const imageBudgetModel='fixture/vision-chat',retryModel='fixture/primary',soloModel='fixture/no-fallback',fallbackModel='fixture/fallback';
+const tieredFallback='fixture/tiered-fallback';
 const responsesVision='fixture/vision-responses';
 const data=[
   {id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
@@ -115,6 +117,7 @@ const data=[
   {id:responsesVision,type:'chat',custom:true,api_format:'responses',supported_endpoints:['chat','responses'],
     input_modalities:['text','image'],capabilities:{vision:true}},
   ...[retryModel,soloModel,fallbackModel].map(id=>({id,type:'chat',context_length:16000,max_output_tokens:2048})),
+  {id:tieredFallback,type:'chat',context_window:1024,max_context_window:16000,context_length:16000,max_input_tokens:16000,max_output_tokens:512},
   {id:'topaz/topaz-enhance',owned_by:'topaz',type:'image',input_modalities:['image'],output_modalities:['image']},
   {id:'openrouter/recraft/remove-background',owned_by:'openrouter',type:'image',input_modalities:['image'],output_modalities:['image']},
   {id:'untyped-image',supported_endpoints:['images-generations']},
@@ -358,6 +361,29 @@ for(const useFallback of [false,true]){
     }finally{refuseModelOnce=undefined;}
   },10000);
 }
+
+test('OMP retries on the first fallback whose selected context tier fits the conversation',async()=>{
+  try{
+    for(const extendedContext of [false,true]){
+      cfgExtendedContext.override(settings,extendedContext);
+      await registry.reapplyModelPolicies();
+      const start=chatRequests.length;
+      refuseModelOnce=retryModel;
+      await withCodingSession(retryModel,{extendedContext,'retry.enabled':true,'retry.maxRetries':1,'retry.baseDelayMs':1,
+        'retry.fallbackChains':{'omniroute/*':[`omniroute/${tieredFallback}`,`omniroute/${fallbackModel}`]}},async session=>{
+        await session.prompt(' test'.repeat(2400));
+        await session.waitForIdle();
+        const expected=extendedContext?tieredFallback:fallbackModel;
+        expect(chatRequests.slice(start).map(request=>request.model)).toEqual([retryModel,expected]);
+        expect(session.getLastAssistantMessage()).toMatchObject({model:expected,stopReason:'stop'});
+      });
+    }
+  }finally{
+    refuseModelOnce=undefined;
+    cfgExtendedContext.override(settings,false);
+    await registry.reapplyModelPolicies();
+  }
+},10000);
 
 test('a vision-only custom discovery overlay keeps its original Responses image wire',async()=>{
   const target=model(responsesVision);

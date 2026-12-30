@@ -53,6 +53,14 @@ test('model completions are exact and private or stale values never appear',()=>
   assert.deepEqual(values('context count','-- never-complete --m'),[]);
 });
 
+test('model suggestions distinguish the standard and extended windows without selecting a tier',()=>{
+  const data=[{id:'vendor/tiers',context_window:8000,context_length:64000,max_context_window:64000,max_input_tokens:32000}];
+  const catalog=mapCatalog({data},readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1'}));
+  const [suggestion]=complete('model','vendor/tiers',{...snapshot,catalog})!;
+  assert.match(suggestion.state??'',/8,?000 standard/);
+  assert.match(suggestion.description??'',/32,?000 extended/);
+});
+
 test('model suggestions respect local preflight, remote count and moderation ID rules',()=>{
   const longest='v/'.concat('x'.repeat(298));
   const ids=['vendor/chat','vendor/chat+v2','vendor/chat(fast)',longest,longest+'x','_invalid','home/model','CX/private-owner'];

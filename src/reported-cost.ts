@@ -21,6 +21,8 @@ interface AdapterSettings extends RequestControls {
 interface AdapterDependencies {
   getSettings():AdapterSettings;
   getPricingStatus?(modelId:string):string|undefined;
+  /** Verified gateway ceiling when an override widens the host context window. */
+  inputCeiling?(model:Model,key:string|undefined):number|undefined;
   getSessionId?():string|undefined;
   ownerTag?:string;
   isBackground?:boolean;
@@ -524,6 +526,11 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
     return output;
   };
   return (model:Model<Api>,context:Context,options:StreamOptions={})=>{
+    const ceiling=deps.inputCeiling?.(model,options.apiKey);
+    if(ceiling && (!model.contextWindow || model.contextWindow>ceiling))model={...model,contextWindow:ceiling};
+    if(model.contextWindow && model.maxTokens!==null && model.maxTokens>model.contextWindow)model={...model,maxTokens:model.contextWindow};
+    if(model.contextWindow && options.maxTokens!==undefined && options.maxTokens>model.contextWindow)
+      options={...options,maxTokens:model.contextWindow};
     if(model.api!=='anthropic-messages'&&typeof options.apiKey==='string'){
       model=withoutAuthorization(model);
       options=withoutAuthorization(options);

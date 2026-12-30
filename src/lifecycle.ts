@@ -354,13 +354,21 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       !Number.isFinite(fetchedAt) || !(fetchedAt>=lastSuccess && fetchedAt<=Date.now()))return 'invalid';
     const discovered=owner.catalog.models.find(model=>model.id===id),row=registry.find(PROVIDER,id);
     if(!discovered || !row || row.provider!==PROVIDER || row.id!==id || !isChat(row) || !isChat(discovered) ||
-      !isDeepStrictEqual(installedCompat(discovered),row.compatConfig))return 'invalid';
+      row.maxContextWindow!==discovered.maxContextWindow || !isDeepStrictEqual(installedCompat(discovered),row.compatConfig))return 'invalid';
     for(const key in discovered) {
-      if(key==='compat' || key==='name')continue; // OMP can normalize display names independently of identity.
+      // OMP can normalize the display name and apply the extended context policy.
+      if(key==='compat' || key==='name' || key==='contextWindow' || key==='maxContextWindow')continue;
       const field=key as keyof typeof discovered & keyof Model;
       if(!isDeepStrictEqual(discovered[field],row[field]))return 'invalid';
     }
-    return 'accepted';
+    const {contextWindow:standard,maxContextWindow:extended}=discovered;
+    const threshold=discovered.cost?.longContext?.inputThreshold;
+    const expectedStandard=standard!==undefined && threshold!==undefined && threshold<standard ? threshold : standard;
+    const expectedExtended=extended??(expectedStandard!==standard ? standard : undefined);
+    if(row.contextWindow===expectedStandard)return 'accepted';
+    if(expectedStandard===undefined || expectedExtended===undefined || row.contextWindow!==expectedExtended)return 'invalid';
+    const tiers=registry.contextWindowTiers?.(row);
+    return tiers && tiers.standard===expectedStandard && tiers.extended===expectedExtended?'accepted':'invalid';
   }
   function selectionTarget(ctx:ExtensionContext,selected:Model):Model|undefined {
     const row=chatRow(ctx,selected);

@@ -7,6 +7,7 @@ import {loadOverrides} from '../src/overrides.ts';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {applyModelPolicy,editModelPolicy} from '../src/model-policy.ts';
 import type {LocalStore} from '../src/local-store.ts';
+import type {ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid',OMNIROUTE_MULTIMODAL:'true'});
 const model={id:'relay/one',owned_by:'relay',custom:true,api_format:'responses',supported_endpoints:['responses'],context_length:8000,
@@ -100,6 +101,63 @@ test('policy targets require exact existing chat IDs and reject cycles, unverifi
   assert.equal(project({max_context_window:9000,max_input_tokens:8000}).maxContextWindow,undefined);
   const cycles=mapCatalog(payload,config,{[model.id]:{compaction_model:'omniroute/relay/two'},'relay/two':{compaction_model:'omniroute/relay/one'}},trusted);
   assert.ok(cycles.models.every(row=>!row.compactionModel));
+});
+
+test('saved windows override discovery, yield to a trusted file and cannot bypass a reduced gateway ceiling',async()=>{
+  const row={...model,context_window:8000,context_length:64000,max_context_window:64000,max_input_tokens:64000};
+  let stored:unknown,answer='32000',refreshes=0;
+  const store:LocalStore={read:async()=>stored,write:async()=>{},update:async(_name,fn)=>{stored=fn(stored);}};
+  const ctx={mode:'tui',hasUI:true,isIdle:()=>true,agent:{kind:'main'},ui:{select:async()=> 'Verified extended window',
+    input:async()=>answer,confirm:async()=>true,notify:()=>{}}};
+  const read=async(changes:object={},overrides:object={})=>{
+    const catalog=mapCatalog({data:[{...row,...changes}]},config,{[model.id]:overrides},trusted);
+    await applyModelPolicy(catalog,store,'selected-key',config.baseUrl);
+    return catalog;
+  };
+  // Only the interactive settings surface is needed for this offline picker.
+  const picker=ctx as unknown as ExtensionContext;
+  const edit=async()=>editModelPolicy(picker,model.id,await read(),store,{baseUrl:config.baseUrl,key:async()=>'selected-key',
+    refresh:async()=>{refreshes++;return true;}},new AbortController().signal);
+  await edit();
+  assert.equal((await read()).models[0].maxContextWindow,32000);
+  assert.equal((await read({},{max_context_window:48000})).models[0].maxContextWindow,48000);
+  assert.equal((await read({context_length:0})).models[0].maxContextWindow,32000);
+  assert.equal((await read({context_length:0},{max_context_window:48000})).models[0].maxContextWindow,48000);
+  assert.equal((await read({max_input_tokens:24000})).models[0].maxContextWindow,24000);
+  assert.equal((await read({max_context_window:16000})).models[0].maxContextWindow,16000);
+  assert.equal((await read({max_input_tokens:8000})).models[0].maxContextWindow,undefined);
+  for(const [activeKey,maximum,fileMax,expected] of [
+    ['selected-key',64000,undefined,32000],
+    ['different-key',64000,undefined,64000],
+    ['selected-key',16000,undefined,16000],
+    ['selected-key',64000,90000,32000],
+    ['selected-key',64000,4000,32000],
+    ['selected-key',64000,48000,48000],
+  ] as const){
+    const overrides=fileMax===undefined?{}:{[model.id]:{max_context_window:fileMax}};
+    const stale=mapCatalog({data:[{...row,max_context_window:maximum}],lastGood:true},config,overrides,{trustedOverrides:true,fresh:false});
+    await applyModelPolicy(stale,store,activeKey,config.baseUrl,true);
+    assert.equal(stale.models[0].contextWindow,8000);
+    assert.equal(stale.models[0].maxContextWindow,expected);
+    assert.equal(stale.models[0].contextPromotionTarget,undefined);
+  }
+  const raisedStandard=mapCatalog({data:[{...row,context_window:40000,max_context_window:64000}],lastGood:true},config);
+  await applyModelPolicy(raisedStandard,store,'selected-key',config.baseUrl,true);
+  assert.equal(raisedStandard.models[0].contextWindow,40000);
+  assert.equal(raisedStandard.models[0].maxContextWindow,64000);
+  answer='70000';await edit();
+  assert.equal(refreshes,1);
+  assert.equal((await read()).models[0].maxContextWindow,32000);
+});
+
+test('a compatible promotion can require the destination extended tier, with actual fit left to OMP',()=>{
+  const source={id:'claude/source',context_length:500000};
+  const target={id:'codex/target',context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:872000};
+  const selector=`omniroute/${target.id}`;
+  const promote=(cap:number)=>mapCatalog({data:[source,{...target,max_input_tokens:cap}]},config,
+    {[source.id]:{context_promotion_target:selector}},trusted).models[0].contextPromotionTarget;
+  assert.equal(promote(872000),selector);
+  assert.equal(promote(400000),undefined);
 });
 
 test('browser preferences bind the exact gateway and credential, revalidate before write and refresh only after approval',async()=>{

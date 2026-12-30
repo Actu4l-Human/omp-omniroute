@@ -211,6 +211,24 @@ test('identical last-good payload does not replace the selected model or authori
   assert.match(h.notices.at(-1)!,/No catalog changes observed/);
 });
 
+test('a marked fallback retains a restrictive maximum without enabling stale promotion or a larger tier',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-stale-window-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const overrides=join(root,'overrides.json'),id='relay/tiered';
+  await writeFile(overrides,JSON.stringify({[id]:{max_context_window:500000,context_promotion_target:'omniroute/relay/large'}}));
+  let stale=false,cap=872000;
+  const h=harness(async()=>Response.json({data:[{id,context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:cap},
+    {id:'relay/large',context_length:1000000}]},{headers:stale?{'X-OmniRoute-Catalog':'last-good'}:{}}),undefined,{OMNIROUTE_OVERRIDES_FILE:overrides});
+  await h.install();t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  assert.equal(h.registry[0].maxContextWindow,500000);
+  assert.equal(h.registry[0].contextPromotionTarget,'omniroute/relay/large');
+  stale=true;await h.timers[0]();
+  assert.equal(h.registry[0].maxContextWindow,500000);
+  assert.equal(h.registry[0].contextPromotionTarget,undefined);
+  cap=400000;await h.timers[0]();
+  assert.equal(h.registry[0].maxContextWindow,400000);
+});
 test('a fallback page retains the timestamped comparable diff and recovery compares to the unmarked roster',async t=>{
   let rows=['baseline'],fallback=false;
   const h=harness(async url=>{
@@ -807,6 +825,32 @@ test('refresh rebinds changed metadata only while idle after successful discover
   assert.equal(selections,1);assert.equal(ctx.model,selected);
   await handlers.get('session_shutdown')!({},ctx);
 });
+test('idle refresh applies lower gateway context caps but retains the accepted windows during an outage',async t=>{
+  let cap=872000,offline=false;
+  const h=harness(async()=>offline?new Response(null,{status:503}):Response.json({data:[{
+    id:'relay/context',context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:cap,
+  }]}));
+  await h.install();
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  h.ctx.model=h.registry[0];
+  assert.equal(h.ctx.model.maxContextWindow,872000);
+  cap=700000;await h.timers[0]();
+  const accepted=h.ctx.model;
+  assert.equal(accepted.contextWindow,272000);
+  assert.equal(accepted.maxContextWindow,700000);
+  assert.deepEqual(h.selections,[accepted]);
+
+  cap=256000;offline=true;await h.timers[0]();
+  assert.equal(h.ctx.model,accepted);
+  assert.equal(h.registry[0],accepted);
+  assert.deepEqual(h.selections,[accepted]);
+
+  offline=false;await h.timers[0]();
+  assert.equal(h.ctx.model.contextWindow,256000);
+  assert.equal(h.ctx.model.maxContextWindow,undefined);
+  assert.deepEqual(h.selections,[accepted,h.ctx.model]);
+});
 test('refresh ignores resolver identity without resolving credentials but retains header changes',async()=>{
   const h=harness(async()=>Response.json({data:[{id:'m'}]}));
   const handlers=new Map<string,Function>();let provider:any;let selections=0;let resolutions=0;
@@ -1113,6 +1157,109 @@ for(const latestRate of [3,5,1]) {
     assert.doesNotMatch(h.notices.at(-1)!,/pending|waiting for the session/i);
   });
 }
+for(const projection of [
+  {name:'the current standard window',window:272000,accept:true},
+  {name:'the verified extended window',window:700000,tiers:{standard:272000,extended:700000},accept:true},
+  {name:'a widened row without tier evidence',window:700000},
+  {name:'a different standard tier',window:700000,tiers:{standard:256000,extended:700000}},
+  {name:'an unrelated host window override',window:900000,tiers:{standard:272000,extended:900000}},
+  {name:'an unrelated price override despite matching tiers',window:700000,tiers:{standard:272000,extended:700000},price:1},
+  {name:'a stale maximum after the tiers collapse',window:256000,cap:256000,maximum:872000},
+] as const)test(`a queued refresh accepts only the current cache projection: ${projection.name}`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const id='relay/context';
+  let cap=872000,idle=true;
+  const h=harness(async()=>Response.json({data:[{
+    id,context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:cap,
+  }]}));
+  const registry=h.ctx.modelRegistry,refresh=registry.refreshDiscoverableProviders,find=registry.find;
+  registry.authStorage={credentials:{generation:1}};
+  registry.getProviderWebSearch=()=>h.provider?.webSearch;
+  let receipt:{provider:string;source:'provider'|'cache';status:'ok'|'cached';stale:boolean;models:string[];fetchedAt:number}|undefined;
+  registry.getProviderDiscoveryState=()=>receipt;
+  registry.refreshDiscoverableProviders=async(ids:string[],strategy:string)=>{
+    await refresh(ids,strategy);
+    receipt={provider:'omniroute',source:'provider',status:'ok',stale:false,models:[id],fetchedAt:Date.now()};
+  };
+  registry.find=(provider:string,id:string)=>{
+    const row=find(provider,id);
+    if(!row)return;
+    const {compat,...model}=row;
+    return {...model,compatConfig:compat,contextWindow:receipt?.source==='cache'?projection.window:model.maxContextWindow??model.contextWindow,
+      ...(receipt?.source==='cache' && 'maximum' in projection?{maxContextWindow:projection.maximum}:{}),
+      ...(receipt?.source==='cache' && 'price' in projection?{cost:{...model.cost,input:projection.price}}:{})};
+  };
+  if('tiers' in projection)registry.contextWindowTiers=()=>projection.tiers;
+  h.ctx.isIdle=()=>idle;
+  await h.install();
+  t.after(()=>h.handlers.get('session_shutdown')!({},h.ctx));
+  await h.handlers.get('session_start')!({},h.ctx);
+  const selected=h.ctx.model=registry.find('omniroute',id);
+  assert.equal(selected.contextWindow,872000);
+
+  idle=false;cap='cap' in projection?projection.cap:700000;
+  await h.timers[0]();
+  assert.match(h.statuses.at(-1)!,/selected model pending/i);
+  assert.equal(h.ctx.model,selected);
+  const queued=[...h.timeouts.values()][0];
+  // Another manager installs a healthy cached projection of the same publication.
+  t.mock.timers.tick(1);
+  receipt={provider:'omniroute',source:'cache',status:'cached',stale:false,models:[id],fetchedAt:Date.now()};
+  idle=true;await queued();
+  if('accept' in projection){
+    assert.equal(h.ctx.model.contextWindow,projection.window);
+    assert.equal(h.ctx.model.maxContextWindow,700000);
+    assert.deepEqual(h.selections,[h.ctx.model]);
+  } else {
+    assert.equal(h.ctx.model,selected);
+    assert.deepEqual(h.selections,[]);
+  }
+  assert.doesNotMatch(h.statuses.at(-1)!,/pending/i);
+});
+test('a queued refresh accepts valid OMP long-context-capped cache projections and rejects tampered windows',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const id='relay/tiered-price';
+  for(const scenario of [
+    {name:'long-only capped standard',row:{id,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:200000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-only extended',row:{id,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:1000000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-and-max capped standard',row:{id,context_window:500000,max_context_window:1000000,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:200000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-and-max extended',row:{id,context_window:500000,max_context_window:1000000,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:1000000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-only tampered window',row:{id,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:500000,tiers:{standard:200000,extended:1000000},accept:false},
+  ] as const){
+    let price=2,idle=true;
+    const h=harness(async()=>Response.json({data:[{...scenario.row,pricing:{...scenario.row.pricing,input:price}}]}));
+    const registry=h.ctx.modelRegistry,refresh=registry.refreshDiscoverableProviders,find=registry.find;
+    registry.authStorage={credentials:{generation:1}};
+    registry.getProviderWebSearch=()=>h.provider?.webSearch;
+    let receipt:{provider:string;source:'provider'|'cache';status:'ok'|'cached';stale:boolean;models:string[];fetchedAt:number}|undefined;
+    registry.getProviderDiscoveryState=()=>receipt;
+    registry.refreshDiscoverableProviders=async(ids:string[],strategy:string)=>{
+      await refresh(ids,strategy);
+      receipt={provider:'omniroute',source:'provider',status:'ok',stale:false,models:[id],fetchedAt:Date.now()};
+    };
+    registry.find=(provider:string,modelId:string)=>{
+      const row=find(provider,modelId);
+      if(!row)return;
+      const {compat,...model}=row;
+      return {...model,compatConfig:compat,contextWindow:receipt?.source==='cache'?scenario.window:scenario.tiers.standard};
+    };
+    registry.contextWindowTiers=()=>scenario.tiers;
+    h.ctx.isIdle=()=>idle;
+    await h.install();
+    await h.handlers.get('session_start')!({},h.ctx);
+    const selected=h.ctx.model=registry.find('omniroute',id);
+    idle=false;price=3;
+    await h.timers[0]();
+    const queued=[...h.timeouts.values()][0];
+    t.mock.timers.tick(1);
+    receipt={provider:'omniroute',source:'cache',status:'cached',stale:false,models:[id],fetchedAt:Date.now()};
+    idle=true;await queued();
+    if(scenario.accept)assert.equal(h.ctx.model.cost.input,3,scenario.name);
+    else assert.equal(h.ctx.model,selected,scenario.name);
+    await h.handlers.get('session_shutdown')!({},h.ctx);
+  }
+});
+
 test('[AUD-007] explicit refresh can replace a just-received last-good snapshot and rebind', {timeout:5000},async(t)=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
   let live=false;

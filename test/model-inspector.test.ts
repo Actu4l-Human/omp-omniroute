@@ -5,7 +5,7 @@ import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {chooseModel,inspectLocalModel,inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
 import {declaredServiceTiers} from '../src/model-switch.ts';
-import {tierObservation,type ModelTierInspection} from '../src/model-diagnostics.ts';
+import {contextEvidence,tierObservation,type ModelTierInspection} from '../src/model-diagnostics.ts';
 import type {ModelOverride} from '../src/overrides.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid'});
@@ -18,6 +18,17 @@ const registered={...catalog.models[0],id,provider:'omniroute',baseUrl:config.ba
   identity:{class:'openai'},
   promptCache:{short:300,long:3600},remoteCompaction:{enabled:true,api:'openai-responses',v2StreamingEnabled:true,
     endpoint:'https://private.invalid/secret',model:'private-model'}} as Model;
+
+test('contextEvidence clamps outputCap to the active or verified input window for single-tier models too',()=>{
+  const single=mapCatalog({data:[{id:'relay/single',context_length:64000,max_output_tokens:32768}]},config);
+  const details=single.metadata.get('relay/single')!;
+  const narrowed={...single.models[0],provider:'omniroute',baseUrl:config.baseUrl,contextWindow:8192,maxTokens:32768} as Model;
+  assert.equal(contextEvidence(details,narrowed).outputCap,8192);
+  assert.equal(contextEvidence(details).outputCap,32768);
+  const capped=mapCatalog({data:[{id:'relay/capped',context_length:64000,max_input_tokens:4096,max_output_tokens:8192}]},config);
+  const widened={...capped.models[0],provider:'omniroute',baseUrl:config.baseUrl,contextWindow:64000,maxTokens:8192} as Model;
+  assert.equal(contextEvidence(capped.metadata.get('relay/capped')!,widened).outputCap,4096);
+});
 
 test('text model inspection reports only exact selected host diagnostics without compaction endpoints or model IDs',()=>{
   const target={id,speech:false};
@@ -293,6 +304,48 @@ test('fallback picker distinguishes reported structured output from missing and 
     assert.equal(target.speech,false);
     assert.equal(inspectedModel(catalog,target)?.details?.structuredOutput,evidence);
   }
+});
+
+test('RPC model search uses only mapped and exact current context evidence',async()=>{
+  const id='example/context',fallback='example/fallback';
+  const catalog=mapCatalog({data:[{id,context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:872000},
+    {id:fallback}]},{...config,requireTools:false});
+  const host=catalog.models.map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,contextWindow:model.id===id?64000:1000000,
+    maxContextWindow:1000000} as Model));
+  let models=host,availability:'current'|'cached'='current';
+  const run=async(query:string,expected?:string)=>{
+    const ctx={mode:'rpc',models:{list:()=>models,current:()=>undefined},modelRegistry:{isSelectorSuppressed:()=>false},
+      ui:{searchSelect:async(_title:string,{search}: {
+      search:(query:string,cursor:undefined,signal:AbortSignal)=>Promise<{items:{label:string;description:string;value:number}[]}>;
+    })=>{
+      const {items}=await search(query,undefined,new AbortController().signal);
+      assert.deepEqual(items.map(item=>item.label),expected?[`omniroute/${expected}`]:[]);
+      if(expected===id){
+        assert.match(items[0].description,/Standard context: 272,000 tokens/);
+        assert.match(items[0].description,/Extended context: 872,000 tokens/);
+        assert.match(items[0].description,availability==='current'?/Effective input: 64,000 tokens/:/Effective input: Unknown/);
+      }
+      return items[0]?.value;
+    }}} as unknown as ExtensionContext;
+    assert.equal((await chooseModel(ctx,catalog,undefined,()=>true,{baseUrl:config.baseUrl,availability:()=>availability}))?.id,expected);
+  };
+  await run('context:0',id);
+  await run('context:272k',id);
+  await run('context:273k');
+  await run('extended:872k',id);
+  await run('extended:873k');
+  await run('effective:64k',id);
+  await run('effective:64001');
+  await run(`${fallback} context:unknown`,fallback);
+  await run(`${fallback} context:1`);
+  await run(`${fallback} effective:1`);
+  models=[...host,host[0]];
+  await run('effective:1');
+  models=[{...host[0],baseUrl:'https://foreign.invalid'},host[1]];
+  await run('effective:1');
+  models=host;availability='cached';
+  await run('effective:0');
+  await run('extended:872k',id);
 });
 
 test('manual gateway compaction is distinct from host native compaction configuration',()=>{

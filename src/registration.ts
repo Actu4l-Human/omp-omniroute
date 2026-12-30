@@ -9,7 +9,7 @@ import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-co
 import {isAbsolute} from 'node:path';
 import {PROVIDER,fetchCatalog,mapCatalog,type Catalog,type Config} from './catalog.ts';
 import {catalogAccepted,carryCatalogAcceptance} from './catalog-acceptance.ts';
-import {hasVerifiedVideoRead} from './model-diagnostics.ts';
+import {hasVerifiedVideoRead,preservesWireId} from './model-diagnostics.ts';
 import type {Activity,ActivityReloadSnapshot} from './activity.ts';
 import type {LocalStore} from './local-store.ts';
 import {applyModelPolicy} from './model-policy.ts';
@@ -381,6 +381,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
   let lateRegistration=false;
   let cli:CliOwner|undefined;
   let cached:readonly Model[]|undefined;
+  let codexStandard:((slug:string)=>number|null|undefined)|undefined;
   const speechProvider=adapter?undefined:'omniroute-speech';
   let cachedSpeech:(()=>readonly Model[]|undefined)|undefined;
   let liveSource=()=>true;
@@ -720,13 +721,13 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
           if(!nativeChat)throw new GatewayError('OmniRoute native chat hook is not active; refusing to publish native rows','config');
           const fresh=payload.lastGood!==true;
           const catalog=mapCatalog(payload,owner.config,overrides,{
-            trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,
+            trustedOverrides:!!settings.overridesFile && isAbsolute(settings.overridesFile),fresh,codexStandard,
           });
           if(payload.scopedResilienceReset)catalog.scopedResilienceReset=true;
           const credential=validCredential(key);
-          if(fresh && store && credential){
-            await applyModelPolicy(catalog,store,credential,settings.baseUrl);
-            if(settings.media)await applyVoiceDefaults(catalog,store,credential,settings.baseUrl);
+          if(store && credential){
+            await applyModelPolicy(catalog,store,credential,settings.baseUrl,!fresh);
+            if(fresh && settings.media)await applyVoiceDefaults(catalog,store,credential,settings.baseUrl);
             remaining();
           }
           remaining();
@@ -787,9 +788,11 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     // Node lifecycle fixtures inject an adapter and cannot load OMP's Bun SDK.
     const {createOmniRouteStream}=await import('./reported-cost.ts');
     // Keep Bun-only SDK imports off the injected Node adapter path.
-    const [{getAgentDir},builtins]=await Promise.all([
+    const [{getAgentDir},builtins,models]=await Promise.all([
       import('@oh-my-pi/pi-utils'),import('@oh-my-pi/pi-ai/providers/register-builtins'),
+      import('@oh-my-pi/pi-catalog/models').catch(optionalSdkModule),
     ]);
+    if(models?.getBundledModel)codexStandard=slug=>models.getBundledModel('openai-codex',slug)?.contextWindow;
     profile=getAgentDir();
     // Bind at dispatch: a retired session ignores late stream completions.
     createStream=(target,owner)=>createOmniRouteStream({
@@ -799,6 +802,18 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       isBackground:target.agent==='sub',
       getInheritedPromptCacheKey:()=>target.inheritedKey,
       getSecrets:()=>[target.id,target.wireId??'',env.OMNIROUTE_API_KEY??''],
+      inputCeiling(model,key){
+        const {catalog,config}=owner,meta=catalog.metadata.get(model.id);
+        if(meta?.kind!=='chat' || !meta.limits || !(meta.limits.contextLength || meta.limits.maxInputTokens) ||
+          model.provider!==PROVIDER || model.baseUrl!==config.baseUrl || !key)return;
+        if(model.contextWindow && model.contextWindow<=meta.limits.contextWindow)return;
+        const credential=validCredential(key);
+        if(!credential || !preservesWireId(model) || catalogCredentials.get(catalog)!==catalogDigest(config.baseUrl,credential))return;
+        const row=catalog.models.find(row=>row.kind==='chat' && row.id===model.id && row.api===model.api);
+        if(!row)return;
+        const maximum=row.maxContextWindow??row.contextWindow;
+        if(!model.contextWindow || model.contextWindow>maximum)return maximum;
+      },
       allowsMedia(model,key,video,audio,unsupported){
         const {catalog,config,routes}=owner,host=routes.registry;
         if(unsupported || !host || !config.multimodal || model.baseUrl!==config.baseUrl || !target.inspection.binding ||

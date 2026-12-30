@@ -64,6 +64,8 @@ export interface ModelMetadata {
   cost: ModelCost;
   missingPriceFields: string[];
   defaultsUsed: string[];
+  /** Gateway tiers before file or browser policy, including a matching parent alias. */
+  gatewayWindows?: {standard?:number;maximum?:number;total?:number};
   limits?: {
     contextLength?: number;
     maxInputTokens?: number;
@@ -410,10 +412,13 @@ function isMistral5TopPOnly(id:string,owner:string,original:Record<string,unknow
   if(owner!=='' && owner!=='mistral')return false;
   return /^mistral\/mistral-5-(?:0-)?(?:nano|flash)$/i.test(id);
 }
-function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record<string,unknown>):boolean {
-  if(api!=='openai-responses' || original.custom===true)return false;
+function isDirectCodexRow(id:string,owner:string,original:Record<string,unknown>):boolean {
+  if(original.custom===true)return false;
   if(/^(?:cx|codex)\/[^/]+$/.test(id))return owner==='' || owner==='codex' || owner==='cx';
   return isReviewedBareCodexRow(id,original);
+}
+function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record<string,unknown>):boolean {
+  return api==='openai-responses' && isDirectCodexRow(id,owner,original);
 }
 function positiveFinite(value:unknown):number|undefined {
   return typeof value==='number' && Number.isFinite(value) && value>0 ? value : undefined;
@@ -433,6 +438,28 @@ function isNonChatType(value:unknown):boolean {
   if(typeof value!=='string')return false;
   const type=value.trim().toLowerCase();
   return type!=='' && type!=='chat' && type!=='text' && type!=='completion';
+}
+function windowSize(value:unknown) {
+  const size=positiveInt(value);
+  return size && size<=2147483647 ? size : undefined;
+}
+// OmniRoute can attach synced tiers only to the alias. The canonical row
+// must still establish its own capacity before sharing that pair.
+function windowSource(row:Record<string,unknown>,rawById:ReadonlyMap<string,Record<string,unknown>|null>) {
+  if(row.context_window!==undefined || row.max_context_window!==undefined || typeof row.parent!=='string' ||
+    !isModelId(row.root) || !canonicalOwner(row.owned_by) || !(positiveInt(row.context_length) || positiveInt(row.max_input_tokens)))return row;
+  let parentId:unknown=row.parent;
+  for(let depth=0;depth<4 && typeof parentId==='string';depth++){
+    const parent=rawById.get(parentId);
+    if(!parent || parent.root!==row.root || !canonicalOwner(parent.owned_by) || !compatibleParent(row,parent) || catalogKind(parent)!=='chat')break;
+    if(parent.context_window!==undefined || parent.max_context_window!==undefined){
+      const standard=windowSize(parent.context_window),maximum=windowSize(parent.max_context_window);
+      if(standard && maximum && maximum>standard)return parent;
+      break;
+    }
+    parentId=parent.parent;
+  }
+  return row;
 }
 function hasTransport(row:Record<string,unknown>):boolean {
   return row.api_format!==undefined || Array.isArray(row.supported_endpoints) && row.supported_endpoints.length>0;
@@ -520,7 +547,11 @@ function inheritRowMetadata(id:string,original:Record<string,unknown>,rawById:Re
   };
 }
 
-interface CatalogEvidence {trustedOverrides:boolean;fresh:boolean}
+interface CatalogEvidence {
+  trustedOverrides:boolean;
+  fresh:boolean;
+  codexStandard?:(slug:string)=>number|null|undefined;
+}
 
 export function mapCatalog(payload: unknown, config: Config, overrides:ModelOverrides = {}, evidence?:CatalogEvidence): Catalog {
   const envelope = record(payload);
@@ -653,16 +684,33 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const defaultsUsed: string[] = [];
     // Token limits do not apply to speech, transcription or rerank rows: use placeholders without reporting fallbacks.
     const tracked = kind === 'chat' || kind === 'embedding' || kind === 'image' ? kind : undefined;
-    const contextLength = positiveInt(row.context_length);
-    const maxInputTokens = positiveInt(row.max_input_tokens);
+    const windows = kind === 'chat' ? windowSource(original,rawById) : undefined;
+    const gatewayStandard = windowSize(windows?.context_window);
+    const gatewayMaximum = windowSize(windows?.max_context_window);
+    const declaredInput = positiveInt(original.max_input_tokens);
+    const contextLength = positiveInt(row.context_length) ?? (windows === original ? gatewayStandard : undefined);
+    const configuredInput = positiveInt(row.max_input_tokens);
+    const maxInputTokens = declaredInput && configuredInput ? Math.min(declaredInput,configuredInput) : configuredInput;
     const maxOutputTokens = positiveInt(row.max_output_tokens);
-    // OMP has one window for compaction. Neither a larger total nor an output allowance raises the input ceiling.
-    const contextWindow = contextLength && maxInputTokens ? Math.min(contextLength,maxInputTokens) : contextLength ?? maxInputTokens ?? 8192;
-    const rawMaxContextWindow = positiveInt(original.max_context_window);
-    const maxContextWindow = kind === 'chat' && applied?.max_context_window === undefined &&
-      rawMaxContextWindow !== undefined && rawMaxContextWindow > contextWindow && rawMaxContextWindow <= 2147483647
-      ? rawMaxContextWindow : undefined;
-    const maxTokens = Math.min(maxOutputTokens ?? 2048, contextWindow);
+    const capacity = contextLength && maxInputTokens ? Math.min(contextLength,maxInputTokens) : contextLength ?? maxInputTokens ?? 8192;
+    // Some Codex rows expose just the approved capacity. A bundled standard
+    // can split that capacity, but never grant a larger upstream window.
+    const nativeStandard = evidence?.codexStandard && declaredInput && windows?.context_window === undefined &&
+      !variable && rawById.get(id)===original && isDirectCodexRow(id,owner,original) &&
+      isFixedChatRow(id,original) && reviewedTokenizer(id,original)
+      ? windowSize(evidence.codexStandard(id.slice(id.indexOf('/')+1))) : undefined;
+    const standard = gatewayStandard ?? nativeStandard;
+    const total = gatewayStandard ? positiveInt(original.context_length) : undefined;
+    const tierCap = gatewayMaximum && standard && gatewayMaximum>=standard ? gatewayMaximum : undefined;
+    const ceiling = Math.min(total ?? Infinity,maxInputTokens ?? Infinity,tierCap ?? Infinity);
+    const base = applied?.context_length ?? standard ?? capacity;
+    // Last-good rows cannot grant file-only capabilities, but must respect a valid lower file ceiling.
+    const fileCap = kind==='chat' && envelope.lastGood===true && evidence?.trustedOverrides ? applied?.max_context_window : undefined;
+    const contextWindow = Math.min(base,capacity,ceiling);
+    const maximum = gatewayMaximum ?? (nativeStandard ? capacity : undefined);
+    const extended = maximum && Math.min(maximum,ceiling,fileCap && fileCap>contextWindow && fileCap<=ceiling ? fileCap : Infinity);
+    const maxContextWindow = (contextLength || maxInputTokens) && extended && extended > contextWindow ? extended : undefined;
+    const maxTokens = Math.min(maxOutputTokens ?? 2048,maxContextWindow ?? contextWindow);
     if (tracked && !contextLength && !maxInputTokens) {
       defaultsUsed.push('context_length=8192'); diagnostics.fallbacks[tracked].contextWindow++;
     }
@@ -742,6 +790,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
       ...(kind==='chat' && typeof caps.structured_output==='boolean'?{structuredOutput:caps.structured_output}:{}),
       ...(remoteCompaction?{remoteCompaction}:{}),
       ...(locked?{fixedEffort:locked}:{}),...(typeof always==='boolean'?{alwaysReasons:always}:{}),
+      ...(gatewayStandard || gatewayMaximum ? {gatewayWindows:{standard:gatewayStandard,maximum:gatewayMaximum,total}} : {}),
       ...(tracked?{limits:{contextLength,maxInputTokens,maxOutputTokens,contextWindow,maxTokens}}:{}),
       ...(creditMetered?{creditMetered:true}:{}),cost,missingPriceFields,defaultsUsed};
     if (existing) {

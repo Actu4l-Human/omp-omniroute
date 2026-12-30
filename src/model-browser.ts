@@ -1,17 +1,19 @@
 import {createHash} from 'node:crypto';
 import type {Model,ServiceTier,ServiceTierByFamily,ServiceTierFamily} from '@oh-my-pi/pi-ai';
 import {signal,type JSXNode,type KeyEvent,type TextEdit} from '@oh-my-pi/pi-tui';
-import {PROVIDER,type Catalog} from './catalog.ts';
+import {positiveInt,PROVIDER,type Catalog} from './catalog.ts';
 import {button,node,text} from './dashboard-ui.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
-import {contextEvidence,exactHostModel,hasVerifiedVideoRead,inspectedHostModel,lastRoutedWindow,manualCompaction,modelAvailabilityLabel,modelDiagnostics,
+import {exactHostModel,hasVerifiedVideoRead,lastRoutedWindow,manualCompaction,modelAvailabilityLabel,modelDiagnostics,
   modelPolicyTarget,modelRoleEvidence,preservesWireId,structuredOutputCaution,tierObservation,videoInputEvidence,visionWireEvidence,
   type ModelAvailability,type ModelTierInspection} from './model-diagnostics.ts';
 import type {RequestRecord} from './telemetry.ts';
-import {capabilityClassLabels,capabilitySupport,modelFilters,modelProviders,reasoningEvidence,type CapabilityVerdict,type ModelChoice} from './model-inspector.ts';
+import {browseContext,browseEffectiveInput,browseHostRows,capabilityClassLabels,capabilitySupport,mappedExtendedWindow,mappedStandardWindow,
+  modelFilters,modelProviders,reasoningEvidence,type CapabilityVerdict,type ModelChoice} from './model-inspector.ts';
 import {gatewayTierRoute,modelSwitchCapabilities,nativeTierToggle,sameModel,switchAdvancedOnBranch,tierPreference,tierRouteEvidence,
   type BrowserEffort,type BrowserTier,type ModelControlHost,type TierDelivery,type TierPreference} from './model-switch.ts';
+import type {FitContextWindow} from './model-windows.ts';
 import {redactKnownTokens} from './redaction.ts';
 import {redactText} from './telemetry.ts';
 
@@ -24,6 +26,8 @@ interface BrowserOptions {
   registered:(includeSpecialty:boolean)=>Model[];
   availability:()=>ModelAvailability;
   coolingDown:(model:Model)=>boolean;
+  fitContextWindow:FitContextWindow;
+  occupancy:()=>number|null|undefined;
   requests?:()=>readonly RequestRecord[];
   idle:()=>boolean;
   select:(model:Model)=>Promise<boolean>;
@@ -40,7 +44,8 @@ const maxQuery=512;
 const stale='Catalog or session changed. Close and reopen.';
 const kinds={chat:'Chat',embedding:'Embedding',image:'Image',tts:'Speech',stt:'Transcription',rerank:'Rerank'};
 const flags=['yes','no','unknown'];
-const searchHint='Name, ID · e.g. structured:yes';
+const searchHint='Name, ID · e.g. structured:yes effective:256k';
+const contextThresholds=['32k','64k','128k','256k','512k','1m'];
 const nonRepeatingKeys={enter:true,s:true,c:true,f:true,b:true,g:true,v:true,h:true,p:true,e:true,t:true,escape:true};
 const tierNames:Record<ServiceTier|BrowserTier,string>={auto:'Auto',default:'Default',flex:'Flex',scale:'Scale',
   priority:'Priority',ultrafast:'Ultrafast',clear:'Clear override'};
@@ -55,6 +60,7 @@ interface SwitchReview {
   index:number;revision:number;model:Model;active:Model|undefined;leaf:string|null|undefined;
   efforts:BrowserEffort[];effort?:BrowserEffort;currentEffort?:BrowserEffort|'inherit';
   tiers:BrowserTier[];tier?:BrowserTier;currentTier?:ServiceTier;
+  occupancy?:number;usableInput?:number;
 }
 
 // Terminal text has no use for escape or bidi controls. Keep the routing ID unchanged.
@@ -129,10 +135,11 @@ function facts(choice:ModelChoice,registered:Model|undefined,selected:Model|unde
   const effective=selected??registered;
   const exact=effective && preservesWireId(effective)?effective:undefined;
   const {cost,limits,pricingStatus}=details;
+  const standard=mappedStandardWindow(choice),extended=mappedExtendedWindow(choice);
   const rate=pricingStatus==='estimated'?`Estimated $${cost.input} in / $${cost.output} out per 1M tokens`:
     details.creditMetered?'Unknown token price · credit-metered':pricingStatus==='variable'?'Variable · depends on routed model':'Unknown';
   const rows:Fact[]=[['Pricing',rate],['Kind / API',`${kinds[details.kind]} · ${model.api}`],
-    ['Context',!limits?'Not reported':`${number.format(limits.contextWindow)} tokens${limits.contextLength || limits.maxInputTokens?' (mapped from limits)':' (fallback; not reported)'}`]];
+    ['Standard context',standard?`${number.format(standard)} tokens · catalog mapping`:limits?`Not reported · ${number.format(limits.contextWindow)} token fallback`:'Not applicable']];
   if(limits)rows.push(['Output',`${number.format(limits.maxTokens)} max tokens${limits.maxOutputTokens?' (mapped from limits)':' (fallback; not reported)'}`]);
   if(details.kind==='chat'){
     const evidence=reasoningEvidence(id,details,model),caution=structuredOutputCaution(model,details);
@@ -153,7 +160,7 @@ function facts(choice:ModelChoice,registered:Model|undefined,selected:Model|unde
     if(evidence.advertisedEfforts?.length)rows.push(['Reported efforts',evidence.advertisedEfforts.join(', ')]);
     if(evidence.policy)rows.push(['Gateway policy',evidence.policy]);
     if(model.imageCountBudget!==undefined)rows.push(['Image budget',String(model.imageCountBudget)]);
-    if(model.maxContextWindow)rows.push(['Extended context',`${number.format(model.maxContextWindow)} tokens · catalog mapping`]);
+    if(extended)rows.push(['Extended context',`${number.format(extended)} tokens · catalog mapping`]);
     const promotion=exact?modelPolicyTarget(exact.contextPromotionTarget,model.contextPromotionTarget):model.contextPromotionTarget;
     const compactor=exact?modelPolicyTarget(exact.compactionModel,model.compactionModel):model.compactionModel;
     if(promotion)rows.push(['Promote to',safe(promotion)]);
@@ -181,14 +188,15 @@ function facts(choice:ModelChoice,registered:Model|undefined,selected:Model|unde
   if(pricingStatus==='estimated'){
     rows.push(['Cache estimate',`$${cost.cacheRead} read / $${cost.cacheWrite} write per 1M${details.missingPriceFields.length?' · missing rates inferred':''}`]);
     const tier=cost.longContext;
-    if(tier)rows.push(['Long context',`From ${tier.inputThresholdInclusive?'≥':'>'}${number.format(tier.inputThreshold)} input tokens: $${tier.input} in / $${tier.output} out per 1M`]);
+    if(tier)rows.push(['Long context',`From ${tier.inputThresholdInclusive?'≥':'>'}${number.format(tier.inputThreshold)} input tokens: $${tier.input} in / $${tier.output} out per 1M`],
+      ['Long-context cache',`$${tier.cacheRead} read / $${tier.cacheWrite} write per 1M`]);
   }
   rows.push(['Source',source],['OMP row',effective && !exact?'Wire ID overridden · not an exact choice':
     cooling?'Cooling down · not selectable here':registered?selected?'Active and available in OMP':'Available in OMP · session --models scope not verified':
       selected?'Active · not currently selectable':'No confirmed selectable OMP row']);
   rows.push(['Role eligibility',registered && exact && preservesWireId(registered) && !cooling?modelRoleEvidence(exact,details):'No verified role candidate here']);
-  if(limits){
-    const policy=contextEvidence(details,exact,undefined,availability==='current'?model.maxContextWindow:undefined);
+  const policy=browseContext(choice,cooling?undefined:registered,selected,options.fitContextWindow);
+  if(policy){
     if(policy.declaredContext!==undefined)rows.push(['Gateway context length',`${number.format(policy.declaredContext)} tokens`]);
     if(policy.declaredInput!==undefined)rows.push(['Gateway input cap',`${number.format(policy.declaredInput)} tokens`]);
     if(policy.declaredOutput!==undefined)rows.push(['Gateway output cap',`${number.format(policy.declaredOutput)} tokens`]);
@@ -211,7 +219,9 @@ function filterFields(choices:ModelChoice[]) {
     {key:'structured',label:'Structured output',values:['',...flags]},
     {key:'vision',label:'Vision',values:['',...flags]},
     {key:'reasoning',label:'Reasoning',values:['',...flags,'fixed','always','none','minimal','low','medium','high','xhigh','max']},
-    {key:'context',label:'Context',values:['','unknown','32k','64k','128k','256k','1m']},
+    {key:'context',label:'Standard context',values:['','unknown',...contextThresholds]},
+    {key:'extended',label:'Extended context',values:['',...contextThresholds]},
+    {key:'effective',label:'Effective input',values:['',...contextThresholds]},
     {key:'price',label:'Pricing',values:['','known','unknown','variable']},
   ];
 }
@@ -235,9 +245,14 @@ export function modelBrowser(options:BrowserOptions) {
     notice=text;
     update();
   }
+  function contextLookup() {
+    if(options.availability()!=='current' || !controls.canSwitch())return;
+    return browseHostRows(options.registered,controls.model(),current);
+  }
   function refresh(reset=true) {
     const active=fields.flatMap(({key,values:items},i)=>values[i]?[`${key}:${items[values[i]]}`]:[]);
-    const filters=modelFilters(query,active);
+    const host=contextLookup();
+    const filters=modelFilters(query,active,host?row=>browseEffectiveInput(row,host,options.fitContextWindow,options.coolingDown):undefined);
     const last=shown[listIndex];
     shown=[];
     if(filters)for(let i=0;i<choices.length;i++)if((!onlyFavourites || favourites.size>0 && favourites.has(hash(i))) &&
@@ -341,8 +356,10 @@ export function modelBrowser(options:BrowserOptions) {
     const model=exactModel(row,options.registered(false),current);
     if(!model){screen('This model is not selectable in the current OmniRoute catalog.');return;}
     if(!controls.canSwitch(model)){screen('Catalog or credentials changed. No switch made.');return;}
-    const capabilities=modelSwitchCapabilities(row,model,controls);
-    confirm={index:shown[listIndex],revision:++confirmCount,model,active:controls.model(),leaf:controls.branch?.getLeafId(),...capabilities,
+    const capabilities=modelSwitchCapabilities(row,model,controls),active=controls.model();
+    const usableInput=browseContext(row,model,sameModel(model,active)?active:undefined,options.fitContextWindow)?.usableInput;
+    confirm={index:shown[listIndex],revision:++confirmCount,model,active,leaf:controls.branch?.getLeafId(),...capabilities,
+      occupancy:active?positiveInt(options.occupancy()):undefined,usableInput,
       currentEffort:controls.thinking?.get(),currentTier:controls.tiers?.get().openai};
     stopProbe();changeView('confirm');
   }
@@ -368,9 +385,15 @@ export function modelBrowser(options:BrowserOptions) {
     if(!model || !sameModel(model,review.model)){screen('This model is not selectable in the current OmniRoute catalog.');return;}
     if(!options.idle()){screen('Switch models only while the session is idle.');return;}
     if(!controls.canSwitch(model)){screen('Catalog or credentials changed. No switch made.');return;}
-    if(!sameModel(controls.model(),active) || controls.branch?.getLeafId()!==leaf ||
+    const currentModel=controls.model();
+    if(!sameModel(currentModel,active) || controls.branch?.getLeafId()!==leaf ||
       (effort!==undefined && controls.thinking?.get()!==review.currentEffort) || (tier!==undefined && controls.tiers?.get().openai!==review.currentTier)){
       screen('The current model, session branch or controls changed. Review the switch again.');return;
+    }
+    const occupancy=currentModel?positiveInt(options.occupancy()):undefined;
+    const usableInput=browseContext(row,model,sameModel(model,currentModel)?currentModel:undefined,options.fitContextWindow)?.usableInput;
+    if(occupancy!==review.occupancy || usableInput!==review.usableInput){
+      screen('Context occupancy or effective input changed. Review the switch again.');return;
     }
     const capabilities=modelSwitchCapabilities(row,model,controls);
     if((effort!==undefined && !capabilities.efforts.includes(effort)) || (tier!==undefined && !capabilities.tiers.includes(tier))){
@@ -541,15 +564,11 @@ export function modelBrowser(options:BrowserOptions) {
     return action(event.id);
   }
   function details(indices:number[],limit:number,narrow:boolean):JSXNode {
-    const fresh=options.availability()==='current' && controls.canSwitch(),active=fresh?controls.model():undefined;
-    const models=fresh?options.registered(indices.some(index=>choices[index].details?.kind!=='chat')):[];
-    const tiers=fresh?controls.tiers?.get():undefined,inspection=fresh?options.latestInspection?.():undefined;
+    const host=contextLookup();
+    const tiers=host?controls.tiers?.get():undefined,inspection=host?options.latestInspection?.():undefined;
     const columns=indices.map(index=>{
-      const row=choices[index],model=row.model;
-      const selected=inspectedHostModel(active,row.id,row.speech,model?.api);
-      const registered=model?exactHostModel(models,model,row.speech,candidate=>current(candidate)):undefined;
-      return facts(row,registered,selected && (selected.kind??'chat')===(model?.kind??'chat') && current(selected)?selected:undefined,
-        !!registered && options.coolingDown(registered),options,tiers,inspection);
+      const row=choices[index],{registered,selected}=host?.(row)??{};
+      return facts(row,registered,selected,!!registered && options.coolingDown(registered),options,tiers,inspection);
     });
     const labels=[...new Set(columns.flatMap(items=>items.map(([label])=>label)))];
     const comparable=columns.length>1;
@@ -579,9 +598,9 @@ export function modelBrowser(options:BrowserOptions) {
       view==='detail' && !!choice()?.model && text(`Health: ${health}`)];
   }
   function filterView():JSXNode {
-    return [text('Filters · combined with search','strong'),...fields.map(({key,label,values:items},i)=>{
+    return [text('Filters · combined with search','strong'),...fields.map(({label,values:items},i)=>{
       const value=items[values[i]];
-      const name=!value?'Any':key==='context' && value!=='unknown'?`At least ${value}`:value==='known'?'Known estimate':safe(value);
+      const name=!value?'Any':contextThresholds.includes(value)?`At least ${value}`:value==='known'?'Known estimate':safe(value);
       return text(`${i===fieldIndex?'›':' '} ${label}: ${name}`,i===fieldIndex?'accent strong':'muted');
     }),text('↑↓ Field · ←→ Value · Enter Done'),
     node('row',{gap:'xs',children:[button('prev-filter','↑ Field'),button('next-filter','↓ Field'),button('clear','Reset')]}),
@@ -598,7 +617,7 @@ export function modelBrowser(options:BrowserOptions) {
   ]});
   function listView(limit:number,narrow:boolean):JSXNode {
     const start=Math.floor(listIndex/limit)*limit,total=shown.length;
-    const active=values.filter(Boolean).length;
+    const active=values.filter(Boolean).length,host=!narrow && total?contextLookup():undefined;
     return [
       node('row',{gap:'sm',children:[text(`${onlyFavourites?'Favourites':active?`Models · ${active} filters`:'Models'}`,'strong',1),
         text(total?`${start+1}–${Math.min(total,start+limit)} of ${total}`:'0 results')]}),
@@ -609,13 +628,15 @@ export function modelBrowser(options:BrowserOptions) {
           const star=favourites.size>0 && favourites.has(hash(at)),pin=pinned.indexOf(at);
           const name=safe(row.model?.name??row.selector);
           const label=`${star?'★ ':''}${pin>=0?`${pin?'B':'A'} `:''}${name}`;
-          const limits=row.details?.limits;
+          const standard=!narrow?mappedStandardWindow(row):undefined,extended=!narrow?mappedExtendedWindow(row):undefined;
+          const input=browseEffectiveInput(row,host,options.fitContextWindow,options.coolingDown);
           const detail=!narrow && row.model?[
             !name.includes(row.id) && selector,
-            (limits?.contextLength || limits?.maxInputTokens) && `${number.format(limits.contextWindow)} ctx`,
+            standard && `${number.format(standard)} standard`,extended && `${number.format(extended)} extended`,
+            input && `${number.format(input)} effective input`,
             row.details?.tools===true && 'Tools',row.model.input.includes('image') && 'Vision',
             row.model.input.includes('audio') && 'Audio',hasVerifiedVideoRead(row.model) && 'Video',
-            row.model.maxContextWindow && 'Extended',row.model.contextPromotionTarget && 'Promote',row.model.voice && 'Saved voice',
+            row.model.contextPromotionTarget && 'Promote',row.model.voice && 'Saved voice',
             row.model.reasoning && 'Reasoning',row.details?.pricingStatus==='estimated' && 'Estimated price',
           ].filter(Boolean).join(' · '):undefined;
           return node('item',{key:String(at),role:'omp.model.choice',aria:`Inspect ${selector}`,title:selector,label,
@@ -645,9 +666,15 @@ export function modelBrowser(options:BrowserOptions) {
       const tiers=controls.tiers?.get();
       const preference=reviewCurrent?tierPreference(row,review.model,review.tier?{...tiers,openai:review.tier==='clear'?undefined:review.tier}:tiers):undefined;
       const inherited=review.tiers.length?undefined:preference;
+      const {occupancy,usableInput}=review;
+      const exceeds=occupancy!==undefined && usableInput!==undefined && occupancy>usableInput;
+      const context=occupancy===undefined?undefined:`Current estimate: ${number.format(occupancy)} tokens · target effective input: `+
+        (usableInput===undefined?'unknown · fit not verified':`${number.format(usableInput)} tokens · ${exceeds?'exceeds target':'fits by current estimate'}`);
       body=[text('Review OMP model switch','strong'),
         node('text',{spans:[{t:`Current: ${currentLabel}`,s:'muted'}],wrap:'char',lines:2}),
         node('text',{spans:[{t:`Proposed: ${row.selector}`,s:'accent'}],wrap:'char'}),
+        reviewCurrent && context && node('text',{spans:[{t:context,s:exceeds?'warning':'muted'}],wrap:'word',lines:3}),
+        reviewCurrent && exceeds && node('text',{spans:[{t:'You can still switch; OMP may compact or reject the next request.',s:'warning'}],wrap:'word',lines:2}),
         review.efforts.length>0 && text(`Thinking: ${safe(review.currentEffort??'No concrete effort')} → ${review.effort??'Let OMP choose'}`),
         review.efforts.length>0 && button(`effort-${review.revision}`,'E Change thinking effort'),
         review.tiers.length>0 && text(`Tier preference: ${tier} → ${review.tier?tierNames[review.tier]:'Unchanged'}`),

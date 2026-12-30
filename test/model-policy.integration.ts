@@ -5,8 +5,12 @@ import {join} from 'node:path';
 import {AuthStorage,createAssistantMessageEventStream,resolveModelServiceTier,streamSimple,synthesizeSpeech} from '@oh-my-pi/pi-ai';
 import '@oh-my-pi/pi-ai/providers/register-builtins';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
-import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
-import {cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
+import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {cfgCompactionModelThresholds,cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
+import {createSubagentSettings} from '@oh-my-pi/pi-coding-agent/task/executor';
+import {contextFitter} from '../src/model-windows.ts';
+import {isThinkingSuffix} from '../src/subagent-routing.ts';
+import {MAX_THINKING_SUFFIX_OPTIONS,parseThinkingSuffix} from '@oh-my-pi/pi-coding-agent/config/model-selector';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refresh';
@@ -232,17 +236,20 @@ test('Bun non-private pickers delegate fallback pagination to OMP native searchS
 
 test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, premiumMultiplier and compat flags',async()=>{
   const root=await mkdtemp(join(tmpdir(),'omniroute-v71-models-')),auth=await AuthStorage.create(':memory:');
-  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings:Settings.isolated(),
+  const settings=Settings.isolated();
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
     fetch:async()=>{throw new Error('Unexpected registry network');}});
   const astra={id:'cx/gpt-6.3-astra',owned_by:'codex',root:'gpt-6.3-astra',api_format:'responses',supported_endpoints:['responses'],
-    context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:272000,max_output_tokens:128000,
+    context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:872000,max_output_tokens:128000,
     pricing:{input:2,output:8}};
+  const canonical={id:'codex/gpt-6.3-astra',owned_by:'codex',root:astra.root,parent:astra.id,
+    context_length:872000,max_input_tokens:872000,max_output_tokens:128000};
   const sonnet={id:'cc/claude-sonnet-5-6',owned_by:'claude',root:'claude-sonnet-5-6',api_format:'messages',supported_endpoints:['messages'],
     pricing:{input:3,output:15}};
   const undeclared={...sonnet,id:'cc/claude-sonnet-5-5',root:'claude-sonnet-5-5'};
   const copilot={id:'gh/gpt-6-luna',owned_by:'github',root:'gpt-6-luna',premium_multiplier:0.33,pricing:{input:1,output:2}};
   const router={id:'openrouter/typesafe/jev-router',owned_by:'openrouter'};
-  const mapped=mapCatalog({data:[astra,sonnet,undeclared,copilot,router]},{...config,codexWebsockets:true},{
+  const mapped=mapCatalog({data:[astra,canonical,sonnet,undeclared,copilot,router]},{...config,codexWebsockets:true},{
     [sonnet.id]:{server_compaction:true,snapcompact_shape:{variant:'8x8u-bw',frameSize:768}},
   },{fresh:true,trustedOverrides:true});
   try{
@@ -251,6 +258,12 @@ test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, prem
     const astraModel=registry.find('omniroute',astra.id)!;
     expect(astraModel.maxContextWindow).toBe(872000);
     expect(astraModel.preferWebsockets).toBe(true);
+    for(const [enabled,window] of [[false,272000],[true,872000],[false,272000]] as const){
+      cfgExtendedContext.override(settings,enabled);
+      for(const id of [astra.id,canonical.id]){
+        expect(registry.fitContextWindow(registry.find('omniroute',id)!,settings).contextWindow).toBe(window);
+      }
+    }
     const sonnetModel=registry.find('omniroute',sonnet.id)!;
     expect(sonnetModel.snapcompactShape).toEqual({variant:'8x8u-bw',frameSize:768});
     expect(sonnetModel.compat).toMatchObject({signingEndpoint:true,supportsServerCompaction:true});
@@ -334,6 +347,149 @@ test('real ModelRegistry preserves Claude Mythos 5.1/5.2 reviewed tokenizer, sig
     expect(shouldUseAnthropicNativeCompaction(m51)).toBe(true);
     expect(shouldUseAnthropicNativeCompaction(m52)).toBe(true);
     expect(registry.find('omniroute',chatLatest.id)?.tokenizer).toBe('o200k');
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+});
+
+test('Codex discovery uses bundled standard windows only inside verified gateway capacity and respects child scope',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-window-scope-')),auth=await AuthStorage.create(':memory:');
+  auth.keys.setRuntime('omniroute',key);
+  const settings=Settings.isolated({'task.agentCompactionThresholdOverrides':{reviewer:180000}});
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),
+    settings:Settings.isolated(),fetch:async()=>{throw new Error('Unexpected registry network');}});
+  const rows=[['gpt-6.3-astra',272000],['gpt-6.2-astra',272000],['gpt-6.2-sol',500000],['gpt-6.1-sol',500000],
+    ['gpt-6.1-terra',500000],['gpt-6-astra',272000],['gpt-5.6-sol',872000]] as const;
+  const data=rows.map(([root])=>({id:`codex/${root}`,owned_by:'codex',root,api_format:'responses',
+    context_length:872000,max_input_tokens:872000,max_output_tokens:128000}));
+  const pi={registerProvider(name:string,cfg:ProviderConfig){registry.registerProvider(name,cfg,root);}} as unknown as ExtensionAPI;
+  const registration=await registerOmniRouteProvider(pi,config,async()=>Response.json({data}),{OMNIROUTE_BASE_URL:baseUrl});
+  try{
+    await registry.refreshRuntimeProviders('online');
+    const ctx={cwd:settings.getCwd(),modelRegistry:registry} as unknown as ExtensionContext;
+    await withActiveSettings(settings,async()=>{
+      const fit=await contextFitter(ctx),child=await contextFitter(ctx,undefined,'reviewer');
+      for(const enabled of [false,true,false]){
+        cfgExtendedContext.override(settings,enabled);
+        for(const [name,standard] of rows){
+          const model=registry.find('omniroute',`codex/${name}`)!;
+          expect(fit(model).contextWindow).toBe(enabled?872000:standard);
+          expect(fit(model).maxTokens).toBe(model.maxTokens);
+          expect(child(model).contextWindow).toBe(enabled?872000:standard);
+        }
+      }
+      const astra=registry.find('omniroute','codex/gpt-6.3-astra')!;
+      cfgCompactionModelThresholds.override(settings,{'omniroute/codex/gpt-6.3-astra':400000});
+      expect(fit(astra).contextWindow).toBe(872000);
+      expect(child(astra).contextWindow).toBe(272000);
+      expect((await contextFitter(ctx,undefined,'task'))(astra).contextWindow).toBe(872000);
+      const reviewer=createSubagentSettings(settings,{'compaction.modelThresholdsEnabled':false});
+      await withActiveSettings(reviewer,async()=>{
+        const nested={...ctx,agent:{kind:'sub',name:'reviewer',id:'reviewer',depth:1,parentId:'main'}} as ExtensionContext;
+        expect((await contextFitter(nested))(astra).contextWindow).toBe(272000);
+        expect((await contextFitter(nested,undefined,'task'))(astra).contextWindow).toBe(872000);
+        expect((await contextFitter(nested,undefined,'reviewer'))(astra).contextWindow).toBe(272000);
+      });
+      expect(registry.find('omniroute',astra.id)!.contextWindow).toBe(272000);
+    });
+  }finally{
+    await registration.detach(registry);
+    registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('models.yml cannot lift the authenticated output ceiling on actual native provider dispatch',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-native-override-')),auth=await AuthStorage.create(':memory:');
+  const id='relay/tiered',path=join(root,'models.yml');
+  await writeFile(path,JSON.stringify({providers:{omniroute:{modelOverrides:{[id]:{contextWindow:64000,maxTokens:32000}}}}}));
+  const registry=new ModelRegistry(auth,path,{settings:Settings.isolated(),cacheDbPath:join(root,'models.db'),
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  const pi={registerProvider(name:string,cfg:ProviderConfig){registry.registerProvider(name,{...cfg,apiKey:key},root);}} as unknown as ExtensionAPI;
+  const data=[{id,context_length:64000,max_input_tokens:4096,max_output_tokens:8192}];
+  const registration=await registerOmniRouteProvider(pi,config,async()=>Response.json({data}),{OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:key});
+  try{
+    await registry.refreshRuntimeProviders('online');
+    const model=registry.find('omniroute',id)!;
+    expect(model.contextWindow).toBe(64000);
+    const caps:number[]=[];
+    for(const apiKey of [key,`${key} `]){
+      const stream=streamSimple(model,{messages:[{role:'user',content:'Hello',timestamp:1}]},{apiKey,maxTokens:32000,
+        signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+          const body=await new Request(input,init).json() as Record<string,number>;
+          caps.push(body.max_tokens??body.max_completion_tokens);
+          return Response.json({error:{code:'context_length_exceeded',message:'Input exceeds maximum input tokens'}},{status:400});
+        }});
+      const result=await stream.result();
+      expect(result.stopReason).toBe('error');
+      expect(result.errorRequiresCompaction).toBeUndefined();
+    }
+    expect(caps).toEqual([4096,4096]);
+    expect(model.contextWindow).toBe(64000);
+  }finally{
+    await registration.detach(registry);registry.clearSourceRegistrations(root);auth.close();closeModelCache();
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
+test('a cached Codex roster keeps its tiers during an outage and forgets a revoked maximum on recovery',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-window-refresh-')),auth=await AuthStorage.create(':memory:');
+  const settings=Settings.isolated({extendedContext:true}),id='codex/gpt-6.3-astra';
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  let cap=872000,outages=0;
+  const current=()=>registry.fitContextWindow(registry.find('omniroute',id)!,settings);
+  try{
+    registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>{
+      if(!cap){outages++;throw new Error('Offline fixture');}
+      return mapCatalog({data:[{id,owned_by:'codex',api_format:'responses',context_length:872000,
+        context_window:272000,max_context_window:872000,max_input_tokens:cap,max_output_tokens:128000}]},config).models;
+    }},root);
+    await registry.refreshRuntimeProviders('online');
+    expect(current().contextWindow).toBe(872000);
+    cap=0;
+    await registry.refreshRuntimeProviders('online');
+    expect(outages).toBeGreaterThan(0);
+    cfgExtendedContext.override(settings,false);
+    expect(current().contextWindow).toBe(272000);
+    cfgExtendedContext.override(settings,true);
+    expect(current().contextWindow).toBe(872000);
+    for(cap of [400000,272000]){
+      await registry.refreshRuntimeProviders('online');
+      expect(current().contextWindow).toBe(cap);
+    }
+    expect(registry.contextWindowTiers(current())).toBeUndefined();
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+});
+
+test('isThinkingSuffix matches OMP parseThinkingSuffix across full names, abbreviations and rejected values',()=>{
+  for(const candidate of ['inherit','off','minimal','low','medium','high','xhigh','max','persistent','auto',
+    'inh','of','min','lo','med','hi','xhi','ma','per','m','au','none','bogus','fast','']){
+    expect(isThinkingSuffix(candidate)).toBe(parseThinkingSuffix(candidate,MAX_THINKING_SUFFIX_OPTIONS)!==undefined);
+  }
+});
+
+test('real ModelRegistry long-context pricing tiers match the expected lifecycle cache projection bounds',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-long-receipt-')),auth=await AuthStorage.create(':memory:');
+  const settings=Settings.isolated({extendedContext:false});
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  const catalog=mapCatalog({data:[
+    {id:'vendor/long-only',context_length:1000000,max_input_tokens:1000000,max_output_tokens:64000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},
+    {id:'vendor/long-and-max',context_window:500000,max_context_window:1000000,context_length:1000000,max_input_tokens:1000000,max_output_tokens:64000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},
+  ]},config);
+  try{
+    registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>catalog.models},root);
+    await registry.refreshRuntimeProviders('online');
+    for(const extendedContext of [false,true]){
+      cfgExtendedContext.override(settings,extendedContext);
+      await registry.reapplyModelPolicies();
+      for(const discovered of catalog.models){
+        const row=registry.find('omniroute',discovered.id)!;
+        const threshold=discovered.cost?.longContext?.inputThreshold;
+        const expectedStandard=threshold!==undefined && threshold<discovered.contextWindow ? threshold : discovered.contextWindow;
+        const expectedExtended=discovered.maxContextWindow??(expectedStandard!==discovered.contextWindow ? discovered.contextWindow : undefined);
+        expect(row.contextWindow).toBe(extendedContext?expectedExtended!:expectedStandard);
+        expect(registry.contextWindowTiers(row)).toEqual({standard:expectedStandard,extended:expectedExtended!});
+      }
+    }
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
 
