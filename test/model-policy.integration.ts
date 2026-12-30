@@ -9,6 +9,8 @@ import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/sett
 import {cfgCompactionModelThresholds,cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
 import {createSubagentSettings} from '@oh-my-pi/pi-coding-agent/task/executor';
 import {contextFitter} from '../src/model-windows.ts';
+import {isThinkingSuffix} from '../src/subagent-routing.ts';
+import {MAX_THINKING_SUFFIX_OPTIONS,parseThinkingSuffix} from '@oh-my-pi/pi-coding-agent/config/model-selector';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refresh';
@@ -454,6 +456,40 @@ test('a cached Codex roster keeps its tiers during an outage and forgets a revok
       expect(current().contextWindow).toBe(cap);
     }
     expect(registry.contextWindowTiers(current())).toBeUndefined();
+  }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
+});
+
+test('isThinkingSuffix matches OMP parseThinkingSuffix across full names, abbreviations and rejected values',()=>{
+  for(const candidate of ['inherit','off','minimal','low','medium','high','xhigh','max','persistent','auto',
+    'inh','of','min','lo','med','hi','xhi','ma','per','m','au','none','bogus','fast','']){
+    expect(isThinkingSuffix(candidate)).toBe(parseThinkingSuffix(candidate,MAX_THINKING_SUFFIX_OPTIONS)!==undefined);
+  }
+});
+
+test('real ModelRegistry long-context pricing tiers match the expected lifecycle cache projection bounds',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-long-receipt-')),auth=await AuthStorage.create(':memory:');
+  const settings=Settings.isolated({extendedContext:false});
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  const catalog=mapCatalog({data:[
+    {id:'vendor/long-only',context_length:1000000,max_input_tokens:1000000,max_output_tokens:64000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},
+    {id:'vendor/long-and-max',context_window:500000,max_context_window:1000000,context_length:1000000,max_input_tokens:1000000,max_output_tokens:64000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},
+  ]},config);
+  try{
+    registry.registerProvider('omniroute',{baseUrl,apiKey:key,api:'openai-completions',fetchDynamicModels:async()=>catalog.models},root);
+    await registry.refreshRuntimeProviders('online');
+    for(const extendedContext of [false,true]){
+      cfgExtendedContext.override(settings,extendedContext);
+      await registry.reapplyModelPolicies();
+      for(const discovered of catalog.models){
+        const row=registry.find('omniroute',discovered.id)!;
+        const threshold=discovered.cost?.longContext?.inputThreshold;
+        const expectedStandard=threshold!==undefined && threshold<discovered.contextWindow ? threshold : discovered.contextWindow;
+        const expectedExtended=discovered.maxContextWindow??(expectedStandard!==discovered.contextWindow ? discovered.contextWindow : undefined);
+        expect(row.contextWindow).toBe(extendedContext?expectedExtended!:expectedStandard);
+        expect(registry.contextWindowTiers(row)).toEqual({standard:expectedStandard,extended:expectedExtended!});
+      }
+    }
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
 

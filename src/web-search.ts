@@ -273,22 +273,12 @@ const repeatedSearch=()=>new Error('omniroute search skipped: already attempted 
 // a fetch field, but preserves the signal.
 function hostedRetryGuard(fingerprintKey:Buffer,defaultTimeoutMs:number){
   const direct=new WeakMap<NonNullable<SearchParams['parsedQuery']>,Set<string>>();
-  const byInvocation=new Map<string,number>();
   const pending=new WeakMap<AbortSignal,HostedRetry[]>();
   return (params:SearchParams,body:SearchBody,scope:string)=>{
     const {parsedQuery,signal,sessionId,explicit,timeoutMs=defaultTimeoutMs}=params;
-    const invocationId='invocationId' in params && typeof params.invocationId==='string' ? params.invocationId : undefined;
-    if(!invocationId && (!parsedQuery || params.fetch || explicit===undefined))return;
-    const route=createHmac('sha256',fingerprintKey).update(JSON.stringify([invocationId,sessionId,scope,body])).digest('hex');
-    if(invocationId){
-      const now=performance.now();
-      if((byInvocation.get(route)??0)>now)throw repeatedSearch();
-      byInvocation.delete(route);
-      if(byInvocation.size>=maxRetryTickets)byInvocation.delete(byInvocation.keys().next().value!);
-      byInvocation.set(route,now+timeoutMs+1000);
-      return;
-    }
-    if(parsedQuery && !Object.hasOwn(params,'fetch')){
+    if(!parsedQuery || params.fetch || explicit===undefined)return;
+    const route=createHmac('sha256',fingerprintKey).update(JSON.stringify([sessionId,scope,body])).digest('hex');
+    if(!Object.hasOwn(params,'fetch')){
       let attempts=direct.get(parsedQuery);
       if(!attempts)direct.set(parsedQuery,attempts=new Set());
       if(attempts.has(route))throw repeatedSearch();

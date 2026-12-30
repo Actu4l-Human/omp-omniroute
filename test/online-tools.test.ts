@@ -81,6 +81,25 @@ test('counting uses the fitted input cap, never subtracts output from an input-o
   }
 });
 
+test('counting honors an exact-ID context_length override for output reserve without treating context_window as total',async()=>{
+  for(const [fields,overrides,window,headroom,after] of [
+    [{max_input_tokens:80000},{context_length:100000},80000,79977,79977],
+    [{context_length:256000,max_input_tokens:256000},{context_length:64000},64000,63977,58977],
+    [{context_window:100000},{},100000,99977,null],
+  ] as const){
+    const h=fixture({input_tokens:23}),id='fixture-model';
+    const catalog=mapCatalog({data:[{id,...fields}]},readConfig({OMNIROUTE_BASE_URL:h.op.config.baseUrl}),
+      Object.keys(overrides).length?{[id]:overrides}:undefined,{trustedOverrides:true,fresh:true});
+    const selected={...catalog.models[0],provider:'omniroute',baseUrl:h.op.config.baseUrl,contextWindow:window,maxTokens:5000};
+    Object.assign(h.op,{catalog});
+    Object.assign(h.op.ctx.models,{current:()=>selected});
+    await h.run('context count','gateway --out count.json -- supplied text');
+    const report=JSON.parse(h.files.get('count.json')!);
+    assert.equal(report.inputHeadroom,headroom);
+    assert.equal(report.afterReserve,after);
+  }
+});
+
 test('a model switch during token-count approval cancels the upload',async()=>{
   const h=fixture({input_tokens:23}),approve=h.op.confirm;
   h.op.confirm=async(...args)=>{
@@ -773,6 +792,11 @@ test('web fetch screenshot decodes data URI in screenshot_url and handles remote
   await remoteTool.call('fetch',{url:'https://example.com/',format:'screenshot'});
   assert.deepEqual(remoteTool.reports[0].rows[0].cells,['remote-url','Not downloaded']);
   assert.doesNotMatch(JSON.stringify(remoteTool.reports),/cdn\.example\.com/);
+
+  // Valid inline image whose format differs from --out reports the actual format mismatch
+  const mismatch=fixture({provider:'firecrawl',format:'screenshot',screenshot:`data:image/png;base64,${pngB64}`});
+  await assert.rejects(mismatch.run('online fetch','https://example.com/ --format screenshot --out shot.jpg'),/returned a PNG screenshot.*does not match --out \(JPEG\)/i);
+  assert.equal(mismatch.files.size,0);
 
   // Unsafe/private screenshot_url is rejected
   const unsafe=fixture({provider:'firecrawl',format:'screenshot',content:'',screenshot_url:'http://127.0.0.1/internal.png'});

@@ -755,46 +755,32 @@ test('a session-bound worker tool respects a configured web role’s 429 without
     expect(JSON.stringify(results)).not.toMatch(/private-budget|fixture-session/);
   }),15000);
 
-test('independent worker searches with host invocation IDs do not suppress each other',async()=>{
-  const search=registry.getProviderWebSearch('omniroute')!;
-  const query='unavailable',signal=AbortSignal.timeout(3000);
-  for(const [invocationId,explicit] of [['explicit',true],['automatic',false]] as const){
-    const params={...context(),model:chat,query,systemPrompt:'',parsedQuery:parseSearchQuery(query),
-      fetch:undefined,signal,explicit,invocationId};
-    await expect(search(params)).rejects.toThrow(/503/);
-  }
-  expect(requests.map(r=>r.body)).toEqual([{query,max_results:5},{query,max_results:5}]);
-});
-
 test('native locale and domain changes do not reuse a retry ticket for the same raw query',async()=>{
   const search=registry.getProviderWebSearch('omniroute')!;
   const query='unavailable',signal=AbortSignal.timeout(3000);
-  const base={...context(),model:chat,query,systemPrompt:'',signal,explicit:true,invocationId:'native-filter-fixture'};
+  const base={...context(),model:chat,query,systemPrompt:'',fetch:undefined,signal};
   const first={...base,parsedQuery:parseSearchQuery('unavailable site:one.test lang:fr')};
   const second={...base,parsedQuery:parseSearchQuery('unavailable site:two.test lang:en')};
-  await expect(search(first)).rejects.toThrow(/503/);
+  await expect(search({...first,explicit:true})).rejects.toThrow(/503/);
   await expect(search({...first,explicit:false})).rejects.toThrow(/already attempted/i);
-  await expect(search(second)).rejects.toThrow(/503/);
+  await expect(search({...second,explicit:false})).rejects.toThrow(/503/);
   expect(requests.map(request=>request.body)).toEqual([
     {query,max_results:5,language:'fr',filters:{include_domains:['one.test']}},
     {query,max_results:5,language:'en',filters:{include_domains:['two.test']}},
   ]);
 });
 
-for(const invocationId of [undefined,'fixture-invocation']){
-  test(`a mirrored retry with ${invocationId?'an invocation ID':'a stock signal'} cannot suppress a rotated credential`,async()=>{
-    const search=registry.getProviderWebSearch('omniroute')!;
-    const query='unavailable',signal=AbortSignal.timeout(3000);
-    const params=()=>({...context(),model:chat,query,systemPrompt:'',parsedQuery:parseSearchQuery(query),fetch:undefined,
-      signal:invocationId?AbortSignal.timeout(3000):signal,invocationId});
-    await expect(search({...params(),explicit:true})).rejects.toThrow(/503/);
-    auth.keys.setRuntime('omniroute',alternateKey);
-    await expect(search({...params(),explicit:false})).rejects.toThrow(/503/);
-    auth.keys.setRuntime('omniroute',effectiveKey);
-    await expect(search({...params(),explicit:!!invocationId})).rejects.toThrow(/already attempted/i);
-    expect(requests.map(r=>r.authorization)).toEqual([`Bearer ${effectiveKey}`,`Bearer ${alternateKey}`]);
-  });
-}
+test('a mirrored retry with a stock signal cannot suppress a rotated credential',async()=>{
+  const search=registry.getProviderWebSearch('omniroute')!;
+  const query='unavailable',signal=AbortSignal.timeout(3000);
+  const params=()=>({...context(),model:chat,query,systemPrompt:'',parsedQuery:parseSearchQuery(query),fetch:undefined,signal});
+  await expect(search({...params(),explicit:true})).rejects.toThrow(/503/);
+  auth.keys.setRuntime('omniroute',alternateKey);
+  await expect(search({...params(),explicit:false})).rejects.toThrow(/503/);
+  auth.keys.setRuntime('omniroute',effectiveKey);
+  await expect(search({...params(),explicit:false})).rejects.toThrow(/already attempted/i);
+  expect(requests.map(r=>r.authorization)).toEqual([`Bearer ${effectiveKey}`,`Bearer ${alternateKey}`]);
+});
 
 test('prose colons after host or temporal prepositions stay in the forwarded query without bogus domain filters',async()=>{
   for(const query of ['Agent host: tgrep','Retry after: 5 seconds']){

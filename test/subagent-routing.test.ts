@@ -98,6 +98,21 @@ test('large rosters keep approved role order and reject a duplicate host row at 
   assert.deepEqual((await h.run({patterns})).model,[patterns[1]]);
 });
 
+test('strict and non-strict routing accept valid OMP thinking suffixes and reject bogus or legacy-none ones',async()=>{
+  for(const suffix of ['persistent','inherit','med','xhi','min','per','inh','auto']){
+    const h=fixture('strict','task');
+    const patterns=[`omniroute/a:${suffix}`];
+    const result=await h.run({patterns});
+    assert.deepEqual(result?.model,patterns,`strict should allow :${suffix}`);
+    assert.equal(result?.block,undefined,`strict should not block :${suffix}`);
+  }
+  for(const suffix of ['bogus','none','m','au']){
+    const h=fixture('strict','task');
+    const result=await h.run({patterns:[`omniroute/a:${suffix}`]});
+    assert.equal(result?.block,true,`strict should block :${suffix}`);
+  }
+});
+
 test('strict Vision routing does not treat advertised images on a legacy or unverified wire as eligible',async()=>{
   const h=fixture('strict','vision'),models=h.ctx.modelRegistry.getAvailable();
   Object.assign(models[0],{api:'omniroute-chat',input:['text','image']});

@@ -1,4 +1,4 @@
-import {PROVIDER} from './catalog.ts';
+import {PROVIDER,positiveInt} from './catalog.ts';
 import {validDocument,type ImageFormat} from './document-formats.ts';
 import {asRecord,GatewayError,SpecialtyPermissionError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
@@ -115,7 +115,7 @@ const tokens:OperationCommand={
         next.limits.window===limits.window && next.limits.usableInput===limits.usableInput && next.limits.outputCap===limits.outputCap;
     };
     const ceiling=limits.usableInput??(!host && limits.verifiedContext?limits.mappedWindow:undefined);
-    const total=limits.declaredContext;
+    const total=positiveInt(target.meta.appliedOverrides?.context_length)??limits.declaredContext;
     const reserve=optionRange(values.get('--reserve'),'Output reserve',limits.outputCap??0,0,Number.MAX_SAFE_INTEGER);
     const input=mode?await promptText(op,text):text || await op.input('Text to count locally in OMP (not sent to the gateway)');
     if(input===undefined || !op.current())return;
@@ -273,13 +273,18 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
   const truncated=!map&&asRecord(data.metadata)?.truncated===true;
   const truncationNotice='The gateway truncated the page content; it is incomplete.';
   if(screenshot){
-    const decoded=decodeScreenshot(data,screenshotFormat(name));
+    const expected=screenshotFormat(name);
+    const decoded=decodeScreenshot(data,expected);
     if(decoded){
       const notes=['Screenshot bytes are not displayed inline.'];
       if(truncated)notes.push(truncationNotice);
       await show(op,{title:'omniroute page screenshot',headers:['Format','Bytes'],rows:[{cells:[decoded.format,String(decoded.bytes.byteLength)]}],notes},
         name,name!==undefined?decoded.bytes:undefined);
       return;
+    }
+    if(expected){
+      const alternate=decodeScreenshot(data);
+      if(alternate)throw invalidResponse(`The gateway returned a ${alternate.format.toUpperCase()} screenshot, which does not match --out (${expected.toUpperCase()}). Choose a matching filename extension.`);
     }
     const remoteUrl=typeof data.screenshot_url==='string'?publicUrl(op,data.screenshot_url):undefined;
     if(remoteUrl){

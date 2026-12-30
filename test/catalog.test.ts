@@ -1348,6 +1348,14 @@ test('bundled Codex standards can split but never expand an exact gateway capaci
   const duplicate=mapCatalog({data:[exact,exact]},config(),{},{...modelEvidence,codexStandard:()=>272000});
   assert.equal(duplicate.models[0].contextWindow,872000);
   assert.equal(duplicate.models[0].maxContextWindow,undefined);
+  const completions=mapCatalog({data:[
+    {id:'codex/gpt-6.2-astra',owned_by:'codex',context_length:872000,max_input_tokens:872000},
+    {id:'codex/gpt-6.2-sol',owned_by:'codex',context_length:872000,max_input_tokens:872000},
+  ]},config(),{},{...modelEvidence,codexStandard:id=>id.endsWith('astra')?272000:500000});
+  assert.deepEqual(completions.models.map(m=>[m.api,m.contextWindow,m.maxContextWindow,m.supportsFast]),[
+    ['openai-completions',272000,872000,undefined],
+    ['openai-completions',500000,872000,undefined],
+  ]);
 });
 
 test('a maximum alone cannot establish a default window, and a smaller input limit remains authoritative',()=>{

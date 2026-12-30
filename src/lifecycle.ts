@@ -362,10 +362,13 @@ export function registerLifecycle({pi,add}:ActionHost,provider:Registration,show
       if(!isDeepStrictEqual(discovered[field],row[field]))return 'invalid';
     }
     const {contextWindow:standard,maxContextWindow:extended}=discovered;
-    if(row.contextWindow===standard)return 'accepted';
-    if(standard===undefined || extended===undefined || row.contextWindow!==extended)return 'invalid';
+    const threshold=discovered.cost?.longContext?.inputThreshold;
+    const expectedStandard=standard!==undefined && threshold!==undefined && threshold<standard ? threshold : standard;
+    const expectedExtended=extended??(expectedStandard!==standard ? standard : undefined);
+    if(row.contextWindow===expectedStandard)return 'accepted';
+    if(expectedStandard===undefined || expectedExtended===undefined || row.contextWindow!==expectedExtended)return 'invalid';
     const tiers=registry.contextWindowTiers?.(row);
-    return tiers && tiers.standard===standard && tiers.extended===extended?'accepted':'invalid';
+    return tiers && tiers.standard===expectedStandard && tiers.extended===expectedExtended?'accepted':'invalid';
   }
   function selectionTarget(ctx:ExtensionContext,selected:Model):Model|undefined {
     const row=chatRow(ctx,selected);

@@ -412,10 +412,13 @@ function isMistral5TopPOnly(id:string,owner:string,original:Record<string,unknow
   if(owner!=='' && owner!=='mistral')return false;
   return /^mistral\/mistral-5-(?:0-)?(?:nano|flash)$/i.test(id);
 }
-function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record<string,unknown>):boolean {
-  if(api!=='openai-responses' || original.custom===true)return false;
+function isDirectCodexRow(id:string,owner:string,original:Record<string,unknown>):boolean {
+  if(original.custom===true)return false;
   if(/^(?:cx|codex)\/[^/]+$/.test(id))return owner==='' || owner==='codex' || owner==='cx';
   return isReviewedBareCodexRow(id,original);
+}
+function isCodexResponsesRoute(id:string,owner:string,api:string,original:Record<string,unknown>):boolean {
+  return api==='openai-responses' && isDirectCodexRow(id,owner,original);
 }
 function positiveFinite(value:unknown):number|undefined {
   return typeof value==='number' && Number.isFinite(value) && value>0 ? value : undefined;
@@ -693,7 +696,7 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     // Some Codex rows expose just the approved capacity. A bundled standard
     // can split that capacity, but never grant a larger upstream window.
     const nativeStandard = evidence?.codexStandard && declaredInput && windows?.context_window === undefined &&
-      !variable && rawById.get(id)===original && isCodexResponsesRoute(id,owner,api,original) &&
+      !variable && rawById.get(id)===original && isDirectCodexRow(id,owner,original) &&
       isFixedChatRow(id,original) && reviewedTokenizer(id,original)
       ? windowSize(evidence.codexStandard(id.slice(id.indexOf('/')+1))) : undefined;
     const standard = gatewayStandard ?? nativeStandard;

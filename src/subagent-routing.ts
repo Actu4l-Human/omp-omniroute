@@ -55,6 +55,16 @@ async function effortNotes(op:Operation):Promise<string[]>{
   return [caveat,`Current parent effort: ${known?level:'unavailable'} (not a prediction of child execution).`];
 }
 
+const thinkingSuffixes=['inherit','off','minimal','low','medium','high','xhigh','max','persistent'] as const;
+
+export function isThinkingSuffix(value:string):boolean {
+  if(value==='auto' || thinkingSuffixes.includes(value as (typeof thinkingSuffixes)[number]))return true;
+  if(value.length<2)return false;
+  let matches=0;
+  for(const level of thinkingSuffixes)if(level.startsWith(value))matches++;
+  return matches===1;
+}
+
 function rank({role,patterns,ctx,config,catalog,signals,stats,allowed,fit}:Selection){
   const {routingPolicy:policy}=config,strict=policy==='strict';
   const permitted=config.routingModels[role];
@@ -73,7 +83,7 @@ function rank({role,patterns,ctx,config,catalog,signals,stats,allowed,fit}:Selec
     for(const suffix of suffixes){
       literal+=':'+suffix;
       if(catalog.metadata.has(literal) || catalog.rejections.has(literal) || hosts.has(literal))return;
-      if(!effort && /^(?:none|off|minimal|low|medium|high|xhigh|max|auto)$/.test(suffix))effort=true;
+      if(!effort && isThinkingSuffix(suffix))effort=true;
       else if(!speed && /^(?:fast|slow|std|ultrafast)$/.test(suffix))speed=true;
       else return;
     }

@@ -1216,6 +1216,50 @@ for(const projection of [
   }
   assert.doesNotMatch(h.statuses.at(-1)!,/pending/i);
 });
+test('a queued refresh accepts valid OMP long-context-capped cache projections and rejects tampered windows',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
+  const id='relay/tiered-price';
+  for(const scenario of [
+    {name:'long-only capped standard',row:{id,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:200000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-only extended',row:{id,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:1000000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-and-max capped standard',row:{id,context_window:500000,max_context_window:1000000,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:200000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-and-max extended',row:{id,context_window:500000,max_context_window:1000000,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:1000000,tiers:{standard:200000,extended:1000000},accept:true},
+    {name:'long-only tampered window',row:{id,context_length:1000000,max_input_tokens:1000000,pricing:{input:2,output:10,long_context:{threshold:200000,input:4,output:15}}},window:500000,tiers:{standard:200000,extended:1000000},accept:false},
+  ] as const){
+    let price=2,idle=true;
+    const h=harness(async()=>Response.json({data:[{...scenario.row,pricing:{...scenario.row.pricing,input:price}}]}));
+    const registry=h.ctx.modelRegistry,refresh=registry.refreshDiscoverableProviders,find=registry.find;
+    registry.authStorage={credentials:{generation:1}};
+    registry.getProviderWebSearch=()=>h.provider?.webSearch;
+    let receipt:{provider:string;source:'provider'|'cache';status:'ok'|'cached';stale:boolean;models:string[];fetchedAt:number}|undefined;
+    registry.getProviderDiscoveryState=()=>receipt;
+    registry.refreshDiscoverableProviders=async(ids:string[],strategy:string)=>{
+      await refresh(ids,strategy);
+      receipt={provider:'omniroute',source:'provider',status:'ok',stale:false,models:[id],fetchedAt:Date.now()};
+    };
+    registry.find=(provider:string,modelId:string)=>{
+      const row=find(provider,modelId);
+      if(!row)return;
+      const {compat,...model}=row;
+      return {...model,compatConfig:compat,contextWindow:receipt?.source==='cache'?scenario.window:scenario.tiers.standard};
+    };
+    registry.contextWindowTiers=()=>scenario.tiers;
+    h.ctx.isIdle=()=>idle;
+    await h.install();
+    await h.handlers.get('session_start')!({},h.ctx);
+    const selected=h.ctx.model=registry.find('omniroute',id);
+    idle=false;price=3;
+    await h.timers[0]();
+    const queued=[...h.timeouts.values()][0];
+    t.mock.timers.tick(1);
+    receipt={provider:'omniroute',source:'cache',status:'cached',stale:false,models:[id],fetchedAt:Date.now()};
+    idle=true;await queued();
+    if(scenario.accept)assert.equal(h.ctx.model.cost.input,3,scenario.name);
+    else assert.equal(h.ctx.model,selected,scenario.name);
+    await h.handlers.get('session_shutdown')!({},h.ctx);
+  }
+});
+
 test('[AUD-007] explicit refresh can replace a just-received last-good snapshot and rebind', {timeout:5000},async(t)=>{
   t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-01-01T00:00:00Z')});
   let live=false;
