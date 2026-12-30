@@ -5,7 +5,7 @@ import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {chooseModel,inspectLocalModel,inspectedModel,openModelBrowser} from '../src/model-inspector.ts';
 import {declaredServiceTiers} from '../src/model-switch.ts';
-import {tierObservation,type ModelTierInspection} from '../src/model-diagnostics.ts';
+import {contextEvidence,tierObservation,type ModelTierInspection} from '../src/model-diagnostics.ts';
 import type {ModelOverride} from '../src/overrides.ts';
 
 const config=readConfig({OMNIROUTE_BASE_URL:'https://example.invalid'});
@@ -18,6 +18,17 @@ const registered={...catalog.models[0],id,provider:'omniroute',baseUrl:config.ba
   identity:{class:'openai'},
   promptCache:{short:300,long:3600},remoteCompaction:{enabled:true,api:'openai-responses',v2StreamingEnabled:true,
     endpoint:'https://private.invalid/secret',model:'private-model'}} as Model;
+
+test('contextEvidence clamps outputCap to the active or verified input window for single-tier models too',()=>{
+  const single=mapCatalog({data:[{id:'relay/single',context_length:64000,max_output_tokens:32768}]},config);
+  const details=single.metadata.get('relay/single')!;
+  const narrowed={...single.models[0],provider:'omniroute',baseUrl:config.baseUrl,contextWindow:8192,maxTokens:32768} as Model;
+  assert.equal(contextEvidence(details,narrowed).outputCap,8192);
+  assert.equal(contextEvidence(details).outputCap,32768);
+  const capped=mapCatalog({data:[{id:'relay/capped',context_length:64000,max_input_tokens:4096,max_output_tokens:8192}]},config);
+  const widened={...capped.models[0],provider:'omniroute',baseUrl:config.baseUrl,contextWindow:64000,maxTokens:8192} as Model;
+  assert.equal(contextEvidence(capped.metadata.get('relay/capped')!,widened).outputCap,4096);
+});
 
 test('text model inspection reports only exact selected host diagnostics without compaction endpoints or model IDs',()=>{
   const target={id,speech:false};

@@ -542,7 +542,7 @@ The role's existing expanded selectors must belong to that permitted pool. Expli
 
 `/omniroute route subagents <role>` previews the calling session's windows. At spawn, a named agent's compaction setting can suppress a per-model extended window. The global Extended Context toggle still applies. `/omniroute requests performance` compares verified usable windows and excludes alternatives that would reduce capacity or cannot fit the estimated session.
 
-If every eligible model is known to be too small for the parent, `context-aware` reports the mismatch. The spawn event does not say whether the child receives the conversation, so a fresh child can still start. For a matching gateway catalog and credential, the extension checks the child's actual prompt before dispatch. An unknown window is not proof of overflow.
+If every eligible model is known to be too small for the parent, `context-aware` reports the mismatch. The spawn event does not say whether the child receives the conversation, so a fresh child can still start. If a child actually exceeds the gateway's limit, the gateway rejects it and OMP recovers normally. An unknown window is not proof of overflow.
 
 ### Usage and accounting
 
@@ -831,7 +831,7 @@ If a chat model reports a 272,000-token standard window and an 872,000-token max
 
 Some Codex Responses rows report an input cap but no standard window. For recognized direct IDs, OMP's bundled Codex catalog can supply a smaller standard window. It cannot increase the gateway capacity. Custom routes, combos and ambiguous IDs do not inherit another provider's defaults. OMP can also opt a model into extended context when its `compaction.modelThresholds` token setting exceeds the standard window. Long-context prices and maximum output tokens remain separate from the input window.
 
-A larger `models.yml` override changes OMP's local budget, not gateway capacity. `/omniroute context local` flags a mismatch. On an exact route with matching credentials, the extension checks a widened request with OMP’s tokenizer and sends a clear overrun to OMP for compaction before any inference request. This conservative check does not count opaque encrypted reasoning as ordinary text. Actual provider counts can still differ.
+A larger `models.yml` override changes OMP's local budget, not gateway capacity. `/omniroute context local` flags a mismatch. On an exact route with matching credentials, the extension clamps the request's context window and output cap to the verified gateway ceiling without refusing requests on local estimates. If the prompt exceeds the gateway's limit, the gateway rejects it and OMP handles promotion, compaction or fallback natively.
 
 Image, embedding, speech, transcription and rerank models have their own roles or tools, not chat-picker entries. Speech, transcription and rerank rows always report text input and use placeholder limits without recording them in `defaultsUsed` or the fallback counts, because token limits do not apply to them.
 

@@ -1,7 +1,7 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import {PROVIDER,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import {modelTokenizers} from './model-metadata.ts';
-import {cacheLifetime} from './context-metrics.ts';
+import {activeRates,cacheLifetime} from './context-metrics.ts';
 import {explorerCommands} from './explorer.ts';
 import {GatewayError} from './gateway.ts';
 import {contextEvidence,exactHostModel,inspectedHostModel,lastRoutedWindow,localHostModels,modelCoolingDown,preservesWireId} from './model-diagnostics.ts';
@@ -24,13 +24,6 @@ export function isPreflightModelId(id:string){
 }
 function modelId(op:Operation,id:string){
   return isPreflightModelId(id) && op.safe(id,300)===id && !op.hasSecret(id);
-}
-
-function rates({pricingStatus,creditMetered,cost}:ModelMetadata,inputTokens:number){
-  if(creditMetered||pricingStatus!=='estimated')return;
-  const tier=cost.longContext;
-  if(tier && (inputTokens>tier.inputThreshold || tier.inputThresholdInclusive && inputTokens===tier.inputThreshold))return tier;
-  return cost;
 }
 
 interface PreflightTarget {
@@ -150,14 +143,14 @@ export async function showPreflight(op:Operation,model?:string,outputTokens?:num
   if(!exactActive)notes.push('Occupancy and compaction are for the active model. Target tokenization may differ.');
   if(outputTokens!==undefined && limits.outputCap!==undefined && outputTokens>limits.outputCap)
     notes.push('Requested output exceeds the model’s configured output cap.');
-  const rate=rates(meta,tokens);
+  const rate=activeRates(meta,tokens);
   if(rate){
     add('Next input · uncached',amount(tokens*rate.input/1e6));
     if(outputTokens!==undefined){
       add('Input + proposed output',amount((tokens*rate.input+outputTokens*rate.output)/1e6));
     }else add('Per 1,000 output tokens',amount(rate.output/1000));
     if(cautious!==undefined){
-      const adjusted=rates(meta,cautious);
+      const adjusted=activeRates(meta,cautious);
       if(adjusted && adjusted!==rate){
         notes.push('The cautious estimate crosses into long-context pricing for the entire request.');
         add('Cautious input · uncached',amount(cautious*adjusted.input/1e6));
@@ -220,7 +213,7 @@ export const inspectionActions:NativeAction[]=[{
       if(capability && !capabilities.includes(String(capability)) || !modelId(op,model.id))continue;
       if(skip){skip--;continue;}
       if(rows.length===size){more=true;break;}
-      const price=rates(meta,0);
+      const price=activeRates(meta,0);
       const rate=price?`${price.input} / ${price.output}${meta.cost.longContext?' (tiered)':''}`:meta.creditMetered?'unknown (credits)':meta.pricingStatus;
       const cells=[model.id,meta.kind,capabilities.join(', '),String(window??'unknown'),rate,String(output??'unknown'),twin?'omniroute-speech':PROVIDER];
       for(const cell of cells)room-=cell.length+3;

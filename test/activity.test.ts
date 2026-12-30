@@ -15,7 +15,7 @@ function fixture(data:readonly {id:string}[]=['slow','fast'].map(id=>({id,contex
     OMNIROUTE_SESSION_BUDGET_USD:'0.1',OMNIROUTE_DAILY_BUDGET_USD:'1',OMNIROUTE_BUDGET_GUARD:'block'});
   const catalog=mapCatalog({data},config);
   const inspection=new RequestHistory().bind(session,'main'),notices:string[]=[];
-  let evidence:ReturnType<UsageInsights['signals']>,usage:{tokens:number;contextWindow:number}|undefined;
+  let evidence:ReturnType<UsageInsights['signals']>,usage:{tokens:number|null;contextWindow:number}|undefined;
   const rows=catalog.models.map(row=>({...row,provider:'omniroute',baseUrl})),model={...rows[0]},credentials={generation:1};
   const authority={wire:session,owns:true},state={config,catalog,settingsUnreadable:false};
   const ctx={sessionManager:{getSessionId:()=>session},model,models:{current:()=>model,list:()=>rows},getContextUsage:()=>usage,
@@ -35,22 +35,34 @@ function fixture(data:readonly {id:string}[]=['slow','fast'].map(id=>({id,contex
     await activityCommands.find(row=>row.name===name)!.run(op,'');assert.ok(value);return value;
   }
   return {activity,ctx,notices,inspection,emit,report,config,model,rows,state,authority,credentials,
-    setContextUsage:(tokens:number,contextWindow:number)=>{usage={tokens,contextWindow};},setEvidence:(value:typeof evidence)=>{evidence=value;}};
+    setContextUsage:(tokens:number|null,contextWindow:number)=>{usage={tokens,contextWindow};},setEvidence:(value:typeof evidence)=>{evidence=value;}};
 }
 const sample=(extra:Partial<RequestRecord>={}):RequestRecord=>({requestedModel:'slow',elapsedMs:1000,ttftMs:200,
   tokens:{output:80,cacheRead:120},cost:{source:'unknown'},outcome:'stop',observedResponses:1,
   startedAt:'2026-01-01T00:00:00.000Z',finishedAt:'2026-01-01T00:00:01.000Z',...extra});
 
-test('sustained same-route undercount warns at turn end without changing compaction or using another key',async()=>{
+test('sustained same-route undercount warns against verified ceilings without changing compaction or using another key',async()=>{
   const f=fixture();
   f.setContextUsage(30000,32000);
   for(let i=0;i<3;i++)f.activity.observe(f.inspection,sample({servedModel:'slow',measurement:{estimate:20000,reported:22000}}),key,session);
   await f.emit('session_stop',{session_id:session,turn_id:'first'});
   assert.equal(f.notices.filter(n=>n.includes('/compact')).length,1);
   assert.equal(f.model.contextWindow,32000);
+  // A widened models.yml window still warns against the verified 32k gateway ceiling.
+  f.model.contextWindow=64000;f.setContextUsage(30000,64000);
+  await f.emit('session_stop',{session_id:session,turn_id:'widened'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
+  // Post-compaction null counts and foreign gateway URLs do not trigger a warning.
+  f.setContextUsage(null,64000);
+  await f.emit('session_stop',{session_id:session,turn_id:'compacted'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
+  f.setContextUsage(30000,64000);f.model.baseUrl='https://other.invalid/v1';
+  await f.emit('session_stop',{session_id:session,turn_id:'foreign'});
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
+  f.model.baseUrl=baseUrl;
   f.activity.observe(f.inspection,sample({servedModel:'slow',measurement:{estimate:20000,reported:22000}}),other,session);
   await f.emit('session_stop',{session_id:session,turn_id:'second'});
-  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,1);
+  assert.equal(f.notices.filter(n=>n.includes('/compact')).length,2);
 });
 
 test('model statistics use measured completions and compare only available, compatible alternatives',async()=>{

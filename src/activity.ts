@@ -534,11 +534,17 @@ export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:
     if(!ctx.hasUI)return;
     const {samples,lastScope}=timeline,{sessionSummary,sessionBudgetUsd}=provider.state.config;
     const model=ctx.models.current();
-    if(model && lastScope && !provider.state.lastGood && !provider.state.lastError){
+    if(model && model.baseUrl===provider.state.config.baseUrl && lastScope && !provider.state.lastGood && !provider.state.lastError){
       const factor=activity.calibration(model.id,lastScope)?.factor;
       const usage=factor && ctx.getContextUsage();
-      if(usage && factor && usage.contextWindow>0 && usage.tokens<usage.contextWindow && Math.ceil(usage.tokens*factor)>=usage.contextWindow)
-        ctx.ui.notify('omniroute: Recent prompt counts suggest the next turn may exceed the context window before automatic compaction. Use /compact or switch models.','warning');
+      if(usage && factor && typeof usage.tokens==='number' && usage.tokens>0 && usage.contextWindow>0){
+        const {catalog}=provider.state,meta=catalog.metadata.get(model.id);
+        const mapped=catalog.models.find(row=>row.kind==='chat' && row.id===model.id && row.api===model.api);
+        const usable=meta && preservesWireId(model)?contextEvidence(meta,model,usage.contextWindow,mapped?.maxContextWindow).usableInput:undefined;
+        const limit=usable!==undefined?Math.min(usage.contextWindow,usable):usage.contextWindow;
+        if(usage.tokens<usage.contextWindow && Math.ceil(usage.tokens*factor)>=limit)
+          ctx.ui.notify('omniroute: Recent prompt counts suggest the next turn may exceed the context window before automatic compaction. Use /compact or switch models.','warning');
+      }
     }
     const totals=activity.totals(lastScope);
     if(sessionSummary)ctx.ui.notify(`omniroute · Session summary: ${samples.length} recent requests · ${samples.filter(s=>s.failed).length} failures. Last observed key: ${money(totals?.reportedUsd)} reported, ${money(totals?.estimatedUsd)} estimated separately.`,'info');

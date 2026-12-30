@@ -701,11 +701,11 @@ export function mapCatalog(payload: unknown, config: Config, overrides:ModelOver
     const tierCap = gatewayMaximum && standard && gatewayMaximum>=standard ? gatewayMaximum : undefined;
     const ceiling = Math.min(total ?? Infinity,maxInputTokens ?? Infinity,tierCap ?? Infinity);
     const base = applied?.context_length ?? standard ?? capacity;
-    // Last-good rows cannot grant file-only capabilities, but must respect a lower configured ceiling.
+    // Last-good rows cannot grant file-only capabilities, but must respect a valid lower file ceiling.
     const fileCap = kind==='chat' && envelope.lastGood===true && evidence?.trustedOverrides ? applied?.max_context_window : undefined;
-    const contextWindow = Math.min(base,capacity,ceiling,fileCap ?? Infinity);
+    const contextWindow = Math.min(base,capacity,ceiling);
     const maximum = gatewayMaximum ?? (nativeStandard ? capacity : undefined);
-    const extended = maximum && Math.min(maximum,ceiling,fileCap ?? Infinity);
+    const extended = maximum && Math.min(maximum,ceiling,fileCap && fileCap>contextWindow && fileCap<=ceiling ? fileCap : Infinity);
     const maxContextWindow = (contextLength || maxInputTokens) && extended && extended > contextWindow ? extended : undefined;
     const maxTokens = Math.min(maxOutputTokens ?? 2048,maxContextWindow ?? contextWindow);
     if (tracked && !contextLength && !maxInputTokens) {

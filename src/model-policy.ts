@@ -50,13 +50,17 @@ function saved(value:unknown){
   }
   return entries;
 }
-function assignMaximum(catalog:Catalog,model:OmniRouteModel,limit:number){
+function validMaximum(catalog:Catalog,model:OmniRouteModel,limit:number){
   const meta=catalog.metadata.get(model.id),tiers=meta?.gatewayWindows;
-  if(!meta?.limits || !Number.isSafeInteger(limit) || limit<=model.contextWindow || limit>2147483647 ||
+  return !(!meta?.limits || !Number.isSafeInteger(limit) || limit<=model.contextWindow || limit>2147483647 ||
     !meta.limits.contextLength && !meta.limits.maxInputTokens || meta.limits.maxInputTokens && limit>meta.limits.maxInputTokens ||
-    tiers?.maximum && limit>tiers.maximum || tiers?.total && limit>tiers.total)return false;
+    tiers?.maximum && limit>tiers.maximum || tiers?.total && limit>tiers.total);
+}
+function assignMaximum(catalog:Catalog,model:OmniRouteModel,limit:number){
+  if(!validMaximum(catalog,model,limit))return false;
+  const meta=catalog.metadata.get(model.id)!;
   model.maxContextWindow=limit;
-  model.maxTokens=Math.min(meta.limits.maxOutputTokens??2048,limit);
+  model.maxTokens=Math.min(meta.limits!.maxOutputTokens??2048,limit);
   return true;
 }
 function eligible(source:OmniRouteModel,target:OmniRouteModel,field:Property,catalog:Catalog){
@@ -120,15 +124,10 @@ export async function applyModelPolicy(catalog:Catalog,store:LocalStore,key:stri
     for(const entry of entries)if(entry.field==='maxContextWindow' && typeof entry.value==='number')limits.set(entry.id,entry.value);
     for(const row of catalog.models){
       const cap=limits.get(row.id);
-      if(row.kind!=='chat' || !cap || cap>=(row.maxContextWindow??row.contextWindow))continue;
-      const meta=catalog.metadata.get(row.id);
-      if(!meta?.limits || meta.appliedOverrides?.max_context_window!==undefined)continue;
-      if(cap>row.contextWindow)row.maxContextWindow=cap;
-      else {
-        row.contextWindow=meta.limits.contextWindow=cap;
-        delete row.maxContextWindow;
-      }
-      row.maxTokens=meta.limits.maxTokens=Math.min(row.maxTokens,cap);
+      if(row.kind!=='chat' || !cap || !row.maxContextWindow || cap>=row.maxContextWindow)continue;
+      const meta=catalog.metadata.get(row.id),file=meta?.appliedOverrides?.max_context_window;
+      if(!meta?.limits || file!==undefined && row.maxContextWindow===file && validMaximum(catalog,row,file))continue;
+      if(assignMaximum(catalog,row,cap))meta.limits.maxTokens=row.maxTokens;
     }
     return;
   }
@@ -149,7 +148,7 @@ export async function editModelPolicy(ctx:ExtensionContext,id:string,catalog:Cat
   let value:string|number|undefined;
   if(field==='maxContextWindow'){
     const file=catalog.metadata.get(id)?.appliedOverrides?.max_context_window;
-    if(file!==undefined && assignMaximum(catalog,{...source},file)){
+    if(file!==undefined && validMaximum(catalog,source,file)){
       ctx.ui.notify('The exact-ID file override sets this maximum. Change it there first.','warning');return;
     }
     const answer=await ctx.ui.input('Verified maximum context (tokens)',String(source.maxContextWindow??source.contextWindow),{signal});

@@ -394,26 +394,33 @@ test('Codex discovery uses bundled standard windows only inside verified gateway
   }
 });
 
-test('models.yml cannot lift the authenticated input ceiling on actual native provider dispatch',async()=>{
+test('models.yml cannot lift the authenticated output ceiling on actual native provider dispatch',async()=>{
   const root=await mkdtemp(join(tmpdir(),'omniroute-native-override-')),auth=await AuthStorage.create(':memory:');
   const id='relay/tiered',path=join(root,'models.yml');
-  await writeFile(path,JSON.stringify({providers:{omniroute:{modelOverrides:{[id]:{contextWindow:64000}}}}}));
+  await writeFile(path,JSON.stringify({providers:{omniroute:{modelOverrides:{[id]:{contextWindow:64000,maxTokens:32000}}}}}));
   const registry=new ModelRegistry(auth,path,{settings:Settings.isolated(),cacheDbPath:join(root,'models.db'),
     fetch:async()=>{throw new Error('Unexpected registry network');}});
   const pi={registerProvider(name:string,cfg:ProviderConfig){registry.registerProvider(name,{...cfg,apiKey:key},root);}} as unknown as ExtensionAPI;
-  const data=[{id,context_length:64000,max_input_tokens:4096,max_output_tokens:2048}];
+  const data=[{id,context_length:64000,max_input_tokens:4096,max_output_tokens:8192}];
   const registration=await registerOmniRouteProvider(pi,config,async()=>Response.json({data}),{OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_API_KEY:key});
   try{
     await registry.refreshRuntimeProviders('online');
     const model=registry.find('omniroute',id)!;
     expect(model.contextWindow).toBe(64000);
-    let posts=0;
+    const caps:number[]=[];
     for(const apiKey of [key,`${key} `]){
-      const stream=streamSimple(model,{messages:[{role:'user',content:' word'.repeat(6000),timestamp:1}]},{apiKey,
-        signal:AbortSignal.timeout(2500),fetch:async()=>{posts++;return new Response(null,{status:400});}});
-      expect(await stream.result()).toMatchObject({stopReason:'error',errorRequiresCompaction:true,errorMessage:expect.stringContaining('4096')});
+      const stream=streamSimple(model,{messages:[{role:'user',content:'Hello',timestamp:1}]},{apiKey,maxTokens:32000,
+        signal:AbortSignal.timeout(2500),fetch:async(input,init)=>{
+          const body=await new Request(input,init).json() as Record<string,number>;
+          caps.push(body.max_tokens??body.max_completion_tokens);
+          return Response.json({error:{code:'context_length_exceeded',message:'Input exceeds maximum input tokens'}},{status:400});
+        }});
+      const result=await stream.result();
+      expect(result.stopReason).toBe('error');
+      expect(result.errorRequiresCompaction).toBeUndefined();
     }
-    expect(posts).toBe(0);
+    expect(caps).toEqual([4096,4096]);
+    expect(model.contextWindow).toBe(64000);
   }finally{
     await registration.detach(registry);registry.clearSourceRegistrations(root);auth.close();closeModelCache();
     await rm(root,{recursive:true,force:true});

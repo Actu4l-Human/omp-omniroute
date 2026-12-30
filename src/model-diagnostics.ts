@@ -156,8 +156,9 @@ export function contextEvidence(details:ModelMetadata,model?:Model,activeWindow?
   const hostOutput=positiveInt(model?.maxTokens);
   const mappedOutput=limits?.maxTokens;
   const output=hostOutput??mappedOutput;
+  const outputWindow=usableInput??window;
   const outputCap=output===undefined?undefined:Math.min(output,declaredOutput??Infinity,limits?.maxOutputTokens??Infinity,
-    mappedMaximum!==undefined && usableInput!==undefined?usableInput:Infinity);
+    outputWindow??Infinity);
   return {declaredContext,declaredInput,declaredOutput,verifiedInputCap,mappedWindow:limits?.contextWindow,mappedOutput,
     window,usableInput,outputCap,verifiedContext};
 }

@@ -806,14 +806,13 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
         const {catalog,config}=owner,meta=catalog.metadata.get(model.id);
         if(meta?.kind!=='chat' || !meta.limits || !(meta.limits.contextLength || meta.limits.maxInputTokens) ||
           model.provider!==PROVIDER || model.baseUrl!==config.baseUrl || !key)return;
-        const child=target.agent==='sub' && config.routingPolicy==='context-aware';
-        if(!child && model.contextWindow && model.contextWindow<=meta.limits.contextWindow)return;
+        if(model.contextWindow && model.contextWindow<=meta.limits.contextWindow)return;
         const credential=validCredential(key);
         if(!credential || !preservesWireId(model) || catalogCredentials.get(catalog)!==catalogDigest(config.baseUrl,credential))return;
         const row=catalog.models.find(row=>row.kind==='chat' && row.id===model.id && row.api===model.api);
         if(!row)return;
         const maximum=row.maxContextWindow??row.contextWindow;
-        if(child || !model.contextWindow || model.contextWindow>maximum)return maximum;
+        if(!model.contextWindow || model.contextWindow>maximum)return maximum;
       },
       allowsMedia(model,key,video,audio,unsupported){
         const {catalog,config,routes}=owner,host=routes.registry;

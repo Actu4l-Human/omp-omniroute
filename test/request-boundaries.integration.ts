@@ -1,12 +1,11 @@
 import {expect,test} from 'bun:test';
 import {createHash} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {Agent,Tokenizer,countContextOverrun} from '@oh-my-pi/pi-agent-core';
-import {createInitialAssistantMessage} from '@oh-my-pi/pi-ai/providers/assistant-stream';
+import {Agent} from '@oh-my-pi/pi-agent-core';
 import {AuthStorage,isBillingCapUsageLimit,shouldSendServiceTier,streamSimple,type Context,type Effort,type Model,type SimpleStreamOptions} from '@oh-my-pi/pi-ai';
-import {status as errorStatus} from '@oh-my-pi/pi-ai/error';
+import {Flag,is as hasErrorFlag,isContextOverflow,status as errorStatus} from '@oh-my-pi/pi-ai/error';
 import {type} from '@oh-my-pi/omptype';
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {sendsImageInputOnWire} from '@oh-my-pi/pi-ai/providers/vision-guard';
@@ -45,43 +44,85 @@ function chatReply(id:string,content:string,usage:Record<string,number>,model=pr
   return new Response(body,{headers:{'content-type':'text/event-stream','x-omniroute-request-id':id}});
 }
 
-test('an oversized native override cannot send a clearly over-budget prompt, but a short prompt still works',async()=>{
+test('a widened native override clamps dispatched output to the verified ceiling without forcing synthetic compaction',async()=>{
   const widened={...chat!,contextWindow:128000,maxTokens:32000};
   const requests:Record<string,unknown>[]=[];
   const stream=createOmniRouteStream({getSettings:()=>config,inputCeiling:()=>8192},builtins);
-  const options={apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async(input:RequestInfo|URL,init?:RequestInit)=>{
-    requests.push(await new Request(input,init).json() as Record<string,unknown>);
-    return chatReply('small','ok',{prompt_tokens:8,completion_tokens:1,total_tokens:9});
-  }};
-  const large=stream(widened,{messages:[{role:'user',content:' token'.repeat(10000),timestamp:1}]},options);
-  expect(await large.result()).toMatchObject({stopReason:'error',errorRequiresCompaction:true,errorMessage:expect.stringContaining('8192')});
-  expect(requests).toEqual([]);
-  const small=await stream(widened,context,options).result();
+  const small=await stream(widened,context,{apiKey:'fixture-key',maxTokens:32000,signal:AbortSignal.timeout(2500),
+    fetch:async(input:RequestInfo|URL,init?:RequestInit)=>{
+      requests.push(await new Request(input,init).json() as Record<string,unknown>);
+      return chatReply('small','ok',{prompt_tokens:8,completion_tokens:1,total_tokens:9});
+    }}).result();
   expect(small.stopReason).toBe('stop');
   expect(requests).toHaveLength(1);
   expect(requests[0].max_tokens??requests[0].max_completion_tokens).toBeLessThanOrEqual(8192);
   expect(widened.contextWindow).toBe(128000);
+  const gatewayOverflow={error:{type:'invalid_request_error',code:'context_length_exceeded',
+    message:'Input exceeds maximum input tokens for codex/gpt-6.3-astra: estimated 359809 input tokens, max input 272000. Reduce the prompt or route to a model with a larger input limit.'}};
+  for(const [target,reply] of [
+    [widened,()=>Response.json(gatewayOverflow,{status:400})],
+    [responses!,()=>Response.json(gatewayOverflow,{status:400})],
+    [responses!,()=>responsesEvents([{type:'response.failed',response:{id:'resp_overflow',status:'failed',error:gatewayOverflow.error}} as {type:string}])],
+  ] as const){
+    const rejected=await stream(target,{messages:[{role:'user',content:' token'.repeat(10000),timestamp:1}]},{
+      apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async()=>reply(),
+    }).result();
+    expect(rejected.stopReason).toBe('error');
+    expect(rejected.errorRequiresCompaction).toBeUndefined();
+    expect(hasErrorFlag(rejected.errorId,Flag.ContextOverflow)).toBe(true);
+    expect(isContextOverflow(rejected,target.contextWindow)).toBe(true);
+  }
 });
 
-test('local context guard counts visible tools and images without charging opaque reasoning or collapsed history as text',async()=>{
-  const model={...chat!,contextWindow:8192},tokenizer=new Tokenizer(model);
-  const tool={role:'toolResult',toolCallId:'call_one',toolName:'lookup',content:[{type:'text',text:' item'.repeat(10000)}],isError:false,timestamp:1} as const;
-  const assistant=createInitialAssistantMessage(model.api,model.provider,model.id);
-  assistant.content=[{type:'thinking',thinking:'',thinkingSignature:JSON.stringify({type:'reasoning',encrypted_content:'opaque'.repeat(12000)})}];
-  const picture={role:'user',timestamp:3,content:[{type:'image',data:pixelPng,mimeType:'image/png'}]} as const;
-  expect(tokenizer.countMessage({...picture,content:[...picture.content]})).toBeGreaterThan(0);
-  const adapter=createOmniRouteStream({getSettings:()=>config,inputCeiling:()=>8192},builtins);
-  const full:Context={messages:[{...tool,content:[...tool.content]},...context.messages]};
-  const compact:Context={messages:[assistant,{...tool,content:[...tool.content],collapsedAt:2},...context.messages]};
-  expect(countContextOverrun(compact,model,tokenizer)).toBeUndefined();
-  let attempts=0;
-  const options={apiKey:'fixture-key',signal:AbortSignal.timeout(2500),fetch:async()=>{attempts++;return chatReply('ok','ok',{prompt_tokens:8,completion_tokens:1,total_tokens:9});}};
-  expect((await adapter(model,full,options).result()).errorRequiresCompaction).toBe(true);
-  expect((await adapter(model,{...context,tools:[{name:'lookup',description:' word'.repeat(10000),parameters:type({})}]},options).result()).errorRequiresCompaction).toBe(true);
-  expect(attempts).toBe(0);
-  expect((await adapter(model,compact,options).result()).stopReason).toBe('stop');
-  expect(attempts).toBe(1);
-});
+test('OMP classifies OmniRoute max-input context_length_exceeded as overflow and runs native promotion recovery',async()=>{
+  const restoreDirs=__saveDirsForTests();
+  const root=await mkdtemp(join(tmpdir(),'omniroute-overflow-recovery-')),auth=await AuthStorage.create(':memory:');
+  setAgentDir(root);
+  auth.keys.setRuntime('omniroute',env.OMNIROUTE_API_KEY);
+  const astra='codex/gpt-6.3-astra',opus='claude/claude-opus-5-5',overrides=join(root,'overrides.json');
+  await writeFile(overrides,JSON.stringify({[astra]:{context_promotion_target:`omniroute/${opus}`}}));
+  const catalogBody={data:[
+    {id:astra,owned_by:'codex',api_format:'responses',context_window:272000,max_context_window:872000,
+      context_length:872000,max_input_tokens:272000,max_output_tokens:128000,capabilities:{tool_calling:true}},
+    {id:opus,owned_by:'claude',api_format:'messages',context_length:1000000,max_input_tokens:1000000,
+      max_output_tokens:32000,capabilities:{tool_calling:true}},
+  ]};
+  const calls:string[]=[];
+  const server=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+    if(request.method==='GET')return Response.json(catalogBody);
+    const body=await request.json() as {model:string};
+    calls.push(body.model);
+    if(body.model===astra)return Response.json({error:{type:'invalid_request_error',code:'context_length_exceeded',
+      message:`Input exceeds maximum input tokens for ${astra}: estimated 359809 input tokens, max input 272000. Reduce the prompt or route to a model with a larger input limit.`}},{status:400});
+    return messagesReply(body.model);
+  }});
+  try{
+    const baseUrl=`http://127.0.0.1:${server.port}/v1`;
+    const environment={...env,OMNIROUTE_BASE_URL:baseUrl,OMNIROUTE_OVERRIDES_FILE:overrides};
+    const settings=Settings.isolated({'advisor.enabled':false,'compaction.enabled':true,'contextPromotion.enabled':true,
+      'providers.cacheWarming':'off','prewalk.auto':'off','find.enabled':'off','retry.enabled':false});
+    const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,fetch});
+    const {session,startBackgroundModelDiscovery}=await createAgentSession({cwd:root,agentDir:root,modelRegistry:registry,
+      settings,sessionManager:SessionManager.inMemory(root),bindProcessState:false,hasUI:true,enableMCP:false,enableLsp:false,
+      enableIrc:false,skipPythonPreflight:true,skills:[],promptTemplates:[],noContextFiles:true,disableExtensionDiscovery:true,
+      extensions:[pi=>installOmniRoute(pi,environment,fetch)],deadline:Date.now()+4000});
+    try{
+      const {initializeExtensions}=await import('@oh-my-pi/pi-coding-agent/modes/runtime-init');
+      await initializeExtensions(session,{reportSendError:(_,error)=>{throw error;},reportRuntimeError:error=>{throw new Error(error.error);}});
+      await startBackgroundModelDiscovery?.();
+      await registry.refreshRuntimeProviders('online');
+      await session.setModel(registry.find('omniroute',astra)!);
+      expect(session.model?.contextPromotionTarget).toBe(`omniroute/${opus}`);
+      await session.prompt('Continue this long conversation.');
+      await session.waitForIdle();
+      expect(calls).toEqual([astra,opus]);
+      expect(session.model?.id).toBe(opus);
+      expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
+    }finally{await session.dispose();}
+  }finally{
+    server.stop(true);auth.close();closeModelCache();restoreDirs();await rm(root,{recursive:true,force:true});
+  }
+},10000);
 
 test('standard and extended requests bound the same declared output allowance to the selected window',async()=>{
   const sent:number[]=[];

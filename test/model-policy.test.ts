@@ -126,12 +126,25 @@ test('saved windows override discovery, yield to a trusted file and cannot bypas
   assert.equal((await read({max_input_tokens:24000})).models[0].maxContextWindow,24000);
   assert.equal((await read({max_context_window:16000})).models[0].maxContextWindow,16000);
   assert.equal((await read({max_input_tokens:8000})).models[0].maxContextWindow,undefined);
-  for(const [activeKey,maximum,expected] of [['selected-key',64000,32000],['different-key',64000,64000],['selected-key',16000,16000]] as const){
-    const stale=mapCatalog({data:[{...row,max_context_window:maximum}],lastGood:true},config);
+  for(const [activeKey,maximum,fileMax,expected] of [
+    ['selected-key',64000,undefined,32000],
+    ['different-key',64000,undefined,64000],
+    ['selected-key',16000,undefined,16000],
+    ['selected-key',64000,90000,32000],
+    ['selected-key',64000,4000,32000],
+    ['selected-key',64000,48000,48000],
+  ] as const){
+    const overrides=fileMax===undefined?{}:{[model.id]:{max_context_window:fileMax}};
+    const stale=mapCatalog({data:[{...row,max_context_window:maximum}],lastGood:true},config,overrides,{trustedOverrides:true,fresh:false});
     await applyModelPolicy(stale,store,activeKey,config.baseUrl,true);
+    assert.equal(stale.models[0].contextWindow,8000);
     assert.equal(stale.models[0].maxContextWindow,expected);
     assert.equal(stale.models[0].contextPromotionTarget,undefined);
   }
+  const raisedStandard=mapCatalog({data:[{...row,context_window:40000,max_context_window:64000}],lastGood:true},config);
+  await applyModelPolicy(raisedStandard,store,'selected-key',config.baseUrl,true);
+  assert.equal(raisedStandard.models[0].contextWindow,40000);
+  assert.equal(raisedStandard.models[0].maxContextWindow,64000);
   answer='70000';await edit();
   assert.equal(refreshes,1);
   assert.equal((await read()).models[0].maxContextWindow,32000);
