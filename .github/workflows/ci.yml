@@ -181,38 +181,46 @@ jobs:
       - name: Validate release markers, documentation and compatibility declarations
         if: needs.sdk-policy.outputs.mode == 'metadata'
         run: node --test test/manifest.test.ts test/documentation.test.ts test/documentation-links.test.ts test/release-metadata.test.ts
-      - name: Pack and check publishable contents
+      - name: Pack extension tarball
+        run: |
+          node --input-type=module -e '
+          import { execFileSync } from "node:child_process";
+          import { mkdirSync, writeFileSync } from "node:fs";
+          mkdirSync("dist", { recursive: true });
+          const out = process.platform === "win32"
+            ? execFileSync(process.env.COMSPEC || "cmd.exe", ["/d", "/s", "/c", "npm.cmd pack --ignore-scripts --json --pack-destination dist"], { encoding: "utf8" })
+            : execFileSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", "dist"], { encoding: "utf8" });
+          writeFileSync("dist/pack.json", out);
+          '
+      - name: Check publishable contents
         id: pack
-        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
           CANONICAL: ${{ matrix.canonical }}
         run: |
-          mkdir -p dist
-          ${{ matrix.npm }} pack --ignore-scripts --json --pack-destination dist > dist/pack.json
-          node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
-          import { appendFileSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
-          import { hash } from 'node:crypto';
-          const pack = JSON.parse(readFileSync('dist/pack.json', 'utf8'))['@actu4l-human/omp-omniroute'];
-          assert.equal(pack.name, '@actu4l-human/omp-omniroute');
+          node --input-type=module -e '
+          import assert from "node:assert/strict";
+          import { appendFileSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+          import { hash } from "node:crypto";
+          const pack = JSON.parse(readFileSync("dist/pack.json", "utf8"))["@actu4l-human/omp-omniroute"];
+          assert.equal(pack.name, "@actu4l-human/omp-omniroute");
           assert.match(pack.version, /^\d+\.\d+\.\d+$/);
           assert.equal(pack.filename, `actu4l-human-omp-omniroute-${pack.version}.tgz`);
           if (process.env.RELEASE_TAG) assert.equal(process.env.RELEASE_TAG, `v${pack.version}`);
-          const allowed = new Set(['package.json', 'index.ts', 'README.md', 'CHANGELOG.md', 'LICENSE', '.env.example', 'overrides.example.json']);
+          const allowed = new Set(["package.json", "index.ts", "README.md", "CHANGELOG.md", "LICENSE", ".env.example", "overrides.example.json"]);
           const paths = new Set(pack.files.map(file => file.path));
           for (const file of paths) assert.ok(allowed.has(file) || /^(src\/[^/]+\.ts|docs\/[^/]+\.md)$/.test(file), `Unexpected package file: ${file}`);
-          const runtime = readdirSync('src').filter(file => file.endsWith('.ts')).map(file => `src/${file}`);
-          for (const file of [...allowed, 'src/extension.ts', 'src/install.ts', ...runtime])
+          const runtime = readdirSync("src").filter(file => file.endsWith(".ts")).map(file => `src/${file}`);
+          for (const file of [...allowed, "src/extension.ts", "src/install.ts", ...runtime])
             assert.ok(paths.has(file), `Missing package file: ${file}`);
-          // Hash the package before the first smoke, not the artifact ZIP.
-          if (process.env.CANONICAL === 'true') {
+          /* Hash the package before the first smoke, not the artifact ZIP. */
+          if (process.env.CANONICAL === "true") {
             const path = `dist/${pack.filename}`;
             assert.ok(lstatSync(path).isFile());
-            appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${hash('sha256', readFileSync(path))}\n`);
+            appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${hash("sha256", readFileSync(path))}\n`);
           }
           appendFileSync(process.env.GITHUB_OUTPUT, `filename=${pack.filename}\n`);
-          NODE
+          '
       - name: Exercise the packed extension with the real OMP CLI
         if: needs.sdk-policy.outputs.mode == 'full'
         run: ${{ matrix.npm }} run test:cli -- "dist/${{ steps.pack.outputs.filename }}"
@@ -413,7 +421,7 @@ jobs:
 
   verification:
     name: Verification
-    if: always()
+    if: always() && !cancelled()
     needs: [sdk-policy, verify, compatibility, host-binary, minimum-host, integrity]
     runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 2

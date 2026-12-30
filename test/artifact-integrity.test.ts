@@ -14,7 +14,7 @@ function program(workflow:string,job:string,id:string):string {
   const file=new URL(`../.github/workflows/${workflow}.yml`,import.meta.url);
   const steps=parse(readFileSync(file,'utf8')).jobs[job].steps;
   const step=steps.find((entry:{id?:string})=>entry.id===id);
-  const body=step?.run?.match(/<<'NODE'\n([\s\S]*?)\nNODE/)?.[1];
+  const body=step?.run?.match(/<<'NODE'\n([\s\S]*?)\nNODE/)?.[1]??step?.run?.match(/node --input-type=module -e '\n([\s\S]*?)\n'/)?.[1];
   assert.ok(body,`Missing ${workflow}/${job}/${id} check`);
   return body;
 }
