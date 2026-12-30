@@ -9,6 +9,8 @@ import {nonnegative} from './cost.ts';
 import {OMNIROUTE_TOOL_NAME_SET} from './doctor.ts';
 import {MODEL_UNAVAILABLE_MESSAGE} from './gateway.ts';
 import {unpricedDiscards,type RequestInspection} from './history.ts';
+import {contextEvidence,exactHostModel,modelCoolingDown,preservesWireId} from './model-diagnostics.ts';
+import {contextFitter} from './model-windows.ts';
 import {describeDailyEvidence} from './usage-evidence.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 import type {Registration} from './registration.ts';
@@ -382,22 +384,44 @@ export class Activity {
   }
 }
 
-function comparable(op:Operation,id:string,other:string){
-  const a=op.catalog.models.find(row=>row.kind==='chat' && row.id===id),b=op.catalog.models.find(row=>row.kind==='chat' && row.id===other);
-  return !!a && !!b && !op.hasSecret(other) && (!a.reasoning || b.reasoning) && (a.supportsTools!==true || b.supportsTools===true) &&
-    a.input.every(value=>b.input.includes(value)) && b.contextWindow>=a.contextWindow && !op.spendSignals?.blockedModels.has(other);
+async function performanceAlternative(op:Operation,stats:ReadonlyMap<string,Stats>){
+  const {ctx,catalog,config}=op,selected=ctx.models.current();
+  if(selected?.provider!==PROVIDER || !op.catalogCurrent() || op.spendSignals?.keyBlocked)return;
+  const current=stats.get(selected.id);
+  if(!current || current.samples<3 || stats.size<2)return;
+  const fit=await contextFitter(ctx,op.profileDir);
+  if(!op.catalogCurrent() || op.spendSignals?.keyBlocked)return;
+  const active=ctx.models.current();
+  if(active?.provider!==PROVIDER || active.id!==selected.id || active.api!==selected.api || (active.kind??'chat')!=='chat' ||
+    active.baseUrl!==config.baseUrl || !preservesWireId(active))return;
+  const source=catalog.models.find(row=>row.kind==='chat' && row.id===active.id && row.api===active.api),sourceDetails=catalog.metadata.get(active.id);
+  if(!source || sourceDetails?.kind!=='chat')return;
+  const usage=ctx.getContextUsage();
+  const sourceWindow=contextEvidence(sourceDetails,active,usage?.contextWindow,source.maxContextWindow).usableInput;
+  if(sourceWindow===undefined)return;
+  const required=Math.max(sourceWindow,nonnegative(usage?.tokens)??0),available=ctx.models.list();
+  let best:{id:string;stats:Stats}|undefined;
+  for(const [id,row] of stats){
+    if(id===active.id || row.completed<3 || row.failureRate>current.failureRate || op.hasSecret(id) || op.spendSignals?.blockedModels.has(id))continue;
+    const target=catalog.models.find(model=>model.kind==='chat' && model.id===id),details=catalog.metadata.get(id);
+    if(!target || details?.kind!=='chat' || source.reasoning && !target.reasoning || source.supportsTools===true && target.supportsTools!==true ||
+      !source.input.every(value=>target.input.includes(value)))continue;
+    const model=exactHostModel(available,target,false,row=>row.baseUrl===config.baseUrl && preservesWireId(row) && !modelCoolingDown(ctx,row));
+    if(!model)continue;
+    const window=contextEvidence(details,fit(model),undefined,target.maxContextWindow).usableInput;
+    if(window===undefined || window<required)continue;
+    if(!best || row.failureRate<best.stats.failureRate || row.failureRate===best.stats.failureRate && row.latencyMs!<best.stats.latencyMs!)best={id,stats:row};
+  }
+  if(!best)return;
+  const lowerFailures=best.stats.failureRate<current.failureRate;
+  if(lowerFailures || current.latencyMs && best.stats.latencyMs!<current.latencyMs*.8)
+    return `Consider ${best.id}: ${lowerFailures?'lower observed failure rate':'lower median latency'}. Verify availability and quality; no model was changed.`;
 }
 async function performanceReport(op:Operation){
   const stats=op.activity!.currentModels(op.activityScope),notes=['Per requested model · last 100 measured attempts in this session. Medians exclude failed, aborted and synthetic cache timings.',
     'Token statistics include observed unmarked counters, not estimates or unknown counts. They do not verify metering.'];
-  const selected=op.ctx.models.current(),id=selected?.provider===PROVIDER?selected.id:undefined;
-  const current=id?stats.get(id):undefined;
-  if(id && current && current.samples>=3 && op.catalogCurrent() && !op.spendSignals?.keyBlocked){
-    const best=[...stats].filter(([other,row])=>other!==id && row.completed>=3 && row.failureRate<=current.failureRate && comparable(op,id,other))
-      .sort((a,b)=>a[1].failureRate-b[1].failureRate || a[1].latencyMs!-b[1].latencyMs!)[0];
-    if(best && (best[1].failureRate<current.failureRate || current.latencyMs && best[1].latencyMs!<current.latencyMs*.8))
-      notes.push(`Consider ${best[0]}: ${best[1].failureRate<current.failureRate?'lower observed failure rate':'lower median latency'}. Verify availability and quality; no model was changed.`);
-  }
+  const alternative=await performanceAlternative(op,stats);
+  if(alternative)notes.push(alternative);
   await op.report({title:'omniroute · model performance',headers:['Model','Samples','Failure %','Latency ms','TTFT ms','Observed tokens/s'],
     rows:[...stats].map(([model,row])=>({cells:[model,String(row.samples),stat(100*row.failureRate),stat(row.latencyMs),stat(row.ttftMs),stat(row.tokensPerSecond)],
       details:[`Retries: ${row.retries} · prompt cache read: ${row.cacheRead===undefined?'not observed':`${row.cacheRead} observed tokens`}`]})),notes,empty:'No measured chat requests for the active credential.'});

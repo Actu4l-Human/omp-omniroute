@@ -4,7 +4,8 @@ import {PROVIDER,type Catalog,type Config} from './catalog.ts';
 import {catalogAccepted} from './catalog-acceptance.ts';
 import type {Operation,OperationCommand} from './operations.ts';
 import {currentAuthority} from './session-access.ts';
-import {preservesWireId} from './model-diagnostics.ts';
+import {contextEvidence,exactHostModel,preservesWireId} from './model-diagnostics.ts';
+import {contextFitter,type FitContextWindow} from './model-windows.ts';
 import type {Registration} from './registration.ts';
 import {describeRoles,displayModelId,roleModelEligible,roleSettings} from './role-diagnostics.ts';
 import type {UsageInsights} from './usage-insights.ts';
@@ -16,6 +17,7 @@ interface Selection {
   config:Config;
   catalog:Catalog;
   allowed:(id:string)=>boolean;
+  fit?:FitContextWindow;
   signals:ReturnType<UsageInsights['signals']>;
   stats:ReturnType<Activity['models']>;
 }
@@ -28,6 +30,7 @@ const rationale={manual:'OMP selection unchanged',balanced:'role order, then app
 const manualEffort='On OMP 19.8.16+, manual changes can exceed both the parent cap and task.maxEffort and survive revival.';
 export const subagentEffortCaveat=`With task.capEffortAtParent on, OMP caps subagent effort at the parent’s effective level when known for automatic and agent-initiated choices. Parent off starts children at off, a higher model floor can win, and explicit ^model:level tags are exempt. ${manualEffort}`;
 const subagentEffortUncapped=`Parent effort capping (task.capEffortAtParent) is disabled. Automatic and agent-initiated choices still respect applicable task limits. ${manualEffort}`;
+const roleWindowCaveat='This previews a role using session settings, not a named child agent. Agent settings can change the window at spawn.';
 
 async function readCapEffortAtParent(op:Operation):Promise<boolean|undefined> {
   if(!process.versions.bun)return undefined;
@@ -52,7 +55,7 @@ async function effortNotes(op:Operation):Promise<string[]>{
   return [caveat,`Current parent effort: ${known?level:'unavailable'} (not a prediction of child execution).`];
 }
 
-function rank({role,patterns,ctx,config,catalog,signals,stats,allowed}:Selection){
+function rank({role,patterns,ctx,config,catalog,signals,stats,allowed,fit}:Selection){
   const {routingPolicy:policy}=config,strict=policy==='strict';
   const permitted=config.routingModels[role];
   if(!patterns.length)return;
@@ -81,18 +84,18 @@ function rank({role,patterns,ctx,config,catalog,signals,stats,allowed}:Selection
   const required=policy==='context-aware'?ctx.getContextUsage()?.tokens:undefined;
   for(const [selector,id] of found){
     if(!allowed(id) || signals?.blockedModels.has(id))continue;
-    const details=catalog.metadata.get(id),current=available.find(model=>model.provider===PROVIDER && model.id===id && model.baseUrl===config.baseUrl);
-    if(details?.kind!=='chat' || !current || !preservesWireId(current) || !roleModelEligible(role,current,undefined,details) ||
-      registry.isSelectorSuppressed(`${PROVIDER}/${id}`))continue;
+    const details=catalog.metadata.get(id),mapped=catalog.models.find(row=>row.id===id && row.kind==='chat');
+    if(details?.kind!=='chat' || !mapped || registry.isSelectorSuppressed(`${PROVIDER}/${id}`))continue;
+    const current=exactHostModel(available,mapped,false,model=>model.baseUrl===config.baseUrl && preservesWireId(model));
+    if(!current || !roleModelEligible(role,current,undefined,details))continue;
     // OMP can fuzzy-match an absent base onto an unrelated route. Only
     // consult its suffix parser after the literal base has proved eligible.
     if(selector.includes(':')){
       const target=ctx.models.resolve(selector);
       if(target && (target.provider!==PROVIDER || target.id!==id))return;
-      if(!target || target.baseUrl!==config.baseUrl || !preservesWireId(target) || !roleModelEligible(role,target,undefined,details))continue;
+      if(!target || target.baseUrl!==config.baseUrl || target.api!==current.api || !preservesWireId(target) || !roleModelEligible(role,target,undefined,details))continue;
     }
-    const limits=details.limits;
-    const window=current.contextWindow && (limits?.contextLength || limits?.maxInputTokens)?Math.min(limits.contextWindow,current.contextWindow):undefined;
+    const window=fit?contextEvidence(details,fit(current),undefined,mapped.maxContextWindow).usableInput:undefined;
     if(strict && (!window || details.tools!==true || details.pricingStatus!=='estimated'))continue;
     if(required!==undefined && (!window || window<required))continue;
     const measured=stats.get(id);
@@ -121,8 +124,10 @@ export function registerSubagentRouting(pi:ExtensionAPI,provider:Registration,in
       if(!fresh())return refusal;
       const authority=await currentAuthority(ctx,{provider});
       if(!authority?.current() || !fresh() || !provider.ownsCatalog(authority.key))return refusal;
+      const fit=policy==='context-aware' || policy==='strict'?await contextFitter(ctx,undefined,event.agent):undefined;
+      if(fit && (!authority.current() || !fresh() || !provider.ownsCatalog(authority.key)))return refusal;
       const {key,wire}=authority,signals=insights.signals(key),pool=config.routingModels[role];
-      const candidates=rank({role,patterns:event.patterns,ctx,config,catalog,allowed:id=>displayModelId(id,[key,wire]),
+      const candidates=rank({role,patterns:event.patterns,ctx,config,catalog,fit,allowed:id=>displayModelId(id,[key,wire]),
         signals,stats:activity.models(inspection,activity.scope(key))});
       if(!candidates)return refusal;
       if(policy==='quota-aware' && (signals?.keyBlocked || pool.every(id=>signals?.blockedModels.has(id))))
@@ -141,14 +146,17 @@ async function inspectNativeRole(op:Operation,role:string){
   const {catalog}=op;
   const result=await describeRoles({ctx},config,[],undefined,{host,catalog,catalogCurrent:true,hasSecret:op.hasSecret,onlyRole:role});
   if(!op.catalogCurrent())return;
+  const [fit,notes]=await Promise.all([contextFitter(ctx,op.profileDir),effortNotes(op)]);
+  if(!op.catalogCurrent())return;
   const assignment=result.assignments[0],target=assignment?.resolved;
   const resolved=target?.provider===PROVIDER && target.kind==='chat' && ctx.models.resolve(`${PROVIDER}/${target.id}`);
   // A cached model-matcher result identifies the preference, not the current
   // limits or wire route. Check the authenticated listing independently.
-  const model=resolved && ctx.models.list().find(row=>row.provider===PROVIDER && row.id===target.id);
+  const mapped=target && catalog.models.find(row=>row.id===target.id && row.kind==='chat');
+  const model=resolved && mapped && exactHostModel(ctx.models.list(),mapped,false,row=>row.baseUrl===config.baseUrl && preservesWireId(row));
   const details=model && catalog.metadata.get(model.id);
-  if(!assignment || !resolved || !model || resolved.provider!==PROVIDER || resolved.id!==model.id || resolved.api!==model.api ||
-    resolved.baseUrl!==config.baseUrl || model.baseUrl!==config.baseUrl || !preservesWireId(resolved) || !preservesWireId(model) ||
+  if(!assignment || !resolved || !mapped || !model || resolved.provider!==PROVIDER || resolved.id!==model.id || resolved.api!==model.api ||
+    resolved.baseUrl!==config.baseUrl || !preservesWireId(resolved) ||
     !details || details.kind!=='chat' || !roleModelEligible(role,model,undefined,details) ||
     ctx.modelRegistry.isSelectorSuppressed(`${PROVIDER}/${model.id}`) || op.safe(model.id,300)!==model.id ||
     !/^[a-z0-9][a-z0-9_.:@/+()-]{0,299}$/i.test(model.id)){
@@ -161,11 +169,10 @@ async function inspectNativeRole(op:Operation,role:string){
     pinned||=item.effort!==undefined;
     efforts.push(item.effort??'inherit');
   }
-  const notes=await effortNotes(op);
-  await op.report({title:`omniroute · OMP native role · ${role}`,headers:['OMP selector','Input window','Price status','Configured effort'],
-    rows:[{cells:[`${PROVIDER}/${model.id}`,model.contextWindow && (details.limits?.contextLength || details.limits?.maxInputTokens)?
-      String(Math.min(details.limits.contextWindow,model.contextWindow)):'unknown',details.pricingStatus,pinned?efforts.join(' → '):'—']}],
-    notes:['OMP resolves this role locally. No automatic pool is configured for it. Explicit choices, runtime overrides and retries can change the actual selection.',
+  const window=contextEvidence(details,fit(model),undefined,mapped.maxContextWindow).usableInput;
+  await op.report({title:`omniroute · OMP native role · ${role}`,headers:['OMP selector','Projected input window','Price status','Configured effort'],
+    rows:[{cells:[`${PROVIDER}/${model.id}`,String(window??'unknown'),details.pricingStatus,pinned?efforts.join(' → '):'—']}],
+    notes:['OMP resolves this role locally. No automatic pool is configured for it. Explicit choices, runtime overrides and retries can change the actual selection.',roleWindowCaveat,
       ...(pinned?['Configured efforts apply to the listed selector only; this is not the full retry order.']:[]),
       ...notes]});
 }
@@ -176,12 +183,13 @@ export async function inspectRole(op:Operation,input:string){
     op.notify('Choose a valid role from a current catalog. Check /omniroute route roles validate.','warning');return;
   }
   if(!Object.hasOwn(config.routingModels,role))return inspectNativeRole(op,role);
-  const candidates=rank({role,patterns:config.routingModels[role].map(id=>`${PROVIDER}/${id}`),ctx,config,catalog:op.catalog,
+  const [fit,notes]=await Promise.all([contextFitter(ctx,op.profileDir),effortNotes(op)]);
+  if(!op.catalogCurrent())return;
+  const candidates=rank({role,patterns:config.routingModels[role].map(id=>`${PROVIDER}/${id}`),ctx,config,catalog:op.catalog,fit,
     signals:op.spendSignals,allowed:id=>!op.hasSecret(id),stats:op.activity!.currentModels(op.activityScope)})??[];
-  const notes=await effortNotes(op);
-  await op.report({title:`omniroute · ${role} · ${policy}`,headers:['Permitted model','Input + output USD/M','Latency ms','Window','Subscription'],
+  await op.report({title:`omniroute · ${role} · ${policy}`,headers:['Permitted model','Input + output USD/M','Latency ms','Projected input window','Subscription'],
     rows:candidates.map(row=>({cells:[row.id,String(row.rate??'unknown'),String(row.latency??'unknown'),String(row.window??'unknown'),row.subscription?'confirmed':'unknown']})),
-    notes:[rationale[policy]+'. Preview uses configured pool order; live role defaults and explicit selectors take precedence.',
+    notes:[rationale[policy]+'. Preview uses configured pool order; live role defaults and explicit selectors take precedence.',roleWindowCaveat,
       ...notes,'Prices are estimates. Observed eligibility is not proof of remaining allowance.'],empty:'No eligible routes in this pool.'});
 }
 export const routingCommands:OperationCommand[]=[{
