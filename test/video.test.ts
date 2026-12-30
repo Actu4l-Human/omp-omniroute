@@ -1225,6 +1225,15 @@ test('[S-7] a preflight collision and a denied generation are not indeterminate 
   assert.deepEqual(h.files(),['clip.mp4']);
 });
 
+test('video generation shows the key-policy reason without replaying or exposing the gateway message',async t=>{
+  const h=harness(t,()=>Response.json({error:{code:'blocked_by_key_policy',reason:'quota_scope',message:privateDetail}},{status:403}));
+  await h.run(generate);
+  assert.deepEqual(h.requests.map(r=>r.method),['POST']);
+  assert.match(h.notices.at(-1)!.message,/blocked_by_key_policy: quota_scope, HTTP 403/);
+  assert.doesNotMatch(JSON.stringify(h.notices),/charged|resubmit|private-error|fixture-effective/i);
+  assert.deepEqual(h.files(),[]);
+});
+
 test('video authentication failure ends a confirmed request without replay',async t=>{
   const h=harness(t,()=>Response.json({error:{type:'authentication_error',code:'invalid_api_key',message:privateDetail}},{status:401}));
   await h.run(generate);

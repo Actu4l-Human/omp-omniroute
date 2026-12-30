@@ -108,10 +108,14 @@ function pricedEdit(costStatus?:string,cost?:string,usage?:Record<string,number>
 }
 
 test('image edit reports authentication or route permissions without showing rejection details or resubmitting',async t=>{
-  for(const [status,hint] of [[401,/could not authenticate.*HTTP 401.*session API key/i],[403,/denied this operation.*HTTP 403.*permissions.*model or combo/i]] as const){
-    const privateDetail=`${prompt} / ${key}`;
-    const error=status===401?{type:'authentication_error',code:'invalid_api_key',message:privateDetail}:
-      {type:'permission_error',code:'permission_denied',message:`Model "${model}" is not allowed for this API key: ${privateDetail}`};
+  const privateDetail=`${prompt} / ${key}`;
+  for(const [status,error,hint] of [
+    [401,{type:'authentication_error',code:'invalid_api_key',message:privateDetail},/could not authenticate.*HTTP 401.*session API key/i],
+    [403,{type:'permission_error',code:'permission_denied',message:`Model "${model}" is not allowed for this API key: ${privateDetail}`},
+      /denied this operation.*HTTP 403.*permissions.*model or combo/i],
+    [403,{type:'permission_error',code:'blocked_by_key_policy',reason:'connection_allowlist',message:privateDetail},
+      /blocked_by_key_policy: connection_allowlist, HTTP 403/],
+  ] as const){
     const h=harness(t,()=>Response.json({error},{status}));
     await h.run();
     assert.deepEqual(h.calls.map(({url,method})=>[url,method]),[[`${root}/v1/images/edits`,'POST']]);

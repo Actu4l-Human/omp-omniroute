@@ -571,7 +571,8 @@ function failure(error:unknown,saving:boolean,action:Command['action']):string {
     if(error.code==='too-large')return 'The omniroute video response exceeded the size limit.';
     if(error.code==='http'){
       if(error.policyCode)return `${error.message.replace(/^OmniRoute\b/,'omniroute')}.`;
-      const hint=error.status===undefined?undefined:specialtyPermissionMessage(error.status,saving || action==='poll'?'operation':'model');
+      const hint=error.status===undefined?undefined:specialtyPermissionMessage(error.status,
+        saving || action==='poll'?'operation':'model',undefined,error.serviceCode,error.reason);
       if(hint)return hint;
       if(!saving && action==='generate' && error.status===499)
         return 'The wait for video generation was interrupted (HTTP 499); the provider job may still be running.';

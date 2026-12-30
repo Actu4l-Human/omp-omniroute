@@ -1131,19 +1131,26 @@ test('HTTP 503 chat_admission_busy surfaces structured error and respects bounde
 
 test('HTTP 403 blocked_by_key_policy, HTTP 503 no_eligible_targets, and HTTP 400/404 client_version_unsupported preserve serviceCode and Retry-After',async()=>{
  // 1. Specialty 403 blocked_by_key_policy
- await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
-  {error:{type:'permission_error',code:'blocked_by_key_policy',reason:'connection_allowlist',message:'PRIVATE pool detail'}},
-  {status:403}),'voices',{method:'GET'}),e=>{
-  assert.ok(e instanceof SpecialtyPermissionError);
-  assert.equal(e.status,403);
-  assert.equal(e.serviceCode,'blocked_by_key_policy');
-  assert.equal(e.reason,'connection_allowlist');
-  assert.equal(classifyGatewayError(e),'unauthorized');
-  assert.match(e.message,/upstream gateway/i);
-  assert.match(e.message,/blocked_by_key_policy.*HTTP 403/i);
-  assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
-  return true;
- });
+ for(const [reason,detail] of [
+  ['connection_allowlist','blocked_by_key_policy: connection_allowlist'],
+  ['quota_scope','blocked_by_key_policy: quota_scope'],
+  ['model_not_allowed','blocked_by_key_policy'],
+  ['PRIVATE detail','blocked_by_key_policy'],
+ ]){
+  await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json(
+   {error:{type:'permission_error',code:'blocked_by_key_policy',reason,message:'PRIVATE pool detail'}},
+   {status:403}),'voices',{method:'GET'}),e=>{
+   assert.ok(e instanceof SpecialtyPermissionError);
+   assert.equal(e.status,403);
+   assert.equal(e.serviceCode,'blocked_by_key_policy');
+   assert.equal(e.reason,reason==='PRIVATE detail'?undefined:reason);
+   assert.equal(classifyGatewayError(e),'unauthorized');
+   assert.match(e.message,/upstream gateway/i);
+   assert.ok(e.message.includes(`(${detail}, HTTP 403)`),e.message);
+   assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
+   return true;
+  });
+ }
  // 2. General GatewayError 403 blocked_by_key_policy
  await assert.rejects(getGatewayJson(local,'models','fixture-key',async()=>Response.json(
   {error:{code:'blocked_by_key_policy',reason:'quota_scope',message:'PRIVATE scope detail'}},
@@ -1154,7 +1161,7 @@ test('HTTP 403 blocked_by_key_policy, HTTP 503 no_eligible_targets, and HTTP 400
   assert.equal(e.reason,'quota_scope');
   assert.equal(classifyGatewayError(e),'unauthorized');
   assert.match(e.message,/upstream gateway/i);
-  assert.match(e.message,/blocked_by_key_policy.*HTTP 403/i);
+  assert.match(e.message,/blocked_by_key_policy: quota_scope, HTTP 403/i);
   assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
   return true;
  });
