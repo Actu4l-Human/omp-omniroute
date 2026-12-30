@@ -1,13 +1,12 @@
 import {test,expect} from 'bun:test';
 import type {ExtensionAPI,ExtensionCommandContext} from '@oh-my-pi/pi-coding-agent';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
-import * as thinking from '@oh-my-pi/pi-catalog/model-thinking';
 import {Settings,withActiveSettings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {diffCatalog} from '../src/changes.ts';
 import * as roleDiagnostics from '../src/role-diagnostics.ts';
 import {registerDiagnosticCommands} from '../src/commands.ts';
-import type {DoctorReport} from '../src/doctor.ts';
+import {runDoctor,type DoctorReport} from '../src/doctor.ts';
 import {doctorView} from '../src/doctor-view.ts';
 import {createTestTerminal} from '@oh-my-pi/pi-tui/testing/terminal';
 
@@ -53,9 +52,7 @@ test('the interactive diagnostic sheet and JSON share exactly one completed set 
 });
 
 test('doctor reads the host-scoped preset, session edits and runtime precedence, not the registry settings',async()=>{
-  const toolSettings=await import('@oh-my-pi/pi-coding-agent/tools/settings') as Record<string,unknown>;
-  const legacyMediaGates='cfgGenerateImageEnabled' in toolSettings && 'cfgSpeechgenEnabled' in toolSettings;
-  const settings=Settings.isolated({...(legacyMediaGates?{'generate_image.enabled':true,'speechgen.enabled':false}:{'media.enabled':false}),
+  const settings=Settings.isolated({'media.enabled':false,
     modelPresets:{work:{modelRoles:{slow:'omniroute/preset',task:'omniroute/preset',commit:'omniroute/preset',advisor:'omniroute/preset'}}}});
   settings.setModelRole('slow','omniroute/configured');
   settings.setModelRole('tiny','omniroute/configured');
@@ -70,7 +67,7 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
     contextWindow:8192,maxTokens:2048,cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
   }));
   let command:Parameters<ExtensionAPI['registerCommand']>[1]['handler']|undefined;
-  const pi={getAllTools:()=>[{name:'generate_image',description:'private implementation'},{name:'omniroute_private_deployment'},{name:'omniroute_models'}],
+  const pi={getAllTools:()=>[{name:'eval',description:'private implementation'},{name:'omniroute_private_deployment'},{name:'omniroute_models'}],
     getActiveTools:()=>['omniroute_models','omniroute_health','omniroute_embed','private_tool'],
     registerCommand(name:string,options:Parameters<ExtensionAPI['registerCommand']>[1]){if(name==='doctor')command=options.handler;}} as unknown as ExtensionAPI;
   const ctx={cwd:settings.getCwd(),modelRegistry:{getApiKeyForProvider:async()=>'fixture-key',mirrorInputs:()=>({settings:other}),
@@ -85,8 +82,11 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   },{},()=>{},value=>{report=value;});
   await withActiveSettings(settings,()=>command!('',ctx));
   expect(report?.roles?.preset).toMatchObject({name:'work',state:'selected',defaultThinkingLevel:'low'});
-  expect(report?.native?.tools.tts).toMatchObject({enabled:false,registered:false,active:false});
-  expect(report?.native?.tools.generate_image).toMatchObject({enabled:legacyMediaGates,registered:true,active:false});
+  const disabled={tool:'eval',setting:'media.enabled',enabled:false,registered:true,active:false};
+  expect(report?.native?.tools.tts).toMatchObject(disabled);
+  expect(report?.native?.tools.tts.guidance).toMatch(/media\.enabled.*media\.speech\.speak/);
+  expect(report?.native?.tools.generate_image).toMatchObject(disabled);
+  expect(report?.native?.tools.generate_image.guidance).toMatch(/media\.enabled.*media\.image\.gen/);
   expect(report?.native?.agentTools.active).toEqual(['omniroute_models','omniroute_health','omniroute_embed']);
   expect(report?.native?.credentials).toBe('unconfirmed');
   expect(report?.native?.attachments.audio).toBe(false);
@@ -108,7 +108,7 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(JSON.stringify(report)).not.toMatch(/wrong-scope|foreign|private|not-for-reporting/);
   const pages=doctorView(report!,['fixture-key']).pages;
   const tools=JSON.stringify(pages.find(page=>page.id==='tools'));
-  expect(tools).toContain('omniroute_health');expect(tools).toContain(legacyMediaGates?'speechgen.enabled':'media.enabled');
+  expect(tools).toContain('omniroute_health');expect(tools).toContain('media.enabled');
   expect(tools).not.toMatch(/private|not-for-reporting/);
   const roles=JSON.stringify(pages.find(page=>page.id==='roles'));
   expect(roles).toContain('advisor');expect(roles).toContain('omniroute/runtime');
@@ -121,6 +121,32 @@ test('doctor reads the host-scoped preset, session edits and runtime precedence,
   expect(report?.roles?.assignments.find(entry=>entry.role==='tiny')).toMatchObject({
     presetOverride:'cleared',selectors:[{id:'runtime'}],resolved:{id:'runtime'},
   });
+});
+
+test('doctor reports speech and image availability through the session eval tool',async()=>{
+  const settings=Settings.isolated({'media.enabled':true});
+  const config=readConfig({OMNIROUTE_BASE_URL:'https://fixture.invalid/v1'});
+  const ctx={cwd:settings.getCwd(),models:{current:()=>undefined},modelRegistry:{getAvailable:()=>[],getProviderModels:()=>[]}} as unknown as ExtensionCommandContext;
+  const data=[{id:'fixture/speech',type:'audio',subtype:'speech'},{id:'fixture/image',type:'image'}];
+  for(const [registered,active,value,guidance] of [
+    [true,true,'Active',undefined],
+    [true,false,'Inactive',/eval is not active/],
+    [false,false,'Not registered',/eval is not registered/],
+  ] as const){
+    const tools={getAllTools:()=>registered?[{name:'eval'}]:[],getActiveTools:()=>active?['eval']:[]};
+    const report=await withActiveSettings(settings,()=>runDoctor(config,'fixture-key',async input=>
+      new URL(String(input)).pathname==='/v1/models'?Response.json({data}):new Response(null,{status:404}),true,undefined,{ctx,tools}));
+    const rows=doctorView(report,[]).pages.find(page=>page.id==='tools')!.rows;
+    for(const [id,label] of [['tts','Speech'],['generate_image','Image generation']] as const){
+      const tool=report.native!.tools[id];
+      expect(tool).toMatchObject({tool:'eval',setting:'media.enabled',enabled:true,discovered:1,registered,active});
+      if(guidance)expect(tool.guidance).toMatch(guidance);
+      else expect(tool.guidance).toBeUndefined();
+      const row=rows.find(item=>item.label===label)!;
+      expect(row.value).toBe(value);
+      if(active)expect(row.details).toContain('eval · registered: yes · active: yes.');
+    }
+  }
 });
 
 test('role diagnostics accept only host-served effort aliases backed by the gateway tier',async()=>{
@@ -137,7 +163,7 @@ test('role diagnostics accept only host-served effort aliases backed by the gate
   const view={host,catalog,catalogCurrent:true,hasSecret:()=>false,onlyRole:'task'};
   const live=(tier:string)=>({payload:payload(tier),ids:new Set([id]),absenceUsable:true});
   const unsupported=['effort-unsupported'];
-  const expected=[{effort:'medium',issues:typeof thinking.resolveServedEffortForModel==='function'?[]:unsupported},
+  const expected=[{effort:'medium',issues:[]},
     {effort:'max',issues:unsupported},{effort:'high',issues:[]}];
   for(const source of [undefined,live('high')]){
     const report=await roleDiagnostics.describeRoles({ctx},config,[],source,view);

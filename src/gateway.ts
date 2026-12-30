@@ -161,7 +161,7 @@ export function specialtyPermissionMessage(status:number,scope:SpecialtyPermissi
   }
   if(status===403){
     if(serviceCode==='blocked_by_key_policy'){
-      return 'OmniRoute denied this operation because key policy excluded all eligible connections (blocked_by_key_policy, HTTP 403). Check the key connection allowlist or quota scopes.';
+      return 'OmniRoute or an upstream gateway denied this operation because key policy excluded all eligible connections (blocked_by_key_policy, HTTP 403). Check the key connection allowlist or quota scopes.';
     }
     return 'OmniRoute denied this operation (HTTP 403). Check permissions for this operation'+
       (scope==='model'?' and whether the key allows the model or combo on this route.':'.');
@@ -557,7 +557,7 @@ async function responseError(response:Response,signal:AbortSignal,expiresAt:numb
       }
       if(status===403 && code==='blocked_by_key_policy'){
         const detail=reason==='connection_allowlist' || reason==='quota_scope'?`blocked_by_key_policy: ${reason}`:'blocked_by_key_policy';
-        return new GatewayError(`OmniRoute denied this request because key policy excluded all eligible connections (${detail}, HTTP 403). Check the key connection allowlist or quota scopes.`,'http',403,undefined,'blocked_by_key_policy',undefined,reason);
+        return new GatewayError(`OmniRoute or an upstream gateway denied this request because key policy excluded all eligible connections (${detail}, HTTP 403). Check the key connection allowlist or quota scopes.`,'http',403,undefined,'blocked_by_key_policy',undefined,reason);
       }
       if(status===403 && code==='permission_denied'){
         const message=reason==='connection_allowlist'

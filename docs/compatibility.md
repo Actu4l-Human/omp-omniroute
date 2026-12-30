@@ -2,7 +2,25 @@
 
 [README](../README.md) · [Configuration](configuration.md) · [Development commands](development.md)
 
-The [minimum stable host](#omp-19810) is **19.8.10**. The [development SDK pair](#omp-19816) is **19.8.16**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `568372b2eeb6`)](#omniroute-3857-development-review-568372b2eeb6), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+The [minimum stable host](#omp-1990) is **19.9.0**. The [development SDK pair](#omp-1990) is **19.9.0**. The target gateway is the [OmniRoute 3.8.57 development branch (`release/v3.8.57` at `3fbe51b1268c`)](#omniroute-3857-development-review-3fbe51b1268c), not a required deployment version. The public [3.8.56 release](https://github.com/cheaper-inference/OmniRoute/releases/tag/v3.8.56) predates these development changes. Source and loopback checks do not prove availability, billing or inference on a particular deployment.
+
+## OmniRoute 3.8.57 development review (3fbe51b1268c)
+
+The [reviewed snapshot](https://github.com/cheaper-inference/OmniRoute/tree/3fbe51b1268cc2372898baf5783de0fa046b28a6) advances [260 commits and 399 changed files from `568372b2eeb6`](https://github.com/cheaper-inference/OmniRoute/compare/568372b2eeb634fa7989e3bc15845bc8086433c4...3fbe51b1268cc2372898baf5783de0fa046b28a6). The review found no breaking changes to chat, SSE, usage, model availability, effort, image, speech or embedding contracts. The new `fluence` provider adds chat models.
+
+- `/omniroute requests` can name a [schema downgrade](https://github.com/cheaper-inference/OmniRoute/blob/3fbe51b1268cc2372898baf5783de0fa046b28a6/open-sse/utils/jsonSchemaPrompt.ts#L9). `DROPPED_FIELD_NAMES` allows `response_format.json_schema`, not arbitrary paths under `response_format`.
+- [Gemini Omni video](https://github.com/cheaper-inference/OmniRoute/blob/3fbe51b1268cc2372898baf5783de0fa046b28a6/open-sse/handlers/videoGeneration/geminiOmniHandler.ts#L88-L128) accepts 3 to 15 seconds, `16:9` or `9:16`, and `360p`, `720p`, `1080p` or `4k`. Use `gemini/gemini-omni-*` without `--size`. Approval explains the 5-second default and the background wait for inline MP4. A timeout does not cancel the job or rule out a charge.
+- HTTP 403 `blocked_by_key_policy` can come from [OmniRoute or an upstream gateway](https://github.com/cheaper-inference/OmniRoute/blob/3fbe51b1268cc2372898baf5783de0fa046b28a6/open-sse/services/combo/comboPredicates.ts#L459-L460). The response does not identify which gateway applied the policy.
+
+## OMP 19.9.0
+
+The [19.9.0 release](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0) and published [pi-ai](https://registry.npmjs.org/@oh-my-pi/pi-ai/19.9.0) and [pi-coding-agent](https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/19.9.0) packages establish a new minimum stable host of `>=19.9.0` for this extension. Bun stays at `1.4.4`. Older hosts must use a compatible earlier extension.
+
+- OMP replaced the standalone speech and image tools with the [`media` global in `eval`](https://github.com/can1357/oh-my-pi/blob/b07ddb6ca52430f54152e66b4212a3b8d524171b/packages/coding-agent/src/sdk.ts#L3351-L3357). `/omniroute doctor` checks `media.enabled` and whether `eval` is registered and active for `media.speech.speak` and `media.image.gen`. The activity timeline identifies `eval` without recording its arguments. The previous tool gates and pre-19.9.0 test fallbacks are gone.
+- [Speech output](https://github.com/can1357/oh-my-pi/blob/b07ddb6ca52430f54152e66b4212a3b8d524171b/packages/coding-agent/src/tools/media/speech.ts#L2541-L2550) uses `SpeechResult.format` for the file extension, even when the returned audio container differs from the requested one.
+- The seven integration decisions stand. Keep the stream hook for request controls, prevent account rotation on prompt refusals, keep Responses compaction manual, guard against duplicate hosted search charges, preserve per-model pricing evidence, retain private pickers with icons, and leave `/usage reset` to supported built-in providers.
+- The model browser still handles keys and paste in its overlay without setting `ownsKeys`. Terminal fixtures do not verify live Tern caret placement, arrow keys, draft preservation or large pastes.
+- OMP skips idle or cold-resume Shake and Spotlight passes that would free [less than 20% of context](https://github.com/can1357/oh-my-pi/blob/b07ddb6ca52430f54152e66b4212a3b8d524171b/packages/coding-agent/src/session/compaction/shake.ts#L21-L25). This threshold does not apply to `/omniroute context compact`.
 
 ## OmniRoute 3.8.57 development review (568372b2eeb6)
 

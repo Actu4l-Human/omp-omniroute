@@ -2,14 +2,14 @@ import {expect,test} from 'bun:test';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {AuthStorage,streamSimple,unregisterCustomApis,type Model} from '@oh-my-pi/pi-ai';
-import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks';
-import {setRuntimeProviderRule} from '@oh-my-pi/pi-catalog/compat/cascade';
+import {AuthStorage,streamSimple,type Model} from '@oh-my-pi/pi-ai';
+import {getProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
+import {usableProviderRegistrations} from '@oh-my-pi/pi-coding-agent/config/provider-trial';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
-import {__saveDirsForTests,setAgentDir,VERSION} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {installOmniRoute} from '../src/install.ts';
 
 interface PendingRegistration {
@@ -20,62 +20,6 @@ interface PendingRegistration {
 
 const chatRow={id:'gateway-trial-chat',pricing:{input:1,output:2}};
 const frame=(obj:unknown)=>`data: ${JSON.stringify(obj)}\n\n`;
-
-async function runProviderTrial(
-  registrations:readonly PendingRegistration[],
-  settings:Settings,
-):Promise<PendingRegistration[]> {
-  if(Bun.semver.satisfies(VERSION,'>=19.8.12')) {
-    const trialPath='@oh-my-pi/pi-coding-agent/config/provider-trial';
-    const mod=await import(trialPath) as {
-      usableProviderRegistrations(
-        regs:readonly PendingRegistration[],
-        settings:Settings,
-      ):Promise<PendingRegistration[]>;
-    };
-    return mod.usableProviderRegistrations(registrations,settings);
-  }
-  // Fallback for minimum-host CI (19.8.10-19.8.11): reproduce OMP 19.8.12's
-  // throwaway ModelRegistry + dropRegistrations() sequence.
-  const storage=await AuthStorage.create(':memory:');
-  try {
-    const tryBatch=async(batch:readonly PendingRegistration[])=>{
-      try {
-        const trial=new ModelRegistry(storage,undefined,{
-          ignoreLocalModelConfig:true,settings,
-          fetch:()=>Promise.reject(new Error('no requests in a trial')),
-        });
-        for(const {name,config,sourceId} of batch)trial.registerProvider(name,config,sourceId);
-        await trial.refresh('offline');
-        trial.getAll('all');
-      } finally {
-        for(const {name,sourceId} of batch) {
-          unregisterCustomApis(sourceId);
-          setProviderHooks(name,undefined);
-          setRuntimeProviderRule(name,undefined);
-          storage.keys.removeConfig(name);
-          storage.usage.removeProvider(name);
-          storage.credentials.removeSource(name);
-        }
-      }
-    };
-    try {
-      await tryBatch(registrations);
-      return [...registrations];
-    } catch {
-      const usable:PendingRegistration[]=[];
-      for(const candidate of registrations) {
-        try {
-          await tryBatch([...usable,candidate]);
-          usable.push(candidate);
-        } catch {/* Skip broken sibling provider, matching provider-trial.ts. */}
-      }
-      return usable;
-    }
-  } finally {
-    storage.close();
-  }
-}
 
 async function prepareCliRegistrations(
   sourceId:string,
@@ -142,14 +86,13 @@ test('auth-gateway serve provider trial + replay keeps CliOwner active for disco
     const primary=pending.find(item=>item.name==='omniroute' && item.config.fetchDynamicModels);
     expect(primary).toBeDefined();
 
-    // 1. Run OMP 19.8.12's throwaway provider trial (usableProviderRegistrations -> dropRegistrations).
-    const usable=await runProviderTrial(pending,settings);
+    const usable=await usableProviderRegistrations(pending,settings);
     expect(usable.length).toBe(pending.length);
     // While dropped between trial and live registration, hooks are cleared and discovery refuses.
     expect(getProviderHooks('omniroute')).toBeUndefined();
     await expect(primary!.config.fetchDynamicModels!('fixture-key')).rejects.toThrow(/no longer active/i);
 
-    // 2. Replay the exact same pending registrations onto the live gateway ModelRegistry.
+    // Replay the same registrations on the live gateway registry.
     registry.syncExtensionSources([sourceId]);
     registry.clearSourceRegistrations(sourceId);
     for(const {name,config,sourceId:src} of usable) {
@@ -201,7 +144,7 @@ test('multi-trial fallback after a broken sibling provider keeps CliOwner live o
       sourceId:join(root,'broken.ts'),
       config:{streamSimple:()=>{throw new Error('never called');}},
     };
-    const usable=await runProviderTrial([...pending,broken],settings);
+    const usable=await usableProviderRegistrations([...pending,broken],settings);
     expect(usable.map(item=>item.name)).not.toContain('broken-sibling');
     expect(usable.length).toBe(pending.length);
 
@@ -241,7 +184,7 @@ test('provider trial with env-first login (separate oauth + primary entries) kee
       agentDir:root,profilesDir:join(root,'profiles'),name:'test',broker:false,
     });
     expect(pending.filter(item=>item.name==='omniroute').length).toBeGreaterThanOrEqual(3);
-    const usable=await runProviderTrial(pending,settings);
+    const usable=await usableProviderRegistrations(pending,settings);
     expect(usable.length).toBe(pending.length);
     expect(getProviderHooks('omniroute')).toBeUndefined();
 
@@ -292,7 +235,7 @@ test('reactivated CliOwner after provider trial still survives a later distinct 
 
     // Trial and replay gateway A.
     const pendingA=await prepareCliRegistrations(sourceA,{OMNIROUTE_BASE_URL:'http://127.0.0.1:20128/v1',OMNIROUTE_NO_LOG:'true'});
-    const usableA=await runProviderTrial(pendingA,settings);
+    const usableA=await usableProviderRegistrations(pendingA,settings);
     for(const {name,config,sourceId:src} of usableA) {
       registryA.registerProvider(name,{...config,...(config.apiKey?{apiKey:'fixture-key'}:{})},src);
     }

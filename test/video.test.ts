@@ -701,6 +701,60 @@ test('approval explains the longer synchronous wait and URL delivery only on the
   assert.deepEqual(h.requests,[]);
 });
 
+const geminiOmni='gemini/gemini-omni-1.2-flash';
+
+test('Gemini Omni forwards supported options and refuses unsupported values before confirmation',async t=>{
+  const catalog=mapCatalog({data:[{id:geminiOmni,type:'video',supported_sizes:['1280x720']}]},config);
+  const h=harness(t,()=>Response.json({data:[item]}),undefined,{catalog:()=>catalog});
+  let approval='';
+  h.ctx.ui.confirm=async(_title,message)=>{approval=message;return true;};
+  await h.run(`generate ${geminiOmni} clip.mp4 --duration 8 --resolution 1080p --aspect-ratio 9:16 -- ${prompt}`);
+  assert.match(approval,/Duration: 8 s.*9:16.*1080p/);
+  assert.deepEqual(h.clip(),video);
+  await h.run(`generate ${geminiOmni} large.mp4 --resolution 4k -- ${prompt}`);
+  await h.run(`generate ${geminiOmni} short.mp4 --duration 3 --resolution 360p --aspect-ratio 16:9 -- ${prompt}`);
+  await h.run(`generate ${geminiOmni} long.mp4 --duration 15 --resolution 720p -- ${prompt}`);
+  const base={model:geminiOmni,prompt,response_format:'b64_json'};
+  assert.deepEqual(h.requests.map(r=>r.body),[
+    {...base,duration:8,resolution:'1080p',aspect_ratio:'9:16'}, {...base,resolution:'4k'},
+    {...base,duration:3,resolution:'360p',aspect_ratio:'16:9'}, {...base,duration:15,resolution:'720p'},
+  ]);
+  h.ctx.ui.confirm=async()=>assert.fail('invalid options reached confirmation');
+  for(const flags of ['--aspect-ratio 1:1','--duration 2','--duration 20','--size 1280x720','--resolution 480p']){
+    await h.run(`generate ${geminiOmni} bad.mp4 ${flags} -- ${prompt}`);
+    assert.match(h.notices.at(-1)!.message,/Unsupported video option.*No request sent/,flags);
+  }
+  assert.equal(h.requests.length,4);
+});
+
+test('Gemini Omni approval describes the background job, default duration and delivery risk',async t=>{
+  const h=harness(t,()=>assert.fail('declined'));
+  let approval='';
+  h.ctx.ui.confirm=async(_title,message)=>{approval=message;return false;};
+  await h.run(`generate ${geminiOmni} clip.mp4 ${prompt}`);
+  assert.match(approval,/background Gemini Omni job.*360 s.*600 s.*inline MP4/i);
+  assert.match(approval,/billing can continue after a timeout or disconnect/i);
+  assert.match(approval,/Duration: 5 s/);
+  assert.doesNotMatch(approval,/private-prompt|fixture-effective/);
+  await h.run(`generate other/gemini-omni-1.2-flash clip.mp4 ${prompt}`);
+  assert.match(approval,/Duration: provider default/);
+  assert.doesNotMatch(approval,/Gemini Omni job/i);
+  assert.deepEqual(h.requests,[]);
+});
+
+test('Gemini Omni warns once about continued generation after a lost wait, not a bad request',async t=>{
+  for(const status of [504,400,499]){
+    const h=harness(t,()=>new Response(privateDetail,{status}));
+    await h.run(`generate ${geminiOmni} clip.mp4 ${prompt}`);
+    h.assertIndeterminateGeneration();
+    const message=h.notices[0].message;
+    assert.ok(message.includes(`HTTP ${status}`));
+    assert.equal(message.match(/still be running/gi)?.length??0,status===400?0:1);
+    if(status===504)assert.match(message,/provider may still be running after the local wait ends/i);
+    else assert.doesNotMatch(message,/after the local wait ends/i);
+  }
+});
+
 test('a synchronous route does not imply support for video options without catalog evidence',async t=>{
   const model='cinf/wan-v2.7-t2v';
   let catalog=mapCatalog({data:[{id:model,type:'video'}]},config);
@@ -1136,19 +1190,21 @@ test('[S-7] a stalled generation body is cancelled at the deadline without sugge
   assert.ok(cancelled);
 });
 
-test('the local wait can expire before the synchronous provider completes, without starting another job',{timeout:3000},async t=>{
-  t.mock.timers.enable({apis:['setTimeout']});
-  const dispatched=Promise.withResolvers<void>();
-  const h=harness(t,()=>{dispatched.resolve();return new Response(new ReadableStream());},undefined,{receipts:true});
-  const running=h.run(`generate cinf/wan-v2.7-t2v clip.mp4 ${prompt}`);
-  await dispatched.promise;
-  await nextTurn();
-  t.mock.timers.tick(600_000);
-  await running;
-  h.assertIndeterminateGeneration();
-  assert.match(h.notices[0].message,/timed out.*(?:still be running|still finish|continue)/i);
-  assert.deepEqual(await h.receiptReport(),{rows:[],reported:undefined});
-});
+for(const model of ['cinf/wan-v2.7-t2v',geminiOmni]){
+  test(`the local wait for ${model} can expire without starting another job`,{timeout:3000},async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const dispatched=Promise.withResolvers<void>();
+    const h=harness(t,()=>{dispatched.resolve();return new Response(new ReadableStream());},undefined,{receipts:true});
+    const running=h.run(`generate ${model} clip.mp4 ${prompt}`);
+    await dispatched.promise;
+    await nextTurn();
+    t.mock.timers.tick(600_000);
+    await running;
+    h.assertIndeterminateGeneration();
+    assert.match(h.notices[0].message,/timed out.*provider may still be running/i);
+    assert.deepEqual(await h.receiptReport(),{rows:[],reported:undefined});
+  });
+}
 
 test('[S-7] a preflight collision and a denied generation are not indeterminate charges',async t=>{
   const h=harness(t,()=>new Response(privateDetail,{status:403}));

@@ -31,6 +31,7 @@ const outputs=sharedOwners('video-output',()=>new Set<string>());
 const filenameHint='<filename.mp4|filename.webm>';
 const generationMinutes=10;
 const cheaperInferenceVideo=/^(?:cheaperinference|cinf)\//;
+const geminiOmniVideo=/^gemini\/gemini-omni-/;
 const recoveryPrefixLength='recover vr:'.length+36+1; // UUID and separator before the original prompt
 const embeddedVideo=/^data:video\/(mp4|webm);base64,/i;
 const jobId=/^[A-Za-z0-9_-]{1,128}$/;
@@ -727,8 +728,9 @@ async function runVideo(command:Command,config:Config,key:string,fetchImpl:typeo
       }
     }
     if(command.action==='generate' && dispatched && !refused){
+      const status=error instanceof GatewayError?error.status:undefined;
       if(saving)publication?.undelivered();
-      else if(cheaperInferenceVideo.test(command.id) && !(error instanceof GatewayError && error.status===499))
+      else if(status!==499 && (cheaperInferenceVideo.test(command.id) || status!==400 && geminiOmniVideo.test(command.id)))
         message+=' The generation outcome is unknown. The provider may still be running after the local wait ends.';
     }
     if((dispatched && !refused) || error instanceof UnsupportedVideoUrl)message=failedDelivery(message,reference);
@@ -997,15 +999,18 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
           const warning=recovery?'This is not a lookup. The gateway may submit a new job and charge again if the key is ignored or the reservation expired. ':
             submission?'Confirm the operator supports queue Idempotency-Key and the specified Fal connection. Recovery may charge again. ':'';
           const longWait=command.action==='generate' && cheaperInferenceVideo.test(command.id);
+          const geminiOmni=command.action==='generate' && geminiOmniVideo.test(command.id);
           const delivery=longWait?
             `The built-in gateway route allows at least 800 s, but this client stops waiting after ${generationMinutes} min. Generation and billing can continue. The gateway prefers a URL over inline video. `:
+            geminiOmni?
+              'The built-in gateway route runs a background Gemini Omni job (default gateway wait 360 s, up to 600 s) with inline MP4 delivery. Generation and billing can continue after a timeout or disconnect. ':
             command.action==='generate' && command.id.startsWith('minimax-cn/')?
               'The built-in gateway route returns an MP4 download URL, not inline video. An external URL leaves you without a local file even if charged. ':'';
           const target=command.action==='generate'?`Model: ${command.id}. ${delivery}Save in the current directory if delivery succeeds. `:
             `Fal endpoint: ${command.id}. ${command.connection?`Connection: ${command.connection}. `:''}`;
           const fields=command.action==='generate'?command.options??{}:command.input;
           const scope=inputFile?'One request sends the validated text and options from the selected local JSON file to the gateway and Fal.':'One request sends your prompt and selected options to the gateway and its provider.';
-          const details=redactCredentials(`${target}${videoChargeDetails(fields,longWait?5:undefined)} ${scope} Charges depend on the model and settings.`,secrets);
+          const details=redactCredentials(`${target}${videoChargeDetails(fields,longWait || geminiOmni?5:undefined)} ${scope} Charges depend on the model and settings.`,secrets);
           const confirmationMs=60_000;expires=Date.now()+confirmationMs;
           const title=recovery?'Attempt potentially billable queue recovery?':'Submit a potentially billable video request?';
           const scopeDetail=op?.fromTool && inputFile?`\n${JSON.stringify(inputFile)}: ${serializedInput}`:'';

@@ -1454,15 +1454,15 @@ test('forwards sideTurnCache and omitMaxOutputTokens from trusted fresh override
   }
 });
 
-test('optional catalog rule helpers degrade safely on 19.8.10 hosts and respect required rules precedence on 19.8.11+',()=>{
+test('optional catalog rules require host support and never override required directives',()=>{
   assert.equal(supportsCatalogRule({},'side-turn-cache'),false);
   assert.equal(filterOptionalCatalogRules({},{'side-turn-cache':'turn-end'}),undefined);
-  const host1911={supportsCatalogRule:(name:string)=>name==='side-turn-cache' || name==='omit-max-output-tokens'};
-  assert.equal(supportsCatalogRule(host1911,'side-turn-cache'),true);
-  assert.equal(supportsCatalogRule(host1911,'future-unknown-rule'),false);
+  const hostWithRules={supportsCatalogRule:(name:string)=>name==='side-turn-cache' || name==='omit-max-output-tokens'};
+  assert.equal(supportsCatalogRule(hostWithRules,'side-turn-cache'),true);
+  assert.equal(supportsCatalogRule(hostWithRules,'future-unknown-rule'),false);
   assert.deepEqual(
     filterOptionalCatalogRules(
-      host1911,
+      hostWithRules,
       {'side-turn-cache':'turn-end','omit-max-output-tokens':true,'future-unknown-rule':true,'decoded-audio-byte-budget':1},
       {'decoded-audio-byte-budget':60*1024*1024},
     ),

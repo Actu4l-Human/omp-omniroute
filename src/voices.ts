@@ -57,7 +57,7 @@ export async function savedVoices(op:Operation,action:'favourites'|'defaults'|'c
   if(!op.current())return;
   if(action==='favourites'||action==='defaults'){
     await op.report({title:`omniroute · voice ${action}`,headers:['Provider','Model','Voice ID'],rows:owned.map(row=>({cells:[row.vendor,row.model||'—',row.voice]})),
-      empty:`No saved voice ${action} for this credential.`,notes:[defaults?'Clear a model preference with /omniroute media voices clear.':'Use voice_id in tts or remove a favourite with /omniroute media voices remove.']});return;
+      empty:`No saved voice ${action} for this credential.`,notes:[defaults?'Clear a model preference with /omniroute media voices clear.':'Use voice_id in media.speech.speak or remove a favourite with /omniroute media voices remove.']});return;
   }
   if(!owned.length){op.notify('No matching voice preferences.');return;}
   const labels=owned.map(row=>`${row.model||row.vendor} · ${row.voice}`);
@@ -82,7 +82,7 @@ export async function selectVoice(op:Operation,vendor:string,voice:string,favour
     model=selected;
   }
   const scope=favourite?'This ID is a local favourite only. No speech request is sent.':
-    `Use as the native tts default on ${model}. Use a public voice ID only: all keys in this OMP profile can see or use cached model defaults during outages or after a key change. Explicit voices take precedence.`;
+    `Use as the native speech default on ${model}. Use a public voice ID only: all keys in this OMP profile can see or use cached model defaults during outages or after a key change. Explicit voices take precedence.`;
   if(!await op.confirm(favourite?'Save favourite voice ID?':'Allow this shared voice default?',`${vendor} · ${voice}\n${scope}`))return;
   const entry={vendor,model,voice},proof=op.hash(keyOf(entry));
   let saved=false;

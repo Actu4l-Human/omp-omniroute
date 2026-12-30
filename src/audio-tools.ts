@@ -135,7 +135,7 @@ async function voices(op:Operation,args:string):Promise<void>{
   if(menu){
     const actions=new Map([
       ['Browse voices',''],
-      [op.ctx.ui.supportsEditor?'Insert voice ID into composer':'Choose a voice ID for tts','pick'],
+      [op.ctx.ui.supportsEditor?'Insert voice ID into composer':'Choose a voice ID for speech','pick'],
     ]);
     if(op.store?.update){
       actions.set('View favourites','favourites');
@@ -198,7 +198,7 @@ async function voices(op:Operation,args:string):Promise<void>{
   if(action && rows.length){
     const editor=action==='pick' && op.ctx.mode==='tui' && op.ctx.ui.supportsEditor;
     const choices=rows.map(({cells:[name,id]})=>`${name} · ${id}`);
-    const selected=await op.choose(editor?'Insert a voice_id into the composer (no speech request)':'Choose a voice_id for the tts tool',choices,'private');
+    const selected=await op.choose(editor?'Insert a voice_id into the composer (no speech request)':'Choose a voice_id for media.speech.speak',choices,'private');
     if(!selected || stopped(op) || menu && !op.interactive)return;
     const id=rows[choices.indexOf(selected)].cells[1];
     if(action!=='pick')return selectVoice(op,provider,id,action==='favourite');

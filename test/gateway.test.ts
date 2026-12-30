@@ -1139,6 +1139,7 @@ test('HTTP 403 blocked_by_key_policy, HTTP 503 no_eligible_targets, and HTTP 400
   assert.equal(e.serviceCode,'blocked_by_key_policy');
   assert.equal(e.reason,'connection_allowlist');
   assert.equal(classifyGatewayError(e),'unauthorized');
+  assert.match(e.message,/upstream gateway/i);
   assert.match(e.message,/blocked_by_key_policy.*HTTP 403/i);
   assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
   return true;
@@ -1152,6 +1153,7 @@ test('HTTP 403 blocked_by_key_policy, HTTP 503 no_eligible_targets, and HTTP 400
   assert.equal(e.serviceCode,'blocked_by_key_policy');
   assert.equal(e.reason,'quota_scope');
   assert.equal(classifyGatewayError(e),'unauthorized');
+  assert.match(e.message,/upstream gateway/i);
   assert.match(e.message,/blocked_by_key_policy.*HTTP 403/i);
   assert.doesNotMatch(String(e)+JSON.stringify(e),/PRIVATE/);
   return true;

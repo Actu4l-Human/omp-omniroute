@@ -7,7 +7,7 @@ import '@oh-my-pi/pi-ai/providers/register-builtins';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
-import {VERSION as sdkVersion,type ExtensionAPI,type ExtensionContext,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refresh';
 import {resolveResponsesWebSocketPreference} from '@oh-my-pi/pi-catalog/compat/responses-websocket';
@@ -268,8 +268,8 @@ test('real ModelRegistry preserves v7.1 maxContextWindow, snapcompactShape, prem
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
 
-test('real ModelRegistry preserves sideTurnCache, omitMaxOutputTokens and accepts optionalRules on OMP 19.8.11+ and degrades cleanly on 19.8.10',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'omniroute-omp1911-models-')),auth=await AuthStorage.create(':memory:');
+test('real ModelRegistry preserves sideTurnCache and omitMaxOutputTokens and accepts optionalRules',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'omniroute-optional-rules-')),auth=await AuthStorage.create(':memory:');
   const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings:Settings.isolated(),
     fetch:async()=>{throw new Error('Unexpected registry network');}});
   const combo={id:'combo/work',owned_by:'combo'};
@@ -278,7 +278,6 @@ test('real ModelRegistry preserves sideTurnCache, omitMaxOutputTokens and accept
     [combo.id]:{side_turn_cache:'never',omit_max_output_tokens:false},
     [proxy.id]:{side_turn_cache:'turn-end',omit_max_output_tokens:true},
   },{fresh:true,trustedOverrides:true});
-  const supports19811=Bun.semver.satisfies(sdkVersion,'>=19.8.11');
   try{
     registry.registerProvider('omniroute',{
       baseUrl,apiKey:key,api:'openai-completions',
@@ -297,13 +296,8 @@ test('real ModelRegistry preserves sideTurnCache, omitMaxOutputTokens and accept
     expect(proxyModel.id).toBe(proxy.id);
     expect(comboModel.omitMaxOutputTokens).toBe(false);
     expect(proxyModel.omitMaxOutputTokens).toBe(true);
-    if(supports19811){
-      expect(comboModel.sideTurnCache).toBe('never');
-      expect(proxyModel.sideTurnCache).toBe('turn-end');
-    }else{
-      expect(comboModel.sideTurnCache).toBeUndefined();
-      expect(proxyModel.sideTurnCache).toBeUndefined();
-    }
+    expect(comboModel.sideTurnCache).toBe('never');
+    expect(proxyModel.sideTurnCache).toBe('turn-end');
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
 

@@ -18,7 +18,7 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import type {SessionHeader} from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {buildSessionMetadata} from '@oh-my-pi/pi-coding-agent/session/session-metadata';
-import {__saveDirsForTests,setAgentDir,Snowflake,VERSION} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,Snowflake} from '@oh-my-pi/pi-utils';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {installOmniRoute} from '../src/install.ts';
 import {registerOmniRouteProvider,type Registration} from '../src/registration.ts';
@@ -31,9 +31,6 @@ const context:Context={messages:[{role:'user',content:'Hello',timestamp:1}]};
 const priced={id:'fixture-chat',pricing:{input:1,output:2}};
 const [chat,responses]=mapCatalog({data:[priced,{id:'codex/gpt-6.1-sol',api_format:'responses'}]},config)
   .models.map(row=>buildModel({...row,api:row.api!,provider:'omniroute',baseUrl:config.baseUrl}));
-const hostBefore1985=Bun.semver.satisfies(VERSION,'<19.8.5');
-const hostBefore1986=Bun.semver.satisfies(VERSION,'<19.8.6');
-const hostBefore19812=Bun.semver.satisfies(VERSION,'<19.8.12');
 const pixelPng='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const frame=(value:unknown)=>`data: ${JSON.stringify(value)}\n\n`;
 const responsesEvents=(events:readonly {type:string}[])=>new Response(
@@ -977,9 +974,8 @@ test('adjustable DeepSeek V4 resolves medium on the native Chat wire without ove
     const fixed=v4('deepseek-v4-pro-max');
     await bind(async()=>Response.json({data:[pro,flash,fixed]}));
     await registry.refreshRuntimeProviders('online');
-    const aliasedMedium=hostBefore1985?'low':'high';
     for(const [row,options,effort] of [
-      [pro,{reasoning:'medium'},aliasedMedium],
+      [pro,{reasoning:'medium'},'high'],
       [flash,{reasoning:'medium'},'medium'],
       [pro,{disableReasoning:true},'none'],
       [fixed,{reasoning:'medium'},undefined],
@@ -1093,10 +1089,9 @@ test('the configured image count limits OMP history and Snapcompact archive imag
         session.agent.replaceMessages(session.messages.map(message=>message.role==='user'&&Array.isArray(message.content)&&
           message.content.some(part=>part.type==='text'&&part.text===newest)?{...message,content:newest}:message));
         await session.prompt('Continue without a new attachment.');await session.waitForIdle();
-        const afterRemoval=hostBefore1986?markers.slice(0,2):markers.slice(1,2);
         expect(posts).toEqual([
           {attachments:markers.slice(0,1),images:1},{attachments:markers.slice(0,2),images:2},
-          {attachments:markers.slice(1),images:2},{attachments:afterRemoval,images:afterRemoval.length},
+          {attachments:markers.slice(1),images:2},{attachments:markers.slice(1,2),images:1},
         ]);
 
         // An older ASCII turn fills multiple small archive frames; a recent turn stays outside the archive.
@@ -1109,7 +1104,7 @@ test('the configured image count limits OMP history and Snapcompact archive imag
         await session.prompt(afterArchive,{images:[image]});await session.waitForIdle();
         expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}]});
         expect(posts.slice(6)).toEqual([
-          {attachments:[],images:hostBefore1986?2:1},
+          {attachments:[],images:1},
           {attachments:[afterArchive],images:2},
         ]);
       }finally{await session.dispose();}
@@ -1162,22 +1157,16 @@ test('malformed in-band calls are not executed through native OmniRoute Chat',as
     expect(text(user).replaceAll('\u200b','')).toBe(`Quote this text: ${quote}`);
     const diagnostic=enabled.posts[1]!.find(message=>message.role==='tool')!;
     expect(text(diagnostic)).toContain('Tool call arguments are not valid JSON');
-    // Newer hosts preserve model-authored repair evidence, unlike quotes read from user context.
-    if(hostBefore1985){
-      expect(text(diagnostic)).not.toContain(broken);
-      expect(text(diagnostic).replaceAll('\u200b','')).toContain(broken);
-    }else expect(text(diagnostic)).toContain(broken);
+    // Model-authored repair evidence stays intact, unlike quotes read from user context.
+    expect(text(diagnostic)).toContain(broken);
     expect(enabled.agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:quote}]});
 
-    // On OMP 19.8.12+, omitting textToolCalls applies the default-off refusal policy without executing.
-    if(!hostBefore19812){
-      const defaultOff=await runCase();
-      expect(defaultOff.executions).toBe(0);
-      expect(defaultOff.posts).toHaveLength(2);
-      const refused=defaultOff.posts[1]!.find(message=>message.role==='tool')!;
-      expect(text(refused)).toContain('this tool call was written as text');
-      expect(defaultOff.agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:quote}]});
-    }
+    const defaultOff=await runCase();
+    expect(defaultOff.executions).toBe(0);
+    expect(defaultOff.posts).toHaveLength(2);
+    const refused=defaultOff.posts[1]!.find(message=>message.role==='tool')!;
+    expect(text(refused)).toContain('this tool call was written as text');
+    expect(defaultOff.agent.state.messages.at(-1)).toMatchObject({role:'assistant',stopReason:'stop',content:[{type:'text',text:quote}]});
   });
 },10000);
 

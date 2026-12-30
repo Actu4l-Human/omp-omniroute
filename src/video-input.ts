@@ -151,6 +151,13 @@ export function videoCapabilities(id:string,row?:VideoModel):Capabilities {
       caps.durationRange??=model==='google'?[3,10]:[1,15];
       if(model==='xai')caps.resolution??=['480p','720p'];
     }
+  }else if(provider==='gemini' && model?.startsWith('gemini-omni-')){
+    // The handler interprets dimensions as orientation, not an exact output size.
+    delete caps.size;
+    caps.aspect_ratio??=['16:9','9:16'];
+    caps.resolution??=['360p','720p','1080p','4k'];
+    caps.duration??=true;
+    caps.durationRange??=[3,15];
   }
   return caps;
 }

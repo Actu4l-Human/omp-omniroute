@@ -1421,6 +1421,19 @@ test('dropped-field evidence includes stream_options, cache_control, and cache_c
   assert.doesNotMatch(JSON.stringify(record),/unknown_private_field/);
 });
 
+test('dropped-field evidence names the schema downgrade but withholds arbitrary response_format paths',()=>{
+  const observe=(value:string)=>{
+    const o=createRequestObserver('combo/prompt','estimated',0);
+    o.response({status:200,headers:{[dropHeader]:value}});
+    return o.finish({stopReason:'stop'},10);
+  };
+  assert.deepEqual(observe('response_format.json_schema, reasoning').droppedFields,
+    {names:['response_format.json_schema','reasoning'],omitted:0});
+  const record=observe('response_format.json_schema.schema, response_format.foo');
+  assert.deepEqual(record.droppedFields,{names:[],omitted:2});
+  assert.doesNotMatch(JSON.stringify(record),/json_schema\.schema|response_format\.foo/);
+});
+
 test('compression echo accepts default, safe, allow-lossy, and all engine:<id> modes from request-header',()=>{
   const echoedModes=['default','safe','allow-lossy',...compressionEngines.map(engine=>`engine:${engine}`)] as const;
   for(const mode of echoedModes){
