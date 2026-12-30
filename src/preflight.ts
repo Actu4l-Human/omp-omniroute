@@ -187,7 +187,9 @@ export const inspectionActions:NativeAction[]=[{
       throw new GatewayError('That filter is not available with the cached catalog source.','config');
     const {catalog,ctx}=op,search=String(query??'').toLowerCase(),rows:OperationReport['rows']=[];
     const fit=contextMode==='effective'?await contextFitter(ctx,op.profileDir):undefined;
-    if(fit && (!op.current() || !op.catalogCurrent() || op.catalog!==catalog))return;
+    if(fit && !op.current())return;
+    if(fit && (!op.catalogCurrent() || op.catalog!==catalog))
+      throw new GatewayError('The catalog changed while reading models; try again.','config');
     const lookup=fit?browseHostRows(specialty=>localHostModels(ctx,specialty),ctx.models.current(),row=>row.baseUrl===op.config.baseUrl):undefined;
     const coolingDown=(row:Model)=>modelCoolingDown(ctx,row);
     const start=Number(offset??0),size=Number(limit??12);

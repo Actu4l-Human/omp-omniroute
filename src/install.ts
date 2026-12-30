@@ -385,7 +385,8 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
       }
       if(!healthRequested && input && !await prove())return;
       const fitContextWindow=await contextFitter(ctx,profile?.agentDir);
-      if(!owner.current() || provider.state.catalog!==catalog)return;
+      if(!owner.current())return;
+      if(provider.state.catalog!==catalog){show(ctx,'A refresh completed while the catalog was inspected. Run /omniroute model again.','warning',verifiedKey);return;}
       const display=(health?:unknown,key?:string)=>{
         if(key)verifiedKey=key;
         if(!owner.current())return;

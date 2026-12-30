@@ -704,6 +704,12 @@ test('cached model filters distinguish standard, extended and effective input fr
   assert.deepEqual(await cells({contextMode:'effective',minContext:32001}),[]);
   assert.deepEqual(await cells({query:'auto/',contextMode:'effective'}),[['auto/fixture','unknown']]);
   await assert.rejects(h.call('models',{source:'gateway',contextMode:'standard'}),/not available.*gateway catalog/);
+  Object.assign(h.op,{catalogCurrent:()=>false});
+  await assert.rejects(h.call('models',{kind:'chat',contextMode:'effective'}),/catalog changed while reading models/i);
+  const before=h.reports.length;
+  Object.assign(h.op,{current:()=>false});
+  await h.call('models',{kind:'chat',contextMode:'effective'});
+  assert.equal(h.reports.length,before);
   assert.deepEqual(h.requests,[]);assert.deepEqual(h.approvals,[]);
 });
 
