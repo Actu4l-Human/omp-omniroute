@@ -622,7 +622,8 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         if(saved)throw new Error('Image saved, but the receipt could not be displayed. Do not resubmit.');
         if(!submitted && op?.background && error instanceof GatewayError && error.code==='config')return notify(error.message,'warning');
         const message=error instanceof EditRefusal?error.message:submitted?
-          error instanceof GatewayError && error.status!==undefined?specialtyPermissionMessage(error.status,'model')??`OmniRoute rejected the image edit (HTTP ${error.status}).`:
+          error instanceof GatewayError && error.status!==undefined?specialtyPermissionMessage(error.status,'model',undefined,error.serviceCode,error.reason)??
+            `OmniRoute rejected the image edit (HTTP ${error.status}).`:
           error instanceof GatewayError && error.code==='timeout'?'Timed out waiting for the image edit.':'Could not complete or save the image edit.':
           'Could not verify image inputs, destination or authorization.';
         const notice=submitted?`${message} You may have been charged. Do not resubmit; check with the gateway operator.`:`${message} No request sent.`;

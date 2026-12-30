@@ -12,40 +12,11 @@ import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {cfgDisabledProviders} from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import {mediaAvailability} from '@oh-my-pi/pi-coding-agent/tools/media/availability';
+import {runMediaSpeechAction} from '@oh-my-pi/pi-coding-agent/tools/media/speech';
 import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 
 import {installOmniRoute} from '../src/install.ts';
-
-// OMP 19.9.0 replaced `@oh-my-pi/pi-coding-agent/tools/tts` with `tools/media/speech`.
-type SpeechRunner=(args:{target:Model;settings:Settings;stem:string;requested:string;codec:'mp3'|'wav';expected:Uint8Array})=>Promise<void>;
-let cachedSpeechRunner:Promise<SpeechRunner>|undefined;
-function loadSpeechRunner():Promise<SpeechRunner> {
-  return cachedSpeechRunner??=(async()=>{
-    try{
-      const legacy='@oh-my-pi/pi-coding-agent/tools/tts';
-      const {ttsTool}=await import(legacy) as {ttsTool:{execute:(...args:unknown[])=>Promise<{details:unknown}>}};
-      return async({target,settings,stem,requested,codec,expected})=>{
-        const result=await ttsTool.execute('tts',{text:'hello',output_path:`${stem}.${requested}`},undefined,{
-          sessionManager:SessionManager.inMemory(root),modelRegistry:registry,model:target,settings,
-          isIdle:()=>true,hasQueuedMessages:()=>false,abort(){throw new Error('Unexpected session abort');},fetch:loopbackFetch,
-        },AbortSignal.timeout(5000));
-        expect(result.details).toMatchObject({backend:'openai-speech',codec,bytes:expected.length});
-      };
-    }catch{
-      const speechPath='@oh-my-pi/pi-coding-agent/tools/media/speech';
-      const availPath='@oh-my-pi/pi-coding-agent/tools/media/availability';
-      const {runMediaSpeechAction}=await import(speechPath) as {runMediaSpeechAction:(...args:unknown[])=>Promise<{details:{files:{size:number}[]}}>};
-      const {mediaAvailability}=await import(availPath) as {mediaAvailability:(...args:unknown[])=>unknown};
-      return async({target,settings,stem,requested,expected})=>{
-        const result=await runMediaSpeechAction('speak',{text:'hello',output_path:`${stem}.${requested}`},
-          mediaAvailability(settings,registry,target,[]),'tts',
-          {sessionManager:SessionManager.inMemory(root),modelRegistry:registry,model:target,settings,fetch:loopbackFetch},
-          AbortSignal.timeout(5000));
-        expect(result.details.files[0]).toMatchObject({size:expected.length});
-      };
-    }
-  })();
-}
 
 const pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const forcedRoutes={
@@ -665,8 +636,11 @@ for(const [id,formats,requested,codec,prefix=''] of [
     const settings=Settings.isolated({modelRoles:{speech:`omniroute/${id}`},'retry.fallbackChains':{speech:[]}});
     const stem=id.replaceAll('/','-');
     const expected=codec==='wav'?wavAudio:mp3Audio;
-    const runSpeech=await loadSpeechRunner();
-    await runSpeech({target,settings,stem,requested,codec,expected});
+    const result=await runMediaSpeechAction('speak',{text:'hello',output_path:`${stem}.${requested}`},
+      mediaAvailability(settings,registry,target,[]),'fixture-speech',
+      {sessionManager:SessionManager.inMemory(root),modelRegistry:registry,model:target,settings,fetch:loopbackFetch},
+      AbortSignal.timeout(5000));
+    expect(result.details.files[0]).toMatchObject({size:expected.length});
     expectRequest(id,'/v1/audio/speech',codec);
     expect(target.speechFormats).toEqual(formats);
     expect(speechModelSupportsFormat(target,requested)).toBe(false);

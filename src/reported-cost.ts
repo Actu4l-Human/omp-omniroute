@@ -171,7 +171,7 @@ async function normalizeChatPolicyRefusal(response:Response,input:Parameters<Fet
     const error=asRecord(payload?.error);
     if(response.status===403){
       if(error?.type==='permission_error'&&error.code==='blocked_by_key_policy'){
-        message='OmniRoute key policy excluded all eligible connections (blocked_by_key_policy). Check the connection allowlist and quota scopes.';
+        message='OmniRoute or an upstream gateway denied this request because key policy excluded all eligible connections (blocked_by_key_policy). Check the connection allowlist and quota scopes.';
       }else if(error?.type!=='invalid_request_error'||error.code!=='cyber_policy')return response;
     }else if(error?.code!=='sensitive_words_detected'||(error.type!=='server_error'&&error.type!=='invalid_request_error'))return response;
   }catch{

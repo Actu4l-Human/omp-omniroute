@@ -486,7 +486,7 @@ export function registerActivity(pi:ExtensionAPI,provider:Registration,activity:
     if(!live(ctx))return;
     const {timers}=activity.timeline(),id=activity.scope(e.toolCallId),start=timers.get(id);
     if(start===undefined)return;timers.delete(id);
-    const tool=OMNIROUTE_TOOL_NAME_SET.has(e.toolName) || /^(?:read|write|edit|bash|find|grep|task|web_search|tts|generate_image|video_read)$/.test(e.toolName)?e.toolName:'tool';
+    const tool=OMNIROUTE_TOOL_NAME_SET.has(e.toolName) || /^(?:read|write|edit|bash|find|grep|task|web_search|eval|video_read)$/.test(e.toolName)?e.toolName:'tool';
     activity.note(e.type,`${tool} · ${e.isError?'failed':'completed'} · ${Math.round(performance.now()-start)} ms · cost not attributed`);
   });
   pi.on('mode_changed',(e,ctx)=>{

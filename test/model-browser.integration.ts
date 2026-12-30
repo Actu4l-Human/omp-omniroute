@@ -792,8 +792,7 @@ test('Tern pointer focus, edits and keyboard search stay inside the modal until 
     const input=walk(root).find(node=>node.kind==='input' && node.key()==='query')!;
     const id=wire.idOf(input)!,outside=wire.idOf(composer)!;
     expect(id).toBeDefined();expect(outside).toBeDefined();
-    if('ownsKeys' in root)expect(focusIds).not.toContain(id);
-    else expect(focusIds).toContain(id);
+    expect(focusIds).not.toContain(id);
     for(const ch of 'Atlas')press(ch.toLowerCase(),ch);
     expect(screen()).toContain('Atlas');expect(screen()).not.toContain('Luna');
     event(id,{ev:'focus'});

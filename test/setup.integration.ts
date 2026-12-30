@@ -8,7 +8,7 @@ import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import type {ExtensionAPI,ExtensionCommandContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
-import {__saveDirsForTests,getActiveProfile,getAgentDir,setProfile,VERSION} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,getActiveProfile,getAgentDir,setProfile} from '@oh-my-pi/pi-utils';
 import {readConfig} from '../src/catalog.ts';
 import {preservesWireId} from '../src/model-diagnostics.ts';
 import {registerOmniRouteProvider,type Registration} from '../src/registration.ts';
@@ -135,7 +135,6 @@ test('inspection honors host YAML precedence and the default legacy JSON fallbac
 
 test('native modelOverrides layer on discovered OmniRoute IDs without changing the extension’s exact overrides',async()=>{
   const f=await fixture(),overridesFile=join(f.agentDir,'overrides.json');
-  const nativeWildcardOverrides=Bun.semver.satisfies(VERSION,'>=19.8.5');
   const files=new Map([[f.file,`providers:
   omniroute:
     modelOverrides:
@@ -178,9 +177,9 @@ test('native modelOverrides layer on discovered OmniRoute IDs without changing t
       return model;
     });
     assert.deepEqual(rows.map(row=>[row.name,row.contextWindow]),[['Exact extension name',12000],['v/family/b',8000],['v/other',8000],['another/family/a',8000]]);
-    assert.deepEqual(rows.map(row=>[row.maxTokens,row.cost.input,row.cost.output]),nativeWildcardOverrides?
-      [[320,5,0.25],[600,5,9],[600,5,3],[400,1,3]]:[[320,1,0.25],[400,1,3],[400,1,3],[400,1,3]]);
-    if(nativeWildcardOverrides)assert.deepEqual(rows.slice(0,3).map(row=>row.cost.cacheRead),[0.5,0.5,0.5]);
+    assert.deepEqual(rows.map(row=>[row.maxTokens,row.cost.input,row.cost.output]),
+      [[320,5,0.25],[600,5,9],[600,5,3],[400,1,3]]);
+    assert.deepEqual(rows.slice(0,3).map(row=>row.cost.cacheRead),[0.5,0.5,0.5]);
     assert.equal(settings.revision,revision);
     for(const [file,text] of files)assert.equal(await readFile(file,'utf8'),text);
   }finally{

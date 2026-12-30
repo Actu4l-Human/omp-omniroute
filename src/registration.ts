@@ -349,16 +349,11 @@ function optionalSdkModule(error:unknown):undefined {
   if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
 }
 
-/** Safe probe for OMP 19.8.11+ catalog rule directives; degrades to false on 19.8.10 hosts. */
 export function supportsCatalogRule(pi:Partial<Pick<ExtensionAPI,'supportsCatalogRule'>>,name:string):boolean {
   return typeof pi.supportsCatalogRule==='function' && pi.supportsCatalogRule(name)===true;
 }
 
-/**
- * Filter forward-compatible 19.8.11+ catalog directives for `ProviderConfig.optionalRules`.
- * Baseline 19.8.10 rules stay in `rules` and take precedence when both name a directive;
- * unknown directives are skipped so 19.8.10 hosts never reject registration.
- */
+/** Required 19.9.0 rules take precedence. Only advertise optional directives the host recognizes. */
 export function filterOptionalCatalogRules(
   pi:Partial<Pick<ExtensionAPI,'supportsCatalogRule'>>,
   candidates:Readonly<Record<string,unknown>>,
@@ -372,9 +367,7 @@ export function filterOptionalCatalogRules(
   return Object.keys(supported).length?supported:undefined;
 }
 
-// Future 19.8.11+ directives go here so 19.8.10 hosts stay unaffected.
-// Keep existing 19.8.10 directives in `registration.rules`, and do NOT adopt
-// `"handoff-session": "live"` (OmniRoute is a stateless HTTP/SSE relay).
+// Future 19.9.x+ directives only. A stateless relay must not opt into `"handoff-session": "live"`.
 const OPTIONAL_CATALOG_RULES:Readonly<Record<string,unknown>>={};
 
 export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
@@ -869,7 +862,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }
     const websocketOptIn=config.codexWebsockets===true || (typeof config.overridesFile==='string' && isAbsolute(config.overridesFile));
     if(websocketOptIn && (typeof pi.supportsCatalogRule!=='function' || pi.supportsCatalogRule('supports-websockets')===true)) {
-      // Baseline 19.8.10+ catalog axis. Per-row opt-in remains governed by each Responses model's `preferWebsockets` boolean.
+      // Each Responses model still opts in separately via `preferWebsockets`.
       registration.rules={...registration.rules,'supports-websockets':true};
     }
     const optionalRules=filterOptionalCatalogRules(pi,OPTIONAL_CATALOG_RULES,registration.rules);

@@ -128,7 +128,7 @@ export function doctorView(report:DoctorReport,secrets:readonly (string|undefine
       const state=tool.enabled===false?'Disabled':tool.registered===false?'Not registered':tool.active===true?'Active':tool.active===false?'Inactive':'Unknown';
       item(label,state,'info',[
         `${tool.setting}: ${yesNo(tool.enabled)}. Matching models: ${count(tool.discovered)}.`,
-        `${id} · registered: ${yesNo(tool.registered)} · active: ${yesNo(tool.active)}.`,
+        `${tool.tool??'eval'} · registered: ${yesNo(tool.registered)} · active: ${yesNo(tool.active)}.`,
         `Role ${tool.role} · assigned: ${yesNo(tool.assigned)} · resolved to omniroute: ${yesNo(tool.resolved)}.`,
         ...(tool.guidance?[tool.guidance]:[]),
       ]);

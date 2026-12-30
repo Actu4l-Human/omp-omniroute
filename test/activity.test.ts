@@ -92,7 +92,7 @@ test('event timeline excludes raw data and duplicated host outcomes; clearing th
   f.emit('credential_disabled',{provider:'omniroute',email:secret,disabledCause:secret});
   f.emit('tool_execution_start',{toolCallId:secret,toolName:'read',args:{path:secret}});
   f.emit('tool_execution_end',{toolCallId:secret,toolName:'read',isError:false,result:{content:secret}});
-  for(const toolName of ['omniroute_segment',`omniroute_segment_${secret}`]){
+  for(const toolName of ['eval','omniroute_segment',`omniroute_segment_${secret}`]){
     f.emit('tool_execution_start',{toolCallId:secret,toolName,args:{text:secret}});
     f.emit('tool_execution_end',{toolCallId:secret,toolName,isError:false,result:{content:secret}});
   }
@@ -101,6 +101,7 @@ test('event timeline excludes raw data and duplicated host outcomes; clearing th
   const rendered=JSON.stringify(await f.report('requests timeline'));
   assert.doesNotMatch(rendered+f.notices.join(),new RegExp(secret));
   assert.match(rendered,/503/);assert.match(rendered,/goal/);assert.match(rendered,/read.*ms/);assert.match(rendered,/retry_fallback_succeeded/);
+  assert.match(rendered,/eval · completed/);
   assert.match(rendered,/omniroute_segment · completed/);
   assert.equal(f.notices.filter(text=>text.includes('Session summary')).length,1);
   f.inspection.cancelDiagnostics();assert.doesNotMatch(JSON.stringify(await f.report('requests timeline')),/credential_disabled/);

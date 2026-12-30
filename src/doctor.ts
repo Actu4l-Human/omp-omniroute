@@ -252,7 +252,7 @@ export async function runLivenessProbe(config:Config,key:string|undefined,fetchI
 }
 
 type ToolSettingGate={get(settings:Settings):boolean};
-type ToolSettingsModule=Partial<Record<'cfgSpeechgenEnabled'|'cfgGenerateImageEnabled'|'cfgMediaEnabled',ToolSettingGate>>;
+type ToolSettingsModule=Partial<Record<'cfgMediaEnabled',ToolSettingGate>>;
 
 async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:DoctorReport,catalog?:RoleCatalog){
  const {settings}=await roleSettings(ctx);
@@ -264,24 +264,22 @@ async function nativeDiagnostics({ctx,tools}:Runtime,config:Config,report:Doctor
  const selected=current?.provider===PROVIDER && current.baseUrl===config.baseUrl?current:undefined;
  const audio=!!selected?.input?.includes('audio');
  const video=!!selected?.compat && 'supportsVideoRead' in selected.compat && selected.compat.supportsVideoRead===true;
- const feature=(name:string,setting:string,enabled:boolean|undefined,kind:string,role:string)=>{
+ const mediaEnabled=settings && gates?.cfgMediaEnabled?.get(settings);
+ const evalRegistered=registered?.includes('eval'),evalActive=active?.includes('eval');
+ const feature=(action:string,kind:string,role:string)=>{
    const assignment=report.roles?.assignments.find(row=>row.role===role);
    const discovered=models?.filter(row=>row.kind===kind).length;
-   return {setting,enabled,discovered,role,assigned:assignment?!!assignment.selectors.length:false,
+   return {tool:'eval',setting:'media.enabled',enabled:mediaEnabled,discovered,role,assigned:assignment?!!assignment.selectors.length:false,
      resolved:assignment?.resolved?.provider===PROVIDER || assignment?.resolved?.provider==='omniroute-speech',
-     registered:registered?.includes(name),active:active?.includes(name),
-     guidance:enabled===false?`Enable ${setting} in OMP to use ${name}.`:discovered===0?'No matching model in this catalog.':
-       registered && !registered.includes(name)?'Not registered for this host/session.':
-       active && !active.includes(name)?'Not active in this session; check the selected tool set.':undefined};
+     registered:evalRegistered,active:evalActive,
+     guidance:mediaEnabled===false?`Enable media.enabled in OMP to use ${action}.`:discovered===0?'No matching model in this catalog.':
+       evalRegistered===false?'eval is not registered for this host/session; media actions require eval.':
+       evalActive===false?'eval is not active in this session; media actions run inside eval.':undefined};
  };
- const speechGate=gates?.cfgSpeechgenEnabled??gates?.cfgMediaEnabled;
- const speechSetting=gates?.cfgSpeechgenEnabled?'speechgen.enabled':gates?.cfgMediaEnabled?'media.enabled':'speechgen.enabled';
- const imageGate=gates?.cfgGenerateImageEnabled??gates?.cfgMediaEnabled;
- const imageSetting=gates?.cfgGenerateImageEnabled?'generate_image.enabled':gates?.cfgMediaEnabled?'media.enabled':'generate_image.enabled';
  return {credentials:report.gateway.bearer,usageScope:config.usageScope,
    tools:{
-     tts:feature('tts',speechSetting,settings && speechGate?.get(settings),'tts','speech'),
-     generate_image:feature('generate_image',imageSetting,settings && imageGate?.get(settings),'image','image'),
+     tts:feature('media.speech.speak','tts','speech'),
+     generate_image:feature('media.image.gen','image','image'),
      video_read:{registered:registered?.includes('video_read'),active:active?.includes('video_read'),supported:video},
    },
    agentTools:{mode:config.nativeTools,registered:registered?.filter(name=>OMNIROUTE_TOOL_NAME_SET.has(name)),active:active?.filter(name=>OMNIROUTE_TOOL_NAME_SET.has(name))},

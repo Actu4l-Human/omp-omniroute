@@ -29,7 +29,7 @@ import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks'
 import {withResolvedHeaders} from '@oh-my-pi/pi-ai/utils/model-headers';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
-import {__saveDirsForTests,setAgentDir,Snowflake,VERSION} from '@oh-my-pi/pi-utils';
+import {__saveDirsForTests,setAgentDir,Snowflake} from '@oh-my-pi/pi-utils';
 import {getSupportedEfforts} from '@oh-my-pi/pi-catalog/model-thinking';
 import {calculateCost} from '@oh-my-pi/pi-catalog/models';
 const model=buildModel({id:'fixture-chat',name:'Fixture',provider:'omniroute',api:'openai-completions',baseUrl:'https://router.example/v1',reasoning:false,input:['text'],cost:{input:1,output:2,cacheRead:0,cacheWrite:0},contextWindow:8192,maxTokens:2048,compat:{supportsUsageInStreaming:true}});
@@ -1868,6 +1868,7 @@ for(const [label,refusal] of [
       }else if(refusal.body===keyPolicyRefusal){
         expect(result).toMatchObject({stopReason:'error',errorStatus:422});
         expect(result?.errorMessage).toContain('blocked_by_key_policy');
+        expect(result?.errorMessage).toMatch(/upstream gateway/i);
         expect(result?.errorMessage).not.toContain('safety policy');
         const latest=await binding.command('requests latest');
         expect(JSON.parse(latest)).toMatchObject({outcome:'error',status:403,failedAttempts:1,observedResponses:0});
@@ -4663,8 +4664,7 @@ test('response metadata forwards credentialId without retaining it in request hi
     const withHeader=await run({'x-omniroute-model':'gateway-attested-model'});
     expect(withHeader.credentialId).toBe(stored.id);
     expect(withHeader.upstreamModel).toBe('gateway-attested-model');
-    const expectedMetaCredential=Bun.semver.satisfies(VERSION,'<19.8.9')?undefined:stored.id;
-    expect(responseCredentials).toEqual([expectedMetaCredential,expectedMetaCredential]);
+    expect(responseCredentials).toEqual([stored.id,stored.id]);
     const latest=await binding.command('requests latest');
     expect(JSON.parse(latest)).not.toHaveProperty('credentialId');
     expect(latest).not.toContain('credentialId');
@@ -4746,7 +4746,7 @@ test('stickySessions pseudonymizes cacheAffinitySessionId on OpenAI lanes, clear
   const rawAffinity='raw-cache-affinity-uuid-7773';
   const expectedAffinityTag=expectedTag(rawAffinity);
   const seenOptions:Record<string,{cacheAffinitySessionId?:string;promptCacheKey?:string;metadataUserId?:unknown}>={};
-  // 1. Verify exact native options forwarded to each transport under stickySessions=true (compatible with 19.8.10+).
+  // 1. Verify exact native options forwarded to each transport under stickySessions=true.
   const observations:RequestRecord[]=[];
   const adapter=createOmniRouteStream({
     getSettings:()=>({...noControls,reportedCost:false,inspectRequests:true,stickySessions:true}),
@@ -4979,7 +4979,6 @@ test('parallel magic-edit:<uuid> calls succeed after stateful main turn with con
 },15000);
 
 test('Chat Completions media fence blocks unattested inline video/audio and permits verified_video_input only on fresh multimodal routes',async()=>{
-  if(!Bun.semver.satisfies(VERSION,'>=19.8.15'))return;
   await withNativeRegistry(async(registry,bind,root)=>{
     const id='gemini/gemini-3.5-flash',sessionId='chat-video-session',file=join(root,'chat-video.json');
     await writeFile(file,JSON.stringify({[id]:{verified_video_input:true}}));

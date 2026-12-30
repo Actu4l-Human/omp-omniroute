@@ -461,7 +461,9 @@ test('doctor share scrubs role and preset values and overlapping credentials in 
  assert.partialDeepStrictEqual(shared.roles?.assignments[0],{role:'[hidden]',selectors:[{id:'[hidden]',issues:['not-in-catalog']}],
   presetOverride:'shadowed',presetSelectors:[{id:'previous/[hidden]'}]});
  assert.equal(shared.native?.tools.generate_image.role,'image');
- assert.equal(shared.native?.tools.generate_image.setting,'generate_image.enabled');
+ assert.equal(shared.native?.tools.generate_image.setting,'media.enabled');
+ assert.equal(shared.native?.tools.generate_image.tool,'eval');
+ assert.equal(shared.native?.tools.generate_image.enabled,undefined);
  assert.deepEqual(shared.native?.agentTools.active,['omniroute_image_edit']);
  assert.match(shared.native?.tools.generate_image.guidance??'',/\[redacted\] in this catalog/);
  assert.doesNotMatch(JSON.stringify(shared),/matching|private-tool|https:\/\/image/);

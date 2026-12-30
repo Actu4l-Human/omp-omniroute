@@ -2,13 +2,15 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**This checkout requires OMP 19.8.10 or a newer stable release.** Both development SDKs are pinned to **19.8.16**. On an older or unverified host, `/omniroute` gives upgrade guidance instead of registering a provider or contacting the gateway. A noninteractive model listing can simply be empty.
+**This checkout requires OMP 19.9.0 or a newer stable release.** Both development SDKs are pinned to **19.9.0**. On an older or unverified host, `/omniroute` gives upgrade guidance instead of registering a provider or contacting the gateway. A noninteractive model listing can simply be empty.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54, v3.8.55, v3.8.56, and the `release/v3.8.57` development line through `e524850681bc`. See [source revisions and verification limits](docs/compatibility.md).
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54, v3.8.55, v3.8.56, and the `release/v3.8.57` development line through `3fbe51b1268c`. See [source revisions and verification limits](docs/compatibility.md).
 
 Package version: **7.8.3**. <!-- x-release-please-version -->
 
-**Upgrading from 6.x or earlier?** Upgrade OMP to **19.8.10** or newer first and keep one extension install. This release retires the legacy v1.8.1 `omniroute-chat` custom API lane and routes all chat traffic through OMP's native `openai-completions`, `openai-responses`, and `anthropic-messages` provider hooks. If you have a stale cached `omniroute-chat` selection, run `/omniroute status refresh` and reselect a current chat model. If you must stay on an older host, keep your compatible v6 install or follow [upgrade and rollback](docs/configuration.md#upgrade-and-rollback). After a clean relaunch, run `/omniroute setup check`, `/omniroute status refresh` and `/omniroute route roles validate`. This does not require clearing the model cache or replacing credentials.
+**Upgrading?** Upgrade OMP to **19.9.0** or newer first and keep one extension install. If you must stay on an older host, keep a compatible earlier extension or follow [upgrade and rollback](docs/configuration.md#upgrade-and-rollback). After a clean relaunch, run `/omniroute setup check`, `/omniroute status refresh` and `/omniroute route roles validate`. This does not require clearing the model cache or replacing credentials.
+
+**Upgrading from 6.x or earlier?** The extension now routes chat through OMP's native `openai-completions`, `openai-responses`, and `anthropic-messages` provider hooks. If you have a stale cached `omniroute-chat` selection, reselect a current chat model after the refresh.
 
 Role comparison is now read-only. To change assignments, use **`/model` → Roles**. Changing the default there can also switch your active model. Preview a saved preset with `/omniroute route roles preview <name>` or preview clearing it with `preview clear`; apply it deliberately with `/modelpreset`. The preview shows configured candidates, not the active retry sequence or session `--models` restrictions.
 

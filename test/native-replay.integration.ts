@@ -9,7 +9,7 @@ import {getProviderHooks,setProviderHooks} from '@oh-my-pi/pi-ai/provider-hooks'
 import * as builtins from '@oh-my-pi/pi-ai/providers/register-builtins';
 import {buildModel} from '@oh-my-pi/pi-catalog/build';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
-import {createAgentSession,VERSION as sdkVersion,z,type AgentSession} from '@oh-my-pi/pi-coding-agent';
+import {createAgentSession,z,type AgentSession} from '@oh-my-pi/pi-coding-agent';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
 import {CostCapError,CostGate,guardStreamFn} from '@oh-my-pi/pi-coding-agent/session/cost-gate';
@@ -333,24 +333,14 @@ for(const target of [pricedChat,pricedResponses]){
     const next=target===pricedChat?chatReply(target,'replacement','ok',
       {prompt_tokens:8,completion_tokens:1,total_tokens:9,cost:0.001}):
       completedResponses({input_tokens:8,output_tokens:1,total_tokens:9,cost:0.001},target);
-    const replaysRelayFailure=Bun.semver.satisfies(sdkVersion,'>=19.8.5');
-    const {result,record,discarded}=await exchange(target,true,replaysRelayFailure?[first,next]:[first]);
-    if(!replaysRelayFailure){
-      expect(result).toMatchObject({stopReason:'error',content:[]});
-      expect(discarded).toEqual([]);
-      expect(record).toMatchObject({status:200,outcome:'error',requestId:'first',observedResponses:1,failedAttempts:1,
-        inStreamFailure:true,streamErrorCode:'upstream_http2_stream_error',
-        tokens:{input:60,output:0,total:60},cost:{source:'reported',usd:0.004}});
-      expect(record.discardedAttempts).toBeUndefined();
-    }else{
-      expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}],usage:{totalTokens:9,cost:{total:0.001}}});
-      expect(discarded).toEqual([{reason:'provider-error',tokens:60,usd:0.004,requests:1}]);
-      expect(record).toMatchObject({status:200,outcome:'stop',observedResponses:2,failedAttempts:1,
-        tokens:{input:8,output:1,total:9},cost:{source:'reported',usd:0.001},
-        discardedAttempts:{count:1,reasons:{'provider-error':1},tokens:60,reportedUsd:0.004}});
-      expect(record.inStreamFailure).toBeUndefined();
-      expect(record.streamErrorCode).toBeUndefined();
-    }
+    const {result,record,discarded}=await exchange(target,true,[first,next]);
+    expect(result).toMatchObject({stopReason:'stop',content:[{type:'text',text:'ok'}],usage:{totalTokens:9,cost:{total:0.001}}});
+    expect(discarded).toEqual([{reason:'provider-error',tokens:60,usd:0.004,requests:1}]);
+    expect(record).toMatchObject({status:200,outcome:'stop',observedResponses:2,failedAttempts:1,
+      tokens:{input:8,output:1,total:9},cost:{source:'reported',usd:0.001},
+      discardedAttempts:{count:1,reasons:{'provider-error':1},tokens:60,reportedUsd:0.004}});
+    expect(record.inStreamFailure).toBeUndefined();
+    expect(record.streamErrorCode).toBeUndefined();
     expect(JSON.stringify(record)).not.toContain('PRIVATE');
   },5000);
 }

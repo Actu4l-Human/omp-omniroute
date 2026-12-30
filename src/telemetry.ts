@@ -28,7 +28,7 @@ const MAX_REASONING_BODY_CHARS=32*1024;
 const DROPPED_FIELD_NAMES:Readonly<Record<string,true>>={reasoning:true,reasoning_effort:true,reasoning_budget:true,reasoning_content:true,
   thinking:true,think:true,chat_template:true,context_management:true,diagnostics:true,verbosity:true,top_k:true,top_p:true,
   temperature:true,seed:true,user:true,response_format:true,tools:true,tool_choice:true,parallel_tool_calls:true,service_tier:true,speed:true,
-  maxRetries:true,stream_options:true,cache_control:true,'cache_control.ttl':true,
+  maxRetries:true,stream_options:true,cache_control:true,'cache_control.ttl':true,'response_format.json_schema':true,
   'messages.*.name':true,'messages.*.reasoning_content':true};
 const MAX_DROPPED_FIELDS=32,MAX_DROPPED_FIELD_LENGTH=128;
 const DROPPED_FIELDS_HEADER='x-omniroute-dropped-fields';
