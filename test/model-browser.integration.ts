@@ -7,6 +7,7 @@ import {AuthStorage} from '@oh-my-pi/pi-ai';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {ModelRegistry} from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import {Settings} from '@oh-my-pi/pi-coding-agent/config/settings';
+import {cfgExtendedContext} from '@oh-my-pi/pi-coding-agent/session/context-settings';
 import {ExtensionUiController} from '@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller';
 import {isFreeModel,pickerPrice} from '@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser';
 import {Overlays} from '@oh-my-pi/pi-coding-agent/ui/shell/overlays';
@@ -44,7 +45,7 @@ type Leaf={type:string;id:string;parentId:string|null;model?:string;thinkingLeve
 interface Harness {
   catalog:Catalog;
   term:TestTerminal; screen:()=>string; resize:(columns:number,rows:number)=>void; root:UiNode;
-  state:{live:boolean;credential:boolean;idle:boolean;session:string;models:Model[];accept:boolean;selected:Model|undefined;
+  state:{live:boolean;credential:boolean;idle:boolean;session:string;models:Model[];accept:boolean;selected:Model|undefined;occupancy?:number;
     effort:Thinking;openai:ServiceTier|undefined;anthropic?:ServiceTier;rejectEffort:boolean;leaf:Leaf;beforeSelect?:()=>Promise<void>;
     afterSelect?:()=>void;afterEffort?:()=>void};
   switched:Model[]; healthIds:string[]; changes:string[];
@@ -52,8 +53,9 @@ interface Harness {
 interface Options {
   store?:LocalStore; extra?:Record<string,unknown>[]; health?:(id:string,signal?:AbortSignal)=>Promise<unknown>;
   inspection?:ModelTierInspection;
+  registry?:ModelRegistry;
 }
-async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],health,inspection}:Options={}) {
+async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],health,inspection,registry}:Options={}) {
   const catalog=mapCatalog({data:[...rows,...extra]},config);
   const models=catalog.models.filter(model=>model.kind==='chat').map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,
     identity:{class:model.id.startsWith('cc/')?'anthropic':'openai'}} as Model));
@@ -74,8 +76,11 @@ async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],healt
   },getServiceTiers:()=>({openai:state.openai,...(state.anthropic?{anthropic:state.anthropic}:{})}),setServiceTier:(family:string,value:ServiceTier|undefined)=>{
     changes.push(`${family}:${value}`);state.openai=value;advance('service_tier_change');
   }} as ExtensionAPI;
-  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>state.session,getLeafId:()=>state.leaf.id,getEntry:(id:string)=>entries.get(id)},modelRegistry:{isSelectorSuppressed:()=>false,getAvailableForProviders:()=>state.models},
-    models:{list:()=>state.models,current:()=>state.selected},isIdle:()=>state.idle,ui:{
+  const ctx={hasUI:true,mode:'tui',sessionManager:{getSessionId:()=>state.session,getLeafId:()=>state.leaf.id,getEntry:(id:string)=>entries.get(id)},
+    modelRegistry:{isSelectorSuppressed:()=>false,getAvailableForProviders:()=>state.models,
+      mirrorInputs:registry?.mirrorInputs.bind(registry),fitContextWindow:registry?.fitContextWindow.bind(registry)},
+    models:{list:()=>state.models,current:()=>state.selected},isIdle:()=>state.idle,
+    getContextUsage:()=>state.occupancy===undefined?undefined:{tokens:state.occupancy,contextWindow:state.selected?.contextWindow},ui:{
       notify:(message:string)=>{notices.push(message);},
       custom:async(factory:(host:{size:typeof size},theme:undefined,keys:undefined,done:()=>void)=>Promise<UiNode>)=>{
         const {promise,resolve}=Promise.withResolvers<void>();
@@ -98,6 +103,20 @@ async function display(exercise:(h:Harness)=>Promise<void>,{store,extra=[],healt
   if(failure)throw failure;
   expect(notices).toEqual([]);
   expect(handled).toBe(true);
+}
+
+const longModel={id:'cx/gpt-6.3-context-fixture',name:'Long context fixture',owned_by:'codex',api_format:'responses',
+  context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:872000};
+
+async function contextDisplay(exercise:(h:Harness,settings:Settings)=>Promise<void>,extra:Record<string,unknown>[]=[]){
+  const root=await mkdtemp(join(tmpdir(),'omniroute-browser-context-')),auth=await AuthStorage.create(':memory:');
+  const settings=Settings.isolated();
+  const registry=new ModelRegistry(auth,join(root,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(root,'models.db'),settings,
+    fetch:async()=>{throw new Error('Unexpected registry network');}});
+  cfgExtendedContext.override(settings,false);
+  try{
+    await display(h=>exercise(h,settings),{registry,extra:[longModel,...extra]});
+  }finally{auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 }
 
 function query(term:TestTerminal,value:string) {
@@ -186,6 +205,58 @@ test('keyboard filters and details distinguish structured output declarations fr
     term.press('enter');expect(screen()).toContain('Structured output: Not reported');
     expect(switched).toEqual([]);expect(healthIds).toEqual([]);
   });
+});
+
+test('context filters separate mapped tiers from verified active or projected input and exclude fallbacks',async()=>{
+  const capped={...longModel,id:'cx/gpt-6.3-capped-fixture',name:'Input capped fixture',max_input_tokens:400000};
+  await contextDisplay(async({term,screen,state,resize,switched,healthIds},settings)=>{
+    resize(180,36);
+    term.press('g');
+    for(const label of ['Standard context','Extended context','Effective input'])expect(screen()).toContain(`${label}: Any`);
+    term.press('escape');
+    query(term,'context:>=272k');
+    expect(screen()).toContain(longModel.name);
+    query(term,'context:273k');
+    expect(screen()).toContain('0 results');
+    query(term,'extended:872k');
+    expect(screen()).toContain(longModel.name);
+    expect(screen()).not.toContain(capped.name);
+    query(term,'effective:273k');
+    expect(screen()).toContain('0 results');
+    cfgExtendedContext.override(settings,true);
+    query(term,'effective:401k');
+    expect(screen()).toContain(longModel.name);
+    expect(screen()).not.toContain(capped.name);
+    query(term,'effective:400k');
+    expect(screen()).toContain(capped.name);
+    query(term,`${longModel.id} effective:800k`);term.press('enter');
+    const facts=allFacts(term,screen);
+    expect(facts).toContain('Standard context: 272,000 tokens');
+    expect(facts).toContain('Extended context: 872,000 tokens');
+    expect(facts).toContain('OMP projected window: 872,000 tokens');
+    expect(facts).toContain('Usable input window: 872,000 tokens');
+    term.press('escape');
+    // An already-selected row is real session state, not a candidate to be refit.
+    state.selected=state.models.find(model=>model.id===longModel.id);
+    query(term,`${longModel.id} effective:800k`);
+    expect(screen()).toContain('0 results');
+    query(term,`${longModel.id} effective:272k`);
+    expect(screen()).toContain(longModel.name);
+    state.selected=state.models.find(model=>model.id===luna);
+    state.models=state.models.map(model=>model.id==='gh/gpt-6.2'?{...model,contextWindow:1000000,maxContextWindow:1000000}:model);
+    query(term,'gh/gpt-6.2 context:unknown');
+    expect(screen()).toContain('Relay');
+    for(const filter of ['context:1','extended:1','effective:1']){
+      query(term,`gh/gpt-6.2 ${filter}`);
+      expect(screen()).toContain('0 results');
+    }
+    state.credential=false;
+    query(term,`${longModel.id} effective:1`);
+    expect(screen()).toContain('0 results');
+    query(term,`${longModel.id} extended:872k`);
+    expect(screen()).toContain(longModel.name);
+    expect(healthIds).toEqual([]);expect(switched).toEqual([]);
+  },[capped]);
 });
 
 test('Gemini details add a conditional schema caution without changing the structured-output fact or making requests',async()=>{
@@ -486,6 +557,35 @@ test('native switch calls OMP only on a target-bound confirmation and reports OM
     bubbleEvent(path,{type:'action',key,act,mods:[]});await setImmediate();
     expect(switched.map(model=>model.id)).toEqual([atlas,atlas]);
     expect(screen()).toMatch(/switched to/i);
+  });
+});
+
+test('long Claude sessions can explicitly switch to Codex after a standard-window warning or an extended-window review',async()=>{
+  for(const extended of [false,true])await contextDisplay(async({term,screen,state,resize,switched,healthIds,changes},settings)=>{
+    resize(180,40);
+    state.occupancy=497051;
+    if(state.selected)state.selected={...state.selected,contextWindow:1000000};
+    query(term,longModel.id);term.press('enter');term.press('s');
+    expect(screen()).toContain(`Current: omniroute/${luna}`);
+    expect(screen()).toMatch(/497,051[\s\S]*272,000[\s\S]*exceeds/);
+    expect(switched).toEqual([]);
+    if(extended){
+      cfgExtendedContext.override(settings,true);term.press('enter');
+      expect(screen()).toMatch(/context.*changed.*review.*again/i);
+      expect(switched).toEqual([]);
+      term.press('s');
+      expect(screen()).toMatch(/497,051[\s\S]*872,000[\s\S]*fits/);
+      state.occupancy=498000;term.press('enter');
+      expect(screen()).toMatch(/context.*changed.*review.*again/i);
+      expect(switched).toEqual([]);
+      term.press('s');
+      expect(screen()).toMatch(/498,000[\s\S]*872,000[\s\S]*fits/);
+    }
+    term.press('enter');await setImmediate();
+    expect(switched).toHaveLength(1);
+    expect(switched[0]).toBe(state.models.find(model=>model.id===longModel.id));
+    expect(screen()).toContain(`Switched to omniroute/${longModel.id}.`);
+    expect(healthIds).toEqual([]);expect(changes).toEqual([]);
   });
 });
 

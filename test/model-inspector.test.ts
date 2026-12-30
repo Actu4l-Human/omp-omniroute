@@ -295,6 +295,48 @@ test('fallback picker distinguishes reported structured output from missing and 
   }
 });
 
+test('RPC model search uses only mapped and exact current context evidence',async()=>{
+  const id='example/context',fallback='example/fallback';
+  const catalog=mapCatalog({data:[{id,context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:872000},
+    {id:fallback}]},{...config,requireTools:false});
+  const host=catalog.models.map(model=>({...model,provider:'omniroute',baseUrl:config.baseUrl,contextWindow:model.id===id?64000:1000000,
+    maxContextWindow:1000000} as Model));
+  let models=host,availability:'current'|'cached'='current';
+  const run=async(query:string,expected?:string)=>{
+    const ctx={mode:'rpc',models:{list:()=>models,current:()=>undefined},modelRegistry:{isSelectorSuppressed:()=>false},
+      ui:{searchSelect:async(_title:string,{search}: {
+      search:(query:string,cursor:undefined,signal:AbortSignal)=>Promise<{items:{label:string;description:string;value:number}[]}>;
+    })=>{
+      const {items}=await search(query,undefined,new AbortController().signal);
+      assert.deepEqual(items.map(item=>item.label),expected?[`omniroute/${expected}`]:[]);
+      if(expected===id){
+        assert.match(items[0].description,/Standard context: 272,000 tokens/);
+        assert.match(items[0].description,/Extended context: 872,000 tokens/);
+        assert.match(items[0].description,availability==='current'?/Effective input: 64,000 tokens/:/Effective input: Unknown/);
+      }
+      return items[0]?.value;
+    }}} as unknown as ExtensionContext;
+    assert.equal((await chooseModel(ctx,catalog,undefined,()=>true,{baseUrl:config.baseUrl,availability:()=>availability}))?.id,expected);
+  };
+  await run('context:0',id);
+  await run('context:272k',id);
+  await run('context:273k');
+  await run('extended:872k',id);
+  await run('extended:873k');
+  await run('effective:64k',id);
+  await run('effective:64001');
+  await run(`${fallback} context:unknown`,fallback);
+  await run(`${fallback} context:1`);
+  await run(`${fallback} effective:1`);
+  models=[...host,host[0]];
+  await run('effective:1');
+  models=[{...host[0],baseUrl:'https://foreign.invalid'},host[1]];
+  await run('effective:1');
+  models=host;availability='cached';
+  await run('effective:0');
+  await run('extended:872k',id);
+});
+
 test('manual gateway compaction is distinct from host native compaction configuration',()=>{
   const row=catalog.metadata.get(id)!;
   const metadata=new Map(catalog.metadata).set(id,{...row,remoteCompaction:'v1' as const});

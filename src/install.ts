@@ -28,6 +28,7 @@ import {inspectSetup,registerSetup} from './setup.ts';
 import {absentReport} from './model-lookup.ts';
 import {chooseModel,inspectLocalModel,openModelBrowser,resolveModelTarget} from './model-inspector.ts';
 import type {ModelAvailability} from './model-diagnostics.ts';
+import {contextFitter} from './model-windows.ts';
 import {isModelId} from './catalog-row.ts';
 import {catalogAccepted} from './catalog-acceptance.ts';
 import {activeProfile,registerProfileCommands,type GatewayProfile} from './profiles.ts';
@@ -328,7 +329,7 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
       const matches=()=>owner.current() && provider.state.catalog===catalog &&
         (verifiedKey?provider.ownsCatalog(verifiedKey):authority()==='current');
       const availability=():ModelAvailability=>!matches()?'unverified':provider.state.lastGood?'cached':
-        provider.state.lastError?'incomplete':catalogAccepted(provider.state,catalog,registry)?'current':'unverified';
+        provider.state.lastError?'incomplete':authority()==='current' && catalogAccepted(provider.state,catalog,registry)?'current':'unverified';
       const prove=async()=>{
         // Unbound discovery has no host receipt. A matching live key permits a display, not selection.
         if(authority()==='unknown')verifiedKey=await owner.resolveKey();
@@ -349,7 +350,7 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
         const live=lifecycle.commandLive(ctx);
         const current=(model?:Model)=>live() && matches() && provider.ownsSource(ctx) && (!model || model.baseUrl===config.baseUrl);
         const wire=provider.wireSessionId(ctx);
-        const owned=()=>current() && availability()==='current' && authority()==='current';
+        const owned=()=>current() && availability()==='current';
         const handled=await openModelBrowser(ctx,pi,catalog,lifecycle.changes,current,
           (id,signal)=>modelHealth(ctx,id,undefined,signal),store,provider.inspection.diagnosticSignal,{
             baseUrl:config.baseUrl,current:owned,refresh:()=>lifecycle.refresh(ctx),
@@ -359,14 +360,14 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
               const key=await operatorKey(registry,wire,deadline);
               if(key && owned() && provider.ownsCatalog(key))return key;
             },
-          },{latestInspection,availability,requests,canSwitch:model=>owned() && current(model)});
+          },{latestInspection,availability,requests,profileDir:profile?.agentDir,canSwitch:model=>owned() && current(model)});
         if(handled || !live()){
           if(live())updateUsageWidget(provider,ctx);
           return;
         }
       }
       const target=literal?{id:input,speech:false}:input?resolveModelTarget(catalog,input):
-        await chooseModel(ctx,catalog,lifecycle.changes,matches);
+        await chooseModel(ctx,catalog,lifecycle.changes,matches,{baseUrl:config.baseUrl,availability,profileDir:profile?.agentDir});
       if(!target || binding!==provider.inspection.binding || !owner.current() || !input && !matches())return;
       const {id,speech}=target;
       const current=provider.state.catalog;
@@ -382,19 +383,22 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
         });
         return;
       }
+      if(!healthRequested && input && !await prove())return;
+      const fitContextWindow=await contextFitter(ctx,profile?.agentDir);
+      if(!owner.current() || provider.state.catalog!==catalog)return;
       const display=(health?:unknown,key?:string)=>{
         if(key)verifiedKey=key;
         if(!owner.current())return;
         if(!matches()){show(ctx,missing,'warning');return;}
         const entry=inspectLocalModel(ctx,catalog,target,{baseUrl:config.baseUrl,current:matches,availability:availability(),
-          latestInspection,getServiceTiers:pi.getServiceTiers,requests:requests()});
+          latestInspection,getServiceTiers:pi.getServiceTiers,requests:requests(),fitContextWindow});
         if(!entry || !matches()){show(ctx,missing,'warning');return;}
         const {selector,details,mapping,reasons}=entry;
         show(ctx,{id,selector,accepted:!!details,...(details?displayMetadata(details):{}),...mapping,health,...(reasons?{rejections:reasons.map(reason=>({reason,message:skipDescriptions[reason]}))}:{}),
           ...(details?.defaultsUsed.length?{guidance:'Set verified context_length/max_output_tokens in OMNIROUTE_OVERRIDES_FILE under this exact gateway ID, then /omniroute status refresh.'}:{})},details?'info':'warning',verifiedKey);
       };
       if(healthRequested)await modelHealth(ctx,id,display);
-      else if(!input || await prove())display();
+      else display();
     }});
   registerControlCenter(menu,provider,activity,access.snapshot,waiting,ctx=>{
     const setupConflict=lifecycle.discoverySkipped();

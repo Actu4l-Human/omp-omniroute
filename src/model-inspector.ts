@@ -1,6 +1,6 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
-import {directChatVideoRoute,directMediaRoute,PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
+import {directChatVideoRoute,directMediaRoute,positiveInt,PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
@@ -9,6 +9,7 @@ import {contextEvidence,exactHostModel,hasVerifiedVideoRead,inspectedHostModel,l
   tierObservation,videoInputEvidence,visionWireEvidence,type ModelAvailability,type ModelTierInspection} from './model-diagnostics.ts';
 import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
 import {nativeTierToggle,tierPreference,tierRouteEvidence,type ModelControlHost} from './model-switch.ts';
+import {contextFitter,type FitContextWindow} from './model-windows.ts';
 import {loadNativeSearchSelect,searchSelectHost} from './operation-picker.ts';
 import {branchRevision} from './recovery.ts';
 import type {RequestRecord} from './telemetry.ts';
@@ -16,7 +17,8 @@ import type {RequestRecord} from './telemetry.ts';
 const speechPrefix='omniroute-speech/';
 const primaryPrefix=`${PROVIDER}/`;
 const pageSize=40;
-const hint='Search by name or ID, or combine filters: structured:yes kind:chat provider:cc vision:yes tools:yes reasoning:high context:128k price:known';
+const hint='Search by name or ID, or combine filters: structured:yes kind:chat provider:cc vision:yes tools:yes reasoning:high context:128k extended:512k effective:256k price:known';
+const tokens=new Intl.NumberFormat('en-US');
 const kindIcons:Record<ModelMetadata['kind'],string>={chat:'model',embedding:'package',image:'camera',tts:'mic',stt:'mic',rerank:'list'};
 
 interface Target {id:string;speech:boolean}
@@ -70,6 +72,7 @@ interface LocalInspectionOptions {
   latestInspection?:()=>ModelTierInspection|undefined;
   getServiceTiers?:ExtensionAPI['getServiceTiers'];
   requests?:readonly RequestRecord[];
+  fitContextWindow?:FitContextWindow;
 }
 
 /** This projection consults only the passed discovery snapshot and read-only native session APIs. */
@@ -94,14 +97,15 @@ export function inspectLocalModel(ctx:ExtensionContext,catalog:Catalog,target:Ta
   const vision=details.kind==='chat'?visionWireEvidence(exact):undefined;
   const observed=availability==='current' && !speech && details.kind==='chat'?options.latestInspection?.():undefined;
   const preference=exact && details.kind==='chat'?tierPreference(choice,exact,options.getServiceTiers?.()):undefined;
-  const context=details.limits?contextEvidence(details,exact,undefined,availability==='current'?model.maxContextWindow:undefined):undefined;
+  const contextModel=exact===activeExact?exact:exact && !cooling?(options.fitContextWindow?.(exact)??exact):undefined;
+  const context=details.limits?contextEvidence(details,contextModel,undefined,model.maxContextWindow):undefined;
   const entry=inspectionEntry(catalog,choice,effective)!;
   if(!options.current())return;
   return {...entry,mapping:{...entry.mapping,source,
     hostRow:effective && !exact?'Wire ID overridden · not an exact choice':cooling?'Cooling down · not selectable here':
       available?activeExact?'Active and available in OMP':'Available in OMP · session --models scope not verified':
       activeExact?'Active · not currently selectable':'No confirmed selectable OMP row',
-    effectiveContext:context && {...context,source:exact?(activeExact?'active':'projection'):'unknown',
+    effectiveContext:context && {...context,source:contextModel?(activeExact?'active':'projection'):'unknown',
       lastRouted:availability==='current' && details.kind==='chat' && options.requests?lastRoutedWindow(options.requests,id):undefined},
     ...(vision?{visionWire:vision}:{}),
     ...(exact?{effectivePromotionTarget:modelPolicyTarget(exact.contextPromotionTarget,model.contextPromotionTarget),
@@ -195,7 +199,55 @@ export function reasoningEvidence(id:string,{raw,fixedEffort,alwaysReasons}:Mode
     mode:model.thinking?.mode,fixedEffort,alwaysReasons,off,policy};
 }
 
-function filter(term:string):(choice:ModelChoice)=>boolean {
+export function mappedStandardWindow({details}:ModelChoice):number|undefined {
+  const limits=details?.limits;
+  return limits && (limits.contextLength || limits.maxInputTokens)?positiveInt(limits.contextWindow):undefined;
+}
+
+export function mappedExtendedWindow(choice:ModelChoice):number|undefined {
+  const standard=mappedStandardWindow(choice),maximum=positiveInt(choice.model?.maxContextWindow);
+  return maximum!==undefined && standard!==undefined && maximum>standard?maximum:undefined;
+}
+
+interface BrowseHostMatch {registered?:Model;selected?:Model}
+export type BrowseHostRows=(choice:ModelChoice)=>BrowseHostMatch;
+
+/** Each host roster is indexed at most once per search/render. A duplicate selector is not an exact candidate. */
+export function browseHostRows(registered:(includeSpecialty:boolean)=>Model[],active:Model|undefined,current:(model:Model)=>boolean):BrowseHostRows {
+  function index(includeSpecialty:boolean) {
+    const rows=new Map<string,Model|undefined>();
+    for(const row of registered(includeSpecialty)){
+      if(row.provider!==PROVIDER && row.provider!=='omniroute-speech')continue;
+      const key=`${row.provider}/${row.id}`;
+      rows.set(key,rows.has(key)?undefined:row);
+    }
+    return rows;
+  }
+  let chats:Map<string,Model|undefined>|undefined,specialties:typeof chats;
+  return ({selector,id,model,speech,details}:ModelChoice)=>{
+    if(!model)return {};
+    const matches=(row:Model|undefined):row is Model=>!!row && row.api===model.api && (row.kind??'chat')===(model.kind??'chat') && current(row);
+    const rows=details?.kind==='chat'?(chats??=index(false)):(specialties??=index(true));
+    const row=rows.get(selector),selected=inspectedHostModel(active,id,speech,model.api);
+    return {registered:matches(row)?row:undefined,selected:matches(selected)?selected:undefined};
+  };
+}
+
+export function browseContext(choice:ModelChoice,registered:Model|undefined,selected:Model|undefined,fit:FitContextWindow) {
+  if(!choice.details?.limits)return;
+  const host=selected??registered;
+  const exact=host && preservesWireId(host)?host:undefined;
+  return contextEvidence(choice.details,exact && exact!==selected?fit(exact):exact,undefined,choice.model?.maxContextWindow);
+}
+
+export function browseEffectiveInput(choice:ModelChoice,lookup:BrowseHostRows|undefined,fit:FitContextWindow,
+  coolingDown:(model:Model)=>boolean):number|undefined {
+  if(!lookup || !mappedStandardWindow(choice))return;
+  const {registered,selected}=lookup(choice);
+  return browseContext(choice,registered && !coolingDown(registered)?registered:undefined,selected,fit)?.usableInput;
+}
+
+function filter(term:string,effective?:((choice:ModelChoice)=>number|undefined)):(choice:ModelChoice)=>boolean {
   const colon=term.indexOf(':'),value=term.slice(colon+1);
   const yes=value==='yes'||value==='true',no=value==='no'||value==='false';
   switch(colon>0 && value?term.slice(0,colon):''){
@@ -217,11 +269,17 @@ function filter(term:string):(choice:ModelChoice)=>boolean {
       value==='fixed'?!!details.fixedEffort:value==='always'?details.alwaysReasons===true:
         value==='none'?details.fixedEffort==='none':!!model?.thinking?.efforts.some(e=>e===value));
     case 'price':return ({details})=>details?.pricingStatus===(value==='known'?'estimated':value);
-    case 'context':{
-      if(value==='unknown')return ({details})=>!!details && !details.limits?.contextLength && !details.limits?.maxInputTokens;
+    case 'context':case 'extended':case 'effective':{
+      const key=term.slice(0,colon);
+      if(key==='context' && value==='unknown')return choice=>!!choice.details && mappedStandardWindow(choice)===undefined;
       const match=/^(?:>=)?(\d+)([km]?)$/.exec(value);
       const minimum=match?Number(match[1])*(match[2]==='m'?1e6:match[2]==='k'?1e3:1):NaN;
-      return ({details})=>!!details?.limits && details.limits.contextWindow>=minimum;
+      if(!Number.isSafeInteger(minimum))return ()=>false;
+      const window=key==='context'?mappedStandardWindow:key==='extended'?mappedExtendedWindow:effective;
+      return choice=>{
+        const capacity=window?.(choice);
+        return capacity!==undefined && capacity>=minimum;
+      };
     }
     default:return ({selector,model})=>selector.toLowerCase().includes(term)||!!model?.name.toLowerCase().includes(term);
   }
@@ -253,28 +311,48 @@ export function modelProviders(choices:readonly ModelChoice[]):string[] {
   return Array.from(providers).sort();
 }
 
-export function modelFilters(query:string,additional:readonly string[]=[]):((choice:ModelChoice)=>boolean)[]|undefined {
+export function modelFilters(query:string,additional:readonly string[]=[],effective?:(choice:ModelChoice)=>number|undefined):((choice:ModelChoice)=>boolean)[]|undefined {
   if(query.length>512)return;
   const terms=query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if(terms.length>32)return;
-  return terms.concat(additional).map(filter);
+  return terms.concat(additional).map(term=>filter(term,effective));
+}
+
+interface ModelSearchScope {
+  baseUrl:string;
+  availability:()=>ModelAvailability;
+  profileDir?:string;
 }
 
 /** Search one immutable discovery snapshot. Cursors are local offsets, never gateway inputs. */
-export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean):Promise<Target|undefined> {
+export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean,scope?:ModelSearchScope):Promise<Target|undefined> {
   const {ui}=ctx;
   const choices=modelChoices(catalog,diff);
   if(!choices.length){ui.notify('No omniroute models to inspect. Use /omniroute status refresh first.','warning');return;}
+  if(!current())return;
+  const fit=scope?.availability()==='current'?await contextFitter(ctx,scope.profileDir):undefined;
+  if(!current())return;
   const page=(query:string,cursor?:string)=>{
     const items:{label:string;description:string;icon:string;value:number}[]=[];
-    const filters=modelFilters(query);
+    const lookup=fit && scope?.availability()==='current'?browseHostRows(includeSpecialty=>localHostModels(ctx,includeSpecialty),
+      ctx.models.current(),model=>model.baseUrl===scope.baseUrl):undefined;
+    const coolingDown=(model:Model)=>modelCoolingDown(ctx,model);
+    let last:ModelChoice|undefined,usable:number|undefined;
+    const effective=fit && lookup?(choice:ModelChoice)=>{
+      if(choice!==last){last=choice;usable=browseEffectiveInput(choice,lookup,fit,coolingDown);}
+      return usable;
+    }:undefined;
+    const filters=modelFilters(query,undefined,effective);
     if(!filters)return {items};
     for(let i=Number(cursor??0);i<choices.length;i++){
       const choice=choices[i];
       if(!filters.every(matches=>matches(choice)))continue;
       if(items.length===pageSize)return {items,next:String(i)};
       const {id,selector,model,details,change}=choice;
-      const description=model && details?[details.kind,model.api,details.limits?`${details.limits.contextWindow} ctx`:undefined,
+      const standard=mappedStandardWindow(choice),extended=mappedExtendedWindow(choice),usable=effective?.(choice);
+      const description=model && details?[details.kind,model.api,details.limits?`Standard context: ${standard?`${tokens.format(standard)} tokens`:'Unknown'}`:undefined,
+        extended?`Extended context: ${tokens.format(extended)} tokens`:undefined,
+        details.limits?`Effective input: ${usable?`${tokens.format(usable)} tokens`:'Unknown'}`:undefined,
         details.tools===true?'tools':details.tools===false?'no tools':undefined,model.input.includes('image')?'vision':undefined,
         details.kind==='chat'?`structured output: ${details.structuredOutput===undefined?'unknown':details.structuredOutput?'yes':'no'}`:undefined,
         `price ${details.pricingStatus}`,change].filter(Boolean).join(' · '):`Rejected: ${catalog.rejections.get(id)?.join(', ')}`;
@@ -352,6 +430,7 @@ interface ModelBrowserOptions {
   /** Effective scoped discovery evidence; cached details must not authorize a switch. */
   availability?:()=>ModelAvailability;
   requests?:()=>readonly RequestRecord[];
+  profileDir?:string;
 }
 
 /** RPC can expose custom UI yet decline to mount its factory. Do not load pi-tui in that case. */
@@ -374,7 +453,7 @@ export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,cata
   try {
     await ctx.ui.custom<void>(async(ui,_theme,_keys,done)=>{
       // pi-tui is supplied by OMP's Bun host; plain Node and RPC must never load it.
-      const {modelBrowser}=await import('./model-browser.ts');
+      const [{modelBrowser},fitContextWindow]=await Promise.all([import('./model-browser.ts'),contextFitter(ctx,options?.profileDir)]);
       mounted=true;
       if(!live()){done();return;}
       const controls:ModelControlHost={canSwitch,model:()=>ctx.models.current(),
@@ -384,7 +463,8 @@ export async function openModelBrowser(ctx:ExtensionContext,pi:ExtensionAPI,cata
         tiers:typeof pi.getServiceTiers==='function' && typeof pi.setServiceTier==='function'?
           {get:()=>pi.getServiceTiers(),set:value=>pi.setServiceTier('openai',value==='clear'?undefined:value)}:undefined};
       return modelBrowser({choices:modelChoices(catalog,diff),rejections:catalog.rejections,size:()=>ui.size(),signal:active,current:live,store,health,
-        controls,latestInspection:options?.latestInspection,availability:available,
+        controls,latestInspection:options?.latestInspection,availability:available,fitContextWindow,
+        occupancy:()=>ctx.getContextUsage?.()?.tokens,
         coolingDown:model=>modelCoolingDown(ctx,model),requests:options?.requests,
         registered:includeSpecialty=>localHostModels(ctx,includeSpecialty),idle:()=>!!owner && !!registry && ctx.isIdle?.()===true && !ctx.hasPendingMessages?.(),
         configure:store?.update && policy?id=>{policyId=id;done();}:undefined,
