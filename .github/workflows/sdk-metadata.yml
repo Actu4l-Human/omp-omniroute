@@ -4,16 +4,6 @@ on:
   schedule:
     - cron: '47 */6 * * *'
   workflow_dispatch:
-    inputs:
-      runner:
-        description: Runner preference (default uses vars.RUNNER_MODE)
-        type: choice
-        required: false
-        default: default
-        options:
-          - default
-          - hosted
-          - local
 
 permissions:
   contents: read
@@ -25,7 +15,7 @@ concurrency:
 jobs:
   release-metadata:
     if: github.ref == 'refs/heads/main'
-    runs-on: "${{ ((github.event.inputs.runner || 'default') == 'local' || ((github.event.inputs.runner || 'default') == 'default' && (vars.RUNNER_MODE || 'local') == 'local')) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
+    runs-on: "${{ contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.actor) && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.triggering_actor) && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON(vars.LOCAL_RUNNER_ACTORS || '[]'), github.event.pull_request.user.login))) && format('local-{0}-{1}-{2}', 'ubuntu-latest', github.run_id, github.run_attempt) || 'ubuntu-latest' }}"
     timeout-minutes: 3
     environment: automation
     steps:
