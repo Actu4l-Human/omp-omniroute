@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.1.0](https://github.com/Actu4l-Human/omp-omniroute/compare/v8.0.1...v8.1.0) (2026-12-31)
+
+
+### Features
+
+* support OMP 19.9.1 and OmniRoute 3.8.57 updates ([#113](https://github.com/Actu4l-Human/omp-omniroute/issues/113)) ([ac13626](https://github.com/Actu4l-Human/omp-omniroute/commit/ac136267f878e6542bc43aa9e83bcb6b1a4ad154)), closes [#112](https://github.com/Actu4l-Human/omp-omniroute/issues/112)
+
 ## [8.0.1](https://github.com/Actu4l-Human/omp-omniroute/compare/v8.0.0...v8.0.1) (2026-12-30)
 
 
