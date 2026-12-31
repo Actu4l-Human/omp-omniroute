@@ -11,7 +11,7 @@ interface OpenAIUsageEvidence {
   orchestrationInput?:number; orchestrationRead?:number; orchestrationOutput?:number;
   native30m?:number; native12h?:number;
   five?:number; hour?:number;
-  exclusive?:boolean; translated?:boolean; needsInspection?:boolean; terminalTranslation?:boolean;
+  exclusive?:boolean; translated?:boolean; needsInspection?:boolean; terminalTranslation?:boolean; aliasReconciliation?:boolean;
 }
 
 function updateTtl(state:OpenAIUsageEvidence,tiers:unknown,status:unknown) {
@@ -122,6 +122,7 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     const included=details?.cache_creation_in_prompt;
     if(typeof included==='boolean')state.exclusive=!included;
     else if(prompt!==undefined&&native!==undefined&&creation===undefined)state.exclusive=false;
+    if(chat&&prompt!==undefined)state.aliasReconciliation=native!==undefined&&native>0&&state.exclusive===true;
     // A sparse receipt can supplement inspection, but provisional prompt counts are not a final bill.
     if(!chat)state.terminalTranslation=prompt!==undefined&&creation!==undefined&&(state.translated||state.exclusive)&&
       (event==='response.completed'||event==='response.done'||event==='response.incomplete'||event==='response.failed');
@@ -173,7 +174,7 @@ export function attemptAccounting(model:Model<Api>,observer:AttemptObserver,
     // Native Messages can include more than the last snapshot. Only fall back
     // to that snapshot if cancellation or an error cleared the native usage.
     let inspected=(model.api==='anthropic-messages'?(cleared?observed:undefined):inspectOpenAI(cleared))??result;
-    if(!cleared&&evidence?.terminalTranslation&&inspected!==result){
+    if(!cleared&&(evidence?.terminalTranslation||evidence?.aliasReconciliation)&&inspected!==result){
       // Reuse OMP's normalized buckets. TTL pricing stays inspection-only; preserve native annotations.
       const {cost:_cost,cttl,...counters}=inspected.usage;
       Object.assign(result.usage,counters);

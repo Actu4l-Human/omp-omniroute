@@ -1,6 +1,6 @@
 import type * as cascadeSdk from '@oh-my-pi/pi-catalog/compat/cascade';
 import type {ExtensionAPI,ProviderConfig,ProviderModelConfig} from '@oh-my-pi/pi-coding-agent';
-import {PROVIDER,compileGlob,positiveInt,type Config} from './catalog.ts';
+import {PROVIDER,compileGlob,positiveInt,price,type Config} from './catalog.ts';
 import {isModelId} from './catalog-row.ts';
 import {getCatalogPages} from './catalog-pages.ts';
 import {asRecord,catalogAvailability,GatewayError,safeLabel} from './gateway.ts';
@@ -50,29 +50,17 @@ function watchDecisions(cascade:typeof cascadeSdk):()=>void {
 const DREX_IDS=new Set(['nace/drex-max-v1.2','nace/drex-max-finance','nace/drex-v2.0','nace/drex-max-v1.1']);
 const LUNAROUTE_VISION_IDS=new Set(['lunaroute/clef-flash','lunaroute/djev','lr/clef-flash','lr/djev']);
 
-function nonnegative(value:unknown):number|undefined {
-  if(typeof value!=='number' && (typeof value!=='string' || !/^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value)))return;
-  const n=Number(value);
-  return Number.isFinite(n) && n>=0?n:undefined;
-}
-function judgeRate(pricing:Record<string,unknown>,perMillion:string,perToken:string):number|undefined {
-  const direct=nonnegative(pricing[perMillion]);
-  if(direct!==undefined)return direct;
-  const fallback=nonnegative(pricing[perToken]);
-  const converted=fallback===undefined?undefined:fallback*1e6;
-  return converted!==undefined && Number.isFinite(converted)?converted:undefined;
-}
 function judgePricing(row:Record<string,unknown>):{cost:{input:number;output:number;cacheRead:number;cacheWrite:number};tag:string} {
   const owner=typeof row.owned_by==='string'?row.owned_by.trim().toLowerCase():'';
   const creditMetered=owner==='kiro' || owner==='kr';
   const pricing=creditMetered?undefined:asRecord(row.pricing);
   const variable=owner==='combo' || pricing?.variable===true || pricing?.type==='variable';
   if(pricing && !variable){
-    const input=judgeRate(pricing,'input','prompt');
-    const output=judgeRate(pricing,'output','completion');
+    const input=price(pricing,'input','prompt');
+    const output=price(pricing,'output','completion');
     if(input!==undefined && output!==undefined){
-      const cacheRead=judgeRate(pricing,'cached','input_cache_read')??input;
-      const cacheWrite=judgeRate(pricing,'cache_creation','input_cache_write')??input;
+      const cacheRead=price(pricing,'cached','input_cache_read')??input;
+      const cacheWrite=price(pricing,'cache_creation','input_cache_write')??input;
       return {cost:{input,output,cacheRead,cacheWrite},tag:''};
     }
   }

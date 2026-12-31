@@ -1,65 +1,41 @@
-import type {ExtensionUIDialogOptions} from '@oh-my-pi/pi-coding-agent';
-import type {ExtensionUISearchSource,SearchSelectHost} from '@oh-my-pi/pi-coding-agent/extensibility/extensions/search-select';
+import type {ExtensionAPI,ExtensionUISearchSource} from '@oh-my-pi/pi-coding-agent';
+import type {searchSelect as hostSearchSelect} from '@oh-my-pi/pi-coding-agent/extensibility/extensions/search-select';
 import type {Operation} from './operations.ts';
 
+export type NativeSearchSelect=typeof hostSearchSelect;
 const pageSize=35;
-type NativeSearchSelect=<T>(ui:SearchSelectHost,title:string,source:ExtensionUISearchSource<T>,dialogOptions?:ExtensionUIDialogOptions)=>Promise<T|undefined>;
-let nativeHelper:Promise<NativeSearchSelect|undefined>|undefined;
 
-/** Load OMP's native `searchSelect()` helper on Bun hosts without breaking plain Node unit tests. */
-export function loadNativeSearchSelect():Promise<NativeSearchSelect|undefined> {
-  if(!process.versions.bun)return Promise.resolve(undefined);
-  return nativeHelper??=import('@oh-my-pi/pi-coding-agent/extensibility/extensions/search-select')
-    .then(mod=>mod.searchSelect)
-    .catch((error:unknown)=>{
-      if((error as NodeJS.ErrnoException)?.code==='ERR_MODULE_NOT_FOUND')return undefined;
-      throw error;
-    });
-}
-
-export function searchSelectHost(
-  ui:Pick<Operation['ctx']['ui'],'select'|'input'|'notify'|'setStatus'> & Partial<Pick<Operation['ctx']['ui'],'searchSelect'>>,
-):SearchSelectHost {
-  return {
-    ...(typeof ui.searchSelect==='function'?{searchSelect:ui.searchSelect.bind(ui)}:{}),
-    select:(title,options,dialogOptions)=>ui.select(title,options,dialogOptions),
-    input:(title,placeholder,dialogOptions)=>ui.input(title,placeholder,dialogOptions),
-    notify:(message,type)=>{ui.notify(message,type);},
-    setStatus:(key,text)=>{ui.setStatus(key,text);},
-  };
+/** Read OMP's injected root `pi.pi.searchSelect` helper without importing a private runtime subpath. */
+export function readNativeSearchSelect(pi:Partial<Pick<ExtensionAPI,'pi'>>):NativeSearchSelect|undefined {
+  const api=pi.pi as {searchSelect?:unknown}|undefined;
+  return typeof api?.searchSelect==='function'?api.searchSelect as NativeSearchSelect:undefined;
 }
 
 /** The labels have already been redacted. Never query the gateway as the user types. */
 export async function pickOperationLabel(op:Pick<Operation,'ctx'|'current'|'signal'|'notify'> & Partial<Pick<Operation,'input'>>,
-  title:string,labels:string[],scope?:'private'):Promise<string|undefined>{
+  title:string,labels:string[],scope?:'private',searchSelect?:NativeSearchSelect):Promise<string|undefined>{
   const {signal,ctx:{ui}}=op;
   if(!scope && labels.length<=12)return ui.select(title,labels,{signal});
-  const source:ExtensionUISearchSource<number>={
-    noun:'choices',placeholder:'Filter this list',debounceMs:0,
-    async search(query:string,cursor:string|undefined,active:AbortSignal){
-      const offset=Number(cursor??0);
-      if(!op.current() || active.aborted || !Number.isSafeInteger(offset) || offset<0)return {items:[]};
-      const filter=query.trim().toLowerCase(),items:{label:string;value:number}[]=[];
-      for(let index=offset;index<labels.length;index++){
-        const label=labels[index];
-        if(filter && !label.toLowerCase().includes(filter))continue;
-        if(items.length===pageSize)return {items,next:String(index)};
-        items.push({label,value:index});
-      }
-      return {items};
-    },
-  };
-  if('searchSelect' in ui && typeof ui.searchSelect==='function'){
-    const selected=await ui.searchSelect(title,source,{signal});
+  // OMP's fallback uses ordinary select/input dialogs, so private labels must never reach it.
+  const fallback=scope==='private'?undefined:searchSelect;
+  if(ui.searchSelect || fallback){
+    const source:ExtensionUISearchSource<number>={
+      noun:'choices',placeholder:'Filter this list',debounceMs:0,
+      async search(query,cursor,active){
+        const offset=Number(cursor??0);
+        if(!op.current() || active.aborted || !Number.isSafeInteger(offset) || offset<0)return {items:[]};
+        const filter=query.trim().toLowerCase(),items:{label:string;value:number}[]=[];
+        for(let index=offset;index<labels.length;index++){
+          const label=labels[index];
+          if(filter && !label.toLowerCase().includes(filter))continue;
+          if(items.length===pageSize)return {items,next:String(index)};
+          items.push({label,value:index});
+        }
+        return {items};
+      },
+    };
+    const selected=ui.searchSelect?await ui.searchSelect(title,source,{signal}):await fallback?.(ui,title,source,{signal});
     return op.current() && typeof selected==='number' && Number.isSafeInteger(selected)?labels[selected]:undefined;
-  }
-  // Non-private hosts without live searchSelect delegate to OMP's native searchSelect() helper.
-  if(!scope){
-    const helper=await loadNativeSearchSelect();
-    if(helper){
-      const selected=await helper(searchSelectHost(ui),title,source,{signal});
-      return op.current() && typeof selected==='number' && Number.isSafeInteger(selected)?labels[selected]:undefined;
-    }
   }
   async function select(heading:string,rows:string[]){
     if(!scope)return ui.select(heading,rows,{signal});
@@ -75,7 +51,7 @@ export async function pickOperationLabel(op:Pick<Operation,'ctx'|'current'|'sign
   }
   if(labels.length<=pageSize)return select(title,labels);
 
-  // Private overlays (and plain Node tests without Bun SDK) paginate locally without mirrored text prompts.
+  // Private overlays paginate without mirrored text prompts; hosts without a helper page locally too.
   const filter='Filter this list…',next='Next page',back='Previous page';
   let offset=0,matches=labels;
   while(op.current()){

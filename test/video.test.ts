@@ -2568,3 +2568,16 @@ test('foreground video command reads live provider.state.config.noLog instead of
   assert.equal(h.cards[0].kind,'video');
   assert.equal(h.cards[0].path,'./clip.mp4');
 });
+
+test('pixelrouter and imagineart video models display the URL-only delivery warning before confirmation',async t=>{
+  for(const id of ['pixelrouter/auto-video','imagineart/happy-wan']){
+    const confirmations:string[]=[];
+    const h=harness(t,()=>Response.json({data:[item]}),undefined,{
+      catalog:()=>mapCatalog({data:[{id,owned_by:id.split('/')[0],type:'video'}]},config),
+    });
+    h.ctx.ui.confirm=async(_title:string,detail:string)=>{confirmations.push(detail);return false;};
+    await h.run(`generate ${id} clip.mp4 A short clip`);
+    assert.equal(h.requests.length,0);
+    assert.match(confirmations[0]??'',/returns an MP4 download URL, not inline video/i,id);
+  }
+});

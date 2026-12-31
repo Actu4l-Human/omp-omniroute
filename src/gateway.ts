@@ -228,7 +228,7 @@ const getPath=/^(?:combos|search|fal\/models|models\/(?!health$)[A-Za-z0-9][A-Za
 const postPath=/^(?:responses(?:\/(?:input_tokens|[a-zA-Z0-9_-]{1,128}\/(?:steer|cancel)))?|messages\/count_tokens|session-leases|files|batches(?:\/[a-zA-Z0-9_-]{1,160}\/cancel)?|web\/(?:fetch|map)|moderations|classify|segment|ocr|images\/upscale|audio\/translations|music(?:\/(?:generations|plan|detailed|stream|detailed\/stream))?|sound-generation|providers\/fishaudio\/voices|text-to-speech\/[A-Za-z0-9_-]{1,128}|speech-to-text|multimodal-embeddings)$/;
 const deletePath=/^(?:batches\/(?:batch_[a-f0-9]{24}|delete-completed)|files\/file-[a-f0-9]{24}|fal\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}|video-bridge\/drilldown|providers\/fishaudio\/voices\/[A-Za-z0-9_-]{1,128})$/;
 const patchPath=/^(?:me\/quota\/[a-z0-9][a-z0-9._-]{0,63}|providers\/fishaudio\/voices\/[A-Za-z0-9_-]{1,128})$/;
-const managementGetPath=/^(?:api\/usage\/(?:by-run|route-explain\/[A-Za-z0-9._:-]{1,128}|cache-health|combo-health)|api\/cache\/stats|search\/analytics)$/;
+const managementGetPath=/^(?:api\/usage\/(?:by-run|route-explain\/[A-Za-z0-9._:-]{1,128}|cache-health|combo-health)|api\/cache\/stats|api\/reports\/sessions|search\/analytics)$/;
 const managementDeletePath=/^api\/cache\/stats$/;
 export const managementDisabledMessage='OmniRoute management API is disabled. Set OMNIROUTE_MANAGEMENT_API=true to enable diagnostics and scoped resilience resets.';
 export const resilienceResetPath='api/resilience/reset';
@@ -297,6 +297,13 @@ export function parseResilienceResetScope(value:unknown):ResilienceResetScope|un
   if(provider)return {provider,...(connectionId===undefined?{}:{connectionId}),...(model===undefined?{}:{model})};
 }
 
+export const SESSION_REPORT_SEARCH_MAX_LENGTH=200;
+const sessionReportTimestamp=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/;
+
+export function parseSessionReportTimestamp(value:string):number {
+  return sessionReportTimestamp.test(value)?Date.parse(value):NaN;
+}
+
 function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,path:string,query:OperationOptions['query']):boolean{
   if(query===undefined)return path!=='ws' && path!=='api/usage/by-run' && path!=='video-bridge/drilldown';
   if(!asRecord(query))return false;
@@ -330,6 +337,24 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
   if(path==='api/usage/cache-health' || path==='api/cache/stats' || path==='search/analytics'){
     const allowed=['range','window','days','limit','provider','model'];
     return keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0 && query[k].length<=160);
+  }
+  if(path==='api/reports/sessions'){
+    const allowed=['from','to','sort','order','limit','offset','provider','model','outcome','client','projectName','search','apiKeyId','connectionId','gitBranch','serviceTier','errorCode','billingTeamId','tzOffset'];
+    const sorts=['lastSeen','firstSeen','requests','tokens','cost','activeTime'];
+    if(!keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0 &&
+      query[k].length<=(k==='search'?SESSION_REPORT_SEARCH_MAX_LENGTH:512)))return false;
+    if(query.sort!==undefined && !sorts.includes(query.sort))return false;
+    if(query.order!==undefined && query.order!=='asc' && query.order!=='desc')return false;
+    if(query.outcome!==undefined && query.outcome!=='success' && query.outcome!=='error')return false;
+    if(query.limit!==undefined && (!/^(?:[1-9]\d?|100)$/.test(query.limit)))return false;
+    if(query.offset!==undefined && (!/^(?:0|[1-9]\d*)$/.test(query.offset) || !Number.isSafeInteger(Number(query.offset))))return false;
+    if(query.tzOffset!==undefined && (!/^-?\d{1,3}$/.test(query.tzOffset) || Number(query.tzOffset)<-840 || Number(query.tzOffset)>840))return false;
+    const fromTime=query.from!==undefined?parseSessionReportTimestamp(query.from):undefined;
+    const toTime=query.to!==undefined?parseSessionReportTimestamp(query.to):undefined;
+    if(query.from!==undefined && !Number.isFinite(fromTime))return false;
+    if(query.to!==undefined && !Number.isFinite(toTime))return false;
+    if(fromTime!==undefined && toTime!==undefined && fromTime>toTime)return false;
+    return true;
   }
   if(/^(?:files|batches|api\/usage\/route-explain)\//.test(path)||path.startsWith('models/')&&path!=='models/health')return false;
   if(path!=='fal/models' && path!=='batches' && path!=='files')return true;
@@ -437,6 +462,10 @@ function discardBody(response:Response):void {
 }
 
 async function readResponse(response:Response,max:number,signal:AbortSignal,expiresAt:number,strictUtf8=false,output:OperationOptions['response']='json',allowEmptyJson=false){
+  if(output==='json' && /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type')??'')){
+    discardBody(response);
+    throw new GatewayError('OmniRoute gateway forced streaming (text/event-stream) for a JSON request. Check OMNIROUTE_STREAMING_POLICY and verify whether the request was billed before retrying.','invalid-json');
+  }
   if(Number(response.headers.get('content-length'))>max){discardBody(response);throw new GatewayError('OmniRoute response is too large','too-large');}
   if(!response.body && allowEmptyJson && output==='json')return {payload:{},bytes:0};
   if(!response.body || response.body.locked)throw new GatewayError('OmniRoute response could not be read','network');

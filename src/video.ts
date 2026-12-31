@@ -1005,7 +1005,7 @@ export function registerVideo({pi,add}:ActionHost,config:Config,fetchImpl:typeof
             `The built-in gateway route allows at least 800 s, but this client stops waiting after ${generationMinutes} min. Generation and billing can continue. The gateway prefers a URL over inline video. `:
             geminiOmni?
               'The built-in gateway route runs a background Gemini Omni job (default gateway wait 360 s, up to 600 s) with inline MP4 delivery. Generation and billing can continue after a timeout or disconnect. ':
-            command.action==='generate' && command.id.startsWith('minimax-cn/')?
+            command.action==='generate' && /^(?:minimax-cn|pixelrouter|imagineart)\//.test(command.id)?
               'The built-in gateway route returns an MP4 download URL, not inline video. An external URL leaves you without a local file even if charged. ':'';
           const target=command.action==='generate'?`Model: ${command.id}. ${delivery}Save in the current directory if delivery succeeds. `:
             `Fal endpoint: ${command.id}. ${command.connection?`Connection: ${command.connection}. `:''}`;

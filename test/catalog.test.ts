@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { readConfig, mapCatalog, fetchCatalog, usesChatControls, type OmniRouteModel } from '../src/catalog.ts';
 import {isModelId} from '../src/catalog-row.ts';
 import {isReviewedBareCodexRow} from '../src/model-metadata.ts';
-import {filterOptionalCatalogRules,supportsCatalogRule} from '../src/registration.ts';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const env = { OMNIROUTE_BASE_URL: 'https://router.example.com/v1/', OMNIROUTE_API_KEY: 'test-key' };
@@ -1556,22 +1555,6 @@ test('forwards sideTurnCache and omitMaxOutputTokens from trusted fresh override
   }
 });
 
-test('optional catalog rules require host support and never override required directives',()=>{
-  assert.equal(supportsCatalogRule({},'side-turn-cache'),false);
-  assert.equal(filterOptionalCatalogRules({},{'side-turn-cache':'turn-end'}),undefined);
-  const hostWithRules={supportsCatalogRule:(name:string)=>name==='side-turn-cache' || name==='omit-max-output-tokens'};
-  assert.equal(supportsCatalogRule(hostWithRules,'side-turn-cache'),true);
-  assert.equal(supportsCatalogRule(hostWithRules,'future-unknown-rule'),false);
-  assert.deepEqual(
-    filterOptionalCatalogRules(
-      hostWithRules,
-      {'side-turn-cache':'turn-end','omit-max-output-tokens':true,'future-unknown-rule':true,'decoded-audio-byte-budget':1},
-      {'decoded-audio-byte-budget':60*1024*1024},
-    ),
-    {'side-turn-cache':'turn-end','omit-max-output-tokens':true},
-  );
-});
-
 test('live tokenizer polish covers github dotted Claude 5.x, unknown-priced direct models, codex bare aliases, zai GLM-4.x, openai snapshots/healthcare and gemini variants',()=>{
   const rows=[
     chat({id:'gh/claude-opus-5.5',owned_by:'github',root:'claude-opus-5.5'}),
@@ -2083,4 +2066,19 @@ test('custom hcnsec speech rows enforce MP3-only codecs and short provider alias
   assert.equal(byId.get('qwen-cloud-token-plan/qwen3.8-flash'),'qwen3');
   assert.equal(byId.get('xiaomi-mimo/mimo-v2.5'),'qwen2');
   assert.equal(byId.get('xiaomi-mimo-token-plan/mimo-v2.6-flash'),'qwen2');
+});
+
+test('hideRouters filters pixelrouter/auto-image, pixelrouter/auto-video, and adapta-web/adapta-one while keeping concrete models',()=>{
+  const data=[
+    {id:'pixelrouter/auto-image',owned_by:'pixelrouter',type:'image',api_format:'images'},
+    {id:'pixelrouter/auto-video',owned_by:'pixelrouter',type:'video',api_format:'videos'},
+    {id:'pixelrouter/bytedance/seedream-5-5',owned_by:'pixelrouter',type:'image',api_format:'images'},
+    chat({id:'adapta-web/adapta-one',owned_by:'adapta-web'}),
+    chat({id:'adapta-web/adapta-gpt-6-luna',owned_by:'adapta-web'}),
+  ];
+  const hidden=mapCatalog({data},{...config(),hideRouters:true,includeImages:true});
+  assert.deepEqual(hidden.models.map(m=>m.id),['pixelrouter/bytedance/seedream-5-5','adapta-web/adapta-gpt-6-luna']);
+  assert.deepEqual(hidden.rejections.get('pixelrouter/auto-image'),['exclude']);
+  assert.deepEqual(hidden.rejections.get('pixelrouter/auto-video'),['exclude']);
+  assert.deepEqual(hidden.rejections.get('adapta-web/adapta-one'),['exclude']);
 });

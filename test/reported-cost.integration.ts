@@ -183,6 +183,7 @@ test('adapter sends optional controls and records sanitized routing/cost metadat
   }});
   for await(const _ of events){}const result=await events.result();
   expect(headers!.get('x-omniroute-no-cache')).toBe('true');expect(headers!.get('x-omniroute-no-memory')).toBe('true');
+  expect(headers!.get('X-OpenRouter-Cache')).toBe('false');
   expect(headers!.get('x-session-id')).toStartWith('omp-');
   expect(result.usage.cost.total).toBeCloseTo(0.00012,10);
   expect(inspection.cost).toEqual({source:'reported',usd:0.0123});expect(inspection.requestId).toBe('req1');
@@ -260,7 +261,7 @@ test('disabled controls and observer errors never prevent response delivery',asy
     const sent=new Headers(init?.headers);
     // OMP 19 itself adds a random generic x-session-id; the extension must add neither its session tag nor any control header.
     expect(sent.get('x-session-id')??'').not.toStartWith('omp-');
-    for(const name of ['x-omniroute-session-id','x-omniroute-no-cache','x-omniroute-no-memory'])expect(sent.has(name)).toBe(false);
+    for(const name of ['x-omniroute-session-id','x-omniroute-no-cache','x-omniroute-no-memory','x-openrouter-cache'])expect(sent.has(name)).toBe(false);
     return new Response(frame({id:'r',choices:[{index:0,delta:{content:'safe'},finish_reason:'stop'}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2,cost:0}})+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
   }});
   for await(const _ of events){}expect((await events.result()).usage.cost.total).toBe(0);
@@ -576,6 +577,7 @@ test('a cache-bypass change during native rebinding reaches the next real adapte
     await handlers.get('session_start')!({},ctx);selected=registry[0];
     expect(selected.api).toBe('openai-completions');
     await request();expect(headers[0].has('X-OmniRoute-No-Cache')).toBe(false);
+    expect(headers[0].has('X-OpenRouter-Cache')).toBe(false);
     selected={...selected,name:'Stale fixture name'};pause=true;
     const refresh=commands.get('omniroute').handler('status refresh',ctx);
     work.push(refresh);
@@ -586,6 +588,7 @@ test('a cache-bypass change during native rebinding reaches the next real adapte
     gate.resolve();await Promise.all(work);
     expect(completed).toBe(true);expect(selected?.name).toBe('fixture-chat [price unknown]');
     await request();expect(headers[1].get('X-OmniRoute-No-Cache')).toBe('true');
+    expect(headers[1].get('X-OpenRouter-Cache')).toBe('false');
   } finally {
     gate.resolve();await Promise.allSettled(work);
     await handlers.get('session_shutdown')?.({},ctx);
@@ -971,6 +974,7 @@ async function nativeRequest(registry:ModelRegistry,requestId:string,sessionId?:
 }
 function expectPrivate(headers:Headers,enabled=true){
   for(const name of ['x-omniroute-no-log','x-omniroute-no-memory','x-omniroute-no-cache'])expect(headers.get(name)).toBe(enabled?'true':null);
+  expect(headers.get('X-OpenRouter-Cache')).toBe(enabled?'false':null);
 }
 async function inspected(session:BoundSession,args='current'):Promise<(RequestRecord & {sessionTag:string;agent:string})[]>{
   return JSON.parse(await session.command('requests',args)).requests;

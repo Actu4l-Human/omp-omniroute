@@ -315,3 +315,36 @@ test('V2 compaction stays on HTTP safeFetch even when supports-websockets and pr
     });
   }finally{registry.clearSourceRegistrations(root);auth.close();closeModelCache();await rm(root,{recursive:true,force:true});}
 });
+
+test('V2 compaction normalizes split UTF-16 surrogates in retained user text before HMAC sealing so 19.9.1 load repair keeps replay valid',async()=>{
+  const splitUser={role:'user',content:'Retained text ending in lone surrogate \uD83D',timestamp:2} as const;
+  const emojiUser={role:'user',content:'Well-formed emoji 😀 retained text',timestamp:3} as const;
+  const splitPrep:CompactionPreparation={...preparation,recentMessages:[splitUser,emojiUser]};
+  await loopback(()=>compactResponse('v2'),async(baseUrl)=>{
+    const input=fixture(baseUrl,'v2',{preparation:splitPrep});
+    const {compaction}=await runRemoteCompaction(input);
+    const native=compaction.preserveData?.openaiRemoteCompaction as {replacementHistory:Record<string,unknown>[]};
+    const items=structuredClone(native.replacementHistory);
+    // Simulate OMP 19.9.1's repairSplitRetainedText running toWellFormed() on session load.
+    let sawNormalized=false,sawEmoji=false;
+    for(const item of items){
+      if(item.role!=='user' || !Array.isArray(item.content))continue;
+      for(const part of item.content){
+        if(part && typeof part==='object' && typeof (part as {text?:unknown}).text==='string'){
+          const text=(part as {text:string}).text;
+          expect(text.isWellFormed()).toBe(true);
+          if(text.includes('\uFFFD'))sawNormalized=true;
+          if(text.includes('😀'))sawEmoji=true;
+          (part as {text:string}).text=text.toWellFormed();
+        }
+      }
+    }
+    expect(sawNormalized).toBe(true);
+    expect(sawEmoji).toBe(true);
+    const replayed=guardRemoteCompactionReplay(input.model,{messages:[{role:'assistant',api:'openai-responses',provider:'omniroute',
+      model:id,content:[],stopReason:'stop',timestamp:4,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,
+        cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
+      providerPayload:{type:'openaiResponsesHistory',provider:'omniroute',items}}]},key,owner);
+    expect(replayed.messages).toHaveLength(1);
+  });
+});

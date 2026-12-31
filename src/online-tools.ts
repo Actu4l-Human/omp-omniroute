@@ -233,6 +233,7 @@ async function webPage(op:Operation,args:string,map:boolean):Promise<void> {
     if(format!=='markdown'&&format!=='html'&&format!=='links'&&format!=='screenshot')throw invalidInput(usage);
     if(model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(unsupportedFetchFormatMessage(provider));
     const depth=optionRange(values.get('--depth'),'Fetch depth',0,0,2) as FetchDepth;
+    if(model===undefined && (provider==='contextdev-search' || provider==='contextdev') && depth>0)throw invalidInput('Context.dev Fetch only supports depth 0.');
     const waitForSelector=selectorOption(op,values.get('--wait-for-selector'));
     fetchOptions={provider,model,format,depth,waitForSelector};
   }
@@ -248,6 +249,7 @@ async function runWebPage(op:Operation,{url:target,output:name,limit=100}:{url:s
   if(provider!==undefined && model!==undefined)throw invalidInput('Specify either provider or model (combo), not both.');
   if(!Number.isSafeInteger(depth)||depth<0||depth>2)throw invalidInput('Fetch depth must be 0, 1, or 2.');
   if(!map && model===undefined && !supportsFetchFormat(provider,format))throw invalidInput(unsupportedFetchFormatMessage(provider));
+  if(!map && model===undefined && (provider==='contextdev-search' || provider==='contextdev') && depth>0)throw invalidInput('Context.dev Fetch only supports depth 0.');
   const url=publicUrl(op,target);
   if(!url)throw invalidInput('Use a public HTTP(S) domain URL without credentials or a nonstandard port.');
   if(map&&(!Number.isSafeInteger(limit)||limit<1||limit>maxMapLinks))throw invalidInput(`Map limit must be an integer from 1 to ${maxMapLinks}.`);

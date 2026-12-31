@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {launchControls} from './native-options.ts';
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
-import {CATALOG_CONFIG_SETTINGS,PROVIDER,readConfig,readFeatureOptions,skipDescriptions,type Config,type ModelMetadata} from './catalog.ts';
+import {CATALOG_CONFIG_SETTINGS,PROVIDER,readConfig,readFeatureOptions,skipDescriptions,type Config,type FeatureOptions,type ModelMetadata} from './catalog.ts';
 import {commandFeatures,type CommandFeatures} from './command-menu.ts';
 import {createCommandRouter,type CommandRouter} from './command-router.ts';
 import {registerDiagnosticCommands} from './commands.ts';
@@ -10,6 +10,7 @@ import {summarizeRequests} from './history.ts';
 import {localStore,readGateway} from './local-store.ts';
 import {isLaunchCredential,omniRouteLogin,type ProfileLogin} from './login.ts';
 import {registerLeaseExit} from './leases.ts';
+import {readNativeSearchSelect} from './operation-picker.ts';
 import {registerOperations,runOperation,type Operation,type OperationHost} from './operations.ts';
 import {sessionAccess} from './session-access.ts';
 import {operatorKey} from './registry-guard.ts';
@@ -41,7 +42,6 @@ import {containsCredential,redactCredentials,validCredential} from './redaction.
 import {registerOmniRouteProvider,type Registration} from './registration.ts';
 
 type ConfigReader=((env:Record<string,string|undefined>,profileUrl?:string)=>Config) & {features?:FeatureOptions};
-type FeatureOptions=ReturnType<typeof readFeatureOptions>;
 
 function launchConfig() {
   // OMP can reload the module as well as rebind its factory. Share the first
@@ -246,7 +246,7 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
   registerActivity(pi,provider,activity);
   registerSubagentRouting(pi,provider,insights,activity);
   const host:OperationHost={provider,fetchImpl,resultCards,envKey:env.OMNIROUTE_API_KEY,store,profileDir:profile?.agentDir,activity,insights,
-    getServiceTiers:pi.getServiceTiers,getThinkingLevel:pi.getThinkingLevel,
+    getServiceTiers:pi.getServiceTiers,getThinkingLevel:pi.getThinkingLevel,searchSelect:readNativeSearchSelect(pi),
     receipts:features.receipts,monitors:config.backgroundJobs || config.jobs && config.remoteAgents?registerMonitors(pi,provider):undefined,
     retrievalStore:config.retrieval?new (await import('./retrieval.ts')).RetrievalStore(pi):undefined};
   const access=sessionAccess(pi,host,features.tools?.visibility);
@@ -367,7 +367,7 @@ async function installConfigured(menu:CommandRouter,config:Config,fetchImpl:type
         }
       }
       const target=literal?{id:input,speech:false}:input?resolveModelTarget(catalog,input):
-        await chooseModel(ctx,catalog,lifecycle.changes,matches,{baseUrl:config.baseUrl,availability,profileDir:profile?.agentDir});
+        await chooseModel(ctx,catalog,lifecycle.changes,matches,{scope:{baseUrl:config.baseUrl,availability,profileDir:profile?.agentDir},searchSelect:host.searchSelect});
       if(!target || binding!==provider.inspection.binding || !owner.current() || !input && !matches())return;
       const {id,speech}=target;
       const current=provider.state.catalog;

@@ -38,6 +38,8 @@ const retiredPrefixReason=new Map<string,RetiredProviderReason>(
  Object.entries(retiredProviderAliases).flatMap(([reason,prefixes])=>prefixes.map(prefix=>[prefix,reason as RetiredProviderReason] as const)),
 );
 const reviewedAliases:Record<string,string>={cc:'claude',trk:'tokenrouter'};
+const legacyAdaptaIds:Readonly<Record<string,true>>={'adapta-gpt':true,'adapta-claude':true,'adapta-gemini':true,'adapta-grok':true,'adapta-deepseek':true,'adapta-llama':true};
+const codexForcedEffort=/^(cx|codex)\/([A-Za-z0-9][A-Za-z0-9._-]*?)(?:-(?:none|minimal|low|medium|high|xhigh|max|ultra)|\((?:max|ultra)\))$/;
 const routeSuffix=/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
 
 export function retiredSelectorReason(id:string):MigrationReason|undefined {
@@ -100,6 +102,16 @@ function aliasReplacement(alias:string,owner:string,bare:string,listed:Pick<Read
  return id;
 }
 
+function preferredReplacement(prefix:string,alias:string,owner:string,bare:string,visible:Pick<ReadonlySet<string>,'has'>,exact:ExactRow):string|undefined {
+ const aliasId=`${alias}/${bare}`,canonicalId=`${owner}/${bare}`;
+ const hasCanonical=visible.has(canonicalId);
+ if((prefix===alias || !hasCanonical) && visible.has(aliasId) && directRow(exact(aliasId),owner,bare,null,false))return aliasId;
+ if(!hasCanonical)return;
+ const row=exact(canonicalId);
+ if(directRow(row,owner,bare,null,false) ||
+  directRow(row,owner,bare,aliasId,false) && aliasReplacement(alias,owner,bare,visible,exact,false)===aliasId)return canonicalId;
+}
+
 /** Compute a hint from one authoritative roster, never as a resolution fallback. */
 export function modelMigration(id:string,visible:Pick<ReadonlySet<string>,'has'>,exact:ExactRow):MigrationHint|undefined {
  if(visible.has(id))return;
@@ -123,7 +135,20 @@ export function modelMigration(id:string,visible:Pick<ReadonlySet<string>,'has'>
    (row.root===undefined || row.root===bare) && row.parent==null && row.dynamic!==true &&
    (row.custom===undefined || row.custom===false))return {suggestedId:kimi};
  }
- const slash=id.indexOf('/'),next=id.indexOf('/',slash+1);
+ const slash=id.indexOf('/');
+ if(slash>0){
+  const prefix=id.slice(0,slash),bare=id.slice(slash+1);
+  if((prefix==='adapta-web' || prefix==='adp-web') && Object.hasOwn(legacyAdaptaIds,bare)){
+   const suggestedId=preferredReplacement(prefix,'adp-web','adapta-web','adapta-one',visible,exact);
+   if(suggestedId)return {suggestedId};
+  }
+  const forced=codexForcedEffort.exec(id);
+  if(forced){
+   const suggestedId=preferredReplacement(forced[1],'cx','codex',forced[2],visible,exact);
+   if(suggestedId)return {suggestedId};
+  }
+ }
+ const next=id.indexOf('/',slash+1);
  if(slash<1 || next<0)return;
  const prefix=id.slice(0,slash),alias=id.slice(slash+1,next),bare=id.slice(next+1);
  const owner=Object.hasOwn(reviewedAliases,alias)?reviewedAliases[alias]:undefined;

@@ -887,3 +887,18 @@ test('epochal-search fetch enforces Markdown-only before confirmation while allo
   await combo.run('online fetch','https://example.com/ --model fetch-combo --format html');
   assert.deepEqual(combo.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true,model:'fetch-combo'}}]);
 });
+
+test('contextdev-search fetch rejects depth > 0 before confirmation while allowing depth 0 across all formats',async()=>{
+  for(const provider of ['contextdev-search','contextdev'] as const){
+    const cli=fixture({provider,format:'markdown',content:''});
+    await assert.rejects(cli.run('online fetch',`https://example.com/ --provider ${provider} --depth 1`),/Context\.dev Fetch only supports depth 0/i);
+    assert.deepEqual(cli.approvals,[]);assert.deepEqual(cli.requests,[]);
+
+    const tool=fixture({provider,format:'markdown',content:''},{tool:true});
+    await assert.rejects(tool.call('fetch',{url:'https://example.com/',provider,depth:2}),/Context\.dev Fetch only supports depth 0/i);
+    assert.deepEqual(tool.approvals,[]);assert.deepEqual(tool.requests,[]);
+  }
+  const ok=fixture({provider:'contextdev-search',format:'html',content:'<h1>ok</h1>'});
+  await ok.run('online fetch','https://example.com/ --provider contextdev-search --format html --depth 0');
+  assert.deepEqual(ok.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true,provider:'contextdev-search'}}]);
+});

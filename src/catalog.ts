@@ -198,7 +198,7 @@ function nonnegative(value: unknown): number | undefined {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
-function price(pricing: Record<string, unknown>, perMillion: string, perToken: string): number | undefined {
+export function price(pricing: Record<string, unknown>, perMillion: string, perToken: string): number | undefined {
   const direct = nonnegative(pricing[perMillion]);
   if (direct !== undefined) return direct;
   const fallback = nonnegative(pricing[perToken]);
@@ -381,6 +381,9 @@ export function directChatVideoRoute(id:string,api:string|undefined,raw:Record<s
 const ROUTER_MODELS:Readonly<Record<string,true>>={
   'openrouter/typesafe/jev-router':true,
   'openrouter/nvidia/switchyard':true,
+  'pixelrouter/auto-image':true,
+  'pixelrouter/auto-video':true,
+  'adapta-web/adapta-one':true,
 };
 const ROUTER_SEGMENTS=new Set([
   'auto','auto-cost','auto-balance','auto-intelligence','kilo-auto','free','pareto-code','bodybuilder',

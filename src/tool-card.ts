@@ -106,13 +106,14 @@ function linkLabel(url:string):string|undefined {
 export const renderResultCard:MessageRenderer<ResultCardDetails>=(message,{expanded})=>{
   const details=projectResultCard(message.details,()=>false);
   if(!details)return;
-  const {kind,status,path,bytes,elapsedMs,modelId,receiptId,links}=details;
+  const {kind,status,path,bytes,elapsedMs,modelId,receiptId,imageRef,links}=details;
   const rows=[cardTitle(kinds[kind],...statuses[status])];
   const subtitle=[path,bytes===undefined?undefined:`${bytes} bytes`,elapsedMs===undefined?undefined:formatElapsed(elapsedMs)]
     .filter(Boolean).join(' · ');
   if(subtitle)rows.push(text(subtitle));
   if(modelId && (expanded || !receiptId))rows.push(text(`Model: ${modelId}`));
   if(receiptId)rows.push(text(`Receipt: ${receiptId}`));
+  if(imageRef)rows.push(text(`Leonardo image_ref: ${imageRef}`));
   if(links?.length){
     const labels=links.map(linkLabel).filter((item):item is string=>!!item);
     if(labels.length)rows.push(text(labels.join(' · '),'muted'));

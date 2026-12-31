@@ -229,6 +229,7 @@ test('management-key commands mount only when OMNIROUTE_MANAGEMENT_API=true',asy
   assert.ok(on.complete('usage run').some(item=>item.value==='usage run'));
   assert.ok(on.complete('usage cache-health').some(item=>item.value==='usage cache-health'));
   assert.ok(on.complete('usage combo-health').some(item=>item.value==='usage combo-health'));
+  assert.ok(on.complete('usage session-reports').some(item=>item.value==='usage session-reports'));
   assert.ok(on.complete('usage cache-stats').some(item=>item.value==='usage cache-stats'));
   assert.ok(on.complete('route explain').some(item=>item.value==='route explain'));
   assert.ok(on.complete('route reset').some(item=>item.value==='route reset'));
@@ -282,6 +283,7 @@ test('management-key observability commands mount only when OMNIROUTE_MANAGEMENT
   assert.ok(on.complete('usage run').some(item=>item.value==='usage run'));
   assert.ok(on.complete('usage cache-health').some(item=>item.value==='usage cache-health'));
   assert.ok(on.complete('usage combo-health').some(item=>item.value==='usage combo-health'));
+  assert.ok(on.complete('usage session-reports').some(item=>item.value==='usage session-reports'));
   assert.ok(on.complete('usage cache-stats').some(item=>item.value==='usage cache-stats'));
   assert.ok(on.complete('route explain').some(item=>item.value==='route explain'));
   assert.ok(on.complete('online analytics').some(item=>item.value==='online analytics'));

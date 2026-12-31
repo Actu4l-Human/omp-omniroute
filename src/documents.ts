@@ -1,5 +1,6 @@
 import {compileGlob} from './catalog.ts';
 import {isImageFormat,validDocument,type DocumentFormat,type ImageFormat} from './document-formats.ts';
+import {gatewayHost} from './online-input.ts';
 import {validMediaComboName,verifyStoredCombo} from './explorer.ts';
 import {asRecord,GatewayError} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
@@ -83,10 +84,6 @@ function safePath(op:Operation,name:string,output:boolean):boolean {
   const parts=name.split('/');
   return (!output || parts.length===1) && parts.length<=32 && parts.every(part=>part.length>0 && part.length<=220 &&
     !/^[. ]|[. ]$|[<>:"\\|?*\p{Cc}\p{Cf}]/u.test(part) && !/^(?:con|prn|aux|nul|com\d|lpt\d) *(?:\.|$)/i.test(part));
-}
-
-function gatewayHost(op:Operation):string {
-  return op.safe(new URL(op.config.baseUrl).host,300);
 }
 
 function fileFormat(name:string):DocumentFormat|undefined {

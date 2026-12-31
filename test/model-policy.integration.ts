@@ -11,7 +11,7 @@ import {createSubagentSettings} from '@oh-my-pi/pi-coding-agent/task/executor';
 import {contextFitter} from '../src/model-windows.ts';
 import {isThinkingSuffix} from '../src/subagent-routing.ts';
 import {MAX_THINKING_SUFFIX_OPTIONS,parseThinkingSuffix} from '@oh-my-pi/pi-coding-agent/config/model-selector';
-import type {ExtensionAPI,ExtensionContext,ProviderConfig} from '@oh-my-pi/pi-coding-agent';
+import {searchSelect,type ExtensionAPI,type ExtensionContext,type ProviderConfig} from '@oh-my-pi/pi-coding-agent';
 import {closeModelCache} from '@oh-my-pi/pi-catalog/model-cache';
 import {promptCacheRefresh} from '@oh-my-pi/pi-catalog/compat/prompt-cache-refresh';
 import {resolveResponsesWebSocketPreference} from '@oh-my-pi/pi-catalog/compat/responses-websocket';
@@ -213,7 +213,7 @@ test('Bun non-private pickers delegate fallback pagination to OMP native searchS
       input:async()=>{inputCalls++;return 'entry-38';},
       notify:()=>{},setStatus:()=>{},
     }} as unknown as ExtensionContext,
-  },'Pick entry',labels);
+  },'Pick entry',labels,undefined,searchSelect);
   expect(picked).toBe('entry-38');
   expect(selectCalls).toBe(2);
   expect(inputCalls).toBe(1);
@@ -230,7 +230,7 @@ test('Bun non-private pickers delegate fallback pagination to OMP native searchS
       input:async()=>'target-beta',
       notify:()=>{},setStatus:()=>{},
     },
-  } as unknown as ExtensionContext,cat,undefined,()=>true);
+  } as unknown as ExtensionContext,cat,undefined,()=>true,{searchSelect});
   expect(chosen).toMatchObject({id:'cx/target-beta',speech:false});
 });
 
@@ -508,8 +508,7 @@ test('registerOmniRouteProvider declares supports-websockets only when opted in 
     const registry=new ModelRegistry(auth,join(dir,'models.yml'),{ignoreLocalModelConfig:true,cacheDbPath:join(dir,'models.db'),settings:Settings.isolated(),
       fetch:async()=>{throw new Error('Unexpected registry network');}});
     const registered:ProviderConfig[]=[];
-    const pi={registerProvider(name:string,cfg:ProviderConfig){if(name==='omniroute')registered.push(cfg);registry.registerProvider(name,cfg,dir);},
-      supportsCatalogRule:(rule:string)=>rule==='supports-websockets'} as unknown as ExtensionAPI;
+    const pi={registerProvider(name:string,cfg:ProviderConfig){if(name==='omniroute')registered.push(cfg);registry.registerProvider(name,cfg,dir);}} as unknown as ExtensionAPI;
     const registration=await registerOmniRouteProvider(pi,readConfig(env),fetchImpl,env);
     try{
       await registry.refreshRuntimeProviders('online');

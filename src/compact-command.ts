@@ -45,13 +45,19 @@ async function privacyPolicy(ctx:ExtensionContext,profileDir?:string){
  * authorization local to one explicit foreground compact, never a cached row. */
 export function registerCompaction({pi,add}:ActionHost,host:OperationHost){
   const {provider}=host,scope=new AsyncLocalStorage<Ticket>();
-  let armed:Ticket|undefined;
-  pi.on('session_before_compact',async(event,ctx)=>{
-    if(!armed)return;
-    if(armed!==scope.getStore() || armed.claimed || event.signal.aborted)return {cancel:true};
-    armed.claimed=true;
-    try{return await armed.run(event,ctx);}catch{return {cancel:true};}
-  });
+  let armed:Ticket|undefined,hooked=false;
+  // Register lazily on first armed invocation so opting into OMNIROUTE_REMOTE_COMPACTION
+  // does not disable OMP's native speculative compaction before a manual remote compact runs.
+  function ensureHook(){
+    if(hooked)return;
+    hooked=true;
+    pi.on('session_before_compact',async(event,ctx)=>{
+      if(!armed)return;
+      if(armed!==scope.getStore() || armed.claimed || event.signal.aborted)return {cancel:true};
+      armed.claimed=true;
+      try{return await armed.run(event,ctx);}catch{return {cancel:true};}
+    });
+  }
   add('context compact',{description:'Review one native compaction of a verified Responses conversation',async handler(args,ctx){
     if(args.trim()){ctx.ui.notify('Usage: /omniroute context compact (current verified Responses model only)','warning');return;}
     await runOperation({...host,ctx},async op=>{
@@ -119,6 +125,7 @@ export function registerCompaction({pi,add}:ActionHost,host:OperationHost){
         return {compaction:response.compaction};
       }};
       try{
+        ensureHook();
         armed=ticket;
         // Force the foreground path that asks extensions for a result. The
         // built-in "remote" mode instead requires ambient provider eligibility.

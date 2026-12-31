@@ -349,27 +349,6 @@ function optionalSdkModule(error:unknown):undefined {
   if((error as NodeJS.ErrnoException)?.code!=='ERR_MODULE_NOT_FOUND')throw error;
 }
 
-export function supportsCatalogRule(pi:Partial<Pick<ExtensionAPI,'supportsCatalogRule'>>,name:string):boolean {
-  return typeof pi.supportsCatalogRule==='function' && pi.supportsCatalogRule(name)===true;
-}
-
-/** Required 19.9.0 rules take precedence. Only advertise optional directives the host recognizes. */
-export function filterOptionalCatalogRules(
-  pi:Partial<Pick<ExtensionAPI,'supportsCatalogRule'>>,
-  candidates:Readonly<Record<string,unknown>>,
-  requiredRules?:Readonly<Record<string,unknown>>,
-):Record<string,unknown>|undefined {
-  const supported:Record<string,unknown>={};
-  for(const [name,value] of Object.entries(candidates)){
-    if(requiredRules && Object.hasOwn(requiredRules,name))continue;
-    if(supportsCatalogRule(pi,name))supported[name]=value;
-  }
-  return Object.keys(supported).length?supported:undefined;
-}
-
-// Future 19.9.x+ directives only. A stateless relay must not opt into `"handoff-session": "live"`.
-const OPTIONAL_CATALOG_RULES:Readonly<Record<string,unknown>>={};
-
 export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fetchImpl:typeof fetch,
   env:Record<string,string|undefined>,adapter?:ProviderConfig['streamSimple'],login?:ProfileLogin,insights?:UsageInsights,search?:SearchMetrics,store?:LocalStore):Promise<Registration> {
   let profile:string|undefined;
@@ -876,12 +855,10 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
       };
     }
     const websocketOptIn=config.codexWebsockets===true || (typeof config.overridesFile==='string' && isAbsolute(config.overridesFile));
-    if(websocketOptIn && (typeof pi.supportsCatalogRule!=='function' || pi.supportsCatalogRule('supports-websockets')===true)) {
-      // Each Responses model still opts in separately via `preferWebsockets`.
+    if(websocketOptIn) {
+      // Baseline 19.9.0+ catalog axis; each Responses model still opts in via `preferWebsockets`.
       registration.rules={...registration.rules,'supports-websockets':true};
     }
-    const optionalRules=filterOptionalCatalogRules(pi,OPTIONAL_CATALOG_RULES,registration.rules);
-    if(optionalRules)registration.optionalRules=optionalRules;
     const {readModelCache}=await import('@oh-my-pi/pi-catalog/model-cache');
     cached=readModelCache(PROVIDER,0,Date.now)?.models;
     if(speechProvider)cachedSpeech=()=>readModelCache(speechProvider,0,Date.now)?.models;
@@ -891,10 +868,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     const sentinel:NonNullable<ProviderConfig['streamSimple']>=()=>{throw new Error('OmniRoute sentinel API cannot be invoked directly.');};
     pi.registerProvider(PROVIDER,{api:alias,streamSimple:sentinel});
     const registered=()=>getCustomApi(alias)?.streamSimple===sentinel;
-    const effectiveRules=registration.rules || registration.optionalRules
-      ? {...registration.optionalRules,...registration.rules}
-      : undefined;
-    if(table && effectiveRules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,generateImage,registered,rules:effectiveRules};
+    if(table && registration.rules)cliHook={table:table.getProviderHooks,alias,stream:pair.stream!,generateImage,registered,rules:registration.rules};
     let observed=false;
     liveSource=()=>{
       if(cli && !cli.active)return false;
@@ -987,7 +961,7 @@ export async function registerOmniRouteProvider(pi:ExtensionAPI,config:Config,fe
     }
     // Re-arm the notification for subsequent overlapping source removals.
     pi.registerProvider(PROVIDER,witnessedHook
-      ? {...pair,rules:registration.rules??{},...(registration.optionalRules?{optionalRules:registration.optionalRules}:{})}
+      ? {...pair,rules:registration.rules??{}}
       : pair);
     return currentTransport()==='native';
   }
