@@ -282,7 +282,7 @@ function evalGhaExpression(template:string,ctx:Record<string,unknown>):unknown {
   return result;
 }
 
-test('workflow runs-on policies honor RUNNER_MODE, dispatch overrides, trust boundaries and cancelled verification fallback',()=>{
+test('workflow runs-on policies support local or hosted runners with trust boundaries and cancelled verification fallback',()=>{
   const dir=new URL('../.github/workflows/',import.meta.url);
   const workflows=readdirSync(dir).filter(f=>f.endsWith('.yml')).sort();
   assert.ok(workflows.includes('ci.yml'));
@@ -290,10 +290,10 @@ test('workflow runs-on policies honor RUNNER_MODE, dispatch overrides, trust bou
   const okNeeds=Object.fromEntries(['sdk-policy','verify','compatibility','host-binary','minimum-host','integrity']
     .map(name=>[name,{result:'success'}]));
   const baseCtx=(overrides:{
-    mode?:string;actors?:string;actor?:string;triggering?:string;event?:string;ref?:string;
-    prRepo?:string;prAuthor?:string;inputRunner?:string;os?:string;needs?:Record<string,{result:string}>;
+    actors?:string;actor?:string;triggering?:string;event?:string;ref?:string;
+    prRepo?:string;prAuthor?:string;os?:string;needs?:Record<string,{result:string}>;
   }={})=>({
-    vars:{RUNNER_MODE:overrides.mode,LOCAL_RUNNER_ACTORS:overrides.actors??allowlist},
+    vars:{LOCAL_RUNNER_ACTORS:overrides.actors===undefined?allowlist:overrides.actors},
     matrix:{os:overrides.os??'ubuntu-latest'},
     needs:overrides.needs??okNeeds,
     github:{
@@ -309,56 +309,47 @@ test('workflow runs-on policies honor RUNNER_MODE, dispatch overrides, trust bou
           head:{repo:{full_name:overrides.prRepo??'Actu4l-Human/omp-omniroute'}},
           user:{login:overrides.prAuthor??'Actu4l-Human'},
         },
-        inputs:overrides.inputRunner===undefined?{}:{runner:overrides.inputRunner},
       },
     },
   });
 
-  const dispatchWorkflows:Record<string,true>={'ci.yml':true,'notify-marketplace.yml':true,'omp-release-watch.yml':true,'sdk-metadata.yml':true};
   for(const file of workflows){
     const doc=parse(readFileSync(new URL(file,dir),'utf8'));
-    if(dispatchWorkflows[file]){
-      assert.deepEqual(doc.on.workflow_dispatch.inputs.runner.options,['default','hosted','local'],`${file} runner options`);
-    }
     for(const [jobName,job] of Object.entries<Record<string,unknown>>(doc.jobs)){
       if(typeof job['runs-on']!=='string')continue;
       const expr=job['runs-on'];
+      assert.ok(!expr.includes('RUNNER_MODE'),`${file}/${jobName} must not require extra RUNNER_MODE variable`);
       const osList=expr.includes('matrix.os')?['ubuntu-latest','windows-latest']:['ubuntu-latest'];
       for(const os of osList){
         const localLabel=`local-${os}-12345-2`;
-        // Default (unset RUNNER_MODE) and explicit local select local runners for trusted PRs and main pushes.
-        assert.equal(evalGhaExpression(expr,baseCtx({os})),localLabel,`${file}/${jobName} default PR`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local'})),localLabel,`${file}/${jobName} local PR`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'LOCAL',event:'push'})),localLabel,`${file}/${jobName} local push`);
-        // Explicit hosted mode and typos fail safe to GitHub-hosted runners without clearing LOCAL_RUNNER_ACTORS.
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted'})),os,`${file}/${jobName} hosted PR`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'HOSTED',event:'push'})),os,`${file}/${jobName} hosted push`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'typo'})),os,`${file}/${jobName} invalid mode fails safe`);
+        // Active LOCAL_RUNNER_ACTORS routes trusted PRs and main pushes to local runners.
+        assert.equal(evalGhaExpression(expr,baseCtx({os})),localLabel,`${file}/${jobName} local PR`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,event:'push'})),localLabel,`${file}/${jobName} local push`);
+        // Cleared or unset LOCAL_RUNNER_ACTORS routes every job to GitHub-hosted runners.
+        assert.equal(evalGhaExpression(expr,baseCtx({os,actors:'[]'})),os,`${file}/${jobName} restored PR`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,actors:''})),os,`${file}/${jobName} unset variable PR`);
         // Untrusted actors, fork PRs, non-main pushes and scheduled runs stay on GitHub-hosted runners.
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',prRepo:'someone/omp-omniroute'})),os,`${file}/${jobName} fork PR`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',actor:'outsider'})),os,`${file}/${jobName} untrusted actor`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',prAuthor:'outsider'})),os,`${file}/${jobName} untrusted PR author`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'push',ref:'refs/heads/feat'})),os,`${file}/${jobName} non-main push`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'schedule'})),os,`${file}/${jobName} schedule`);
-        if(dispatchWorkflows[file]){
-          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'workflow_dispatch',inputRunner:'default'})),localLabel,`${file}/${jobName} dispatch default`);
-          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'workflow_dispatch',inputRunner:'hosted'})),os,`${file}/${jobName} dispatch hosted override`);
-          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted',event:'workflow_dispatch',inputRunner:'local'})),localLabel,`${file}/${jobName} dispatch local override`);
-          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted',event:'workflow_dispatch',inputRunner:'local',actor:'outsider'})),os,`${file}/${jobName} dispatch local untrusted`);
-          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted',event:'workflow_dispatch',inputRunner:'local',ref:'refs/heads/feat'})),os,`${file}/${jobName} dispatch local non-main`);
-        }
+        assert.equal(evalGhaExpression(expr,baseCtx({os,prRepo:'someone/omp-omniroute'})),os,`${file}/${jobName} fork PR`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,actor:'outsider'})),os,`${file}/${jobName} untrusted actor`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,prAuthor:'outsider'})),os,`${file}/${jobName} untrusted PR author`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,event:'push',ref:'refs/heads/feat'})),os,`${file}/${jobName} non-main push`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,event:'schedule'})),os,`${file}/${jobName} schedule`);
       }
     }
   }
 
-  // Verification runs locally on normal local-mode runs, but falls back to ubuntu-latest if any upstream job was cancelled.
+  // Verification runs locally on normal and failed local-mode runs, runs hosted when LOCAL_RUNNER_ACTORS is cleared,
+  // and falls back to ubuntu-latest if any upstream job was cancelled.
   const ciDoc=parse(readFileSync(new URL('ci.yml',dir),'utf8'));
   const verificationExpr=ciDoc.jobs.verification['runs-on'] as string;
   assert.equal(ciDoc.jobs.verification.if,'always()');
+  const failedNeeds={...okNeeds,verify:{result:'failure'}};
+  assert.equal(evalGhaExpression(verificationExpr,baseCtx({needs:failedNeeds})),'local-ubuntu-latest-12345-2');
+  assert.equal(evalGhaExpression(verificationExpr,baseCtx({actors:'[]',needs:failedNeeds})),'ubuntu-latest');
   for(const job of Object.keys(okNeeds)){
     const cancelledNeeds={...okNeeds,[job]:{result:'cancelled'}};
     assert.equal(
-      evalGhaExpression(verificationExpr,baseCtx({mode:'local',needs:cancelledNeeds})),
+      evalGhaExpression(verificationExpr,baseCtx({needs:cancelledNeeds})),
       'ubuntu-latest',
       `verification must fall back to ubuntu-latest when ${job} is cancelled`,
     );
