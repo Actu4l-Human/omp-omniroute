@@ -238,48 +238,65 @@ function evalGhaExpression(template:string,ctx:Record<string,unknown>):unknown {
   const take=(val?:string)=>{const t=tokens[pos++];if(val!==undefined)assert.equal(t?.val,val,`Expected ${val}, got ${t?.val}`);return t;};
   const truthy=(v:unknown)=>Boolean(v);
   const eq=(a:unknown,b:unknown)=>typeof a==='string'&&typeof b==='string'?a.toLowerCase()===b.toLowerCase():a===b;
-  const parseOr=():unknown=>{let v=parseAnd();while(peek()?.val==='||'){take('||');const r=parseAnd();v=truthy(v)?v:r;}return v;};
-  const parseAnd=():unknown=>{let v=parseEq();while(peek()?.val==='&&'){take('&&');const r=parseEq();v=truthy(v)?r:v;}return v;};
-  const parseEq=():unknown=>{
-    let v=parsePrimary();
-    while(peek()?.val==='=='||peek()?.val==='!='){const op=take().val;const r=parsePrimary();v=op==='=='?eq(v,r):!eq(v,r);}
-    return v;
+  type Eval=()=>unknown;
+  const parseOr=():Eval=>{
+    let left=parseAnd();
+    while(peek()?.val==='||'){take('||');const right=parseAnd();const l=left;left=()=>{const v=l();return truthy(v)?v:right();};}
+    return left;
   };
-  const parsePrimary=():unknown=>{
+  const parseAnd=():Eval=>{
+    let left=parseEq();
+    while(peek()?.val==='&&'){take('&&');const right=parseEq();const l=left;left=()=>{const v=l();return truthy(v)?right():v;};}
+    return left;
+  };
+  const parseEq=():Eval=>{
+    let left=parsePrimary();
+    while(peek()?.val==='=='||peek()?.val==='!='){
+      const op=take().val;const right=parsePrimary();const l=left;
+      left=()=>op==='=='?eq(l(),right()):!eq(l(),right());
+    }
+    return left;
+  };
+  const parsePrimary=():Eval=>{
     const t=peek();assert.ok(t,'Unexpected end of expression');
-    if(t.val==='('){take('(');const v=parseOr();take(')');return v;}
-    if(t.kind==='str'){take();return t.val;}
+    if(t.val==='('){take('(');const inner=parseOr();take(')');return inner;}
+    if(t.kind==='str'){take();return ()=>t.val;}
     if(t.kind==='id'){
       const name=take().val;
       if(peek()?.val==='('){
         take('(');
-        const args:unknown[]=[];
-        if(peek()?.val!==')'){args.push(parseOr());while(peek()?.val===','){take(',');args.push(parseOr());}}
+        const argFns:Eval[]=[];
+        if(peek()?.val!==')'){argFns.push(parseOr());while(peek()?.val===','){take(',');argFns.push(parseOr());}}
         take(')');
-        if(name==='fromJSON')return JSON.parse(String(args[0]));
-        if(name==='contains'){
-          const [hay,needle]=args;
-          if(Array.isArray(hay))return hay.some(item=>eq(item,needle));
-          return String(hay??'').toLowerCase().includes(String(needle??'').toLowerCase());
-        }
-        if(name==='format'){
-          return String(args[0]).replace(/\{(\d+)\}/g,(_,idx)=>String(args[Number(idx)+1]??''));
-        }
-        throw new Error(`Unsupported function: ${name}`);
+        return ()=>{
+          const args=argFns.map(fn=>fn());
+          if(name==='fromJSON')return JSON.parse(String(args[0]));
+          if(name==='startsWith')return String(args[0]??'').toLowerCase().startsWith(String(args[1]??'').toLowerCase());
+          if(name==='endsWith')return String(args[0]??'').toLowerCase().endsWith(String(args[1]??'').toLowerCase());
+          if(name==='contains'){
+            const [hay,needle]=args;
+            if(Array.isArray(hay))return hay.some(item=>eq(item,needle));
+            return String(hay??'').toLowerCase().includes(String(needle??'').toLowerCase());
+          }
+          if(name==='format'){
+            return String(args[0]).replace(/\{(\d+)\}/g,(_,idx)=>String(args[Number(idx)+1]??''));
+          }
+          throw new Error(`Unsupported function: ${name}`);
+        };
       }
-      let cur:unknown=ctx[name];
-      while(peek()?.val==='.'){
-        take('.');
-        const prop=take().val;
-        cur=cur&&typeof cur==='object'?(cur as Record<string,unknown>)[prop]:undefined;
-      }
-      return cur;
+      const path=[name];
+      while(peek()?.val==='.'){take('.');path.push(take().val);}
+      return ()=>{
+        let cur:unknown=ctx[path[0]];
+        for(let i=1;i<path.length;i++)cur=cur&&typeof cur==='object'?(cur as Record<string,unknown>)[path[i]]:undefined;
+        return cur;
+      };
     }
     throw new Error(`Unexpected token: ${t.val}`);
   };
-  const result=parseOr();
+  const evalRoot=parseOr();
   assert.equal(pos,tokens.length,`Trailing tokens in expression: ${tokens.slice(pos).map(t=>t.val).join(' ')}`);
-  return result;
+  return evalRoot();
 }
 
 test('workflow runs-on policies support local or hosted runners with trust boundaries and cancelled verification fallback',()=>{
@@ -328,9 +345,10 @@ test('workflow runs-on policies support local or hosted runners with trust bound
         // Cleared or unset LOCAL_RUNNER_ACTORS routes every job to GitHub-hosted runners.
         assert.equal(evalGhaExpression(expr,baseCtx({os,actors:'[]'})),os,`${file}/${jobName} restored PR`);
         assert.equal(evalGhaExpression(expr,baseCtx({os,actors:''})),os,`${file}/${jobName} unset variable PR`);
-        // Untrusted actors, fork PRs, non-main pushes and scheduled runs stay on GitHub-hosted runners.
+        // Untrusted actors (tested independently), fork PRs, non-main pushes and scheduled runs stay on GitHub-hosted runners.
         assert.equal(evalGhaExpression(expr,baseCtx({os,prRepo:'someone/omp-omniroute'})),os,`${file}/${jobName} fork PR`);
-        assert.equal(evalGhaExpression(expr,baseCtx({os,actor:'outsider'})),os,`${file}/${jobName} untrusted actor`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,actor:'outsider',triggering:'Actu4l-Human'})),os,`${file}/${jobName} untrusted actor only`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,actor:'Actu4l-Human',triggering:'outsider'})),os,`${file}/${jobName} untrusted triggering_actor only`);
         assert.equal(evalGhaExpression(expr,baseCtx({os,prAuthor:'outsider'})),os,`${file}/${jobName} untrusted PR author`);
         assert.equal(evalGhaExpression(expr,baseCtx({os,event:'push',ref:'refs/heads/feat'})),os,`${file}/${jobName} non-main push`);
         assert.equal(evalGhaExpression(expr,baseCtx({os,event:'schedule'})),os,`${file}/${jobName} schedule`);
@@ -346,6 +364,10 @@ test('workflow runs-on policies support local or hosted runners with trust bound
   const failedNeeds={...okNeeds,verify:{result:'failure'}};
   assert.equal(evalGhaExpression(verificationExpr,baseCtx({needs:failedNeeds})),'local-ubuntu-latest-12345-2');
   assert.equal(evalGhaExpression(verificationExpr,baseCtx({actors:'[]',needs:failedNeeds})),'ubuntu-latest');
+  // Malformed LOCAL_RUNNER_ACTORS falls back to hosted without throwing, and fork/cancelled runs skip fromJSON entirely.
+  assert.equal(evalGhaExpression(verificationExpr,baseCtx({actors:'alice,bob'})),'ubuntu-latest');
+  assert.equal(evalGhaExpression(verificationExpr,baseCtx({actors:'[broken',prRepo:'someone/omp-omniroute'})),'ubuntu-latest');
+  assert.equal(evalGhaExpression(verificationExpr,baseCtx({actors:'[broken',needs:{...okNeeds,verify:{result:'cancelled'}}})),'ubuntu-latest');
   for(const job of Object.keys(okNeeds)){
     const cancelledNeeds={...okNeeds,[job]:{result:'cancelled'}};
     assert.equal(
