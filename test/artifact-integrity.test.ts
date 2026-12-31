@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execSync,spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {readFileSync,readdirSync} from 'node:fs';
 import {mkdir,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -205,5 +205,162 @@ test('publication requires both versions from the successful dry run',async t=>{
     {EXPECTED_NODE:'0.0.0',EXPECTED_NPM:npm}]){
     const result=await run(check,env,{});
     assert.notEqual(result.code,0);
+  }
+});
+
+// Minimal GitHub Actions expression evaluator covering the workflow runs-on grammar.
+function evalGhaExpression(template:string,ctx:Record<string,unknown>):unknown {
+  const match=template.match(/^\$\{\{\s*([\s\S]+?)\s*\}\}$/);
+  if(!match)return template;
+  const src=match[1];
+  type Tok={kind:'id'|'str'|'op'|'punc';val:string};
+  const tokens:Tok[]=[];
+  for(let i=0;i<src.length;){
+    if(/\s/.test(src[i])){i++;continue;}
+    if(src[i]==="'"){
+      let s='';i++;
+      while(i<src.length){
+        if(src[i]==="'"&&src[i+1]==="'"){s+="'";i+=2;continue;}
+        if(src[i]==="'"){i++;break;}
+        s+=src[i++];
+      }
+      tokens.push({kind:'str',val:s});continue;
+    }
+    const two=src.slice(i,i+2);
+    if(['&&','||','==','!='].includes(two)){tokens.push({kind:'op',val:two});i+=2;continue;}
+    if('(),.'.includes(src[i])){tokens.push({kind:'punc',val:src[i++]});continue;}
+    const id=src.slice(i).match(/^[A-Za-z_][A-Za-z0-9_-]*/)?.[0];
+    assert.ok(id,`Unexpected token in expression at: ${src.slice(i,i+24)}`);
+    tokens.push({kind:'id',val:id});i+=id.length;
+  }
+  let pos=0;
+  const peek=()=>tokens[pos];
+  const take=(val?:string)=>{const t=tokens[pos++];if(val!==undefined)assert.equal(t?.val,val,`Expected ${val}, got ${t?.val}`);return t;};
+  const truthy=(v:unknown)=>Boolean(v);
+  const eq=(a:unknown,b:unknown)=>typeof a==='string'&&typeof b==='string'?a.toLowerCase()===b.toLowerCase():a===b;
+  const parseOr=():unknown=>{let v=parseAnd();while(peek()?.val==='||'){take('||');const r=parseAnd();v=truthy(v)?v:r;}return v;};
+  const parseAnd=():unknown=>{let v=parseEq();while(peek()?.val==='&&'){take('&&');const r=parseEq();v=truthy(v)?r:v;}return v;};
+  const parseEq=():unknown=>{
+    let v=parsePrimary();
+    while(peek()?.val==='=='||peek()?.val==='!='){const op=take().val;const r=parsePrimary();v=op==='=='?eq(v,r):!eq(v,r);}
+    return v;
+  };
+  const parsePrimary=():unknown=>{
+    const t=peek();assert.ok(t,'Unexpected end of expression');
+    if(t.val==='('){take('(');const v=parseOr();take(')');return v;}
+    if(t.kind==='str'){take();return t.val;}
+    if(t.kind==='id'){
+      const name=take().val;
+      if(peek()?.val==='('){
+        take('(');
+        const args:unknown[]=[];
+        if(peek()?.val!==')'){args.push(parseOr());while(peek()?.val===','){take(',');args.push(parseOr());}}
+        take(')');
+        if(name==='fromJSON')return JSON.parse(String(args[0]));
+        if(name==='contains'){
+          const [hay,needle]=args;
+          if(Array.isArray(hay))return hay.some(item=>eq(item,needle));
+          return String(hay??'').toLowerCase().includes(String(needle??'').toLowerCase());
+        }
+        if(name==='format'){
+          return String(args[0]).replace(/\{(\d+)\}/g,(_,idx)=>String(args[Number(idx)+1]??''));
+        }
+        throw new Error(`Unsupported function: ${name}`);
+      }
+      let cur:unknown=ctx[name];
+      while(peek()?.val==='.'){
+        take('.');
+        const prop=take().val;
+        cur=cur&&typeof cur==='object'?(cur as Record<string,unknown>)[prop]:undefined;
+      }
+      return cur;
+    }
+    throw new Error(`Unexpected token: ${t.val}`);
+  };
+  const result=parseOr();
+  assert.equal(pos,tokens.length,`Trailing tokens in expression: ${tokens.slice(pos).map(t=>t.val).join(' ')}`);
+  return result;
+}
+
+test('workflow runs-on policies honor RUNNER_MODE, dispatch overrides, trust boundaries and cancelled verification fallback',()=>{
+  const dir=new URL('../.github/workflows/',import.meta.url);
+  const workflows=readdirSync(dir).filter(f=>f.endsWith('.yml')).sort();
+  assert.ok(workflows.includes('ci.yml'));
+  const allowlist=JSON.stringify(['actu4l-human','dependabot[bot]']);
+  const okNeeds=Object.fromEntries(['sdk-policy','verify','compatibility','host-binary','minimum-host','integrity']
+    .map(name=>[name,{result:'success'}]));
+  const baseCtx=(overrides:{
+    mode?:string;actors?:string;actor?:string;triggering?:string;event?:string;ref?:string;
+    prRepo?:string;prAuthor?:string;inputRunner?:string;os?:string;needs?:Record<string,{result:string}>;
+  }={})=>({
+    vars:{RUNNER_MODE:overrides.mode,LOCAL_RUNNER_ACTORS:overrides.actors??allowlist},
+    matrix:{os:overrides.os??'ubuntu-latest'},
+    needs:overrides.needs??okNeeds,
+    github:{
+      actor:overrides.actor??'Actu4l-Human',
+      triggering_actor:overrides.triggering??overrides.actor??'Actu4l-Human',
+      event_name:overrides.event??'pull_request',
+      ref:overrides.ref??'refs/heads/main',
+      repository:'Actu4l-Human/omp-omniroute',
+      run_id:'12345',
+      run_attempt:'2',
+      event:{
+        pull_request:{
+          head:{repo:{full_name:overrides.prRepo??'Actu4l-Human/omp-omniroute'}},
+          user:{login:overrides.prAuthor??'Actu4l-Human'},
+        },
+        inputs:overrides.inputRunner===undefined?{}:{runner:overrides.inputRunner},
+      },
+    },
+  });
+
+  const dispatchWorkflows:Record<string,true>={'ci.yml':true,'notify-marketplace.yml':true,'omp-release-watch.yml':true,'sdk-metadata.yml':true};
+  for(const file of workflows){
+    const doc=parse(readFileSync(new URL(file,dir),'utf8'));
+    if(dispatchWorkflows[file]){
+      assert.deepEqual(doc.on.workflow_dispatch.inputs.runner.options,['default','hosted','local'],`${file} runner options`);
+    }
+    for(const [jobName,job] of Object.entries<Record<string,unknown>>(doc.jobs)){
+      if(typeof job['runs-on']!=='string')continue;
+      const expr=job['runs-on'];
+      const osList=expr.includes('matrix.os')?['ubuntu-latest','windows-latest']:['ubuntu-latest'];
+      for(const os of osList){
+        const localLabel=`local-${os}-12345-2`;
+        // Default (unset RUNNER_MODE) and explicit local select local runners for trusted PRs and main pushes.
+        assert.equal(evalGhaExpression(expr,baseCtx({os})),localLabel,`${file}/${jobName} default PR`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local'})),localLabel,`${file}/${jobName} local PR`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'LOCAL',event:'push'})),localLabel,`${file}/${jobName} local push`);
+        // Explicit hosted mode and typos fail safe to GitHub-hosted runners without clearing LOCAL_RUNNER_ACTORS.
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted'})),os,`${file}/${jobName} hosted PR`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'HOSTED',event:'push'})),os,`${file}/${jobName} hosted push`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'typo'})),os,`${file}/${jobName} invalid mode fails safe`);
+        // Untrusted actors, fork PRs, non-main pushes and scheduled runs stay on GitHub-hosted runners.
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',prRepo:'someone/omp-omniroute'})),os,`${file}/${jobName} fork PR`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',actor:'outsider'})),os,`${file}/${jobName} untrusted actor`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',prAuthor:'outsider'})),os,`${file}/${jobName} untrusted PR author`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'push',ref:'refs/heads/feat'})),os,`${file}/${jobName} non-main push`);
+        assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'schedule'})),os,`${file}/${jobName} schedule`);
+        if(dispatchWorkflows[file]){
+          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'workflow_dispatch',inputRunner:'default'})),localLabel,`${file}/${jobName} dispatch default`);
+          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'local',event:'workflow_dispatch',inputRunner:'hosted'})),os,`${file}/${jobName} dispatch hosted override`);
+          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted',event:'workflow_dispatch',inputRunner:'local'})),localLabel,`${file}/${jobName} dispatch local override`);
+          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted',event:'workflow_dispatch',inputRunner:'local',actor:'outsider'})),os,`${file}/${jobName} dispatch local untrusted`);
+          assert.equal(evalGhaExpression(expr,baseCtx({os,mode:'hosted',event:'workflow_dispatch',inputRunner:'local',ref:'refs/heads/feat'})),os,`${file}/${jobName} dispatch local non-main`);
+        }
+      }
+    }
+  }
+
+  // Verification runs locally on normal local-mode runs, but falls back to ubuntu-latest if any upstream job was cancelled.
+  const ciDoc=parse(readFileSync(new URL('ci.yml',dir),'utf8'));
+  const verificationExpr=ciDoc.jobs.verification['runs-on'] as string;
+  assert.equal(ciDoc.jobs.verification.if,'always()');
+  for(const job of Object.keys(okNeeds)){
+    const cancelledNeeds={...okNeeds,[job]:{result:'cancelled'}};
+    assert.equal(
+      evalGhaExpression(verificationExpr,baseCtx({mode:'local',needs:cancelledNeeds})),
+      'ubuntu-latest',
+      `verification must fall back to ubuntu-latest when ${job} is cancelled`,
+    );
   }
 });
