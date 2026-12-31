@@ -20,6 +20,7 @@ import {__saveDirsForTests,setAgentDir} from '@oh-my-pi/pi-utils';
 import {installOmniRoute} from '../src/install.ts';
 
 const pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const leonardoImage='leonardo/lucid-origin',openAIImage='openai/gpt-image-1.5';
 const forcedRoutes={
   'type-tts':{type:'audio',subtype:'speech'},'api-tts':{api:'openai-speech'},
   'type-stt':{type:'audio',subtype:'transcription'},'api-stt':{api:'openai-transcriptions'},
@@ -70,6 +71,7 @@ const tieredFallback='fixture/tiered-fallback';
 const responsesVision='fixture/vision-responses';
 const data=[
   {id:'fixture-embedding',type:'embedding',context_length:8192},{id:'fixture-image',type:'image'},
+  {id:leonardoImage,type:'image',owned_by:'leonardo'},{id:openAIImage,type:'image',owned_by:'openai'},
   {id:'fixture-tts',type:'audio',subtype:'speech'},{id:'fixture-stt',type:'audio',subtype:'transcription'},{id:'fixture-rerank',type:'rerank'},
   {id:'endpoint-embedding',supported_endpoints:['embeddings']},{id:'endpoint-rerank',supported_endpoints:['rerank']},
   {id:'endpoint-tts',supported_endpoints:['audio-speech']},{id:'endpoint-stt',supported_endpoints:['audio-transcriptions']},
@@ -461,6 +463,36 @@ for(const id of ['fixture-image','untyped-image','type-image','api-image']){
     expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
   });
 }
+test('native Leonardo image generation lists each reusable reference once',async()=>{
+  const target=model(leonardoImage);
+  const ref='leonardo:fixture-Generation._1';
+  const item={b64_json:pngBase64,omniroute_image_ref:ref};
+  const result=await generateImage(target,{prompt:'a red cube',count:2},{...options(target),
+    fetch:async()=>Response.json({data:[item,item]}),
+  });
+  expect(result.images).toEqual(Array.from({length:2},()=>({data:pngBase64,mimeType:'image/png'})));
+  expect(result.text?.split('\n')).toHaveLength(1);
+  expect(result.text).toContain(`Leonardo image_ref: ${ref} (`);
+  expect(result.text).toContain(`/omniroute media edit ${leonardoImage} <output> --image-ref ${ref} -- <prompt>`);
+});
+
+for(const [name,id,ref] of [
+  ['a non-Leonardo model',openAIImage,'leonardo:fixture-Generation._1'],
+  ['a missing Leonardo prefix',leonardoImage,'fixture-Generation._1'],
+  ['a reference with spaces',leonardoImage,'leonardo:fixture Generation'],
+  ['an oversized reference',leonardoImage,`leonardo:${'r'.repeat(760)}`],
+  ['a reference containing the active Bearer key',leonardoImage,'leonardo:prefix.fixture-key.suffix'],
+] as const){
+  test(`native image generation omits image_ref for ${name}`,async()=>{
+    const target=model(id);
+    const result=await generateImage(target,{prompt:'a red cube'},{...options(target),apiKey:'fixture-key',
+      fetch:async()=>Response.json({data:[{b64_json:pngBase64,omniroute_image_ref:ref}]}),
+    });
+    expect(result.images).toEqual([{data:pngBase64,mimeType:'image/png'}]);
+    expect(result.text).toBeUndefined();
+  });
+}
+
 test('image edits preserve native input encoding, 404 fallback, credential refresh and inline usage',async()=>{
   const target=model('fixture-image');
   const calls:{path:string;auth:string|null;body:unknown}[]=[];

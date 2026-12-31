@@ -1,5 +1,6 @@
 import type {Model} from '@oh-my-pi/pi-ai';
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
+import type {NativeSearchSelect} from './operation-picker.ts';
 import {directChatVideoRoute,directMediaRoute,positiveInt,PROVIDER,type Catalog,type ModelMetadata,type OmniRouteModel} from './catalog.ts';
 import type {CatalogDiff} from './changes.ts';
 import {asRecord} from './gateway.ts';
@@ -10,7 +11,6 @@ import {contextEvidence,exactHostModel,hasVerifiedVideoRead,inspectedHostModel,l
 import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
 import {nativeTierToggle,tierPreference,tierRouteEvidence,type ModelControlHost} from './model-switch.ts';
 import {contextFitter,type FitContextWindow} from './model-windows.ts';
-import {loadNativeSearchSelect,searchSelectHost} from './operation-picker.ts';
 import {branchRevision} from './recovery.ts';
 import type {RequestRecord} from './telemetry.ts';
 
@@ -318,14 +318,14 @@ export function modelFilters(query:string,additional:readonly string[]=[],effect
   return terms.concat(additional).map(term=>filter(term,effective));
 }
 
-interface ModelSearchScope {
-  baseUrl:string;
-  availability:()=>ModelAvailability;
-  profileDir?:string;
+interface ModelSearchOptions {
+  scope?:{baseUrl:string;availability:()=>ModelAvailability;profileDir?:string};
+  searchSelect?:NativeSearchSelect;
 }
 
 /** Search one immutable discovery snapshot. Cursors are local offsets, never gateway inputs. */
-export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean,scope?:ModelSearchScope):Promise<Target|undefined> {
+export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:CatalogDiff|undefined,current:()=>boolean,
+  {scope,searchSelect}:ModelSearchOptions={}):Promise<Target|undefined> {
   const {ui}=ctx;
   const choices=modelChoices(catalog,diff);
   if(!choices.length){ui.notify('No omniroute models to inspect. Use /omniroute status refresh first.','warning');return;}
@@ -372,26 +372,22 @@ export async function chooseModel(ctx:ExtensionContext,catalog:Catalog,diff:Cata
     return index===undefined || !current()?undefined:choices[index];
   };
   if(ui.searchSelect && !structured)return search();
-  // On non-TUI Bun hosts without ui.searchSelect, delegate to OMP's native searchSelect() helper.
-  if(!structured){
-    const helper=await loadNativeSearchSelect();
-    if(helper){
-      const index=await helper<number>(searchSelectHost(ui),title,{
-        noun:'models',placeholder:hint,
-        async search(query,cursor,signal){
-          signal.throwIfAborted();
-          if(!current())return {items:[]};
-          const result=page(query,cursor);
-          return {
-            items:result.items.map(item=>({...item,label:`${item.label} · ${item.description}`})),
-            ...(result.next!==undefined?{next:result.next}:{}),
-          };
-        },
-      });
-      return index===undefined || !current()?undefined:choices[index];
-    }
+  if(!structured && searchSelect){
+    const index=await searchSelect<number>(ui,title,{
+      noun:'models',placeholder:hint,
+      async search(query,cursor,signal){
+        signal.throwIfAborted();
+        if(!current())return {items:[]};
+        const result=page(query,cursor);
+        return {
+          items:result.items.map(item=>({...item,label:`${item.label} · ${item.description}`})),
+          ...(result.next!==undefined?{next:result.next}:{}),
+        };
+      },
+    });
+    return index===undefined || !current()?undefined:choices[index];
   }
-  // TUI icon select sheets (and plain Node tests without Bun SDK) paginate with select/input.
+  // TUI icon select sheets and hosts without a search helper paginate with select/input.
   let query='';
   const cursors:(string|undefined)[]=[undefined];
   while(current()){

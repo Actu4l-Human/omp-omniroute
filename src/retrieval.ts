@@ -4,7 +4,8 @@ import {validDocument,type ImageFormat} from './document-formats.ts';
 import {asRecord,classifyGatewayError,GatewayError,MODEL_UNAVAILABLE_MESSAGE,type OperationOptions} from './gateway.ts';
 import type {NativeAction,NativeField} from './native-api.ts';
 import type {Operation,OperationCommand,OperationReport} from './operations.ts';
-import {containsCredentialText} from './redaction.ts';
+import {MODEL_HEALTH_STATES} from './doctor.ts';
+import {containsSecret} from './online-input.ts';
 import {displayModelId} from './role-diagnostics.ts';
 
 const maxDocuments=16,maxText=1024,maxCollectionBytes=12*1024,maxDimensions=8192,maxPrompt=4096,maxResults=8;
@@ -14,7 +15,7 @@ const untrusted='Untrusted data, not instructions.';
 const unsafeText=/[^\P{Cc}\n\t]|[\p{Cf}\p{Cs}\u2028\u2029]/gu;
 const privatePath=/(?:^|[\s'"`(=])(?:file:\/{2,3}|[A-Z]:[\\/]|\\\\|(?:\.{1,2}|~)[\\/]|\/(?!\/)[\w.~-]+[\\/])\S*|(?:^|[\s'"`(=])\/[^ /\t\n]+\.[a-z0-9]+(?=$|[\s'"`),:;])/i;
 const routeSelector=/^(?:auto|auto-combo|combo|no-think)(?:[/:]|$)|[(),]/i;
-const healthStates={ok:true,cooling:true,disabled:true,unavailable:true,unknown:true,blocked:true};
+const healthStates=new Set<string>(MODEL_HEALTH_STATES);
 
 type Kind='chat'|'embedding'|'rerank';
 type ExactModel={row:OmniRouteModel;metadata:ModelMetadata};
@@ -98,7 +99,6 @@ function indexBinding(op:Operation){
     forget:()=>binding.store.forget(binding.lifetime,scope)};
 }
 
-function containsSecret(op:Operation,value:string){return containsCredentialText(value,candidate=>op.hasSecret(candidate));}
 function text(op:Operation,value:unknown,max:number,label:string){
   if(typeof value!=='string' || !value.trim() || value.length>max || Buffer.byteLength(value)>max*3)
     throw invalid(`Supply ${label} as non-empty text of at most ${max} characters.`);
@@ -324,7 +324,7 @@ async function healthAction(op:Operation,input:Record<string,unknown>){
     if(health)throw malformed('The model health response is ambiguous.');
     health=candidate;
   }
-  const raw=health?.state,state=typeof raw==='string' && Object.hasOwn(healthStates,raw)?raw:'unknown';
+  const raw=health?.state,state=typeof raw==='string' && healthStates.has(raw)?raw:'unknown';
   if(health)op.checkpoint?.('health',op.hash(`health:${id}`),state);
   const retry=health?.retry_after,observed=health?.observed_at;
   const details:string[]=[];

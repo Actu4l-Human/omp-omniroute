@@ -15,7 +15,7 @@ import {stableOperatorKey} from './registry-guard.ts';
 import {asRecord,GatewayError,isRecoveryTicket,requestOperation,resilienceResetPath,SpecialtyPermissionError,type OperationOptions} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {reserveOperationOutput,readOperationFile,saveOperationFile} from './operation-files.ts';
-import {pickOperationLabel} from './operation-picker.ts';
+import {pickOperationLabel,type NativeSearchSelect} from './operation-picker.ts';
 import {containsCredential,containsCredentialText,credentialDigest,redactCredentials,redactKnownTokens} from './redaction.ts';
 import type {Registration} from './registration.ts';
 import {catalogAccepted} from './catalog-acceptance.ts';
@@ -97,6 +97,7 @@ export interface OperationHost {
   provider:Registration;
   getServiceTiers?:ExtensionAPI['getServiceTiers'];
   getThinkingLevel?:ExtensionAPI['getThinkingLevel'];
+  searchSelect?:NativeSearchSelect;
   fetchImpl:typeof fetch;
   envKey?:string;
   profileDir?:string;
@@ -639,7 +640,7 @@ async function execute<T>(host:Host,action:(op:Operation)=>Promise<T>,input:Invo
         if(tool || monitor)throw refused('The tool must specify a valid choice.');
         // Long exact IDs can also include the omniroute-speech/ selector prefix.
         const labels=choices.map(label=>safe(label,544));
-        const choice=await pickOperationLabel(op,safe(title,512),labels,scope);
+        const choice=await pickOperationLabel(op,safe(title,512),labels,scope,host.searchSelect);
         guard();
         if(state.config!==config)throw cancelled();
         if(choice===undefined)return;

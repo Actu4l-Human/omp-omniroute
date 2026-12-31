@@ -4,12 +4,12 @@ import {accessSync,constants,linkSync,lstatSync,mkdtempSync,realpathSync,rmdirSy
 import {open} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
-import {crc32} from 'node:zlib';
 import type {Model} from '@oh-my-pi/pi-ai';
+import {parseImageFormat,type ImageDimensions} from './document-formats.ts';
 import type {ExtensionContext,ModelRegistry} from '@oh-my-pi/pi-coding-agent';
 import type {ActionHost} from './command-router.ts';
 import {mediaForm,mediaKeyMatches,mediaText,reviewMs,type MediaBackground,type MediaGuard} from './media-form.ts';
-import {imageChoices,imageEditDescriptor,imageEditModels,imageEditProviderOwners,isSupportedImageEditCatalogRow,isSupportedImageEditModelId,isTextOnlyOpenRouterImage} from './media-descriptors.ts';
+import {imageChoices,imageEditDescriptor,imageEditModels,imageEditProviderOwners,isSupportedImageEditCatalogRow,isSupportedImageEditModelId,isTextOnlyOpenRouterImage,LEONARDO_IMAGE_REF_PATTERN} from './media-descriptors.ts';
 import type {NativeAction} from './native-api.ts';
 import type {MediaObserver} from './media-receipts.ts';
 import {perform,withWorkingMessage,type Operation} from './operations.ts';
@@ -26,17 +26,15 @@ import {catalogAccepted} from './catalog-acceptance.ts';
 
 const mib=1024*1024;
 const requestTimeoutMs=5*60_000;
-const usage='Usage: /omniroute media edit <provider/image-model-id> <output.png|.jpg|.jpeg|.webp> --image <file> [--image <file> …] [--mask <file.png>] [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
-const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 14 for antigravity/ag/agy, max 10 for fal/fal-ai flux-2-flex|max|pro, max 4 for adobe-firefly/firefly, max 2 for agnes/agnes-image-2.5-flash, max 1 for openrouter, leonardo, syntx/stx, muse-code, custom providers, and direct lunaroute/lr). Use --mask only with built-in OpenAI GPT Image models. The PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input (20 MiB reference images for codex/* and cx/*), 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/* and cx/* require PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
+const usage='Usage: /omniroute media edit <provider/image-model-id> <output.png|.jpg|.jpeg|.webp> (--image <file> [--image <file> …] [--mask <file.png>] | --image-ref <leonardo:…>) [--format png|jpeg|webp] [--quality auto|low|medium|high] [--compression 0-100] [--size auto|WIDTHxHEIGHT] [--background auto|opaque|transparent] [--input-fidelity low|high] -- <prompt>';
+const help=`${usage}\nTUI only; billable. Paths are relative to the working directory: use / for subdirectories, quote paths with spaces and put the output in the directory itself. Up to 16 still PNG/JPEG/WebP files (20 MiB each; max 14 for antigravity/ag/agy, max 10 for fal/fal-ai flux-2-flex|max|pro, max 4 for adobe-firefly/firefly, max 2 for agnes/agnes-image-2.5-flash, max 1 for openrouter, leonardo, syntx/stx, muse-code, custom providers, and direct lunaroute/lr). Leonardo models also accept --image-ref <leonardo:…> without --image or --mask to reuse a prior gateway-generated image on its original account. Use --mask only with built-in OpenAI GPT Image models. The PNG mask (4 MiB) needs alpha and must match the first PNG. Limits: 32 MiB total input (20 MiB reference images for codex/* and cx/*), 32 MiB output, 16 megapixels per image, five minutes for the request. Compression needs JPEG/WebP, transparency needs PNG/WebP, codex/* and cx/* require PNG output (no output_compression), and GPT Image 2-series does not accept input fidelity. Only inline results are saved; no overwrites or automatic retries.`;
 const active=sharedOwners('image-edit',()=>({registries:new WeakSet<object>(),outputs:new Set<string>()}));
 class EditRefusal extends Error {}
 type Format='png'|'jpeg'|'webp';
-type Command={id:string;output:string;paths:string[];mask?:string;prompt:string;format:Format;options:Record<string,string|number>};
+type Command={id:string;output:string;paths:string[];imageRef?:string;mask?:string;prompt:string;format:Format;options:Record<string,string|number>};
 const extensions:Readonly<Record<string,Format>>={png:'png',jpg:'jpeg',jpeg:'jpeg',webp:'webp'};
 const portable=/^[A-Za-z0-9_ -][A-Za-z0-9_. -]*$/;
 const reserved=/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]) *(?:\.|$)/i;
-const pngMagic=Buffer.from([137,80,78,71,13,10,26,10]);
-const pngDepths:Readonly<Record<number,readonly number[]>>={0:[1,2,4,8,16],2:[8,16],3:[1,2,4,8],4:[8,16],6:[8,16]};
 
 function pathFormat(path:string,output=false):Format|undefined {
   if(path.length>512)return;
@@ -71,13 +69,16 @@ function parseCommand(args:string):Command|undefined {
 }
 
 function structuredEdit(input:Record<string,unknown>){
-  const {model,output,images,prompt}=input;
-  if(typeof model!=='string' || typeof output!=='string' || !Array.isArray(images) || images.length>16 || !mediaText(prompt))return;
+  const {model,output,images,image_ref:imageRef,prompt}=input;
+  if(typeof model!=='string' || typeof output!=='string' || !mediaText(prompt))return;
+  if(images!==undefined && (!Array.isArray(images) || images.length>16))return;
+  if(imageRef!==undefined && typeof imageRef!=='string')return;
   const words=[model,output];
-  for(const name of images){
+  for(const name of images??[]){
     if(typeof name!=='string')return;
     words.push('--image',name);
   }
+  if(imageRef!==undefined)words.push('--image-ref',imageRef);
   for(const [key,flag] of Object.entries({mask:'--mask',format:'--format',compression:'--compression',size:'--size',
     background_mode:'--background',quality:'--quality',input_fidelity:'--input-fidelity'})){
     const value=input[key];
@@ -91,6 +92,7 @@ const isAntigravityImage=(id:string)=>/^(?:antigravity|ag|agy)\//i.test(id);
 const isLegacyFalFlux2EditImage=(id:string)=>/^(?:fal|fal-ai)\/(?:fal-ai\/)?flux-2-(?:flex|max|pro)$/i.test(id);
 const isAdobeFireflyImage=(id:string)=>/^(?:adobe-firefly|firefly)\//i.test(id);
 const isAgnesImage=(id:string)=>/^agnes\//i.test(id);
+const isLeonardoImage=(id:string)=>/^leonardo\//i.test(id);
 const isOpenRouterOrLeonardoImage=(id:string)=>/^(?:openrouter|leonardo)\//i.test(id);
 const isLunaRouteImage=(id:string)=>/^(?:lunaroute|lr)\//i.test(id);
 const isSyntxOrMuseCodeImage=(id:string)=>/^(?:syntx|stx|muse-code)\//i.test(id);
@@ -109,6 +111,9 @@ export function maxReferenceImages(id:string):number {
 }
 
 function providerEditConstraintError(command:Command):string|undefined {
+  if(command.imageRef && !isLeonardoImage(command.id)){
+    return 'Use --image-ref only with Leonardo image models (leonardo/*).';
+  }
   if(isCodexImage(command.id) && (command.format!=='png' || command.options.output_compression!==undefined)){
     return 'Codex (codex/*, cx/*) image edit models only support PNG output (output_format: png; output_compression is unsupported).';
   }
@@ -136,13 +141,14 @@ function imageOptions(words:string[],prompt:string):Command|undefined{
   const openaiModel=imageEditModels.includes(id);
   const paths:string[]=[],options:Command['options']={};
   const seen=new Set<string>();
-  let mask:string|undefined;
+  let mask:string|undefined,imageRef:string|undefined;
   for(let i=2;i<words.length;i+=2){
     const flag=words[i],value=words[i+1];
     if(!value || !flag.startsWith('--') || flag!=='--image' && seen.has(flag))return;
     seen.add(flag);
     switch(flag){
       case '--image':if(paths.length>=16 || !pathFormat(value))return; paths.push(value);break;
+      case '--image-ref':if(!LEONARDO_IMAGE_REF_PATTERN.test(value))return; imageRef=value;break;
       case '--mask':if(pathFormat(value)!=='png')return; mask=value;break;
       case '--format':if(value!==format)return;break;
       case '--compression':if(format==='png' || !/^(?:100|[1-9]?\d)$/.test(value))return; options.output_compression=Number(value);break;
@@ -160,89 +166,14 @@ function imageOptions(words:string[],prompt:string):Command|undefined{
       default:return;
     }
   }
-  if(paths.length)return {id,output,paths,mask,prompt,format,options};
-}
-
-interface Dimensions {width:number;height:number;alpha?:boolean}
-function pngDimensions(bytes:Buffer):Dimensions|undefined {
-  if(bytes.length<45 || !bytes.subarray(0,8).equals(pngMagic) || bytes.readUInt32BE(8)!==13 || bytes.toString('ascii',12,16)!=='IHDR')return;
-  const width=bytes.readUInt32BE(16),height=bytes.readUInt32BE(20);
-  if(!pngDepths[bytes[25]]?.includes(bytes[24]) || bytes[26] || bytes[27] || bytes[28]>1)return;
-  let data=false,afterData=false,palette=false;
-  for(let i=8,chunks=0;i+12<=bytes.length && chunks<8192;chunks++){
-    const size=bytes.readUInt32BE(i),end=i+8+size;
-    if(end+4>bytes.length || crc32(bytes.subarray(i+4,end))!==bytes.readUInt32BE(end))return;
-    const kind=bytes.toString('latin1',i+4,i+8);
-    switch(kind){
-      case 'IHDR':if(i!==8)return;break;
-      case 'PLTE':if(data || palette || !size || size>768 || size%3)return;palette=true;break;
-      case 'IDAT':if(afterData || bytes[25]===3 && !palette)return;data ||= size>0;break;
-      case 'IEND':return data && size===0 && end+4===bytes.length?{width,height,alpha:bytes[25]===4 || bytes[25]===6}:undefined;
-      default:if(!/^[a-z][A-Za-z][A-Z][A-Za-z]$/.test(kind) || kind==='acTL' || kind==='fcTL' || kind==='fdAT')return;
-    }
-    if(data && kind!=='IDAT')afterData=true;
-    i=end+4;
-  }
-}
-
-function jpegDimensions(bytes:Buffer):Dimensions|undefined {
-  if(bytes.length<16 || bytes.readUInt16BE(0)!==0xffd8)return;
-  let result:Dimensions|undefined,scanned=false;
-  for(let i=2;i<bytes.length;){
-    if(bytes[i++]!==0xff)return;
-    while(bytes[i]===0xff)i++;
-    const kind=bytes[i++];
-    if(kind===0xd9)return scanned && i===bytes.length?result:undefined;
-    if(i+2>bytes.length)return;
-    const size=bytes.readUInt16BE(i);
-    if(size<2 || i+size>bytes.length)return;
-    if(kind>=0xc0 && kind<=0xcf && kind!==0xc4 && kind!==0xc8 && kind!==0xcc){
-      if(size<11 || result)return;
-      result={width:bytes.readUInt16BE(i+5),height:bytes.readUInt16BE(i+3)};
-    }
-    i+=size;
-    if(kind===0xda){
-      if(!result || size<8)return;
-      const start=i;
-      for(;i+1<bytes.length;i++){
-        if(bytes[i]!==0xff)continue;
-        const next=bytes[i+1];
-        if(next===0 || next>=0xd0 && next<=0xd7){i++;continue;}
-        break;
-      }
-      if(i===start)return;
-      scanned=true;
-    }
-  }
-}
-
-function webpDimensions(bytes:Buffer):Dimensions|undefined {
-  if(bytes.length<26 || bytes.toString('latin1',0,4)!=='RIFF' || bytes.toString('latin1',8,12)!=='WEBP' || bytes.readUInt32LE(4)!==bytes.length-8)return;
-  let result:Dimensions|undefined,canvas:Dimensions|undefined,i=12;
-  while(i+8<=bytes.length){
-    const kind=bytes.toString('latin1',i,i+4),size=bytes.readUInt32LE(i+4),data=i+8,next=data+size+(size%2);
-    if(next>bytes.length || size%2 && bytes[next-1]!==0 || kind==='ANIM' || kind==='ANMF')return;
-    if(kind==='VP8X'){
-      if(i!==12 || size!==10 || bytes[data]&2)return;
-      canvas={width:1+bytes.readUIntLE(data+4,3),height:1+bytes.readUIntLE(data+7,3)};
-    }else if(kind==='VP8 '){
-      if(result || size<11 || bytes[data]&1 || bytes.readUIntBE(data+3,3)!==0x9d012a)return;
-      result={width:bytes.readUInt16LE(data+6)&0x3fff,height:bytes.readUInt16LE(data+8)&0x3fff};
-    }else if(kind==='VP8L'){
-      if(result || size<6 || bytes[data]!==0x2f)return;
-      const info=bytes.readUInt32LE(data+1);
-      if(info>>>29)return;
-      result={width:1+(info&0x3fff),height:1+((info>>>14)&0x3fff)};
-    }
-    i=next;
-  }
-  if(i===bytes.length && result && (!canvas || result.width===canvas.width && result.height===canvas.height))return result;
+  if(imageRef && (paths.length || mask))return;
+  if(paths.length || imageRef)return {id,output,paths,imageRef,mask,prompt,format,options};
 }
 
 // Check bounded container structure without decoding attacker-controlled pixels.
-function imageDimensions(bytes:Buffer,format:Format):Dimensions|undefined {
-  const info=format==='png'?pngDimensions(bytes):format==='jpeg'?jpegDimensions(bytes):webpDimensions(bytes);
-  if(info && info.width>0 && info.height>0 && info.width*info.height<=16_777_216)return info;
+function imageDimensions(bytes:Buffer,format:Format):ImageDimensions|undefined {
+  const info=parseImageFormat(bytes,format);
+  if(info && info.width*info.height<=16_777_216)return info;
 }
 
 function decodeResult(payload:unknown,format:Format):Buffer {
@@ -291,7 +222,7 @@ function workspace(cwd:string):Workspace {
 }
 function unchanged(root:Workspace):boolean {return root.parents.every(entryExists) && entryExists(root);}
 
-interface LocalImage {reference:{image_url:string};entry:Entry;parents:Entry[];info:Dimensions}
+interface LocalImage {reference:{image_url:string};entry:Entry;parents:Entry[];info:ImageDimensions}
 async function readImage(root:Workspace,name:string,limit:number):Promise<LocalImage> {
   const format=pathFormat(name)!;
   const parts=name.split('/'),parents:Entry[]=[];
@@ -429,7 +360,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
       active.registries.add(registry);
       let outputReservation:string|undefined,staging:Workspace|undefined,stage:Entry|undefined,temp:Entry|undefined,submitted=false,saved=false;
       try {
-        const {id,output,paths,mask,prompt,format,options}=command;
+        const {id,output,paths,imageRef,mask,prompt,format,options}=command;
         const cwd=ctx.cwd,session=ctx.sessionManager.getSessionId(),wire=provider.wireSessionId(ctx),binding=provider.inspection.binding;
         const witness=()=>provider.sourceWitness?provider.sourceWitness(ctx):registry.getProviderWebSearch?.(PROVIDER);
         const baseUrl=provider.state.config.baseUrl,source=witness();
@@ -477,7 +408,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         if(active.outputs.has(reservedPath))throw new EditRefusal('Another command reserved this image output.');
         outputReservation=reservedPath;
         active.outputs.add(reservedPath);
-        if(op?.fromTool){
+        if(op?.fromTool && (paths.length || mask)){
           if(!await op.confirm('Read local reference images?',`Inspect these relative paths in the current working directory: ${JSON.stringify(mask?[...paths,mask]:paths)}. This does not authorize uploading them.`))return;
           current();
         }
@@ -511,13 +442,16 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         const key=await editCredential(registry,row,wire,config.timeoutMs,signal);
         current();
         if(!key || !provider.ownsCatalog(key) || !mediaKeyMatches(op,key,baseUrl))throw new EditRefusal('Could not resolve a matching live OmniRoute API key for this image model.');
-        if([id,prompt,output,...paths,...(mask?[mask]:[])].some(value=>containsCredential(value,[key])))throw new EditRefusal('Remove the API credential from the command arguments.');
+        if([id,prompt,output,...paths,...(imageRef?[imageRef]:[]),...(mask?[mask]:[])].some(value=>containsCredential(value,[key])))throw new EditRefusal('Remove the API credential from the command arguments.');
         checkFiles(root,target,checked);
-        const detail=['The gateway and its provider receive the references, mask and prompt; the gateway may log the prompt.',`Model: ${id}`,'Upload local references:',...paths.map(name=>`  ${name}`),
-          `Mask: ${mask??'(none)'}`,`Save to: ${output} (current working directory)`,'You may be charged even if no image is saved.'].join('\n');
+        const detail=imageRef
+          ?['The gateway and its provider receive the Leonardo image reference and prompt; the gateway may log the prompt.',`Model: ${id}`,'Reuse gateway image_ref (no local file upload).',
+            `Save to: ${output} (current working directory)`,'You may be charged even if no image is saved.'].join('\n')
+          :['The gateway and its provider receive the references, mask and prompt; the gateway may log the prompt.',`Model: ${id}`,'Upload local references:',...paths.map(name=>`  ${name}`),
+            `Mask: ${mask??'(none)'}`,`Save to: ${output} (current working directory)`,'You may be charged even if no image is saved.'].join('\n');
         // The native inline card has room for multiline details; older hosts
         // can ignore the presentation hint without changing the action.
-        const title='Upload images for a potentially billable edit?',expires=Date.now()+reviewMs;
+        const title=imageRef?'Submit a potentially billable edit with image_ref?':'Upload images for a potentially billable edit?',expires=Date.now()+reviewMs;
         const dialog={initialIndex:1,inline:true,signal,timeout:reviewMs};
         const approved=op?await op.confirm(title,detail):await ctx.ui.confirm(title,detail,dialog);
         if(approved!==true)return;
@@ -530,7 +464,9 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
         const blocked=spendGuard?.(ctx,key);
         if(blocked)throw new EditRefusal(blocked);
         const publication=observe?.(ctx,key,op);
-        const body={model:id,prompt,n:1,images:inputs.map(input=>input.reference),...(maskInput?{mask:maskInput.reference.image_url}:{}),output_format:format,...options};
+        const body=imageRef
+          ?{model:id,prompt,n:1,image_ref:imageRef,output_format:format,...options}
+          :{model:id,prompt,n:1,images:inputs.map(input=>input.reference),...(maskInput?{mask:maskInput.reference.image_url}:{}),output_format:format,...options};
         let generation=registry.authStorage?.credentials?.generation;
         const verifyDelivery=async()=>{
           const revision=registry.authStorage?.credentials?.generation;
@@ -541,6 +477,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
             generation=revision;
           }
         };
+        let returnedRef:string|undefined;
         const publishEdit=async()=>{
           const startedAt=canCard?performance.now():undefined;
           const {payload,headers}=await requestGateway(config,'imageEdit',key,(url,init)=>{
@@ -563,6 +500,9 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
             }
           }
           const bytes=decodeResult(payload,format);
+          const item=Array.isArray(asRecord(payload)?.data)?asRecord((asRecord(payload)!.data as unknown[])[0]):undefined;
+          if(typeof item?.omniroute_image_ref==='string' && LEONARDO_IMAGE_REF_PATTERN.test(item.omniroute_image_ref) &&
+            !containsCredential(item.omniroute_image_ref,[key,session,wire]))returnedRef=item.omniroute_image_ref;
           op?.markSubmission?.('saving');
           checkFiles(root,target);
           checkStage();
@@ -592,7 +532,8 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
           try{
             const liveRow=matchingRow(false);
             if(liveRow && cardCurrent() && await editCredential(registry,liveRow,wire,config.timeoutMs,signal)===key && cardCurrent()){
-              const details:ResultCardDetails={kind:'imageEdit',status:'completed',modelId:id,path:`./${output}`,bytes,elapsedMs};
+              const details:ResultCardDetails={kind:'imageEdit',status:'completed',modelId:id,path:`./${output}`,bytes,elapsedMs,
+                ...(returnedRef?{imageRef:returnedRef}:{})};
               const result=asRecord(payload),item=Array.isArray(result?.data)?asRecord(result.data[0]):undefined;
               const privateValues=[headers.get('x-omniroute-request-id'),headers.get('x-request-id'),result?.id,result?.request_id,
                 result?.response_id,result?.connection_id,result?.provider_id,result?.account_id,item?.id,item?.request_id,item?.response_id]
@@ -609,7 +550,7 @@ export function registerImageEdit({pi,add}:ActionHost,config:Config,fetchImpl:ty
           if(!op && (signal.aborted || branchRevision(ctx)!==cardBranch || ctx.sessionManager.getSessionId()!==session ||
             provider.inspection.binding!==binding || provider.wireSessionId(ctx)!==wire || !provider.ownsSource(ctx)))return;
         }
-        notify(`Image saved to ${output}.`,'info');
+        notify(returnedRef?`Image saved to ${output}. Leonardo image_ref: ${returnedRef}`:`Image saved to ${output}.`,'info');
         };
         if(!op?.background)return await send();
         await perform(op,'Image edit',async()=>{

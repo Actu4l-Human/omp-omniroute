@@ -138,7 +138,7 @@ The extension does not edit dotenv files or load [.env.example](../.env.example)
 | `OMNIROUTE_BATCHES` | `false` | File-backed batches, monitoring and output retrieval |
 | `OMNIROUTE_LEASES` | `false` | Exclusive upstream connection reservations for the current chat session |
 | `OMNIROUTE_CODEX_WEBSOCKETS` | `false` | Register OMP's `supports-websockets` capability rule and opt eligible Codex Responses routes (`codex/*`, `cx/*`, and bare Codex Responses rows) into `preferWebsockets: true`; doctor probes `/v1/ws?handshake=1` when enabled. Manual compaction remains on HTTP SSE; WebSocket turns bypass per-turn HTTP response headers (`X-OmniRoute-Cost`, `X-OmniRoute-*`) while keeping handshake headers and media payload authorization. |
-| `OMNIROUTE_MANAGEMENT_API` | `false` | Enable management-key commands (`usage run`, `usage cache-health`, `usage combo-health`, `usage cache-stats`, `route explain`, `route reset`, `online analytics`) |
+| `OMNIROUTE_MANAGEMENT_API` | `false` | Enable management-key commands (`usage run`, `usage cache-health`, `usage combo-health`, `usage session-reports`, `usage cache-stats`, `route explain`, `route reset`, `online analytics`) |
 | `OMNIROUTE_BACKGROUND_PRIORITY` | `false` | Emit `x-omniroute-priority: background` on background jobs and subagent requests |
 | `OMNIROUTE_COMPRESSION` | `inherit` | `inherit`, `default`, `off`, `safe`, `allow-lossy` or `engine:<id>`; independent of cache bypass |
 | `OMNIROUTE_INSPECT_REQUESTS` | `true` | Capture chat metadata for the session's `/omniroute requests latest` and the registry's bounded `/omniroute requests` history |
@@ -716,7 +716,7 @@ Keep the same session, credential and working directory through confirmation and
 
 Gemini Omni (`gemini/gemini-omni-*`) accepts `--duration` from 3 to 15 seconds (default 5), `--aspect-ratio` of `16:9` or `9:16`, and `--resolution` of `360p`, `720p`, `1080p` or `4k`. Use aspect ratio and resolution instead of `--size`. The gateway starts a background job and waits for an inline MP4 for 360 seconds by default, up to 600 seconds. Generation and billing can continue after a timeout or disconnect.
 
-Cheaper Inference (`cheaperinference/` and `cinf/`) can wait 800 seconds or more and prefers a URL even when inline output was requested. MiniMax CN (`minimax-cn/`) can also return only a download URL. The extension cannot retrieve a provider's external URL. A batch is not a recovery mechanism: the reviewed gateway can time out a batch item after 120 seconds without cancelling the generation. Use only the options listed for your exact model.
+Cheaper Inference (`cheaperinference/` and `cinf/`) can wait 800 seconds or more and prefers a URL even when inline output was requested. MiniMax CN (`minimax-cn/`), Pixel Router (`pixelrouter/`), and ImagineArt (`imagineart/`) can also return only a download URL. The extension cannot retrieve a provider's external URL. A batch is not a recovery mechanism: the reviewed gateway can time out a batch item after 120 seconds without cancelling the generation. Use only the options listed for your exact model.
 
 Use a **raw** video model ID, not an OMP chat selector. `/omniroute media video` and `/omniroute media video models` use the current discovery data. For Fal jobs, use a queue-capable endpoint; the gateway exposes `GET /v1/fal/models` when native Fal is enabled.
 
@@ -889,13 +889,15 @@ Set `OMNIROUTE_IMAGE_EDIT=true` in trusted launch settings and restart from a cl
 /omniroute media edit openai/gpt-image-2 result.png --image source.png --mask mask.png --quality high -- Replace the sky with clouds
 /omniroute media edit openai/gpt-image-2.6-sunburst result.webp --image "refs/first photo.jpg" --image refs/second.png --compression 85 -- Combine the two landscapes
 /omniroute media edit agnes/agnes-image-2.5-flash relit.png --image source.png -- Relight as golden hour
+/omniroute media edit leonardo/lucid-origin remix.png --image-ref leonardo:<token> -- Shift to twilight lighting
 ```
 
 Use the raw `<provider>/<model>` gateway ID, an unused output filename in the working directory, one or more `--image` paths, then `--` and the edit instruction. Reference order matters. Use relative paths with `/`, quoting spaces. Supported edit families include built-in OpenAI GPT Image (`openai/gpt-image-1.5`, `gpt-image-1-mini`, `gpt-image-2`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`), Codex (`codex/*`, `cx/*`), Antigravity (`antigravity/*`, `ag/*`, `agy/*`), Agnes (`agnes/agnes-image-2.5-flash`; generation-only `agnes-image-2.0-flash` and `agnes-image-2.1-flash` stay excluded unless explicitly declaring edit endpoints), OpenRouter (for example `openrouter/krea/k3-edit`), LunaRoute (`lunaroute/*`, `lr/*`), Fal (`fal/*`, `fal-ai/*`), Leonardo (`leonardo/*`), Adobe Firefly (`adobe-firefly/*`, `firefly/*`), Syntx (`syntx/*`, `stx/*`), Muse Code (`muse-code/*`), and custom OpenAI-compatible image-edit nodes (`custom: true` or explicit `image-edits`/`images-edits` in `supported_endpoints`; built-in AI Studio rows stay excluded unless they explicitly declare `image-edits`/`images-edits`). The gateway formats `gemini-image` and `gemini-ai-image` are not OMP image APIs. Only use options the selected model and deployed gateway support.
 
 | Option | Values |
 | --- | --- |
-| `--image` | 1–16 local PNG, JPEG or WebP references, at most 20 MiB each (lower per-provider reference and byte caps apply below) |
+| `--image` | 1–16 local PNG, JPEG or WebP references, at most 20 MiB each (lower per-provider reference and byte caps apply below); omit when using `--image-ref` |
+| `--image-ref` | Leonardo (`leonardo/*`) only. Opaque `leonardo:…` handle returned by a prior Leonardo generation/edit; reuses the image on its original account without uploading local files (mutually exclusive with `--image` and `--mask`). |
 | `--mask` | Built-in OpenAI GPT Image only. Use a PNG with alpha, at most 4 MiB, with the same dimensions as the first PNG reference. Other routes, including OpenRouter and `codex/gpt-6.1-sol-image`, can drop or reject masks. The extension refuses them before reading the files. |
 | `--format` | `png`, `jpeg` or `webp`, matching the output filename (`.jpg` and `.jpeg` are JPEG; `codex/*` and `cx/*` require `png`) |
 | `--quality` | `auto`, `low`, `medium`, `high` |

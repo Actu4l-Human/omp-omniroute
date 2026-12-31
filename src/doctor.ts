@@ -26,10 +26,11 @@ export interface DoctorReport {
  share?:true;
 }
 
-const healthStates:Record<string,true>={ok:true,cooling:true,disabled:true,unavailable:true,unknown:true,blocked:true};
+export const MODEL_HEALTH_STATES=['ok','cooling','disabled','unavailable','unknown','blocked'] as const;
+const healthStates=new Set<string>(MODEL_HEALTH_STATES);
 function healthState(value:unknown):string|undefined {
  if(typeof value!=='string' || !value.trim())return;
- return Object.hasOwn(healthStates,value)?value:'unknown';
+ return healthStates.has(value)?value:'unknown';
 }
 interface ModelHealth {
  id:string;state:string;retry_after?:number;none_honored?:boolean|null;

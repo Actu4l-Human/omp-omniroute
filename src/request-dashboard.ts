@@ -128,6 +128,7 @@ function routeDetails(row:RequestRecord):Details {
   if(row.routingWaitMs!==undefined && !evidence.replay)items.push(['Gateway routing wait',duration(row.routingWaitMs)]);
   if(row.emergencyFallback)items.push([prefix+'Emergency fallback',`${row.emergencyFallback.from} → ${row.emergencyFallback.to}`]);
   if(row.contextWindow!==undefined)items.push([evidence.replay?'Cached context window':'Reported context window',`${measurement(row.contextWindow)} tokens${row.contextWindowBelowRequested?' · smaller than requested model':''}`]);
+  if(row.contextRemaining!==undefined&&!evidence.replay)items.push(['Reported context remaining',`${measurement(row.contextRemaining)} tokens`]);
   if(row.gatewayLatencyMs!==undefined&&!evidence.replay)items.push(['Gateway latency',duration(row.gatewayLatencyMs)]);
   if(row.tokensPerSecond!==undefined&&!evidence.replay)items.push(['Gateway throughput',`${measurement(row.tokensPerSecond)} tok/s`]);
   if(row.selectedConnectionPlan)items.push([prefix+'Selected connection plan',row.selectedConnectionPlan]);

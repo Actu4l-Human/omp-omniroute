@@ -2,49 +2,51 @@ import {crc32} from 'node:zlib';
 
 export type ImageFormat='png'|'jpeg'|'webp';
 export type DocumentFormat=ImageFormat|'pdf'|'docx'|'pptx'|'xlsx';
+export interface ImageDimensions {width:number;height:number;alpha?:boolean}
 const pngMagic=Buffer.from('89504e470d0a1a0a','hex');
 const pngDepths:Readonly<Record<number,readonly number[]>>={0:[1,2,4,8,16],2:[8,16],3:[1,2,4,8],4:[8,16],6:[8,16]};
 const dimensions=(width:number,height:number)=>width>0 && height>0 && width<=32768 && height<=32768 && width*height<=67_108_864;
 
-function png(bytes:Buffer):boolean {
+function png(bytes:Buffer):ImageDimensions|undefined {
   if(bytes.length<45 || !bytes.subarray(0,8).equals(pngMagic) || bytes.readUInt32BE(8)!==13 ||
-    bytes.toString('latin1',12,16)!=='IHDR' || !dimensions(bytes.readUInt32BE(16),bytes.readUInt32BE(20)) ||
-    !pngDepths[bytes[25]]?.includes(bytes[24]) || bytes[26]!==0 || bytes[27]!==0 || bytes[28]>1)return false;
+    bytes.toString('latin1',12,16)!=='IHDR')return;
+  const width=bytes.readUInt32BE(16),height=bytes.readUInt32BE(20);
+  if(!dimensions(width,height) || !pngDepths[bytes[25]]?.includes(bytes[24]) || bytes[26]!==0 || bytes[27]!==0 || bytes[28]>1)return;
   let data=false,afterData=false,palette=false;
   for(let i=8,count=0;i+12<=bytes.length && count<8192;count++){
     const size=bytes.readUInt32BE(i),end=i+8+size;
-    if(end+4>bytes.length || crc32(bytes.subarray(i+4,end))!==bytes.readUInt32BE(end))return false;
+    if(end+4>bytes.length || crc32(bytes.subarray(i+4,end))!==bytes.readUInt32BE(end))return;
     const kind=bytes.toString('latin1',i+4,i+8);
     switch(kind){
-      case 'IHDR':if(i!==8)return false;break;
-      case 'PLTE':if(data || palette || size===0 || size>768 || size%3!==0)return false;palette=true;break;
-      case 'IDAT':if(afterData || bytes[25]===3 && !palette)return false;data ||= size>0;break;
-      case 'IEND':return data && size===0 && end+4===bytes.length;
-      default:if(!/^[a-z][A-Za-z][A-Z][A-Za-z]$/.test(kind) || /^(?:acTL|fcTL|fdAT)$/.test(kind))return false;
+      case 'IHDR':if(i!==8)return;break;
+      case 'PLTE':if(data || palette || size===0 || size>768 || size%3!==0)return;palette=true;break;
+      case 'IDAT':if(afterData || bytes[25]===3 && !palette)return;data ||= size>0;break;
+      case 'IEND':return data && size===0 && end+4===bytes.length?{width,height,alpha:bytes[25]===4 || bytes[25]===6}:undefined;
+      default:if(!/^[a-z][A-Za-z][A-Z][A-Za-z]$/.test(kind) || /^(?:acTL|fcTL|fdAT)$/.test(kind))return;
     }
     if(data && kind!=='IDAT')afterData=true;
     i=end+4;
   }
-  return false;
 }
 
-function jpeg(bytes:Buffer):boolean {
-  if(bytes.length<16 || bytes.readUInt16BE(0)!==0xffd8)return false;
-  let frame=false,scan=false;
+function jpeg(bytes:Buffer):ImageDimensions|undefined {
+  if(bytes.length<16 || bytes.readUInt16BE(0)!==0xffd8)return;
+  let result:ImageDimensions|undefined,scan=false;
   for(let i=2;i<bytes.length;){
-    if(bytes[i++]!==0xff)return false;
+    if(bytes[i++]!==0xff)return;
     while(bytes[i]===0xff)i++;
     const marker=bytes[i++];
-    if(marker===0xd9)return scan && i===bytes.length;
-    if(i+2>bytes.length || marker<0xc0 || marker===0xd8 || marker>=0xd0 && marker<=0xd7)return false;
+    if(marker===0xd9)return scan && i===bytes.length?result:undefined;
+    if(i+2>bytes.length || marker<0xc0 || marker===0xd8 || marker>=0xd0 && marker<=0xd7)return;
     const size=bytes.readUInt16BE(i);
-    if(size<2 || i+size>bytes.length)return false;
+    if(size<2 || i+size>bytes.length)return;
     if(marker<=0xcf && marker!==0xc4 && marker!==0xc8 && marker!==0xcc){
-      if(frame || size<11 || size!==8+3*bytes[i+7] || !dimensions(bytes.readUInt16BE(i+5),bytes.readUInt16BE(i+3)))return false;
-      frame=true;
+      const width=bytes.readUInt16BE(i+5),height=bytes.readUInt16BE(i+3);
+      if(result || size<11 || size!==8+3*bytes[i+7] || !dimensions(width,height))return;
+      result={width,height};
     }
     if(marker!==0xda){i+=size;continue;}
-    if(!frame || size<8 || size!==6+2*bytes[i+2])return false;
+    if(!result || size<8 || size!==6+2*bytes[i+2])return;
     i+=size;
     const start=i;
     for(;i+1<bytes.length;i++){
@@ -53,35 +55,34 @@ function jpeg(bytes:Buffer):boolean {
       if(next===0 || next>=0xd0 && next<=0xd7){i++;continue;}
       break;
     }
-    if(i===start)return false;
+    if(i===start)return;
     scan=true;
   }
-  return false;
 }
 
-function webp(bytes:Buffer):boolean {
-  if(bytes.length<26 || bytes.toString('latin1',0,4)!=='RIFF' || bytes.toString('latin1',8,12)!=='WEBP' || bytes.readUInt32LE(4)!==bytes.length-8)return false;
+function webp(bytes:Buffer):ImageDimensions|undefined {
+  if(bytes.length<26 || bytes.toString('latin1',0,4)!=='RIFF' || bytes.toString('latin1',8,12)!=='WEBP' || bytes.readUInt32LE(4)!==bytes.length-8)return;
   let width=0,height=0,canvasW=0,canvasH=0,i=12;
   for(let count=0;i+8<=bytes.length && count<8192;count++){
     const kind=bytes.toString('latin1',i,i+4),size=bytes.readUInt32LE(i+4),data=i+8,next=data+size+(size%2);
-    if(next>bytes.length || size%2 && bytes[next-1]!==0 || kind==='ANIM' || kind==='ANMF')return false;
+    if(next>bytes.length || size%2 && bytes[next-1]!==0 || kind==='ANIM' || kind==='ANMF')return;
     if(kind==='VP8X'){
-      if(i!==12 || size!==10 || bytes[data]&0xc3 || bytes.readUIntBE(data+1,3)!==0)return false;
+      if(i!==12 || size!==10 || bytes[data]&0xc3 || bytes.readUIntBE(data+1,3)!==0)return;
       canvasW=1+bytes.readUIntLE(data+4,3);canvasH=1+bytes.readUIntLE(data+7,3);
     }else if(kind==='VP8 '){
-      if(width!==0 || size<11 || bytes[data]&1 || bytes.readUIntBE(data+3,3)!==0x9d012a)return false;
+      if(width!==0 || size<11 || bytes[data]&1 || bytes.readUIntBE(data+3,3)!==0x9d012a)return;
       width=bytes.readUInt16LE(data+6)&0x3fff;height=bytes.readUInt16LE(data+8)&0x3fff;
-      if(!dimensions(width,height))return false;
+      if(!dimensions(width,height))return;
     }else if(kind==='VP8L'){
-      if(width!==0 || size<6 || bytes[data]!==0x2f)return false;
+      if(width!==0 || size<6 || bytes[data]!==0x2f)return;
       const info=bytes.readUInt32LE(data+1);
-      if(info>>>29)return false;
+      if(info>>>29)return;
       width=1+(info&0x3fff);height=1+((info>>>14)&0x3fff);
-      if(!dimensions(width,height))return false;
+      if(!dimensions(width,height))return;
     }
     i=next;
   }
-  return i===bytes.length && width>0 && (canvasW===0 || canvasW===width && canvasH===height);
+  if(i===bytes.length && width>0 && (canvasW===0 || canvasW===width && canvasH===height))return {width,height};
 }
 
 function pdf(bytes:Buffer):boolean {
@@ -132,10 +133,15 @@ export function isImageFormat(format:DocumentFormat):format is ImageFormat {
   return format==='png' || format==='jpeg' || format==='webp';
 }
 
-export function validDocument(bytes:Buffer,format:DocumentFormat):boolean {
+/** Check bounded still-image container structure without decoding attacker-controlled pixels. */
+export function parseImageFormat(bytes:Buffer,format:ImageFormat):ImageDimensions|undefined {
   if(format==='png')return png(bytes);
   if(format==='jpeg')return jpeg(bytes);
-  if(format==='webp')return webp(bytes);
+  return webp(bytes);
+}
+
+export function validDocument(bytes:Buffer,format:DocumentFormat):boolean {
+  if(isImageFormat(format))return !!parseImageFormat(bytes,format);
   if(format==='pdf')return pdf(bytes);
   return office(bytes,format);
 }

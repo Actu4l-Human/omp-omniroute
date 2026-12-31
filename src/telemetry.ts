@@ -102,6 +102,8 @@ export interface RequestRecord extends GatewayHints {
   accountFallbacks?:number; accountFallbackReasons?:Record<string,number>; sameAccountRetries?:number; routingWaitMs?:number;
   emergencyFallback?:{from:string;to:string};
   contextWindow?:number; contextWindowBelowRequested?:true;
+  /** Opt-in non-streaming remaining context tokens (X-OmniRoute-Context-Remaining). */
+  contextRemaining?:number;
   measurement?:ContextMeasurement;
   cacheWriteTier?:'short'|'long'|'split';
   /** Included in cacheWrite, not additional tokens or a gateway tariff declaration. */
@@ -225,6 +227,17 @@ function headerInteger(value:unknown,min=0,max=Number.MAX_SAFE_INTEGER):number|u
     const n=Number(value);
     if(n>=min&&n<=max)return n;
   }
+}
+
+function readRateLimits(entries:Iterable<[string,unknown]>,secrets:string[]):Record<string,string>|undefined {
+  const rateLimits:Record<string,string>={};
+  for(const [name,value] of entries){
+    const key=name.toLowerCase();
+    if((RATE_LIMIT.test(key)||UNIFIED_LIMIT.test(key)) && typeof value==='string' && value.trim()){
+      rateLimits[key]=redactText(value,secrets);
+    }
+  }
+  return Object.keys(rateLimits).length?rateLimits:undefined;
 }
 
 function readCodexQuota(header:(name:string)=>unknown,secrets:string[]):CodexQuota|undefined {
@@ -440,7 +453,10 @@ export function buildRequestHeaders(controls:RequestControls,sessionId?:string,h
     set('X-OmniRoute-Session-Id',tag);
     if(controls.stickySessions)set('X-Session-Id',tag);
   }
-  if(controls.bypassCache)set('X-OmniRoute-No-Cache','true');
+  if(controls.bypassCache){
+    set('X-OmniRoute-No-Cache','true');
+    set('X-OpenRouter-Cache','false');
+  }
   if(controls.bypassMemory)set('x-omniroute-no-memory','true');
   if(controls.noLog)set('x-omniroute-no-log','true');
   if(compression!==undefined)set('x-omniroute-compression',compression);
@@ -634,6 +650,7 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       }
       info.contextWindow=headerInteger(h['x-omniroute-context-window'],1);
       if(info.contextWindow!==undefined&&requestedContextWindow!==undefined&&info.contextWindow<requestedContextWindow)info.contextWindowBelowRequested=true;
+      info.contextRemaining=headerInteger(h['x-omniroute-context-remaining'],0);
       info.compression=readCompression(h['x-omniroute-compression']);
       if(info.status!==undefined && info.status>=200 && info.status<300 && h['x-omniroute-prompt-compacted']==='true')info.promptCompacted=true;
       const remap=readEffortRemap(h['x-omniroute-effort-applied'],secrets);
@@ -653,9 +670,8 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       const videoDrilldown=safeDrilldownHandle(h['x-omniroute-video-drilldown'],secrets);
       if(videoDrilldown)info.videoDrilldown=videoDrilldown;
       // Per-key policy may forward upstream anthropic-ratelimit-* headers (OmniRoute 3.8.54).
-      const rateLimits:Record<string,string>={};
-      for(const [name,value] of Object.entries(h))if((RATE_LIMIT.test(name)||UNIFIED_LIMIT.test(name)) && typeof value==='string' && value.trim())rateLimits[name]=redactText(value,secrets);
-      if(Object.keys(rateLimits).length)info.rateLimits=rateLimits;
+      const rateLimits=readRateLimits(Object.entries(h),secrets);
+      if(rateLimits)info.rateLimits=rateLimits;
     },
     prepare,
     /** Actual dispatch, with either a fresh payload or the last staged selection. */
@@ -703,11 +719,15 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
     },
     failedRouting(headers:Headers) {
       // OMP may reject a response before its onResponse hook. Keep narrow
-      // routing and HTTP 429 quota evidence without changing the hook count.
+      // routing and HTTP 429 quota/rate-limit evidence without changing the hook count.
       if(!inspect)return;
       const header=(name:string)=>headers.get(name);
       accountRouting(header);
-      if(info.status===429)accountQuota(header);
+      if(info.status===429){
+        accountQuota(header);
+        const rateLimits=readRateLimits(headers.entries(),secrets);
+        if(rateLimits)info.rateLimits=rateLimits;
+      }
     },
     latch(value:unknown):void {
       if(!inspect)return;
@@ -759,8 +779,9 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
         if(envelope!==frame.usage)noteUsage(envelope,type,observe);
         noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
-        // Parse any trailing OmniRoute metadata emitted in SSE frames (e.g. after keepalive flush).
+        const reply=type==='message_start'?obj(frame.message):response;
         const trailing=obj(frame.omniroute??frame.x_omniroute??frame.omniroute_metadata??response.omniroute??response.x_omniroute);
+        // Parse any trailing OmniRoute metadata emitted in SSE frames (e.g. after keepalive flush).
         if(Object.keys(trailing).length){
           info.servedModel??=routeLabel(trailing.served_model??trailing.model,secrets);
           if(info.upstreamProvider===undefined){
@@ -787,7 +808,6 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
           info.reasoningSummaryObserved=true;
         }
         // Chat chunks name the model at the top level; Responses and Messages name it inside their envelope.
-        const reply=type==='message_start'?obj(frame.message):response;
         info.responseModel??=responseLabel(frame.model)??responseLabel(reply.model);
         if(info.upstreamProvider===undefined){
           const provider=routeLabel(frame.provider,secrets)??routeLabel(reply.provider,secrets);

@@ -306,6 +306,19 @@ test('fallback picker distinguishes reported structured output from missing and 
   }
 });
 
+test('model search without live UI can select a filtered model through the injected search fallback',async()=>{
+  const ctx={mode:'rpc',ui:{select:()=>assert.fail('must use the injected search fallback')}} as unknown as ExtensionContext;
+  const catalog=mapCatalog({data:[{id:'cx/alpha'},{id:'cx/target-beta'}]},{...config,requireTools:false});
+  const searchSelect:ExtensionAPI['pi']['searchSelect']=async(_ui,_title,source)=>{
+    const {items}=await source.search('target-beta',undefined,new AbortController().signal);
+    const match=items.find(item=>item.label.startsWith('omniroute/cx/target-beta · '));
+    return match?.value;
+  };
+  const target=await chooseModel(ctx,catalog,undefined,()=>true,{searchSelect});
+  assert.equal(target?.id,'cx/target-beta');
+  assert.equal(target.speech,false);
+});
+
 test('RPC model search uses only mapped and exact current context evidence',async()=>{
   const id='example/context',fallback='example/fallback';
   const catalog=mapCatalog({data:[{id,context_window:272000,max_context_window:872000,context_length:872000,max_input_tokens:872000},
@@ -327,7 +340,7 @@ test('RPC model search uses only mapped and exact current context evidence',asyn
       }
       return items[0]?.value;
     }}} as unknown as ExtensionContext;
-    assert.equal((await chooseModel(ctx,catalog,undefined,()=>true,{baseUrl:config.baseUrl,availability:()=>availability}))?.id,expected);
+    assert.equal((await chooseModel(ctx,catalog,undefined,()=>true,{scope:{baseUrl:config.baseUrl,availability:()=>availability}}))?.id,expected);
   };
   await run('context:0',id);
   await run('context:272k',id);

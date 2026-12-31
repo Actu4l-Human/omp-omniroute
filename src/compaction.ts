@@ -1,3 +1,4 @@
+/// <reference lib="es2024.string" />
 import {createHmac,timingSafeEqual} from 'node:crypto';
 import {readReportedCost} from './cost.ts';
 import type {AssistantMessage,Context,Model,SimpleStreamOptions} from '@oh-my-pi/pi-ai';
@@ -50,6 +51,25 @@ function replaySeal(model:Model,key:string,items:unknown[],ownerTag?:string):str
 function lastCompactionItem(items:unknown[]):number {
   for(let i=items.length-1;i>=0;i--)if(nativeItem(items[i]))return i;
   return -1;
+}
+// Match OMP 19.9.1's repairSplitRetainedText so 19.9.0 truncation never seals lone surrogates.
+function normalizeRetainedUserText(items:Row[]):Row[] {
+  let changed=false;
+  const next=items.map(item=>{
+    if(item.role!=='user'||!Array.isArray(item.content))return item;
+    let contentChanged=false;
+    const content=item.content.map(part=>{
+      if(!row(part)||typeof part.text!=='string')return part;
+      const clean=part.text.toWellFormed();
+      if(clean===part.text)return part;
+      contentChanged=true;
+      return {...part,text:clean};
+    });
+    if(!contentChanged)return item;
+    changed=true;
+    return {...item,content};
+  });
+  return changed?next:items;
 }
 function directResponses(model:Model):model is Model<'openai-responses'> {
   return model.api==='openai-responses' && (model.requestModelId??model.id)===model.id &&
@@ -253,7 +273,7 @@ export async function runRemoteCompaction(input:RemoteCompactionInput):Promise<{
     const native=compaction.preserveData?.openaiRemoteCompaction;
     if(!accepted||!row(native)||native.provider!==model.provider||!Array.isArray(native.replacementHistory)||
       !native.replacementHistory.every(row)||(mode==='v2'&&native.version!=='v2'))throw failure();
-    const items:Row[]=native.replacementHistory;
+    const items:Row[]=normalizeRetainedUserText(native.replacementHistory);
     const index=lastCompactionItem(items);
     if(!opaqueItem(items[index]))throw failure();
     checkContent(items);

@@ -96,13 +96,18 @@ function fixture(change:string,protocol?:'v1'|'v2'){
   }});
   return {async run(){
     const ordinary={type:'session_before_compact',signal:new AbortController().signal};
-    assert.equal(await hook(ordinary,ctx),undefined);
+    // Hook stays unregistered until a manual remote compact is armed so native speculative compaction stays active.
+    assert.equal(hook,undefined);
     assert.deepEqual(progress,[]);
     await withActiveSettings(settings,()=>action('',ctx));
     const after=progress.length;
-    assert.equal(await hook(ordinary,ctx),undefined);
+    const dispatched=protocol || change==='v1' || change==='v2';
+    if(dispatched || change==='in-hook' || change==='restored-source' || hook){
+      assert.ok(hook);
+      assert.equal(await hook(ordinary,ctx),undefined);
+    }
     assert.equal(progress.length,after);
-    if(protocol || change==='v1' || change==='v2')assert.deepEqual(paths,[mode==='v1'?'/team/v1/responses/compact':'/team/v1/responses']);
+    if(dispatched)assert.deepEqual(paths,[mode==='v1'?'/team/v1/responses/compact':'/team/v1/responses']);
     else assert.equal(calls,0);
     assert.doesNotMatch(notices.join(''),/compact-consent-fixture-key|fixture-wire|opaque-replacement|private host failure/);
     return {compactions,results,approvals,notices,journal,progress};

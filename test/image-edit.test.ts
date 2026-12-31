@@ -923,3 +923,65 @@ test('Agnes native image edit admits agnes/agnes-image-2.5-flash with 1-2 refere
   assert.equal(((h.calls[0].body as {images:unknown[]}).images).length,2);
   assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
 });
+
+test('Leonardo image_ref edits work without local uploads, surface omniroute_image_ref, and enforce model/exclusivity boundaries',async t=>{
+  const ref='leonardo:eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..abc.def.ghi';
+  const nextRef='leonardo:eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..xyz.123.456';
+  const h=harness(t,()=>Response.json({data:[{b64_json:png,omniroute_image_ref:nextRef}]}));
+  h.settings.row.id='leonardo/lucid-origin';
+  h.settings.catalogOwner='leonardo';
+
+  // Positive: Leonardo accepts --image-ref without local files and reports returned omniroute_image_ref.
+  await h.run(`leonardo/lucid-origin result.png --image-ref ${ref} -- ${prompt}`);
+  assert.equal(h.calls.length,1);
+  assert.deepEqual(h.calls[0].body,{model:'leonardo/lucid-origin',prompt,n:1,image_ref:ref,output_format:'png'});
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+  assert.match(h.notices.at(-1)!,new RegExp(nextRef.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
+
+  // Negative: rejects --image-ref combined with --image or on a non-Leonardo model.
+  await h.run(`leonardo/lucid-origin conflict.png --image input.png --image-ref ${ref} -- ${prompt}`);
+  assert.equal(h.calls.length,1);
+  h.settings.row.id='openai/gpt-image-1.5';
+  h.settings.catalogOwner='openai';
+  await h.run(`openai/gpt-image-1.5 wrong-provider.png --image-ref ${ref} -- ${prompt}`);
+  assert.equal(h.calls.length,1);
+  assert.match(h.notices.at(-1)!,/Leonardo image models/i);
+});
+
+test('Leonardo image edit result cards retain the returned reference in place of a save notice',async t=>{
+  const nextRef='leonardo:fixture-Edit._2';
+  const h=harness(t,()=>Response.json({data:[{b64_json:png,omniroute_image_ref:nextRef}]}),{cards:'on'});
+  h.settings.row.id='leonardo/lucid-origin';
+  h.settings.catalogOwner='leonardo';
+  await h.run(`leonardo/lucid-origin result.png --image-ref leonardo:fixture-Edit._1 -- ${prompt}`);
+  assert.equal(readFileSync(h.file('result.png')).toString('base64'),png);
+  assert.deepEqual(h.cards.map(({imageRef})=>imageRef),[nextRef]);
+  assert.deepEqual(h.notices,[]);
+});
+
+test('result card projection drops malformed or private Leonardo references and omits them on other kinds',()=>{
+  const isPrivate=(value:string)=>value.includes('fixture-private');
+  for(const [kind,imageRef] of [
+    ['imageEdit','not-a-leonardo-reference'],['imageEdit','leonardo:invalid reference'],
+    ['imageEdit','leonardo:contains-fixture-private'],['video','leonardo:public-reference'],
+  ] as const){
+    assert.deepEqual(projectResultCard({kind,status:'completed',imageRef},isPrivate),{kind,status:'completed'});
+  }
+});
+
+test('image edit shares document-formats WebP VP8X reserved-bit validation',async t=>{
+  // Build a minimal WebP with VP8X reserved bit 0x80 set; both validDocument and media edit must refuse it.
+  const vp8l=Buffer.from([0x56,0x50,0x38,0x4c,0x06,0x00,0x00,0x00,0x2f,0x00,0x00,0x00,0x00,0x00]);
+  const vp8x=Buffer.from([0x56,0x50,0x38,0x58,0x0a,0x00,0x00,0x00,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00]);
+  const body=Buffer.concat([Buffer.from('WEBP','latin1'),vp8x,vp8l]);
+  const riff=Buffer.alloc(8);
+  riff.write('RIFF',0,'latin1');
+  riff.writeUInt32LE(body.byteLength,4);
+  const badWebp=Buffer.concat([riff,body]);
+
+  const h=harness(t);
+  writeFileSync(h.file('bad.webp'),badWebp,{mode:0o600});
+  await h.run(`openai/gpt-image-1.5 out.webp --image bad.webp -- ${prompt}`);
+  assert.deepEqual(h.calls,[]);
+  assert.match(h.notices.at(-1)!,/single still PNG, JPEG or WebP/i);
+});

@@ -3,10 +3,10 @@ import {ProviderHttpError} from '@oh-my-pi/pi-ai/error';
 import {readBoundedBody} from '@oh-my-pi/pi-utils';
 import {PROVIDER} from './catalog.ts';
 import {applyReportedCost} from './cost.ts';
-import {MAX_MEDIA_BYTES,specialtyPermissionMessage} from './gateway.ts';
+import {asRecord,MAX_MEDIA_BYTES,specialtyPermissionMessage} from './gateway.ts';
 import {mediaBill} from './media-billing.ts';
-import {requiresImageEdit} from './media-descriptors.ts';
-import {validCredential} from './redaction.ts';
+import {LEONARDO_IMAGE_REF_PATTERN,requiresImageEdit} from './media-descriptors.ts';
+import {containsCredential,validCredential} from './redaction.ts';
 import type {ImageGateway} from './session-routing.ts';
 
 class ImagePolicyError extends Error {}
@@ -40,7 +40,7 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
   }
   checkEdit();
   const send=options.fetch??fetch;
-  let bill:number|null|undefined;
+  let bill:number|null|undefined,refs:string[]|undefined;
   const guarded:FetchImpl=async(input,init)=>{
     signal?.throwIfAborted();
     const url=input instanceof Request?input.url:String(input);
@@ -50,7 +50,8 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     // The SDK can also catch a 404 thrown by a resolver or injected fetch before we see a response.
     if(editOnly && url===`${baseUrl}/images/generations`)throw new ImagePolicyError('An edit-only model cannot fall back to generation.');
     const auth=new Headers(init.headers).get('authorization');
-    if(!auth?.startsWith('Bearer ') || !validCredential(auth.slice(7)) || auth.includes(',')){
+    const bearerKey=auth?.startsWith('Bearer ')?auth.slice(7):undefined;
+    if(!validCredential(bearerKey) || auth?.includes(',')){
       throw new ImagePolicyError('OmniRoute image credentials unavailable.');
     }
     // Auth can outlive the source, including during a refresh or edit fallback.
@@ -76,6 +77,21 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     if(!body)throw new ImagePolicyError('Missing OmniRoute image response.');
     if(body.truncated)throw new ImagePolicyError('OmniRoute image response exceeds the size limit.');
     bill=mediaBill(response.headers);
+    if(/^leonardo\//i.test(id)){
+      try{
+        const data=asRecord(JSON.parse(new TextDecoder().decode(body.bytes)))?.data;
+        if(Array.isArray(data)){
+          const credentials=[bearerKey];
+          for(const item of data){
+            const ref=asRecord(item)?.omniroute_image_ref;
+            if(typeof ref!=='string' || !LEONARDO_IMAGE_REF_PATTERN.test(ref) || refs?.includes(ref) ||
+              containsCredential(ref,credentials))continue;
+            (refs??=[]).push(ref);
+            if(refs.length===count)break;
+          }
+        }
+      }catch{ /* The SDK owns response decoding and its errors. */ }
+    }
     // pi-utils returns a view into its own ordinary ArrayBuffer, typed as ArrayBufferLike.
     const bytes=body.bytes as Uint8Array<ArrayBuffer>;
     return new Response(bytes);
@@ -92,6 +108,10 @@ export async function generateOmniRouteImage(gateway:ImageGateway,model:Model,re
     // OMP may have a body-only total with no component prices. Discard that
     // allocation when the header owns the price, including the unknown case.
     if(bill!==undefined)applyReportedCost(result.usage.cost,bill??0);
+    if(refs?.length){
+      const note=refs.map(ref=>`Leonardo image_ref: ${ref} (reuse via /omniroute media edit ${id} <output> --image-ref ${ref} -- <prompt>)`).join('\n');
+      result.text=result.text?`${result.text}\n${note}`:note;
+    }
     return result;
   }catch(error){
     signal?.throwIfAborted();

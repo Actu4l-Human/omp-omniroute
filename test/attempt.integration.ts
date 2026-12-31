@@ -422,3 +422,32 @@ test('Responses prices split TTL evidence on the discarded attempt, not the repl
   expect(record.estimatedUsd).toBeCloseTo(0.000011,12);
   expect(result.usage.cost.total).toBeCloseTo(0.000011,12);
 },5000);
+
+for(const {label,id,model:servedModel,wireUsage,usage,inspected} of [
+  {label:'adds writes when the alias explicitly excludes them from the prompt',id:'claude/claude-sonnet-5-5',model:'claude-sonnet-5-5',
+    wireUsage:{prompt_tokens_details:{cache_creation_tokens:800,cache_write_tokens:800,cache_creation_in_prompt:false}},
+    usage:{input:1000,output:100,cacheRead:0,cacheWrite:800,totalTokens:1900}},
+  {label:'does not double-count unmarked OpenRouter Claude writes',id:'openrouter/anthropic/claude-sonnet-5-5',model:'anthropic/claude-sonnet-5-5',
+    wireUsage:{cache_creation_input_tokens:300,prompt_tokens_details:{cached_tokens:600,cache_write_tokens:300}},
+    usage:{input:100,output:100,cacheRead:600,cacheWrite:300,totalTokens:1100}},
+  {label:'subtracts explicitly inclusive zcode writes from the prompt',id:'zcode/glm-5',model:'glm-5',
+    wireUsage:{prompt_tokens_details:{cache_creation_tokens:800,cache_write_tokens:800,cache_creation_in_prompt:true}},
+    usage:{input:200,output:100,cacheRead:0,cacheWrite:800,totalTokens:1100}},
+  {label:'leaves native usage untouched without the write alias',id:'claude/claude-sonnet-5-5',model:'claude-sonnet-5-5',
+    wireUsage:{prompt_tokens_details:{cache_creation_tokens:800}},
+    usage:{input:1000,output:100,cacheRead:0,cacheWrite:0,totalTokens:1100},
+    inspected:{input:200,output:100,cacheRead:0,cacheWrite:800,total:1100}},
+]){
+  test(`Chat cache accounting ${label}`,async()=>{
+    const chunk={...chatChunk,model:servedModel};
+    const wire=sse('cache-writes',
+      {...chunk,choices:[{index:0,delta:{role:'assistant',content:'ok'},finish_reason:null}]},
+      {...chunk,choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{
+        prompt_tokens:1000,completion_tokens:100,total_tokens:1100,...wireUsage,
+      }});
+    const {result,record}=await exchange(buildModel({...chat,id}),wire);
+    expect(result.usage).toMatchObject(usage);
+    const {totalTokens,...tokens}=usage;
+    expect(record.tokens).toMatchObject(inspected??{...tokens,total:totalTokens});
+  });
+}

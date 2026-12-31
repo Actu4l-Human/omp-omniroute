@@ -1275,3 +1275,39 @@ test('upstream 403 refusals on search and web/fetch stay distinct from OmniRoute
   });
  }
 });
+
+test('JSON gateway requests reject forced text/event-stream responses with a streaming-policy error while parsing application/json normally',async()=>{
+ await assert.rejects(
+  requestOperation(local,'fixture-key',async()=>new Response('data: {"id":"chatcmpl-1"}\n\n',{status:200,headers:{'content-type':'text/event-stream; charset=utf-8'}}),
+   'chat/completions',{method:'POST',body:{model:'openai/gpt-6-luna',stream:false,messages:[{role:'user',content:'hi'}]}}),
+  e=>e instanceof GatewayError && e.code==='invalid-json' && /forced streaming.*OMNIROUTE_STREAMING_POLICY/i.test(e.message),
+ );
+ const ok=await requestOperation(local,'fixture-key',async()=>Response.json({id:'chatcmpl-2'}),
+  'chat/completions',{method:'POST',body:{model:'openai/gpt-6-luna',stream:false,messages:[{role:'user',content:'hi'}]}});
+ assert.deepEqual(ok,{id:'chatcmpl-2'});
+});
+
+test('management GET api/reports/sessions enforces opt-in and validates query parameters',async()=>{
+ const optedIn={...local,managementApi:true};
+ await assert.rejects(requestOperation(local,'fixture-key',async()=>Response.json({sessions:[],total:0}),'api/reports/sessions'),
+  {code:'config',message:/management API is disabled/});
+ const rejectQuery=(query:Record<string,string>)=>assert.rejects(
+  requestOperation(optedIn,'fixture-key',async()=>{throw new Error('must not dispatch');},'api/reports/sessions',{query}),
+  {code:'config'},JSON.stringify(query));
+ const badQueries:Record<string,string>[]=[
+  {sort:'bogus'},{order:'up'},{outcome:'maybe'},{limit:'0'},{limit:'101'},{offset:'-1'},{tzOffset:'900'},
+  {from:'2026-12-30T12:00:00Z',to:'2026-12-30T11:00:00Z'},{unknown:'1'},{search:'x'.repeat(201)},
+ ];
+ for(const query of badQueries)await rejectQuery(query);
+ for(const key of ['from','to'])for(const value of ['not-a-date','2026-12-01','2026-12-01T00:00:00','2026-12-01T00:00:00+0530','2026-12-01T25:00:00Z']){
+  await rejectQuery({[key]:value});
+ }
+ const from='2026-12-01T00:00:00+02:00',to='2026-12-01T00:00:00Z',search='x'.repeat(200);
+ let seenUrl='';
+ const data=await requestOperation(optedIn,'fixture-key',async(url)=>{seenUrl=String(url);return Response.json({sessions:[],total:0});},
+  'api/reports/sessions',{query:{sort:'cost',order:'desc',limit:'25',outcome:'success',provider:'claude',from,to,search}});
+ assert.deepEqual(data,{sessions:[],total:0});
+ const url=new URL(seenUrl);
+ assert.match(url.pathname,/\/api\/reports\/sessions$/);
+ assert.deepEqual(Object.fromEntries(url.searchParams),{sort:'cost',order:'desc',limit:'25',outcome:'success',provider:'claude',from,to,search});
+});

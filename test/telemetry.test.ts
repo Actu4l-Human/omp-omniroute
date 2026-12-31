@@ -59,6 +59,7 @@ test('request controls preserve other headers and use stable opaque session attr
   assert.equal(a['X-OmniRoute-Session-Id'],b['X-OmniRoute-Session-Id']);assert.notEqual(a['X-OmniRoute-Session-Id'],c['X-OmniRoute-Session-Id']);
   assert.ok(!a['X-OmniRoute-Session-Id'].includes('private/path'));
   assert.equal(a['X-Session-Id'],a['X-OmniRoute-Session-Id']);assert.equal(a['X-OmniRoute-No-Cache'],'true');assert.equal(a['x-omniroute-no-memory'],'true');
+  assert.equal(a['X-OpenRouter-Cache'],'false');
   // Attribution is sent even without sticky sessions; sticky routing only pins X-Session-Id.
   const plain=buildRequestHeaders(off,'private/path/session');
   assert.equal(plain['X-OmniRoute-Session-Id'],b['X-OmniRoute-Session-Id']);assert.equal(plain['X-Session-Id'],undefined);
@@ -70,6 +71,15 @@ test('request controls preserve other headers and use stable opaque session attr
   for(const override of ['off','default','safe','allow-lossy','engine:rtk'] as const){
     assert.deepEqual(buildRequestHeaders(off,undefined,inherited,override),{'x-omniroute-compression':override});
   }
+});
+test('cache bypass alone sets both cache opt-outs without changing caller headers',()=>{
+  const original={'x-openrouter-cache':'true'};
+  assert.deepEqual(buildRequestHeaders(off,undefined,original),original);
+  assert.equal(buildRequestHeaders(off)['X-OpenRouter-Cache'],undefined);
+  assert.deepEqual(buildRequestHeaders({...off,bypassCache:true},undefined,original),{
+    'X-OmniRoute-No-Cache':'true','X-OpenRouter-Cache':'false',
+  });
+  assert.deepEqual(original,{'x-openrouter-cache':'true'});
 });
 test('sticky attribution overrides every casing of caller session headers without mutating them',()=>{
   const original={'x-session-id':'private/parent','X-SESSION-ID':'private/child','x-OMNIROUTE-session-id':'private/parent'};
@@ -1567,4 +1577,31 @@ test('readStreamFailure preserves all 7 OmniRoute 3.8.57 streamErrorCode values 
       assert.doesNotMatch(JSON.stringify(r),/PRIVATE/);
     }
   }
+});
+
+test('failedRouting captures forwarded Claude unified rate-limit headers on HTTP 429 only, and response parses X-OmniRoute-Context-Remaining',()=>{
+  const o429=createRequestObserver('claude/claude-opus-5-5','estimated',100);
+  o429.failedResponse(429);
+  o429.failedRouting(new Headers({
+    'anthropic-ratelimit-unified-5h-status':'rejected',
+    'anthropic-ratelimit-unified-5h-utilization':'1.0',
+    'anthropic-ratelimit-unified-5h-reset':'1767139200',
+  }));
+  const r429=o429.finish({stopReason:'error'},120);
+  assert.deepEqual(r429.rateLimits,{
+    'anthropic-ratelimit-unified-5h-status':'rejected',
+    'anthropic-ratelimit-unified-5h-utilization':'1.0',
+    'anthropic-ratelimit-unified-5h-reset':'1767139200',
+  });
+
+  const o500=createRequestObserver('claude/claude-opus-5-5','estimated',100);
+  o500.failedResponse(500);
+  o500.failedRouting(new Headers({'anthropic-ratelimit-unified-5h-status':'rejected'}));
+  assert.equal(o500.finish({stopReason:'error'},120).rateLimits,undefined);
+
+  const oCtx=createRequestObserver('openai/gpt-6-luna','estimated',100);
+  oCtx.response({status:200,headers:{'x-omniroute-context-window':'128000','x-omniroute-context-remaining':'0'}});
+  const rCtx=oCtx.finish({stopReason:'stop'},130);
+  assert.equal(rCtx.contextWindow,128000);
+  assert.equal(rCtx.contextRemaining,0);
 });

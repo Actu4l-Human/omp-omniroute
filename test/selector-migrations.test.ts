@@ -63,3 +63,44 @@ test('suppresses retired-provider hint when either canonical or alias route is s
     assert.equal(modelMigration(sibling,new Set([id]),uniqueCatalogRows([{id}])),undefined,sibling);
   }
 });
+
+test('suggests adapta-web/adapta-one for legacy Adapta aliases and base cx/ model for hidden Codex forced-effort variants',()=>{
+  const adaptaRows=[
+    {id:'adapta-web/adapta-one',owned_by:'adapta-web',root:'adapta-one'},
+    {id:'cx/gpt-6-astra',owned_by:'codex',root:'gpt-6-astra'},
+  ];
+  const visible=new Set(adaptaRows.map(r=>r.id));
+  const exact=uniqueCatalogRows(adaptaRows);
+
+  assert.deepEqual(modelMigration('adapta-web/adapta-claude',visible,exact),{suggestedId:'adapta-web/adapta-one'});
+  assert.deepEqual(modelMigration('adp-web/adapta-gpt',visible,exact),{suggestedId:'adapta-web/adapta-one'});
+  assert.equal(modelMigration('adapta-web/adapta-gpt-6-luna',visible,exact),undefined);
+
+  assert.deepEqual(modelMigration('cx/gpt-6-astra-high',visible,exact),{suggestedId:'cx/gpt-6-astra'});
+  assert.deepEqual(modelMigration('cx/gpt-6-astra-ultra',visible,exact),{suggestedId:'cx/gpt-6-astra'});
+  assert.equal(modelMigration('cx/gpt-6-unlisted-high',visible,exact),undefined);
+});
+
+for(const [owner,alias,base,variants] of [
+  ['adapta-web','adp-web','adapta-one',['adapta-claude']],
+  ['codex','cx','gpt-6-astra',['gpt-6-astra-none','gpt-6-astra(max)','gpt-6-astra(ultra)']],
+] as const)test(`${owner} replacement preserves the original prefix when the roster attests both IDs`,()=>{
+  const canonicalId=`${owner}/${base}`,aliasId=`${alias}/${base}`;
+  const canonical={id:canonicalId,owned_by:owner,root:base},short={id:aliasId,owned_by:owner,root:base};
+  for(const [rows,forCanonical,forAlias] of [
+    [[canonical],canonicalId,canonicalId],
+    [[short],aliasId,aliasId],
+    [[short,{...canonical,parent:aliasId}],canonicalId,aliasId],
+    [[{...short,supported_in_api:false},canonical],canonicalId,canonicalId],
+  ] as const){
+    const visible=new Set(rows.map(row=>row.id)),exact=uniqueCatalogRows(rows);
+    for(const variant of variants){
+      assert.deepEqual(modelMigration(`${owner}/${variant}`,visible,exact),{suggestedId:forCanonical});
+      assert.deepEqual(modelMigration(`${alias}/${variant}`,visible,exact),{suggestedId:forAlias});
+    }
+  }
+  const visible=new Set([canonicalId,aliasId]);
+  const mismatched=uniqueCatalogRows([{...short,api_format:'responses'},{...canonical,parent:aliasId,api_format:'chat-completions'}]);
+  assert.equal(modelMigration(`${owner}/${variants[0]}`,visible,mismatched),undefined);
+  assert.equal(modelMigration(`${owner}/${variants[0]}`,new Set([canonicalId]),uniqueCatalogRows([{...canonical,parent:aliasId}])),undefined);
+});

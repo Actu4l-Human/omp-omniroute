@@ -1,6 +1,7 @@
 import type {ExtensionAPI,ExtensionContext} from '@oh-my-pi/pi-coding-agent';
 import {asRecord} from './gateway.ts';
 import {formatOmniRouteLink,linkClicksAvailable,parseOmniRouteLink} from './links.ts';
+import {LEONARDO_IMAGE_REF_PATTERN} from './media-descriptors.ts';
 import {isReceiptDisplayFilename,receiptDisplayModel} from './receipts.ts';
 
 const resultCardType='omniroute-result';
@@ -14,6 +15,7 @@ export interface ResultCardDetails {
   modelId?:string;
   receiptId?:string;
   path?:string;
+  imageRef?:string;
   bytes?:number;
   elapsedMs?:number;
   links?:readonly string[];
@@ -26,7 +28,7 @@ export type ResultCardEmitter=(ctx:ExtensionContext,details:ResultCardDetails,cu
 export function projectResultCard(value:unknown,isPrivate:(value:string)=>boolean):ResultCardDetails|undefined {
   const record=asRecord(value);
   if(!record)return;
-  const {kind:rawKind,status:rawStatus,modelId,receiptId,path,bytes,elapsedMs,links}=record;
+  const {kind:rawKind,status:rawStatus,modelId,receiptId,path,imageRef,bytes,elapsedMs,links}=record;
   const kind=resultKinds.find(choice=>choice===rawKind),status=resultStatuses.find(choice=>choice===rawStatus);
   if(!kind || !status)return;
   const details:ResultCardDetails={kind,status};
@@ -38,6 +40,8 @@ export function projectResultCard(value:unknown,isPrivate:(value:string)=>boolea
     details.path=path;
     if(typeof bytes==='number' && Number.isSafeInteger(bytes) && bytes>=1 && bytes<=64*1024*1024)details.bytes=bytes;
   }
+  if(kind==='imageEdit' && typeof imageRef==='string' && LEONARDO_IMAGE_REF_PATTERN.test(imageRef) && !isPrivate(imageRef))
+    details.imageRef=imageRef;
   if(typeof elapsedMs==='number' && Number.isSafeInteger(elapsedMs) && elapsedMs>=0)details.elapsedMs=elapsedMs;
   if(Array.isArray(links)){
     const safeLinks:string[]=[];

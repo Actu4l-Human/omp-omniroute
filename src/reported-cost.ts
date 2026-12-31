@@ -339,19 +339,20 @@ export function createOmniRouteStream(deps:AdapterDependencies, nativeStreams:Na
         if(owner)nativeOptions.metadata={...options.metadata,user_id:JSON.stringify({session_id:sessionTag(owner)})};
       }
     }
-    // Responses needs the gateway's translated write counter even when both diagnostics and reported billing are off.
-    const observe=settings.reportedCost||settings.inspectRequests||model.api==='openai-responses';
+    // Responses and Chat Completions need wire usage observation to reconcile translated/aliased cache writes
+    // even when both diagnostics and reported billing are off.
+    const observe=settings.reportedCost||settings.inspectRequests||model.api==='openai-responses'||model.api==='openai-completions';
     // Positive cache reads let Chat finish before its trailing charge frame.
     // Complete OMP's bounded drain before a discard can advance this observer.
-    if(observe&&model.api==='openai-completions')nativeOptions.waitForTerminalDrain=true;
+    if((settings.reportedCost||settings.inspectRequests)&&model.api==='openai-completions')nativeOptions.waitForTerminalDrain=true;
     const output=createAssistantMessageEventStream();
     let secrets:string[]|undefined;
     const getSecrets=()=>secrets??=[...(deps.getSecrets?.()??[]),
       ...[options.apiKey,sessionId,sideOwner,summaryOwner,parentSessionId,cacheAffinitySessionId,inheritedKey].filter((key):key is string=>typeof key==='string'&&key.length>0)];
     const pricing=settings.inspectRequests?deps.getPricingStatus?.(model.id)??snapshotPricing(model):undefined;
     const observer=observe?createRequestObserver(model.id,pricing,Date.now(),settings.inspectRequests?getSecrets():[],settings.inspectRequests,model.contextWindow??undefined):undefined;
-    const attempts=observer&&attemptAccounting(model,observer,settings.reportedCost,options.onDiscardedAttempt);
     let upstreamModel:string|undefined,upstreamProvider:string|undefined;
+    const attempts=observer&&attemptAccounting(model,observer,settings.reportedCost,options.onDiscardedAttempt);
     const account=settings.inspectRequests?deps.accounting?.(model,options,
       model.promptCache?resolveCacheRetention(options.cacheRetention,'short'):undefined):undefined;
     let authority:string|undefined,mixedAuthority=false;

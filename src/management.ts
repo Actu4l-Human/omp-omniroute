@@ -1,5 +1,5 @@
 import {commandWords} from './command-args.ts';
-import {asRecord,COMBO_ID_PATTERN,GatewayError,isValidRunId,managementDisabledMessage,parseResilienceResetScope,resilienceResetPath,type ResilienceResetScope} from './gateway.ts';
+import {asRecord,COMBO_ID_PATTERN,GatewayError,isValidRunId,managementDisabledMessage,parseResilienceResetScope,parseSessionReportTimestamp,resilienceResetPath,SESSION_REPORT_SEARCH_MAX_LENGTH,type ResilienceResetScope} from './gateway.ts';
 import {canConfirmRemoteMutation,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 import {containsCredentialText} from './redaction.ts';
 
@@ -8,6 +8,10 @@ const idPattern=/^[A-Za-z0-9._:-]{1,128}$/;
 const comboHealthRanges=['1h','24h','7d','30d'] as const;
 type ComboHealthRange=typeof comboHealthRanges[number];
 const comboHealthUsage='Usage: /omniroute usage combo-health [--range 1h|24h|7d|30d] [--combo <uuid>]';
+const sessionReportSorts=['lastSeen','firstSeen','requests','tokens','cost','activeTime'] as const;
+const sessionReportOrders=['asc','desc'] as const;
+const sessionReportOutcomes=['success','error'] as const;
+const sessionReportUsage='Usage: /omniroute usage session-reports [--sort lastSeen|firstSeen|requests|tokens|cost|activeTime] [--order asc|desc] [--limit 1-100] [--offset N] [--provider <id>] [--model <id>] [--outcome success|error] [--from <iso>] [--to <iso>] [--search <text>]';
 const maxRows=80;
 const numbers=new Intl.NumberFormat('en-US',{maximumFractionDigits:6});
 
@@ -494,6 +498,86 @@ export async function runSearchAnalytics(op:Operation,args:string):Promise<void>
   });
 }
 
+export async function runUsageSessions(op:Operation,args:string):Promise<void> {
+  if(!checkOptIn(op))return;
+  const words=commandWords(args);
+  if(!words){op.notify(sessionReportUsage,'warning');return;}
+  const query:Record<string,string>={};
+  const seen=new Set<string>();
+  const flagMap:Record<string,string>={'--sort':'sort','--order':'order','--limit':'limit','--offset':'offset',
+    '--provider':'provider','--model':'model','--outcome':'outcome','--from':'from','--to':'to','--search':'search'};
+  let fromTime:number|undefined,toTime:number|undefined;
+  for(let i=0;i<words.length;i++){
+    const flag=words[i],param=flagMap[flag];
+    const value=words[++i]?.trim();
+    if(!param || !value || seen.has(flag)){op.notify(sessionReportUsage,'warning');return;}
+    if(op.hasSecret(value) || containsCredentialText(value,candidate=>op.hasSecret(candidate))){
+      op.notify('Session report filters cannot contain credentials.','warning');return;
+    }
+    if(flag==='--sort' && !(sessionReportSorts as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--order' && !(sessionReportOrders as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--outcome' && !(sessionReportOutcomes as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--limit' && !/^(?:[1-9]\d?|100)$/.test(value)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--offset' && (!/^(?:0|[1-9]\d*)$/.test(value) || !Number.isSafeInteger(Number(value)))){op.notify(sessionReportUsage,'warning');return;}
+    if(value.length>(flag==='--search'?SESSION_REPORT_SEARCH_MAX_LENGTH:512)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--from' || flag==='--to'){
+      const time=parseSessionReportTimestamp(value);
+      if(!Number.isFinite(time)){op.notify(sessionReportUsage,'warning');return;}
+      if(flag==='--from')fromTime=time;
+      else toTime=time;
+    }
+    seen.add(flag);
+    query[param]=value;
+  }
+  if(fromTime!==undefined && toTime!==undefined && fromTime>toTime){
+    op.notify('Session report --from must not be later than --to.','warning');return;
+  }
+  let payload:unknown;
+  try{payload=await op.request('api/reports/sessions',{method:'GET',...(Object.keys(query).length?{query}:{})});}
+  catch(error){throw managementError(error,'session reports');}
+  if(!op.current())return;
+  const root=asRecord(payload);
+  if(!root)throw new GatewayError('omniroute session reports returned an invalid shape','invalid-shape');
+  const sessions=Array.isArray(root.sessions)?root.sessions:undefined;
+  const total=finiteNumber(root.total);
+  const rows:OperationReport['rows']=[];
+  if(sessions){
+    for(const entry of sessions){
+      if(rows.length>=maxRows)break;
+      const rec=asRecord(entry);
+      if(!rec)continue;
+      const tokens=asRecord(rec.tokens);
+      const totalTokens=finiteNumber(tokens?.total)??(finiteNumber(tokens?.input)!==undefined && finiteNumber(tokens?.output)!==undefined
+        ?finiteNumber(tokens?.input)!+finiteNumber(tokens?.output)!:undefined);
+      const id=formatValue(op,rec.sessionId??rec.id);
+      const mainModel=formatValue(op,rec.mainModel??rec.model);
+      const requests=formatValue(op,rec.requests);
+      const errors=formatValue(op,rec.errors);
+      const tokText=totalTokens!==undefined?numbers.format(totalTokens):'—';
+      const cost=formatUsd(rec.costUsd);
+      const lastSeen=formatTimestamp(op,rec.windowLastSeenAt??rec.lastSeenAt)??'—';
+      rows.push({cells:[id,mainModel,requests,errors,tokText,cost,lastSeen]});
+    }
+    const notes=['Management-key observability read from GET /api/reports/sessions.'];
+    if(total!==undefined)notes.push(`Showing ${rows.length} of ${numbers.format(total)} matching session${total===1?'':'s'}.`);
+    await op.report({
+      title:'omniroute · session reports',
+      headers:['Session','Main model','Requests','Errors','Tokens','Cost','Last seen'],
+      rows,
+      notes,
+      empty:'No matching sessions returned.',
+    });
+    return;
+  }
+  await op.report({
+    title:'omniroute · session reports',
+    headers:['Metric','Value'],
+    rows:kvRows(op,root),
+    notes:['Management-key observability read from GET /api/reports/sessions.'],
+    empty:'No matching sessions returned.',
+  });
+}
+
 export const managementCommands:OperationCommand[]=[
   {name:'usage run',description:'Inspect per-run gateway usage attribution [run-id] (opt-in management API)',run:runUsageByRun},
   {name:'route explain',description:'Inspect gateway route explanation [request-id] (opt-in management API)',run:runRouteExplain},
@@ -513,6 +597,22 @@ export const managementCommands:OperationCommand[]=[
       const head=trimmed.slice(0,trimmed.length-partial.length);
       return flags.filter(f=>f.startsWith(partial)).map(f=>head+f);
     },run:runComboHealth},
+  {name:'usage session-reports',description:'Inspect gateway coding-agent session reports [--sort …] [--limit N] [--provider <id>] (opt-in management API)',
+    complete:prefix=>{
+      const trimmed=prefix.trimStart();
+      const match=/(?:^|\s)--(sort|order|outcome)\s+(\S*)$/.exec(trimmed);
+      if(match){
+        const choices=match[1]==='sort'?sessionReportSorts:match[1]==='order'?sessionReportOrders:sessionReportOutcomes;
+        const last=match[2]??'';
+        const head=trimmed.slice(0,trimmed.length-last.length);
+        return choices.filter(v=>v.startsWith(last)).map(v=>head+v);
+      }
+      const flags=['--sort','--order','--limit','--offset','--provider','--model','--outcome','--from','--to','--search'].filter(f=>!trimmed.includes(f));
+      const parts=trimmed.split(/\s+/);
+      const partial=trimmed.endsWith(' ') || !trimmed?'':parts.pop()!;
+      const head=trimmed.slice(0,trimmed.length-partial.length);
+      return flags.filter(f=>f.startsWith(partial)).map(f=>head+f);
+    },run:runUsageSessions},
   {name:'usage cache-stats',description:'Inspect or clear gateway cache statistics [clear] (opt-in management API)',
     complete:prefix=>'clear'.startsWith(prefix.trimStart())?['clear']:[],run:runCacheStats},
   {name:'online analytics',description:'Inspect gateway search analytics (opt-in management API)',noArguments:true,run:runSearchAnalytics},

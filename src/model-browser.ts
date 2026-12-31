@@ -3,6 +3,7 @@ import type {Model,ServiceTier,ServiceTierByFamily,ServiceTierFamily} from '@oh-
 import {signal,type JSXNode,type KeyEvent,type TextEdit} from '@oh-my-pi/pi-tui';
 import {positiveInt,PROVIDER,type Catalog} from './catalog.ts';
 import {button,node,text} from './dashboard-ui.ts';
+import {MODEL_HEALTH_STATES} from './doctor.ts';
 import {asRecord} from './gateway.ts';
 import type {LocalStore} from './local-store.ts';
 import {exactHostModel,hasVerifiedVideoRead,lastRoutedWindow,manualCompaction,modelAvailabilityLabel,modelDiagnostics,
@@ -52,7 +53,7 @@ const tierNames:Record<ServiceTier|BrowserTier,string>={auto:'Auto',default:'Def
 const familyNames:Record<ServiceTierFamily,string>={openai:'OpenAI',anthropic:'Anthropic',google:'Google',devin:'Devin'};
 const deliveryNotes:Record<TierDelivery,string>={codex:'not wire evidence',unverified:'gateway support unverified',
   withheld:'withheld for GitHub Copilot','not-sent':'not sent on this mapping',overridden:'local request fields override the tier'};
-const healthStates=['ok','cooling','disabled','unavailable','unknown','blocked'];
+const healthStates:readonly string[]=MODEL_HEALTH_STATES;
 const number=new Intl.NumberFormat('en-US');
 type View='list'|'filters'|'detail'|'compare'|'confirm';
 type Fact=readonly [label:string,value:string];
@@ -606,8 +607,8 @@ export function modelBrowser(options:BrowserOptions) {
     node('row',{gap:'xs',children:[button('prev-filter','↑ Field'),button('next-filter','↓ Field'),button('clear','Reset')]}),
     node('row',{gap:'xs',children:[button('previous-value','← Value'),button('next-value','→ Value'),button('filters','Done')]})];
   }
-  // OMP focuses the sheet's first child, then Tern may focus the field itself.
-  // Keep both on the modal's key path across edits, Tab/Escape and view changes.
+  // OMP's overlay host sets ownsKeys on the view node, so keystrokes arrive via
+  // the overlay key handler while onEdit handles any direct field edits in Tern.
   const hideSearch=()=>{revision();return view!=='list' || !current();};
   const hideInput=()=>hideSearch() || !editing;
   const search=node('col',{gap:'none',hidden:hideSearch,children:[

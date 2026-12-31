@@ -331,3 +331,36 @@ test('route reset keeps management-key errors friendly and reports empty success
     assert.deepEqual(h.reports[0]?.rows.map(r=>r.cells),[['Result','Completed']]);
   }
 });
+
+test('usage session-reports enforces management opt-in, validates flags, and formats session report rows',async()=>{
+  const run=managementCommands.find(c=>c.name==='usage session-reports')!.run;
+  const off=mockOp();
+  await run(off.op,'');
+  assert.match(off.notices[0]?.[0]??'',/management API is disabled/);
+  assert.deepEqual(off.calls,[]);
+
+  const invalid=mockOp({managementApi:true});
+  const rejectFilters=async(args:string)=>{
+    await run(invalid.op,args);
+    assert.deepEqual(invalid.calls,[]);
+  };
+  for(const args of ['--sort bogus','--limit 0','--limit 101','--outcome bad','--from 2026-12-30T12:00:00Z --to 2026-12-30T11:00:00Z',
+    '--provider secret-key',`--search ${'x'.repeat(201)}`])await rejectFilters(args);
+  for(const flag of ['--from','--to'])for(const value of ['2026-12-01','2026-12-01T00:00:00','2026-12-01T00:00:00+0530','2026-12-01T25:00:00Z']){
+    await rejectFilters(`${flag} ${value}`);
+  }
+  assert.doesNotMatch(JSON.stringify(invalid.notices),/secret-key/);
+
+  const from='2026-12-01T00:00:00+02:00',to='2026-12-01T00:00:00Z',search='x'.repeat(200);
+  const h=mockOp({managementApi:true,respond:async(path,options)=>{
+    assert.equal(path,'api/reports/sessions');
+    assert.deepEqual(options,{method:'GET',query:{sort:'cost',limit:'10',provider:'claude',from,to,search}});
+    return {total:1,sessions:[{sessionId:'sess-1',mainModel:'claude/claude-sonnet-5-5',requests:12,errors:1,tokens:{total:42000},costUsd:0.42,windowLastSeenAt:'2026-12-30T10:00:00.000Z'}]};
+  }});
+  await run(h.op,`--sort cost --limit 10 --provider claude --from ${from} --to ${to} --search ${search}`);
+  assert.equal(h.reports.length,1);
+  assert.deepEqual(h.reports[0]?.rows.map(r=>r.cells),[
+    ['sess-1','claude/claude-sonnet-5-5','12','1','42,000','$0.42','2026-12-30T10:00:00.000Z'],
+  ]);
+  assert.match(h.reports[0]?.notes?.join(' ')??'',/Showing 1 of 1 matching session/);
+});

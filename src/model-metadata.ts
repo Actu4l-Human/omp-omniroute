@@ -7,6 +7,10 @@ export const modelTokenizers=[
   'qwen2','minimax','llama4','cl100k','o200k','gemma3','gemma4','gemini4',
 ] as const satisfies readonly ModelTokenizer[];
 
+type MissingModelTokenizer=Exclude<ModelTokenizer,(typeof modelTokenizers)[number]>;
+const _exhaustiveModelTokenizers:MissingModelTokenizer extends never?true:never=true;
+void _exhaustiveModelTokenizers;
+
 export const exactMetadataId=/^[a-z0-9][a-z0-9_.-]*(?:\/[a-z0-9][a-z0-9_.-]*)*$/i;
 export const cacheTiers=['short','long'] as const satisfies readonly (keyof ModelPromptCache)[];
 // Values are in seconds and OMP converts them to millisecond timer delays.
