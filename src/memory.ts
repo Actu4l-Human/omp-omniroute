@@ -8,7 +8,6 @@ import {inspectMemorySettings,loadMemoryHost,memoryAmbientOptions,memoryKeyRefer
 import {branchRevision} from './recovery.ts';
 import {embeddingRoute} from './retrieval.ts';
 
-export {memoryKeyReference} from './memory-host.ts';
 const cleanPrefix=`Remove ${memoryPrefixVariable} from the launch environment and project dotenv, then quit and relaunch OMP from a clean trusted workspace. A blank native setting does not clear an ambient query prefix.`;
 const probe='OmniRoute embedding setup dimension check.';
 const maxDimensions=16384;

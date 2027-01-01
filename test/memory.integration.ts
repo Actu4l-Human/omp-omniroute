@@ -21,7 +21,8 @@ import {Mnemopi} from '@oh-my-pi/pi-mnemopi';
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import type {ActionHost,MenuAction} from '../src/command-router.ts';
 import * as memory from '../src/memory.ts';
-import {memoryCommand,memoryKeyReference} from '../src/memory.ts';
+import {memoryCommand} from '../src/memory.ts';
+import {memoryKeyReference} from '../src/memory-host.ts';
 import type {Operation,OperationHost} from '../src/operations.ts';
 import {removeFixtureProfile} from './profile-cleanup.ts';
 

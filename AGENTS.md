@@ -37,7 +37,7 @@ Focused unit check: `node --test test/doctor.test.ts`.
 With authorized gateway settings supplied through the process environment:
 
 ```sh
-omp models omniroute --kind all --json --no-extensions -e ./index.ts
+omp models find omniroute --kind all --json --no-extensions -e ./index.ts
 omp --no-extensions -e ./index.ts
 ```
 

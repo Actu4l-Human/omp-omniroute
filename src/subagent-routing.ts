@@ -27,7 +27,7 @@ const rationale={manual:'OMP selection unchanged',balanced:'role order, then app
   'quota-aware':'exclude confirmed exhausted routes', 'context-aware':'verified capacity for the estimated parent context',
   'subscription-first':'operator-confirmed subscription models first',strict:'exact approved role models with verified capabilities only'};
 
-const manualEffort='On OMP 19.8.16+, manual changes can exceed both the parent cap and task.maxEffort and survive revival.';
+const manualEffort='Manual changes can exceed both the parent cap and task.maxEffort and survive revival.';
 export const subagentEffortCaveat=`With task.capEffortAtParent on, OMP caps subagent effort at the parent’s effective level when known for automatic and agent-initiated choices. Parent off starts children at off, a higher model floor can win, and explicit ^model:level tags are exempt. ${manualEffort}`;
 const subagentEffortUncapped=`Parent effort capping (task.capEffortAtParent) is disabled. Automatic and agent-initiated choices still respect applicable task limits. ${manualEffort}`;
 const roleWindowCaveat='This previews a role using session settings, not a named child agent. Agent settings can change the window at spawn.';

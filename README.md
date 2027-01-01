@@ -2,9 +2,9 @@
 
 Use a self-hosted OmniRoute gateway as an **extension-registered `omniroute` provider** in Oh My Pi. The extension supplies model discovery with your API key, chat streaming and tools, embedding, image, speech, transcription and rerank model kinds, diagnostics, and optional usage reporting. It integrates with OMP's normal provider interfaces; it is not an OMP built-in and does not patch or impersonate another provider.
 
-**This checkout requires OMP 19.9.0 or a newer stable release.** Both development SDKs are pinned to **19.9.1**. On an older or unverified host, `/omniroute` gives upgrade guidance instead of registering a provider or contacting the gateway. A noninteractive model listing can simply be empty.
+**This checkout requires OMP 19.9.0 or a newer stable release.** Both development SDKs are pinned to **19.9.2**. On an older or unverified host, `/omniroute` gives upgrade guidance instead of registering a provider or contacting the gateway. A noninteractive model listing can simply be empty.
 
-Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54, v3.8.55, v3.8.56, and the `release/v3.8.57` development line through `26d9ccce81f8`. See [source revisions and verification limits](docs/compatibility.md).
+Development and release verification target the **latest published stable OMP SDK**, including breaking releases. The gateway contract review includes OmniRoute v3.8.54, v3.8.55, v3.8.56, v3.8.57, and the `release/v3.8.58` development line through `648601dbd79b`. See [source revisions and verification limits](docs/compatibility.md).
 
 Package version: **8.1.0**. <!-- x-release-please-version -->
 
@@ -179,7 +179,7 @@ These features are **off by default**. Set only the environment variables you ne
 | `OMNIROUTE_RETRIEVAL=true` | [Index selected documents](docs/configuration.md#semantic-search-and-memory) with approval or run `/omniroute memory multimodal`. `/omniroute memory search local` finds literal text privately without another embedding. Bare `memory search` is a separate, billable semantic query. |
 | `OMNIROUTE_MEMORY_SETUP=true` | Prepare a native Mnemopi overlay or use `/omniroute memory check` to verify settings and live read-only Mnemopi status without opening an uninitialized worker. |
 | `OMNIROUTE_CODEX_WEBSOCKETS=true` | Register OMP's `supports-websockets` capability rule and opt eligible Codex Responses routes into WebSocket transport (`preferWebsockets: true`); `/omniroute doctor` checks `/v1/ws?handshake=1` when enabled (manual compaction stays on HTTP; WS turns omit per-turn HTTP response headers). |
-| `OMNIROUTE_MANAGEMENT_API=true` | Enable management-key commands (`/omniroute usage run`, `usage cache-health`, `usage combo-health`, `usage cache-stats`, `route explain`, `route reset`, `online analytics`). Scoped reset also requires OmniRoute 3.8.58 or newer. |
+| `OMNIROUTE_MANAGEMENT_API=true` | Enable management-key commands (`/omniroute usage run`, `usage cache-health`, `usage combo-health`, `usage cache-stats`, `usage session-reports`, `route explain`, `route reset`, `online analytics`). Scoped reset also requires OmniRoute 3.8.58 or newer. |
 | `OMNIROUTE_BACKGROUND_PRIORITY=true` | Emit `x-omniroute-priority: background` on background jobs and subagent requests for graceful resource-pressure shedding. |
 
 See [optional operations](docs/configuration.md#optional-operations) for the commands and their data, cost and recovery boundaries. **Do not repeat an uncertain submission** just because a request timed out or a local save failed.

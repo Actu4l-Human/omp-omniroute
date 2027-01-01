@@ -902,3 +902,20 @@ test('contextdev-search fetch rejects depth > 0 before confirmation while allowi
   await ok.run('online fetch','https://example.com/ --provider contextdev-search --format html --depth 0');
   assert.deepEqual(ok.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true,provider:'contextdev-search'}}]);
 });
+
+test('olostep-search fetch allows markdown and html while rejecting links and screenshot before confirmation',async()=>{
+  for(const provider of ['olostep-search','olostep'] as const){
+    for(const format of ['links','screenshot'] as const){
+      const cli=fixture({provider,format,content:''});
+      await assert.rejects(cli.run('online fetch',`https://example.com/ --provider ${provider} --format ${format}`),/does not support the requested format/i);
+      assert.deepEqual(cli.approvals,[]);assert.deepEqual(cli.requests,[]);
+
+      const tool=fixture({provider,format,content:''},{tool:true});
+      await assert.rejects(tool.call('fetch',{url:'https://example.com/',provider,format}),/does not support the requested format/i);
+      assert.deepEqual(tool.approvals,[]);assert.deepEqual(tool.requests,[]);
+    }
+    const html=fixture({provider,format:'html',content:'<h1>ok</h1>'});
+    await html.run('online fetch',`https://example.com/ --provider ${provider} --format html`);
+    assert.deepEqual(html.requests,[{path:'web/fetch',body:{url:'https://example.com/',format:'html',depth:0,include_metadata:true,provider}}]);
+  }
+});

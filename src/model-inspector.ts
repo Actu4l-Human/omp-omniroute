@@ -9,6 +9,7 @@ import {contextEvidence,exactHostModel,hasVerifiedVideoRead,inspectedHostModel,l
   modelAvailabilityLabel,modelCoolingDown,modelDiagnostics,modelPolicyTarget,modelRoleEvidence,preservesWireId,structuredOutputCaution,
   tierObservation,videoInputEvidence,visionWireEvidence,type ModelAvailability,type ModelTierInspection} from './model-diagnostics.ts';
 import {editModelPolicy,type ModelPolicyHost} from './model-policy.ts';
+import {EFFORT_TIERS} from './overrides.ts';
 import {nativeTierToggle,tierPreference,tierRouteEvidence,type ModelControlHost} from './model-switch.ts';
 import {contextFitter,type FitContextWindow} from './model-windows.ts';
 import {branchRevision} from './recovery.ts';
@@ -188,7 +189,7 @@ function visionEvidence({raw,appliedOverrides}:ModelMetadata):'override'|'report
 export function reasoningEvidence(id:string,{raw,fixedEffort,alwaysReasons}:ModelMetadata,model:OmniRouteModel) {
   const caps=asRecord(raw.capabilities);
   const tiers=Array.isArray(caps?.effort_tiers)?caps.effort_tiers:raw.effort_tiers;
-  const advertisedEfforts=Array.isArray(tiers)?['none','minimal','low','medium','high','xhigh','max'].filter(t=>tiers.includes(t)):undefined;
+  const advertisedEfforts=Array.isArray(tiers)?EFFORT_TIERS.filter(t=>tiers.includes(t)):undefined;
   const off=fixedEffort==='none'?'fixed-off':fixedEffort||alwaysReasons?'unavailable':
     model.compat && 'reasoningDisableMode' in model.compat && model.compat.reasoningDisableMode==='none-effort'?'none-effort':'unconfirmed';
   const policy=/(?:^|\/)minimax-m3\.1-flash$/i.test(id)?
@@ -210,7 +211,7 @@ export function mappedExtendedWindow(choice:ModelChoice):number|undefined {
 }
 
 interface BrowseHostMatch {registered?:Model;selected?:Model}
-export type BrowseHostRows=(choice:ModelChoice)=>BrowseHostMatch;
+type BrowseHostRows=(choice:ModelChoice)=>BrowseHostMatch;
 
 /** Each host roster is indexed at most once per search/render. A duplicate selector is not an exact candidate. */
 export function browseHostRows(registered:(includeSpecialty:boolean)=>Model[],active:Model|undefined,current:(model:Model)=>boolean):BrowseHostRows {

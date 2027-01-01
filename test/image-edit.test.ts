@@ -985,3 +985,24 @@ test('image edit shares document-formats WebP VP8X reserved-bit validation',asyn
   assert.deepEqual(h.calls,[]);
   assert.match(h.notices.at(-1)!,/single still PNG, JPEG or WebP/i);
 });
+
+test('MiniMax H3 image edit routes accept minimax/minimax-cn owners with up to 16 refs while rejecting wrong owners and masks',async t=>{
+  assert.equal(isSupportedImageEditCatalogRow('minimax/MiniMax-H3-Image',{owned_by:'minimax',type:'image',input_modalities:['text','image']}),true);
+  assert.equal(isSupportedImageEditCatalogRow('minimax-cn/MiniMax-H3-Image-Highspeed',{owned_by:'minimax-cn',type:'image',input_modalities:['text','image']}),true);
+  assert.equal(isSupportedImageEditCatalogRow('minimax/MiniMax-H3-Image',{owned_by:'openrouter',type:'image',input_modalities:['text','image']}),false);
+  assert.equal(maxReferenceImages('minimax/MiniMax-H3-Image'),16);
+  assert.equal(maxReferenceImages('minimax-cn/MiniMax-H3-Image-Highspeed'),16);
+
+  const h=harness(t,()=>Response.json({data:[{b64_json:png}]}));
+  h.settings.row.id='minimax/MiniMax-H3-Image';
+  h.settings.catalogOwner='minimax';
+  writeFileSync(h.file('ref.png'),Buffer.from(png,'base64'),{mode:0o600});
+  writeFileSync(h.file('mask.png'),Buffer.from(png,'base64'),{mode:0o600});
+  await h.run(`minimax/MiniMax-H3-Image masked.png --image ref.png --mask mask.png -- ${prompt}`);
+  assert.deepEqual(h.calls,[]);
+  assert.match(h.notices.at(-1)!,/built-in OpenAI GPT Image/i);
+
+  await h.run(`minimax/MiniMax-H3-Image out.png --image ref.png -- ${prompt}`);
+  assert.equal(h.calls.length,1);
+  assert.equal(readFileSync(h.file('out.png')).toString('base64'),png);
+});

@@ -168,7 +168,7 @@ function supportsFetchFormat(provider:string|undefined,format:FetchFormat):boole
   if(format==='markdown')return true;
   switch(provider){
     case 'deepseek-search':case 'epochal-search':case 'context7':case 'parallel-search':case 'keenable-search':case 'aimlapi':case 'anysearch-search':return false;
-    case 'tinyfish':return format==='html';
+    case 'tinyfish':case 'olostep-search':case 'olostep':return format==='html';
     default:return true;
   }
 }

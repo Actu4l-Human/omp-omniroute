@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {ContextMeasurement} from './context-metrics.ts';
 import type { DiscardedAttemptReason, ProviderResponseMetadata } from '@oh-my-pi/pi-ai';
-import { nonnegative, readUsageCost, type UsageCost } from './cost.ts';
+import { nonnegative, readUsageCost, readUsageMetadataCost, type UsageCost } from './cost.ts';
 import {headerUsd} from './media-billing.ts';
 import { containsCredential, containsCredentialText, redactCredentials, redactKnownTokens } from './redaction.ts';
 import {compressionEngines,compressionRequests,parseCompressionSetting,type CompressionRequest,type CompressionSetting} from './compression.ts';
@@ -504,25 +504,29 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
       }else if(tokenSources)delete tokenSources[name];
     }
   }
-  const noteUsage=(usage:unknown,event:string,observe?:ObserveUsage)=>{
-    if(!usage||typeof usage!=='object'||Array.isArray(usage))return;
-    const fields=usage as Record<string,unknown>;
-    observe?.(fields,event);
-    if(inspect){
-      noteTokenSources(fields);
-      const details=obj(fields.output_tokens_details);
-      const count=nonnegative(obj(fields.completion_tokens_details).reasoning_tokens)??
-        nonnegative(details.reasoning_tokens)??nonnegative(details.thinking_tokens);
-      if(count!==undefined&&Number.isSafeInteger(count))reasoningTokens=count;
+  const costRank=(source:RequestRecord['reportedCostSource']):number=>
+    source==='usage.cost_in_usd_ticks'?3:source==='usage.cost'?2:source==='usage_metadata.amount'?1:0;
+  const noteUsage=(usage:unknown,event:string,observe?:ObserveUsage,metadata?:unknown)=>{
+    const hasUsage=Boolean(usage&&typeof usage==='object'&&!Array.isArray(usage));
+    if(hasUsage){
+      const fields=usage as Record<string,unknown>;
+      observe?.(fields,event);
+      if(inspect){
+        noteTokenSources(fields);
+        const details=obj(fields.output_tokens_details);
+        const count=nonnegative(obj(fields.completion_tokens_details).reasoning_tokens)??
+          nonnegative(details.reasoning_tokens)??nonnegative(details.thinking_tokens);
+        if(count!==undefined&&Number.isSafeInteger(count))reasoningTokens=count;
+      }
     }
     // Replayed credits and USD describe the original request, not the zero-cost hit.
     if(info.reportedCostSource==='cache-hit')return;
-    if(inspect){
-      const credits=nonnegative(fields.provider_credits);
+    if(hasUsage && inspect){
+      const credits=nonnegative((usage as Record<string,unknown>).provider_credits);
       if(credits!==undefined)info.providerCredits=credits;
     }
-    const amount=readUsageCost(usage);
-    if(!amount||(info.reportedCostSource==='usage.cost_in_usd_ticks'&&amount.source==='usage.cost'))return;
+    const amount=(hasUsage?readUsageCost(usage):undefined)??readUsageMetadataCost(metadata,hasUsage?usage:undefined);
+    if(!amount||costRank(amount.source)<costRank(info.reportedCostSource))return;
     info.reportedUsd=amount.usd;
     info.reportedCostSource=amount.source;
   };
@@ -776,7 +780,8 @@ export function createRequestObserver(modelId:string,pricingStatus:string|undefi
           if(inspect)noteTokenSources(usage);
         }
         const envelope=terminal?response.usage:type==='message_start'?obj(frame.message).usage:frame.usage;
-        if(envelope!==frame.usage)noteUsage(envelope,type,observe);
+        const envelopeMeta=terminal?response.usage_metadata:undefined;
+        if(envelope!==frame.usage||envelopeMeta!==undefined)noteUsage(envelope,type,observe,envelopeMeta);
         noteUsage(frame.usage,frame.error?'error':type,observe);
         if(!inspect)return;
         const reply=type==='message_start'?obj(frame.message):response;

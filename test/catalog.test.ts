@@ -2056,7 +2056,7 @@ test('custom hcnsec speech rows enforce MP3-only codecs and short provider alias
     chat({id:'claude/claude-sonnet-5-6',owned_by:'cc',root:'claude-sonnet-5-6',parent:'cc/claude-sonnet-5-6'}),
     chat({id:'qwen-cloud/qwen3.8-max',owned_by:'qwc',root:'qwen3.8-max',parent:'qwc/qwen3.8-max'}),
     chat({id:'qwen-cloud-token-plan/qwen3.8-flash',owned_by:'qct',root:'qwen3.8-flash',parent:'qct/qwen3.8-flash'}),
-    chat({id:'xiaomi-mimo/mimo-v2.5',owned_by:'mimo',root:'mimo-v2.5',parent:'mimo/mimo-v2.5'}),
+    chat({id:'xiaomi-mimo/mimo-v2.6-pro',owned_by:'mimo',root:'mimo-v2.6-pro',parent:'mimo/mimo-v2.6-pro'}),
     chat({id:'xiaomi-mimo-token-plan/mimo-v2.6-flash',owned_by:'mimotp',root:'mimo-v2.6-flash',parent:'mimotp/mimo-v2.6-flash'}),
   ];
   const byId=new Map(mapCatalog({data:shortOwnedRows},config(),{},modelEvidence).models.map(m=>[m.id,m.tokenizer]));
@@ -2064,8 +2064,13 @@ test('custom hcnsec speech rows enforce MP3-only codecs and short provider alias
   assert.equal(byId.get('claude/claude-sonnet-5-6'),'claude-v5-sonnet');
   assert.equal(byId.get('qwen-cloud/qwen3.8-max'),'qwen3');
   assert.equal(byId.get('qwen-cloud-token-plan/qwen3.8-flash'),'qwen3');
-  assert.equal(byId.get('xiaomi-mimo/mimo-v2.5'),'qwen2');
+  assert.equal(byId.get('xiaomi-mimo/mimo-v2.6-pro'),'qwen2');
   assert.equal(byId.get('xiaomi-mimo-token-plan/mimo-v2.6-flash'),'qwen2');
+  const untrustedMimo=mapCatalog({data:[
+    chat({id:'xiaomi-mimo/mimo-v2.6-pro',owned_by:'mimo',custom:true}),
+    chat({id:'xiaomi-mimo/mimo-v2.6-flash',owned_by:'other'}),
+  ]},config(),{},modelEvidence).models;
+  assert.deepEqual(untrustedMimo.map(m=>m.tokenizer),[undefined,undefined]);
 });
 
 test('hideRouters filters pixelrouter/auto-image, pixelrouter/auto-video, and adapta-web/adapta-one while keeping concrete models',()=>{

@@ -3,7 +3,8 @@ import {fetchSessionDetail,fetchSessions,sessionIdPattern,sessionName,type Trans
 import type {SpendTotals} from './spend.ts';
 import {sessionTag} from './telemetry.ts';
 
-const SESSION_USAGE='Usage: /omniroute usage sessions [id | current] [--limit 1..100] [--offset n] [--sort lastSeen|firstSeen|requests|tokens|cost] [--order asc|desc] [--project name] [--client name] [--from ISO] [--to ISO]';
+export const SESSION_SORTS=['lastSeen','firstSeen','requests','tokens','cost'] as const;
+const SESSION_USAGE=`Usage: /omniroute usage sessions [id | current] [--limit 1..100] [--offset n] [--sort ${SESSION_SORTS.join('|')}] [--order asc|desc] [--project name] [--client name] [--from ISO] [--to ISO]`;
 export const MESSAGES_USAGE='Usage: /omniroute usage sessions messages <session-id|current> [--limit 1-100] [--cursor n] [--order asc|desc]';
 const SPEND_USAGE='Usage: /omniroute usage spend session | project [name]';
 const MAX_PAGES=10;
@@ -62,7 +63,7 @@ export async function querySessions(config:Config,key:string,args:string,session
       case 'limit':case 'offset':
         if(!/^\d+$/.test(value)||!Number.isSafeInteger(Number(value))||(name==='limit'&&(Number(value)<1||Number(value)>100)))throw new Error(SESSION_USAGE);
         break;
-      case 'sort':if(!['lastSeen','firstSeen','requests','tokens','cost'].includes(value))throw new Error(SESSION_USAGE);break;
+      case 'sort':if(!(SESSION_SORTS as readonly string[]).includes(value))throw new Error(SESSION_USAGE);break;
       case 'order':if(value!=='asc'&&value!=='desc')throw new Error(SESSION_USAGE);break;
       case 'client':case 'project':if(!sessionName(value,name==='client'?40:120))throw new Error(SESSION_USAGE);break;
       case 'from':case 'to':query.set(name,iso(value));continue;

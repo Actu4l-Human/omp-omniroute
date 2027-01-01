@@ -121,7 +121,7 @@ const checkFields=[['Embedding API root','embeddingApiUrl'],['Embedding model','
  ['Memory LLM mode','llmMode'],['Embeddings disabled','noEmbeddings'],['Embedding input type','embeddingInputType'],['Polyphonic recall','polyphonicRecall'],
  ['Enhanced recall','enhancedRecall'],['Proactive linking','proactiveLinking'],['Recall relevance','recallRelevance'],['Memory debug','debug']] as const;
 
-/** Inspect local overlay/provenance checks alongside read-only native ctx.memory.status() (safe on OMP >=19.8.10). */
+/** Inspect local overlay/provenance checks alongside read-only native ctx.memory.status(). */
 export async function inspectMemorySettings(ctx:ExtensionContext,profileDir:string|undefined,apiRoot:string,current:()=>boolean):Promise<string|undefined>{
  try {
   const scope=await memoryScope(ctx,profileDir,current);
