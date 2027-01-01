@@ -99,8 +99,8 @@ for(const provider of ['qwen-cloud','qwen-cloud-token-plan']){
   add(provider,'deepseek-v3',['deepseek-v4','deepseek-v4-pro','deepseek-v4-flash','deepseek-v4.1-flash']);
   add(provider,'kimi-k2',['kimi-k2.7-code']);
 }
-add('xiaomi-mimo','qwen2',['mimo-v2.5','mimo-v2.5-pro']);
-add('xiaomi-mimo-token-plan','qwen2',['mimo-v2.5','mimo-v2.5-pro','mimo-v2.6-pro','mimo-v2.6-flash']);
+add('xiaomi-mimo','qwen2',['mimo-v2.6-pro','mimo-v2.6-flash']);
+add('xiaomi-mimo-token-plan','qwen2',['mimo-v2.6-pro','mimo-v2.6-flash']);
 add('gemini','gemma3',['gemini-2.0-flash','gemini-2.0-flash-lite','gemini-2.0-flash-001','gemini-2.0-flash-lite-001',
   'gemini-2.5-pro','gemini-2.5-flash','gemini-2.5-flash-lite','gemini-2.5-computer-use-preview-10-2025',
   'gemini-2.5-pro-preview-05-06','gemini-2.5-pro-preview-06-05','gemini-2.5-pro-exp-03-25',

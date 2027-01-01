@@ -47,3 +47,18 @@ test('keeps component-only aggregators additive when price was unknown',()=>{
   const cost={input:0,output:0,cacheRead:0,cacheWrite:0,total:0};
   applyReportedCost(cost,0.25);assert.deepEqual(cost,{input:0.25,output:0,cacheRead:0,cacheWrite:0,total:0.25});
 });
+
+test('reads usage_metadata.amount fallback only for USD and never overrides usage.cost or ticks',()=>{
+  assert.equal(readReportedCost({usage:{currency:'USD'},usage_metadata:{amount:'0.0012'}}),0.0012);
+  assert.equal(readReportedCost({usage_metadata:{amount:'0'}}),0);
+  assert.equal(readReportedCost({usage:{cost:0.05},usage_metadata:{amount:'0.99'}}),0.05);
+  assert.equal(readReportedCost({usage:{cost_in_usd_ticks:2e8},usage_metadata:{amount:'0.99'}}),0.02);
+  assert.equal(readReportedCost({usage:{currency:'EUR',cost:0.5},usage_metadata:{amount:'0.5'}}),undefined);
+  assert.equal(readReportedCost({usage:{cost_currency:'CNY',cost:0.5}}),undefined);
+  assert.equal(readReportedCost({usage_metadata:{amount:2.5,currency:'EUR'}}),undefined);
+  assert.equal(readReportedCost({usage_metadata:{amount:'2.5',cost_currency:'credits'}}),undefined);
+  assert.equal(readReportedCost({usage_metadata:{amount:'0.015',currency:'USD'}}),0.015);
+  for(const bad of ['', '-0.1', '1e-3', 'NaN', 'abc', null, false, {}]){
+    assert.equal(readReportedCost({usage_metadata:{amount:bad}}),undefined);
+  }
+});

@@ -56,6 +56,7 @@ export interface ModelOverride {
   pricingStatus?: 'estimated' | 'unknown' | 'variable';
 }
 export type ModelOverrides = Record<string, ModelOverride>;
+export const EFFORT_TIERS=['none','minimal','low','medium','high','xhigh','max'] as const;
 export interface OverrideDiagnostics {matched:number;unmatched:({id:string}&MigrationHint)[]}
 
 interface OverrideEvidence {rows:readonly unknown[];absenceUsable:boolean}
@@ -135,7 +136,7 @@ function validate(value:unknown):ModelOverrides {
       }
       if(key==='input_modalities') strings(v,['text','image']);
       if(key==='capabilities') for(const [cap,c] of Object.entries(record(v))) {
-        if(cap==='effort_tiers') strings(c,['none','minimal','low','medium','high','xhigh','max']);
+        if(cap==='effort_tiers') strings(c,[...EFFORT_TIERS]);
         else if(!['reasoning','thinking','supportsThinking','vision','tool_calling'].includes(cap)||typeof c!=='boolean') fail();
       }
       if(key==='pricing') for(const [rate,n] of Object.entries(record(v))) {

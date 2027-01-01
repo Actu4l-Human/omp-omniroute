@@ -1605,3 +1605,24 @@ test('failedRouting captures forwarded Claude unified rate-limit headers on HTTP
   assert.equal(rCtx.contextWindow,128000);
   assert.equal(rCtx.contextRemaining,0);
 });
+
+test('terminal Responses usage_metadata.amount sets reportedUsd unless cache-hit or higher-precedence cost is present',()=>{
+  const o=createRequestObserver('openai/gpt-6-luna','estimated',100);
+  o.response({status:200,headers:{}});
+  o.sse(JSON.stringify({type:'response.completed',response:{usage:{currency:'USD',input_tokens:10,output_tokens:5},usage_metadata:{amount:'0.0012'}}}));
+  const r=o.finish({stopReason:'stop'},140);
+  assert.equal(r.reportedUsd,0.0012);
+  assert.equal(r.reportedCostSource,'usage_metadata.amount');
+
+  const hit=createRequestObserver('openai/gpt-6-luna','estimated',100);
+  hit.response({status:200,headers:{'x-omniroute-cache':'HIT','x-omniroute-response-cost':'0'}});
+  hit.sse(JSON.stringify({type:'response.completed',response:{usage:{currency:'USD',input_tokens:10,output_tokens:5},usage_metadata:{amount:'0.0012'}}}));
+  const rHit=hit.finish({stopReason:'stop'},140);
+  assert.equal(rHit.reportedUsd,0);
+  assert.equal(rHit.reportedCostSource,'cache-hit');
+
+  const nonUsd=createRequestObserver('openai/gpt-6-luna','estimated',100);
+  nonUsd.response({status:200,headers:{}});
+  nonUsd.sse(JSON.stringify({type:'response.completed',response:{usage:{currency:'EUR',input_tokens:10,output_tokens:5},usage_metadata:{amount:'0.0012'}}}));
+  assert.equal(nonUsd.finish({stopReason:'stop'},140).reportedUsd,undefined);
+});

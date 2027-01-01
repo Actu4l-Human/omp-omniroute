@@ -11,6 +11,7 @@ const policyErrors={
   budget_pool_exceeded:[400,'OmniRoute shared budget pool exhausted'],
   budget_unpriced_usage:[400,'OmniRoute budget blocked usage because pricing is missing'],
   budget_exceeded:[429,'OmniRoute budget exhausted'],
+  budget_unavailable:[503,'OmniRoute budget rules temporarily unavailable'],
 } as const;
 type GatewayPolicyCode=keyof typeof policyErrors;
 // Only expose a stable protocol code, never a server-supplied message or identifier.
@@ -298,6 +299,9 @@ export function parseResilienceResetScope(value:unknown):ResilienceResetScope|un
 }
 
 export const SESSION_REPORT_SEARCH_MAX_LENGTH=200;
+export const SESSION_REPORT_SORTS=['lastSeen','firstSeen','requests','tokens','cost','activeTime'] as const;
+export const SESSION_REPORT_ORDERS=['asc','desc'] as const;
+export const SESSION_REPORT_OUTCOMES=['success','error'] as const;
 const sessionReportTimestamp=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/;
 
 export function parseSessionReportTimestamp(value:string):number {
@@ -340,12 +344,11 @@ function operationQueryAllowed(method:NonNullable<OperationOptions['method']>,pa
   }
   if(path==='api/reports/sessions'){
     const allowed=['from','to','sort','order','limit','offset','provider','model','outcome','client','projectName','search','apiKeyId','connectionId','gitBranch','serviceTier','errorCode','billingTeamId','tzOffset'];
-    const sorts=['lastSeen','firstSeen','requests','tokens','cost','activeTime'];
     if(!keys.every(k=>allowed.includes(k) && typeof query[k]==='string' && query[k].length>0 &&
       query[k].length<=(k==='search'?SESSION_REPORT_SEARCH_MAX_LENGTH:512)))return false;
-    if(query.sort!==undefined && !sorts.includes(query.sort))return false;
-    if(query.order!==undefined && query.order!=='asc' && query.order!=='desc')return false;
-    if(query.outcome!==undefined && query.outcome!=='success' && query.outcome!=='error')return false;
+    if(query.sort!==undefined && !(SESSION_REPORT_SORTS as readonly string[]).includes(query.sort))return false;
+    if(query.order!==undefined && !(SESSION_REPORT_ORDERS as readonly string[]).includes(query.order))return false;
+    if(query.outcome!==undefined && !(SESSION_REPORT_OUTCOMES as readonly string[]).includes(query.outcome))return false;
     if(query.limit!==undefined && (!/^(?:[1-9]\d?|100)$/.test(query.limit)))return false;
     if(query.offset!==undefined && (!/^(?:0|[1-9]\d*)$/.test(query.offset) || !Number.isSafeInteger(Number(query.offset))))return false;
     if(query.tzOffset!==undefined && (!/^-?\d{1,3}$/.test(query.tzOffset) || Number(query.tzOffset)<-840 || Number(query.tzOffset)>840))return false;

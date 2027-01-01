@@ -1,5 +1,5 @@
 import type {Model} from '@oh-my-pi/pi-ai';
-import {PROVIDER,type ModelMetadata} from './catalog.ts';
+import {EFFORTS,PROVIDER,type ModelMetadata} from './catalog.ts';
 import {preservesWireId} from './model-diagnostics.ts';
 import type {CatalogView,OperationCommand,OperationReport} from './operations.ts';
 import {advertisedVision,describeRoles,displayModelId,roleModelEligible,roleSettings,type RoleDiagnostics,type RoleSettings} from './role-diagnostics.ts';
@@ -9,7 +9,7 @@ import {visionEvidence,wireVision} from './vision-wire.ts';
 
 const speechProvider=`${PROVIDER}-speech`;
 const tabs=['Validate','Compare','Preview'] as const;
-const concreteEfforts=['minimal','low','medium','high','xhigh','max'] as const;
+const concreteEfforts=EFFORTS;
 type Assignment=RoleDiagnostics['assignments'][number];
 type Target={provider:string;id:string};
 type Effort=(typeof concreteEfforts)[number];

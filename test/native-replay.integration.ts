@@ -16,6 +16,7 @@ import {CostCapError,CostGate,guardStreamFn} from '@oh-my-pi/pi-coding-agent/ses
 import {journalCompletion} from '@oh-my-pi/pi-coding-agent/session/model-usage-journal';
 import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import {createSettingsAwareStreamFn} from '@oh-my-pi/pi-coding-agent/session/settings-stream-fn';
+import codingAgentPackage from '@oh-my-pi/pi-coding-agent/package.json' with {type:'json'};
 import {mapCatalog,readConfig} from '../src/catalog.ts';
 import {summarizeRequests} from '../src/history.ts';
 import {createOmniRouteStream} from '../src/reported-cost.ts';
@@ -733,13 +734,19 @@ test('a cut Chat answer cannot replay committed text or run the accompanying too
   const auth=await AuthStorage.create(':memory:');
   const previous=getProviderHooks('omniroute');
   const records:RequestRecord[]=[];
-  const posts:{model:string;tools?:{function:{name:string}}[]}[]=[];
+  const posts:{model:string;tools?:{function:{name:string}}[];messages?:Array<{role:string;content?:unknown;tool_call_id?:string;tool_calls?:Array<{id:string}>}>}[]=[];
   const toolName='fixture_effect';
   const chunk={id:'chat-cut',object:'chat.completion.chunk',model:pricedChat.id};
   const delta=(value:object,finish_reason:string|null=null)=>frame({...chunk,choices:[{index:0,delta:value,finish_reason}]});
+  const continuesInterruptedToolTurn=Bun.semver.satisfies(codingAgentPackage.version,'>=19.9.2');
   const gateway=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
     if(new URL(request.url).pathname!=='/v1/chat/completions'||request.method!=='POST')return new Response(null,{status:404});
     posts.push(await request.json() as (typeof posts)[number]);
+    if(posts.length===2 && continuesInterruptedToolTurn){
+      return sse('continue-chat',delta({role:'assistant',content:' continued'})+
+        frame({...chunk,choices:[],usage:{prompt_tokens:24,completion_tokens:3,total_tokens:27,cost:0.002}})+
+        delta({},'stop')+'data: [DONE]\n\n');
+    }
     if(posts.length!==1)return Response.json({error:{message:'Unexpected replay'}},{status:400});
     return sse('cut-chat',delta({role:'assistant',content:'partial answer'})+
       delta({tool_calls:[{index:0,id:'call_fixture',type:'function',function:{name:toolName,arguments:'{"value":"fixture"}'}}]})+
@@ -773,14 +780,31 @@ test('a cut Chat answer cannot replay committed text or run the accompanying too
     });
     try{await session.prompt('Please reply.');await session.waitForIdle();}
     finally{unsubscribe();}
-    expect(posts).toHaveLength(1);
     expect(posts[0]?.tools?.map(tool=>tool.function.name)).toEqual([toolName]);
-    expect(text.join('')).toBe('partial answer');
     expect(effects).toBe(0);
-    expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'error',content:[{type:'text',text:'partial answer'},
-      {type:'toolCall',id:'call_fixture',name:toolName,arguments:{value:'fixture'}}],usage:{totalTokens:20,cost:{total:0.004}}});
-    expect(records).toMatchObject([{status:200,outcome:'error',requestId:'cut-chat',observedResponses:1,failedAttempts:1,
-      inStreamFailure:true,streamErrorCode:'upstream_http2_stream_error',cost:{source:'reported',usd:0.004}}]);
+    if(continuesInterruptedToolTurn){
+      // OMP 19.9.2+ continues resolved mid-stream HTTP/2 drops with preserveFailedTurn=true,
+      // keeping committed text and synthetic unexecuted tool results rather than replaying.
+      expect(posts).toHaveLength(2);
+      expect(posts[1]?.messages?.some(m=>m.role==='assistant' && m.content==='partial answer' && m.tool_calls?.some(c=>c.id==='call_fixture'))).toBe(true);
+      expect(posts[1]?.messages?.some(m=>m.role==='tool' && m.tool_call_id==='call_fixture')).toBe(true);
+      expect(text.join('')).toBe('partial answer continued');
+      expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'stop',content:[{type:'text',text:' continued'}],
+        usage:{totalTokens:27,cost:{total:0.002}}});
+      expect(records).toMatchObject([
+        {status:200,outcome:'error',requestId:'cut-chat',observedResponses:1,failedAttempts:1,
+          inStreamFailure:true,streamErrorCode:'upstream_http2_stream_error',cost:{source:'reported',usd:0.004}},
+        {status:200,outcome:'stop',requestId:'continue-chat',observedResponses:1,
+          cost:{source:'reported',usd:0.002}},
+      ]);
+    }else{
+      expect(posts).toHaveLength(1);
+      expect(text.join('')).toBe('partial answer');
+      expect(session.getLastAssistantMessage()).toMatchObject({stopReason:'error',content:[{type:'text',text:'partial answer'},
+        {type:'toolCall',id:'call_fixture',name:toolName,arguments:{value:'fixture'}}],usage:{totalTokens:20,cost:{total:0.004}}});
+      expect(records).toMatchObject([{status:200,outcome:'error',requestId:'cut-chat',observedResponses:1,failedAttempts:1,
+        inStreamFailure:true,streamErrorCode:'upstream_http2_stream_error',cost:{source:'reported',usd:0.004}}]);
+    }
     expect(records[0]?.discardedAttempts).toBeUndefined();
     expect(JSON.stringify(records)).not.toContain('PRIVATE');
   }finally{

@@ -1,5 +1,5 @@
 import {commandWords} from './command-args.ts';
-import {asRecord,COMBO_ID_PATTERN,GatewayError,isValidRunId,managementDisabledMessage,parseResilienceResetScope,parseSessionReportTimestamp,resilienceResetPath,SESSION_REPORT_SEARCH_MAX_LENGTH,type ResilienceResetScope} from './gateway.ts';
+import {asRecord,COMBO_ID_PATTERN,GatewayError,isValidRunId,managementDisabledMessage,parseResilienceResetScope,parseSessionReportTimestamp,resilienceResetPath,SESSION_REPORT_ORDERS,SESSION_REPORT_OUTCOMES,SESSION_REPORT_SEARCH_MAX_LENGTH,SESSION_REPORT_SORTS,type ResilienceResetScope} from './gateway.ts';
 import {canConfirmRemoteMutation,type Operation,type OperationCommand,type OperationReport} from './operations.ts';
 import {containsCredentialText} from './redaction.ts';
 
@@ -8,10 +8,7 @@ const idPattern=/^[A-Za-z0-9._:-]{1,128}$/;
 const comboHealthRanges=['1h','24h','7d','30d'] as const;
 type ComboHealthRange=typeof comboHealthRanges[number];
 const comboHealthUsage='Usage: /omniroute usage combo-health [--range 1h|24h|7d|30d] [--combo <uuid>]';
-const sessionReportSorts=['lastSeen','firstSeen','requests','tokens','cost','activeTime'] as const;
-const sessionReportOrders=['asc','desc'] as const;
-const sessionReportOutcomes=['success','error'] as const;
-const sessionReportUsage='Usage: /omniroute usage session-reports [--sort lastSeen|firstSeen|requests|tokens|cost|activeTime] [--order asc|desc] [--limit 1-100] [--offset N] [--provider <id>] [--model <id>] [--outcome success|error] [--from <iso>] [--to <iso>] [--search <text>]';
+const sessionReportUsage=`Usage: /omniroute usage session-reports [--sort ${SESSION_REPORT_SORTS.join('|')}] [--order ${SESSION_REPORT_ORDERS.join('|')}] [--limit 1-100] [--offset N] [--provider <id>] [--model <id>] [--outcome ${SESSION_REPORT_OUTCOMES.join('|')}] [--from <iso>] [--to <iso>] [--search <text>]`;
 const maxRows=80;
 const numbers=new Intl.NumberFormat('en-US',{maximumFractionDigits:6});
 
@@ -498,7 +495,7 @@ export async function runSearchAnalytics(op:Operation,args:string):Promise<void>
   });
 }
 
-export async function runUsageSessions(op:Operation,args:string):Promise<void> {
+async function runUsageSessions(op:Operation,args:string):Promise<void> {
   if(!checkOptIn(op))return;
   const words=commandWords(args);
   if(!words){op.notify(sessionReportUsage,'warning');return;}
@@ -514,9 +511,9 @@ export async function runUsageSessions(op:Operation,args:string):Promise<void> {
     if(op.hasSecret(value) || containsCredentialText(value,candidate=>op.hasSecret(candidate))){
       op.notify('Session report filters cannot contain credentials.','warning');return;
     }
-    if(flag==='--sort' && !(sessionReportSorts as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
-    if(flag==='--order' && !(sessionReportOrders as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
-    if(flag==='--outcome' && !(sessionReportOutcomes as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--sort' && !(SESSION_REPORT_SORTS as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--order' && !(SESSION_REPORT_ORDERS as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
+    if(flag==='--outcome' && !(SESSION_REPORT_OUTCOMES as readonly string[]).includes(value)){op.notify(sessionReportUsage,'warning');return;}
     if(flag==='--limit' && !/^(?:[1-9]\d?|100)$/.test(value)){op.notify(sessionReportUsage,'warning');return;}
     if(flag==='--offset' && (!/^(?:0|[1-9]\d*)$/.test(value) || !Number.isSafeInteger(Number(value)))){op.notify(sessionReportUsage,'warning');return;}
     if(value.length>(flag==='--search'?SESSION_REPORT_SEARCH_MAX_LENGTH:512)){op.notify(sessionReportUsage,'warning');return;}
@@ -602,7 +599,7 @@ export const managementCommands:OperationCommand[]=[
       const trimmed=prefix.trimStart();
       const match=/(?:^|\s)--(sort|order|outcome)\s+(\S*)$/.exec(trimmed);
       if(match){
-        const choices=match[1]==='sort'?sessionReportSorts:match[1]==='order'?sessionReportOrders:sessionReportOutcomes;
+        const choices=match[1]==='sort'?SESSION_REPORT_SORTS:match[1]==='order'?SESSION_REPORT_ORDERS:SESSION_REPORT_OUTCOMES;
         const last=match[2]??'';
         const head=trimmed.slice(0,trimmed.length-last.length);
         return choices.filter(v=>v.startsWith(last)).map(v=>head+v);

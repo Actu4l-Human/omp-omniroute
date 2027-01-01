@@ -8,7 +8,7 @@ import {providerDisabled,stableOperatorKey} from './registry-guard.ts';
 import {branchRevision} from './recovery.ts';
 import {containsCredential,credentialDigest,redactCredentials} from './redaction.ts';
 import type {Registration} from './registration.ts';
-import {MESSAGES_USAGE,parseMessageArgs,querySessions,scopedSpend,type MessageArgs} from './session-query.ts';
+import {MESSAGES_USAGE,parseMessageArgs,querySessions,scopedSpend,SESSION_SORTS,type MessageArgs} from './session-query.ts';
 import {browseSessions,fetchSessionMessages,fetchSessions,type AgentSessionsReport} from './sessions.ts';
 import {fetchSpend,SPEND_RANGES} from './spend.ts';
 import {redactText,sessionTag} from './telemetry.ts';
@@ -25,7 +25,7 @@ interface DiagnosticOwner {
   resolveKey:(attempt?:AbortSignal)=>Promise<string|undefined>;
 }
 const sessionFlags=['--sort','--limit','--offset','--order','--from','--to','--project','--client'];
-const sessionSorts=['lastSeen','firstSeen','requests','tokens','cost'];
+const sessionSorts=[...SESSION_SORTS];
 const transcriptFlags=['--limit','--cursor','--order'];
 const transcriptRefusal='Session transcripts are shown only in the interactive OMP terminal. No request sent.';
 const spendChoices=[...SPEND_RANGES,'session','project'];

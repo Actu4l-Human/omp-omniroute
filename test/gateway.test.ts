@@ -1311,3 +1311,19 @@ test('management GET api/reports/sessions enforces opt-in and validates query pa
  assert.match(url.pathname,/\/api\/reports\/sessions$/);
  assert.deepEqual(Object.fromEntries(url.searchParams),{sort:'cost',order:'desc',limit:'25',outcome:'success',provider:'claude',from,to,search});
 });
+
+test('policyErrors maps HTTP 503 budget_unavailable without misclassifying other statuses or bare 503s',async()=>{
+ await assert.rejects(
+  requestOperation(local,'fixture-key',async()=>Response.json({error:{code:'budget_unavailable'}},{status:503}),'batches'),
+  e=>e instanceof GatewayError && e.status===503 && e.policyCode==='budget_unavailable' &&
+   e.message==='OmniRoute budget rules temporarily unavailable (HTTP 503)',
+ );
+ await assert.rejects(
+  requestOperation(local,'fixture-key',async()=>Response.json({error:{code:'budget_unavailable'}},{status:400}),'batches'),
+  e=>e instanceof GatewayError && e.status===400 && e.policyCode===undefined,
+ );
+ await assert.rejects(
+  requestOperation(local,'fixture-key',async()=>Response.json({error:{message:'down'}},{status:503}),'batches'),
+  e=>e instanceof GatewayError && e.status===503 && e.policyCode===undefined,
+ );
+});

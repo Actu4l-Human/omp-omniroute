@@ -107,7 +107,7 @@ export interface Catalog {
     overrides: OverrideDiagnostics;
   };
 }
-const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const list = (s?: string) => (s ?? '').split(',').map(x => x.trim()).filter(Boolean);
