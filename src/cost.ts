@@ -21,7 +21,7 @@ export function readUsageCost(usage:unknown):UsageCost|undefined {
   return usd===undefined?undefined:{usd,source:'usage.cost'};
 }
 export function readUsageMetadataCost(metadata:unknown,usage?:unknown):UsageCost|undefined {
-  if(!metadata || typeof metadata!=='object' || Array.isArray(metadata) || nonUsdCurrency(usage))return undefined;
+  if(!metadata || typeof metadata!=='object' || Array.isArray(metadata) || nonUsdCurrency(metadata) || nonUsdCurrency(usage))return undefined;
   const raw=(metadata as Record<string,unknown>).amount;
   const usd=nonnegative(raw)??(typeof raw==='string' && decimalUsd.test(raw.trim())?nonnegative(Number(raw.trim())):undefined);
   return usd===undefined?undefined:{usd,source:'usage_metadata.amount'};
